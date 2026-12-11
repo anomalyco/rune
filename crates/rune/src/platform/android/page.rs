@@ -121,7 +121,7 @@ pub(super) trait AndroidPage {
     fn ime_window(&self) -> &ImeWindow;
     #[cfg(target_os = "android")]
     fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     fn finish_composition(&mut self);
     #[cfg(target_os = "android")]
     fn sample_editor(&mut self) -> (EditorSnapshot, WindowSync);
@@ -467,7 +467,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         took
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     fn finish_composition(&mut self) {
         if let Some(rt) = &mut self.rt {
             rt.core_mut().finish_composition();

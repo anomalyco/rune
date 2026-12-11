@@ -180,19 +180,29 @@ pub(super) fn dispatch_with_target(
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
-    let is_suspend = matches!(event, Event::Paused | Event::Stopped | Event::SurfaceDestroyed | Event::Destroy);
+    let is_suspend = matches!(
+        event,
+        Event::Paused
+            | Event::Stopped
+            | Event::SurfaceDestroyed
+            | Event::DetachForConfigChange
+            | Event::Destroy
+    );
     let is_resume = matches!(event, Event::Resumed | Event::SurfaceCreated { .. });
     let refresh_hz = if matches!(event, Event::Resumed | Event::SurfaceCreated { .. } | Event::SurfaceChanged { .. })
         && !view_obj.is_null()
     {
         let method = HOST.with(|slot| {
-            slot.borrow().as_ref().and_then(|host| {
-                host.bridge
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|v| v.target_refresh_hz)
-            })
+            slot.borrow()
+                .as_ref()
+                .filter(|host| !host.state.is_inactive() && host.matches_view(env, view_obj))
+                .and_then(|host| {
+                    host.bridge
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|v| v.target_refresh_hz)
+                })
         });
         match method {
             // SAFETY: `env` is the UI thread's valid `JNIEnv*`, `view_obj` is live, and `HOST` is not borrowed.
@@ -206,6 +216,9 @@ pub(super) fn dispatch_with_target(
     HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
+        if !host.matches_view(env, view_obj) {
+            return;
+        }
         if let Some(hz) = refresh_hz {
             host.perf_hint.set_target_hz(hz);
         }
@@ -316,6 +329,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetAccent(accent) => host.stack.set_accent(accent),
                 Effect::SetReducedTransparency(reduced) => host.stack.set_reduced_transparency(reduced),
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
+                Effect::SetLanguages(langs) => host.stack.set_languages(langs),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
@@ -478,6 +492,16 @@ pub(super) fn dispatch_with_target(
                         }
                     }
                 }
+                Effect::DetachHost => {
+                    #[cfg(feature = "accessibility")]
+                    host.a11y.reset_throttle();
+                    // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+                    unsafe { cancel_a11y_wake(env, host) };
+                    apply_view_schedule(env, &host.bridge, Effect::CancelFrame);
+                    if let Some(detached) = host.take_bridge_for_detach(env) {
+                        shutdown_bridge.bridge = Some(detached);
+                    }
+                }
                 Effect::Shutdown => {
                     #[cfg(feature = "accessibility")]
                     host.a11y.reset_throttle();
@@ -487,13 +511,18 @@ pub(super) fn dispatch_with_target(
                 }
             }
         }
-        if !shutdown && is_resume && host.state.resumed && matches!(host.state.surface, Surface::Attached { .. }) {
+        if !shutdown
+            && !host.state.detached
+            && is_resume
+            && host.state.resumed
+            && matches!(host.state.surface, Surface::Attached { .. })
+        {
             let (apply, _) = step_selection(host, selection::Event::Resume);
             if let Some(p) = apply {
                 pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
             }
         }
-        if !shutdown {
+        if !shutdown && !host.state.detached {
             pending_translucent = host.take_surface_translucent_sync(env);
         }
         if shutdown {

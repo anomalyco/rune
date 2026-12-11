@@ -11,8 +11,8 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use jni_sys::{
-    JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jfloat, jint,
-    jintArray, jlong, jobject, jstring,
+    JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jclass,
+    jfloat, jint, jintArray, jlong, jobject, jstring,
 };
 
 use crate::platform::android::bridge::{self, jni_clear_exception, jni_guard, jni_method};
@@ -60,6 +60,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
             jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
+            jni_method(c"nativeSetLocales", c"(Ljava/lang/String;)V", native_set_locales as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
@@ -69,6 +70,9 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeTouchControls", c"(Z)V", native_touch_controls as *const () as *mut c_void),
             jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
             jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
+            jni_method(c"nativeDetachForConfigChange", c"()J", native_detach_for_config_change as *const () as *mut c_void),
+            jni_method(c"nativeReattach", c"(J)Z", native_reattach as *const () as *mut c_void),
+            jni_method(c"nativeDestroyParked", c"(J)Z", native_destroy_parked as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
             jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
@@ -196,10 +200,10 @@ pub(crate) fn deliver_text_input(env: *mut JNIEnv, action: TextInputAction) -> b
     let accepted = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return false };
-        if host.state.destroyed { return false; }
+        if host.state.is_inactive() { return false; }
         host.stack.text_input(action)
     });
-    if accepted { let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
+    if accepted { dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
     accepted
 }
 
@@ -207,10 +211,10 @@ pub(crate) fn deliver_ime_edit(env: *mut JNIEnv, edit: ImeEdit) -> bool {
     let accepted = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return false };
-        if host.state.destroyed { return false; }
+        if host.state.is_inactive() { return false; }
         host.stack.ime_edit(edit)
     });
-    if accepted { let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
+    if accepted { dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
     accepted
 }
 
@@ -218,7 +222,7 @@ pub(crate) fn query_ime_window<R>(f: impl FnOnce(&ImeWindow) -> R) -> Option<R> 
     HOST.with(|slot| {
         let borrow = slot.borrow();
         let host = borrow.as_ref()?;
-        if host.state.destroyed { return None; }
+        if host.state.is_inactive() { return None; }
         Some(f(host.stack.ime_window()?))
     })
 }
@@ -227,16 +231,22 @@ pub(crate) fn deliver_key_up(env: *mut JNIEnv, mapped: MappedKey) -> bool {
     let (consumed, needs_frame) = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return (false, false) };
-        if host.state.destroyed { return (false, false) };
+        if host.state.is_inactive() { return (false, false) };
         if matches!(mapped.event.key, Key::Media(_)) && !host.stack.media_keys() { return (false, false); }
         (true, host.stack.key_up(mapped))
     });
-    if needs_frame { let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
+    if needs_frame { dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
     consumed
 }
 
 unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
+        // Shut down any previous (or abandoned parked) host outside the `HOST` borrow and before
+        // `build_view_bridge` installs the new view's `LINK_VIEW` target.
+        let old = HOST.with(|slot| slot.borrow_mut().take());
+        if let Some(mut old) = old {
+            old.shutdown(env);
+        }
         // SAFETY: `env` and `this` are valid JNI handles for `RuneView`.
         let Some(bridge) = (unsafe { build_view_bridge(env, this) }) else {
             eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
@@ -244,8 +254,6 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
         };
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
-            let old = slot.borrow_mut().take();
-            if let Some(mut old) = old { old.shutdown(env); }
             let mut host = Host::new(bridge);
             PENDING_SPECS.with(|pending| {
                 let specs = pending.borrow_mut().take();
@@ -423,6 +431,27 @@ unsafe extern "system" fn native_text_scale(env: *mut JNIEnv, this: jobject, fon
     })
 }
 
+unsafe extern "system" fn native_set_locales(
+    env: *mut JNIEnv,
+    this: jobject,
+    language_tags: jstring,
+) {
+    jni_guard((), || {
+        let stale_view = HOST.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|host| !host.state.is_inactive() && !host.matches_view(env, this))
+        });
+        if stale_view {
+            return;
+        }
+        // SAFETY: `env` and `language_tags` (possibly null) are valid JNI handles from `RuneView`.
+        let raw = unsafe { bridge::from_jstring(env, language_tags) }.unwrap_or_default();
+        let langs = crate::platform::languages::set_android_languages_from_tags(&raw);
+        dispatch(env, this, Event::LanguagesChanged(langs), ptr::null_mut());
+    })
+}
+
 unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         dispatch(env, this, Event::Started, ptr::null_mut());
@@ -439,7 +468,10 @@ unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         let haptics = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
-            borrow.as_mut().map(|host| host.stack.take_haptics())
+            borrow
+                .as_mut()
+                .filter(|host| !host.state.is_inactive() && host.matches_view(env, this))
+                .map(|host| host.stack.take_haptics())
         });
         drop(haptics);
         dispatch(env, this, Event::Paused, ptr::null_mut());
@@ -450,7 +482,10 @@ unsafe extern "system" fn native_stop(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         let haptics = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
-            borrow.as_mut().map(|host| host.stack.take_haptics())
+            borrow
+                .as_mut()
+                .filter(|host| !host.state.is_inactive() && host.matches_view(env, this))
+                .map(|host| host.stack.take_haptics())
         });
         drop(haptics);
         dispatch(env, this, Event::Stopped, ptr::null_mut());
@@ -515,24 +550,141 @@ unsafe extern "system" fn native_long_press_timeout(env: *mut JNIEnv, this: jobj
 unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
-        HOST.with(|slot| {
+        let active = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
-            let Some(host) = borrow.as_mut() else { return };
-            let _ = host.stack.pump();
+            let Some(host) = borrow.as_mut() else { return false };
+            if host.state.is_inactive() || !host.matches_view(env, this) {
+                return false;
+            }
+            host.stack.pump();
             #[cfg(feature = "accessibility")]
-            let _ = host.stack.a11y_receive(&mut host.a11y);
-            if !host.state.resumed { let _ = host.stack.take_haptics(); }
+            {
+                host.stack.a11y_receive(&mut host.a11y);
+            }
+            if !host.state.resumed {
+                let drained = host.stack.take_haptics();
+                drop(drained);
+            }
             let now = host.now_secs();
             let (apply, _) = step_selection(host, selection::Event::Tick { now });
             if let Some(p) = apply {
                 pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
             }
+            true
         });
+        if !active {
+            return;
+        }
         if let Some((bridge, scale, p)) = pending_ui {
             // SAFETY: `env` is the UI thread's `JNIEnv*` and `HOST` is not borrowed.
             unsafe { selection_jni::apply_presentation_bridge(env, &bridge, scale, p) };
         }
-        let _ = dispatch(env, this, Event::Wake, ptr::null_mut());
+        dispatch(env, this, Event::Wake, ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_detach_for_config_change(
+    env: *mut JNIEnv,
+    this: jobject,
+) -> jlong {
+    jni_guard(0, || {
+        let should_detach = HOST.with(|slot| {
+            let borrow = slot.borrow();
+            borrow
+                .as_ref()
+                .is_some_and(|host| !host.state.is_inactive() && host.matches_view(env, this))
+        });
+        if !should_detach {
+            return 0;
+        }
+        dispatch(env, this, Event::DetachForConfigChange, ptr::null_mut());
+        HOST.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|host| host.state.detached && !host.state.destroyed)
+                .map_or(0, |host| host.state.retain_token as jlong)
+        })
+    })
+}
+
+unsafe extern "system" fn native_reattach(
+    env: *mut JNIEnv,
+    this: jobject,
+    token: jlong,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let Ok(expected_token) = u64::try_from(token) else {
+            return JNI_FALSE;
+        };
+        if expected_token == 0 {
+            return JNI_FALSE;
+        }
+        let can_reattach = HOST.with(|slot| {
+            let borrow = slot.borrow();
+            borrow.as_ref().is_some_and(|host| {
+                host.state.detached
+                    && !host.state.destroyed
+                    && host.state.retain_token == expected_token
+            })
+        });
+        if !can_reattach {
+            return JNI_FALSE;
+        }
+        // SAFETY: `env` and `this` are valid JNI handles for the recreated `RuneView`.
+        let Some(new_bridge) = (unsafe { build_view_bridge(env, this) }) else {
+            eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks on reattach");
+            return JNI_FALSE;
+        };
+        let mut incoming = Some(new_bridge);
+        let mut stale_bridge: Option<ViewBridge> = None;
+        let mut pending_translucent = None;
+        let reattached = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else {
+                return false;
+            };
+            if !host.state.detached
+                || host.state.destroyed
+                || host.state.retain_token != expected_token
+            {
+                return false;
+            }
+            let Some(bound) = incoming.take() else {
+                return false;
+            };
+            host.surface_translucent = false;
+            {
+                let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                stale_bridge = guard.replace(bound);
+            }
+            let effects = crate::platform::android::machine::step(
+                &mut host.state,
+                Event::ReattachActivity,
+            );
+            debug_assert!(effects.is_empty());
+            drop(effects);
+            host.stack.pump();
+            pending_translucent = host.take_surface_translucent_sync(env);
+            true
+        });
+        if let Some(unused) = incoming {
+            // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `unused.obj` is a global ref.
+            unsafe {
+                bridge::jni_delete_global_ref(env, unused.obj);
+                bridge::clear_link_target(env);
+            }
+            return JNI_FALSE;
+        }
+        if let Some(prev) = stale_bridge {
+            // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `prev.obj` is a global ref.
+            unsafe { bridge::jni_delete_global_ref(env, prev.obj) };
+        }
+        if let Some((obj, method, translucent)) = pending_translucent {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and
+            // `HOST` is not borrowed.
+            unsafe { bridge::call_void_bool(env, obj.obj(), method, translucent) };
+        }
+        if reattached { JNI_TRUE } else { JNI_FALSE }
     })
 }
 
@@ -555,8 +707,47 @@ unsafe extern "system" fn native_open_url(
     })
 }
 
+unsafe extern "system" fn native_destroy_parked(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    token: jlong,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let Ok(expected_token) = u64::try_from(token) else {
+            return JNI_FALSE;
+        };
+        if expected_token == 0 {
+            return JNI_FALSE;
+        }
+        let abandoned = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else {
+                return None;
+            };
+            let effects = crate::platform::android::machine::step(
+                &mut host.state,
+                Event::DestroyParked(expected_token),
+            );
+            if effects
+                .into_iter()
+                .any(|e| e == crate::platform::android::machine::Effect::Shutdown)
+            {
+                borrow.take()
+            } else {
+                None
+            }
+        });
+        if let Some(mut old) = abandoned {
+            old.shutdown(env);
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
 unsafe extern "system" fn native_destroy(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
-        let _ = dispatch(env, this, Event::Destroy, ptr::null_mut());
+        dispatch(env, this, Event::Destroy, ptr::null_mut());
     })
 }

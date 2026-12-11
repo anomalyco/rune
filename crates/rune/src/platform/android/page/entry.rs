@@ -39,6 +39,7 @@ pub(crate) struct StackEnv {
     pub(crate) accent: crate::SystemAccent,
     pub(crate) reduced_transparency: bool,
     pub(crate) text_scale: f32,
+    pub(crate) languages: Option<Rc<[String]>>,
 }
 
 impl Default for StackEnv {
@@ -55,6 +56,7 @@ impl Default for StackEnv {
             accent: crate::SystemAccent::DEFAULT,
             reduced_transparency: false,
             text_scale: crate::platform::text_scale::DEFAULT,
+            languages: None,
         }
     }
 }

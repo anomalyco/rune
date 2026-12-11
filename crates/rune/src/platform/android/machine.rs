@@ -4,10 +4,22 @@
 //! Every mode is encoded explicitly in [`State`] and [`Surface`]; [`step`] returns declarative
 //! [`Effect`]s instead of performing JNI or GPU work directly.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::editor::EditorConfig;
 use super::touch;
 use crate::TouchPhase;
 use crate::machine::Effects;
+
+static NEXT_RETAIN_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_retain_token() -> u64 {
+    loop {
+        // Keep tokens strictly positive in signed 64-bit JNI `jlong` (`1..=i64::MAX`).
+        let token = NEXT_RETAIN_TOKEN.fetch_add(1, Ordering::Relaxed) & (i64::MAX as u64);
+        if token != 0 { return token; }
+    }
+}
 
 /// Current `ANativeWindow` attachment state.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -50,8 +62,15 @@ pub(crate) struct State {
     pub(crate) reduced_transparency: bool,
     /// System font scale factor from `Configuration.fontScale` (default `1.0`).
     pub(crate) text_scale: f32,
+    /// Ordered BCP 47 language tags from Android `Configuration.locales` (`None` until synced).
+    pub(crate) languages: Option<Vec<String>>,
     /// Currently active `EditorInfo` configuration advertised by `RuneView` (`None` when disabled).
     pub(crate) ime_editor: Option<EditorConfig>,
+    /// Temporarily detached while Android recreates the hosting `Activity` for a configuration
+    /// change. The Rust runtime and GPU device stay parked until `ReattachActivity` or `Destroy`.
+    pub(crate) detached: bool,
+    /// Non-zero token identifying a parked host awaiting `ReattachActivity` or `DestroyParked`.
+    pub(crate) retain_token: u64,
     pub(crate) destroyed: bool,
 }
 
@@ -71,7 +90,10 @@ impl Default for State {
             accent: None,
             reduced_transparency: false,
             text_scale: DEFAULT_TEXT_SCALE,
+            languages: None,
             ime_editor: None,
+            detached: false,
+            retain_token: 0,
             destroyed: false,
         }
     }
@@ -84,9 +106,16 @@ impl State {
         matches!(self.surface, Surface::Attached { .. })
     }
 
+    /// Whether no live `RuneView` is bound (detached for a configuration change or destroyed).
+    #[inline]
+    pub(crate) fn is_inactive(&self) -> bool {
+        self.destroyed || self.detached
+    }
+
     #[inline]
     fn can_draw(&self) -> bool {
         !self.destroyed
+            && !self.detached
             && self.resumed
             && matches!(self.surface, Surface::Attached { width_px, height_px, .. } if width_px > 0 && height_px > 0)
     }
@@ -138,6 +167,8 @@ pub(crate) enum Event {
     ReducedTransparencyChanged(bool),
     /// System font scale changed (`Configuration.fontScale`).
     TextScaleChanged(f32),
+    /// Preferred locales changed (`Configuration.locales`, ordered BCP 47 tags).
+    LanguagesChanged(Vec<String>),
     /// System Back button or gesture pressed.
     BackPressed,
     /// Outcome of [`Effect::DispatchBack`]: whether Rune consumed `Key::Escape`.
@@ -158,7 +189,14 @@ pub(crate) enum Event {
         time_ms: i64,
         telemetry: touch::RawAndroidTouchTelemetry,
     },
-    /// Activity destroyed.
+    /// Activity destroyed for a configuration change (`isChangingConfigurations == true`):
+    /// release the old `Activity`/`RuneView` and surface while keeping the Rust runtime parked.
+    DetachForConfigChange,
+    /// Recreated Activity/RuneView reclaimed the parked runtime after a configuration change.
+    ReattachActivity,
+    /// Destroy a parked host only if it is still detached with this exact retain token.
+    DestroyParked(u64),
+    /// Activity destroyed permanently (`isChangingConfigurations == false`, or parked host abandoned).
     Destroy,
 }
 
@@ -181,6 +219,7 @@ pub(crate) enum Effect {
     SetAccent(crate::SystemAccent),
     SetReducedTransparency(bool),
     SetTextScale(f32),
+    SetLanguages(Vec<String>),
     /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
     SetVisible(bool),
     /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
@@ -220,6 +259,9 @@ pub(crate) enum Effect {
     CancelFrame,
     ScheduleWakeAfter(f64),
     DrawFrame,
+    /// Detach and release the old `RuneView` JNI bridge, link target, surface, and pending wakes
+    /// while keeping the `PageStack`, `Runtime`s, and GPU device parked for Activity recreation.
+    DetachHost,
     Shutdown,
 }
 
@@ -235,23 +277,11 @@ pub(crate) fn sanitize_text_scale(scale: f32) -> f32 {
 }
 
 #[inline]
-fn sanitize_scale(scale: f32) -> f32 {
-    if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    }
-}
-
+fn sanitize_scale(scale: f32) -> f32 { if scale.is_finite() && scale > 0.0 { scale } else { 1.0 } }
 #[inline]
-fn px_to_viewport(width_px: u32, height_px: u32, scale: f32) -> (f32, f32) {
-    (width_px as f32 / scale, height_px as f32 / scale)
-}
-
+fn px_to_viewport(w: u32, h: u32, scale: f32) -> (f32, f32) { (w as f32 / scale, h as f32 / scale) }
 #[inline]
-fn px_to_dp(px: i32, scale: f32) -> f32 {
-    (px.max(0) as f32) / scale
-}
+fn px_to_dp(px: i32, scale: f32) -> f32 { (px.max(0) as f32) / scale }
 
 #[cfg(any(target_os = "android", test))]
 /// Stride (number of `i32` slots) per feature in `RuneView.nativeDisplayFeatures`:
@@ -342,11 +372,34 @@ fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
     }
 }
 
+fn shutdown_parked(state: &mut State, effects: &mut Effects<Effect>) {
+    (state.detached, state.retain_token, state.destroyed, state.started, state.resumed) = (false, 0, true, false, false);
+    effects.push(Effect::Shutdown);
+}
+
 /// Advances the Android host state machine by one [`Event`], returning the ordered [`Effect`]s
 /// the native bridge should execute.
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     let mut effects = Effects::none();
     if state.destroyed {
+        return effects;
+    }
+    if state.detached {
+        match event {
+            Event::ReattachActivity => {
+                state.detached = false;
+                state.retain_token = 0;
+                state.pending_wake = true;
+            }
+            Event::Wake => state.pending_wake = true,
+            Event::Destroy => shutdown_parked(state, &mut effects),
+            Event::DestroyParked(token) => {
+                if token != 0 && state.retain_token == token {
+                    shutdown_parked(state, &mut effects);
+                }
+            }
+            _ => {}
+        }
         return effects;
     }
 
@@ -376,24 +429,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             effects.push(Effect::SetDark(state.dark));
             effects.push(Effect::SetSafeArea(state.safe_area));
             effects.push(Effect::SetKeyboardInset(state.keyboard_inset));
-            if !state.display_features.is_empty() {
-                effects.push(Effect::SetDisplayFeatures(state.display_features.clone()));
-            }
-            if !state.touch_controls {
-                effects.push(Effect::SetTouchControls(false));
-            }
-            if state.long_press_secs.is_some() {
-                effects.push(Effect::SetTouchLongPress(state.long_press_secs));
-            }
-            if let Some(accent) = state.accent {
-                effects.push(Effect::SetAccent(accent));
-            }
-            if state.reduced_transparency {
-                effects.push(Effect::SetReducedTransparency(true));
-            }
-            if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() {
-                effects.push(Effect::SetTextScale(state.text_scale));
-            }
+            if !state.display_features.is_empty() { effects.push(Effect::SetDisplayFeatures(state.display_features.clone())); }
+            if !state.touch_controls { effects.push(Effect::SetTouchControls(false)); }
+            if state.long_press_secs.is_some() { effects.push(Effect::SetTouchLongPress(state.long_press_secs)); }
+            if let Some(accent) = state.accent { effects.push(Effect::SetAccent(accent)); }
+            if state.reduced_transparency { effects.push(Effect::SetReducedTransparency(true)); }
+            if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() { effects.push(Effect::SetTextScale(state.text_scale)); }
+            if let Some(langs) = &state.languages { effects.push(Effect::SetLanguages(langs.clone())); }
             request_frame(state, &mut effects);
         }
         Event::SurfaceChanged {
@@ -598,6 +640,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 request_frame(state, &mut effects);
             }
         }
+        Event::LanguagesChanged(raw) => {
+            let langs = crate::platform::languages::normalize(raw);
+            if state.languages.as_ref() != Some(&langs) {
+                state.languages = Some(langs.clone());
+                effects.push(Effect::SetLanguages(langs));
+                request_frame(state, &mut effects);
+            }
+        }
         Event::BackPressed => {
             effects.push(Effect::DispatchBack);
         }
@@ -660,10 +710,27 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             });
             request_frame(state, &mut effects);
         }
+        Event::DetachForConfigChange => {
+            pause_activity(state, &mut effects);
+            if state.started {
+                state.started = false;
+                effects.push(Effect::SetVisible(false));
+            }
+            if let Surface::Attached { frame_scheduled, .. } = state.surface {
+                if frame_scheduled {
+                    effects.push(Effect::CancelFrame);
+                }
+                state.surface = Surface::Detached;
+                effects.push(Effect::DetachSurface);
+            }
+            state.detached = true;
+            if state.retain_token == 0 { state.retain_token = next_retain_token(); }
+            state.pending_wake = true;
+            effects.push(Effect::DetachHost);
+        }
+        Event::ReattachActivity | Event::DestroyParked(_) => {}
         Event::Destroy => {
-            state.destroyed = true;
-            state.started = false;
-            state.resumed = false;
+            (state.destroyed, state.detached, state.retain_token, state.started, state.resumed) = (true, false, 0, false, false);
             if state.ime_editor.take().is_some() {
                 effects.push(Effect::SetIme {
                     editor: None,
@@ -709,6 +776,10 @@ pub(crate) fn dispatch_back_escape<S: 'static>(rt: &mut crate::Runtime<S>) -> bo
     let (core, mut app) = rt.split_mut();
     dispatch_back_escape_core(core, &mut app)
 }
+
+#[cfg(test)]
+#[path = "config_change_tests.rs"]
+mod config_change_tests;
 
 #[cfg(test)]
 #[path = "text_scale_tests.rs"]

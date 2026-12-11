@@ -169,6 +169,11 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    pub(crate) fn set_languages(&mut self, languages: Vec<String>) {
+        self.env.languages = Some(std::rc::Rc::from(languages));
+        self.sync_top_env();
+    }
+
     pub(crate) fn set_host_visible(&mut self, visible: bool) {
         if self.host_visible == visible {
             return;
@@ -253,7 +258,7 @@ impl PageStack {
         self.top_page_mut().is_some_and(|p| p.key_up(mapped, env, &wake))
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn finish_composition(&mut self) {
         if let Some(top) = self.top_page_mut() {
             top.finish_composition();

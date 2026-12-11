@@ -179,7 +179,7 @@ impl window_requests::HostState {
 
     /// Updates OS-derived languages without marking an explicit override, comparing against the
     /// effective list (including the lazy platform cache) so unchanged lists keep the runtime idle.
-    #[cfg(any(test, target_os = "windows"))]
+    #[cfg(any(test, target_os = "windows", target_os = "android"))]
     pub(super) fn set_os_languages(&mut self, languages: Vec<String>) -> bool {
         if self.system_languages_override { return false; }
         let normalized = crate::platform::languages::normalize(languages);
@@ -490,7 +490,7 @@ impl RuntimeCore {
         self.sync_os_languages_with(crate::platform::languages::system_languages)
     }
 
-    #[cfg(any(test, target_os = "windows"))]
+    #[cfg(any(test, target_os = "windows", target_os = "android"))]
     pub(crate) fn sync_os_languages_with(&mut self, read: impl FnOnce() -> Vec<String>) -> bool {
         if self.host.system_languages_override { return false; }
         let changed = self.host.set_os_languages(read());
