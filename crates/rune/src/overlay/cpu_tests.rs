@@ -537,7 +537,7 @@ fn overlay_surface_attach_and_detach_sync_render_tier() {
         ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12)
     };
     apply_attached_gpu_renderer(overlay.rt.core_mut(), &hw_info);
-    assert_eq!(overlay.rt.renderer_kind(), RendererKind::Gpu);
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Gpu);
     assert_eq!(overlay.rt.render_tier(), Some(RenderTier::HardwareGpu));
 
     // Hiding a `release_gpu_when_hidden` overlay parks/detaches its surface and clears render_tier.
@@ -551,14 +551,14 @@ fn overlay_surface_attach_and_detach_sync_render_tier() {
         ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12)
     };
     apply_attached_gpu_renderer(overlay.rt.core_mut(), &sw_info);
-    assert_eq!(overlay.rt.renderer_kind(), RendererKind::Gpu);
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Gpu);
     assert_eq!(overlay.rt.render_tier(), Some(RenderTier::SoftwareGpu));
     overlay.surface_refused("device lost".into());
     assert_eq!(overlay.rt.render_tier(), None);
 
     // Windows CPU layered overlay attachment sets both RendererKind::Cpu and RenderTier::SoftwareCpu.
     apply_attached_cpu_renderer(overlay.rt.core_mut());
-    assert_eq!(overlay.rt.renderer_kind(), RendererKind::Cpu);
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Cpu);
     assert_eq!(overlay.rt.render_tier(), Some(RenderTier::SoftwareCpu));
     overlay.layer_output_gone();
     assert_eq!(overlay.rt.render_tier(), None);
