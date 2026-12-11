@@ -60,6 +60,15 @@ fn fallback_is_alive(
     backend_alive && (holds_selection || !wayland_window_device_ready)
 }
 
+/// Releases `arboard` selection ownership only after `Backend::clear` succeeds so a failed wipe
+/// never lets the worker drop an active fallback selection owner prematurely.
+#[cfg(any(x11, test))]
+fn clear_arboard_ownership(owns_selection: &mut bool, clear_result: &Result<(), String>) {
+    if clear_result.is_ok() {
+        *owns_selection = false;
+    }
+}
+
 /// Resolves a Wayland primary-selection read, falling back to an on-demand X11 `PRIMARY` read
 /// only when `DataControlBoard` is backed by a window's `wl_data_device` (GNOME, which cannot
 /// read `PRIMARY` over `wl_data_device`) and returned `None`.
@@ -118,10 +127,23 @@ impl LinuxBoard {
             SelectedBackend::X11(never) | SelectedBackend::Arboard(never) => match never {},
         }
     }
+
+    /// Upgrades an XWayland (`X11` or `Arboard`) fallback straight to GNOME's native
+    /// `wl_data_device` when a new write is about to replace the selection anyway.
+    #[cfg(x11)]
+    fn upgrade_to_window_device(&mut self) {
+        if matches!(self, Self::X11(_) | Self::Arboard { .. })
+            && let Some(wl) = DataControlBoard::window_device()
+        {
+            *self = Self::Wayland(wl);
+        }
+    }
 }
 
 impl Backend for LinuxBoard {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
+        #[cfg(x11)]
+        self.upgrade_to_window_device();
         match self {
             Self::Wayland(b) => b.write(copy),
             #[cfg(x11)]
@@ -137,6 +159,8 @@ impl Backend for LinuxBoard {
         }
     }
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
+        #[cfg(x11)]
+        self.upgrade_to_window_device();
         match self {
             Self::Wayland(b) => b.write_offer(offer, secret),
             #[cfg(x11)]
@@ -235,8 +259,9 @@ impl Backend for LinuxBoard {
             Self::X11(b) => b.clear(),
             #[cfg(x11)]
             Self::Arboard { board, owns_selection } => {
-                *owns_selection = false;
-                Backend::clear(board)
+                let res = Backend::clear(board);
+                clear_arboard_ownership(owns_selection, &res);
+                res
             }
         }
     }
@@ -247,6 +272,16 @@ impl Backend for LinuxBoard {
             Self::X11(b) => b.handles_own_lost_notice(),
             #[cfg(x11)]
             Self::Arboard { board, .. } => board.handles_own_lost_notice(),
+        }
+    }
+    fn prepare_for_overwrite(&mut self) {
+        #[cfg(x11)]
+        self.upgrade_to_window_device();
+    }
+    fn note_external_write(&mut self) {
+        #[cfg(x11)]
+        if let Self::Arboard { owns_selection, .. } = self {
+            *owns_selection = false;
         }
     }
     fn holds_selection(&self) -> bool {
@@ -291,9 +326,15 @@ mod tests {
 
     use zeroize::Zeroizing;
 
-    use super::{SelectedBackend, fallback_is_alive, read_wayland_primary, select_backend};
+    use super::{
+        SelectedBackend, clear_arboard_ownership, fallback_is_alive, read_wayland_primary,
+        select_backend,
+    };
     use crate::clipboard::native::WorkerSlot;
-    use crate::clipboard::{Backend, ClipboardOffer, ClipboardWrite, Purpose, Reply, Request};
+    use crate::clipboard::{
+        Backend, ClipboardContent, ClipboardOffer, ClipboardWrite, Purpose, Reply, Request,
+        SecretState,
+    };
 
     #[test]
     fn select_backend_prefers_data_control_then_window_device_then_x11_then_arboard() {
@@ -439,6 +480,7 @@ mod tests {
         window_device_ready: Arc<AtomicBool>,
         x11_holds_selection: Arc<AtomicBool>,
         arboard_owns_selection: bool,
+        arboard_clear_fails: Arc<AtomicBool>,
         fallback_dropped: Arc<AtomicBool>,
         x11_primary_text: Option<&'static str>,
     }
@@ -453,12 +495,18 @@ mod tests {
 
     impl Backend for MockLinuxBoard {
         fn write(&mut self, _: &ClipboardWrite) -> Result<(), String> {
+            self.prepare_for_overwrite();
             if matches!(self.kind, SelectedBackend::Arboard(_)) {
                 self.arboard_owns_selection = true;
             }
             Ok(())
         }
-        fn write_offer(&mut self, _: &ClipboardOffer, _: bool) -> Result<(), String> {
+        fn write_offer(&mut self, offer: &ClipboardOffer, _: bool) -> Result<(), String> {
+            self.prepare_for_overwrite();
+            if matches!(self.kind, SelectedBackend::WindowDevice(_)) {
+                // Firing the offer's lost notice proves Core kept it attached after upgrade.
+                offer.fire_lost();
+            }
             if matches!(self.kind, SelectedBackend::Arboard(_)) {
                 self.arboard_owns_selection = true;
             }
@@ -501,10 +549,40 @@ mod tests {
         }
         fn revision(&self) -> Option<u64> { None }
         fn clear(&mut self) -> Result<(), String> {
+            match self.kind {
+                SelectedBackend::Arboard(_) => {
+                    let res = if self.arboard_clear_fails.load(Ordering::Acquire) {
+                        Err("arboard clear failed".to_owned())
+                    } else {
+                        Ok(())
+                    };
+                    clear_arboard_ownership(&mut self.arboard_owns_selection, &res);
+                    res
+                }
+                _ => Ok(()),
+            }
+        }
+        fn handles_own_lost_notice(&self) -> bool {
+            matches!(
+                self.kind,
+                SelectedBackend::DataControl(_)
+                    | SelectedBackend::WindowDevice(_)
+                    | SelectedBackend::X11(_)
+            )
+        }
+        fn prepare_for_overwrite(&mut self) {
+            if matches!(self.kind, SelectedBackend::X11(_) | SelectedBackend::Arboard(_))
+                && self.window_device_ready.load(Ordering::Acquire)
+            {
+                self.fallback_dropped.store(true, Ordering::Release);
+                self.arboard_owns_selection = false;
+                self.kind = SelectedBackend::WindowDevice("wayland-window-device");
+            }
+        }
+        fn note_external_write(&mut self) {
             if matches!(self.kind, SelectedBackend::Arboard(_)) {
                 self.arboard_owns_selection = false;
             }
-            Ok(())
         }
         fn holds_selection(&self) -> bool {
             match self.kind {
@@ -577,6 +655,7 @@ mod tests {
                 window_device_ready: Arc::clone(&ready_open),
                 x11_holds_selection: Arc::clone(&holds_open),
                 arboard_owns_selection: false,
+                arboard_clear_fails: Arc::new(AtomicBool::new(false)),
                 fallback_dropped: Arc::clone(&dropped_open),
                 x11_primary_text: Some("xwayland-primary"),
             })
@@ -633,6 +712,7 @@ mod tests {
                 window_device_ready: Arc::clone(&ready_open),
                 x11_holds_selection: Arc::clone(&holds_open),
                 arboard_owns_selection: false,
+                arboard_clear_fails: Arc::new(AtomicBool::new(false)),
                 fallback_dropped: Arc::clone(&dropped_open),
                 x11_primary_text: None,
             })
@@ -682,6 +762,7 @@ mod tests {
                 window_device_ready: Arc::clone(&ready_open),
                 x11_holds_selection: Arc::clone(&holds_open),
                 arboard_owns_selection: false,
+                arboard_clear_fails: Arc::new(AtomicBool::new(false)),
                 fallback_dropped: Arc::clone(&dropped_open),
                 x11_primary_text: None,
             })
@@ -702,6 +783,165 @@ mod tests {
 
         // Clearing releases Arboard ownership, letting the worker retire Arboard and upgrade.
         secret.clear_now();
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert!(arboard_dropped.load(Ordering::Acquire));
+
+        slot.shutdown();
+    }
+
+    #[test]
+    fn clear_arboard_ownership_resets_only_after_clear_succeeds() {
+        let mut owns_selection = true;
+        clear_arboard_ownership(&mut owns_selection, &Err("clear failed".to_owned()));
+        assert!(owns_selection);
+
+        clear_arboard_ownership(&mut owns_selection, &Ok(()));
+        assert!(!owns_selection);
+    }
+
+    #[test]
+    fn worker_keeps_arboard_when_clear_fails_and_upgrades_on_overwrite() {
+        let window_device_ready = Arc::new(AtomicBool::new(false));
+        let x11_holds_selection = Arc::new(AtomicBool::new(false));
+        let arboard_clear_fails = Arc::new(AtomicBool::new(true));
+        let arboard_dropped = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let ready_open = Arc::clone(&window_device_ready);
+        let holds_open = Arc::clone(&x11_holds_selection);
+        let clear_fails_open = Arc::clone(&arboard_clear_fails);
+        let dropped_open = Arc::clone(&arboard_dropped);
+        let opens_cb = Arc::clone(&opens);
+        let slot = WorkerSlot::new(move || {
+            opens_cb.fetch_add(1, Ordering::SeqCst);
+            let ready = ready_open.load(Ordering::Acquire);
+            let kind = select_backend(
+                || None,
+                || ready.then_some("wayland-window-device"),
+                || None,
+                || Some("arboard-fallback"),
+            )?;
+            Some(MockLinuxBoard {
+                kind,
+                window_device_ready: Arc::clone(&ready_open),
+                x11_holds_selection: Arc::clone(&holds_open),
+                arboard_owns_selection: false,
+                arboard_clear_fails: Arc::clone(&clear_fails_open),
+                fallback_dropped: Arc::clone(&dropped_open),
+                x11_primary_text: None,
+            })
+        });
+
+        let (write, secret) =
+            ClipboardWrite::secret("arboard-fallback".to_owned(), Duration::from_secs(60));
+        slot.send_write(write, None, None);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("arboard-fallback"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Window device becomes ready, then clear fails: Arboard must keep ownership.
+        window_device_ready.store(true, Ordering::Release);
+        secret.clear_now();
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("arboard-fallback"));
+        assert!(matches!(secret.state(), SecretState::Failed(_)));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(!arboard_dropped.load(Ordering::Acquire));
+
+        // A new write overwrites the selection anyway, upgrading straight to window_device
+        // before Core checks handles_own_lost_notice().
+        let lost_fired = Arc::new(AtomicBool::new(false));
+        let lost_cb = Arc::clone(&lost_fired);
+        let offer = ClipboardOffer::new().text("replacement").on_lost(move || {
+            lost_cb.store(true, Ordering::Release);
+        });
+        let (reply, rx) = mpsc::channel();
+        assert!(slot.send_write_direct(offer, reply));
+        rx.recv_timeout(Duration::from_secs(2)).expect("write reply").expect("write ok");
+        assert!(arboard_dropped.load(Ordering::Acquire));
+        assert!(lost_fired.load(Ordering::Acquire));
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
+
+        slot.shutdown();
+    }
+
+    #[test]
+    fn worker_upgrades_active_arboard_on_regular_write_and_supersede() {
+        // 1. Overwriting an active Arboard selection with a regular write upgrades immediately.
+        let window_device_ready = Arc::new(AtomicBool::new(false));
+        let x11_holds_selection = Arc::new(AtomicBool::new(false));
+        let arboard_dropped = Arc::new(AtomicBool::new(false));
+        let ready_open = Arc::clone(&window_device_ready);
+        let holds_open = Arc::clone(&x11_holds_selection);
+        let dropped_open = Arc::clone(&arboard_dropped);
+        let slot = WorkerSlot::new(move || {
+            let ready = ready_open.load(Ordering::Acquire);
+            let kind = select_backend(
+                || None,
+                || ready.then_some("wayland-window-device"),
+                || None,
+                || Some("arboard-fallback"),
+            )?;
+            Some(MockLinuxBoard {
+                kind,
+                window_device_ready: Arc::clone(&ready_open),
+                x11_holds_selection: Arc::clone(&holds_open),
+                arboard_owns_selection: false,
+                arboard_clear_fails: Arc::new(AtomicBool::new(false)),
+                fallback_dropped: Arc::clone(&dropped_open),
+                x11_primary_text: None,
+            })
+        });
+
+        slot.send_write(ClipboardWrite::new(ClipboardContent::from("first")), None, None);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("arboard-fallback"));
+
+        window_device_ready.store(true, Ordering::Release);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("arboard-fallback"));
+        assert!(!arboard_dropped.load(Ordering::Acquire));
+
+        slot.send_write(ClipboardWrite::new(ClipboardContent::from("second")), None, None);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
+        assert!(arboard_dropped.load(Ordering::Acquire));
+        slot.shutdown();
+
+        // 2. An external focused Wayland write (SupersedeWrite) releases Arboard ownership so
+        //    the next request retires Arboard and upgrades.
+        let window_device_ready = Arc::new(AtomicBool::new(false));
+        let x11_holds_selection = Arc::new(AtomicBool::new(false));
+        let arboard_dropped = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let ready_open = Arc::clone(&window_device_ready);
+        let holds_open = Arc::clone(&x11_holds_selection);
+        let dropped_open = Arc::clone(&arboard_dropped);
+        let opens_cb = Arc::clone(&opens);
+        let slot = WorkerSlot::new(move || {
+            opens_cb.fetch_add(1, Ordering::SeqCst);
+            let ready = ready_open.load(Ordering::Acquire);
+            let kind = select_backend(
+                || None,
+                || ready.then_some("wayland-window-device"),
+                || None,
+                || Some("arboard-fallback"),
+            )?;
+            Some(MockLinuxBoard {
+                kind,
+                window_device_ready: Arc::clone(&ready_open),
+                x11_holds_selection: Arc::clone(&holds_open),
+                arboard_owns_selection: false,
+                arboard_clear_fails: Arc::new(AtomicBool::new(false)),
+                fallback_dropped: Arc::clone(&dropped_open),
+                x11_primary_text: None,
+            })
+        });
+
+        slot.send_write(ClipboardWrite::new(ClipboardContent::from("early")), None, None);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("arboard-fallback"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        window_device_ready.store(true, Ordering::Release);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("arboard-fallback"));
+        assert!(!arboard_dropped.load(Ordering::Acquire));
+
+        slot.note_external_write();
         assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
         assert_eq!(opens.load(Ordering::SeqCst), 2);
         assert!(arboard_dropped.load(Ordering::Acquire));

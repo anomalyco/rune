@@ -182,6 +182,7 @@ impl Core {
             Request::Write(copy, notify) => self.write(cb, copy, notify, &RealTime),
             #[cfg(not(target_arch = "wasm32"))]
             Request::WriteDirect { mut offer, reply } => {
+                cb.prepare_for_overwrite();
                 let notice = (!cb.handles_own_lost_notice()).then(|| offer.take_lost_notice()).flatten();
                 self.fire_active_lost();
                 match cb.write_offer(&offer, false) {
@@ -235,6 +236,7 @@ impl Core {
             Request::Wake => {},
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
             Request::SupersedeWrite => {
+                cb.note_external_write();
                 self.fire_active_lost();
                 self.apply(cb, HoldEvent::Lost);
                 self.own_pills = None;
@@ -289,6 +291,7 @@ impl Core {
             if let Some(r) = copy_reply { r.send(Err(CopyImageError::Superseded)); }
             return; // `Unwritten` settles it as cleared.
         }
+        cb.prepare_for_overwrite();
         let managed_lost = (!cb.handles_own_lost_notice())
             .then(|| copy.offer.as_mut().and_then(ClipboardOffer::take_lost_notice))
             .flatten();
