@@ -6,8 +6,9 @@ use crate::render::{LayerTransform, invert_affine_2x3, invert_homography_3x3};
 
 use super::{local_affine_2x3, resolve_affine_turn};
 
-/// Cosine threshold at or below which 3D-rotated faces are culled as edge-on (`±90°`) or
-/// back-facing (`n'_z <= 1e-6`).
+/// Normalized orientation threshold at or below which composed 3D faces are culled as edge-on
+/// (`±90°`) or back-facing (`det(H) <= 1e-6 * scale`, reducing to `n'_z <= 1e-6` for pure 3D
+/// rotations about the origin).
 const BACKFACE_COS_EPS: f64 = 1e-6;
 
 /// Minimum positive homogeneous `w` accepted as strictly in front of the camera plane.
@@ -124,10 +125,35 @@ fn compose_3d_rotations(
             r = mul_mat4(r, m3);
         }
     }
-    if !r[2][2].is_finite() || r[2][2] <= BACKFACE_COS_EPS {
-        return None;
-    }
     Some((r, !has_3d))
+}
+
+/// True when the composed 3D + perspective projection of the `z = 0` plane is edge-on, back-facing,
+/// singular, or non-finite.
+///
+/// The projected 2D homography of `(u, v, 0, 1)^T` is `H = [[m00, m01, m03], [m10, m11, m13],
+/// [m30, m31, m33]]`. At every in-front-of-camera point (`w > 0`), the screen-space Jacobian
+/// satisfies `det(J(u, v)) = det(H) / w^3`, so `det(H) > 0` iff the front face points toward the
+/// viewer. For pure 3D rotations about the origin (`p_0 = 0`, `m33 = 1`), `det(H) == m[2][2]` and
+/// `scale == 1.0`, matching `r[2][2] <= BACKFACE_COS_EPS`. Both `det` and `scale` are invariant to
+/// `k_scale` (HiDPI) and in-plane `rotate_z`.
+#[inline]
+fn is_backface_or_edge_on(m: &Mat4) -> bool {
+    let [m00, m01, _, m03] = m[0];
+    let [m10, m11, _, m13] = m[1];
+    let [m20, m21, _, _] = m[2];
+    let [m30, m31, _, m33] = m[3];
+
+    let det = m00 * (m11 * m33 - m13 * m31)
+        - m01 * (m10 * m33 - m13 * m30)
+        + m03 * (m10 * m31 - m11 * m30);
+
+    let ex = (m00 * m00 + m10 * m10 + m20 * m20).sqrt();
+    let ey = (m01 * m01 + m11 * m11 + m21 * m21).sqrt();
+    let w_norm = m33.abs().max((m03.hypot(m13) * m30.hypot(m31)).sqrt());
+    let scale = ex * ey * w_norm;
+
+    !det.is_finite() || !scale.is_finite() || det <= BACKFACE_COS_EPS * scale
 }
 
 /// Composes `perspective * rotate_z * rotate_y * rotate_x * rotate_3d * matrix4x4 * affine` in
@@ -165,16 +191,9 @@ fn build_local_homography_4x4(
         m = mul_mat4(m, m4);
     }
 
-    let (a00, a01, a10, a11, tx, ty) = local_affine_2x3(vis.layer_affine(), k_scale);
-    if a00 != 1.0 || a01 != 0.0 || a10 != 0.0 || a11 != 1.0 || tx != 0.0 || ty != 0.0 {
-        m = mul_mat4(m, [
-            [a00, a01, 0.0, tx],
-            [a10, a11, 0.0, ty],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ]);
-    }
-
+    // Apply perspective before local 2D affine (`P * (M * A) == (P * M) * A`) so backface culling
+    // evaluates the full composed 3D + `transform_4x4` + perspective orientation without falsely
+    // culling 2D mirroring (`scale_xy(-1, 1)`).
     let apply_perspective = !m_has_perspective || vis.perspective != 0.0 || !rot_3d_is_id;
     if apply_perspective {
         let d_px = f64::from(vis.perspective_pt()) * k_scale;
@@ -190,6 +209,20 @@ fn build_local_homography_4x4(
         }
     }
 
+    if is_backface_or_edge_on(&m) {
+        return None;
+    }
+
+    let (a00, a01, a10, a11, tx, ty) = local_affine_2x3(vis.layer_affine(), k_scale);
+    if a00 != 1.0 || a01 != 0.0 || a10 != 0.0 || a11 != 1.0 || tx != 0.0 || ty != 0.0 {
+        m = mul_mat4(m, [
+            [a00, a01, 0.0, tx],
+            [a10, a11, 0.0, ty],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+    }
+
     let l = [
         m[0][0], m[0][1], m[0][3],
         m[1][0], m[1][1], m[1][3],
@@ -198,8 +231,8 @@ fn build_local_homography_4x4(
     l.iter().all(|v| v.is_finite()).then_some((l, false))
 }
 
-/// True when active 3D rotations turn the element edge-on/back-facing (`n'_z <= 1e-6`) or when
-/// its composed 3D/4×4 projection onto `z = 0` is singular or behind the camera.
+/// True when the composed 3D/4×4 projection onto `z = 0` is edge-on, back-facing, singular, or
+/// behind the camera.
 #[inline]
 pub(in crate::runtime) fn is_3d_culled_or_singular(rotate_x: f32, rotate_y: f32, vis: &Visual) -> bool {
     if rotate_x == 0.0 && rotate_y == 0.0 && !vis.has_transform_3d() {

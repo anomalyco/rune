@@ -6,10 +6,10 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::el::Visual;
-use crate::render::{Instance, KIND_LAYER, LAYER_PERSPECTIVE_PARAM, LayerTransform};
+use crate::render::{Instance, KIND_LAYER, KIND_RECT, LAYER_PERSPECTIVE_PARAM, LayerTransform};
 use crate::runtime::Node;
 use crate::runtime::commit::memo_reuse::same_visual;
-use crate::{Color, Curve, Cx, Easing, El, Env, Live, Runtime, Spring, Tx, el, row};
+use crate::{Color, Curve, Cx, Easing, El, Env, Live, Runtime, Spring, Tx, el, row, text};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
@@ -505,6 +505,87 @@ fn transform_4x4_projection_equivalence_composition_hidpi_and_degenerate_failsaf
     let ok_idx = rt_nan.core().tree.selects_index("ok").unwrap();
     assert!(rt_nan.instances.iter().all(|q| q.params[1] != KIND_LAYER), "NaN 4x4 resets to identity with zero layers");
     assert_eq!(rt_nan.core().top_hit(100.0, 90.0), Some(ok_idx));
+}
+
+#[test]
+fn transform_4x4_backface_culling_applies_after_full_matrix_composition() {
+    // 1. Raw 180° X rotation (and edge-on 90° X / pre-projected 180° Y) in transform_4x4 must be
+    // backface-culled: no painted rect/layer, empty bounds, no pointer hits, and hidden text.
+    let culled_matrices = [
+        col_major_rotate_x(PI),
+        col_major_rotate_x(FRAC_PI_2),
+        col_major_perspective_rotate_y(PI, 800.0),
+    ];
+    for (idx, mat) in culled_matrices.into_iter().enumerate() {
+        let mut rt = Runtime::new(
+            mat,
+            |&m, _: &mut Cx<[f32; 16]>| {
+                el().size(300.0, 200.0).child(
+                    el().key("card")
+                        .absolute(50.0, 50.0)
+                        .size(120.0, 80.0)
+                        .fill(RED)
+                        .transform_4x4(m)
+                        .hit()
+                        .child(text("back").key("label").selectable(true)),
+                )
+            },
+            (300.0, 200.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.instances.iter().all(|q| !q.is_perspective_layer() && q.params[1] != KIND_RECT),
+            "case {idx}: back-facing/edge-on transform_4x4 must not paint or emit a layer",
+        );
+        let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
+        assert_eq!((info.rect[2], info.rect[3]), (0.0, 0.0), "case {idx}: culled rect must be empty: {:?}", info.rect);
+        assert_eq!(rt.core().top_hit(110.0, 90.0), None, "case {idx}: culled transform_4x4 must not take hits");
+        let lbl = rt.core().tree.selects_index("card/label").unwrap();
+        assert!(rt.core().is_text_hidden(lbl), "case {idx}: culled transform_4x4 text must stay hidden");
+    }
+
+    // 2. Two cancelling 180° X rotations (rotate_x(PI) + 180° X transform_4x4) compose back to a
+    // front-facing orientation and must paint, remain visible, and take hits cleanly.
+    for (idx, mat) in [col_major_rotate_x(PI), col_major_rotate_x(-PI)].into_iter().enumerate() {
+        let mut rt = Runtime::new(
+            mat,
+            |&m, _: &mut Cx<[f32; 16]>| {
+                el().size(300.0, 200.0).child(
+                    el().key("card")
+                        .absolute(50.0, 50.0)
+                        .size(120.0, 80.0)
+                        .fill(RED)
+                        .rotate_x(PI)
+                        .transform_4x4(m)
+                        .hit()
+                        .child(text("front").key("label").selectable(true)),
+                )
+            },
+            (300.0, 200.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.instances.iter().any(|q| q.params[1] == KIND_RECT),
+            "cancel {idx}: two cancelling 180° X rotations must paint",
+        );
+        let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
+        assert!(
+            approx(info.rect[0], 50.0, 0.05)
+                && approx(info.rect[1], 50.0, 0.05)
+                && approx(info.rect[2], 120.0, 0.05)
+                && approx(info.rect[3], 80.0, 0.05),
+            "cancel {idx}: upright rect expected, got {:?}",
+            info.rect,
+        );
+        let card = rt.core().tree.selects_index("card").unwrap();
+        assert_eq!(rt.core().top_hit(110.0, 90.0), Some(card), "cancel {idx}: front-facing card must hit");
+        let [lx, ly] = rt.core().to_local(card, 110.0, 90.0);
+        assert!(approx(lx, 60.0, 1e-2) && approx(ly, 40.0, 1e-2), "cancel {idx}: to_local ({lx}, {ly})");
+        let lbl = rt.core().tree.selects_index("card/label").unwrap();
+        assert!(!rt.core().is_text_hidden(lbl), "cancel {idx}: front-facing text must not be hidden");
+    }
 }
 
 #[test]
