@@ -409,15 +409,14 @@ fn reference_push_highlight_boxes(
     blank: Option<[f32; 3]>,
     out: &mut Vec<PaintedDeco>,
 ) {
-    let mut last: Option<(usize, usize)> = None;
+    let mut last: Option<(usize, usize, f32)> = None;
     for (bb, line_idx) in boxes {
         let w = (bb.x1 - bb.x0) as f32;
-        if w <= 0.0 {
-            continue;
-        }
+        if w <= 0.0 { continue; }
         let x0 = origin[0] + bb.x0 as f32;
         let (mut top, mut bot) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
-        if let Some(l) = layout.get(line_idx) {
+        let line = layout.get(line_idx);
+        if let Some(l) = line.as_ref() {
             let base = origin[1] + l.metrics().baseline;
             let (mut asc, mut desc) = (0.0f32, 0.0f32);
             for run in l.runs() {
@@ -428,31 +427,27 @@ fn reference_push_highlight_boxes(
                 }
             }
             if asc > 0.0 || desc > 0.0 {
-                top = (base - asc - vpad).round();
-                bot = (base + desc + vpad).round();
+                (top, bot) = ((base - asc - vpad).round(), (base + desc + vpad).round());
             } else if let Some(b) = blank {
                 let bbase = origin[1] + b[0];
-                top = (bbase - b[1] - vpad).round();
-                bot = (bbase + b[2] + vpad).round();
+                (top, bot) = ((bbase - b[1] - vpad).round(), (bbase + b[2] + vpad).round());
             }
         } else if let Some(b) = blank {
             let bbase = origin[1] + b[0];
-            top = (bbase - b[1] - vpad).round();
-            bot = (bbase + b[2] + vpad).round();
+            (top, bot) = ((bbase - b[1] - vpad).round(), (bbase + b[2] + vpad).round());
         }
-        let rect = [x0 - pad, top, w + 2.0 * pad, (bot - top).max(0.0)];
-        let merge = last.filter(|&(li, _)| li == line_idx).is_some_and(|(_, idx)| {
+        let (pad_l, pad_r) = match line.as_ref() {
+            Some(l) if pad > 0.0 => super::highlight::wrapped_edge_pads(l, range.start, range.end, layout.is_rtl(), pad),
+            _ => (pad, pad),
+        };
+        let rect = [x0 - pad_l, top, w + pad_l + pad_r, (bot - top).max(0.0)];
+        if let Some((_, idx, _)) = last.filter(|&(li, _, prev_x1)| li == line_idx && (prev_x1 - x0).abs() < 1.0) {
             let (d, _) = out[idx].paint();
-            (d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.0
-        });
-        if merge {
-            let (d, _) = out[last.unwrap().1].paint();
-            if rect[3] > d.rect[3] {
-                (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
-            }
+            if rect[3] > d.rect[3] { (d.rect[1], d.rect[3]) = (rect[1], rect[3]); }
             d.rect[2] = rect[0] + rect[2] - d.rect[0];
+            last = Some((line_idx, idx, x0 + w));
         } else {
-            last = Some((line_idx, out.len()));
+            last = Some((line_idx, out.len(), x0 + w));
             out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte));
         }
     }

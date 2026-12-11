@@ -167,9 +167,9 @@ impl TextSystem {
         let layout_spans: Vec<&Span> = super::span::layout_spans(spans).collect();
         let mut ring_lookup = RingLookup::new(rings);
         let radius = radius * scale;
-        let mut last_bg: Option<(usize, f32)> = None;
         for li in lines.start..lines.end.min(layout.len()) {
             let Some(line) = layout.get(li) else { continue };
+            let mut last_bg: Option<(usize, f32, f32)> = None;
             let mut line_end = None;
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
@@ -184,6 +184,11 @@ impl TextSystem {
                 if let Some(bg) = s.bg {
                     let ring = ring_lookup.get(ink, s.start, s.end, scale);
                     let pad = s.bg_pad * scale;
+                    let (pad_l, pad_r) = if pad > 0.0 {
+                        highlight::wrapped_edge_pads(&line, s.start as usize, s.end as usize, layout.is_rtl(), pad)
+                    } else {
+                        (pad, pad)
+                    };
                     // Inline code's box is its font's content area, as a browser paints an inline
                     // element's background: ascent over the baseline and descent under it, each
                     // rounded to device px. Other spans balance on the cap height. Whole device pixels.
@@ -195,21 +200,21 @@ impl TextSystem {
                     } else {
                         ((base - cap * 1.35).round(), (base + cap * 0.55).round())
                     };
-                    let (l, r) = ((x0 - pad).round(), (x0 + w + pad).round());
+                    let (l, r) = ((x0 - pad_l).round(), (x0 + w + pad_r).round());
                     let rect = [l, top, r - l, bot - top];
                     // Touching runs with the same background, ring and baseline on one line (a span
                     // split by style, or inline code and its padding spaces in the body font) share
                     // one rect, as tall as its widest run, so a thin run in another font doesn't
                     // poke out as a sliver.
                     let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                    let merge_idx = last_bg.and_then(|(i, last_base)| {
+                    let merge_idx = last_bg.and_then(|(i, last_base, prev_x1)| {
                         let (d, old_ring) = out[i].paint();
                         ((last_base - run_base).abs() < 0.5
                             && d.color == bg && old_ring == ring
                             && (d.radius - radius).abs() < 1e-3
                             && d.rect[1] < bot
                             && top < d.rect[1] + d.rect[3]
-                            && (d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.5)
+                            && (prev_x1 - x0).abs() < 1.5)
                             .then_some(i)
                     });
                     if let Some(prev_idx) = merge_idx {
@@ -220,8 +225,9 @@ impl TextSystem {
                         }
                         d.rect[2] = rect[0] + rect[2] - d.rect[0];
                         painted.extend_to(byte);
+                        last_bg = Some((prev_idx, run_base, x0 + w));
                     } else {
-                        last_bg = Some((out.len(), run_base));
+                        last_bg = Some((out.len(), run_base, x0 + w));
                         out.push(D::new_on_line(Deco { rect, color: bg, radius }, ring, byte, li as u32));
                     }
                 }

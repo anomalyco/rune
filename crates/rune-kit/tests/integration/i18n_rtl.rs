@@ -1,5 +1,5 @@
 use rune::render::{Kind, unpack_fade};
-use rune::{Cx, Direction, El, Env, PointerPress, Runtime, col, el};
+use rune::{Cx, Direction, El, Env, PointerPress, Runtime, col, el, text};
 use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{Button, Keybind, Kit, Menu, MenuEntry, MenuItem, TabStrip, context_menu, root};
 
@@ -147,62 +147,132 @@ fn shortcuts_read_left_to_right_in_rtl_menus_buttons_and_keybinds() {
     assert!(k0.rect[0] < k1.rect[0] && k1.rect[0] < k2.rect[0], "Keybind keycaps must stay LTR in RTL: {:?}, {:?}, {:?}", k0.rect, k1.rect, k2.rect);
 }
 
+fn glyph_clips_in<S>(rt: &Runtime<S>, rect: [f32; 4]) -> Vec<([f32; 4], [f32; 4], [f32; 4])> {
+    let [rx, ry, rw, rh] = rect;
+    let mut out: Vec<([f32; 4], [f32; 4], [f32; 4])> = rt
+        .instances
+        .iter()
+        .filter(|inst| inst.params[1] == Kind::Glyph.as_f32())
+        .filter(|inst| {
+            let cx = inst.rect[0] + inst.rect[2] * 0.5;
+            let cy = inst.rect[1] + inst.rect[3] * 0.5;
+            cx >= rx - 1.0 && cx <= rx + rw + 1.0 && cy >= ry - 1.0 && cy <= ry + rh + 1.0
+        })
+        .map(|inst| (inst.rect, inst.clip, unpack_fade(inst.fade).0))
+        .collect();
+    out.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    out
+}
+
 #[test]
-fn rtl_tab_strip_fades_latin_titles_at_right_and_arabic_titles_at_left() {
+fn tab_strip_fades_titles_at_strip_trailing_edge_and_never_clips_vertically() {
     struct S { active: String, rtl: bool }
     fn view(s: &S, _: &mut Cx<S>) -> El {
         let k = Kit::neutral(true);
+        let badge = || {
+            el().size(16.0, 16.0)
+                .radius(3.0)
+                .fill(k.c.bg_accent)
+                .center()
+                .child(text("L").font(k.ty.small_medium).color(k.c.text_base))
+        };
         let items = vec![
-            TabItem::new("latin", "README-long-latin-title-that-reaches-the-fade.md"),
-            TabItem::new("arabic", "مرحبا بالعالم في شريط التبويبات الطويل جدا"),
+            TabItem::new("latin", "README-long-latin-title-that-reaches-the-fade.md").avatar(badge()),
+            TabItem::new("arabic", "مرحبا بالعالم في شريط التبويبات الطويل جدا").avatar(badge()),
+            TabItem::new("myanmar", "ကျွန်တော်မြန်မာဘာသာစကား ព្រះរាជាណាចក្រកម្ពុជា (Myanmar)").avatar(badge()),
         ];
         let strip = TabStrip::new("tabs", TabOrientation::Horizontal)
             .tabs(items)
-            .viewport_width(Some(360.0))
+            .viewport_width(Some(420.0))
             .active(Some(s.active.as_str()))
             .on_close(|_: &mut S, _, _| {})
             .build(&k);
-        let root = col().w(360.0).h(40.0).child(strip);
+        let root = col().w(420.0).h(40.0).child(strip);
         if s.rtl { root.dir(Direction::Rtl) } else { root }
     }
 
     for rtl in [false, true] {
-        // Active Latin tab: fades at physical RIGHT edge (widths[2] < 0), NEVER left (widths[0] == 0).
-        let mut rt = Runtime::new(S { active: "latin".into(), rtl }, view, (360.0, 40.0), Env::new(true, 1.0));
-        settle(&mut rt);
-        let label = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("README-long-latin-title-that-reaches-the-fade.md")).unwrap();
-        let gs = glyphs_in(&rt, label.rect);
-        assert!(!gs.is_empty(), "Latin title should emit glyphs (rtl={rtl})");
-        let fade = gs[0].1;
-        assert_eq!(fade[0], 0.0, "Latin title must NOT fade on left edge (rtl={rtl}): {fade:?}");
-        assert!(fade[2] < -1.0, "Latin title must fade linearly on right edge (rtl={rtl}): {fade:?}");
-
-        // Active Arabic tab: fades at physical LEFT edge (widths[0] < 0), NEVER right (widths[2] == 0).
-        let mut rt = Runtime::new(S { active: "arabic".into(), rtl }, view, (360.0, 40.0), Env::new(true, 1.0));
-        settle(&mut rt);
-        let label = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("مرحبا بالعالم في شريط التبويبات الطويل جدا")).unwrap();
-        let gs = glyphs_in(&rt, label.rect);
-        assert!(!gs.is_empty(), "Arabic title should emit glyphs (rtl={rtl})");
-        let fade = gs[0].1;
-        assert!(fade[0] < -1.0, "Arabic title must fade linearly on left edge (rtl={rtl}): {fade:?}");
-        assert_eq!(fade[2], 0.0, "Arabic title must NOT fade on right edge (rtl={rtl}): {fade:?}");
-
-        // Hovered inactive Latin tab in RTL: hovered fading row also fades on RIGHT, never left.
-        // Give the viewport room below the 40 pt strip so the automatic truncation tooltip opened
-        // at `help_delay` (0.5 s) during `settle` places beneath the tab rather than clamping over
-        // `hovered.rect` and mixing unfaded tooltip glyphs into `glyphs_in`.
-        if rtl {
-            let mut rt = Runtime::new(S { active: "arabic".into(), rtl: true }, view, (360.0, 120.0), Env::new(true, 1.0));
+        // Active Latin and Arabic tabs fade on the strip's trailing edge (physical right in LTR,
+        // physical left in RTL) so titles never fade into the leading [L] badge.
+        for active in ["latin", "arabic"] {
+            let mut rt = Runtime::new(S { active: active.into(), rtl }, view, (420.0, 40.0), Env::new(true, 1.0));
             settle(&mut rt);
+            let tag = format!("t-{active}");
+            let avatar = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("avatar") && e.path.contains(&tag)).unwrap();
+            let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("title") && e.path.contains(&tag)).unwrap();
+            let avatar_gs = glyph_clips_in(&rt, avatar.rect);
+            assert!(!avatar_gs.is_empty(), "{active} leading [L] badge should emit glyphs (rtl={rtl})");
+            assert_eq!(avatar_gs[0].2, [0.0; 4], "{active} leading [L] badge must not fade (rtl={rtl})");
+            let gs = glyph_clips_in(&rt, title.rect);
+            assert!(!gs.is_empty(), "{active} title should emit glyphs (rtl={rtl})");
+            let (_, clip, fade) = gs[0];
+            if rtl {
+                assert!(
+                    avatar.rect[0] >= title.rect[0] + title.rect[2] - 1.0,
+                    "RTL leading [L] badge sits on physical right of {active} title: avatar={:?} title={:?}",
+                    avatar.rect,
+                    title.rect
+                );
+                assert!(fade[0] < -1.0, "RTL active {active} title must fade linearly on left trailing edge: {fade:?}");
+                assert_eq!(fade[2], 0.0, "RTL active {active} title must NOT fade on right leading edge: {fade:?}");
+            } else {
+                assert!(
+                    avatar.rect[0] + avatar.rect[2] <= title.rect[0] + 1.0,
+                    "LTR leading [L] badge sits on physical left of {active} title: avatar={:?} title={:?}",
+                    avatar.rect,
+                    title.rect
+                );
+                assert_eq!(fade[0], 0.0, "LTR active {active} title must NOT fade on left leading edge: {fade:?}");
+                assert!(fade[2] < -1.0, "LTR active {active} title must fade linearly on right trailing edge: {fade:?}");
+            }
+            // X-only `clip_fade_x_linear` keeps vertical clip strictly wider than the 16 pt title row.
+            assert!(
+                clip[1] < title.rect[1] - 2.0 && clip[3] > title.rect[1] + title.rect[3] + 2.0,
+                "active {active} title must not clip vertically to its line box (rtl={rtl}): clip={clip:?} title={:?}",
+                title.rect
+            );
+        }
+
+        // Active tall-script (Myanmar/Khmer) tab keeps vertical clip unclipped past the title row.
+        let mut rt = Runtime::new(S { active: "myanmar".into(), rtl }, view, (420.0, 40.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("title") && e.path.contains("t-myanmar")).unwrap();
+        let gs = glyph_clips_in(&rt, title.rect);
+        assert!(!gs.is_empty(), "Myanmar/Khmer title should emit glyphs (rtl={rtl})");
+        for &(_, clip, _) in &gs {
+            assert!(
+                clip[1] < title.rect[1] - 2.0 && clip[3] > title.rect[1] + title.rect[3] + 2.0,
+                "Myanmar/Khmer title glyphs must not clip vertically to title box (rtl={rtl}): clip={clip:?} title={:?}",
+                title.rect
+            );
+        }
+
+        // Inactive resting and hovered Latin tab in RTL: both fade on physical LEFT (trailing edge)
+        // and hovered overlay keeps vertical clip unclipped (`ClipAxes::X`).
+        if rtl {
+            let mut rt = Runtime::new(S { active: "arabic".into(), rtl: true }, view, (420.0, 120.0), Env::new(true, 1.0));
+            settle(&mut rt);
+            let rest = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("rest") && e.path.contains("t-latin")).unwrap();
+            let rest_gs = glyph_clips_in(&rt, rest.rect);
+            assert!(!rest_gs.is_empty(), "Resting overflowing Latin title should emit glyphs");
+            let rest_fade = rest_gs[0].2;
+            assert!(rest_fade[0] > 1.0, "RTL resting overflowing Latin title must fade on left trailing edge: {rest_fade:?}");
+            assert_eq!(rest_fade[2], 0.0, "RTL resting overflowing Latin title must NOT fade on right leading edge: {rest_fade:?}");
+
             let (tx, ty) = rt.find("t-latin").unwrap();
             rt.pointer_move(tx, ty);
             settle(&mut rt);
             let hovered = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hovered") && e.path.contains("t-latin")).unwrap();
-            let gs = glyphs_in(&rt, hovered.rect);
+            let gs = glyph_clips_in(&rt, hovered.rect);
             assert!(!gs.is_empty(), "Hovered Latin title should emit glyphs");
-            let fade = gs.last().unwrap().1;
-            assert_eq!(fade[0], 0.0, "Hovered Latin title in RTL must NOT fade on left edge: {fade:?}");
-            assert!(fade[2] < -1.0, "Hovered Latin title in RTL must fade linearly on right edge: {fade:?}");
+            let (_, clip, fade) = *gs.last().unwrap();
+            assert!(fade[0] < -1.0, "Hovered Latin title in RTL must fade linearly on left trailing edge: {fade:?}");
+            assert_eq!(fade[2], 0.0, "Hovered Latin title in RTL must NOT fade on right leading edge: {fade:?}");
+            assert!(
+                clip[1] < hovered.rect[1] - 2.0 && clip[3] > hovered.rect[1] + hovered.rect[3] + 2.0,
+                "Hovered tab overlay must not clip vertically to hovered box: clip={clip:?} hovered={:?}",
+                hovered.rect
+            );
         }
     }
 }

@@ -52,7 +52,7 @@ fn cmd_c(rt: &mut Runtime<Doc>, clip: &rune::clipboard::MemoryClipboard) -> (Str
     (plain, html)
 }
 
-fn elem(rt: &Runtime<Doc>, suffix: &str) -> rune::ElementInfo {
+fn elem<S: 'static>(rt: &Runtime<S>, suffix: &str) -> rune::ElementInfo {
     rt.elements()
         .into_iter()
         .find(|e| e.path.ends_with(suffix))
@@ -336,4 +336,75 @@ fn copying_an_in_progress_item_keeps_its_box() {
         tick(&mut rt);
         assert_eq!(cmd_c(&mut rt, &clip).0, nested, "copy_source {copy_source}");
     }
+}
+
+#[test]
+fn mixed_direction_markdown_lists_place_each_item_marker_beside_its_own_text() {
+    struct State {
+        src: String,
+        dir: rune::Direction,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().padding(10.0).dir(s.dir).child(Markdown::new(&s.src).build(&k).key("note"))
+    }
+    fn run_dir(src: &str, rtl_ui: bool) -> Runtime<State> {
+        let dir = if rtl_ui { rune::Direction::Rtl } else { rune::Direction::Ltr };
+        let mut rt = Runtime::new(
+            State { src: src.to_owned(), dir },
+            view,
+            (520.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    let mixed_bullets = concat!(
+        "- عنصر عربي مع `inline_code()`\n",
+        "- English bullet with Arabic \"مرحباً بالعالم (اختبار)\" inside\n",
+        "- 12345\n",
+        "- التحقق من (الإصدار 2.0)",
+    );
+    for rtl_ui in [false, true] {
+        let rt = run_dir(mixed_bullets, rtl_ui);
+        // Item 0 (Arabic): RTL row -> marker on physical right of body.
+        let li0 = elem(&rt, "note/b0/i0").rect;
+        let b0 = elem(&rt, "note/b0/i0/#1/b0").rect;
+        assert!(
+            (li0[0] + li0[2]) > (b0[0] + b0[2]) + 1.0 && (b0[0] - li0[0]).abs() < 1.0,
+            "rtl_ui={rtl_ui}: Arabic item marker must sit on right: li={li0:?} body={b0:?}"
+        );
+        // Item 1 (English): LTR row -> marker on physical left beside English text, NOT stranded on right.
+        let li1 = elem(&rt, "note/b0/i1").rect;
+        let b1 = elem(&rt, "note/b0/i1/#1/b0").rect;
+        assert!(
+            b1[0] > li1[0] + 1.0 && ((li1[0] + li1[2]) - (b1[0] + b1[2])).abs() < 1.0,
+            "rtl_ui={rtl_ui}: English item marker must sit on left beside English text: li={li1:?} body={b1:?}"
+        );
+        // Item 2 (neutral digits): inherits the list's RTL direction -> marker on physical right.
+        let li2 = elem(&rt, "note/b0/i2").rect;
+        let b2 = elem(&rt, "note/b0/i2/#1/b0").rect;
+        assert!(
+            (li2[0] + li2[2]) > (b2[0] + b2[2]) + 1.0,
+            "rtl_ui={rtl_ui}: neutral item inherits list RTL direction: li={li2:?} body={b2:?}"
+        );
+        // Item 3 (Arabic): RTL row -> marker on physical right.
+        let li3 = elem(&rt, "note/b0/i3").rect;
+        let b3 = elem(&rt, "note/b0/i3/#1/b0").rect;
+        assert!(
+            (li3[0] + li3[2]) > (b3[0] + b3[2]) + 1.0,
+            "rtl_ui={rtl_ui}: trailing Arabic item marker must sit on right: li={li3:?} body={b3:?}"
+        );
+    }
+
+    // Mixed ordered list & task list in RTL UI also keep English item markers/checkboxes on the left.
+    let mixed_tasks = "- [ ] مهمة عربية\n- [x] English task item";
+    let rt_task = run_dir(mixed_tasks, true);
+    let ctrl0 = elem(&rt_task, "note/b0/i0/control").rect;
+    let body0 = elem(&rt_task, "note/b0/i0/#1/b0").rect;
+    let ctrl1 = elem(&rt_task, "note/b0/i1/control").rect;
+    let body1 = elem(&rt_task, "note/b0/i1/#1/b0").rect;
+    assert!(ctrl0[0] > body0[0] + body0[2] - 1.0, "Arabic task checkbox sits on right: ctrl={ctrl0:?} body={body0:?}");
+    assert!(ctrl1[0] + ctrl1[2] <= body1[0] + 1.0, "English task checkbox sits on left: ctrl={ctrl1:?} body={body1:?}");
 }

@@ -100,7 +100,6 @@ impl Dirs {
         self.0.get(&std::ptr::from_ref(b).addr()).copied().flatten()
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn of_slice(&self, blocks: &[Block]) -> Option<Direction> {
         blocks.iter().find_map(|b| self.of(b))
