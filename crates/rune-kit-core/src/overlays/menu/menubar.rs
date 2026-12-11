@@ -6,6 +6,8 @@
 //! by default (matching native Win32, GTK and macOS menu bars).
 
 mod input;
+#[cfg(test)]
+mod split_tests;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -307,49 +309,53 @@ impl Menubar {
         self
     }
 
-    /// Builds the `role="menubar"` row and pushes the active dismiss layer and open menu surface
-    /// (plus any open submenus) into `layer`.
-    pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
+    fn plan(&self) -> MenubarPlan {
         let active_idx = self.open.as_deref().and_then(|open| {
             self.slots.iter().position(|slot| !slot.disabled && slot.menu.key == open)
         });
-        let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
-        let enabled_slots: Rc<[EnabledSlot]> = self.slots.iter().enumerate()
-            .filter(|(_, s)| !s.disabled).map(|(i, s)| EnabledSlot::from_menu(i, &s.menu, s.access_key)).collect();
+        let enabled_slots: Rc<[EnabledSlot]> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.disabled)
+            .map(|(i, s)| EnabledSlot::from_menu(i, &s.menu, s.access_key))
+            .collect();
         let mut open_subs = Vec::new();
         if let Some(idx) = active_idx {
             open_submenus(&self.slots[idx].menu.entries, &mut open_subs);
         }
-        let active_closers: Closers = open_subs.into();
+        MenubarPlan {
+            active_idx,
+            enabled_slots,
+            active_closers: open_subs.into(),
+            live_open: Rc::new(Cell::new(active_idx)),
+        }
+    }
+
+    fn triggers_el(&mut self, k: &Kit, plan: &MenubarPlan) -> El {
+        let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
 
         let mut h_bar = headless::Listbox::new(self.key.clone())
             .as_menubar()
             .container(row().center_y().gap(self.gap));
-        if let Some(label) = self.label {
+        if let Some(label) = self.label.take() {
             h_bar = h_bar.label(label);
         }
         let mut bar = h_bar.build();
 
-        let live_open = Rc::new(Cell::new(active_idx));
-        let mut active_menu: Option<(Menu, String, String)> = None;
-        let mut active_enabled_pos: Option<usize> = None;
         let mut enabled_cursor = 0usize;
-
-        for (idx, mut slot) in self.slots.into_iter().enumerate() {
-            let is_open = active_idx == Some(idx);
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let is_open = plan.active_idx == Some(idx);
             let slot_info = if slot.disabled {
                 None
             } else {
-                let info = enabled_slots[enabled_cursor].clone();
-                if is_open {
-                    active_enabled_pos = Some(enabled_cursor);
-                }
+                let info = plan.enabled_slots[enabled_cursor].clone();
                 enabled_cursor += 1;
                 Some(info)
             };
             let anchor_key = slot_info.as_ref().map_or_else(|| trigger_key(&slot.menu.key), |i| i.anchor_key.clone());
             let menu_key = slot_info.as_ref().map(|i| i.menu_key.clone());
-            let a11y_name = slot.a11y_label.take().unwrap_or_else(|| slot.label.clone());
+            let a11y_name = slot.a11y_label.as_deref().unwrap_or(&slot.label);
             let help = slot.help.take();
             let custom_trigger = slot.trigger.take().or_else(|| slot.menu.trigger.take());
             let trigger = match custom_trigger {
@@ -359,7 +365,7 @@ impl Menubar {
                 }
                 None => {
                     let cue_lbl = (show_cues && slot.access_key.is_some()).then(|| slot.label.clone());
-                    let mut btn = Button::new(slot.label).variant(ButtonVariant::Ghost)
+                    let mut btn = Button::new(slot.label.clone()).variant(ButtonVariant::Ghost)
                         .control_size(self.control_size).expanded(is_open).disabled(slot.disabled);
                     if let (Some(lbl), Some(ak)) = (cue_lbl, slot.access_key) {
                         btn = btn.label_with(move |f, ink| access_key_text(lbl, Some(ak), true, f, ink, false));
@@ -368,7 +374,7 @@ impl Menubar {
                     btn.build(k).key(format!("{}-button", slot.menu.key))
                 }
             };
-            let mut h_trigger = headless::MenuItem::new(&slot.menu.key, a11y_name.as_str())
+            let mut h_trigger = headless::MenuItem::new(&slot.menu.key, a11y_name)
                 .expanded(is_open)
                 .has_popup(HasPopup::Menu)
                 .disabled(slot.disabled)
@@ -385,82 +391,136 @@ impl Menubar {
                     .as_deref()
                     .or(self.focus_return.as_deref())
                     .map_or_else(|| anchor_key.clone(), str::to_owned);
-                trigger = wire_trigger(trigger, info, slot_return, idx, &live_open, &active_closers, bind);
+                trigger = wire_trigger(trigger, info, slot_return, idx, &plan.live_open, &plan.active_closers, bind);
             }
 
             // Use `role("none")` on the anchor wrapper so `role="menuitem"` triggers appear as
             // direct accessible children of `role="menubar"` while keeping `{menu_key}-trigger`
             // available for anchoring, hit-testing, and focus return.
-            bar = bar.child(row().key(anchor_key.clone()).role("none").child(trigger));
-
-            if is_open {
-                active_menu = Some((slot.menu, anchor_key, a11y_name));
-            }
+            bar = bar.child(row().key(anchor_key).role("none").child(trigger));
         }
 
-        if self.alt_activation && let Some(bind) = &self.change && !enabled_slots.is_empty() {
-            let (mk, sl, lo, cl, st) = (self.key.clone(), enabled_slots.clone(), live_open.clone(), active_closers.clone(), bind.set.clone());
+        if self.alt_activation && let Some(bind) = &self.change && !plan.enabled_slots.is_empty() {
+            let (mk, sl, lo, cl, st) = (
+                self.key.clone(),
+                plan.enabled_slots.clone(),
+                plan.live_open.clone(),
+                plan.active_closers.clone(),
+                bind.set.clone(),
+            );
             bar = (bind.menu_bar_key)(bar, Rc::new(move |s, ev, tx| handle_menubar_activation_key(s, ev, tx, &mk, &sl, &lo, &cl, &st, true)));
-            let (sl, lo, st) = (enabled_slots.clone(), live_open.clone(), bind.set.clone());
+            let (sl, lo, st) = (plan.enabled_slots.clone(), plan.live_open.clone(), bind.set.clone());
             bar = (bind.key)(bar, Rc::new(move |s, ev, tx| handle_closed_menubar_key(s, ev, tx, &sl, &lo, &st)));
-            let lo = live_open.clone();
+            let lo = plan.live_open.clone();
             bar = bar.on_focus_within_change_any(move |within, tx| if !within && lo.get().is_none() { tx.set_keyboard_cues(false); tx.clear_menu_return_focus(); });
-        }
-
-        if let (Some((mut menu, anchor_key, a11y_name)), Some(enabled_pos)) = (active_menu, active_enabled_pos) {
-            if menu.label.is_none() { menu.label = crate::nonblank(a11y_name); }
-            if menu.show_access_keys.is_none() { menu.show_access_keys = self.show_access_keys; }
-            let (return_to, explicit_focus_return) = match menu.focus_return.take().or(self.focus_return) {
-                Some(key) => (key, true),
-                None => (anchor_key.clone(), false),
-            };
-            let placement = menu.placement;
-            let gutter = menu.gutter;
-            let mut subs = Vec::new();
-            let surface = shield_surface(menu.surface(k, &active_closers, &mut subs));
-            let layer_key = format!("{}-layer", self.key);
-
-            if let Some(bind) = &self.change
-                && !self.non_blocking_dismiss
-            {
-                let scrim = build_scrim(
-                    scrim_key(&self.key),
-                    self.key.clone(),
-                    anchor_key.clone(),
-                    return_to.clone(),
-                    explicit_focus_return,
-                    enabled_slots.clone(),
-                    active_closers.clone(),
-                    self.wheel_dismiss_outside,
-                    bind,
-                );
-                layer.push(scrim);
-            }
-
-            // Attach focus_return to the popup layer so selecting or dismissing from an open
-            // controlled submenu (mounted as a sibling of the root menu surface) shares the same
-            // return target / keyboard_focus_only drop semantics instead of falling back to a
-            // random background control.
-            let mut popup_group = el()
-                .key(layer_key.clone())
-                .role("none")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .focus_return(return_to.clone())
-                .child(anchored(k, surface, &anchor_key, placement, gutter))
-                .children(subs.into_iter().map(shield_surface));
-
-            if let Some(bind) = &self.change {
-                popup_group = wire_popup_layer(
-                    popup_group, self.key, layer_key, return_to, enabled_slots,
-                    enabled_pos, live_open, active_closers, self.non_blocking_dismiss, self.alt_activation, bind,
-                );
-            }
-
-            layer.push(popup_group);
         }
 
         bar
     }
+
+    fn overlay_el(mut self, k: &Kit, layer: &mut Vec<El>, plan: MenubarPlan) {
+        let Some(active_idx) = plan.active_idx else {
+            return;
+        };
+        let Some(enabled_pos) = plan.enabled_slots.iter().position(|slot| slot.slot_idx == active_idx) else {
+            return;
+        };
+        let anchor_key = plan.enabled_slots[enabled_pos].anchor_key.clone();
+        let mut slot = self.slots.swap_remove(active_idx);
+        let a11y_name = slot.a11y_label.take().unwrap_or(slot.label);
+        let mut menu = slot.menu;
+        if menu.label.is_none() { menu.label = crate::nonblank(a11y_name); }
+        if menu.show_access_keys.is_none() { menu.show_access_keys = self.show_access_keys; }
+        let (return_to, explicit_focus_return) = match menu.focus_return.take().or(self.focus_return) {
+            Some(key) => (key, true),
+            None => (anchor_key.clone(), false),
+        };
+        let placement = menu.placement;
+        let gutter = menu.gutter;
+        let mut subs = Vec::new();
+        let surface = shield_surface(menu.surface(k, &plan.active_closers, &mut subs));
+        let layer_key = format!("{}-layer", self.key);
+
+        if let Some(bind) = &self.change
+            && !self.non_blocking_dismiss
+        {
+            let scrim = build_scrim(
+                scrim_key(&self.key),
+                self.key.clone(),
+                anchor_key.clone(),
+                return_to.clone(),
+                explicit_focus_return,
+                plan.enabled_slots.clone(),
+                plan.active_closers.clone(),
+                self.wheel_dismiss_outside,
+                bind,
+            );
+            layer.push(scrim);
+        }
+
+        // Attach focus_return to the popup layer so selecting or dismissing from an open
+        // controlled submenu (mounted as a sibling of the root menu surface) shares the same
+        // return target / keyboard_focus_only drop semantics instead of falling back to a
+        // random background control.
+        let mut popup_group = el()
+            .key(layer_key.clone())
+            .role("none")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .focus_return(return_to.clone())
+            .child(anchored(k, surface, &anchor_key, placement, gutter))
+            .children(subs.into_iter().map(shield_surface));
+
+        if let Some(bind) = &self.change {
+            popup_group = wire_popup_layer(
+                popup_group, self.key, layer_key, return_to, plan.enabled_slots,
+                enabled_pos, plan.live_open, plan.active_closers, self.non_blocking_dismiss, self.alt_activation, bind,
+            );
+        }
+
+        layer.push(popup_group);
+    }
+
+    /// Builds only the `role="menubar"` trigger row without mounting the dismiss scrim or open
+    /// menu overlay, for pairing with [`Self::build_overlay`] using the same `key`, slots, `open`,
+    /// and `on_open_change` / `on_open_change_tx` when triggers sit inside a clipped or
+    /// `rune::memo` subtree (such as a custom window titlebar) and overlays mount at the window
+    /// root (matching [`Menu::build_trigger`], [`crate::Select::build_trigger`],
+    /// [`crate::Popover::build_trigger`], and [`crate::Combobox::build_trigger`]).
+    pub fn build_triggers(mut self, k: &Kit) -> El {
+        let plan = self.plan();
+        self.triggers_el(k, &plan)
+    }
+
+    /// Pushes only the active dismiss scrim (`{key}-scrim`, unless [`Self::non_blocking_dismiss`]
+    /// is `true`) and open menu overlay group (`{key}-layer`, anchoring `{menu_key}-menu` to
+    /// `{menu_key}-trigger` plus any open submenus) into `layer`. Does nothing while closed or
+    /// when `open` matches no enabled slot. Pair with [`Self::build_triggers`] using the same
+    /// `key`, slots, `open`, and `on_open_change` / `on_open_change_tx` (matching
+    /// [`Menu::build_overlay`], [`crate::Select::build_overlay`],
+    /// [`crate::Popover::build_overlay`], and [`crate::Combobox::build_overlay`]).
+    pub fn build_overlay(self, k: &Kit, layer: &mut Vec<El>) {
+        if self.open.is_none() {
+            return;
+        }
+        let plan = self.plan();
+        self.overlay_el(k, layer, plan);
+    }
+
+    /// Builds the `role="menubar"` row and pushes the active dismiss layer and open menu surface
+    /// (plus any open submenus) into `layer`.
+    pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
+        let plan = self.plan();
+        let bar = self.triggers_el(k, &plan);
+        self.overlay_el(k, layer, plan);
+        bar
+    }
+}
+
+struct MenubarPlan {
+    active_idx: Option<usize>,
+    enabled_slots: Rc<[EnabledSlot]>,
+    active_closers: Closers,
+    live_open: Rc<Cell<Option<usize>>>,
 }
