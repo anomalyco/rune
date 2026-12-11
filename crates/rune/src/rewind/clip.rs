@@ -1,9 +1,11 @@
 //! A frozen copy of the recording, for scrubbing: any frame's elements, what changed in it, how
 //! much moved, and where one element went over time.
 
+#![forbid(unsafe_code)]
+
 use std::fmt::Write as _;
 
-use super::tape::{FIELDS, Q, Tape, TapeName};
+use super::tape::{FIELDS, MASK_BITS, Q, Tape, TapeName};
 
 /// Checkpoints every this many frames, so rebuilding a frame replays at most this many.
 const STRIDE: usize = 64;
@@ -111,18 +113,100 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// Decodes the live tape's segmented zigzag-LEB128 delta ring in a single pass into an
+    /// indexed frozen [`Clip`] (reconstructing exact `f64` timestamps, absolute `Q` frame words,
+    /// checkpoints, activity, and jump detections).
     pub(crate) fn from_tape(tape: &Tape) -> Clip {
-        let words: Vec<u32> = tape.words.iter().copied().collect();
-        let mut starts = Vec::with_capacity(tape.frames.len() + 1);
-        let mut times = Vec::with_capacity(tape.frames.len());
-        let mut at = 0;
-        for m in &tape.frames {
-            starts.push(at);
-            times.push(m.t);
-            at += m.len as usize;
+        let n = tape.frames.len();
+        let mut times = Vec::with_capacity(n);
+        let mut starts = Vec::with_capacity(n + 1);
+        let mut words = Vec::new();
+        let mut checkpoints = Vec::with_capacity(n.div_ceil(STRIDE));
+        let mut activity = Vec::with_capacity(n);
+        // Per frame: each element that moved, how far, and where it was before and after.
+        let mut moved: Vec<Vec<(u32, f32, Shot, Shot)>> = Vec::with_capacity(n);
+
+        let mut state: Vec<Option<Q>> = tape.base.clone();
+        state.resize(tape.names.len(), None);
+
+        let mut cursor = tape.ring.cursor();
+        let mut acc_us = 0u64;
+
+        for (k, mark) in tape.frames.iter().enumerate() {
+            acc_us = acc_us.saturating_add(u64::from(mark.dt_us));
+            times.push(tape.base_t + (acc_us as f64) * 1e-6);
+            starts.push(words.len());
+
+            if k % STRIDE == 0 {
+                checkpoints.push(
+                    state
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, q)| q.map(|q| (i as u32, q)))
+                        .collect(),
+                );
+            }
+
+            let mut frame = Vec::new();
+            let mut most = 0.0f32;
+            let mut faded = false;
+
+            cursor.decode_frame(mark.byte_len as usize, |id, mask, deltas| {
+                let i = id as usize;
+                let mask_bits = mask & ((1 << MASK_BITS) - 1);
+                words.push((id << MASK_BITS) | mask_bits);
+                if mask_bits == 0 {
+                    state[i] = None;
+                    return;
+                }
+                let before = state[i];
+                let mut q = before.unwrap_or([0; FIELDS]);
+                for f in 0..FIELDS {
+                    if mask_bits & (1 << f) != 0 {
+                        q[f] = q[f].wrapping_add(deltas[f]);
+                        words.push(q[f] as u32);
+                    }
+                }
+                state[i] = Some(q);
+                if let Some(b) = before {
+                    let before_shot = Shot::of(&b);
+                    let after_shot = Shot::of(&q);
+                    let d = before_shot.distance(&after_shot);
+                    if d > 0.0 {
+                        frame.push((id, d, before_shot, after_shot));
+                        most = most.max(d);
+                    }
+                    faded |= b[4] != q[4];
+                }
+            });
+
+            // An opacity change alone still shows on the track, faintly.
+            activity.push(if most == 0.0 && faded { 0.25 } else { most });
+            moved.push(frame);
         }
-        starts.push(at);
-        let mut clip = Clip {
+        starts.push(words.len());
+
+        let find = |k: usize, id: u32| moved.get(k).and_then(|f| f.iter().find(|m| m.0 == id));
+        let jumps = (0..n)
+            .map(|k| {
+                moved[k]
+                    .iter()
+                    .filter(|&&(id, d, was, _)| {
+                        let near = k
+                            .checked_sub(1)
+                            .and_then(|p| find(p, id))
+                            .map_or(0.0, |m| m.1)
+                            .max(find(k + 1, id).map_or(0.0, |m| m.1));
+                        // A blip: out in this frame and straight back in the next.
+                        let back = find(k + 1, id).is_some_and(|m| m.3.distance(&was) < 0.5);
+                        d >= 4.0 && (d > 2.5 * near || back)
+                    })
+                    .map(|m| m.0)
+                    .collect()
+            })
+            .collect();
+
+        Clip {
             node_ids: tape.node_ids.clone(),
             names: tape.names.clone(),
             static_names: tape.static_names.clone(),
@@ -132,58 +216,10 @@ impl Clip {
             times,
             starts,
             words,
-            checkpoints: Vec::new(),
-            activity: Vec::new(),
-            jumps: Vec::new(),
-        };
-        clip.index(&tape.base);
-        clip
-    }
-
-    /// One pass over every frame: checkpoints, how far things moved, and jumps.
-    fn index(&mut self, base: &[Option<Q>]) {
-        let n = self.len();
-        let mut state: Vec<Option<Q>> = base.to_vec();
-        state.resize(self.names.len(), None);
-        // Per frame: each element that moved, how far, and where it was before and after.
-        let mut moved: Vec<Vec<(u32, f32, Shot, Shot)>> = Vec::with_capacity(n);
-        self.checkpoints = Vec::with_capacity(n.div_ceil(STRIDE));
-        self.activity = Vec::with_capacity(n);
-        for k in 0..n {
-            if k % STRIDE == 0 {
-                self.checkpoints.push(state.iter().enumerate().filter_map(|(i, q)| q.map(|q| (i as u32, q))).collect());
-            }
-            let mut frame = Vec::new();
-            let mut most = 0.0f32;
-            let mut faded = false;
-            Tape::decode(&self.words[self.starts[k]..self.starts[k + 1]], |id, mask, values| {
-                let i = id as usize;
-                if mask == 0 { state[i] = None; return; }
-                let before = state[i];
-                let mut q = before.unwrap_or([0; FIELDS]);
-                for f in 0..FIELDS { if mask & (1 << f) != 0 { q[f] = values[f]; } }
-                state[i] = Some(q);
-                if let Some(b) = before {
-                    let before_shot = Shot::of(&b);
-                    let after_shot = Shot::of(&q);
-                    let d = before_shot.distance(&after_shot);
-                    if d > 0.0 { frame.push((id, d, before_shot, after_shot)); most = most.max(d); }
-                    faded |= b[4] != q[4];
-                }
-            });
-            // An opacity change alone still shows on the track, faintly.
-            self.activity.push(if most == 0.0 && faded { 0.25 } else { most });
-            moved.push(frame);
+            checkpoints,
+            activity,
+            jumps,
         }
-        let find = |k: usize, id: u32| moved.get(k).and_then(|f| f.iter().find(|m| m.0 == id));
-        self.jumps = (0..n).map(|k| {
-            moved[k].iter().filter(|&&(id, d, was, _)| {
-                let near = k.checked_sub(1).and_then(|p| find(p, id)).map_or(0.0, |m| m.1).max(find(k + 1, id).map_or(0.0, |m| m.1));
-                // A blip: out in this frame and straight back in the next.
-                let back = find(k + 1, id).is_some_and(|m| m.3.distance(&was) < 0.5);
-                d >= 4.0 && (d > 2.5 * near || back)
-            }).map(|m| m.0).collect()
-        }).collect();
     }
 
     /// Frames in the clip.

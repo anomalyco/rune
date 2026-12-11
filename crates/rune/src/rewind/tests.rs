@@ -498,43 +498,57 @@ fn tape_name_static_is_zero_alloc_and_dynamic_is_exact_fit() {
 }
 
 #[test]
-fn default_rewind_budget_is_8_mib_and_bounds_words_capacity() {
+fn default_rewind_budget_is_8_mib_and_releases_burst_chunks() {
     assert_eq!(Rewind::DEFAULT_MAX_BYTES, 8 << 20);
     assert_eq!(Rewind::new().lock().max_bytes, 8 << 20);
     assert_eq!(Rewind::new_privacy_safe().lock().max_bytes, 8 << 20);
 
-    // Simulate a burst frame that temporarily exceeds a tight 4 KiB budget, followed by steady
-    // frames and `record_unchanged` fast-path frames: eviction must bound both `bytes()` and
-    // transient `words.capacity()` slack without breaking `record_unchanged`.
+    // Simulate a multi-chunk burst frame that temporarily exceeds a tight 4 KiB budget, followed
+    // by steady frames and `record_unchanged` fast-path frames: eviction must bound `bytes()` and
+    // immediately release drained 16 KiB chunks without breaking `record_unchanged`.
     let budget = 4096usize;
     let mut t = tape::Tape::new(60.0, budget);
     t.begin(0.0, (400.0, 300.0));
-    for i in 0..400u64 {
+    for i in 0..2500u64 {
         t.sample_tagged(
             i + 1,
-            tape::quantize([i as f32, 0.0, 10.0, 10.0], 1.0),
+            tape::quantize([i as f32 * 3.25, i as f32 * 1.5, 100.0, 24.0], 1.0),
             false,
             Some("burst_cell"),
             || unreachable!(),
         );
     }
     t.end_for(1);
-    assert!(t.words.capacity() > budget / std::mem::size_of::<u32>());
+    assert!(
+        t.ring.chunk_count() >= 2,
+        "burst frame should span multiple 16 KiB chunks, got {}",
+        t.ring.chunk_count()
+    );
+    let burst_ring_heap = t.ring.heap_bytes();
 
-    // Steady frame keeps a single element; subsequent frames push the burst frame out of the ring.
+    // Steady frame keeps a single element; subsequent frames evict the burst frame out of the ring.
     t.begin(0.1, (400.0, 300.0));
-    t.sample_tagged(1, tape::quantize([1.0, 0.0, 10.0, 10.0], 1.0), false, Some("burst_cell"), || unreachable!());
+    t.sample_tagged(
+        1,
+        tape::quantize([1.0, 0.0, 10.0, 10.0], 1.0),
+        false,
+        Some("burst_cell"),
+        || unreachable!(),
+    );
     t.end_for(1);
     assert!(t.can_record_unchanged(1, (400.0, 300.0)));
     for step in 1..=8u32 {
         assert!(t.record_unchanged(1, 0.1 + step as f64 * 0.016, (400.0, 300.0)));
     }
-    let cap_ceiling = budget / std::mem::size_of::<u32>();
-    let target_cap = cap_ceiling + cap_ceiling / 4;
     assert!(
-        t.words.capacity() <= target_cap,
-        "transient words spike should shrink back to budget target ({target_cap}), got cap {}",
-        t.words.capacity()
+        t.ring.heap_bytes() < burst_ring_heap,
+        "evicting burst frame must immediately release drained chunks ({} < {burst_ring_heap})",
+        t.ring.heap_bytes()
+    );
+    assert!(
+        t.ring.chunk_count() <= 1,
+        "steady ring after burst eviction should hold at most 1 chunk, got {}",
+        t.ring.chunk_count()
     );
     assert_eq!(t.name_heap_bytes(), 0);
     if procwatch::gauges_enabled() {
@@ -543,54 +557,33 @@ fn default_rewind_budget_is_8_mib_and_bounds_words_capacity() {
 }
 
 #[test]
-fn steady_full_ring_does_not_oscillate_words_capacity() {
+fn steady_full_ring_bounds_segmented_chunks_without_power_of_two_jumps() {
     let budget = 8192usize;
-    let cap_ceiling = budget / std::mem::size_of::<u32>();
-    let target_cap = cap_ceiling + cap_ceiling / 4;
     let mut t = tape::Tape::new(60.0, budget);
-    // Simulate a prior transient spike so eviction shrinks `words` to `target_cap`, then push
-    // many consecutive steady frames at the full ring budget and verify `words.capacity()` stays
-    // completely flat (zero per-frame realloc/shrink oscillation).
-    t.words.reserve(cap_ceiling * 2);
-    for frame in 0..80u32 {
+    for frame in 0..160u32 {
         t.begin(frame as f64 * (1.0 / 60.0), (400.0, 300.0));
         for i in 0..16u64 {
             let x = (frame as f32) + (i as f32) * 10.0;
             t.sample_tagged(
                 i + 1,
-                tape::quantize([x, x * 0.5, 20.0 + (frame % 7) as f32, 16.0], 0.5 + (frame % 5) as f32 * 0.1),
+                tape::quantize(
+                    [x, x * 0.5, 20.0 + (frame % 7) as f32, 16.0],
+                    0.5 + (frame % 5) as f32 * 0.1,
+                ),
                 false,
                 Some("steady_cell"),
                 || unreachable!(),
             );
         }
         t.end_for(1);
-        if frame == 20 {
+        if frame >= 20 {
             assert!(t.frames.len() > 1);
             assert!(t.bytes() <= budget, "bytes {} > budget {budget}", t.bytes());
-            assert!(t.words.capacity() <= target_cap);
-        }
-    }
-    let settled_cap = t.words.capacity();
-    assert!(settled_cap <= target_cap, "settled cap {settled_cap} > {target_cap}");
-    for frame in 80..160u32 {
-        t.begin(frame as f64 * (1.0 / 60.0), (400.0, 300.0));
-        for i in 0..16u64 {
-            let x = (frame as f32) + (i as f32) * 10.0;
-            t.sample_tagged(
-                i + 1,
-                tape::quantize([x, x * 0.5, 20.0 + (frame % 7) as f32, 16.0], 0.5 + (frame % 5) as f32 * 0.1),
-                false,
-                Some("steady_cell"),
-                || unreachable!(),
+            assert!(
+                t.ring.chunk_count() <= 2,
+                "frame {frame}: 8 KiB budget must stay within 2 segmented 16 KiB chunks, got {}",
+                t.ring.chunk_count()
             );
         }
-        t.end_for(1);
-        assert!(t.bytes() <= budget, "bytes {} > budget {budget}", t.bytes());
-        assert_eq!(
-            t.words.capacity(),
-            settled_cap,
-            "steady full-ring frame {frame} must not oscillate words.capacity()"
-        );
     }
 }
