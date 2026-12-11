@@ -220,7 +220,7 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
     assert_eq!(tab_close_cus.label.as_deref(), Some("Tab zu"));
 
     // ImageZoom controls (default vs custom).
-    assert_eq!(by_path("iz-def").label.as_deref(), None);
+    assert_eq!(by_path("iz-def").label.as_deref(), Some("Preview"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-zoom-out")).unwrap().label.as_deref(), Some("Verkleinern"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-zoom-in")).unwrap().label.as_deref(), Some("Vergrößern"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-close")).unwrap().label.as_deref(), Some("Schließen"));
