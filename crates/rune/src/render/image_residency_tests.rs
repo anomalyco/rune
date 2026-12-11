@@ -289,7 +289,7 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
     let budget = 8 * head_bytes;
     ImageCache::set_gpu_budget(Some(GpuBudget { resident: budget, volatile: 0 }));
 
-    let blits_before = rune_gpu::metal_blit_encoders_created();
+    let blits_before = rune_gpu::metal_device_blit_encoders_created(&gpu.device);
     let colors: Vec<[u8; 4]> = (0..COUNT)
         .map(|i| [40 + ((i * 19) % 200) as u8, 60 + ((i * 29) % 180) as u8, 220 - ((i * 5) % 180) as u8, 255])
         .collect();
@@ -425,7 +425,7 @@ fn batched_offthread_uploads_coalesce_command_encoders() {
         })
         .collect();
 
-    let blits_before = rune_gpu::metal_blit_encoders_created();
+    let blits_before = rune_gpu::metal_device_blit_encoders_created(&gpu.device);
     let enc_before = rune_render::upload_encoders_submitted();
     for img in &imgs {
         img.warm();
