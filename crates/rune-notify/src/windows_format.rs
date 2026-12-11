@@ -8,9 +8,11 @@ use std::marker::PhantomData;
 
 mod removal;
 
+pub(crate) use removal::{EventToken, PostedTracker};
+#[cfg(target_os = "windows")]
 pub(crate) use removal::{
-    EventToken, PostedTracker, PrebootHistoryState, RemovalEffect, RemovalEvent, TrackedToast,
-    coalesce_removal_effects, step_preboot_history,
+    PrebootHistoryState, RemovalEffect, RemovalEvent, TrackedToast, coalesce_removal_effects,
+    step_preboot_history,
 };
 
 use super::{

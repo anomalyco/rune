@@ -207,6 +207,7 @@ impl Tape {
     /// from dynamic runtime keys/paths. When `privacy_safe` is enabled (or `secure` is true),
     /// `dynamic_name` is never invoked or stored. If an already-interned node transitions to
     /// `secure`, its stored name is cleared and zeroized in place.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn sample_tagged(
         &mut self,

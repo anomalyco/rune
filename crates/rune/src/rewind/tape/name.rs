@@ -29,6 +29,7 @@ impl TapeName {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn from_dyn(mut s: String) -> Self {
         if s.is_empty() {

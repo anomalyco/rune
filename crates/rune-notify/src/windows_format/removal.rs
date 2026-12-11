@@ -581,7 +581,7 @@ pub(crate) fn coalesce_removal_effects(
                 app,
                 seq,
                 group,
-                detached_tags,
+                mut detached_tags,
             } => {
                 let mut merged = false;
                 for existing in &mut out[from_idx..] {
@@ -595,7 +595,7 @@ pub(crate) fn coalesce_removal_effects(
                         && *e_group == group
                     {
                         *e_seq = (*e_seq).max(seq);
-                        for tag in detached_tags {
+                        for tag in std::mem::take(&mut detached_tags) {
                             push_unique_string(e_tags, tag);
                         }
                         merged = true;
