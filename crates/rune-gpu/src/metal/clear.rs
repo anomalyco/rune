@@ -14,6 +14,7 @@ use objc2_metal::{
     MTLLoadAction, MTLOrigin, MTLRenderPassDescriptor, MTLSize, MTLStoreAction, MTLTexture,
     MTLTextureUsage,
 };
+use parking_lot::Mutex;
 use wgpu::custom::DispatchTexture;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};
@@ -136,28 +137,9 @@ impl Rec {
             .any(|(t, s)| Arc::ptr_eq(t, tex) && *s == sub)
     }
 
-    pub(super) fn take_pending_discards_in(
-        &mut self,
-        tex: &Arc<TextureRaw>,
-        range: SubresourceRange,
-    ) -> Vec<Subresource> {
-        if self.pending_discards.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        self.pending_discards.retain(|(t, s)| {
-            if Arc::ptr_eq(t, tex) && range.contains(*s) {
-                out.push(*s);
-                false
-            } else {
-                true
-            }
-        });
-        out
-    }
-
     /// Defers a shared-texture CPU-zero check to `Queue::submit` for every subresource in `range`
-    /// not already initialized earlier in this encoder.
+    /// not already initialized or discarded earlier in this encoder (same-encoder discards are
+    /// cleared in-stream via `flush_pending_discards` or load-action promotion, never pre-submit).
     pub(super) fn record_pending_cpu_zero(
         &mut self,
         tex: &Arc<TextureRaw>,
@@ -166,7 +148,9 @@ impl Rec {
         if range.mips == 0 || range.layers == 0 || !tex.needs_lazy_view() {
             return;
         }
-        if !self.pending_inits.iter().any(|(t, _)| Arc::ptr_eq(t, tex)) {
+        if !self.pending_inits.iter().any(|(t, _)| Arc::ptr_eq(t, tex))
+            && !self.pending_discards.iter().any(|(t, _)| Arc::ptr_eq(t, tex))
+        {
             if !self
                 .pending_cpu_zeroes
                 .iter()
@@ -182,6 +166,7 @@ impl Rec {
             for mip in range.base_mip..end_mip {
                 let sub = Subresource { mip, layer };
                 if !self.has_pending_init(tex, sub)
+                    && !self.has_pending_discard(tex, sub)
                     && !self
                         .pending_cpu_zeroes
                         .iter()
@@ -193,6 +178,70 @@ impl Rec {
             }
         }
     }
+}
+
+/// Emits ordered in-stream clear-only render passes on `rec`'s current command buffer for every
+/// pending shared-texture `StoreOp::Discard` subresource where `keep_deferred(tex, sub)` returns
+/// `false`, moving each cleared subresource from `pending_discards` into `pending_inits`.
+///
+/// Must only be called when no render or compute command encoder is currently active on `rec`
+/// (before opening the next render or compute pass, or before a copy/mipmap command). Returns
+/// `false` if command-buffer or clear-encoder creation failed and poisoned `rec`.
+pub(super) fn flush_pending_discards(
+    rec: &mut Rec,
+    mut keep_deferred: impl FnMut(&Arc<TextureRaw>, Subresource) -> bool,
+) -> bool {
+    if rec.pending_discards.is_empty() {
+        return true;
+    }
+    let mut to_clear = Vec::new();
+    rec.pending_discards.retain(|(tex, sub)| {
+        if keep_deferred(tex, *sub) {
+            true
+        } else {
+            to_clear.push((tex.clone(), *sub));
+            false
+        }
+    });
+    if to_clear.is_empty() {
+        return true;
+    }
+    let shared = rec.shared_arc();
+    let Some(cb) = rec.pass_buffer() else {
+        return false;
+    };
+    for (tex, sub) in &to_clear {
+        let aspect = ClearAspect::for_format_all(tex.format);
+        if !clear_subresource_aspect(&shared, cb, tex, sub.mip, sub.layer, aspect) {
+            rec.poison("Metal could not create a clear render encoder");
+            return false;
+        }
+    }
+    for (tex, sub) in to_clear {
+        rec.record_pending_init(&tex, SubresourceRange::single(sub.mip, sub.layer));
+        if let Some(uses) = &tex.uses {
+            rec.keep.use_texture(uses);
+        }
+        rec.keep.push(tex);
+    }
+    true
+}
+
+/// Locks `rec`, flushes same-encoder pending shared-texture discards not kept deferred by
+/// `keep_deferred`, and dispatches device loss outside the `Rec` lock if encoder creation failed.
+pub(super) fn flush_pass_pending_discards(
+    rec: &Mutex<Rec>,
+    keep_deferred: impl FnMut(&Arc<TextureRaw>, Subresource) -> bool,
+) -> bool {
+    let (ok, dispatch_lost) = {
+        let mut guard = rec.lock();
+        let ok = flush_pending_discards(&mut guard, keep_deferred);
+        (ok, guard.take_dispatch_lost())
+    };
+    if let Some(shared) = dispatch_lost {
+        shared.dispatch();
+    }
+    ok
 }
 
 /// Zeroes uninitialized subresources in `range` not already covered by `rec.pending_inits`.
@@ -210,24 +259,8 @@ pub(super) fn lazy_prepare_subresources(
 ) -> bool {
     let Some(lazy) = &tex.lazy_init else { return true };
     if tex.is_shared() {
-        let discarded = rec.take_pending_discards_in(tex, range);
-        if !discarded.is_empty() {
-            let shared = rec.shared_arc();
-            let Some(cb) = rec.pass_buffer() else { return false };
-            let aspect = ClearAspect::for_format_all(tex.format);
-            for &sub in &discarded {
-                if !clear_subresource_aspect(&shared, cb, tex, sub.mip, sub.layer, aspect) {
-                    rec.poison("Metal could not create a clear render encoder");
-                    return false;
-                }
-            }
-            for sub in discarded {
-                rec.record_pending_init(tex, SubresourceRange::single(sub.mip, sub.layer));
-            }
-            if let Some(uses) = &tex.uses {
-                rec.keep.use_texture(uses);
-            }
-            rec.keep.push(tex.clone());
+        if !flush_pending_discards(rec, |t, s| !(Arc::ptr_eq(t, tex) && range.contains(s))) {
+            return false;
         }
         rec.record_pending_cpu_zero(tex, range);
         rec.record_pending_init(tex, range);

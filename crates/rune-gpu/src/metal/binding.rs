@@ -339,6 +339,9 @@ pub(super) fn bind_group_raw(
         let Some(lazy) = &tex.lazy_init else { continue };
         if tex.is_shared() {
             if tex.needs_lazy_view() {
+                // Any subresource discarded by an earlier pass in this encoder was cleared
+                // in-stream before this pass opened (and moved into `pending_inits`), so
+                // `record_pending_cpu_zero` only defers untouched subresources to `Queue::submit`.
                 rec.lock().record_pending_cpu_zero(tex, *range);
             }
             continue;

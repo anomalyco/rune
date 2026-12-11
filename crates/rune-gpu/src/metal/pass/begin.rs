@@ -13,14 +13,22 @@ use parking_lot::Mutex;
 
 use crate::bundle_check::{MAX_COLOR_ATTACHMENTS, PassContext};
 use crate::lazy_init::{Effect, Event, LoadKind, StoreKind, Subresource, SubresourceRange};
+use super::super::clear::flush_pass_pending_discards;
 use super::super::compute::open_pass_encoder;
 use super::super::encode::Rec;
 use super::super::query;
-use super::super::resource::{MetalView, ViewRaw};
+use super::super::resource::{MetalView, TextureRaw, ViewRaw};
 use super::super::submit::Keep;
 use super::MetalPass;
 
 fn view(view: &wgpu::TextureView) -> &MetalView { view.as_custom::<MetalView>().expect("a Metal texture view") }
+
+fn view_matches_sub(v: &wgpu::TextureView, tex: &Arc<TextureRaw>, sub: Subresource) -> bool {
+    let raw = &view(v).raw;
+    raw.texture.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex))
+        && raw.range.base_mip == sub.mip
+        && raw.range.base_layer == sub.layer
+}
 
 fn load_action<V>(op: wgpu::LoadOp<V>, on_clear: impl FnOnce(V)) -> MTLLoadAction {
     match op {
@@ -138,6 +146,19 @@ impl MetalPass {
             shared.recycle(keep);
             return Self::invalid(rec);
         };
+        let is_attached = |tex: &Arc<TextureRaw>, sub: Subresource| {
+            desc.color_attachments.iter().flatten().any(|a| {
+                view_matches_sub(a.view, tex, sub)
+                    || a.resolve_target.is_some_and(|r| view_matches_sub(r, tex, sub))
+            }) || desc
+                .depth_stencil_attachment
+                .as_ref()
+                .is_some_and(|ds| view_matches_sub(ds.view, tex, sub))
+        };
+        if !flush_pass_pending_discards(&rec, is_attached) {
+            shared.recycle(keep);
+            return Self::invalid(rec);
+        }
         let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
         let mut sample_count = None;
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
