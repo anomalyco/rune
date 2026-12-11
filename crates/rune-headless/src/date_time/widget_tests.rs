@@ -538,3 +538,45 @@ fn headless_date_picker_and_fields_apply_japanese_labels_and_preserve_slot_label
     assert_eq!(find_el(&rt, "jdt-month").label.as_deref(), Some("月"));
     assert_eq!(find_el(&rt, "jdt-picker").label.as_deref(), Some("Custom trigger"));
 }
+
+#[test]
+fn render_nav_receives_localized_nav_label() {
+    struct App {
+        picker: DatePickerState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let ja = japanese_date_labels().prev_year(String::from("前年"));
+        col().padding(8.0).child(
+            DatePicker::new(&s.picker)
+                .key("navdp")
+                .labels(ja)
+                .render_nav(|nav| {
+                    row()
+                        .size(24.0, 24.0)
+                        .label(nav.label)
+                        .child(text(nav.label.to_owned()).a11y_hidden())
+                })
+                .build(),
+        )
+    }
+
+    let d = DateValue::new(2026, 4, 15).unwrap();
+    let mut rt = Runtime::new(
+        App { picker: DatePickerState::new(Some(d)) },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    assert_eq!(find_el(&rt, "navdp-prev-year").label.as_deref(), Some("前年"));
+    assert_eq!(find_el(&rt, "navdp-prev-month").label.as_deref(), Some("前月"));
+    assert_eq!(find_el(&rt, "navdp-next-month").label.as_deref(), Some("翌月"));
+    assert_eq!(find_el(&rt, "navdp-next-year").label.as_deref(), Some("翌年"));
+    for expected in ["前年", "前月", "翌月", "翌年"] {
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some(expected)),
+            "expected render_nav to receive localized nav.label {expected:?}",
+        );
+    }
+}

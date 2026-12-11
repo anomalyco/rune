@@ -18,7 +18,7 @@ use super::picker_state::{DatePickerEffect, DatePickerEvent, DatePickerState};
 use super::value::{DateValue, Weekday};
 use crate::{Dismiss, Lens, Notify, OptionalLens, Placement, Popover, nonblank, pin_opt_lens};
 
-type RenderNav = Box<dyn Fn(CalendarNavState) -> El>;
+type RenderNav = Box<dyn Fn(CalendarNavState<'_>) -> El>;
 type RenderHeading = Box<dyn Fn(CalendarMonth) -> El>;
 type RenderWeekday = Box<dyn Fn(CalendarWeekdayState) -> El>;
 type RenderDay = Box<dyn Fn(CalendarDayState) -> El>;
@@ -85,11 +85,11 @@ impl CalendarNavAction {
 
 /// Snapshot passed to [`DatePicker::render_nav`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CalendarNavState {
+pub struct CalendarNavState<'a> {
     /// Navigation action (`PrevYear`, `PrevMonth`, `NextMonth`, or `NextYear`).
     pub action: CalendarNavAction,
     /// Accessible button label.
-    pub label: &'static str,
+    pub label: &'a str,
     /// Whether the target month/year lies within configured `min`/`max` bounds.
     pub enabled: bool,
     /// Whether the whole calendar widget is disabled.
@@ -457,7 +457,7 @@ impl DatePicker {
     }
 
     /// Render-prop slot for each header navigation button (`prev-year`, `prev-month`, etc.).
-    pub fn render_nav(mut self, render: impl Fn(CalendarNavState) -> El + 'static) -> Self {
+    pub fn render_nav(mut self, render: impl Fn(CalendarNavState<'_>) -> El + 'static) -> Self {
         self.render_nav = Some(Box::new(render));
         self
     }
@@ -521,7 +521,7 @@ impl DatePicker {
             let nav_label = labels.map_or(action.label(), |l| l.nav_label(action));
             let info = CalendarNavState {
                 action,
-                label: action.label(),
+                label: nav_label,
                 enabled,
                 widget_disabled: disabled,
                 active,
