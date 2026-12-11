@@ -417,9 +417,36 @@ impl<T: Send + 'static> Latest<T> {
     }
 
     /// Whether the newest request is still waiting out its debounce or running: its answer
-    /// hasn't landed, and it wasn't cancelled. For a spinner or a "Searching…" row.
+    /// hasn't landed, and it wasn't cancelled.
+    ///
+    /// Becomes `false` as soon as the worker lands an answer in the slot, before `poll` has
+    /// consumed it with [`take`](Latest::take). Use [`has_ready`](Latest::has_ready) to check
+    /// for a landed-but-untaken answer, or [`is_busy`](Latest::is_busy) for a single-lock check
+    /// that stays `true` until the answer is both landed and taken.
     pub fn is_pending(&self) -> bool {
         !matches!(guard(&self.inner.slot).request, Request::Settled(_))
+    }
+
+    /// Whether an answer to the newest request has landed in the slot and has not yet been
+    /// consumed by [`take`](Latest::take).
+    ///
+    /// Read-only: does not consume or clone the answer. Returns `false` while a request is still
+    /// [pending](Latest::is_pending), after [`take`](Latest::take) or [`cancel`](Latest::cancel),
+    /// or when the newest request panicked or returned `None` from
+    /// [`request_opt`](Latest::request_opt).
+    pub fn has_ready(&self) -> bool {
+        matches!(guard(&self.inner.slot).request, Request::Settled(Some(_)))
+    }
+
+    /// Whether the newest request is still [pending](Latest::is_pending) or has a landed answer
+    /// waiting to be consumed by [`take`](Latest::take) ([`has_ready`](Latest::has_ready)).
+    ///
+    /// Checked under a single slot lock, so it never flickers `false` between a worker landing
+    /// an answer and `poll` taking it, or when a newer request supersedes an untaken answer.
+    /// Use `!latest.is_busy()` in headless `App::settle_ready` predicates (and loading UI) so
+    /// capture waits until the newest request has both completed and been applied by `poll`.
+    pub fn is_busy(&self) -> bool {
+        !matches!(guard(&self.inner.slot).request, Request::Settled(None))
     }
 
     /// Drops every request and any answer not yet taken. A request already running finishes

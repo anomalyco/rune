@@ -703,3 +703,171 @@ fn unwinding_pool_drive_decrements_threads_and_respawns_for_queued_work() {
     );
     eventually("pool worker exits cleanly when idle", || p.threads().0 == 0);
 }
+
+#[test]
+fn state_predicates_distinguish_idle_pending_ready_and_taken() {
+    // 1. Fresh Latest: idle.
+    let (waker, wakes) = counter();
+    let search = Latest::<u32>::on(pool(), Some(waker)).debounce(Duration::from_millis(20));
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+
+    // 2. Waiting out debounce: pending + busy, not ready.
+    let (open, wait) = gate();
+    search.request(42u32, move |n| { wait(); n });
+    assert!(search.is_pending());
+    assert!(!search.has_ready());
+    assert!(search.is_busy());
+
+    // 3. Running on worker: pending + busy, not ready.
+    open.wait_started();
+    assert!(search.is_pending());
+    assert!(!search.has_ready());
+    assert!(search.is_busy());
+
+    // 4. Landed but untaken: not pending, ready + busy; reading predicates does not consume.
+    open.open();
+    eventually("answer lands", || wakes.load(Ordering::SeqCst) == 1);
+    assert!(!search.is_pending());
+    assert!(search.has_ready());
+    assert!(search.is_busy());
+    assert!(search.has_ready(), "has_ready must not consume the answer");
+    assert!(search.is_busy(), "is_busy must not consume the answer");
+
+    // 5. Taken: back to idle.
+    assert_eq!(search.take(), Some(42));
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+    assert_eq!(search.take(), None);
+}
+
+#[test]
+fn state_predicates_across_supersede_cancel_none_and_panic() {
+    let (search, wakes) = latest::<u32>();
+
+    // Land an answer without taking it.
+    search.request(1, |n| n);
+    eventually("first answer lands", || wakes.load(Ordering::SeqCst) == 1);
+    assert!(!search.is_pending());
+    assert!(search.has_ready());
+    assert!(search.is_busy());
+
+    // Superseding an untaken answer drops it and switches directly from ready to pending.
+    let (open, wait) = gate();
+    search.request(2, move |n| { wait(); n });
+    assert!(search.is_pending());
+    assert!(!search.has_ready());
+    assert!(search.is_busy());
+    assert_eq!(search.take(), None);
+
+    // Cancelling a running request clears pending/ready/busy even after the worker finishes.
+    open.wait_started();
+    search.cancel();
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+    open.open();
+    search.wait_landings(2);
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+
+    // Cancelling a landed-but-untaken answer clears ready and busy and drops the answer.
+    search.request(3, |n| n);
+    eventually("third answer lands", || wakes.load(Ordering::SeqCst) == 2);
+    assert!(search.has_ready());
+    assert!(search.is_busy());
+    search.cancel();
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+    assert_eq!(search.take(), None);
+
+    // request_if_changed with the same key preserves an untaken answer.
+    search.request_if_changed(&4u32, |n| n);
+    eventually("keyed answer lands", || wakes.load(Ordering::SeqCst) == 3);
+    search.request_if_changed(&4u32, |n| n + 100);
+    assert!(!search.is_pending());
+    assert!(search.has_ready());
+    assert!(search.is_busy());
+    assert_eq!(search.take(), Some(4));
+    assert!(!search.is_busy());
+
+    // request_opt returning None settles directly to idle without ready.
+    let (open_none, wait_none) = gate();
+    search.request_opt((), move |_| { wait_none(); None });
+    open_none.wait_started();
+    assert!(search.is_pending() && !search.has_ready() && search.is_busy());
+    open_none.open();
+    eventually("None request settles", || !search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+
+    // A panicking request settles directly to idle without ready.
+    search.request((), |_| -> u32 { panic!("boom") });
+    eventually("panicking request settles", || !search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+
+    // Cancelling a debounced (Waiting) request before it starts clears pending and busy.
+    let debounced = Latest::<u32>::on(pool(), None).debounce(Duration::from_secs(60));
+    debounced.request(1, |n| n);
+    assert!(debounced.is_pending() && !debounced.has_ready() && debounced.is_busy());
+    debounced.cancel();
+    assert!(!debounced.is_pending() && !debounced.has_ready() && !debounced.is_busy());
+}
+
+#[test]
+fn is_busy_never_flickers_false_across_worker_landing_or_supersede() {
+    let (search, wakes) = latest::<usize>();
+    for i in 1..=16usize {
+        let (open_a, wait_a) = gate();
+        search.request(i * 2 - 1, move |n| { wait_a(); n });
+        open_a.wait_started();
+
+        let saw_false = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            struct SignalOnDrop<'a>(&'a AtomicBool);
+            impl Drop for SignalOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    if !search.is_busy() {
+                        saw_false.store(true, Ordering::SeqCst);
+                    }
+                    std::hint::spin_loop();
+                }
+            });
+            let _signal_done = SignalOnDrop(&done);
+
+            // Transition 1: Running -> Settled(Some(_)).
+            open_a.open();
+            eventually("first answer lands", || wakes.load(Ordering::SeqCst) == i * 2 - 1);
+            assert!(search.has_ready());
+
+            // Transition 2: Settled(Some(_)) -> Waiting -> Running -> Settled(Some(_)).
+            search.request(i * 2, |n| n);
+            eventually("superseding answer lands", || wakes.load(Ordering::SeqCst) == i * 2);
+            assert!(search.has_ready());
+        });
+
+        assert!(
+            !saw_false.load(Ordering::SeqCst),
+            "is_busy flickered false before take() on iteration {i}"
+        );
+        assert!(!search.is_pending());
+        assert!(search.has_ready());
+        assert!(search.is_busy());
+        assert_eq!(search.take(), Some(i * 2));
+        assert!(!search.is_pending());
+        assert!(!search.has_ready());
+        assert!(!search.is_busy());
+    }
+}
