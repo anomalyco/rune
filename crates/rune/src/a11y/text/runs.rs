@@ -30,7 +30,7 @@ pub(crate) struct Line {
 /// run's right edge) and links sibling runs of the same visual line with `continues_line`.
 pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::PillChip], s: f32, origin: [f32; 2]) -> Vec<Line> {
     if let TextFlow::Custom(c) = layout {
-        return custom_lines(c, content, origin);
+        return custom_lines(c, content, s, origin);
     }
     let mut out = Vec::new();
     let waiting = match layout {
@@ -314,59 +314,182 @@ pub(super) fn push_piece_lines_in(
     finish_piece_newline(&p, content, first, total > 0 && last_built == Some(total - 1), false, out);
 }
 
-/// End byte in `content` of `layout`'s last laid-out line (mapped through [`Piece::content`],
-/// plus any paragraph-ending line break), in O(1) without building every line.
-fn custom_lines(custom: &crate::text::CustomTextLayout, content: &str, origin: [f32; 2]) -> Vec<Line> {
-    custom
-        .measured
-        .lines
-        .iter()
-        .filter_map(|l| {
-            let words = content.get(l.bytes.clone())?;
-            let ascii = words.is_ascii();
-            let n = if ascii { words.len() } else { words.chars().count() };
-            let mut lengths = if ascii { vec![1u8; n] } else { Vec::with_capacity(n) };
-            let (mut positions, mut widths) = (Vec::with_capacity(n), Vec::with_capacity(n));
-            let line_x0 = l.clusters.first().map_or(0.0, |c| c.x.start);
-            let mut push_at = |cursor_b: usize| {
-                let (cx0, cw) = l
-                    .clusters
-                    .iter()
-                    .find(|cl| cl.bytes.start <= cursor_b && cursor_b < cl.bytes.end)
-                    .map_or((0.0, 0.0), |cl| {
-                        let span_w = (cl.x.end - cl.x.start).max(0.0);
-                        (cl.x.start - line_x0, if cl.bytes.start == cursor_b { span_w } else { 0.0 })
-                    });
-                positions.push(cx0.max(0.0));
-                widths.push(cw);
-            };
-            if ascii {
-                for cursor_b in l.bytes.start..l.bytes.end { push_at(cursor_b); }
-            } else {
-                let mut cursor_b = l.bytes.start;
-                for ch in words.chars() {
-                    push_at(cursor_b);
-                    let len = ch.len_utf8();
-                    lengths.push(len as u8);
-                    cursor_b += len;
-                }
+#[inline]
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+fn non_neg_finite(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn custom_line_x0(line: &crate::text::MeasuredLine) -> f32 {
+    if !line.clusters.is_empty() {
+        let mut lo = f32::INFINITY;
+        for cl in &line.clusters {
+            lo = lo.min(finite_or_zero(cl.x.start).min(finite_or_zero(cl.x.end)));
+        }
+        if lo.is_finite() {
+            return lo;
+        }
+    }
+    if !line.carets.is_empty() {
+        let mut lo = f32::INFINITY;
+        for c in &line.carets {
+            lo = lo.min(finite_or_zero(c.x));
+        }
+        if lo.is_finite() {
+            return lo;
+        }
+    }
+    0.0
+}
+
+/// Number of line-ending bytes (`\r\n`, `\n`, or bare `\r` on a hard break) immediately following
+/// `line.bytes.end` in `content` before `next_start` (or end of `content` for a trailing hard break).
+fn custom_line_break_len(
+    line: &crate::text::MeasuredLine,
+    next_start: Option<usize>,
+    content: &str,
+) -> usize {
+    let end = line.bytes.end;
+    let Some(limit) = next_start.map(|ns| ns.min(content.len())).or_else(|| {
+        (line.end == crate::text::LineEnd::HardBreak).then_some(content.len())
+    }) else {
+        return 0;
+    };
+    if end >= limit {
+        return 0;
+    }
+    let gap = content.as_bytes().get(end..limit).unwrap_or_default();
+    if gap.starts_with(b"\r\n") {
+        2
+    } else if gap.starts_with(b"\n") {
+        1
+    } else if line.end == crate::text::LineEnd::HardBreak && gap.starts_with(b"\r") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Builds one accessible `Line` from `custom.measured.lines[idx]`, scaling provider logical points
+/// by `custom.scale / s`, attaching any trailing hard line break, and mapping cluster geometry in
+/// `O(N)` over byte-ordered clusters.
+pub(super) fn build_custom_line(
+    custom: &crate::text::CustomTextLayout,
+    idx: usize,
+    content: &str,
+    s: f32,
+    origin: [f32; 2],
+    with_word_starts: bool,
+) -> Option<Line> {
+    let l = custom.measured.lines.get(idx)?;
+    let words = content.get(l.bytes.clone())?;
+    let pt_scale = if s.is_finite() && s > 0.0 { custom.scale / s } else { 1.0 };
+    let next_start = custom.measured.lines.get(idx + 1).map(|n| n.bytes.start);
+    let br = custom_line_break_len(l, next_start, content);
+    let ascii = words.is_ascii();
+    let n = if ascii { words.len() } else { words.chars().count() };
+    let cap = n + usize::from(br > 0);
+    let mut lengths = if ascii {
+        let mut v = Vec::with_capacity(cap);
+        v.resize(n, 1u8);
+        v
+    } else {
+        Vec::with_capacity(cap)
+    };
+    let (mut positions, mut widths) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+    let line_x0 = custom_line_x0(l);
+
+    let clusters = &l.clusters;
+    let sorted = clusters.windows(2).all(|w| w[0].bytes.start <= w[1].bytes.start);
+    let order: Vec<usize> = if sorted {
+        Vec::new()
+    } else {
+        let mut ord: Vec<usize> = (0..clusters.len()).collect();
+        ord.sort_by_key(|&i| clusters[i].bytes.start);
+        ord
+    };
+    let mut ci = 0usize;
+    let mut push_at = |cursor_b: usize| {
+        let matched = if sorted {
+            while ci < clusters.len() && clusters[ci].bytes.end <= cursor_b {
+                ci += 1;
             }
-            Some(Line {
-                range: l.bytes.clone(),
-                text: None,
-                raw_offsets: None,
-                rect: [origin[0] + line_x0, origin[1] + l.top, l.full_advance.max(l.advance).max(0.0), l.height.max(0.0)],
-                lengths,
-                positions,
-                widths,
-                word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
-                rtl: false,
-                continues_line: false,
-            })
-        })
+            clusters.get(ci).filter(|cl| cl.bytes.start <= cursor_b)
+        } else {
+            while ci < order.len() && clusters[order[ci]].bytes.end <= cursor_b {
+                ci += 1;
+            }
+            order.get(ci).map(|&i| &clusters[i]).filter(|cl| cl.bytes.start <= cursor_b)
+        };
+        let (cx0, cw) = matched.map_or((0.0, 0.0), |cl| {
+            let cs = finite_or_zero(cl.x.start);
+            let ce = finite_or_zero(cl.x.end);
+            let (lo, hi) = (cs.min(ce), cs.max(ce));
+            let span_w = (hi - lo).max(0.0);
+            (
+                (lo - line_x0).max(0.0) * pt_scale,
+                if cl.bytes.start == cursor_b { span_w * pt_scale } else { 0.0 },
+            )
+        });
+        positions.push(cx0);
+        widths.push(cw);
+    };
+    if ascii {
+        for cursor_b in l.bytes.start..l.bytes.end {
+            push_at(cursor_b);
+        }
+    } else {
+        let mut cursor_b = l.bytes.start;
+        for ch in words.chars() {
+            push_at(cursor_b);
+            let len = ch.len_utf8();
+            lengths.push(len as u8);
+            cursor_b += len;
+        }
+    }
+    let word_starts = if with_word_starts {
+        rune_text::segmenter::word_starts_for_lengths(words, &lengths)
+    } else {
+        Vec::new()
+    };
+    let line_w = non_neg_finite(l.full_advance).max(non_neg_finite(l.advance)) * pt_scale;
+    let line_h = non_neg_finite(l.height) * pt_scale;
+    if br > 0 {
+        lengths.push(br as u8);
+        positions.push(line_w);
+        widths.push(0.0);
+    }
+    Some(Line {
+        range: l.bytes.start..(l.bytes.end + br),
+        text: None,
+        raw_offsets: None,
+        rect: [
+            origin[0] + line_x0 * pt_scale,
+            origin[1] + finite_or_zero(l.top) * pt_scale,
+            line_w,
+            line_h,
+        ],
+        lengths,
+        positions,
+        widths,
+        word_starts,
+        rtl: false,
+        continues_line: false,
+    })
+}
+
+fn custom_lines(custom: &crate::text::CustomTextLayout, content: &str, s: f32, origin: [f32; 2]) -> Vec<Line> {
+    (0..custom.measured.lines.len())
+        .filter_map(|idx| build_custom_line(custom, idx, content, s, origin, true))
         .collect()
 }
 
+/// End byte in `content` of `layout`'s last laid-out line (mapped through [`Piece::content`],
+/// plus any paragraph-ending line break), in O(1) without building every line.
 pub(super) fn layout_end_byte(layout: TextFlow<'_>, content: &str) -> Option<usize> {
     if let TextFlow::Custom(c) = layout {
         return c.end_byte(content);

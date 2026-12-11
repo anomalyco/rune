@@ -243,16 +243,42 @@ fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> 
     let content = spec.display_str(Some(input));
     let layout = tl.view();
     let (origin, px) = super::node_text_origin(view, i, spec, layout);
-    let layout_h = layout.spec_height_with_mode(spec.style, view.scale(), spec.exact_lines, spec.cold.line_height_mode);
+    let base_h = layout.spec_height_with_mode(spec.style, view.scale(), spec.exact_lines, spec.cold.line_height_mode);
+    let layout_h = match layout {
+        crate::text::TextFlow::Custom(c) => base_h.max(c.height),
+        _ => base_h,
+    };
     let raw_top = (clip_y[0] - origin[1]) * px;
     let raw_bot = (clip_y[1] - origin[1]) * px;
     let mut out = Vec::new();
     if clip_y[1] > clip_y[0] && raw_bot >= 0.0 && raw_top <= layout_h {
         let top_px = raw_top.max(0.0);
         let bot_px = raw_bot.max(top_px);
-        for p in layout.pieces_in(top_px, bot_px).filter(|p| p.shaped) {
-            if out.len() >= MAX_DRAWN_LINES { break; }
-            push_piece_lines_in(layout, p, content, px, origin, Some((top_px, bot_px)), MAX_DRAWN_LINES, &mut out);
+        match layout {
+            crate::text::TextFlow::Custom(custom) => {
+                let cs = custom.scale;
+                for (idx, line) in custom.measured.lines.iter().enumerate() {
+                    if out.len() >= MAX_DRAWN_LINES {
+                        break;
+                    }
+                    let top = if line.top.is_finite() { line.top } else { 0.0 };
+                    let h = if line.height.is_finite() { line.height.max(0.0) } else { 0.0 };
+                    let ly0 = top * cs;
+                    let ly1 = (top + h) * cs;
+                    if ly1 < top_px || ly0 > bot_px {
+                        continue;
+                    }
+                    if let Some(built) = runs::build_custom_line(custom, idx, content, px, origin, false) {
+                        out.push(built);
+                    }
+                }
+            }
+            _ => {
+                for p in layout.pieces_in(top_px, bot_px).filter(|p| p.shaped) {
+                    if out.len() >= MAX_DRAWN_LINES { break; }
+                    push_piece_lines_in(layout, p, content, px, origin, Some((top_px, bot_px)), MAX_DRAWN_LINES, &mut out);
+                }
+            }
         }
     }
     if input.edit.focused && out.len() < MAX_DRAWN_LINES {
@@ -268,55 +294,115 @@ fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> 
                 || (l.range.start == caret && l.range.end == caret)
                 || (caret == l.range.end && caret == content.len() && !content.ends_with('\n'))
         });
-        if !covered && !matches!(layout, crate::text::TextFlow::Custom(_)) {
-            let cp = layout.piece_at(caret);
-            if cp.shaped {
-                let shaped_caret = cp.shaped(caret);
-                let total = cp.layout.len();
-                if (cp.is_blank() || total == 0) && !cp.is_whole() {
-                    let mut single = Vec::new();
-                    push_piece_lines_in(layout, cp, content, px, origin, None, 1, &mut single);
-                    if let Some(cl) = single.pop() {
-                        let pos = out.partition_point(|l| l.range.start < cl.range.start);
-                        out.insert(pos, cl);
-                    }
-                } else if total > 0 {
-                    let (mut lo, mut hi) = (0usize, total - 1);
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let end = cp.layout.get(mid).map_or(0, |ln| ln.text_range().end);
-                        if end < shaped_caret || (end == shaped_caret && !upstream) {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
+        if !covered {
+            if let crate::text::TextFlow::Custom(custom) = layout {
+                if let Some(li) = custom_caret_line_index(&custom.measured.lines, caret, upstream)
+                    && let Some(cl) = runs::build_custom_line(custom, li, content, px, origin, false)
+                    && !out.iter().any(|l| l.range == cl.range)
+                {
+                    let pos = out.partition_point(|l| l.range.start < cl.range.start);
+                    out.insert(pos, cl);
+                }
+            } else {
+                let cp = layout.piece_at(caret);
+                if cp.shaped {
+                    let shaped_caret = cp.shaped(caret);
+                    let total = cp.layout.len();
+                    if (cp.is_blank() || total == 0) && !cp.is_whole() {
+                        let mut single = Vec::new();
+                        push_piece_lines_in(layout, cp, content, px, origin, None, 1, &mut single);
+                        if let Some(cl) = single.pop() {
+                            let pos = out.partition_point(|l| l.range.start < cl.range.start);
+                            out.insert(pos, cl);
                         }
-                    }
-                    let li = lo;
-                    if let Some(ln) = cp.layout.get(li)
-                        && let Some(mut cl) = build_visual_line(&cp, ln, content, px, origin)
-                    {
-                        // A whole layout's piece ends at `usize::MAX`, past any break.
-                        let br = if cp.is_whole() {
-                            0
-                        } else if content.as_bytes().get(cp.end..cp.end + 2) == Some(b"\r\n") {
-                            2
-                        } else if content.as_bytes().get(cp.end) == Some(&b'\n') {
-                            1
-                        } else {
-                            0
-                        };
-                        if li + 1 == total && br > 0 {
-                            cl.range.end += br;
-                            cl.lengths.push(br as u8);
-                            cl.positions.push(if cl.rtl { 0.0 } else { cl.rect[2] });
-                            cl.widths.push(0.0);
+                    } else if total > 0 {
+                        let (mut lo, mut hi) = (0usize, total - 1);
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let end = cp.layout.get(mid).map_or(0, |ln| ln.text_range().end);
+                            if end < shaped_caret || (end == shaped_caret && !upstream) {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
                         }
-                        let pos = out.partition_point(|l| l.range.start < cl.range.start);
-                        out.insert(pos, cl);
+                        let li = lo;
+                        if let Some(ln) = cp.layout.get(li)
+                            && let Some(mut cl) = build_visual_line(&cp, ln, content, px, origin)
+                        {
+                            // A whole layout's piece ends at `usize::MAX`, past any break.
+                            let br = if cp.is_whole() {
+                                0
+                            } else if content.as_bytes().get(cp.end..cp.end + 2) == Some(b"\r\n") {
+                                2
+                            } else if content.as_bytes().get(cp.end) == Some(&b'\n') {
+                                1
+                            } else {
+                                0
+                            };
+                            if li + 1 == total && br > 0 {
+                                cl.range.end += br;
+                                cl.lengths.push(br as u8);
+                                cl.positions.push(if cl.rtl { 0.0 } else { cl.rect[2] });
+                                cl.widths.push(0.0);
+                            }
+                            let pos = out.partition_point(|l| l.range.start < cl.range.start);
+                            out.insert(pos, cl);
+                        }
                     }
                 }
             }
         }
     }
     out
+}
+
+fn custom_caret_line_index(
+    lines: &[crate::text::MeasuredLine],
+    caret: usize,
+    upstream: bool,
+) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let side = if upstream {
+        crate::text::CaretSide::Upstream
+    } else {
+        crate::text::CaretSide::Downstream
+    };
+    if let Some(i) = lines.iter().position(|l| {
+        l.bytes.start <= caret
+            && caret <= l.bytes.end
+            && l.carets.iter().any(|c| c.byte == caret && c.side == side)
+    }) {
+        return Some(i);
+    }
+    if upstream
+        && let Some(i) = lines
+            .iter()
+            .position(|l| l.end == crate::text::LineEnd::SoftWrap && l.bytes.end == caret)
+    {
+        return Some(i);
+    }
+    if !upstream
+        && let Some(i) = lines.iter().position(|l| l.bytes.start == caret)
+    {
+        return Some(i);
+    }
+    if let Some(i) = lines.iter().position(|l| l.bytes.start <= caret && caret < l.bytes.end) {
+        return Some(i);
+    }
+    if let Some(i) = lines.iter().position(|l| l.bytes.start <= caret && caret == l.bytes.end) {
+        return Some(i);
+    }
+    if caret < lines[0].bytes.start {
+        return Some(0);
+    }
+    let mut best = lines.len() - 1;
+    for (i, l) in lines.iter().enumerate() {
+        if l.bytes.start <= caret {
+            best = i;
+        }
+    }
+    Some(best)
 }

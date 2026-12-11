@@ -398,8 +398,24 @@ impl CustomTextLayout {
             return Some(0);
         }
         let last = self.measured.lines.last()?;
-        let end = last.bytes.end.min(content.len());
-        Some(end)
+        if last.bytes.end > content.len() {
+            return None;
+        }
+        let end = last.bytes.end;
+        let br = if last.end == LineEnd::HardBreak {
+            if content.as_bytes().get(end..end + 2) == Some(b"\r\n") {
+                2
+            } else if content.as_bytes().get(end) == Some(&b'\n')
+                || content.as_bytes().get(end) == Some(&b'\r')
+            {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        Some(end + br)
     }
 
     fn line_index_for_cursor(&self, at: usize, side: Affinity) -> Option<usize> {
