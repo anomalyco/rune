@@ -128,7 +128,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     /// Creates an ungauged budget stamped with the active runtime's own commit generation
     /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
-    #[cfg(feature = "studio")]
+    #[cfg(feature = "code-editor")]
     pub(crate) fn per_runtime(limit: usize) -> Self {
         Self::build(limit, true, None)
     }
@@ -460,7 +460,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     /// Evicts the least-recently-used entries other than `keep` (regardless of commit age) until
     /// total tracked bytes are at or below `max_bytes`.
-    #[cfg(feature = "studio")]
+    #[cfg(feature = "code-editor")]
     pub(crate) fn evict_lru_to(&mut self, max_bytes: usize, keep: &K) {
         if self.bytes <= max_bytes {
             return;
