@@ -817,3 +817,181 @@ fn runtime_mid_stream_edit_certifies_unchanged_prefix_and_suffix_and_clears_suff
         ));
     }
 }
+
+#[test]
+fn subtree_rejects_has_outline_glyph_landing_to_still_and_non_zero_capture_slot() {
+    struct SimpleScene {
+        tail: LiveText,
+    }
+    fn view(s: &SimpleScene, _: &mut Cx<SimpleScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(static_rows("lead", 12))
+            .child(
+                text("seed")
+                    .key("tail")
+                    .size(200.0, 18.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.tail),
+            )
+    }
+
+    let scene = SimpleScene {
+        tail: LiveText::new("v0"),
+    };
+    let mut rt = Runtime::new(scene, view, (320.0, 320.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    rt.state.tail.set("v1");
+    rt.frame(1.0 / 60.0);
+
+    let nodes = &rt.core().tree.nodes;
+    let list_idx = nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("lead_list"))
+        .unwrap();
+    let max_inst = rt.instances.len();
+
+    let kept = |r: &Runtime<SimpleScene>| {
+        r.core()
+            .subtree_is_unshifted_keep_copy(list_idx, list_idx as u32, max_inst)
+    };
+    assert!(kept(&rt));
+
+    // 1. `Landing -> Still`: `HAS_OUTLINE_GLYPH` present on prev only (or both while still).
+    rt.core_mut().paint.keep.prev_shift[list_idx].flags |= super::shift::HAS_OUTLINE_GLYPH;
+    assert!(!kept(&rt));
+    rt.core_mut().paint.keep.shift[list_idx].flags |= super::shift::HAS_OUTLINE_GLYPH;
+    assert!(!kept(&rt));
+    rt.core_mut().paint.keep.prev_shift[list_idx].flags &= !super::shift::HAS_OUTLINE_GLYPH;
+    rt.core_mut().paint.keep.shift[list_idx].flags &= !super::shift::HAS_OUTLINE_GLYPH;
+    assert!(kept(&rt));
+
+    // 2. Cleared `REC_FLAG_KEPT_COPY` and non-zero `capture_slot` must both reject.
+    rt.core_mut().paint.keep.recs[list_idx].set_kept_copy(false);
+    assert!(!kept(&rt));
+    rt.core_mut().paint.keep.recs[list_idx].set_kept_copy(true);
+    rt.core_mut().paint.keep.recs[list_idx].capture_slot = 1;
+    assert!(!kept(&rt));
+    rt.core_mut().paint.keep.recs[list_idx].capture_slot = 0;
+    rt.core_mut().paint.keep.prev[list_idx].capture_slot = 1;
+    assert!(!kept(&rt));
+}
+
+#[test]
+fn empty_patched_loop_tick_replaces_stale_proof_and_hold_promote_requires_flag() {
+    struct HoldScene {
+        passive_rev: Rc<Cell<u64>>,
+        tail: LiveText,
+    }
+    fn view(s: &HoldScene, _: &mut Cx<HoldScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let rev = Rc::clone(&s.passive_rev);
+        let rev_c = Rc::clone(&s.passive_rev);
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(static_rows("lead", 48))
+            .child(
+                el().key("chart")
+                    .size(160.0, 16.0)
+                    .shape_with_rev(rev, move |[w, h], _, sh| {
+                        bar_shape(rev_c.get() as u32, 3, w, h, sh)
+                    }),
+            )
+            .child(
+                text("seed")
+                    .key("tail")
+                    .size(200.0, 18.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.tail),
+            )
+    }
+
+    let dt = 1.0 / 60.0;
+    let rev = Rc::new(Cell::new(0u64));
+    let scene = HoldScene {
+        passive_rev: Rc::clone(&rev),
+        tail: LiveText::new("v0"),
+    };
+    let mut rt = Runtime::new(scene, view, (320.0, 480.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    let p0 = rt.upload_prefix_proof().expect("seed proof");
+
+    // 1. Empty `patched` loop tick keeps `active_stream_gen` intact while replacing any prior
+    //    `last_proof` with a zero-edge identity proof so a rendered no-op never exposes stale data.
+    rt.state.tail.set("v1");
+    rt.frame(dt);
+    let p1 = rt.upload_prefix_proof().expect("frame 1 proof");
+    assert_eq!(p1.base_stream_gen, p0.next_stream_gen);
+    assert!(p1.prefix_len >= 2 * BLOCK);
+    rt.core_mut().note_upload_prefix_loop_patch(&[]);
+    let id = rt.upload_prefix_proof().expect("empty loop identity proof");
+    assert_eq!(
+        (
+            id.base_stream_gen,
+            id.next_stream_gen,
+            id.prefix_len,
+            id.suffix_len
+        ),
+        (p1.next_stream_gen, p1.next_stream_gen, 0, 0)
+    );
+    let hold_frame = |r: &Runtime<HoldScene>| r.core().paint.fast.upload_prefix.hold_build_frame;
+    let hold_step = |r: &mut Runtime<HoldScene>, msg: &str| {
+        r.state.tail.set(msg);
+        crate::runtime::RuntimeCore::with_passive_shape_mode_in(
+            r,
+            Runtime::core_mut,
+            crate::el::PassiveShapeMode::Hold,
+            |r| {
+                r.frame(dt);
+            },
+        );
+    };
+    assert_eq!(hold_frame(&rt), None);
+
+    // 2. Hold build WITHOUT a dirty passive shape must NOT arm `hold_build_frame`.
+    hold_step(&mut rt, "v2 hold clean passive");
+    assert_eq!(hold_frame(&rt), None);
+
+    // 3. Hold build WITH dirty passive arms `hold_build_frame`; `allow_promote_hold == false`
+    //    chains off the Hold build's active gen instead of promoting its prior baseline.
+    rev.set(1);
+    hold_step(&mut rt, "v3 hold dirty passive");
+    let p_hold = rt.upload_prefix_proof().expect("hold build proof");
+    assert_eq!(hold_frame(&rt), Some(rt.core().paint.keep.frame));
+    let (pre_paint, pre_len) = (rt.core().paint_count(), rt.instances.len());
+    rt.core_mut().finish_upload_prefix_splice(
+        (pre_paint, pre_len),
+        (p_hold.prefix_len, pre_len),
+        false,
+        false,
+        false,
+    );
+    let p_no_prom = rt
+        .upload_prefix_proof()
+        .expect("non-promoting splice proof");
+    assert_eq!(p_no_prom.base_stream_gen, p_hold.next_stream_gen);
+    assert_eq!(hold_frame(&rt), None);
+
+    // 4. Quiet passive splice (`allow_promote_hold == true`) promotes a same-frame Hold build.
+    hold_step(&mut rt, "v4 hold promote");
+    let p_hold2 = rt.upload_prefix_proof().expect("hold build #2 proof");
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert!(rt.core().paint.fast.last_repaint_spliced);
+    let p_prom = rt.upload_prefix_proof().expect("promoted splice proof");
+    assert_eq!(p_prom.base_stream_gen, p_hold2.base_stream_gen);
+    assert!(p_prom.prefix_len >= 2 * BLOCK);
+    assert_eq!(hold_frame(&rt), None);
+}

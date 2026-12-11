@@ -267,8 +267,9 @@ impl RuntimeCore {
         let next_gen = self.paint.fast.upload_prefix.alloc_stream_gen();
         let (prefix_len, suffix_len, compared, prefix_has_layers) =
             self.compute_certified_upload_prefix();
-        let hold_frame = (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold)
-            .then_some(self.paint.keep.frame);
+        let hold_frame = (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
+            && self.has_dirty_passive_shape())
+        .then_some(self.paint.keep.frame);
         let base = if prefix_len > 0 || suffix_len > 0 {
             let t = &self.paint.fast.upload_prefix;
             (t.prev_paint, t.prev_stream_gen, t.prev_len)
@@ -312,7 +313,7 @@ impl RuntimeCore {
                 .fold((self.instances.len(), 0usize), |(a, b), &s| {
                     (a.min(s as usize), b.max(s as usize + 1))
                 });
-            self.finish_upload_prefix_splice(pre_paint, pre_len, lo, hi, false, true);
+            self.finish_upload_prefix_splice((pre_paint, pre_len), (lo, hi), false, true, false);
         } else {
             self.note_upload_prefix_loop_patch(patched);
         }
@@ -322,10 +323,27 @@ impl RuntimeCore {
     /// `active_stream_gen` in the shared bit-63 patched namespace and clamping the next `build()`
     /// proof to exclude every mutated slot.
     pub(in crate::runtime) fn note_upload_prefix_loop_patch(&mut self, patched: &[u32]) {
+        let cur_len = self.instances.len();
         if patched.is_empty() {
+            let t = &self.paint.fast.upload_prefix;
+            if !self.paint.is_snapshot() && t.active_stream_gen != 0 && t.active_len == cur_len {
+                let active_gen = t.active_stream_gen;
+                let paint = self.paint_count();
+                let proof = self.make_upload_prefix_proof(
+                    (paint, active_gen, cur_len),
+                    active_gen,
+                    (0, 0),
+                    false,
+                    0,
+                );
+                let t = &mut self.paint.fast.upload_prefix;
+                t.hold_build_frame = None;
+                t.last_proof = Some(proof);
+            } else {
+                self.paint.fast.upload_prefix.hold_build_frame = None;
+            }
             return;
         }
-        let cur_len = self.instances.len();
         let t = &self.paint.fast.upload_prefix;
         if self.paint.is_snapshot() || t.active_stream_gen == 0 || t.active_len != cur_len {
             self.paint.fast.upload_prefix.invalidate();
@@ -358,17 +376,18 @@ impl RuntimeCore {
     /// optional trailing `suffix_len` when `!any_delta`) proof instead of `NoCandidate`.
     pub(in crate::runtime::paint) fn finish_upload_prefix_splice(
         &mut self,
-        pre_paint: u64,
-        pre_len: usize,
-        mut dirty_min: usize,
-        mut dirty_max_end: usize,
+        pre: (u64, usize),
+        dirty: (usize, usize),
         any_delta: bool,
         check_enclosing_layers: bool,
+        allow_promote_hold: bool,
     ) {
         if self.paint.is_snapshot() {
             self.paint.fast.upload_prefix.invalidate();
             return;
         }
+        let (pre_paint, pre_len) = pre;
+        let (mut dirty_min, mut dirty_max_end) = dirty;
         let cur_len = self.instances.len();
         if check_enclosing_layers {
             if dirty_min < cur_len
@@ -385,7 +404,8 @@ impl RuntimeCore {
             }
         }
         let t = &self.paint.fast.upload_prefix;
-        let promoting_hold = t.hold_build_frame == Some(self.paint.keep.frame)
+        let promoting_hold = allow_promote_hold
+            && t.hold_build_frame == Some(self.paint.keep.frame)
             && t.active_stream_gen != 0
             && t.active_len == pre_len;
         let (base, p_cap, s_cap) = if promoting_hold && let Some(hold) = t.last_proof {
@@ -888,6 +908,8 @@ impl RuntimeCore {
             || (k.has_lifted && k.scan_flag(i, SCAN_LIFTED_EXCL))
             || !now.keep
             || !was.keep
+            || now.capture_slot != 0
+            || was.capture_slot != 0
             || now.id != was.id
             || now.epoch != was.epoch
             || now.own != was.own
@@ -896,21 +918,43 @@ impl RuntimeCore {
             || now.inst[1] < now.inst[0]
             || (now.inst[1] as usize) > max_inst
             || (now_shift.flags & shift::HAS_LAYER) != (was_shift.flags & shift::HAS_LAYER)
+            || (now_shift.flags & shift::HAS_OUTLINE_GLYPH)
+                != (was_shift.flags & shift::HAS_OUTLINE_GLYPH)
             || now_shift.inh_base != was_shift.inh_base
             || !f32_slice_bits_eq(&now_shift.origin, &was_shift.origin)
         {
             return false;
         }
+        if (was_shift.flags & shift::HAS_OUTLINE_GLYPH) != 0 {
+            let pcold = self.tree.nodes[i].parent().map_or(&InhCold::DEFAULT, |p| {
+                self.paint.inh_cold_of(&self.paint.inh_scratch[p])
+            });
+            if !(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]) || pcold.rigid_corr != [0.0; 2] {
+                return false;
+            }
+        }
         #[cfg(debug_assertions)]
-        if !k.force_copy
-            && (k.verify.get(i).copied() != Some(o_raw)
-                || k.verify_shift.get(i).copied().flatten().is_some())
+        let copied_ok = if k.force_copy {
+            now.kept_copy()
+        } else {
+            k.verify.get(i).copied() == Some(o_raw)
+                && k.verify_shift.get(i).copied().flatten().is_none()
+        };
+        #[cfg(not(debug_assertions))]
+        let copied_ok = {
+            let _ = o_raw;
+            now.kept_copy()
+        };
+        if !copied_ok {
+            return false;
+        }
+
+        let (now_pr, was_pr) = (now.pages(&k.rec_extras), was.pages(&k.prev_rec_extras));
+        if k.pages.get(now_pr[0] as usize..now_pr[1] as usize)
+            != k.prev_pages.get(was_pr[0] as usize..was_pr[1] as usize)
         {
             return false;
         }
-        #[cfg(not(debug_assertions))]
-        let _ = o_raw;
-
         let (now_ir, was_ir) = (now.images(&k.rec_extras), was.images(&k.prev_rec_extras));
         if k.images.get(now_ir[0] as usize..now_ir[1] as usize)
             != k.prev_images.get(was_ir[0] as usize..was_ir[1] as usize)

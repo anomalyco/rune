@@ -213,6 +213,16 @@ impl super::PaintRec {
     }
 
     #[inline(always)]
+    pub(super) fn kept_copy(self) -> bool {
+        (self.flags & super::REC_FLAG_KEPT_COPY) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_kept_copy(&mut self, kept: bool) {
+        if kept { self.flags |= super::REC_FLAG_KEPT_COPY; } else { self.flags &= !super::REC_FLAG_KEPT_COPY; }
+    }
+
+    #[inline(always)]
     pub(in crate::runtime::paint) fn range(self, extras: &[[u32; 2]], bit: u8) -> [u32; 2] {
         if (self.range_mask & bit) == 0 {
             [0, 0]
@@ -324,6 +334,7 @@ impl super::PaintRec {
             end: self.end - o as u32 + i as u32,
             inst: sh(self.inst, root_inst0, b[0]),
             extra_base,
+            flags: self.flags & !super::REC_FLAG_KEPT_COPY,
             capture_slot: if self.capture_slot == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT },
             ..self
         }

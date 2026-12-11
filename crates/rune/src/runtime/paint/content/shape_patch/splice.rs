@@ -376,7 +376,7 @@ impl RuntimeCore {
         } else {
             self.paint.keep.cycles.begin(self.commit.commits);
         }
-        self.finish_upload_prefix_splice(pre_paint, pre_len, dirty_min, dirty_max_end, any_delta, false);
+        self.finish_upload_prefix_splice((pre_paint, pre_len), (dirty_min, dirty_max_end), any_delta, false, true);
         scratch.clear();
         self.paint.fast.splice_scratch = scratch;
         #[cfg(test)]

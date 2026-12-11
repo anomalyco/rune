@@ -50,6 +50,23 @@ fn slot_in_ranges(ranges: &[Range<u32>], slot: u32) -> bool {
         .is_ok()
 }
 
+impl Uploads {
+    /// Returns `false` when `proof` is a synchronized bit-63 loop proof whose `base_stream_gen`
+    /// does not match the currently installed `shadow_stamp.stream_gen` (an intervening loop step
+    /// missed presentation, so `patched` may omit slots mutated on the dropped frame).
+    #[inline]
+    pub(crate) fn patched_loop_stream_matches(
+        &self,
+        proof: Option<&prefix::UploadPrefixProof>,
+    ) -> bool {
+        let Some(p) = proof.filter(|p| (p.next_stream_gen & (1u64 << 63)) != 0) else {
+            return true;
+        };
+        self.shadow_stamp
+            .is_some_and(|stamp| p.base_stream_gen != 0 && stamp.stream_gen == p.base_stream_gen)
+    }
+}
+
 impl Renderer {
     /// Whether `self.compact_glyphs` is already synchronized with `instances` for `allow_compact`
     /// when `dirty_spans` is empty and the instance count is unchanged.
@@ -219,6 +236,9 @@ impl Renderer {
         let compact_allowed = allow_compact && self.compact_glyphs_allowed();
 
         if let Some((paint, Some(patched), _)) = &next
+            && self
+                .uploads
+                .patched_loop_stream_matches(next_prefix.as_ref())
             && matches!(
                 &self.uploads.baseline,
                 Baseline::Shadow { instances: held, held_paint, .. }

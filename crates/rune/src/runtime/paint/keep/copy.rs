@@ -157,7 +157,9 @@ impl RuntimeCore {
         let root_starts = r.extra_starts(&k.prev_rec_extras);
         for d in 0..len {
             let p = k.prev[o + d];
-            k.recs[i + d] = p.rebase(r.inst[0], root_starts, bases, &k.prev_rec_extras, &mut k.rec_extras, o, i, if d == 0 { root_up } else { p.up }, p.inh);
+            let mut rec = p.rebase(r.inst[0], root_starts, bases, &k.prev_rec_extras, &mut k.rec_extras, o, i, if d == 0 { root_up } else { p.up }, p.inh);
+            rec.set_kept_copy(true);
+            k.recs[i + d] = rec;
         }
         self.finish_kept_copy(i, o, len, r.inst[0], bases[0], Some([0.0, 0.0]));
     }

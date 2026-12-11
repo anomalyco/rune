@@ -602,6 +602,17 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
             assert!(stats.uploaded_bytes < stats.skipped_prefix_bytes);
             assert!(stats.compared_instances < (rig.rt_fast.instances.len() as u64) / 2);
         }
+
+        // Suffix-only edit (root fill at instance 0 changes -> prefix_len == 0, suffix_len >= 4 * BLOCK)
+        // must still validate and hit through `Renderer::prepare_ui` with byte-identical GPU pixels.
+        rig.mutate_instant(dt, |s| s.root_fill = rgb(0.14, 0.11, 0.20));
+        let (sp, sstats) = rig.render_and_check(&format!("copies={copies_mode} suffix-only"));
+        let sp = sp.expect("suffix-only proof");
+        assert_eq!(sp.prefix_len, 0);
+        assert!(sp.suffix_len >= 4 * BLOCK, "got suffix_len={}", sp.suffix_len);
+        assert_eq!((sstats.prefix_hits, sstats.prefix_fallbacks), (1, 0));
+        assert_eq!(sstats.skipped_prefix_instances, sp.suffix_len as u64);
+        assert_eq!(sstats.scanned_instances, (rig.rt_fast.instances.len() - sp.suffix_len) as u64);
     }
 }
 
@@ -941,35 +952,33 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
     let sync_before = rig.fast.uploads.shadow_stamp.expect("stamp before sync");
     let sync_gen = crate::render::upload::prefix::next_patched_stream_gen();
     let sync_proof = UploadPrefixProof {
-        base_paint: paint + 2,
-        base_stream_gen: sync_before.stream_gen,
-        base_len: next_insts.len(),
-        next_stream_gen: sync_gen,
-        prefix_len: 0,
-        suffix_len: 0,
-        prefix_has_layers: false,
-        scale_bits: sync_before.scale_bits,
-        paint_vp_bits: sync_before.paint_vp_bits,
-        text_emit_key: sync_before.text_emit_key,
-        proof_compared_instances: 0,
-        strict_verify: true,
+        base_paint: paint + 2, base_stream_gen: sync_before.stream_gen, base_len: next_insts.len(),
+        next_stream_gen: sync_gen, prefix_len: 0, suffix_len: 0, prefix_has_layers: false,
+        scale_bits: sync_before.scale_bits, paint_vp_bits: sync_before.paint_vp_bits,
+        text_emit_key: sync_before.text_emit_key, proof_compared_instances: 0, strict_verify: true,
     };
     next_insts[tail_slot as usize].fill[2] = 0.66;
-    rig.fast.next_instances_with_prefix(
-        paint + 2,
-        Some(vec![tail_slot]),
-        Some(sync_proof),
-        &next_insts,
-    );
-    rig.fast.prepare_ui(
-        &gpu.device,
-        &gpu.queue,
-        &mut rig.rt_fast.text.atlas,
-        &next_insts,
-        rig.size,
-    );
+    rig.fast.next_instances_with_prefix(paint + 2, Some(vec![tail_slot]), Some(sync_proof), &next_insts);
+    rig.fast.prepare_ui(&gpu.device, &gpu.queue, &mut rig.rt_fast.text.atlas, &next_insts, rig.size);
+    assert_eq!(rig.fast.uploads.shadow_stamp.expect("synced stamp").stream_gen, sync_gen);
+
+    // 5. Missed prior loop frame (stale base_stream_gen != shadow_stamp) declines arm_loop and
+    //    write_patched_slots, falling back to full shadow diff so unpatched slot 0 is uploaded.
+    let mut missed_insts = next_insts.clone();
+    missed_insts[0].fill[0] = 0.42;
+    missed_insts[tail_slot as usize].fill[2] = 0.55;
+    let missed_gen = crate::render::upload::prefix::next_patched_stream_gen();
+    let missed_proof = UploadPrefixProof {
+        base_stream_gen: sync_before.stream_gen, next_stream_gen: missed_gen, ..sync_proof
+    };
+    rig.fast.next_instances_with_prefix(paint + 2, Some(vec![tail_slot]), Some(missed_proof), &missed_insts);
     assert_eq!(
-        rig.fast.uploads.shadow_stamp.expect("synced stamp").stream_gen,
-        sync_gen
+        rig.fast.arm_loop(&gpu.device, &gpu.queue, paint + 2, &missed_insts, &[tail_slot], [0.0, 0.0, 0.0, 1.0], rig.size, rig.fast.format(), true),
+        Err("stream"),
+        "missed loop frame must decline arm_loop before partial damage"
     );
+    rig.fast.prepare_ui(&gpu.device, &gpu.queue, &mut rig.rt_fast.text.atlas, &missed_insts, rig.size);
+    assert!(!rig.fast.uploads.patched, "missed loop frame must fall back to shadow diff");
+    assert!(same(rig.fast.last_instances().expect("shadow after fallback"), &missed_insts));
+    assert_eq!(rig.fast.uploads.shadow_stamp.expect("recovered stamp").stream_gen, missed_gen);
 }
