@@ -43,6 +43,16 @@ use super::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        target_os = "android",
+        target_os = "linux",
+        test,
+        feature = "test-hooks"
+    )),
+    allow(dead_code)
+)]
 struct PinnedJob {
     format: wgpu::TextureFormat,
     done: mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>,
@@ -54,8 +64,27 @@ struct PinnedJob {
 enum ActivePinned {
     /// Standalone per-renderer worker (used when `DevicePipelineCache` is absent/bypassed, or
     /// when tests invoke `PinnedState::spawn` directly).
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            target_os = "android",
+            target_os = "linux",
+            test,
+            feature = "test-hooks"
+        )),
+        allow(dead_code)
+    )]
     Local(PinnedJob),
     /// Shared per-device job running on `DevicePipelineCache`'s single `PinnedCoordinator` worker.
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            target_os = "android",
+            target_os = "linux",
+            test
+        )),
+        allow(dead_code)
+    )]
     Shared {
         format: wgpu::TextureFormat,
         coord: Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,

@@ -1,4 +1,3 @@
-use super::*;
 use crate::color::Color;
 use crate::el::{Align, col, text, text_input};
 use crate::text::{Span, TextFlow, TextLayout};
@@ -163,7 +162,7 @@ fn nowrap_rtl_short_line_virtual_selection_line_x_bounds_aligns_with_caret() {
     let doc = "שלום עולם שורה ארוכה מאוד שלא אמורה להישבר\nקצר\nשורה".to_owned();
     let short_start = doc.find("קצר").unwrap();
 
-    fn view(s: &RtlApp, _: &mut Cx<RtlApp>) -> El {
+    fn view(_s: &RtlApp, _: &mut Cx<RtlApp>) -> El {
         let style = TextStyle::new(14.0, 400.0).lh(20.0);
         col()
             .key("root")

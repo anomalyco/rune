@@ -104,6 +104,15 @@ pub(crate) enum SubmitOutcome<T> {
 }
 
 enum JobOutcome<T> {
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            target_os = "android",
+            target_os = "linux",
+            test
+        )),
+        allow(dead_code)
+    )]
     Running,
     Ready(T),
     Aborted,
@@ -116,8 +125,7 @@ pub(crate) struct SharedJob<T> {
             target_os = "windows",
             target_os = "android",
             target_os = "linux",
-            test,
-            feature = "test-hooks"
+            test
         )),
         allow(dead_code)
     )]
@@ -133,8 +141,7 @@ impl<T> SharedJob<T> {
             target_os = "windows",
             target_os = "android",
             target_os = "linux",
-            test,
-            feature = "test-hooks"
+            test
         )),
         allow(dead_code)
     )]
@@ -205,7 +212,25 @@ struct CoordState<T> {
     current: Option<ActiveJob<T>>,
     queue: VecDeque<QueuedJob<T>>,
     worker_active: bool,
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            target_os = "android",
+            target_os = "linux",
+            test
+        )),
+        allow(dead_code)
+    )]
     worker_gen: u64,
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            target_os = "android",
+            target_os = "linux",
+            test
+        )),
+        allow(dead_code)
+    )]
     worker_handle: Option<JoinHandle<()>>,
     spawning_count: usize,
     retired: Vec<JoinHandle<()>>,
@@ -407,8 +432,7 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
             target_os = "windows",
             target_os = "android",
             target_os = "linux",
-            test,
-            feature = "test-hooks"
+            test
         )),
         allow(dead_code)
     )]
@@ -533,8 +557,7 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
             target_os = "windows",
             target_os = "android",
             target_os = "linux",
-            test,
-            feature = "test-hooks"
+            test
         )),
         allow(dead_code)
     )]

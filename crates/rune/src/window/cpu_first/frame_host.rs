@@ -115,14 +115,14 @@ impl CpuPresentPlan {
     }
 
     /// Whether this frame changed zero pixels.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(in crate::window) fn is_empty(&self) -> bool {
         self.present_rects.is_empty()
     }
 
     /// Clears the scroll-copy blit hint when a post-paint hook (such as rounded CSD corner
     /// clearing) alters pixels outside the painter's tile model, preserving `present_rects`.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(in crate::window) fn clear_scroll_blit(&mut self) {
         self.blit = None;
         self.uploads.clear();

@@ -6,7 +6,6 @@ use std::ops::Range;
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
-use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
 use crate::Ink;
@@ -625,7 +624,6 @@ mod tests {
         use std::sync::Arc;
 
         use parley::fontique::Blob;
-        use skrifa::raw::TableProvider;
         use skrifa::Tag;
 
         use super::glyph_x_bounds;

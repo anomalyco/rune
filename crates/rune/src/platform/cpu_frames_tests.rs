@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
+use super::ScrollPut;
+#[cfg(target_os = "linux")]
 use super::wayland::{Fill, MISSED, Slots, StaleRects};
-use super::{Put, ScrollPut, bounds};
+use super::{Put, bounds};
 use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
 
 const A: [u32; 4] = [0, 0, 64, 32];
