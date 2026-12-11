@@ -20,6 +20,7 @@ pub(super) mod gesture;
 pub(super) mod help;
 pub(super) mod help_look;
 pub(super) mod hit;
+pub use hit::LargeContentItem;
 pub(super) mod hover;
 pub(super) mod hover_delay;
 pub(super) mod key_releases;

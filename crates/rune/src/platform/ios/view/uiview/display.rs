@@ -10,7 +10,8 @@ use crate::platform::ios::machine::{Event, Surface};
 use crate::platform::ios::{insets, presses};
 
 use super::super::{
-    cell_ptr, lifecycle, read_view_system_chrome, retain_live_view, scale, step_view_retained, tint,
+    cell_ptr, large_content, lifecycle, read_view_system_chrome, retain_live_view, scale,
+    step_view_retained, tint,
 };
 use super::text_responder_is_first;
 
@@ -361,6 +362,12 @@ pub(super) extern "C" fn trait_collection_did_change(
         let text_scale = lifecycle::read_view_text_scale(&*view);
         step_view_retained(&view, Event::TextScaleChanged(text_scale));
         step_view_retained(&view, Event::BoldTextChanged(lifecycle::read_bold_text()));
+        step_view_retained(
+            &view,
+            Event::LargeContentViewerEnabledChanged(
+                large_content::read_large_content_viewer_enabled(),
+            ),
+        );
         let accent = tint::read_view_accent(&*view);
         step_view_retained(&view, Event::TintChanged(accent));
         let (resolved_scale, view_or_layer_updated) = sync_view_display_scale(&*view);

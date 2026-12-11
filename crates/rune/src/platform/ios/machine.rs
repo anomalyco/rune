@@ -70,6 +70,7 @@ pub(crate) struct SystemPrefs {
     pub(crate) invert_colors: bool,
     pub(crate) text_scale: f32,
     pub(crate) hour_cycle: Option<crate::HourCycle>,
+    pub(crate) large_content_viewer_enabled: bool,
     /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
     pub(crate) safe_area: [f32; 4],
     /// Software keyboard bottom overlap in logical points, separate from `safe_area`.
@@ -90,6 +91,7 @@ impl Default for SystemPrefs {
             invert_colors: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             hour_cycle: None,
+            large_content_viewer_enabled: false,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
         }
@@ -114,6 +116,7 @@ impl SystemPrefs {
         if let Some(cycle) = self.hour_cycle {
             out.push(Effect::SetHourCycle(cycle));
         }
+        out.push(Effect::SetLargeContentViewerEnabled(self.large_content_viewer_enabled));
         out.push(Effect::SetSafeArea(self.safe_area));
         out.push(Effect::SetKeyboardInset(self.keyboard_inset));
     }
@@ -411,6 +414,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.prefs.hour_cycle != Some(v) {
                 state.prefs.hour_cycle = Some(v);
                 state.emit_pref(&mut effects, Effect::SetHourCycle(v));
+            }
+        }
+        Event::LargeContentViewerEnabledChanged(v) => {
+            if replace_ne(&mut state.prefs.large_content_viewer_enabled, v) {
+                state.emit_pref(&mut effects, Effect::SetLargeContentViewerEnabled(v));
             }
         }
         Event::ScrollToTop => {

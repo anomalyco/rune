@@ -66,6 +66,9 @@ mod keyboard_tests;
 pub(crate) mod keys;
 #[cfg(test)]
 mod keys_tests;
+pub(crate) mod large_content;
+#[cfg(test)]
+mod large_content_tests;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;

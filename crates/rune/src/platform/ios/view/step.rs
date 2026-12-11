@@ -28,8 +28,8 @@ use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
 use super::{
-    ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, lifecycle, pointer,
-    retain_live_view, selection, share, uiview,
+    ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, large_content, lifecycle,
+    pointer, retain_live_view, selection, share, uiview,
 };
 
 pub(super) enum ActiveModalPicker {
@@ -218,6 +218,7 @@ unsafe fn step_view_inner(
     let mut pending_pointer = pointer::PendingPointerUi::default();
     let mut pending_drag_drop_teardown = false;
     let mut pending_system_chrome: Option<crate::SystemChrome> = None;
+    let mut pending_large_content_teardown = false;
     let mut pending = PendingModal::default();
     cell.pump.dispatch_handled(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
@@ -239,6 +240,7 @@ unsafe fn step_view_inner(
                 &mut pending_pointer,
                 &mut pending_drag_drop_teardown,
                 &mut pending_system_chrome,
+                &mut pending_large_content_teardown,
                 &mut pending_notifications,
             )
         };
@@ -254,6 +256,7 @@ unsafe fn step_view_inner(
                 &mut pending_pointer,
                 &mut pending_drag_drop_teardown,
                 &mut pending_system_chrome,
+                &mut pending_large_content_teardown,
             )
         };
         if let Some(p) = pick.pick
@@ -299,6 +302,13 @@ unsafe fn step_view_inner(
             drag_drop::teardown(&cell.drag_drop_host, view);
         }
     }
+    if pending_large_content_teardown {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UILargeContentViewerInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            large_content::teardown(&cell.large_content_host, view);
+        }
+    }
     if !pending_selection_ui.is_empty() {
         // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
         // `UIEditMenuInteraction` / alert callbacks cannot double-borrow `ViewCell`.
@@ -336,6 +346,7 @@ unsafe fn step_view_inner(
     pending
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn run_event(
     view: &AnyObject,
     slot: &Arc<WakeSlot>,
@@ -346,6 +357,7 @@ unsafe fn run_event(
     pending_pointer: &mut pointer::PendingPointerUi,
     pending_drag_drop_teardown: &mut bool,
     pending_system_chrome: &mut Option<crate::SystemChrome>,
+    pending_large_content_teardown: &mut bool,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) -> PendingModal {
     let mut pending = PendingModal::default();
@@ -445,6 +457,9 @@ unsafe fn run_event(
                 Effect::SetInvertColors(on) => inner.app.set_invert_colors(on),
                 Effect::SetTextScale(scale) => inner.app.set_text_scale(scale),
                 Effect::SetHourCycle(cycle) => inner.app.set_hour_cycle(cycle),
+                Effect::SetLargeContentViewerEnabled(on) => {
+                    inner.app.set_large_content_viewer_enabled(on);
+                }
                 Effect::SetSafeArea(insets) => inner.app.set_safe_area(insets),
                 Effect::SetKeyboardInset(points) => inner.app.set_keyboard_inset(points),
                 Effect::AnimateKeyboardInset { target, duration_secs, curve } => {
@@ -628,6 +643,7 @@ unsafe fn run_event(
                     inner.inspect.shutdown(&mut *inner.app);
                     pending_pointer.teardown = true;
                     *pending_drag_drop_teardown = true;
+                    *pending_large_content_teardown = true;
                     selection::cancel_all(inner, selection_ui, true);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {

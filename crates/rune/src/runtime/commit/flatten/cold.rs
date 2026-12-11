@@ -76,6 +76,7 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.help_cut_rest != 0
         || r.help_delay.is_some()
         || r.help_anchor.is_some()
+        || r.large_content.is_some()
         || !r.data.is_empty()
         || r.retained_layer.is_some();
     #[cfg(debug_assertions)]
@@ -130,6 +131,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             help_cut_rest: 0,
             help_delay: None,
             help_anchor: None,
+            large_content: None,
             data: Vec::new(),
             retained_layer: None,
             window_drag: meta.window_drag,
@@ -239,6 +241,7 @@ macro_rules! node_cold_from {
                 help_cut_rest: r.help_cut_rest,
                 help_delay: r.help_delay,
                 help_anchor: take_field!($mode, r.help_anchor),
+                large_content: take_field!($mode, r.large_content),
                 data: take_field!($mode, r.data),
                 retained_layer: take_field!($mode, r.retained_layer),
                 window_drag: $m.window_drag,

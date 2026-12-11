@@ -231,6 +231,8 @@ pub(crate) struct ElRare {
     pub(crate) help_delay: Option<f64>,
     /// `El::help_anchor`: key or key path of the element the tooltip places against.
     pub(crate) help_anchor: Option<String>,
+    /// `El::large_content`: iOS Large Content Viewer title and optional icon.
+    pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     pub(crate) native_view: Option<crate::NativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
@@ -299,7 +301,7 @@ impl Empty for ElRare {
         virtual_sticky_headers: None, virtual_visible_inset: None, virtual_items: None, retained: None, retained_layer: None,
         expanded_memo: None, memo_identity: None, virtual_flat: VirtualFlat::None, glide: None,
         help_icons: Vec::new(), help_cut_target: None, help_cut_rest: 0, help_delay: None,
-        help_anchor: None, material: None, native_view: None, aspect_fit: 0.0, list_disc: None,
+        help_anchor: None, large_content: None, material: None, native_view: None, aspect_fit: 0.0, list_disc: None,
         data: Vec::new(),
         #[cfg(debug_assertions)]
         scroll_source: None,

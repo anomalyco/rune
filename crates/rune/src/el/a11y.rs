@@ -8,9 +8,11 @@ use crate::El;
 
 mod actions;
 mod describe;
+mod large_content;
 mod properties;
 mod proxy;
 mod table;
+pub use large_content::LargeContentSpec;
 pub(crate) use proxy::A11yProxy;
 
 /// How assistive technology announces changes to an element's text ([`El::live_region`]), as ARIA's

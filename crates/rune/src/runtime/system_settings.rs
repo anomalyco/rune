@@ -125,6 +125,7 @@ impl window_requests::HostState {
         set_button_shapes(bool) => system_button_shapes;
         set_differentiate_without_color(bool) => system_differentiate_without_color;
         set_invert_colors(bool) => system_invert_colors;
+        set_large_content_viewer_enabled(bool) => large_content_viewer_enabled;
     }
 
     host_settings! { @set_scroll
@@ -146,7 +147,8 @@ impl window_requests::HostState {
         system_caret_blink -> Option<crate::platform::caret_blink::CaretBlinkTiming> => system_caret_blink;
         /// Host system text-size scale factor; `1.0` by default in a headless runtime.
         system_text_scale -> f32 => system_text_scale;
-
+        /// Whether iOS Large Content Viewer is active (`false` off iOS and in headless runs).
+        large_content_viewer_enabled -> bool => large_content_viewer_enabled;
         system_scroll_bars_state -> crate::platform::scroll_bars::SystemScrollBars => scroll_bars.state;
         system_scroll_bars -> crate::ScrollBars => scroll_bars.state.bars;
         system_scroller_overlay -> bool => scroll_bars.state.scroller_overlay;
@@ -376,6 +378,8 @@ impl RuntimeCore {
         pub(crate) fn system_text_scale -> f32;
         /// What [`Cx::system_hour_cycle`] currently reports.
         pub(crate) fn system_hour_cycle -> crate::HourCycle;
+        /// What [`Cx::large_content_viewer_enabled`] currently reports (`false` by default).
+        pub(crate) fn large_content_viewer_enabled -> bool;
         /// Current safe-area insets `[top, right, bottom, left]` in logical points: the host override
         /// set via [`Self::set_safe_area`], else browser insets on `wasm32`, else `[0.0; 4]`.
         pub(crate) fn safe_area -> [f32; 4];
@@ -550,6 +554,11 @@ impl RuntimeCore {
         /// the view and its memos. Non-finite or non-positive values fall back to `1.0`; positive
         /// values clamp to `0.25..=5.0`. Returns whether the stored scale changed.
         pub fn set_system_text_scale(scale: f32);
+        /// What [`Cx::large_content_viewer_enabled`] reports. Live on iOS from
+        /// `UILargeContentViewerInteraction.isEnabled`; `false` on non-iOS platforms and
+        /// headless runs unless set here. A change re-runs the view and its memos.
+        /// Returns whether the stored value changed.
+        pub fn set_large_content_viewer_enabled(enabled: bool);
         /// Sets the preferred language list reported by [`Cx::system_languages`] and [`Cx::locale`],
         /// as BCP 47 tags in preference order. Empty and duplicate tags are dropped. A change re-runs
         /// the view and its memos. Returns whether the normalized language list changed.

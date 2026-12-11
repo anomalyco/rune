@@ -85,6 +85,7 @@ pub use input::arena as gesture_arena;
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::field_menu::EditAction;
+pub use input::LargeContentItem;
 pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]

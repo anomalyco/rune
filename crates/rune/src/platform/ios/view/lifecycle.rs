@@ -21,6 +21,7 @@ use crate::platform::main_queue;
 use super::super::display_link::WakeSlot;
 use super::super::lifecycle::{self, LifecycleNotification, OBSERVED_NOTIFICATIONS};
 use super::super::machine::Event;
+use super::large_content;
 use super::step_view_retained;
 use super::tint::read_view_accent;
 
@@ -34,6 +35,7 @@ unsafe extern "C" {
     static UIAccessibilityButtonShapesEnabledStatusDidChangeNotification: &'static NSString;
     static UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification: &'static NSString;
     static UIAccessibilityInvertColorsStatusDidChangeNotification: &'static NSString;
+    static UILargeContentViewerInteractionEnabledStatusDidChangeNotification: &'static NSString;
 }
 
 /// Reads the live iOS Reduce Motion setting (`UIAccessibilityIsReduceMotionEnabled`).
@@ -112,6 +114,7 @@ pub(super) unsafe fn sync_system_preferences(view: &Retained<AnyObject>) {
         let invert_colors = read_invert_colors();
         let text_scale = read_view_text_scale(&**view);
         let hour_cycle = read_hour_cycle();
+        let large_content_enabled = large_content::read_large_content_viewer_enabled();
         let accent = read_view_accent(&**view);
         step_view_retained(view, Event::ReduceMotionChanged(reduced));
         step_view_retained(view, Event::IncreasedContrastChanged(increased_contrast));
@@ -125,6 +128,10 @@ pub(super) unsafe fn sync_system_preferences(view: &Retained<AnyObject>) {
         step_view_retained(view, Event::InvertColorsChanged(invert_colors));
         step_view_retained(view, Event::TextScaleChanged(text_scale));
         step_view_retained(view, Event::HourCycleChanged(hour_cycle));
+        step_view_retained(
+            view,
+            Event::LargeContentViewerEnabledChanged(large_content_enabled),
+        );
         step_view_retained(view, Event::TintChanged(accent));
     }
 }
@@ -183,6 +190,20 @@ unsafe fn deliver_notification(view: &Retained<AnyObject>, kind: LifecycleNotifi
             LifecycleNotification::ContentSizeCategoryChanged => {
                 let scale = read_view_text_scale(&**view);
                 step_view_retained(view, Event::TextScaleChanged(scale));
+                step_view_retained(
+                    view,
+                    Event::LargeContentViewerEnabledChanged(
+                        large_content::read_large_content_viewer_enabled(),
+                    ),
+                );
+            }
+            LifecycleNotification::LargeContentViewerEnabledChanged => {
+                step_view_retained(
+                    view,
+                    Event::LargeContentViewerEnabledChanged(
+                        large_content::read_large_content_viewer_enabled(),
+                    ),
+                );
             }
             LifecycleNotification::TimeZoneChanged => {
                 step_view_retained(view, Event::ClockChanged(crate::ClockChangeKind::TimeZoneChanged));
@@ -267,6 +288,10 @@ pub(super) unsafe fn register_observers(
             // SAFETY: immutable Foundation `NSNotificationName` global.
             LifecycleNotification::SystemClockChanged => unsafe {
                 NSSystemClockDidChangeNotification
+            },
+            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 13.0+).
+            LifecycleNotification::LargeContentViewerEnabledChanged => unsafe {
+                UILargeContentViewerInteractionEnabledStatusDidChangeNotification
             },
             _ => {
                 ns_name_owned = NSString::from_str(name);

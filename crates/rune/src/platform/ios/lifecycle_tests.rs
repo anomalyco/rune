@@ -511,10 +511,15 @@ fn decodes_all_observed_uikit_lifecycle_notifications() {
         UI_A11Y_REDUCE_MOTION_CHANGED, UI_A11Y_REDUCE_TRANSPARENCY_CHANGED,
         UI_APP_DID_BECOME_ACTIVE, UI_APP_DID_ENTER_BACKGROUND, UI_APP_DID_RECEIVE_MEMORY_WARNING,
         UI_APP_SIGNIFICANT_TIME_CHANGE, UI_APP_WILL_ENTER_FOREGROUND, UI_APP_WILL_RESIGN_ACTIVE,
-        UI_APP_WILL_TERMINATE, UI_CONTENT_SIZE_CATEGORY_CHANGED, notification_from_name,
+        UI_APP_WILL_TERMINATE, UI_CONTENT_SIZE_CATEGORY_CHANGED,
+        UI_LARGE_CONTENT_VIEWER_ENABLED_STATUS_CHANGED, notification_from_name,
     };
 
-    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 18);
+    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 19);
+    assert_eq!(
+        notification_from_name(UI_LARGE_CONTENT_VIEWER_ENABLED_STATUS_CHANGED),
+        Some(LifecycleNotification::LargeContentViewerEnabledChanged)
+    );
     assert_eq!(
         notification_from_name(UI_APP_WILL_RESIGN_ACTIVE),
         Some(LifecycleNotification::WillResignActive)

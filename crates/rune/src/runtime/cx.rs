@@ -114,6 +114,7 @@ pub(crate) struct CxCore {
     pub(super) system_contrast: Option<crate::SystemContrast>,
     pub(super) system_increased_contrast: bool,
     pub(super) system_text_scale: f32,
+    pub(super) large_content_viewer_enabled: bool,
     pub(super) system_reduced_transparency: bool,
     pub(super) system_bold_text: bool,
     pub(super) system_button_shapes: bool,
@@ -304,6 +305,7 @@ impl CxCore {
         system_reduced_transparency -> bool => system_reduced_transparency;
         system_reduced_motion -> bool => system_reduced_motion;
         system_text_scale -> f32 => system_text_scale;
+        large_content_viewer_enabled -> bool => large_content_viewer_enabled;
         pointer_locked -> bool => pointer_locked;
         pointer_mode -> crate::PointerMode => pointer_mode;
         scroll_bars -> crate::ScrollBars => system_scroll_bars.bars;
@@ -675,6 +677,11 @@ impl<S> Cx<S> {
         /// it with `RUNE_TEXT_SCALE=<factor>`. Apps decide whether to pass this to [`Cx::zoom`] or
         /// scale only their type ramp.
         pub fn system_text_scale() -> f32;
+        /// Whether the iOS Large Content Viewer (`UILargeContentViewerInteraction.isEnabled`) is
+        /// active (true on iOS 13+ at accessibility Dynamic Type sizes; always `false` elsewhere
+        /// unless overridden via [`Runtime::set_large_content_viewer_enabled`]). Re-runs the view
+        /// and its memos when the setting changes.
+        pub fn large_content_viewer_enabled() -> bool;
         /// Whether an element in this window currently holds pointer lock
         /// ([`El::pointer_lock`](crate::El::pointer_lock)).
         ///

@@ -104,6 +104,9 @@ impl<S: 'static> Runtime<S> {
         pub fn system_text_scale() -> f32;
         /// What [`Cx::system_hour_cycle`] currently reports.
         pub fn system_hour_cycle() -> crate::HourCycle;
+        /// Whether [`Cx::large_content_viewer_enabled`] currently reports that the iOS Large
+        /// Content Viewer (`UILargeContentViewerInteraction.isEnabled`) is active.
+        pub fn large_content_viewer_enabled() -> bool;
         pub(crate) fn system_scroll_bars_state() -> crate::platform::scroll_bars::SystemScrollBars;
         /// Whether [`Cx::touch_controls`] currently reports native coarse touch controls.
         pub fn touch_controls() -> bool;
@@ -408,6 +411,9 @@ impl<S: 'static> Runtime<S> {
         /// Overrides the 12/24-hour clock preference reported by [`Cx::system_hour_cycle`] and
         /// [`Cx::uses_24_hour_time`], marking the view and its memos dirty when it changes.
         pub fn set_system_hour_cycle(cycle: crate::HourCycle);
+        /// Overrides [`Cx::large_content_viewer_enabled`] for headless tests or native hosts.
+        /// A change re-runs the view and its memos.
+        pub fn set_large_content_viewer_enabled(enabled: bool);
         pub(crate) fn set_system_scroll_bars_state(next: crate::platform::scroll_bars::SystemScrollBars);
         pub fn set_system_scroll_bars(bars: crate::ScrollBars);
         pub fn set_system_scroller_overlay(overlay: bool);

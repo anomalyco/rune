@@ -44,6 +44,7 @@ macro_rules! measurement {
             system_contrast: $core.host.system_contrast,
             system_increased_contrast: $core.host.system_increased_contrast,
             system_text_scale: $core.host.system_text_scale,
+            large_content_viewer_enabled: $core.host.large_content_viewer_enabled,
             system_reduced_transparency: $core.host.system_reduced_transparency,
             system_bold_text: $core.host.system_bold_text,
             system_button_shapes: $core.host.system_button_shapes,
