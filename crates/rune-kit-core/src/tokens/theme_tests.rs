@@ -290,18 +290,22 @@ fn with_kit_rebuilds_virtual_rows_memos_on_theme_change() {
 fn kit_env_and_theme_propagate_system_hour_cycle_and_honor_explicit_pin() {
     use rune::HourCycle;
 
+    struct S {
+        theme: KitTheme,
+        seen: Rc<Cell<HourCycle>>,
+        pinned_seen: Rc<Cell<HourCycle>>,
+    }
+
     let seen = Rc::new(Cell::new(HourCycle::H24));
     let pinned_seen = Rc::new(Cell::new(HourCycle::H24));
     let pinned_theme = KitTheme::new(|env| Kit::neutral(env.dark).with_hour_cycle(HourCycle::H12));
 
-    let seen_c = seen.clone();
-    let pinned_c = pinned_seen.clone();
     let mut rt = Runtime::new(
-        pinned_theme,
-        move |theme: &KitTheme, cx: &mut Cx<KitTheme>| {
-            seen_c.set(cx.kit().hour_cycle());
-            cx.with_kit(theme, |cx| {
-                pinned_c.set(cx.kit().hour_cycle());
+        S { theme: pinned_theme, seen: seen.clone(), pinned_seen: pinned_seen.clone() },
+        |s: &S, cx: &mut Cx<S>| {
+            s.seen.set(cx.kit().hour_cycle());
+            cx.with_kit(&s.theme, |cx| {
+                s.pinned_seen.set(cx.kit().hour_cycle());
                 el()
             })
         },
