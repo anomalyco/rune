@@ -1116,13 +1116,14 @@ open class RuneView @JvmOverloads constructor(
             return
         }
         if (detached) return
-        excludeFromCaptureRequested = true
         if (excludeFromCapture == exclude) {
             applyWindowSecureFlag(exclude)
+            excludeFromCaptureRequested = true
             return
         }
+        applyExcludeFromCapture(exclude)
         excludeFromCapture = exclude
-        applyExcludeFromCapture()
+        excludeFromCaptureRequested = true
     }
 
     private fun hostActivity(): Activity? =
@@ -1141,8 +1142,7 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
-    private fun applyExcludeFromCapture() {
-        val exclude = excludeFromCapture
+    private fun applyExcludeFromCapture(exclude: Boolean = excludeFromCapture) {
         applyWindowSecureFlag(exclude)
         if (surfaceSecure != exclude) {
             setSecure(exclude)
