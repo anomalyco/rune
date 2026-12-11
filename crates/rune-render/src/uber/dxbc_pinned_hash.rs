@@ -1,6 +1,6 @@
-// Written by `cargo run -p rune --example regen_dxbc` on Windows with uber.fs-k0/k1/k2/k6.dxbc; nothing else writes them.
-/// BLAKE3 of the WGSL each pinned fragment was compiled from (render/variant.rs `pinned_wgsl`, `DXBC_PINNED` order).
-pub const UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; 4] = ["d7b103993ae852eaed79b978fc92d643d275090d3e9f215c9f0b16a161b2ed34", "58e0e4433171529705d3fc9bcde6e8dee5365d4ec3568d8a6937e3206bab36df", "ec499e2bf8f933793753374a112ffc47a0de08f5684ecd0e4a1d231cd6810c90", "ff15a46152ceee02f277c04eba79f25533204d91bd45922e5f88670eda4dd4b6"];
+// Written by `cargo run -p rune --example regen_dxbc` on Windows with uber.fs-k0/k1/k2/k6/k2-atlas.dxbc; nothing else writes them.
+/// BLAKE3 of the WGSL each pinned fragment was compiled from (render/variant.rs `DXBC_PINNED` order).
+pub const UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; 5] = ["a870086be601ae90ccb1ad875fa0cf59ec692ba3a120af92133974a7a9f52f80", "07496a735ff55da47ac4c082a8e7bba09806e342b76adfdb52bb8e860b5dd290", "210a45cb0527e3ddae898db93601ca03ec7a78050161d2af3e18752385dec876", "5d013f2946f2ba3a77aaba7ae839ad056ee95d92a40d8091d0047f801ad59c59", "d88ca0e985f83349311fa309f43c845816c69973eb3a772099ab939d11e238f3"];
 /// BLAKE3 of each pinned fragment's file, and of the `uber.vs.dxbc` it was compiled beside.
-pub const UBER_DXBC_PINNED_FS_BLAKE3: [&str; 4] = ["fe890cd379c763bed9a0527a91c5c5dc7eabca8e14758564d09601ff9097923f", "2815d5c48b3da54650b294814be217b034dbecc4a9f6dab4563c80b35562fd3e", "013d6c865670168806b777fe33d1a9bc4ef6cb2c0631ded27c7ab35881e9d5d5", "3d689d16647a9f3d2a61182e1e258f0a0f893ecb60a03ff25dc22b9660297259"];
+pub const UBER_DXBC_PINNED_FS_BLAKE3: [&str; 5] = ["fe890cd379c763bed9a0527a91c5c5dc7eabca8e14758564d09601ff9097923f", "2815d5c48b3da54650b294814be217b034dbecc4a9f6dab4563c80b35562fd3e", "013d6c865670168806b777fe33d1a9bc4ef6cb2c0631ded27c7ab35881e9d5d5", "3d689d16647a9f3d2a61182e1e258f0a0f893ecb60a03ff25dc22b9660297259", "ab8fb7708282f8ed05fa2c0c802fc3792ac76cd4b38fd00983f8d51edb46aeca"];
 pub const UBER_DXBC_PINNED_VS_BLAKE3: &str = "2e197ee1ea6913446754422374db220130a31444a1df0ac62930ca7facc1d816";
