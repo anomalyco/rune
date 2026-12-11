@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
-use crate::el::{El, el};
+use crate::el::{El, ScrollSpec, col, el};
 use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END, KIND_RECT, NO_CLIP, STOP_FADE_BIAS, unpack_fade};
 use crate::runtime::{Env, Runtime};
-use crate::{Color, Cx};
+use crate::{Color, Cx, RendererKind, ScrollFade};
 
 struct StackSample {
     alpha: f32,
@@ -195,4 +195,153 @@ fn mixed_left_edge_isolation_does_not_double_apply_coincident_same_curve_top_fad
     assert_eq!(mixed_fade_overlap_mask([20.0, -20.0, 20.0, -20.0], clip, clip, clip, [20.0, 20.0, -20.0, -20.0]), 0b0110);
     assert_eq!(mixed_fade_overlap_mask([STOP_FADE_BIAS + 20.0, 20.0, -20.0, 20.0], clip, clip, clip, [20.0, 20.0, 20.0, -20.0]), 0b1101);
     assert_eq!(mixed_fade_overlap_mask([-20.0; 4], [f32::NAN; 4], clip, clip, [20.0; 4]), 0);
+}
+
+#[test]
+fn scroll_mixed_fade_overlap_mask_skips_co_located_edges_and_keeps_inset_edges() {
+    let clip = [0.0, 0.0, 300.0, 250.0];
+    let outer_lin = [0.0, 0.0, 0.0, -20.0];
+    let inner_stops = [0.0, 0.0, 0.0, STOP_FADE_BIAS + 25.0];
+
+    // Co-located outer linear + inner stop-curve bottom fade (`d_out == 0.0`): plain mask reports
+    // edge 3, while `scroll_mixed_fade_overlap_mask` skips it so scrollports stay at `depth = 0`.
+    assert_eq!(mixed_fade_overlap_mask(outer_lin, clip, clip, clip, inner_stops), 0b1000);
+    assert_eq!(scroll_mixed_fade_overlap_mask(outer_lin, clip, clip, clip, inner_stops), 0);
+
+    // Half-pixel rounding tolerance (`d_out = 0.25` and `0.5`) also stays co-located.
+    assert_eq!(scroll_mixed_fade_overlap_mask(outer_lin, [0.0, 0.0, 300.0, 250.25], clip, clip, inner_stops), 0);
+    assert_eq!(scroll_mixed_fade_overlap_mask(outer_lin, [0.0, 0.0, 300.0, 250.5], clip, clip, inner_stops), 0);
+
+    // Partial inner scroll fade (`d_out == 0.0`, `d_in > 0.0`) still stays un-isolated so no layer
+    // pops in while scrolling near the bottom edge.
+    let partial_rect = [0.0, 0.0, 300.0, 290.0];
+    let partial_own = [0.0, 0.0, 0.0, STOP_FADE_BIAS + 65.0];
+    assert_eq!(scroll_mixed_fade_overlap_mask(outer_lin, clip, clip, partial_rect, partial_own), 0);
+
+    // Inset outer fade (`d_out = 6.0 > 0.5`) still isolates the inset edge.
+    let inset_origin = [0.0, 0.0, 300.0, 256.0];
+    assert_eq!(scroll_mixed_fade_overlap_mask(outer_lin, inset_origin, clip, clip, inner_stops), 0b1000);
+
+    // Mixed multi-edge: co-located bottom edge clears bit 3 while inset top edge keeps bit 1.
+    let multi_outer = [0.0, -20.0, 0.0, -20.0];
+    let multi_origin = [0.0, -6.0, 300.0, 250.0];
+    let multi_inner = [0.0, 20.0, 0.0, STOP_FADE_BIAS + 25.0];
+    assert_eq!(scroll_mixed_fade_overlap_mask(multi_outer, multi_origin, clip, clip, multi_inner), 0b0010);
+}
+
+#[test]
+fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fade_clip() {
+    use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+
+    #[derive(Clone, Copy)]
+    struct Case {
+        outer_edge: f32,
+        pad: f32,
+    }
+
+    fn view(c: &Case, _: &mut Cx<Case>) -> El {
+        let bottom = ScrollFade::strength(20.0).stops(&[(0.25, 0.16), (0.5, 0.5), (0.75, 0.84)]);
+        let fade = ScrollFade::strength(16.0).linear().full_at(0.01).with_end(bottom);
+        col()
+            .key("outer-fade")
+            .size(240.0, 200.0)
+            .padding(c.pad)
+            .clip_fade_linear(0.0, 0.0, 0.0, c.outer_edge)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .h_full()
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .scroll_fade(fade)
+                    .child(el().key("content").w_full().h(500.0).fill(Color::WHITE)),
+            )
+    }
+
+    let scale = 1.25_f32;
+    let (w, h) = (300_u32, 250_u32);
+
+    for kind in [RendererKind::Cpu, RendererKind::Gpu] {
+        for outer_edge in [16.0_f32, 58.0_f32] {
+            for scroll_offset in [80.0_f64, 295.0_f64] {
+                let mut rt = Runtime::new(
+                    Case { outer_edge, pad: 0.0 },
+                    view,
+                    (240.0, 200.0),
+                    Env::new(true, scale),
+                );
+                rt.set_renderer_kind(kind);
+                rt.frame(0.0);
+
+                let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+                rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = scroll_offset;
+                rt.frame(1.0 / 60.0);
+
+                // Co-located mixed bottom fade must keep the scrollport at `depth = 0` (zero KIND_LAYER).
+                assert!(
+                    rt.instances.iter().all(|i| i.params[1] != KIND_LAYER),
+                    "{kind:?} outer={outer_edge} off={scroll_offset}: co-located scroll fade must not isolate scrollport"
+                );
+
+                // Interior stays 100% opaque at `depth = 0`, while bottom fade strip ramps smoothly to 0.
+                let interior = eval_white_rect_stack(&rt.instances, 150.0, 125.0);
+                assert_eq!(interior.depth, 0);
+                assert!((interior.alpha - 1.0).abs() < 1e-4, "interior alpha got {}", interior.alpha);
+
+                let want_bottom_w = outer_edge.max(20.0) * scale;
+                let mid = eval_white_rect_stack(&rt.instances, 150.0, 250.0 - 0.5 * want_bottom_w);
+                assert_eq!(mid.depth, 0);
+                assert!(
+                    (mid.alpha - 0.5).abs() < 0.02,
+                    "{kind:?} outer={outer_edge} off={scroll_offset}: midpoint alpha got {}",
+                    mid.alpha
+                );
+
+                let bottom_edge = eval_white_rect_stack(&rt.instances, 150.0, 250.0);
+                assert_eq!(bottom_edge.depth, 0);
+                assert!(
+                    bottom_edge.alpha < 0.01,
+                    "{kind:?} outer={outer_edge} off={scroll_offset}: bottom edge alpha got {}",
+                    bottom_edge.alpha
+                );
+
+                if kind.is_cpu() {
+                    let mut painter = CpuPainter::new(1);
+                    let mut buf = vec![0u8; (w * h * 4) as usize];
+                    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4])
+                        .fade_stops(rt.fade_stops());
+                    assert_eq!(scene.needs_gpu(), None);
+                    painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU co-located scroll fade");
+                    let alpha_at = |x: u32, y: u32| buf[((y * w + x) * 4 + 3) as usize];
+                    assert_eq!(alpha_at(150, 125), 255, "CPU interior pixel must stay opaque");
+                    let mid_y = h - (want_bottom_w * 0.5) as u32;
+                    let mid_a = alpha_at(150, mid_y);
+                    assert!(
+                        (80..=180).contains(&mid_a),
+                        "outer={outer_edge} off={scroll_offset}: CPU bottom fade midpoint alpha {mid_a}"
+                    );
+                    let edge_a = alpha_at(150, h - 1);
+                    assert!(
+                        edge_a < 25,
+                        "outer={outer_edge} off={scroll_offset}: CPU bottom edge pixel alpha {edge_a}"
+                    );
+                }
+            }
+        }
+    }
+
+    // An inset scroll viewport (`pad = 6 pt`, `d_out = 7.5 px > 0.5`) inside a mixed-curve outer
+    // fade still isolates cleanly onto a `KIND_LAYER` (`depth = 1`).
+    let mut rt_inset = Runtime::new(
+        Case { outer_edge: 20.0, pad: 6.0 },
+        view,
+        (240.0, 200.0),
+        Env::new(true, scale),
+    );
+    rt_inset.frame(0.0);
+    let scroll_id = rt_inset.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    rt_inset.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 80.0;
+    rt_inset.frame(1.0 / 60.0);
+    let sample = eval_white_rect_stack(&rt_inset.instances, 150.0, 125.0);
+    assert_eq!(sample.depth, 1, "inset mixed-curve scroll viewport must still isolate onto KIND_LAYER");
 }

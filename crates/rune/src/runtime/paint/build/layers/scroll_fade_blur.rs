@@ -105,8 +105,11 @@ impl RuntimeCore {
     /// enclosing `KIND_LAYER` so both ramps evaluate independently (`alpha_outer * alpha_inner`)
     /// with zero discontinuity across `d_out == w` or `d_in == o`. Non-conflicting edges stay in
     /// `(clip, fade, fade_origin)` so same-curve edges compose once inside the layer via
-    /// `inherit_fade` instead of applying twice. Returns the bitmask of isolated edges (`0` when
-    /// no layer was opened).
+    /// `inherit_fade` instead of applying twice. For scroll viewports, edges where the outer fade
+    /// starts co-located with `next_clip` (`d_out.abs() <= 0.5` px) also compose directly via
+    /// `inherit_fade` so a co-located outer fade never wraps the entire scrollport in an
+    /// `Rgba16Float` `KIND_LAYER`. Returns the bitmask of isolated edges (`0` when no layer was
+    /// opened).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::build) fn maybe_isolate_mixed_fade_layer(
         &mut self,
@@ -126,9 +129,16 @@ impl RuntimeCore {
         {
             return 0;
         }
-        let mask = crate::runtime::paint::soft_edges::mixed_fade_overlap_mask(
-            *fade, *fade_origin, next_clip, inner_origin, own,
-        );
+        let n = &self.tree.nodes[i];
+        let mask = if n.scroll.is_some() || n.scroll_axes.x() {
+            crate::runtime::paint::soft_edges::scroll_mixed_fade_overlap_mask(
+                *fade, *fade_origin, next_clip, inner_origin, own,
+            )
+        } else {
+            crate::runtime::paint::soft_edges::mixed_fade_overlap_mask(
+                *fade, *fade_origin, next_clip, inner_origin, own,
+            )
+        };
         if mask == 0 {
             return 0;
         }

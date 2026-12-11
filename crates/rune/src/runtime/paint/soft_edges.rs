@@ -134,6 +134,39 @@ pub(in crate::runtime) fn mixed_fade_overlap_mask(
     mask
 }
 
+/// Like [`mixed_fade_overlap_mask`], excluding edges where the inherited outer soft fade starts
+/// co-located with `clip` (`d_out.abs() <= 0.5` device px).
+///
+/// Used for scroll viewports whose outer container already fades the same clip edge (for example,
+/// a linear fade directly over an explicit-stop `ScrollFade` on the bottom edge). Because the
+/// outer edge stays flush at `d_out == 0` instead of sweeping across `d_out == w`, composing that
+/// co-located edge directly through [`inherit_fade`] preserves the soft edge fade while keeping
+/// the scrollport un-isolated (`depth = 0`) instead of wrapping the entire viewport in an
+/// `Rgba16Float` `KIND_LAYER`.
+#[inline]
+pub(in crate::runtime) fn scroll_mixed_fade_overlap_mask(
+    width: [f32; 4],
+    origin: [f32; 4],
+    clip: [f32; 4],
+    rect: [f32; 4],
+    own: [f32; 4],
+) -> u8 {
+    let mut mask = mixed_fade_overlap_mask(width, origin, clip, rect, own);
+    if mask == 0 {
+        return 0;
+    }
+    for edge in 0..4 {
+        if (mask & (1u8 << edge)) == 0 {
+            continue;
+        }
+        let d_out = if edge < 2 { clip[edge] - origin[edge] } else { origin[edge] - clip[edge] };
+        if d_out.abs() <= 0.5 {
+            mask &= !(1u8 << edge);
+        }
+    }
+    mask
+}
+
 /// Whether `own` (anchored at `rect`) and an inherited `width` (anchored at `origin`) have
 /// overlapping active soft ramps with different curve tags (smoothstep, linear, or explicit
 /// stops) inside `clip`.
