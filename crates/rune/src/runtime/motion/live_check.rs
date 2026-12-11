@@ -274,7 +274,7 @@ impl NodePrint {
             return Some(Difference { path: self.path.clone(), what: "text", values: Some((snippet_str(a, ca), snippet_str(b, cb))) });
         }
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 34] = [
+        let parts: [TextPart; 35] = [
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
@@ -353,6 +353,7 @@ impl NodePrint {
                 (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
             }), None),
             ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
+            ("text path", |t| key(|h| t.cold.text_path.as_deref().map(crate::TextPath::hash_bits).hash(h)), None),
             ("span styles", |t| key(|h| t.cold.span_styles.hash(h)), None),
             ("font features", |t| key(|h| t.cold.font_features.hash(h)), None),
             ("mono tab columns", |t| u64::from(t.cold.mono_tab_columns.get()), None),

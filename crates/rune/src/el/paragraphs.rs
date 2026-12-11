@@ -70,7 +70,7 @@ impl El {
                 || c.replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
                 || c.a11y_replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
         });
-        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
+        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || t.cold.text_path.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
         if whole || dirs.iter().all(|&(d, _)| d == dirs[0].0) {
             return self;
         }

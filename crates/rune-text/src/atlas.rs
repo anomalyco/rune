@@ -6,6 +6,7 @@ pub(crate) mod fill;
 pub mod fill_bench;
 pub(crate) mod glyph_cache;
 pub(crate) mod glyph_emit;
+pub(crate) mod path_emit;
 pub mod mask_cache;
 mod shelf;
 mod sparse;

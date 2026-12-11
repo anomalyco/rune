@@ -52,6 +52,8 @@ pub use outline::OutlineBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;
 #[doc(hidden)]
+pub use atlas::path_emit::PathGlyph;
+#[doc(hidden)]
 pub use atlas::MAX_OVERFLOW_PAGES;
 #[doc(hidden)]
 pub use atlas::fill::QueuedFill;

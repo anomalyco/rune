@@ -25,7 +25,9 @@ pub use diagram::{
     PathFallbackReason,
 };
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
-pub use path::Path;
+pub use path::{Path, PathSample};
+#[doc(hidden)]
+pub use path::PathSampler;
 pub(crate) use path::Subpath;
 pub use stroke::{
     DEFAULT_MITER_LIMIT, LineJoin, MAX_MITER_LIMIT, MAX_STROKE_COORD, MAX_STROKE_DASH_ARRAY,
