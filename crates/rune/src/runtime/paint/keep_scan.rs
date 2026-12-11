@@ -478,7 +478,7 @@ impl state::PaintState {
 }
 
 #[path = "build/upload_prefix.rs"]
-mod upload_prefix;
+pub(super) mod upload_prefix;
 
 #[cfg(test)]
 #[path = "keep_scan_tests.rs"]

@@ -72,6 +72,9 @@ impl RuntimeCore {
                 self.paint.keep.verify_shift[i] = plan;
                 self.paint.keep.verify_span = (i, end);
                 self.paint.keep.kept += end - i;
+                if plan.is_none() {
+                    self.paint.keep.unshifted_kept += end - i;
+                }
             }
             return None;
         }
@@ -193,6 +196,7 @@ impl RuntimeCore {
             rec.set_kept_copy(true);
             k.recs[i + d] = rec;
         }
+        k.unshifted_kept += len;
         self.finish_kept_copy(i, o, len, r.inst[0], bases[0], Some([0.0, 0.0]));
     }
 }
