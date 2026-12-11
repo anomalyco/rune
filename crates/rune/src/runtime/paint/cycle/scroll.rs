@@ -93,11 +93,11 @@ impl ScrollSlot {
     }
 
     #[cfg(test)]
-    pub(super) fn pool_addrs_and_caps(&self) -> (usize, usize, usize, usize, usize, usize) {
-        let (dp, dc, ip, hp) = self.painted_base.as_ref().map_or((0, 0, 0, 0), |b| {
-            (b.drawn.as_ptr().addr(), b.drawn.capacity(), b.inh.as_ptr().addr(), b.hits.as_ptr().addr())
+    pub(super) fn pool_caps(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+        let (dc, ic, hc, gc, dp) = self.painted_base.as_ref().map_or((0, 0, 0, 0, 0), |b| {
+            (b.drawn.capacity(), b.inh.capacity(), b.hits.capacity(), b.group_rects.capacity(), b.drawn.as_ptr().addr())
         });
-        (dp, dc, ip, hp, self.base_clip_ids.as_ptr().addr(), self.base_cold_ids.as_ptr().addr())
+        (dc, ic, hc, gc, self.base_clip_ids.capacity(), self.base_cold_ids.capacity(), dp)
     }
 }
 
@@ -425,7 +425,7 @@ impl RuntimeCore {
                 b.inh.clear(); b.inh.extend(self.paint.inh_scratch[v + 1..end].iter().map(|h| [h.dx, h.dy, h.rigid[0], h.rigid[1]]));
                 if self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len() {
                     if b.sticky_frame.retained_bytes() == 0 { b.sticky_frame = self.scroll.sticky_frame.slice_clone(v + 1..end); }
-                    else { b.sticky_frame.prepare(end - (v + 1)); b.sticky_frame.copy_range_from(0, v + 1, end - (v + 1), &self.scroll.sticky_frame); }
+                    else { b.sticky_frame.prepare_reusing_ancestors(end - (v + 1), None); b.sticky_frame.copy_range_from(0, v + 1, end - (v + 1), &self.scroll.sticky_frame); }
                 } else { b.sticky_frame.clear(); }
                 b.hits.clear(); b.hits.extend(self.hit.hits[hits_r.clone()].iter().map(|&(_, r)| r));
                 b.wheel.clear(); b.wheel.extend(self.hit.wheel_hits[wheel_r.clone()].iter().map(|&(_, r)| r));

@@ -806,3 +806,107 @@ fn presented_surface_revision_bump_never_reports_unchanged_after_idle_build_skip
             .unchanged_core(rt.core(), &cfg, false, None)
     );
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+#[test]
+fn presented_settle_invalidates_when_surface_frame_pushed_between_latch_and_settle() {
+    use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
+
+    fn view(surf: &NativeSurface, _: &mut Cx<NativeSurface>) -> El {
+        col()
+            .key("root")
+            .size(160.0, 100.0)
+            .fill(Color::BLACK)
+            .child(
+                el().key("surf")
+                    .size(80.0, 60.0)
+                    .native_surface(surf, SurfaceFit::Fit),
+            )
+    }
+
+    let surf = NativeSurface::new();
+    surf.push_bytes(synthetic(8, 8, 1), 1).unwrap();
+    let mut rt = Runtime::new(surf.clone(), view, (160.0, 100.0), Env::new(true, 1.0));
+    rt.set_live_visible(true);
+    rt.frame(0.0);
+    let cfg = config();
+    let ps = PresentedSurface {
+        swap: 1,
+        has_alpha: false,
+        corners: 0.0,
+    };
+
+    // Baseline: frame A (rev 1) captured, rendered, and settled cleanly.
+    let mut pre_revs = Vec::new();
+    let mut presented = None;
+    Presented::capture_surface_revisions(rt.core(), &mut pre_revs);
+    let adv0 = Presented::surface_revisions_advanced(rt.core(), &pre_revs);
+    assert!(!adv0);
+    assert!(Presented::settle_with_policy(
+        &mut presented,
+        rt.core(),
+        &cfg,
+        ps,
+        adv0,
+        None,
+        !adv0,
+        false,
+        true,
+    ));
+    assert!(Presented::is_valid(&presented));
+
+    // Race: capture pre-prepare rev (still frame A), then frame B arrives BEFORE settle runs.
+    Presented::capture_surface_revisions(rt.core(), &mut pre_revs);
+    surf.push_bytes(synthetic(8, 8, 9), 2).unwrap();
+    let adv1 = Presented::surface_revisions_advanced(rt.core(), &pre_revs);
+    assert!(
+        adv1,
+        "surface_revisions_advanced must detect frame B pushed between latch and settle"
+    );
+    let idle = Presented::settle_with_policy(
+        &mut presented,
+        rt.core(),
+        &cfg,
+        ps,
+        adv1,
+        None,
+        !adv1,
+        false,
+        true,
+    );
+    assert!(
+        !idle,
+        "surface advancing between latch and settle must stay non-idle so frame B redraws"
+    );
+    assert!(
+        !Presented::is_valid(&presented) && !Presented::has_shown(&presented),
+        "Presented must invalidate instead of recording unrendered frame B as already shown"
+    );
+    let p = presented.as_ref().unwrap();
+    assert!(!p.unchanged_surface(rt.core(), &cfg, ps, false, None));
+    assert!(!p.unchanged_tick_surface(rt.core(), &cfg, ps));
+
+    // Follow-up frame latches and settles frame B cleanly; quiet wakes then report unchanged.
+    Presented::capture_surface_revisions(rt.core(), &mut pre_revs);
+    let adv2 = Presented::surface_revisions_advanced(rt.core(), &pre_revs);
+    assert!(!adv2);
+    let idle_after = Presented::settle_with_policy(
+        &mut presented,
+        rt.core(),
+        &cfg,
+        ps,
+        adv2,
+        None,
+        !adv2,
+        false,
+        true,
+    );
+    assert!(idle_after);
+    assert!(Presented::is_valid(&presented));
+    assert!(
+        presented
+            .as_ref()
+            .unwrap()
+            .unchanged_surface(rt.core(), &cfg, ps, false, None)
+    );
+}

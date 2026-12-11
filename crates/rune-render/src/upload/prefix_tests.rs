@@ -394,7 +394,7 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
                 true,
             ),
             PrefixDecision::Admitted {
-                prefix_len: 128,
+                prefix_len: 192,
                 suffix_len: 0,
                 guard_compared: 0,
             }

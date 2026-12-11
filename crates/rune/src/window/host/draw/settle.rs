@@ -359,14 +359,24 @@ impl WindowFrame<'_> {
             surface.swap,
             self.state.pose_plan.is_none(),
         );
+        #[cfg(feature = "media")]
+        let surfaces_advanced = Presented::surface_revisions_advanced(
+            self.host.app.rt(),
+            &self.state.pre_prepare_surface_revs,
+        );
+        #[cfg(not(feature = "media"))]
+        let surfaces_advanced = false;
         self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
             surface,
-            info.animating || window_moving || self.host.app.rt().retained_present_animating(),
+            info.animating
+                || window_moving
+                || self.host.app.rt().retained_present_animating()
+                || surfaces_advanced,
             next_tick,
-            rests,
+            rests && !surfaces_advanced,
             self.host.app.compositor_draws_own(),
             record_moving,
         );
