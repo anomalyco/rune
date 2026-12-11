@@ -23,6 +23,7 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
+import android.util.Log
 import android.util.SparseArray
 import android.view.Choreographer
 import android.view.Display
@@ -281,12 +282,24 @@ open class RuneView @JvmOverloads constructor(
         installWindowInsetsAnimationCallback()
         syncSystemAccessibility()
         val initialLocales = localeTags()
+        val pendingSavedState = takeStagedSavedState()
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
             cancelParkedHostWatchdog(retainedHostToken)
             nativeSetLocales(initialLocales)
         } else {
             clearParkedHostWatchdog()
             parkedHostToken = 0L
+            if (pendingSavedState != null && pendingSavedState.size <= MAX_SAVED_STATE_BYTES) {
+                nativeRestoreState(pendingSavedState)
+            } else {
+                if (pendingSavedState != null) {
+                    Log.w(
+                        TAG,
+                        "Dropping oversized saved state (${pendingSavedState.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+                    )
+                }
+                nativeRestoreState(null)
+            }
             nativeInit(initialLocales)
         }
         syncTouchControls()
@@ -2288,6 +2301,46 @@ open class RuneView @JvmOverloads constructor(
     fun handleBackCommitted(): Boolean = !detached && nativeBackCommitted()
 
     /**
+     * Serializes Rune app state (`App::on_save_state`) and the in-activity page stack for
+     * [Activity.onSaveInstanceState].
+     *
+     * Returns `null` when detached/destroyed, when no app state or stacked pages need saving, or
+     * when the payload exceeds [MAX_SAVED_STATE_BYTES] (`256 KiB`), preventing Android Binder
+     * `TransactionTooLargeException`.
+     */
+    fun saveInstanceState(): ByteArray? {
+        if (detached || destroyed) return null
+        val bytes = nativeSaveState() ?: return null
+        if (bytes.isEmpty()) return null
+        if (bytes.size > MAX_SAVED_STATE_BYTES) {
+            Log.w(
+                TAG,
+                "Dropping saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+            )
+            return null
+        }
+        return bytes
+    }
+
+    /**
+     * Delivers saved state bytes into Rune (for custom hosts embedding [RuneView] directly).
+     *
+     * Payloads larger than [MAX_SAVED_STATE_BYTES] are rejected with a warning without throwing.
+     */
+    fun restoreSavedState(bytes: ByteArray?) {
+        if (detached || destroyed) return
+        if (bytes == null || bytes.isEmpty()) return
+        if (bytes.size > MAX_SAVED_STATE_BYTES) {
+            Log.w(
+                TAG,
+                "Dropping oversized saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+            )
+            return
+        }
+        nativeRestoreState(bytes)
+    }
+
+    /**
      * Called by Rust (UI thread) to position or hide native selection handles, the drag magnifier,
      * and the floating `ActionMode` toolbar in view-local pixels.
      */
@@ -2484,6 +2537,8 @@ open class RuneView @JvmOverloads constructor(
         fileMimes: Array<String>,
         fileSizes: LongArray,
     ): Boolean
+    private external fun nativeSaveState(): ByteArray?
+    private external fun nativeRestoreState(bytes: ByteArray?)
     private external fun nativeCommitText(text: String)
     private external fun nativeCommitContent(
         mimeType: String,
@@ -2546,6 +2601,41 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeSelectionToolbarAction(action: Int)
 
     companion object {
+        /** Maximum saved-state payload written to an Android [Bundle] (`256 KiB`). */
+        const val MAX_SAVED_STATE_BYTES: Int = 256 * 1024
+        private const val TAG: String = "RuneView"
+        @Volatile
+        private var stagedSavedState: ByteArray? = null
+
+        /**
+         * Stages saved-state bytes read from `Activity.onCreate(savedInstanceState)` so
+         * [RuneView]'s `init` block attempts `nativeReattach` first, discards the staged bytes
+         * only when reattach succeeds, and otherwise forwards them to `nativeRestoreState` right
+         * before `nativeInit` (covering both cold restarts and failed reattach).
+         */
+        @JvmStatic
+        fun stageSavedState(bytes: ByteArray?) {
+            if (bytes == null || bytes.isEmpty()) {
+                stagedSavedState = null
+                return
+            }
+            if (bytes.size > MAX_SAVED_STATE_BYTES) {
+                Log.w(
+                    TAG,
+                    "Dropping oversized saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+                )
+                stagedSavedState = null
+                return
+            }
+            stagedSavedState = bytes
+        }
+
+        private fun takeStagedSavedState(): ByteArray? {
+            val bytes = stagedSavedState
+            stagedSavedState = null
+            return bytes
+        }
+
         /** Refresh-rate floor above standard 60 Hz panels (accounts for 60.02 Hz reports). */
         private const val BASE_REFRESH_HZ: Float = 60.5f
         /** Bounded timeout before an unclaimed config-change parked host is torn down. */

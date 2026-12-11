@@ -50,6 +50,7 @@ pub(crate) mod remote_notification;
 mod remote_notification_tests;
 mod requests;
 mod run;
+pub(crate) mod saved_state;
 pub(crate) mod service;
 #[cfg(test)]
 mod service_tests;
@@ -61,6 +62,7 @@ pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use quit_request::QuitResponse;
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
+pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
 pub use service::ServiceInput;
 pub use web::{GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
@@ -73,6 +75,7 @@ pub(crate) use dev_state::DevState;
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
+pub(crate) use saved_state::SavedStateHooks;
 pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
 #[cfg(test)]
 pub(crate) use web::normalize_test_id_attribute;
@@ -252,6 +255,7 @@ pub struct App<S: 'static> {
     #[cfg(debug_assertions)]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) dev_state: Option<DevState<S>>,
+    pub(crate) saved_state: SavedStateHooks<S>,
 }
 
 impl<S: 'static> App<S> {
@@ -373,6 +377,7 @@ impl<S: 'static> App<S> {
             gpu_frame_sink: None,
             #[cfg(debug_assertions)]
             dev_state: None,
+            saved_state: SavedStateHooks::with_staged_root(),
         }
     }
 

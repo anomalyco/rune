@@ -66,6 +66,8 @@ pub(crate) mod presence;
 pub(crate) mod prewarm;
 #[cfg(test)]
 mod prewarm_tests;
+#[cfg(test)]
+mod saved_state_tests;
 #[cfg(target_os = "android")]
 mod presence_jni;
 pub(crate) mod selection;

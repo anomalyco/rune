@@ -35,6 +35,7 @@ mod back;
 mod emit;
 mod insets;
 mod jni;
+mod saved_state;
 mod selection;
 
 pub use self::jni::jni_on_load;
@@ -225,6 +226,12 @@ impl Host {
             #[cfg(feature = "accessibility")]
             a11y,
         }
+    }
+
+    pub(super) fn install_specs(&mut self, specs: Vec<AnyWindowSpec>) {
+        let bundle = crate::app::saved_state::take_pending_bundle();
+        self.stack.set_initial_with_saved_state(specs, bundle);
+        self.has_initial = true;
     }
 
     fn now_secs(&self) -> f64 {
@@ -505,9 +512,9 @@ pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
     let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
-            host.stack.set_initial(specs);
-            host.has_initial = true;
-            host.stack.pump();
+            host.install_specs(specs);
+            let pumped = host.stack.pump();
+            drop(pumped);
             true
         } else {
             PENDING_SPECS.with(|pending| *pending.borrow_mut() = Some(specs));

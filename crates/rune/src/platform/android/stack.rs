@@ -38,6 +38,7 @@ use super::presence::PresenceStep;
 use super::surface::AndroidSurface;
 
 mod lifecycle;
+mod saved_state;
 
 /// Outcome of handling an Android system Back press on the top page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +64,7 @@ pub(crate) struct PageStack {
     env: StackEnv,
     host_visible: bool,
     host_focused: bool,
+    pending_saved_states: std::collections::HashMap<String, Vec<u8>>,
     #[cfg(target_os = "android")]
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
@@ -79,6 +81,7 @@ impl PageStack {
             env: StackEnv::default(),
             host_visible: false,
             host_focused: false,
+            pending_saved_states: std::collections::HashMap::new(),
             #[cfg(target_os = "android")]
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
@@ -114,11 +117,7 @@ impl PageStack {
     /// The first window becomes the root page (slot `0`); any additional windows from
     /// `App::window` or the factory are registered behind or above it according to visibility.
     pub(crate) fn set_initial(&mut self, specs: Vec<AnyWindowSpec>) {
-        self.shutdown();
-        let flat = crate::windows::flatten(specs);
-        for (index, spec) in flat.into_iter().enumerate() {
-            self.add_spec(spec, index == 0);
-        }
+        self.set_initial_with_saved_state(specs, None);
     }
 
     fn sync_top_env(&mut self) {
@@ -693,6 +692,7 @@ impl PageStack {
             self.pending_presence_owner = None;
         }
         self.slots.clear();
+        self.pending_saved_states.clear();
         self.handle_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 

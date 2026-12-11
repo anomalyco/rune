@@ -88,8 +88,16 @@ impl<S: 'static> WindowSpec<S> {
     /// host CLI before factory discovery with run_windows_with_args(options, [], factory).
     /// App::accessory is process-level: use run_windows_with(RunOptions, factory) instead.
     /// AppHandle::set_dock_icon remains global.
-    pub fn from_app(key: impl Into<String>, app: App<S>) -> Self {
-        Self { key: key.into(), options: app.window_options.clone(), app, on_created: None }
+    pub fn from_app(key: impl Into<String>, mut app: App<S>) -> Self {
+        let key = key.into();
+        app.saved_state.rebind_staged_key(&key);
+        Self { key, options: app.window_options.clone(), app, on_created: None }
+    }
+
+    /// Returns any initial saved-state bytes attached to this window (via
+    /// [`Self::with_saved_state`] or staged by the platform host for this window's key).
+    pub fn initial_saved_state(&self) -> Option<&[u8]> {
+        self.app.initial_saved_state()
     }
     forward_app_builders! {
         /// Configure this window's frame, including headless traffic-light placement.
@@ -322,6 +330,14 @@ impl<S: 'static> WindowSpec<S> {
         on_rest(f: fn(&mut S, &mut crate::Tx) -> bool);
         /// Runs when the operating system reports memory pressure, like [`App::on_memory_warning`].
         on_memory_warning(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Serializes this window's state when the OS saves instance state, like [`App::on_save_state`].
+        on_save_state(save: impl FnMut(&S) -> Vec<u8> + 'static);
+        /// Restores saved bytes before `setup` and the first `view`, like [`App::on_restore_state`].
+        on_restore_state(restore: impl FnMut(&mut S, &[u8]) + 'static);
+        /// Pairs [`Self::on_save_state`] and [`Self::on_restore_state`], like [`App::saved_state`].
+        saved_state(save: impl FnMut(&S) -> Vec<u8> + 'static, restore: impl FnMut(&mut S, &[u8]) + 'static);
+        /// Supplies an initial saved-state payload for this window, like [`App::with_saved_state`].
+        with_saved_state(bytes: Vec<u8>);
         /// Runs periodically while this window draws continuously without resting, like
         /// [`App::on_active_trim`].
         on_active_trim(f: fn(&mut S, &mut crate::Tx) -> bool);
