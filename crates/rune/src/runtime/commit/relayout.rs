@@ -424,7 +424,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
         let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(layout, cols, scale, Some(w * scale), col_h));
         return finish_text_layout(n, Some(TextLayout::Columns(col_layout)), elided, text.text_epoch());
     }
-    if !live && text.has_measurer() && spec.spans.is_empty() {
+    if !live && text.has_measurer() && spec.spans.is_empty() && !n.has_unmasked_secret() {
         let input = spec.as_text_input_with(n.input.as_deref(), scale);
         let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
         let pw = super::text_layout::plain_wrap(spec);

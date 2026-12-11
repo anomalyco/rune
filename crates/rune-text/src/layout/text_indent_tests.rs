@@ -32,6 +32,7 @@ fn spec<'a>(content: &'a str, text_indent: f32, dir: TextDir, pretty: bool, by_p
         pretty,
         total_fit: false,
         redacted: false,
+        masked_display: false,
         by_line: false,
         by_paragraph,
         dir,

@@ -340,6 +340,7 @@ fn measure_inline_matches_layout_to_the_bit() {
             pretty: false,
             total_fit: false,
             redacted: false,
+            masked_display: false,
             by_line: false,
             by_paragraph: false,
             dir: crate::TextDir::Auto,

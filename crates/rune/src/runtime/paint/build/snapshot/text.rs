@@ -10,6 +10,7 @@ mod atoms;
 mod custom;
 mod deco;
 mod field;
+mod redacted;
 
 use super::*;
 use super::super::*;
@@ -432,10 +433,13 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
 
+        let redacted = self.tree.node_is_secure(i);
+        let unmasked_secret = redacted && self.tree.nodes[i].has_unmasked_text_if_secure();
+        let masked = if unmasked_secret { self.build_masked_snapshot_layout(i, s) } else { None };
         let (ins, x0, x1, y0, y1, mut origin, glide, off) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
-            let flow = laid.view();
+            let flow = masked.as_ref().map_or_else(|| laid.view(), |m| crate::text::TextFlow::Single(&m.layout));
             let ins = self.tree.tables.node_inset(n).map(|v| v * zk * s);
             let zr = if cover.is_none()
                 && n.input.is_none()
@@ -464,7 +468,9 @@ impl RuntimeCore {
 
         let (mut clip, mut shown, mut shown_x) = (outer_clip, outer_shown, outer_shown_x);
         let mut pushed_text_clip = false;
-        let single_scroll = {
+        let single_scroll = if let Some(m) = masked.as_ref() {
+            self.masked_single_scroll(i, m, x0, x1, s, tk)
+        } else {
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid), Some(inp)) =
                 (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
@@ -472,13 +478,7 @@ impl RuntimeCore {
             {
                 let flow = laid.view();
                 let raw_scroll = single_line_scroll(
-                    &mut self.edit.input_scroll,
-                    &n.path,
-                    inp,
-                    spec.display_str(Some(inp)),
-                    flow,
-                    s,
-                    (x1 - x0) / tk.max(1e-4),
+                    &mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4),
                 );
                 Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
@@ -492,6 +492,12 @@ impl RuntimeCore {
                 if clip[2] <= clip[0] || clip[3] <= clip[1] {
                     return;
                 }
+            }
+        } else if let Some(m) = masked.as_ref() {
+            if let Some(tc) = self.masked_trunc_clip(i, m, x0, x1, tk, clip) {
+                if tc[2] <= tc[0] || tc[3] <= tc[1] { return; }
+                clip = tc;
+                shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
             }
         } else if let Some((tc, _, overflows)) = self.text_clip(i, (r, r_exact), sc, clip) {
             if tc[2] <= tc[0] || tc[3] <= tc[1] {
@@ -523,7 +529,9 @@ impl RuntimeCore {
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
 
         // Block backgrounds, block markers & line fills.
-        self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, color, clip);
+        if !redacted {
+            self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, color, clip);
+        }
 
         // Field placeholder, selection, composition underlines, spellcheck, extra carets.
         self.paint.extra_carets_scratch.clear();
@@ -533,11 +541,11 @@ impl RuntimeCore {
         let window_focused = self.caret_window_focused();
         self.snapshot_text_field(
             i, &key, r, s, inv_s, now, o, color, tk, ins, x0, x1, y0, y1, origin, glide, off,
-            clip, shown, input_caret, gliding, read_only, window_focused,
+            clip, shown, input_caret, gliding, read_only, window_focused, masked.as_ref(),
             &mut active_caret, &mut selected_ink,
         );
 
-        let rows = {
+        let (rows, has_fx, has_grad, base_style) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
@@ -549,36 +557,20 @@ impl RuntimeCore {
             if let TextLayout::Paragraphs(p) = laid && p.waiting() {
                 self.paint.text_rows.insert(n.id, (rows.start, rows.end));
             }
-            rows
+            (rows, spec.has_glyph_effects(), spec.has_text_gradient(), spec.style)
         };
 
         // Span backgrounds, highlights, underline/strikethrough/overline decorations, inline icons/images.
-        self.snapshot_text_decorations(
-            i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
-        );
-
-        // Selectable read-only marks, selection, and browse caret.
-        self.snapshot_selectable_text(
-            i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
-            sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
-        );
-
-        // Shaped UTF-8 text runs (diagnostics for text effects / gradients).
-        let (has_fx, has_grad, redacted, base_style) = {
-            let n = &self.tree.nodes[i];
-            let Some(spec) = &n.text() else {
-                if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                    rec.pop_one();
-                }
-                return;
-            };
-            (
-                spec.has_glyph_effects(),
-                spec.has_text_gradient(),
-                spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure()),
-                spec.style,
-            )
-        };
+        if !redacted {
+            self.snapshot_text_decorations(
+                i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
+            );
+            // Selectable read-only marks, selection, and browse caret.
+            self.snapshot_selectable_text(
+                i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
+                sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
+            );
+        }
         if has_fx {
             self.paint.snapshot_warn("text_effect", key.as_deref());
         }
@@ -622,7 +614,9 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
         };
-        if !lands {
+        if !lands && let Some(m) = masked.as_ref() {
+            self.snapshot_redacted_text_runs(i, &key, m, rest_origin, glide, inv_s, tk, o, color, clip, base_style, &base_family);
+        } else if !lands {
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) {
                 let reveal = if spec.cold.advance_in.is_none() {

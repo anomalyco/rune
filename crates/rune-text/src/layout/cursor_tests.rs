@@ -501,6 +501,7 @@ fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
         pretty: false,
         total_fit: false,
         redacted: false,
+        masked_display: false,
         by_line: false,
         by_paragraph: false,
         dir: TextDir::Auto,

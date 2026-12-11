@@ -5,52 +5,57 @@ use super::*;
 impl RuntimeCore {
     #[inline(always)]
     pub(in crate::runtime::paint::build) fn begin_paint_frame(&mut self, s: f32) -> PaintFrameInit {
-        self.begin_retained_paint();
-        self.begin_upload_prefix_frame();
-        self.keep_swap();
-        self.instances.clear();
-        // Quads a text hasn't drawn with for a while go, with the layouts they hold.
-        self.paint.text_quads.begin_frame();
-        self.paint.gradient_glyphs.begin_frame();
-        let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
-        let pin_outlines = !self.motion.flights().is_empty();
-        for f in self.motion.flights() {
-            for q in &f.glyphs {
-                if q.params[1] == KIND_GLYPH {
-                    pinned_pages |= 1u32 << (q.params[2] as u32).min(31);
+        let masked_pass = self.paint.is_masked_snapshot_pass();
+        if !masked_pass {
+            self.begin_retained_paint();
+            self.begin_upload_prefix_frame();
+            self.keep_swap();
+            self.instances.clear();
+            // Quads a text hasn't drawn with for a while go, with the layouts they hold.
+            self.paint.text_quads.begin_frame();
+            self.paint.gradient_glyphs.begin_frame();
+            let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
+            let pin_outlines = !self.motion.flights().is_empty();
+            for f in self.motion.flights() {
+                for q in &f.glyphs {
+                    if q.params[1] == KIND_GLYPH {
+                        pinned_pages |= 1u32 << (q.params[2] as u32).min(31);
+                    }
                 }
             }
-        }
-        if !self.paint.is_snapshot()
-            && let Some(after) = self.text.begin_frame_with_pins(pinned_pages, pin_outlines)
-        {
-            self.schedule_wakes([after]);
-        }
-        self.marks.clear();
-        self.paint.icon_aprons.clear();
-        if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
-        self.surfaces.clear();
-        self.paint.clear_materials();
-        self.paint.clear_web_images();
-        self.paint.clear_native_views();
-        self.paint.clear_dot_cycles();
-        self.hit.clear_frame_hits();
-        self.hit.clear_help_hits();
-        self.clear_drop_hits();
-        self.motion.reset_loops_active();
-        self.paint.scale_frame = None;
-        self.paint.videos_active = false;
-        self.paint.shader_clocks_active = false;
-        self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.backdrop_filters.clear(); self.paint.open_sfb_exempt.clear();
-        self.paint.has_compositor_markers = false;
-        self.paint.animated_icons = false;
-        self.paint.animated_icons_shown = false;
-        self.paint.node_animated_icon = false;
-        self.paint.node_image = paint_keep::NodeImage::None;
-        self.paint.caret_blink_seen = false;
-        self.paint.icon_anim_wake = None;
-        if self.caret_blink_eligible() {
-            self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
+            if !self.paint.is_snapshot()
+                && let Some(after) = self.text.begin_frame_with_pins(pinned_pages, pin_outlines)
+            {
+                self.schedule_wakes([after]);
+            }
+            self.marks.clear();
+            self.paint.icon_aprons.clear();
+            if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
+            self.surfaces.clear();
+            self.paint.clear_materials();
+            self.paint.clear_web_images();
+            self.paint.clear_native_views();
+            self.paint.clear_dot_cycles();
+            self.hit.clear_frame_hits();
+            self.hit.clear_help_hits();
+            self.clear_drop_hits();
+            self.motion.reset_loops_active();
+            self.paint.scale_frame = None;
+            self.paint.videos_active = false;
+            self.paint.shader_clocks_active = false;
+            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.backdrop_filters.clear(); self.paint.open_sfb_exempt.clear();
+            self.paint.has_compositor_markers = false;
+            self.paint.animated_icons = false;
+            self.paint.animated_icons_shown = false;
+            self.paint.node_animated_icon = false;
+            self.paint.node_image = paint_keep::NodeImage::None;
+            self.paint.caret_blink_seen = false;
+            self.paint.icon_anim_wake = None;
+            if self.caret_blink_eligible() {
+                self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
+            }
+            self.motion.clear_loop_wake();
+            self.hit.overlay_hits.clear();
         }
         #[cfg(feature = "media")]
         let video_clock = {
@@ -63,8 +68,6 @@ impl RuntimeCore {
         #[cfg(not(feature = "media"))]
         let video_clock = super::VideoClock;
         let video_signature = 0u64;
-        self.motion.clear_loop_wake();
-        self.hit.overlay_hits.clear();
         let n_nodes = self.tree.nodes.len();
         self.paint.snapshot_reset_pass(n_nodes);
         self.paint.inh_scratch.clear();
@@ -73,7 +76,9 @@ impl RuntimeCore {
         self.paint.unturned_drawn.clear();
         self.paint.self_origin_delta.clear();
         self.paint.offset_snap_now.clear();
-        self.pointer.flight_rests_mut().clear();
+        if !masked_pass {
+            self.pointer.flight_rests_mut().clear();
+        }
         self.paint.inh_scratch.resize(n_nodes, Inh::default());
         self.paint.drawn.clear();
         self.paint.drawn.resize(n_nodes, [0.0; 4]);
@@ -100,19 +105,24 @@ impl RuntimeCore {
         let mut layers = std::mem::take(&mut self.paint.layer_scratch);
         layers.clear();
 
-        self.begin_versioned_shape_frame();
-        self.prepare_dissolve();
-
         let default_ring = self.default_ring_owner();
-        let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges, default_ring);
-
-        self.place_growth_rows();
-        if self.tree.has_above { self.tree.prepare_key_index(self.commit.commit_gen(), 0); }
+        let paint_state_hash = if masked_pass {
+            0
+        } else {
+            self.begin_versioned_shape_frame();
+            self.prepare_dissolve();
+            let hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges, default_ring);
+            self.place_growth_rows();
+            if self.tree.has_above { self.tree.prepare_key_index(self.commit.commit_gen(), 0); }
+            hash
+        };
 
         let flying = !self.motion.flying.is_empty();
         let tree_order = self.paint.needs_tree_order();
-        self.paint.fast.begin_build(tree_order);
-        self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
+        if !masked_pass {
+            self.paint.fast.begin_build(tree_order);
+            self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
+        }
         let active_cache: Option<ActiveCache> = None;
         self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
         self.paint.pixel_snap.set_settled(self.settled);
@@ -144,6 +154,12 @@ impl RuntimeCore {
         video_signature: u64,
         mut ambient: Option<f32>,
     ) -> bool {
+        if self.paint.is_masked_snapshot_pass() {
+            self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
+            self.paint.layer_scratch = layers;
+            self.snapshot_drag_preview();
+            return false;
+        }
         if !self.paint.caret_blink_seen {
             self.edit.caret_blink.deactivate();
         }

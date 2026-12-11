@@ -55,10 +55,12 @@ impl RuntimeCore {
         gliding: bool,
         read_only: bool,
         window_focused: bool,
+        masked: Option<&super::redacted::MaskedSnapshotLayout>,
         active_caret: &mut Option<[f32; 4]>,
         selected_ink: &mut Option<(usize, usize, Color)>,
     ) {
         let Some(inp_check) = self.tree.nodes[i].input.as_ref() else { return };
+        let is_secure = self.tree.node_is_secure(i);
         let empty_for_pl = inp_check.edit.text.is_empty()
             && inp_check.edit.preedit().is_none()
             && !inp_check.placeholder.is_empty();
@@ -66,7 +68,9 @@ impl RuntimeCore {
         let departing = self.field_departing(i, now);
         let pl_alpha = self.motion.launches().placeholder_alpha(node_id, self.t, self.reduced_motion);
         let is_custom = self.tree.nodes[i].text_layout().is_some_and(|l| l.custom().is_some());
-        if empty_for_pl && !departing && pl_alpha > 0.001 {
+        // Skip empty-field placeholder emission on secure fields/subtrees so custom measurers stay
+        // bypassed, Parley caches stay untouched, and snapshot redaction stays consistent.
+        if empty_for_pl && !is_secure && !departing && pl_alpha > 0.001 {
             enum PlaceholderLayout {
                 Custom(std::rc::Rc<crate::text::CustomTextLayout>),
                 Parley(std::rc::Rc<parley::Layout<Ink>>),
@@ -235,9 +239,52 @@ impl RuntimeCore {
         }
 
         let n = &self.tree.nodes[i];
-        let (Some(_), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else { return };
-        let flow = laid.view();
+        let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else { return };
         let e = &inp.edit;
+
+        // Unmasked secure fields (revealed secure inputs or inputs inside `.secure()` subtrees)
+        // must compute selection & caret geometry strictly on the constant-length masked bullet
+        // layout, never on the revealed plaintext layout (which would leak character widths or
+        // secret length via caret/selection coordinates).
+        if let Some(m) = masked {
+            if e.focused && !departing {
+                let flow = crate::text::TextFlow::Single(&m.layout);
+                let mask_len = m.text.len();
+                let (a, b) = e.range();
+                let (highlight, _) = inp
+                    .selection_style
+                    .map_or((inp.selection, None), |st| st.pick(window_focused));
+                let hl_color = scale_color_alpha(highlight, o);
+                if a != b && e.preedit().is_none() {
+                    let (da, db) = super::redacted::masked_selection_range(a, b, mask_len);
+                    if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                        emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                    }
+                }
+                if (a == b || e.is_composing()) && input_caret.is_some() {
+                    *active_caret = Some(Self::caret_rect_for_flow(
+                        flow, spec, mask_len, parley::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
+                    ));
+                }
+                if e.has_extra_carets() && e.preedit().is_none() {
+                    for (sa, sf, _) in e.secondary_carets() {
+                        if sa != sf {
+                            let (da, db) = super::redacted::masked_selection_range(sa, sf, mask_len);
+                            if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                                emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                            }
+                        } else if input_caret.is_some() {
+                            self.paint.extra_carets_scratch.push(Self::caret_rect_for_flow(
+                                flow, spec, mask_len, parley::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
+                            ));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let flow = laid.view();
         let shown_bytes = Self::field_shown_bytes(flow, shown, origin[1], tk);
 
         if e.focused && !departing {
@@ -253,7 +300,7 @@ impl RuntimeCore {
             ) {
                 *selected_ink = Some(si);
             }
-            if e.preedit().is_some()
+            if !is_secure && e.preedit().is_some()
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
             {
                 let comp_c = scale_color_alpha(color, o);
@@ -283,7 +330,9 @@ impl RuntimeCore {
         }
 
         // Spellcheck markers (emit flat underline rect with `role: "spelling"`).
-        if let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, read_only, departing, shown_bytes) {
+        if !is_secure
+            && let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, read_only, departing, shown_bytes)
+        {
             let n = &self.tree.nodes[i];
             let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else { return };
             let (flow, e) = (laid.view(), &inp.edit);

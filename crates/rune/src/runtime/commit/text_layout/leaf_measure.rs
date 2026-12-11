@@ -7,32 +7,68 @@ pub(in crate::runtime) fn compute_layout_mut(taffy: &mut LayoutEngine, root: Slo
     compute_layout_with_trailing_mut(taffy, root, room, nodes, tables, text, scale, &[]);
 }
 
+/// Shapes an uncached (`Keep::Secret`) constant-length bullet-mask Parley layout for an unmasked
+/// secure text leaf strictly during [`Runtime::frame_snapshot`](crate::Runtime::frame_snapshot).
+pub(in crate::runtime) fn layout_masked_secure_snapshot(
+    text: &mut TextSystem,
+    spec: &TextSpec,
+    scale: f32,
+) -> std::rc::Rc<parley::Layout<crate::text::Ink>> {
+    let mut mask_input = spec.as_text_input_unkeyed(crate::edit::MULTILINE_SECURE_MASK, spec.style);
+    mask_input.blocks = &[];
+    mask_input.pills = &[];
+    mask_input.span_boxes = &[];
+    mask_input.inline_boxes = &[];
+    mask_input.line_widgets = &[];
+    mask_input.no_wrap_ranges = &[];
+    mask_input.span_styles = &[];
+    mask_input.line_layouts = &[];
+    mask_input.text_indent = 0.0;
+    mask_input.hanging_indent = crate::text::HangingIndent::None;
+    mask_input.wrap_anywhere = false;
+    mask_input.pretty = false;
+    mask_input.total_fit = false;
+    mask_input.redacted = true;
+    mask_input.masked_display = false;
+    mask_input.by_line = false;
+    mask_input.by_paragraph = false;
+    text.layout_for_spec(&mask_input, scale, None, line_alignment(spec))
+}
+
 /// Lays out the flattened tree in `room`, using pre-measured `trailing_sizes` for text leaves
 /// with [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn compute_layout_with_trailing(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false);
+}
+
+/// Like [`compute_layout_with_trailing`], measuring every non-empty unmasked `.secure()` text leaf
+/// with the constant-length bullet mask (`MULTILINE_SECURE_MASK`) via uncached `Keep::Secret`
+/// Parley shaping strictly for [`Runtime::frame_snapshot`](crate::Runtime::frame_snapshot).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn compute_layout_with_trailing_masked(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
+    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true);
 }
 
 /// Like [`compute_layout_with_trailing`], releasing preserved layouts on re-measured leaves so
 /// `TextSystem`'s cache holds the sole `Rc` reference and can re-break in place without cloning.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None), tables, text, scale, trailing_sizes);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None), tables, text, scale, trailing_sizes, false);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
 /// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
-    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some(released)), tables, text, scale, trailing_sizes);
+    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some(released)), tables, text, scale, trailing_sizes, false);
 }
 
 /// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
 /// preserving its parent-space origin.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn compute_subtree_layout_with_trailing(taffy: &mut LayoutEngine, subroot: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes);
+    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false);
 }
 
 enum NodesRef<'a> {
@@ -87,6 +123,7 @@ fn compute_layout_inner(
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
+    mask_unmasked_secure: bool,
 ) {
     text.forget_diff();
     let measure = |inputs: taffy::tree::LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
@@ -117,7 +154,11 @@ fn compute_layout_inner(
             } else {
                 None
             };
-            if let Some((run, at)) = &spec.cold.advance_in {
+            let is_masked_secure = mask_unmasked_secure
+                && types::TreeState::node_is_secure_in(nodes, i)
+                && nodes[i].has_unmasked_text_if_secure()
+                && !spec.display_str(nodes[i].input.as_deref()).is_empty();
+            if !is_masked_secure && let Some((run, at)) = &spec.cold.advance_in {
                 let r = text.run_layout(run, spec.style, scale);
                 if let Some(w) = r.advance(*at, scale) {
                     let th = crate::text::spec_height(&r.layout, spec.style, scale, spec.exact_lines) / scale;
@@ -132,7 +173,7 @@ fn compute_layout_inner(
                     };
                 }
             }
-            let live_ph = if spec.cold.live.is_some() && !spec.cold.live_reflow {
+            let live_ph = if !is_masked_secure && spec.cold.live.is_some() && !spec.cold.live_reflow {
                 nodes[i].cold.get().and_then(|c| c.live_placeholder.as_deref())
             } else {
                 None
@@ -157,7 +198,9 @@ fn compute_layout_inner(
                 };
             }
             let is_input = nodes[i].input.is_some();
-            let laid = if let Some(ph) = live_ph {
+            let laid = if is_masked_secure {
+                TextLayout::Single(layout_masked_secure_snapshot(text, spec, scale))
+            } else if let Some(ph) = live_ph {
                 let mut input = spec.as_text_input(scale, false);
                 input.content = &ph.content;
                 input.inline_boxes = &ph.inline_boxes;
@@ -200,7 +243,7 @@ fn compute_layout_inner(
                     spec.max_lines as usize,
                     parley::Alignment::Start,
                 ))
-            } else if text.has_measurer() && spec.spans.is_empty() {
+            } else if text.has_measurer() && spec.spans.is_empty() && !nodes[i].has_unmasked_secret() {
                 let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
                 let tw = if spec.wrap {
                     match avail.width {
@@ -253,6 +296,7 @@ fn compute_layout_inner(
                 lw = lw.min(a);
             }
             if known.height.is_none()
+                && !is_masked_secure
                 && !matches!(l, TextFlow::Custom(_))
                 && let Some(inp) = nodes[i].input.as_deref()
             {

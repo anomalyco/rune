@@ -319,6 +319,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         || !f32_eq(a.text_indent, b.text_indent) || !f32_eq(a.fade_em, b.fade_em) || a.copy_breaks != b.copy_breaks
         || a.align_y != b.align_y || a.mono_tab_columns != b.mono_tab_columns || a.link_cursor != b.link_cursor
         || a.secure_revealed != b.secure_revealed
+        || a.secure_concealed != b.secure_concealed
     {
         return false;
     }

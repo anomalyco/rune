@@ -701,3 +701,86 @@ fn try_layout_custom_and_measure_with_decline_fixed_rtl_direction() {
     assert_eq!(rtl_cw, rtl_cw_default);
     assert_eq!(lend(&mut ts, || measure_with("123", &[], style, None, ltr_opts)), (30.0, 20.0));
 }
+
+#[test]
+fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks() {
+    use std::cell::RefCell;
+
+    struct RecordingMeasurer {
+        seen: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl TextMeasurer for RecordingMeasurer {
+        fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            self.seen.borrow_mut().push(req.display.to_owned());
+            let adv = req.display.chars().count() as f32 * 10.0;
+            Some(MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..req.display.len(),
+                    end: LineEnd::EndOfText,
+                    top: 0.0,
+                    height: 20.0,
+                    baseline: 16.0,
+                    advance: adv,
+                    full_advance: adv,
+                    clusters: Vec::new(),
+                    carets: vec![
+                        CaretStop { byte: 0, side: CaretSide::Downstream, x: 0.0 },
+                        CaretStop { byte: req.display.len(), side: CaretSide::Downstream, x: adv },
+                    ],
+                }],
+            })
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER])
+            .system_fonts(false)
+            .measurer(Rc::new(RecordingMeasurer { seen: Rc::clone(&seen) })),
+    );
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Any redacted TextInput without explicit `masked_display = true` proof must NEVER reach
+    // TextMeasurer — including literal bullet/dot/ellipsis passwords like "••••".
+    for leaked in ["s3cr3t", "hunter2", "a.b", "hé🙂", "••••", "••••••••••••", "••••…", ""] {
+        let mut input = crate::TextInput::plain(leaked, &[], style);
+        input.redacted = true;
+        assert!(!input.masked_display);
+        let out = ts.try_layout_custom(
+            &input,
+            TextWidth::MaxContent,
+            PlainWrap::NoWrap,
+            parley::Alignment::Start,
+            true,
+            1.0,
+        );
+        assert!(out.is_none(), "unproven redacted content {leaked:?} must bypass TextMeasurer");
+    }
+    assert!(
+        seen.borrow().is_empty(),
+        "TextMeasurer must never be called for redacted input without masked_display proof: {:?}",
+        *seen.borrow()
+    );
+
+    // Explicitly masked bullet strings (masked_display = true) remain eligible for TextMeasurer.
+    for masked in ["•••••••", "••••••••••••", "••••…", ""] {
+        let mut input = crate::TextInput::plain(masked, &[], style);
+        input.redacted = true;
+        input.masked_display = true;
+        let out = ts.try_layout_custom(
+            &input,
+            TextWidth::MaxContent,
+            PlainWrap::NoWrap,
+            parley::Alignment::Start,
+            true,
+            1.0,
+        );
+        assert!(
+            matches!(out, Some(TextLayout::Custom(_))),
+            "proven masked redacted string {masked:?} should remain eligible for TextMeasurer"
+        );
+    }
+    assert_eq!(seen.borrow().len(), 4);
+}
