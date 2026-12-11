@@ -389,9 +389,12 @@ impl WindowHandle {
     /// redraw pacing; no-op when closed, headless, or on web (`None` still clears live hidden
     /// windows).
     ///
-    /// - **macOS:** delegates to winit's `request_user_attention`:
-    ///   [`Attention::Informational`] bounces the Dock icon once, [`Attention::Critical`]
-    ///   bounces it until the app becomes active, and `None` is a no-op.
+    /// - **macOS:** calls `NSApplication::requestUserAttention:` /
+    ///   `cancelUserAttentionRequest:` directly on the main thread, tracking the active request
+    ///   ID per window: [`Attention::Informational`] (`NSInformationalRequest`) bounces the Dock
+    ///   icon once, [`Attention::Critical`] (`NSCriticalRequest`) bounces it continuously until
+    ///   the app becomes active or the request is cancelled, a new request cancels any prior
+    ///   active request first, and `None` (or window hide/close) cancels the active request.
     /// - **Windows:** skips flashing when the window is foreground or Focus Assist holds
     ///   notifications back; [`Attention::Informational`] flashes twice (`FLASHW_TRAY`, leaving
     ///   the taskbar button lit), [`Attention::Critical`] flashes continuously until the window

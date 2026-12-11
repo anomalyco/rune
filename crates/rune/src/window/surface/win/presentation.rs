@@ -124,6 +124,8 @@ impl Win {
             crate::file_dialog::window_hidden(&self.window);
         }
         #[cfg(target_os = "macos")]
+        self.native.attention.cancel();
+        #[cfg(target_os = "macos")]
         if let Some(shadow) = &self.native.shadow { shadow.hidden(); }
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.native.panel { panel.hide(std::time::Duration::ZERO); return; }

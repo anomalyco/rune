@@ -40,6 +40,9 @@ pub(crate) mod linux_color_scheme;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/attention.rs"]
+pub(crate) mod macos_attention;
+#[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/background.rs"]
 pub(crate) mod macos_background;
 #[cfg(all(test, not(target_os = "macos")))]

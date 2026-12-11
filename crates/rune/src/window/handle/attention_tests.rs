@@ -305,5 +305,34 @@ fn attention_does_not_steal_focus_unminimize_or_request_redraw() {
         .expect("locate Win::flash");
     assert!(win_flash.contains("crate::platform::win32::is_live_window"));
     assert!(win_flash.contains("crate::platform::win32::taskbar::flash"));
+    assert!(win_flash.contains("self.native.attention.apply(attention)"));
     assert!(win_flash.contains("request_user_attention(user_attention_for_flash(attention))"));
+
+    let mac_drop = win_src
+        .split("#[cfg(target_os = \"macos\")]")
+        .nth(1)
+        .and_then(|s| s.split("#[cfg(target_os = \"windows\")]").next())
+        .expect("locate macOS Drop for Win");
+    assert!(
+        mac_drop.contains("self.native.attention.cancel()"),
+        "macOS Drop for Win must cancel any active user-attention request: {mac_drop}",
+    );
+
+    let pres_src = std::fs::read_to_string(root.join("surface/win/presentation.rs"))
+        .expect("read presentation.rs");
+    let win_hide = pres_src
+        .split("pub(in crate::window) fn hide(&self)")
+        .nth(1)
+        .and_then(|s| s.split("pub(in crate::window) fn rests(&self)").next())
+        .expect("locate Win::hide");
+    let cancel_pos = win_hide
+        .find("self.native.attention.cancel()")
+        .expect("Win::hide must cancel macOS user attention");
+    let panel_pos = win_hide
+        .find("panel.hide(")
+        .expect("locate panel.hide early return in Win::hide");
+    assert!(
+        cancel_pos < panel_pos,
+        "Win::hide must cancel macOS user attention before the adopted panel early return",
+    );
 }

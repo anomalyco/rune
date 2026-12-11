@@ -183,8 +183,10 @@ pub(in crate::window) struct Win {
 #[cfg(target_os = "macos")]
 impl Drop for Win {
     fn drop(&mut self) {
-        // Cancel any pending off-thread Metal completion wake and invalidate the surface
-        // generation before native views/observers and the surface drop.
+        // Cancel any active AppKit user-attention request (e.g. a critical Dock bounce) and any
+        // pending off-thread Metal completion wake, and invalidate the surface generation before
+        // native views/observers and the surface drop.
+        self.native.attention.cancel();
         self.native.slot_wake.detach_surface(self.surface.as_ref());
     }
 }
@@ -208,9 +210,9 @@ impl Drop for Win {
 }
 
 /// Maps [`Attention`](crate::window::Attention) to winit's non-focus-stealing attention hint on
-/// non-Windows platforms (`Informational` -> `Informational`, `Critical` -> `Critical`,
-/// `None` -> `None` to clear).
-#[cfg(any(not(target_os = "windows"), test))]
+/// platforms without a direct attention backend (`Informational` -> `Informational`,
+/// `Critical` -> `Critical`, `None` -> `None` to clear).
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
 pub(in crate::window) const fn user_attention_for_flash(
     attention: Option<crate::window::Attention>,
 ) -> Option<winit::window::UserAttentionType> {
@@ -380,7 +382,9 @@ impl Win {
         if crate::platform::win32::is_live_window(&self.window) {
             crate::platform::win32::taskbar::flash(&self.window, attention);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        self.native.attention.apply(attention);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         self.window.request_user_attention(user_attention_for_flash(attention));
     }
 
