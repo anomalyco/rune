@@ -392,7 +392,7 @@ fn compact_wide_color_runtime_switch_and_pipeline_specialization() {
         queue.present(frame);
         let slice = buf.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll readback");
         let bytes = slice.get_mapped_range().expect("mapped readback").to_vec();
         buf.unmap();
         let err = pollster::block_on(scope.pop());

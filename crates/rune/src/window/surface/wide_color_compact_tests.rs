@@ -3,16 +3,23 @@
 //! Display P3 gamut survival, 256-level dark sRGB precision, blending parity vs `Float16`, and
 //! linear 3.0 switching.
 
-use crate::{App, AppSpec, ConfiguredOverlay, El, OverlaySpec, Runtime, Tx, WideColorDepth, WindowSpec, el};
+use crate::{App, AppSpec, Cx, El, OverlaySpec, Runtime, Tx, WideColorDepth, WindowSpec, el};
+
+fn empty_view(_: &(), _: &mut Cx<()>) -> El {
+    el()
+}
 
 #[test]
 fn wide_color_depth_builders_default_float16_and_preserve_size_invariants() {
     assert_eq!(WideColorDepth::default(), WideColorDepth::Float16);
-    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<crate::runtime::types::Node>(), 144, "Node must remain 144 bytes");
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+    }
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 
-    let spec = || AppSpec::new("WideCompact", (320.0, 200.0), || (), |_, _| el());
+    let spec = || AppSpec::new("WideCompact", (320.0, 200.0), || (), empty_view);
     let default_app = App::new(spec());
     assert_eq!(default_app.wide_color_depth, WideColorDepth::Float16);
 
@@ -36,18 +43,15 @@ fn wide_color_depth_builders_default_float16_and_preserve_size_invariants() {
         .wide_color_depth(WideColorDepth::Compact);
     assert_eq!(via_spec.app.wide_color_depth, WideColorDepth::Compact);
 
-    let overlay = ConfiguredOverlay::new(
-        OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el()),
-        (),
-    )
-    .wide_color(true)
-    .wide_color_depth(WideColorDepth::Compact);
+    let overlay = OverlaySpec::new("hud", (200.0, 80.0), empty_view)
+        .wide_color(true)
+        .wide_color_depth(WideColorDepth::Compact);
     assert_eq!(overlay.wide_color_depth, WideColorDepth::Compact);
 }
 
 #[test]
 fn tx_set_wide_color_depth_latches_and_last_call_wins() {
-    let mut rt = Runtime::new((), |_: &(), _| el(), (320.0, 200.0), crate::Env::new(true, 1.0));
+    let mut rt = Runtime::new((), empty_view, (320.0, 200.0), crate::Env::new(true, 1.0));
     assert_eq!(rt.wide_color_depth(), WideColorDepth::Float16);
     rt.frame(0.0);
 
@@ -80,11 +84,15 @@ mod metal_gpu_tests {
     use crate::frame::capture::{CaptureKind, CapturedData, PendingCapture, encode_gpu_captures};
     use crate::gpu::CompactWideColorFormat;
     use crate::render::{Gpu, Renderer};
-    use crate::{Color, Env, LinearFramePixels, Pixels, Runtime, TextStyle, el, row, text};
+    use crate::{Color, Cx, El, Env, LinearFramePixels, Pixels, Runtime, TextStyle, el, row, text};
 
     fn srgb_grey(level: u8) -> Color {
         let lin = crate::color::srgb_decode(f32::from(level) / 255.0);
         Color { r: lin, g: lin, b: lin, a: 1.0 }
+    }
+
+    fn solid_fill_view(color: &Color, _: &mut Cx<Color>) -> El {
+        el().w_full().h_full().fill(*color)
     }
 
     fn render_and_capture_linear<S: 'static>(
@@ -163,8 +171,8 @@ mod metal_gpu_tests {
             (true, CompactWideColorFormat::Bgr10Xr),
         ] {
             let mut rt = Runtime::new(
-                (),
-                move |_: &(), _| el().w_full().h_full().fill(p3_red),
+                p3_red,
+                solid_fill_view,
                 (32.0, 32.0),
                 Env::new(true, 1.0),
             );
@@ -196,13 +204,13 @@ mod metal_gpu_tests {
             return;
         }
         let (w, h) = (1024u32, 8u32); // 256 vertical bars × 4 px wide.
-        let view = |_: &(), _| {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
             let mut strip = row().w_full().h_full();
             for level in 0..=255u8 {
                 strip = strip.child(el().size(4.0, 8.0).fill(srgb_grey(level)));
             }
             strip
-        };
+        }
         for (srgb_blend, compact_fmt) in [
             (false, CompactWideColorFormat::Bgr10XrSrgb),
             (true, CompactWideColorFormat::Bgr10Xr),
@@ -236,6 +244,27 @@ mod metal_gpu_tests {
         if !crate::gpu::metal::supports_bgr10_xr(&gpu.device) {
             return;
         }
+        type BlendState = (u32, u32, Color, Pixels);
+        fn blend_view((w, h, bg, pic): &BlendState, _: &mut Cx<BlendState>) -> El {
+            row()
+                .size(*w as f32, *h as f32)
+                .fill(*bg)
+                .gap(12.0)
+                .padding(10.0)
+                // 50% white over P3 red.
+                .child(el().size(36.0, 44.0).fill(Color::WHITE.alpha(0.5)))
+                // 20 pt blurred shadow.
+                .child(
+                    el().size(36.0, 44.0)
+                        .fill(srgb_grey(245))
+                        .shadow(0.0, 20.0, Color::BLACK.alpha(0.55)),
+                )
+                // Anti-aliased 13 pt text.
+                .child(text("Aa13").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE))
+                // Translucent image.
+                .child(el().size(32.0, 32.0).pixels(pic))
+        }
+
         let (w, h) = (200u32, 80u32);
         let p3_red = Color::p3(1.0, 0.0, 0.0);
         let img = Pixels::new();
@@ -245,30 +274,10 @@ mod metal_gpu_tests {
             (false, CompactWideColorFormat::Bgr10XrSrgb),
             (true, CompactWideColorFormat::Bgr10Xr),
         ] {
-            let img_for_view = img.clone();
             let make_rt = || {
-                let pic = img_for_view.clone();
                 let mut rt = Runtime::new(
-                    (),
-                    move |_: &(), _| {
-                        row()
-                            .size(w as f32, h as f32)
-                            .fill(p3_red)
-                            .gap(12.0)
-                            .padding(10.0)
-                            // 50% white over P3 red.
-                            .child(el().size(36.0, 44.0).fill(Color::WHITE.alpha(0.5)))
-                            // 20 pt blurred shadow.
-                            .child(
-                                el().size(36.0, 44.0)
-                                    .fill(srgb_grey(245))
-                                    .shadow(0.0, 20.0, Color::BLACK.alpha(0.55)),
-                            )
-                            // Anti-aliased 13 pt text.
-                            .child(text("Aa13").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE))
-                            // Translucent image.
-                            .child(el().size(32.0, 32.0).pixels(&pic))
-                    },
+                    (w, h, p3_red, img.clone()),
+                    blend_view,
                     (w as f32, h as f32),
                     Env::new(true, 1.0),
                 );
@@ -314,8 +323,8 @@ mod metal_gpu_tests {
         }
         let hdr_white = Color { r: 3.0, g: 3.0, b: 3.0, a: 1.0 };
         let mut rt = Runtime::new(
-            (),
-            move |_: &(), _| el().w_full().h_full().fill(hdr_white),
+            hdr_white,
+            solid_fill_view,
             (16.0, 16.0),
             Env::new(true, 1.0),
         );
