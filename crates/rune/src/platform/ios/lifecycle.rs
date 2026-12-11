@@ -54,9 +54,9 @@ pub(crate) const UI_A11Y_BOLD_TEXT_CHANGED: &str =
 /// `UIAccessibilityButtonShapesEnabledStatusDidChangeNotification`.
 pub(crate) const UI_A11Y_BUTTON_SHAPES_CHANGED: &str =
     "UIAccessibilityButtonShapesEnabledStatusDidChangeNotification";
-/// `UIAccessibilityDifferentiateWithoutColorDidChangeNotification`.
+/// `UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification`.
 pub(crate) const UI_A11Y_DIFFERENTIATE_WITHOUT_COLOR_CHANGED: &str =
-    "UIAccessibilityDifferentiateWithoutColorDidChangeNotification";
+    "UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification";
 /// `UIAccessibilityInvertColorsStatusDidChangeNotification`.
 pub(crate) const UI_A11Y_INVERT_COLORS_CHANGED: &str =
     "UIAccessibilityInvertColorsStatusDidChangeNotification";

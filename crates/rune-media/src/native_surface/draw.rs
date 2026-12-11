@@ -5,6 +5,10 @@ use super::{ImageFilter, NativeSurface, SurfaceFit, SurfacePlace};
 /// Unclipped sentinel matching `rune_paint::NO_CLIP`.
 pub(crate) const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 
+/// Color-flag bit in `video.wgsl` (`u.color.y`) requesting sRGB-space colour pre-inversion to
+/// cancel system Smart Invert, matching `rune_paint::shader_consts::IMAGE_FLAG_INVERT`.
+pub const SURFACE_FLAG_INVERT: u32 = 64;
+
 /// A node's video draw in painter order. Geometry is already in device pixels.
 #[derive(Clone, Debug)]
 pub struct SurfaceDraw {
@@ -74,6 +78,23 @@ impl SurfaceDraw {
     /// How this draw samples the surface when scaled ([`ImageFilter::Linear`] by default).
     pub const fn image_filter(&self) -> ImageFilter {
         self.filter
+    }
+
+    /// Sets whether this draw pre-inverts its sampled RGB channels to cancel system Smart Invert
+    /// (`El::ignores_invert_colors`). Stored in the sign bit of `opacity` so `SurfaceDraw` keeps
+    /// its 88-byte literal layout; `SurfaceRenderer` decodes `opacity.abs()` as alpha and sets
+    /// [`SURFACE_FLAG_INVERT`] (bit 64) in `video.wgsl`.
+    #[inline]
+    pub const fn with_invert_colors(mut self, invert: bool) -> Self {
+        let mag = self.opacity.abs();
+        self.opacity = if invert { -mag } else { mag };
+        self
+    }
+
+    /// Whether this draw pre-inverts its sampled RGB channels to cancel system Smart Invert.
+    #[inline]
+    pub const fn invert_colors(&self) -> bool {
+        self.opacity.is_sign_negative()
     }
 
     #[doc(hidden)]

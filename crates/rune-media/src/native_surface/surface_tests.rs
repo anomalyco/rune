@@ -291,4 +291,12 @@ fn native_surface_and_surface_draw_layout_sizes() {
     assert_eq!(align_of::<SurfaceDraw>(), 8);
     assert_eq!(size_of::<SurfaceStamp>(), 88);
     assert_eq!(align_of::<SurfaceStamp>(), 8);
+
+    let plain = SurfaceDraw::new(NativeSurface::new(), [0.0, 0.0, 16.0, 16.0]);
+    let inv = plain.clone().with_invert_colors(true);
+    assert!(!plain.invert_colors());
+    assert!(inv.invert_colors());
+    assert_eq!(inv.opacity.abs(), 1.0);
+    assert_ne!(plain.stamp(), inv.stamp(), "invert_colors toggle must invalidate SurfaceStamp");
+    assert_eq!(inv.with_invert_colors(false).stamp(), plain.stamp());
 }

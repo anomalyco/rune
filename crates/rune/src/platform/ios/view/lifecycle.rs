@@ -32,7 +32,7 @@ unsafe extern "C" {
     static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
     static UIAccessibilityBoldTextStatusDidChangeNotification: &'static NSString;
     static UIAccessibilityButtonShapesEnabledStatusDidChangeNotification: &'static NSString;
-    static UIAccessibilityDifferentiateWithoutColorDidChangeNotification: &'static NSString;
+    static UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification: &'static NSString;
     static UIAccessibilityInvertColorsStatusDidChangeNotification: &'static NSString;
 }
 
@@ -253,7 +253,7 @@ pub(super) unsafe fn register_observers(
             },
             // SAFETY: immutable UIKit `NSNotificationName` global (iOS 13.0+).
             LifecycleNotification::DifferentiateWithoutColorChanged => unsafe {
-                UIAccessibilityDifferentiateWithoutColorDidChangeNotification
+                UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification
             },
             // SAFETY: immutable UIKit `NSNotificationName` global (iOS 4.0+).
             LifecycleNotification::InvertColorsChanged => unsafe {

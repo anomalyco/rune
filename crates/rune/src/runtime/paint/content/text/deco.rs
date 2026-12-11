@@ -27,6 +27,7 @@ fn place_inline_image(
     images: &mut crate::pixels::ImageAtlas, paint: &mut paint_state::PaintState, instances: &mut Vec<Instance>,
     pixels: &crate::pixels::Pixels, rect: [f32; 4], radii: [f32; 4], o: f32, now: f64,
     clip: [f32; 4], fade: [f32; 4], shown: [f32; 2], shown_x: [f32; 2], inline_image_wake: &mut Option<f64>,
+    invert: bool,
 ) {
     if o <= 0.0 {
         return;
@@ -41,12 +42,16 @@ fn place_inline_image(
                 paint.fast.had_unkeepable_image = true;
                 *inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
             }
+            let mut flags = placed_image_flags(&image);
+            if invert {
+                flags |= crate::render::shader_consts::IMAGE_FLAG_INVERT;
+            }
             instances.push(Instance {
                 rect,
                 radii,
                 fill: [0.0, 0.0, 0.0, o],
                 border: [0.0; 4],
-                params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
+                params: [image.page as f32, KIND_IMAGE, flags as f32, 1.0],
                 uv: image.rect.map(|v| v as f32),
                 clip,
                 fade: crate::render::pack_fade(fade, clip, clip),
@@ -426,6 +431,8 @@ impl RuntimeCore {
             .inline(pi.icon, px_r, drawn, at, pill_fg, rate, playback, scope_id);
         }
         self.paint.pill_icons_scratch.clear();
+        let invert_inline = self.host.system_invert_colors
+            && self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(true);
         let mut inline_image_wake: Option<f64> = None;
         let mut pill_images = std::mem::take(&mut self.paint.pill_images_scratch);
         for (pixels, px, at, img_byte) in pill_images.drain(..) {
@@ -441,7 +448,7 @@ impl RuntimeCore {
             }
             let rect = inline_image_rect(at, [drawn, drawn], [w as f32, h as f32], resting_image);
             let img_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(img_byte, deco_time));
-            place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, &pixels, rect, [0.0; 4], img_o, now, clip, fade, shown, shown_x, &mut inline_image_wake);
+            place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, &pixels, rect, [0.0; 4], img_o, now, clip, fade, shown, shown_x, &mut inline_image_wake, invert_inline);
         }
         self.paint.pill_images_scratch = pill_images;
         for idx in 0..self.paint.bare_all_scratch.len() {
@@ -465,7 +472,7 @@ impl RuntimeCore {
                     let rect = inline_image_rect(at, drawn, [w as f32, h as f32], resting_image);
                     let radii = [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4];
                     let bare_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, deco_time));
-                    place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, pixels, rect, radii, bare_o, now, clip, fade, shown, shown_x, &mut inline_image_wake);
+                    place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, pixels, rect, radii, bare_o, now, clip, fade, shown, shown_x, &mut inline_image_wake, invert_inline);
                     continue;
                 }
                 self.paint.fast.had_unkeepable_image = true;

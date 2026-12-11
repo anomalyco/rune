@@ -551,3 +551,38 @@ fn p010_bt2020_pq_and_hlg_color_uniform_mapping() {
     assert_eq!(color_uniform(Format::P010Video, hlg_2020, false, 0.5), [3.0, 12.0, 8.0, 0.5]);
     assert_eq!(color_uniform(Format::P010Full, hlg_2020, true, 0.5), [4.0, 12.0, 9.0, 0.5]);
 }
+
+#[test]
+fn smart_invert_flag_in_color_uniform_and_video_shader() {
+    let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let bt709_p3 = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+
+    assert_eq!(SURFACE_FLAG_INVERT, 64);
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, false, -1.0), [0.0, 64.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, true, -0.5), [0.0, 64.0, 2.0, 0.5]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt709_p3, true, -0.75), [1.0, 67.0, 3.0, 0.75]);
+
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let surface = NativeSurface::new();
+    // BGRA [102, 51, 204, 255] = RGB (204, 51, 102) -> Smart Invert pre-inversion yields (51, 204, 153).
+    surface.push_bytes(solid_bgra(8, 8, [102, 51, 204, 255]), 1).unwrap();
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let plain = draw(&surface, [0.0, 0.0, 8.0, 8.0]);
+    let inverted = plain.clone().with_invert_colors(true);
+    assert!(!plain.invert_colors());
+    assert!(inverted.invert_colors());
+
+    let p_plain = render(&gpu, &mut renderer, &[plain], (8, 8));
+    let px_plain = pixel(&p_plain, 8, 4, 4);
+    assert!(
+        px_plain[0].abs_diff(204) <= 1 && px_plain[1].abs_diff(51) <= 1 && px_plain[2].abs_diff(102) <= 1 && px_plain[3] == 255,
+        "plain video pixel: {px_plain:?}",
+    );
+
+    let p_inv = render(&gpu, &mut renderer, &[inverted], (8, 8));
+    let px_inv = pixel(&p_inv, 8, 4, 4);
+    assert!(
+        px_inv[0].abs_diff(51) <= 1 && px_inv[1].abs_diff(204) <= 1 && px_inv[2].abs_diff(153) <= 1 && px_inv[3] == 255,
+        "pre-inverted video pixel: {px_inv:?}",
+    );
+}

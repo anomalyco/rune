@@ -12,7 +12,10 @@ use crate::runtime::Node;
 use crate::render::cpu_boot::{self, Scene, Target};
 use crate::render::shader_consts;
 use crate::render::{KIND_IMAGE, KIND_RECT};
-use crate::{Color, Cx, El, Env, NativeView, Pixels, Runtime, col, el, memo, text};
+use crate::{
+    Color, Cx, El, Env, InlineImage, NativeView, PillStyle, Pixels, Runtime, TextStyle, col, el,
+    memo, rich, text,
+};
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
@@ -251,6 +254,175 @@ fn smart_invert_media_exemption_flags_cpu_pixels_and_native_view_parity() {
     assert!(img_flags(&rt).iter().all(|&f| (f & shader_consts::IMAGE_FLAG_INVERT) == 0));
     let px_restored = render_cpu(&rt, 40, 200);
     assert_eq!(rgba_at(&px_restored, 40, 20, 10), [204, 51, 102, 255]);
+}
+
+#[test]
+fn smart_invert_inline_images_and_pill_images_propagate_invert_flag_and_opt_out() {
+    let photo = Pixels::new();
+    // Coral pixel (204, 51, 102, 255) -> inverted under Smart Invert to (51, 204, 153, 255).
+    photo.set(8, 8, [204, 51, 102, 255].repeat(64));
+
+    const BODY: &str = "a \u{FFFC} b";
+    let start = BODY.find('\u{FFFC}').unwrap();
+    let end = start + '\u{FFFC}'.len_utf8();
+
+    struct InlineState {
+        photo: Pixels,
+        range: std::ops::Range<usize>,
+    }
+
+    fn view(s: &InlineState, _: &mut Cx<InlineState>) -> El {
+        let font = TextStyle::new(14.0, 400.0).lh(20.0);
+        col()
+            .size(200.0, 120.0)
+            // 0: Inline image in rich text -> auto-exempt under Smart Invert (IMAGE_FLAG_INVERT = 64).
+            .child(
+                rich(BODY, vec![])
+                    .key("inline-auto")
+                    .font(font)
+                    .inline_image(s.range.clone(), InlineImage::new(s.photo.clone(), 16.0, 16.0, 0.0)),
+            )
+            // 1: Inline image explicitly opted out -> clears IMAGE_FLAG_INVERT.
+            .child(
+                rich(BODY, vec![])
+                    .key("inline-opt-out")
+                    .font(font)
+                    .inline_image(s.range.clone(), InlineImage::new(s.photo.clone(), 16.0, 16.0, 0.0))
+                    .ignores_invert_colors(false),
+            )
+            // 2: Leading pill image -> auto-exempt under Smart Invert (IMAGE_FLAG_INVERT = 64).
+            .child(
+                text("open @App now")
+                    .key("pill-auto")
+                    .font(font)
+                    .pill_with_image(5..9, PillStyle::default(), s.photo.clone()),
+            )
+            // 3: Leading pill image explicitly opted out -> clears IMAGE_FLAG_INVERT.
+            .child(
+                text("open @App now")
+                    .key("pill-opt-out")
+                    .font(font)
+                    .pill_with_image(5..9, PillStyle::default(), s.photo.clone())
+                    .ignores_invert_colors(false),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        InlineState { photo, range: start..end },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+
+    let img_quads = |rt: &Runtime<InlineState>| -> Vec<(u32, [f32; 4])> {
+        rt.instances
+            .iter()
+            .filter(|i| i.params[1] == KIND_IMAGE)
+            .map(|i| ((i.params[2].max(0.0) + 0.5) as u32, i.rect))
+            .collect()
+    };
+
+    // With Smart Invert OFF, zero inline/pill KIND_IMAGE quads carry IMAGE_FLAG_INVERT (bit 64).
+    let quads_off = img_quads(&rt);
+    assert_eq!(quads_off.len(), 4, "expected 2 inline images + 2 pill images: {quads_off:?}");
+    assert!(quads_off.iter().all(|&(f, _)| (f & shader_consts::IMAGE_FLAG_INVERT) == 0));
+
+    // With Smart Invert ON, default inline & pill images carry bit 64; opted-out ones clear it.
+    rt.set_invert_colors(true);
+    rt.frame(1.0 / 60.0);
+    let quads_on = img_quads(&rt);
+    assert_eq!(quads_on.len(), 4);
+    assert_ne!(quads_on[0].0 & shader_consts::IMAGE_FLAG_INVERT, 0, "auto inline_image must set IMAGE_FLAG_INVERT");
+    assert_eq!(quads_on[1].0 & shader_consts::IMAGE_FLAG_INVERT, 0, "opted-out inline_image must clear IMAGE_FLAG_INVERT");
+    assert_ne!(quads_on[2].0 & shader_consts::IMAGE_FLAG_INVERT, 0, "auto pill_with_image must set IMAGE_FLAG_INVERT");
+    assert_eq!(quads_on[3].0 & shader_consts::IMAGE_FLAG_INVERT, 0, "opted-out pill_with_image must clear IMAGE_FLAG_INVERT");
+
+    // Verify cpu_boot samples pre-inverted coral for the exempt inline image and original coral for opted-out.
+    let px_on = render_cpu(&rt, 200, 120);
+    let sample_center = |r: [f32; 4]| {
+        let cx = (r[0] + r[2] * 0.5).floor() as u32;
+        let cy = (r[1] + r[3] * 0.5).floor() as u32;
+        rgba_at(&px_on, 200, cx, cy)
+    };
+    let auto_px = sample_center(quads_on[0].1);
+    let opt_out_px = sample_center(quads_on[1].1);
+    assert!(
+        (auto_px[0] as i32 - 51).abs() <= 1 && (auto_px[1] as i32 - 204).abs() <= 1 && (auto_px[2] as i32 - 153).abs() <= 1,
+        "exempt inline_image must pre-invert in cpu_boot: {auto_px:?}",
+    );
+    assert_eq!(opt_out_px, [204, 51, 102, 255], "opted-out inline_image stays un-inverted");
+
+    // Turning Smart Invert back OFF clears bit 64 on all inline/pill quads.
+    rt.set_invert_colors(false);
+    rt.frame(2.0 / 60.0);
+    assert!(img_quads(&rt).iter().all(|&(f, _)| (f & shader_consts::IMAGE_FLAG_INVERT) == 0));
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn smart_invert_video_and_native_surface_propagate_invert_flag_and_opt_out() {
+    use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SURFACE_FLAG_INVERT, SurfaceFit};
+
+    assert_eq!(
+        SURFACE_FLAG_INVERT,
+        shader_consts::IMAGE_FLAG_INVERT,
+        "video shader invert bit must match IMAGE_FLAG_INVERT (bit 64)",
+    );
+
+    let surf = NativeSurface::new();
+    surf.push_bytes(
+        ByteFrame {
+            width: 4,
+            height: 4,
+            format: Format::Bgra,
+            color: ColorInfo::default(),
+            planes: [[102, 51, 204, 255].repeat(16), Vec::new()],
+        },
+        1,
+    )
+    .unwrap();
+
+    fn view(surf: &NativeSurface, _: &mut Cx<NativeSurface>) -> El {
+        col()
+            .size(40.0, 60.0)
+            // 0: Default native_surface/video -> automatically exempt under Smart Invert.
+            .child(el().key("vid-auto").size(40.0, 20.0).native_surface(surf, SurfaceFit::Fit))
+            // 1: Explicitly opted out -> does NOT pre-invert.
+            .child(el().key("vid-opt-out").size(40.0, 20.0).native_surface(surf, SurfaceFit::Fit).ignores_invert_colors(false))
+            // 2: Inside an explicit ignores_invert_colors(true) container -> pre-inverts once.
+            .child(
+                col()
+                    .key("vid-exempt-box")
+                    .size(40.0, 20.0)
+                    .ignores_invert_colors(true)
+                    .child(el().key("vid-in-box").size(40.0, 20.0).native_surface(surf, SurfaceFit::Fit)),
+            )
+    }
+
+    let mut rt = Runtime::new(surf, view, (40.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 3);
+    assert!(rt.surfaces.iter().all(|d| !d.invert_colors() && d.opacity > 0.0));
+    let stamps_off: Vec<_> = rt.surfaces.iter().map(|d| d.stamp()).collect();
+
+    // Smart Invert ON: default and exempt-container surfaces carry invert bit; opted-out clears it.
+    rt.set_invert_colors(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.surfaces.len(), 3);
+    assert!(rt.surfaces[0].invert_colors(), "auto native_surface must pre-invert under Smart Invert");
+    assert!(!rt.surfaces[1].invert_colors(), "ignores_invert_colors(false) must opt native_surface out");
+    assert!(rt.surfaces[2].invert_colors(), "native_surface inside ignores_invert_colors(true) must pre-invert");
+    assert!((rt.surfaces[0].opacity.abs() - 1.0).abs() < 1e-6);
+    assert_ne!(rt.surfaces[0].stamp(), stamps_off[0], "Smart Invert toggle must change SurfaceStamp");
+    assert_eq!(rt.surfaces[1].stamp(), stamps_off[1], "opted-out surface stamp stays unchanged");
+
+    // Smart Invert OFF restores non-inverted draws and stamps.
+    rt.set_invert_colors(false);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.surfaces.iter().all(|d| !d.invert_colors() && d.opacity > 0.0));
+    assert_eq!(rt.surfaces[0].stamp(), stamps_off[0]);
 }
 
 #[test]

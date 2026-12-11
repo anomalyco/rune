@@ -16,7 +16,7 @@ struct Uniforms {
     clip: [f32; 4],
     fade: [u32; 4],
     // format (0 RGB [BGRA/Rgba16Float], 1 NV12 video, 2 NV12 full, 3 P010 video, 4 P010 full),
-    // matrix+gamut flags (bit 0 BT.709, bit 1 Display P3, bit 2 BT.2020 matrix, bit 3 BT.2020 gamut),
+    // matrix+gamut+invert flags (bit 0 BT.709, bit 1 Display P3, bit 2 BT.2020 matrix, bit 3 BT.2020 gamut, bit 6 Smart Invert),
     // transfer (0/1 lin sRGB/BT.709, 2/3 srgb_blend sRGB/BT.709, 4/5 lin/srgb Linear, 6/7 lin/srgb PQ, 8/9 lin/srgb HLG),
     // alpha.
     color: [f32; 4],
@@ -53,6 +53,7 @@ fn is_float_target(format: wgpu::TextureFormat) -> bool {
 }
 
 pub(super) fn color_uniform(format: Format, color: ColorInfo, srgb_blend: bool, opacity: f32) -> [f32; 4] {
+    let invert = if opacity.is_sign_negative() { SURFACE_FLAG_INVERT as f32 } else { 0.0 };
     [
         match format {
             Format::Bgra | Format::Rgba16Float => 0.0,
@@ -69,7 +70,7 @@ pub(super) fn color_uniform(format: Format, color: ColorInfo, srgb_blend: bool, 
             ColorGamut::DisplayP3 => 2.0,
             ColorGamut::Bt2020 => 8.0,
             _ => 0.0,
-        },
+        } + invert,
         match (srgb_blend, color.transfer) {
             (false, Transfer::Srgb) => 0.0,
             (false, Transfer::Bt709) => 1.0,
@@ -82,7 +83,7 @@ pub(super) fn color_uniform(format: Format, color: ColorInfo, srgb_blend: bool, 
             (false, Transfer::Hlg) => 8.0,
             (true, Transfer::Hlg) => 9.0,
         },
-        opacity,
+        opacity.abs(),
     ]
 }
 

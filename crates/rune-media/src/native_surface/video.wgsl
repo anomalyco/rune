@@ -291,6 +291,18 @@ fn ramp(d: f32, width: f32) -> f32 {
         }}
         col /= f32(taps.x * taps.y);
     }
+    let color_flags = u32(max(u.color.y, 0.0) + 0.5);
+    if (color_flags & 64u) != 0u {
+        let mode = u32(max(u.color.z, 0.0) + 0.5);
+        let srgb_blend = mode == 2u || mode == 3u || mode == 5u || mode == 7u || mode == 9u;
+        if srgb_blend {
+            col = vec4<f32>(max(vec3<f32>(col.a) - col.rgb, vec3<f32>(0.0)), col.a);
+        } else if col.a > 0.0 {
+            let straight = clamp(col.rgb / col.a, vec3<f32>(0.0), vec3<f32>(1.0));
+            let inv_srgb = vec3<f32>(1.0) - srgb_encode(straight);
+            col = vec4<f32>(srgb_decode(inv_srgb) * col.a, col.a);
+        }
+    }
     let half = u.node.zw*0.5;
     let distance = sd_rounded(p-u.node.xy-half, half, u.radii);
     let hard = vec4<f32>(p - u.clip.xy, u.clip.zw - p);

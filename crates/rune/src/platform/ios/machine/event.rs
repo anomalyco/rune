@@ -68,7 +68,7 @@ pub(crate) enum Event {
     BoldTextChanged(bool),
     /// `UIAccessibilityButtonShapesEnabledStatusDidChangeNotification` (or launch/foreground sync).
     ButtonShapesChanged(bool),
-    /// `UIAccessibilityDifferentiateWithoutColorDidChangeNotification` (or launch/foreground sync).
+    /// `UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification` (or launch/foreground sync).
     DifferentiateWithoutColorChanged(bool),
     /// `UIAccessibilityInvertColorsStatusDidChangeNotification` (or launch/foreground sync).
     InvertColorsChanged(bool),
