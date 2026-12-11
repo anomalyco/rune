@@ -2,9 +2,11 @@
 // GPUInternalError into a panic (an `unreachable` trap that ends the app), so Rune never asks
 // wgpu for them on the web.
 
-// Whether `navigator.gpu` is exposed on this page (false on insecure origins or when WebGPU is
-// disabled by flag, even when `canvas.getContext('webgpu')` still returns a context).
+// Whether `navigator.gpu` is exposed and allowed on this page (false on insecure origins, when
+// WebGPU is disabled by flag even when `canvas.getContext('webgpu')` still returns a context, or
+// when the dual-GPU loader forced WebGL2 via `globalThis.__runeForceWebGL`).
 export function hasNavigatorGpu() {
+    if (globalThis.__runeForceWebGL) return false;
     return typeof globalThis.navigator?.gpu === 'object' && globalThis.navigator.gpu !== null;
 }
 

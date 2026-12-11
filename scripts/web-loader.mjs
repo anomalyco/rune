@@ -5,6 +5,7 @@
 
 export const FALLBACK_STORAGE_KEY = 'rune:gpu-fallback-webgl';
 export const FALLBACK_ATTEMPTED_KEY = 'rune:gpu-fallback-webgl-attempted';
+export const FORCE_WEBGL_GLOBAL = '__runeForceWebGL';
 
 function safeSessionStorage(storage) {
     if (storage !== undefined) return storage;
@@ -12,6 +13,30 @@ function safeSessionStorage(storage) {
         return typeof globalThis.sessionStorage === 'object' ? globalThis.sessionStorage : null;
     } catch {
         return null;
+    }
+}
+
+function clearFallbackMarkers(storage) {
+    if (!storage) return;
+    try {
+        storage.removeItem(FALLBACK_STORAGE_KEY);
+        storage.removeItem(FALLBACK_ATTEMPTED_KEY);
+    } catch {
+        // Ignore storage errors (e.g. restricted private browsing contexts).
+    }
+}
+
+function applyRendererHint(variant, options) {
+    const target = options.global !== undefined ? options.global : globalThis;
+    if (!target || typeof target !== 'object') return;
+    try {
+        if (variant === 'webgl') {
+            target[FORCE_WEBGL_GLOBAL] = true;
+        } else if (FORCE_WEBGL_GLOBAL in target) {
+            delete target[FORCE_WEBGL_GLOBAL];
+        }
+    } catch {
+        // Ignore non-writable or frozen global objects.
     }
 }
 
@@ -40,6 +65,9 @@ export async function selectGpuVariant(options = {}) {
 
     const override = parseRendererOverride(search);
     if (override) {
+        if (override === 'webgpu') {
+            clearFallbackMarkers(storage);
+        }
         return { variant: override, reason: 'query-override' };
     }
 
@@ -110,6 +138,7 @@ export function attachInitFallbackReload(options = {}) {
         } catch {
             return;
         }
+        options.onFallback?.(event);
         event.preventDefault?.();
         loc.reload();
     };
@@ -119,6 +148,7 @@ export function attachInitFallbackReload(options = {}) {
 }
 
 async function loadVariant(variant, options) {
+    applyRendererHint(variant, options);
     const paths = variantPaths(variant, options);
     const importModule = options.importModule ?? ((specifier) => import(specifier));
     const mod = await importModule(paths.js);
@@ -138,17 +168,28 @@ async function loadVariant(variant, options) {
  */
 export async function bootRune(options = {}) {
     const selection = await selectGpuVariant(options);
+    const storage = safeSessionStorage(options.storage);
     const allowFallback = selection.variant === 'webgpu'
         && selection.reason !== 'query-override'
         && options.fallbackOnError !== false;
 
     let detachFallback = null;
+    let fallbackTriggered = false;
     if (allowFallback) {
-        detachFallback = attachInitFallbackReload(options);
+        detachFallback = attachInitFallbackReload({
+            ...options,
+            onFallback: (event) => {
+                fallbackTriggered = true;
+                options.onFallback?.(event);
+            },
+        });
     }
 
     try {
         const paths = await loadVariant(selection.variant, options);
+        if (selection.variant === 'webgpu' && !fallbackTriggered) {
+            clearFallbackMarkers(storage);
+        }
         return { ...selection, paths };
     } catch (primaryError) {
         detachFallback?.();

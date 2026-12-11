@@ -571,10 +571,13 @@ validate_dual_gpu_features() {
     local gl_feat=$1
     shift
     local expect_val=false arg= tok=
+    local -a toks=()
     for arg in "$@"; do
         if $expect_val; then
             expect_val=false
-            for tok in ${arg//,/ }; do
+            toks=()
+            IFS=$', \t\r' read -r -a toks <<< "${arg//$'\n'/ }"
+            for tok in ${toks[@]+"${toks[@]}"}; do
                 if [[ $tok == "$gl_feat" || $tok == "webgl" || $tok == "rune/webgl" ]]; then
                     echo "--dual-gpu already builds the WebGL2 variant with '$gl_feat'; omit '$tok' from --features so the WebGPU variant stays slim" >&2
                     return 2

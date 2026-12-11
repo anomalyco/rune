@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
     FALLBACK_ATTEMPTED_KEY,
     FALLBACK_STORAGE_KEY,
+    FORCE_WEBGL_GLOBAL,
     attachInitFallbackReload,
     bootRune,
     selectGpuVariant,
@@ -296,4 +297,145 @@ test('variantPaths formats baseUrl and cacheBust cleanly', () => {
         js: '/static/app-webgl.js?v=42',
         wasm: '/static/app-webgl_bg.wasm?v=42',
     });
+});
+
+test('bootRune sets __runeForceWebGL before loading WebGL2 and clears it before loading WebGPU', async () => {
+    const seen = [];
+    const globalObj = {};
+    const mockImport = async (specifier) => {
+        seen.push({ specifier, forcedAtImport: globalObj[FORCE_WEBGL_GLOBAL] });
+        return {
+            default: async () => {
+                seen.push({ specifier, forcedAtInit: globalObj[FORCE_WEBGL_GLOBAL] });
+            },
+        };
+    };
+
+    // ?renderer=webgl sets __runeForceWebGL=true before importing/initializing app-webgl.js.
+    const forcedGl = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '?renderer=webgl',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        global: globalObj,
+        importModule: mockImport,
+    });
+    assert.equal(forcedGl.variant, 'webgl');
+    assert.equal(globalObj[FORCE_WEBGL_GLOBAL], true);
+    assert.deepEqual(seen, [
+        { specifier: './app-webgl.js', forcedAtImport: true },
+        { specifier: './app-webgl.js', forcedAtInit: true },
+    ]);
+
+    // Booting WebGPU clears any prior __runeForceWebGL hint before loading app.js.
+    seen.length = 0;
+    const gpuBoot = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        global: globalObj,
+        importModule: mockImport,
+    });
+    assert.equal(gpuBoot.variant, 'webgpu');
+    assert.equal(FORCE_WEBGL_GLOBAL in globalObj, false);
+    assert.deepEqual(seen, [
+        { specifier: './app.js', forcedAtImport: undefined },
+        { specifier: './app.js', forcedAtInit: undefined },
+    ]);
+
+    // Auto-selected WebGPU failing over to WebGL2 sets __runeForceWebGL=true before app-webgl.js runs.
+    seen.length = 0;
+    const fallbackBoot = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        global: globalObj,
+        importModule: async (specifier) => {
+            seen.push({ specifier, forcedAtImport: globalObj[FORCE_WEBGL_GLOBAL] });
+            if (specifier === './app.js') {
+                return { default: async () => { throw new Error('webgpu init failed'); } };
+            }
+            return {
+                default: async () => {
+                    seen.push({ specifier, forcedAtInit: globalObj[FORCE_WEBGL_GLOBAL] });
+                },
+            };
+        },
+    });
+    assert.equal(fallbackBoot.variant, 'webgl');
+    assert.equal(fallbackBoot.reason, 'webgpu-init-error');
+    assert.equal(globalObj[FORCE_WEBGL_GLOBAL], true);
+    assert.deepEqual(seen, [
+        { specifier: './app.js', forcedAtImport: undefined },
+        { specifier: './app-webgl.js', forcedAtImport: true },
+        { specifier: './app-webgl.js', forcedAtInit: true },
+    ]);
+});
+
+test('fallback sessionStorage markers clear on ?renderer=webgpu and on clean WebGPU init so a tab can recover', async () => {
+    const webgpuNav = { gpu: { async requestAdapter() { return {}; } } };
+
+    // 1. Explicit ?renderer=webgpu clears both fallback markers immediately.
+    const overrideStorage = makeMemoryStorage({
+        [FALLBACK_STORAGE_KEY]: '1',
+        [FALLBACK_ATTEMPTED_KEY]: '1',
+    });
+    const forcedGpu = await selectGpuVariant({
+        navigator: webgpuNav,
+        search: '?renderer=webgpu',
+        storage: overrideStorage,
+    });
+    assert.equal(forcedGpu.variant, 'webgpu');
+    assert.equal(forcedGpu.reason, 'query-override');
+    assert.equal(overrideStorage.getItem(FALLBACK_STORAGE_KEY), null);
+    assert.equal(overrideStorage.getItem(FALLBACK_ATTEMPTED_KEY), null);
+
+    // 2. Clean WebGPU init clears a prior FALLBACK_ATTEMPTED_KEY so future recovery works.
+    const recoveredStorage = makeMemoryStorage({
+        [FALLBACK_ATTEMPTED_KEY]: '1',
+    });
+    const target = makeEventTarget();
+    let reloads = 0;
+    const bootRes = await bootRune({
+        navigator: webgpuNav,
+        search: '',
+        storage: recoveredStorage,
+        eventTarget: target,
+        location: { reload() { reloads += 1; } },
+        global: {},
+        importModule: async () => ({ default: async () => {} }),
+    });
+    assert.equal(bootRes.variant, 'webgpu');
+    assert.equal(recoveredStorage.getItem(FALLBACK_STORAGE_KEY), null);
+    assert.equal(recoveredStorage.getItem(FALLBACK_ATTEMPTED_KEY), null);
+
+    // After recovery cleared the marker, a later init fallback can still reload once into WebGL2.
+    const lateFallback = target.dispatch('runegpufallback', { stage: 'init', reason: 'later failure' });
+    assert.equal(lateFallback.prevented, true);
+    assert.equal(reloads, 1);
+    assert.equal(recoveredStorage.getItem(FALLBACK_STORAGE_KEY), '1');
+    assert.equal(recoveredStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
+
+    // 3. A synchronous runegpufallback during WebGPU init must NOT be wiped by bootRune.
+    const syncStorage = makeMemoryStorage();
+    const syncTarget = makeEventTarget();
+    let syncReloads = 0;
+    await bootRune({
+        navigator: webgpuNav,
+        search: '',
+        storage: syncStorage,
+        eventTarget: syncTarget,
+        location: { reload() { syncReloads += 1; } },
+        global: {},
+        importModule: async () => ({
+            default: async () => {
+                syncTarget.dispatch('runegpufallback', { stage: 'init', reason: 'sync software adapter' });
+            },
+        }),
+    });
+    assert.equal(syncReloads, 1);
+    assert.equal(syncStorage.getItem(FALLBACK_STORAGE_KEY), '1');
+    assert.equal(syncStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
 });

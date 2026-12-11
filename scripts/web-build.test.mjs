@@ -258,8 +258,16 @@ test('--dual-gpu builds slim WebGPU and WebGL2 fallback variants with loader.js 
                 env: ws.env,
                 stdio: 'pipe',
             }),
-            /omit 'rune/webgl' from --features/,
+            /omit 'rune\/webgl' from --features/,
         );
+
+        // Glob metacharacters in --features must never expand against workspace filenames (e.g. a file named 'webgl').
+        writeFileSync(join(ws.dir, 'webgl'), '');
+        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--features', '*', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            stdio: 'pipe',
+        });
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
