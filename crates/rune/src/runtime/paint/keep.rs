@@ -610,20 +610,39 @@ impl RuntimeCore {
             k.open.clear();
             k.end_nodes_gen = Some(nodes_gen);
         }
-        for i in (0..n).rev() {
-            let o = k.old[i];
-            if (k.scan_flags[i] & SCAN_CLEAN) != 0 && k.prev[o as usize].end - o != k.end[i] - i as u32 {
-                k.scan_flags[i] &= !SCAN_CLEAN;
+        if same_topo && reuse_end {
+            // Under identical topology (`o == i`, `prev[i].end == end[i]`), every node that stayed
+            // `SCAN_CLEAN` after the forward loop already matched `prev[i].up == (i - p)`, so only
+            // dirty nodes need to clear their parent's `SCAN_CLEAN` bit.
+            let flags = &mut k.scan_flags;
+            let nodes = &self.tree.nodes;
+            #[cfg(debug_assertions)]
+            let (prev, end) = (&k.prev, &k.end);
+            for i in (0..n).rev() {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(prev[i].end, end[i]);
+                if (flags[i] & SCAN_CLEAN) == 0
+                    && let Some(p) = nodes[i].parent()
+                {
+                    flags[p] &= !SCAN_CLEAN;
+                }
             }
-            if let Some(p) = self.tree.nodes[i].parent() {
-                let up = (i - p) as u32;
-                let same_slot = o != NONE
-                    && k.prev[o as usize].up == up
-                    && k.old[p] != NONE
-                    && o >= up
-                    && o - up == k.old[p];
-                if (k.scan_flags[i] & SCAN_CLEAN) == 0 || !same_slot {
-                    k.scan_flags[p] &= !SCAN_CLEAN;
+        } else {
+            for i in (0..n).rev() {
+                let o = k.old[i];
+                if (k.scan_flags[i] & SCAN_CLEAN) != 0 && k.prev[o as usize].end - o != k.end[i] - i as u32 {
+                    k.scan_flags[i] &= !SCAN_CLEAN;
+                }
+                if let Some(p) = self.tree.nodes[i].parent() {
+                    let up = (i - p) as u32;
+                    let same_slot = o != NONE
+                        && k.prev[o as usize].up == up
+                        && k.old[p] != NONE
+                        && o >= up
+                        && o - up == k.old[p];
+                    if (k.scan_flags[i] & SCAN_CLEAN) == 0 || !same_slot {
+                        k.scan_flags[p] &= !SCAN_CLEAN;
+                    }
                 }
             }
         }

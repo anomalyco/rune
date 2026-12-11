@@ -524,3 +524,166 @@ fn set_paint_keep_copies_toggles_between_copy_and_verify_paths() {
     assert!(rt.core().paint.keep.verify.iter().any(|&o| o != NONE), "toggling copies back to false must resume debug verify pass");
     assert_parity(&rt, &fresh, "re-disabled unshifted");
 }
+
+#[test]
+fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
+    let mut prev_extras = Vec::new();
+    let mut rec_empty = PaintRec {
+        id: NodeId(10),
+        inst: [12, 16],
+        end: 4,
+        glyphs: 3,
+        ..PaintRec::default()
+    };
+    rec_empty.store_ranges(&mut prev_extras, [[0, 0]; 7]);
+    assert_eq!(rec_empty.range_mask, 0);
+
+    let mut rec_full = PaintRec {
+        id: NodeId(11),
+        inst: [12, 20],
+        end: 6,
+        glyphs: 7,
+        capture_slot: 3,
+        ..PaintRec::default()
+    };
+    rec_full.store_ranges(
+        &mut prev_extras,
+        [[20, 24], [5, 7], [2, 3], [8, 9], [1, 2], [30, 34], [4, 6]],
+    );
+    let root_starts = rec_full.extra_starts(&prev_extras);
+
+    for (label, bases, o, i) in [
+        ("zero_extra_deltas", [100, 20, 5, 2, 8, 1, 30, 4], 2, 2),
+        ("nonzero_extra_deltas", [250, 90, 12, 6, 15, 9, 44, 18], 2, 7),
+    ] {
+        let deltas = reclip::RebaseDeltas::new(rec_full.inst[0], root_starts, bases, o, i);
+        for rec in [rec_empty, rec_full] {
+            let mut ex_ref = Vec::new();
+            let r_ref = rec.rebase(rec_full.inst[0], root_starts, bases, &prev_extras, &mut ex_ref, o, i, 3, 0xABCD);
+
+            let mut ex_fast = Vec::new();
+            let r_fast = rec.rebase_with_deltas(&deltas, &prev_extras, &mut ex_fast, 3, 0xABCD, false);
+            assert_eq!(ex_fast, ex_ref, "{label}: extras mismatch");
+            assert_eq!(r_fast.inst, r_ref.inst, "{label}: inst mismatch");
+            assert_eq!(r_fast.end, r_ref.end, "{label}: end mismatch");
+            assert_eq!(r_fast.up, r_ref.up, "{label}: up mismatch");
+            assert_eq!(r_fast.inh, r_ref.inh, "{label}: inh mismatch");
+            assert_eq!(r_fast.extra_base, r_ref.extra_base, "{label}: extra_base mismatch");
+            assert_eq!(r_fast.range_mask, r_ref.range_mask, "{label}: range_mask mismatch");
+            assert_eq!(r_fast.flags, r_ref.flags, "{label}: flags mismatch");
+            assert_eq!(r_fast.capture_slot, r_ref.capture_slot, "{label}: capture_slot mismatch");
+            assert!(!r_fast.kept_copy(), "{label}: kept_copy=false must clear REC_FLAG_KEPT_COPY");
+
+            if rec.range_mask != 0 {
+                assert_eq!(r_fast.hits(&ex_fast), [bases[1] as u32, bases[1] as u32 + 4], "{label}: hits");
+                assert_eq!(r_fast.wheel(&ex_fast), [bases[2] as u32, bases[2] as u32 + 2], "{label}: wheel");
+                assert_eq!(r_fast.overlay(&ex_fast), [bases[3] as u32, bases[3] as u32 + 1], "{label}: overlay");
+                assert_eq!(r_fast.help(&ex_fast), [bases[4] as u32, bases[4] as u32 + 1], "{label}: help");
+                assert_eq!(r_fast.drop_hits(&ex_fast), [bases[5] as u32, bases[5] as u32 + 1], "{label}: drop");
+                assert_eq!(r_fast.pages(&ex_fast), [bases[6] as u32, bases[6] as u32 + 4], "{label}: pages");
+                assert_eq!(r_fast.images(&ex_fast), [bases[7] as u32, bases[7] as u32 + 2], "{label}: images");
+                assert_eq!(r_fast.capture_slot, crate::runtime::paint::retained::keep::ACTIVE_CAPTURE_SLOT, "{label}: capture_slot");
+            }
+
+            let mut ex_kept = Vec::new();
+            let r_kept = rec.rebase_with_deltas(&deltas, &prev_extras, &mut ex_kept, 3, 0xABCD, true);
+            assert_eq!(ex_kept, ex_ref, "{label}: kept extras mismatch");
+            assert!(r_kept.kept_copy(), "{label}: kept_copy=true must set REC_FLAG_KEPT_COPY");
+            assert_eq!(r_kept.flags & !REC_FLAG_KEPT_COPY, r_ref.flags, "{label}: other flags preserved");
+        }
+    }
+}
+
+#[test]
+fn keep_begin_same_topo_and_consolidated_keep_copy_match_fresh_paint() {
+    use crate::{LiveText, ScrollSpec, row};
+
+    struct HoverScene {
+        badge: LiveText,
+    }
+    fn build_view(s: &HoverScene, _: &mut Cx<HoverScene>) -> El {
+        let mut items = col()
+            .key("items")
+            .w_full()
+            .child(
+                el().key("sticky-hdr")
+                    .w_full()
+                    .h(20.0)
+                    .fill(Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 })
+                    .sticky_top(0.0)
+                    .child(text("Section")),
+            );
+        for k in 0..36 {
+            items = items.child(
+                row()
+                    .key(format!("card-{k}"))
+                    .w_full()
+                    .h(22.0)
+                    .clip_rounded(4.0)
+                    .fill(Color { r: 0.12, g: 0.14, b: 0.18, a: 1.0 })
+                    .child(el().key(format!("swatch-{k}")).size(10.0, 10.0).fill(Color::WHITE))
+                    .child(text(format!("Card {k}"))),
+            );
+        }
+        col()
+            .key("root")
+            .size(320.0, 320.0)
+            .child(
+                col()
+                    .key("scroller")
+                    .size(320.0, 260.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(items),
+            )
+            .child(text("tick-0").key("badge").size(120.0, 24.0).live_text(&s.badge))
+    }
+
+    let dt = 1.0 / 60.0;
+    let mut copy = Runtime::new(
+        HoverScene { badge: LiveText::new("tick-0") },
+        build_view,
+        (320.0, 320.0),
+        Env::new(true, 1.5),
+    );
+    let mut fresh = Runtime::new(
+        HoverScene { badge: LiveText::new("tick-0") },
+        build_view,
+        (320.0, 320.0),
+        Env::new(true, 1.5),
+    );
+    copy.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+    copy.frame(0.0);
+    fresh.frame(0.0);
+
+    // Run multiple same-topology steady-state frames so `keep_begin` hits the `same_topo && reuse_end`
+    // fast-path and `keep_copy` runs the consolidated `inh_cold` + `inh_clips` + `sticky_frame` +
+    // `rebase_with_deltas` copy path.
+    for step in 1..=4 {
+        let label = format!("tick-{step}");
+        copy.state.badge.set(label.clone());
+        fresh.state.badge.set(label);
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+
+        assert!(
+            copy.paint_keep_last_kept() >= 90,
+            "step={step}: unchanged sticky/clipped cards must copy via PaintKeep (got {})",
+            copy.paint_keep_last_kept()
+        );
+        assert_eq!(copy.paint_keep_mismatches(), 0);
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "step={step}: instances differ"
+        );
+        assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "step={step}: hits differ");
+        assert_eq!(
+            copy.core().scroll.sticky_frame,
+            fresh.core().scroll.sticky_frame,
+            "step={step}: sticky_frame differs"
+        );
+        assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn, "step={step}: drawn differs");
+    }
+}

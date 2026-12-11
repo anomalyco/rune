@@ -196,3 +196,18 @@ fn centred(parent: Rest, (a, b): (usize, usize), (ra, rb): (f32, f32), slack: f3
     let gap = round((qb - qa - (rb - ra)) / 2.0);
     (qb - qa - 2.0 * gap >= 1.0).then_some((qa + gap, qb - gap))
 }
+
+impl super::Parent {
+    /// Bit-for-bit equality rejecting `NaN` and distinguishing `-0.0` from `+0.0`.
+    #[inline]
+    pub(in crate::runtime) fn eq_bits(&self, other: &Self) -> bool {
+        let eq4 = |a: &[f32; 4], b: &[f32; 4]| {
+            (0..4).all(|k| a[k].to_bits() == b[k].to_bits() && !a[k].is_nan())
+        };
+        eq4(&self.rest.exact, &other.rest.exact)
+            && eq4(&self.rest.at, &other.rest.at)
+            && eq4(&self.now.exact, &other.now.exact)
+            && eq4(&self.now.at, &other.now.at)
+            && eq4(&self.left, &other.left)
+    }
+}

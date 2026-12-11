@@ -472,38 +472,46 @@ impl StickyFrameTable {
         true
     }
 
+    #[inline]
+    fn intern_frame(
+        frames: &mut Vec<[f32; 8]>,
+        overflow: &mut Vec<(u32, u32)>,
+        i: usize,
+        frame: [f32; 8],
+    ) -> u16 {
+        if frame_bits_eq(frame, sticky::UNBOUNDED) {
+            return 0;
+        }
+        let max_inline = u16::MAX as usize - 1;
+        let scan_from = frames.len().saturating_sub(32);
+        for (off, &entry) in frames[scan_from..].iter().enumerate() {
+            let pos = scan_from + off;
+            if pos < max_inline && frame_bits_eq(entry, frame) {
+                return (pos + 1) as u16;
+            }
+        }
+        let pos = frames.len();
+        frames.push(frame);
+        if pos < max_inline {
+            (pos + 1) as u16
+        } else {
+            let (key, val) = (i as u32, pos as u32);
+            match overflow.last() {
+                Some(&(last_k, _)) if last_k < key => overflow.push((key, val)),
+                None => overflow.push((key, val)),
+                _ => match overflow.binary_search_by_key(&key, |&(k, _)| k) {
+                    Ok(at) => overflow[at].1 = val,
+                    Err(at) => overflow.insert(at, (key, val)),
+                },
+            }
+            u16::MAX
+        }
+    }
+
     /// Interns `frame` and records it for node `i`.
     #[inline]
     pub(in crate::runtime) fn set(&mut self, i: usize, frame: [f32; 8]) {
-        if frame_bits_eq(frame, sticky::UNBOUNDED) {
-            self.idx[i] = 0;
-            return;
-        }
-        let max_inline = u16::MAX as usize - 1;
-        let scan_from = self.frames.len().saturating_sub(32);
-        for (off, &entry) in self.frames[scan_from..].iter().enumerate() {
-            let pos = scan_from + off;
-            if pos < max_inline && frame_bits_eq(entry, frame) {
-                self.idx[i] = (pos + 1) as u16;
-                return;
-            }
-        }
-        let pos = self.frames.len();
-        self.frames.push(frame);
-        if pos < max_inline {
-            self.idx[i] = (pos + 1) as u16;
-        } else {
-            self.idx[i] = u16::MAX;
-            let (key, val) = (i as u32, pos as u32);
-            match self.overflow.last() {
-                Some(&(last_k, _)) if last_k < key => self.overflow.push((key, val)),
-                None => self.overflow.push((key, val)),
-                _ => match self.overflow.binary_search_by_key(&key, |&(k, _)| k) {
-                    Ok(at) => self.overflow[at].1 = val,
-                    Err(at) => self.overflow.insert(at, (key, val)),
-                },
-            }
-        }
+        self.idx[i] = Self::intern_frame(&mut self.frames, &mut self.overflow, i, frame);
     }
 
     /// Fast path for non-scroll, non-sticky-ancestor nodes: inherits only the enclosing viewport
@@ -576,23 +584,28 @@ impl StickyFrameTable {
         prev: &Self,
         remap: &mut [u16],
     ) {
+        let dst_idx = &mut self.idx[dst..dst + len];
+        if prev.frames.is_empty() && prev.overflow.is_empty() {
+            dst_idx.fill(0);
+            return;
+        }
+        let src_idx = &prev.idx[src..src + len];
         let mut last = (0u16, 0u16);
-        for d in 0..len {
-            let old_id = prev.idx[src + d];
+        for (d, (dst_slot, &old_id)) in dst_idx.iter_mut().zip(src_idx).enumerate() {
             if old_id == 0 {
-                self.idx[dst + d] = 0;
+                *dst_slot = 0;
             } else if old_id != u16::MAX && old_id == last.0 {
-                self.idx[dst + d] = last.1;
+                *dst_slot = last.1;
             } else if old_id != u16::MAX
                 && let Some(&mapped) = remap.get((old_id - 1) as usize)
                 && mapped != 0
             {
-                self.idx[dst + d] = mapped;
+                *dst_slot = mapped;
                 last = (old_id, mapped);
             } else {
                 let frame = prev[src + d];
-                self.set(dst + d, frame);
-                let new_id = self.idx[dst + d];
+                let new_id = Self::intern_frame(&mut self.frames, &mut self.overflow, dst + d, frame);
+                *dst_slot = new_id;
                 if old_id != u16::MAX && new_id != u16::MAX {
                     if let Some(slot) = remap.get_mut((old_id - 1) as usize) {
                         *slot = new_id;

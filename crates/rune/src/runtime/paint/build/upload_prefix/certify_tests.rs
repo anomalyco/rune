@@ -200,3 +200,146 @@ fn wide_sibling_tree_memoizes_parent_inh_check_to_tree_depth() {
         );
     }
 }
+
+#[test]
+fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_spill() {
+    use crate::color_matrix::ColorMatrix;
+    use crate::el::ScreenScale;
+    use crate::render::NO_CLIP;
+    use crate::runtime::paint::inh::{Inh, InhCold, inh_keys};
+
+    let base_inh = Inh::default();
+    let rich = InhCold {
+        first_fade: 0.75,
+        fade: [0.0, 4.0, 0.0, 8.0],
+        fade_origin: [0.0, 10.0, 200.0, 300.0],
+        paint_fade: [0.0, 4.0, 0.0, 8.0],
+        paint_fade_origin: [0.0, 10.0, 200.0, 300.0],
+        rounded: Some(([1.0, 2.0, 100.0, 120.0], [6.0; 4])),
+        outer: Some([[0.0, 0.0, 100.0, 100.0], [0.0; 4], NO_CLIP]),
+        anchor: [12.0, 24.0],
+        anchor_to: [12.0, 24.0],
+        blur: 1.5,
+        brightness: 0.9,
+        color_matrix: Some(ColorMatrix::invert(0.5)),
+        smart_invert_exempt: true,
+        cover: [2.0, -3.0],
+        pressed: 0.25,
+        press_to: Some(Color { r: 0.2, g: 0.4, b: 0.6, a: 0.8 }),
+        group_rect: [0.0, 0.0, 120.0, 40.0],
+        group_hidden: true,
+        still: (1.25, [4.0, 5.0], [6.0, 7.0]),
+        held: (1.5, [8.0, 9.0], [10.0, 11.0]),
+        scale_target: 1.25,
+        scale_lands_at_one: false,
+        press_off_by: [0.5, -0.5],
+        snap_steady: [1.0, 2.0],
+        snap_contain: [3.0, 4.0],
+        snap_offset: [1.0, 0.0],
+        snap_phase: 0.25,
+        snap_phase_err: 1e-6,
+        snap_phase_exact: 0.250001,
+        snap_shift_int: 12,
+        scroll_dy_err: 2e-5,
+        scroll_rigid_err: 2e-5,
+        exact_anchor_y: 48.25,
+        exact_anchor_to_y: 48.25,
+        has_exact_anchor: true,
+        in_scroll: true,
+        rigid_corr: [0.0, 0.125],
+        rigid_gliding: [false, true],
+        snap_layer: 2,
+        snap_parent: None,
+        growth_bottom: Some(240.0),
+        screen_units: ScreenScale::STROKES,
+        clip_spill: None,
+    };
+
+    // 1. Identical non-default `InhCold` (including differing `clip_spill`) matches bit-for-bit
+    //    and yields identical `inh_keys`.
+    let mut with_spill = rich;
+    with_spill.clip_spill = Some(([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]));
+    assert!(rich.eq_sans_clip_spill(&with_spill));
+    assert!(with_spill.eq_sans_clip_spill(&rich));
+    assert_eq!(
+        inh_keys(&base_inh, &rich, false, (NO_CLIP, NO_CLIP)),
+        inh_keys(&base_inh, &with_spill, false, (NO_CLIP, NO_CLIP)),
+    );
+
+    // 2. `-0.0` vs `+0.0` must return `false` so `exported_inh_exact_eq` never disagrees with
+    //    `inh_keys` (which hashes `f32::to_bits()`).
+    let mut neg_zero_f32 = InhCold::DEFAULT;
+    neg_zero_f32.blur = -0.0;
+    assert!(!InhCold::DEFAULT.eq_sans_clip_spill(&neg_zero_f32));
+
+    let mut neg_zero_f64 = InhCold::DEFAULT;
+    neg_zero_f64.scroll_dy_err = -0.0;
+    assert!(!InhCold::DEFAULT.eq_sans_clip_spill(&neg_zero_f64));
+
+    // 3. `NaN` in either `f32` or `f64` fields must always return `false`.
+    let mut nan_blur = rich;
+    nan_blur.blur = f32::NAN;
+    assert!(!nan_blur.eq_sans_clip_spill(&nan_blur));
+    let mut nan_gb = rich;
+    nan_gb.growth_bottom = Some(f32::NAN);
+    assert!(!nan_gb.eq_sans_clip_spill(&nan_gb));
+    let mut nan_err = rich;
+    nan_err.scroll_dy_err = f64::NAN;
+    assert!(!nan_err.eq_sans_clip_spill(&nan_err));
+
+    // 4. Individual non-`clip_spill` mutations must all be detected.
+    let mut diff_cm = rich;
+    diff_cm.color_matrix = Some(ColorMatrix::invert(0.75));
+    assert!(!rich.eq_sans_clip_spill(&diff_cm));
+
+    let mut diff_press = rich;
+    diff_press.press_to = Some(Color { r: 0.2, g: 0.4, b: 0.6, a: 0.9 });
+    assert!(!rich.eq_sans_clip_spill(&diff_press));
+
+    let mut diff_rounded = rich;
+    diff_rounded.rounded = Some(([1.0, 2.0, 100.0, 120.0], [7.0; 4]));
+    assert!(!rich.eq_sans_clip_spill(&diff_rounded));
+
+    let mut diff_screen = rich;
+    diff_screen.screen_units = ScreenScale::NONE;
+    assert!(!rich.eq_sans_clip_spill(&diff_screen));
+
+    let mut diff_glide = rich;
+    diff_glide.rigid_gliding = [false, false];
+    assert!(!rich.eq_sans_clip_spill(&diff_glide));
+
+    // 5. End-to-end certification through a scrolled container (non-default `InhCold` with
+    //    `in_scroll: true` and clips) stays bit-exact without rehashing `inh_keys`.
+    struct ScrollScene {
+        tail: LiveText,
+    }
+    fn scroll_view(s: &ScrollScene, _: &mut Cx<ScrollScene>) -> El {
+        col()
+            .key("root")
+            .size(320.0, 480.0)
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(
+                col()
+                    .key("viewport")
+                    .size(320.0, 400.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(flat_rows(80, &s.tail, true)),
+            )
+    }
+    let mut rt = Runtime::new(
+        ScrollScene { tail: LiveText::new("s0") },
+        scroll_view,
+        (320.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    rt.state.tail.set("s1");
+    rt.frame(1.0 / 60.0);
+    let prev = rt.core().paint.keep.instances.clone();
+    let proof = rt.upload_prefix_proof().expect("scrolled prefix proof");
+    assert!(proof.prefix_len >= 2 * BLOCK, "got {}", proof.prefix_len);
+    assert!(same(&rt.instances[..proof.prefix_len], &prev[..proof.prefix_len]));
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}

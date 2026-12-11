@@ -350,3 +350,74 @@ fn counter_slide_cancels_bit_identically_across_binade_boundaries() {
         }
     }
 }
+
+#[test]
+fn exact_scroll_pose_and_exact_rest_with_y_f64_match_individual_queries() {
+    let mut scene = Scene::new();
+    scene.set_pixel_scale(1.5);
+    let parent = NodeId(1);
+    let default_child = NodeId(2);
+    let anchored_child = NodeId(3);
+    let custom_anchor = Vec2::new(0.2, 0.8);
+
+    scene.insert(parent, NodeSpec::new(Rect::new(1.25, 3.125, 240.0, 200.0)), Mount::Initial);
+    scene.insert(
+        default_child,
+        NodeSpec::new(Rect::new(4.0, 12.3333, 80.0, 24.0)).parent(parent),
+        Mount::Initial,
+    );
+    scene.insert(
+        anchored_child,
+        NodeSpec::new(Rect::new(4.0, 48.6667, 80.0, 24.0))
+            .parent(parent)
+            .transition(Transition::asymmetric(
+                Transition::scale_anchor(0.92, custom_anchor),
+                Transition::scale_anchor(0.95, Vec2::new(0.9, 0.1)),
+            )),
+        Mount::Initial,
+    );
+
+    // Before first present: both bundled queries return None.
+    for id in [parent, default_child, anchored_child, NodeId(999)] {
+        assert_eq!(scene.exact_scroll_pose(id), None);
+        assert_eq!(scene.exact_rest_with_y_f64(id), None);
+    }
+
+    scene.frame_at(0.0);
+    for id in [parent, default_child, anchored_child] {
+        let expected_pose = Some((
+            scene.exact_rect(id).unwrap(),
+            scene.exact_y_f64(id).unwrap(),
+            scene.anchor_frac(id).unwrap().y,
+        ));
+        assert_eq!(scene.exact_scroll_pose(id), expected_pose);
+        assert_eq!(scene.exact_rest_with_y_f64(id), None);
+    }
+    assert_eq!(scene.exact_scroll_pose(default_child).unwrap().2, 0.5);
+    assert_eq!(scene.exact_scroll_pose(anchored_child).unwrap().2, custom_anchor.y);
+
+    // While animating, `exact_rest_with_y_f64` matches `(exact_rest, exact_rest_y_f64)` bit-for-bit.
+    scene.animate(anchored_child, prop::OFFSET, Vec2::new(0.0, 33.3333), Spring::new(0.3, 0.0));
+    scene.frame_at(1.0 / 60.0);
+    let expected_rest = (
+        scene.exact_rest(anchored_child).expect("moving exact_rest"),
+        scene.exact_rest_y_f64(anchored_child).expect("moving exact_rest_y_f64"),
+    );
+    let bundled_rest = scene.exact_rest_with_y_f64(anchored_child).expect("bundled rest");
+    assert_eq!(bundled_rest.0, expected_rest.0);
+    assert_eq!(bundled_rest.1.to_bits(), expected_rest.1.to_bits());
+
+    // Survives compaction and clears on unmount.
+    scene.shrink_to_live();
+    assert_eq!(
+        scene.exact_scroll_pose(anchored_child),
+        Some((
+            scene.exact_rect(anchored_child).unwrap(),
+            scene.exact_y_f64(anchored_child).unwrap(),
+            scene.anchor_frac(anchored_child).unwrap().y,
+        ))
+    );
+    scene.unmount(anchored_child);
+    assert_eq!(scene.exact_scroll_pose(anchored_child), None);
+    assert_eq!(scene.exact_rest_with_y_f64(anchored_child), None);
+}

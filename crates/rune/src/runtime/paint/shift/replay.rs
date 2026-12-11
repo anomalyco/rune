@@ -207,6 +207,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
     let root_up = rt.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32);
     let k = &mut rt.paint.keep;
     let root_starts = r.extra_starts(&k.prev_rec_extras);
+    let deltas = reclip::RebaseDeltas::new(r.inst[0], root_starts, bases, o, i);
     for d in 0..len {
         let idx = i + d;
         let p = k.prev[o + d];
@@ -297,7 +298,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
             }
         };
         k.shift[idx] = ps;
-        k.recs[idx] = p.rebase(r.inst[0], root_starts, bases, &k.prev_rec_extras, &mut k.rec_extras, o, i, if d == 0 { root_up } else { p.up }, new_inh);
+        k.recs[idx] = p.rebase_with_deltas(&deltas, &k.prev_rec_extras, &mut k.rec_extras, if d == 0 { root_up } else { p.up }, new_inh, false);
     }
     rt.finish_kept_copy(i, o, len, r.inst[0], bases[0], (plan.mode == ShiftMode::Visible).then_some([plan.ddx_px, plan.ddy_px]));
 }

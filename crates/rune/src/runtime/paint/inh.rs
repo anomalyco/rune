@@ -349,17 +349,49 @@ impl InhCold {
         }
     }
 
-    /// Compares two `InhCold` entries ignoring `clip_spill` (resolved clips are compared explicitly).
+    /// Bit-for-bit equality ignoring `clip_spill` (rejects `NaN` and distinguishes `-0.0`/`+0.0`)
+    /// so equality implies identical `inh_keys` without rehashing.
     #[inline]
     pub(in crate::runtime) fn eq_sans_clip_spill(&self, other: &Self) -> bool {
-        if self.clip_spill.is_none() && other.clip_spill.is_none() {
-            *self == *other
-        } else {
-            let (mut a, mut b) = (*self, *other);
-            a.clip_spill = None;
-            b.clip_spill = None;
-            a == b
-        }
+        let f32_eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
+        let f64_eq = |a: f64, b: f64| a.to_bits() == b.to_bits() && !a.is_nan();
+        let f2 = |a: [f32; 2], b: [f32; 2]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]);
+        let f4 = |a: [f32; 4], b: [f32; 4]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2]) && f32_eq(a[3], b[3]);
+        let Self {
+            first_fade, fade, fade_origin, paint_fade, paint_fade_origin, rounded, outer,
+            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
+            pressed, press_to, group_rect, group_hidden, still, held, scale_target,
+            scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
+            snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int, scroll_dy_err,
+            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
+            in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom,
+            screen_units, clip_spill: _,
+        } = *self;
+        snap_layer == other.snap_layer && snap_shift_int == other.snap_shift_int
+            && group_hidden == other.group_hidden && scale_lands_at_one == other.scale_lands_at_one
+            && has_exact_anchor == other.has_exact_anchor && in_scroll == other.in_scroll
+            && smart_invert_exempt == other.smart_invert_exempt && rigid_gliding == other.rigid_gliding
+            && screen_units == other.screen_units && color_matrix == other.color_matrix
+            && f32_eq(first_fade, other.first_fade) && f32_eq(blur, other.blur)
+            && f32_eq(brightness, other.brightness) && f32_eq(pressed, other.pressed)
+            && f32_eq(scale_target, other.scale_target) && f32_eq(snap_phase, other.snap_phase)
+            && f2(anchor, other.anchor) && f2(anchor_to, other.anchor_to)
+            && f2(cover, other.cover) && f2(press_off_by, other.press_off_by)
+            && f2(snap_steady, other.snap_steady) && f2(snap_contain, other.snap_contain)
+            && f2(snap_offset, other.snap_offset) && f2(rigid_corr, other.rigid_corr)
+            && f4(fade, other.fade) && f4(fade_origin, other.fade_origin)
+            && f4(paint_fade, other.paint_fade) && f4(paint_fade_origin, other.paint_fade_origin)
+            && f4(group_rect, other.group_rect)
+            && f64_eq(snap_phase_err, other.snap_phase_err) && f64_eq(snap_phase_exact, other.snap_phase_exact)
+            && f64_eq(scroll_dy_err, other.scroll_dy_err) && f64_eq(scroll_rigid_err, other.scroll_rigid_err)
+            && f64_eq(exact_anchor_y, other.exact_anchor_y) && f64_eq(exact_anchor_to_y, other.exact_anchor_to_y)
+            && f32_eq(still.0, other.still.0) && f2(still.1, other.still.1) && f2(still.2, other.still.2)
+            && f32_eq(held.0, other.held.0) && f2(held.1, other.held.1) && f2(held.2, other.held.2)
+            && match (rounded, other.rounded) { (Some((a0, a1)), Some((b0, b1))) => f4(a0, b0) && f4(a1, b1), (None, None) => true, _ => false }
+            && match (outer, other.outer) { (Some(a), Some(b)) => f4(a[0], b[0]) && f4(a[1], b[1]) && f4(a[2], b[2]), (None, None) => true, _ => false }
+            && match (press_to, other.press_to) { (Some(a), Some(b)) => f4([a.r, a.g, a.b, a.a], [b.r, b.g, b.b, b.a]), (None, None) => true, _ => false }
+            && match (&snap_parent, &other.snap_parent) { (Some(a), Some(b)) => a.eq_bits(b), (None, None) => true, _ => false }
+            && match (growth_bottom, other.growth_bottom) { (Some(a), Some(b)) => f32_eq(a, b), (None, None) => true, _ => false }
     }
 }
 

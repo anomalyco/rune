@@ -71,6 +71,26 @@ impl Scene {
         let r = &self.rests[self.slot(id)?];
         r.moving.then_some(r.rest_y)
     }
+    /// Single-lookup bundle `(exact_rest, exact_rest_y_f64)` for a moving node `id`.
+    #[inline]
+    pub fn exact_rest_with_y_f64(&self, id: NodeId) -> Option<(Rect, f64)> {
+        let r = &self.rests[self.slot(id)?];
+        r.moving.then(|| (r.rect(), r.rest_y))
+    }
+    /// Single-lookup bundle `(exact_rect, exact_y_f64, anchor_frac.y)` for a presented node `id`,
+    /// avoiding repeated `Scene::slot(id)` hash lookups during scroll paint geometry resolution.
+    #[inline]
+    pub fn exact_scroll_pose(&self, id: NodeId) -> Option<(Rect, f64, f32)> {
+        let i = self.slot(id)?;
+        let n = &self.nodes[i];
+        n.last.is_presented().then(|| {
+            (
+                Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h),
+                self.rests[i].origin_y,
+                self.node_anchor(i).y,
+            )
+        })
+    }
     /// Normalized transform anchor fraction `(ax, ay)` of node `id`.
     pub fn anchor_frac(&self, id: NodeId) -> Option<Vec2> {
         Some(self.node_anchor(self.slot(id)?))
