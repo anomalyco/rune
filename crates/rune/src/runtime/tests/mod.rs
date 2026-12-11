@@ -50,6 +50,7 @@ mod matched_in_place;
 mod matched_scroll;
 mod matched_zoom;
 mod max_len;
+mod minmax_flex_basis;
 mod motion_loops_brightness;
 mod multi_caret;
 mod no_motion;

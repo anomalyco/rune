@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[inline]
+fn non_neg_finite(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
 impl El {
     el_setter_pairs! {
         /// Take a `g` share of the free space along the parent's main axis (CSS `flex: g 1 0`).
@@ -78,14 +83,38 @@ impl El {
         [style(set_justify_content)] justify_start / set_justify_start() => JustifyContent::FLEX_START;
         /// Centre children on the main axis (CSS `justify-content: center`).
         [style(set_justify_content)] justify_center / set_justify_center() => JustifyContent::CENTER;
+        /// Initial main-axis size of a flex item in points before growing or shrinking (CSS
+        /// `flex-basis: <points>px`). Non-finite or negative values clamp to `0.0`.
+        ///
+        /// Call after [`El::grow`] to combine a non-zero basis with growth and shrinking
+        /// (CSS `flex: g 1 <points>px`).
+        [style(set_flex_basis)] flex_basis / set_flex_basis(points: f32) => length(non_neg_finite(points));
+        /// Initial main-axis size of a flex item as a fraction of its flex container's main size
+        /// before growing or shrinking (CSS `flex-basis: 50%` is `.flex_basis_frac(0.5)`).
+        /// Non-finite or negative values clamp to `0.0`.
+        ///
+        /// Call after [`El::grow`] to combine a fractional basis with growth and shrinking
+        /// (CSS `flex: g 1 <percent>`).
+        [style(set_flex_basis)] flex_basis_frac / set_flex_basis_frac(f: f32) => percent(non_neg_finite(f));
         /// Minimum width in points. Preserved by [`El::shrink`], [`El::shrink_by`], and the
         /// single-line truncation builders in either call order; pass `.min_w(0.0)` after an earlier
         /// explicit minimum to override it down to zero.
         [style(set_min_width)] min_w / set_min_w(w: f32) => length(w);
+        /// Minimum width as a fraction of the parent's width (CSS `min-width: 40%` is
+        /// `.min_w_frac(0.4)`). Non-finite or negative values clamp to `0.0`. Preserved by
+        /// [`El::shrink`], [`El::shrink_by`], and the single-line truncation builders in either
+        /// call order.
+        [style(set_min_width)] min_w_frac / set_min_w_frac(f: f32) => percent(non_neg_finite(f));
         [style(set_max_height)] max_h / set_max_h(h: f32) => length(h);
+        /// Maximum height as a fraction of the parent's height (CSS `max-height: 80%` is
+        /// `.max_h_frac(0.8)`). Non-finite or negative values clamp to `0.0`.
+        [style(set_max_height)] max_h_frac / set_max_h_frac(f: f32) => percent(non_neg_finite(f));
         /// Separate row and column gaps (CSS `row-gap`, `column-gap`).
         [style(set_gap)] gaps / set_gaps(row: f32, column: f32) => column, row;
         [style(set_max_width)] max_w / set_max_w(w: f32) => length(w);
+        /// Maximum width as a fraction of the parent's width (CSS `max-width: 80%` is
+        /// `.max_w_frac(0.8)`). Non-finite or negative values clamp to `0.0`.
+        [style(set_max_width)] max_w_frac / set_max_w_frac(f: f32) => percent(non_neg_finite(f));
         /// Minimum height in points.
         ///
         /// Flex items default to a minimum of their content height (CSS `min-height: auto`), so a
@@ -103,6 +132,9 @@ impl El {
         /// # ;
         /// ```
         [style(set_min_height)] min_h / set_min_h(h: f32) => length(h);
+        /// Minimum height as a fraction of the parent's height (CSS `min-height: 40%` is
+        /// `.min_h_frac(0.4)`). Non-finite or negative values clamp to `0.0`.
+        [style(set_min_height)] min_h_frac / set_min_h_frac(f: f32) => percent(non_neg_finite(f));
         /// Left and right margin together (CSS `margin-inline`).
         [style(set_margin_x)] mx / set_mx(m: f32) => m;
         /// Top and bottom margin together (CSS `margin-block`).
