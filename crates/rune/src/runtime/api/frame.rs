@@ -477,6 +477,7 @@ impl crate::runtime::RuntimeCore {
                 boundary_style: s.remount_blocked_boundary_style,
                 interior_hazard: s.remount_blocked_interior_hazard,
                 cross_boundary: s.remount_blocked_cross_boundary,
+                cross_boundary_reasons: s.remount_cross_boundary_reasons,
                 post_check: s.remount_blocked_post_check,
             },
         )

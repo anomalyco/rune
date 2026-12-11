@@ -11,6 +11,7 @@ mod tree_state;
 pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
+pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
 pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
@@ -390,18 +391,6 @@ pub enum TitlebarAction {
     Drag,
     /// The titlebar double-click action (zoom, minimise or nothing, per system setting).
     DoubleClick,
-}
-
-/// First cross-boundary dependency that prevented a bounded remount, by category.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CrossBoundaryCounts {
-    pub layout_read: u64,
-    pub scrollport_state: u64,
-    pub exterior_hazard: u64,
-    pub interior_hazard: u64,
-    pub ancestor_hazard: u64,
-    pub overlay_portal: u64,
-    pub shadow_check: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
