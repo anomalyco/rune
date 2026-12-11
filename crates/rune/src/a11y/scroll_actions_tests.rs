@@ -276,8 +276,31 @@ fn set_scroll_offset_rejects_non_finite_and_clamps_negative_offsets() {
             .path
             .clone();
         for p in bad_points {
-            assert!(!core.run_a11y(&mut app, path.to_string(), A11yAct::ScrollTo(p.x, p.y), &mut Tx::default()));
+            assert!(!core.run_a11y(
+                &mut app,
+                path.to_string(),
+                A11yAct::ScrollTo { x: p.x, y: p.y, set_x: true, set_y: true },
+                &mut Tx::default(),
+            ));
         }
+        assert!(!core.run_a11y(
+            &mut app,
+            path.to_string(),
+            A11yAct::ScrollTo { x: f64::NAN, y: 0.0, set_x: true, set_y: false },
+            &mut Tx::default(),
+        ));
+        assert!(!core.run_a11y(
+            &mut app,
+            path.to_string(),
+            A11yAct::ScrollTo { x: 0.0, y: f64::INFINITY, set_x: false, set_y: true },
+            &mut Tx::default(),
+        ));
+        assert!(!core.run_a11y(
+            &mut app,
+            path.to_string(),
+            A11yAct::ScrollTo { x: 0.0, y: 0.0, set_x: false, set_y: false },
+            &mut Tx::default(),
+        ));
     }
 
     // Negative finite coordinates clamp to +0.0 while keeping the sibling axis exact in f64.
@@ -504,6 +527,204 @@ fn runtime_a11y_scroll_actions_and_set_scroll_offset_clamp_and_emit_deltas() {
 }
 
 #[test]
+fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
+    use accesskit::{ActionRequest, TreeId};
+
+    let mut rt = multi_viewport_runtime();
+    rt.a11y_activate("Scroll");
+    let initial = rt.a11y_update().expect("initial AccessKit tree");
+    let board_id = initial
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("board"))
+        .map(|(id, _)| *id)
+        .expect("board node");
+    let req = |action, data| ActionRequest {
+        action,
+        target_tree: TreeId::ROOT,
+        target_node: board_id,
+        data,
+    };
+    let item = || Some(ActionData::ScrollUnit(ScrollUnit::Item));
+    let page = || Some(ActionData::ScrollUnit(ScrollUnit::Page));
+
+    assert!(rt.a11y_action(&req(
+        Ak::SetScrollOffset,
+        Some(ActionData::SetScrollOffset(Point { x: 200.0, y: 300.0 })),
+    )));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((200.0, 300.0)));
+
+    // Windows UIA Scroll(SmallDecrement, LargeIncrement): Item X + Page Y drained in one frame.
+    assert!(rt.a11y_action(&req(Ak::ScrollLeft, item())));
+    assert!(rt.a11y_action(&req(Ak::ScrollDown, page())));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((160.0, 444.0)));
+
+    // Page X (200 * 0.9 = 180) + Item Y (-40) drained in one frame.
+    assert!(rt.a11y_action(&req(Ak::ScrollRight, page())));
+    assert!(rt.a11y_action(&req(Ak::ScrollUp, item())));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((340.0, 404.0)));
+
+    // Item X (-40) + Item Y (+40) drained in one frame.
+    assert!(rt.a11y_action(&req(Ak::ScrollLeft, item())));
+    assert!(rt.a11y_action(&req(Ak::ScrollDown, item())));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((300.0, 444.0)));
+
+    // Page X (-180) + Page Y (-144) drained in one frame.
+    assert!(rt.a11y_action(&req(Ak::ScrollLeft, page())));
+    assert!(rt.a11y_action(&req(Ak::ScrollUp, page())));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((120.0, 300.0)));
+}
+
+#[test]
+fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
+    use accesskit::{ActionRequest, TreeId};
+
+    let mut rt = multi_viewport_runtime();
+    let mut link = crate::a11y::AccessibilityLink::new();
+    link.activate();
+    let initial = link.service(&mut rt, "Scroll").expect("initial AccessKit tree");
+    let id_of = |key: &str| {
+        initial
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
+    };
+    let pane_id = id_of("pane");
+    let strip_id = id_of("strip");
+    let board_id = id_of("board");
+    let fits_id = id_of("fits");
+    let plain_id = id_of("plain");
+
+    // Seed board at (50.0, 100.0) and publish the snapshot.
+    link.queue_action(ActionRequest {
+        action: Ak::SetScrollOffset,
+        target_tree: TreeId::ROOT,
+        target_node: board_id,
+        data: Some(ActionData::SetScrollOffset(Point { x: 50.0, y: 100.0 })),
+    });
+    let _ = link.service(&mut rt, "Scroll");
+    settle(&mut rt);
+    let _ = link.service(&mut rt, "Scroll");
+    assert_eq!(rt.scroll_offset_f64("board"), Some((50.0, 100.0)));
+
+    // Simulate Windows UIA SetScrollPercent(50, -1) followed by SetScrollPercent(-1, 50)
+    // before the next frame renders: neither partial update may overwrite the sibling axis.
+    link.queue_partial_scroll_offset(TreeId::ROOT, board_id, Some(250.0), None);
+    link.queue_partial_scroll_offset(TreeId::ROOT, board_id, None, Some(320.0));
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    settle(&mut rt);
+    let _ = link.service(&mut rt, "Scroll");
+    assert_eq!(rt.scroll_offset_f64("board"), Some((250.0, 320.0)));
+
+    // Combine an in-frame vertical page scroll with a horizontal-only SetScrollPercent(-1 on Y):
+    // both axes apply cleanly without clobbering the updated Y offset.
+    link.queue_action(ActionRequest {
+        action: Ak::ScrollDown,
+        target_tree: TreeId::ROOT,
+        target_node: board_id,
+        data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+    });
+    link.queue_partial_scroll_offset(TreeId::ROOT, board_id, Some(100.0), None);
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    settle(&mut rt);
+    let _ = link.service(&mut rt, "Scroll");
+    assert_eq!(rt.scroll_offset_f64("board"), Some((100.0, 464.0)));
+
+    // Unsupported-axis, zero-range, non-scrollable, non-finite, and empty partial updates reject.
+    for (target, x, y) in [
+        (pane_id, Some(10.0), None),
+        (strip_id, None, Some(10.0)),
+        (fits_id, None, Some(10.0)),
+        (plain_id, Some(10.0), None),
+        (board_id, Some(f64::NAN), None),
+        (board_id, None, Some(f64::INFINITY)),
+        (board_id, None, None),
+    ] {
+        link.queue_partial_scroll_offset(TreeId::ROOT, target, x, y);
+        assert!(
+            !link.receive_core(rt.core_mut(), "Scroll"),
+            "partial scroll offset ({x:?}, {y:?}) on {target:?} must be rejected"
+        );
+    }
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((100.0, 464.0)));
+}
+
+#[test]
+fn read_only_scroll_proxy_and_zero_range_scroll_view_do_not_accept_scroll_actions() {
+    use accesskit::{ActionRequest, Role, TreeId};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        row()
+            .size(400.0, 200.0)
+            .child(
+                col()
+                    .key("fits")
+                    .size(200.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().size(100.0, 80.0)),
+            )
+            .child(
+                col()
+                    .key("ro_proxy")
+                    .role("group")
+                    .label("Read-only scroll proxy")
+                    .size(200.0, 160.0)
+                    .a11y_scroll_y(25.0, 0.0, 400.0)
+                    .child(el().size(100.0, 80.0)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let tree = rt.accessibility_tree();
+    let find = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(id, n)| (*id, n))
+            .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
+    };
+
+    // Zero-range ScrollView has max == min == 0.0 (no travel).
+    let (fits_id, fits) = find("fits");
+    assert_eq!(fits.role(), Role::ScrollView);
+    assert_eq!((fits.scroll_y(), fits.scroll_y_min(), fits.scroll_y_max()), (Some(0.0), Some(0.0), Some(0.0)));
+    assert!(!rt.a11y_action(&ActionRequest {
+        action: Ak::ScrollDown,
+        target_tree: TreeId::ROOT,
+        target_node: fits_id,
+        data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+    }));
+
+    // Read-only a11y_scroll_y proxy reports scroll_y bounds without advertising or accepting scroll actions.
+    let (ro_id, ro) = find("ro_proxy");
+    assert_eq!((ro.scroll_y(), ro.scroll_y_min(), ro.scroll_y_max()), (Some(25.0), Some(0.0), Some(400.0)));
+    for action in [Ak::ScrollUp, Ak::ScrollDown, Ak::ScrollLeft, Ak::ScrollRight, Ak::SetScrollOffset] {
+        assert!(!ro.supports_action(action), "read-only proxy must not advertise {action:?}");
+    }
+    assert!(!rt.a11y_action(&ActionRequest {
+        action: Ak::ScrollDown,
+        target_tree: TreeId::ROOT,
+        target_node: ro_id,
+        data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+    }));
+    assert!(!rt.a11y_action(&ActionRequest {
+        action: Ak::SetScrollOffset,
+        target_tree: TreeId::ROOT,
+        target_node: ro_id,
+        data: Some(ActionData::SetScrollOffset(Point { x: 0.0, y: 100.0 })),
+    }));
+}
+
+#[test]
 fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_patch_parity() {
     let macos_node = include_str!("../../../../vendor/accesskit_macos/src/node.rs").replace("\r\n", "\n");
     let macos_patch = include_str!("../../../../vendor/accesskit_macos.patch").replace("\r\n", "\n");
@@ -513,6 +734,9 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         "const SCROLL_LEFT_BY_PAGE_ACTION: &str = \"AXScrollLeftByPage\";",
         "const SCROLL_RIGHT_BY_PAGE_ACTION: &str = \"AXScrollRightByPage\";",
         "fn supports_scroll_page_action(",
+        "min.is_none_or(f64::is_finite)",
+        "max.is_none_or(f64::is_finite)",
+        "scroll_page_actions_reject_single_non_finite_bound",
         "ActionData::ScrollUnit(ScrollUnit::Page)",
     ] {
         assert!(macos_node.contains(needle), "vendor/accesskit_macos/src/node.rs missing `{needle}`");
@@ -520,6 +744,8 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
     }
 
     let win_node = include_str!("../../../../vendor/accesskit_windows/src/node.rs").replace("\r\n", "\n");
+    let win_context = include_str!("../../../../vendor/accesskit_windows/src/context.rs").replace("\r\n", "\n");
+    let win_adapter = include_str!("../../../../vendor/accesskit_windows/src/adapter.rs").replace("\r\n", "\n");
     let win_patch = include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
     for needle in [
         "IScrollProvider",
@@ -531,10 +757,19 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         "UIA_ScrollHorizontallyScrollablePropertyId",
         "UIA_ScrollVerticallyScrollablePropertyId",
         "UIA_ScrollPatternNoScroll",
+        "fn supports_horizontal_scroll_action(&self) -> bool",
+        "fn supports_vertical_scroll_action(&self) -> bool",
+        "let scale = view.max(span);",
+        "scroll_view_size_avoids_finite_overflow",
+        "set_scroll_percent_partial_handler_leaves_noscroll_axis_untouched",
         "fn Scroll(&self, horizontal_amount: ScrollAmount, vertical_amount: ScrollAmount) -> Result<()>",
         "fn SetScrollPercent(&self, horizontal_percent: f64, vertical_percent: f64) -> Result<()>",
     ] {
         assert!(win_node.contains(needle), "vendor/accesskit_windows/src/node.rs missing `{needle}`");
         assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
     }
+    assert!(win_context.contains("pub struct PartialScrollOffset"));
+    assert!(win_patch.contains("pub struct PartialScrollOffset"));
+    assert!(win_adapter.contains("pub fn with_scroll_offset_handler("));
+    assert!(win_patch.contains("pub fn with_scroll_offset_handler("));
 }

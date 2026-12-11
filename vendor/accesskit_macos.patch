@@ -2954,7 +2954,7 @@ index 0000000..ae053e0
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index 7be2e59..0771325 100644
+index 7be2e59..6388d9f 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -11,7 +11,8 @@
@@ -2967,7 +2967,7 @@ index 7be2e59..0771325 100644
  };
  use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree};
  use objc2::{
-@@ -27,11 +28,443 @@ use objc2_foundation::{
+@@ -27,11 +28,445 @@ use objc2_foundation::{
      NSMutableDictionary, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSString,
      NSURL, ns_string,
  };
@@ -3367,10 +3367,12 @@ index 7be2e59..0771325 100644
 +}
 +
 +fn axis_can_scroll(min: Option<f64>, max: Option<f64>) -> bool {
-+    match (min, max) {
-+        (Some(min), Some(max)) => min.is_finite() && max.is_finite() && max > min,
-+        _ => true,
-+    }
++    min.is_none_or(f64::is_finite)
++        && max.is_none_or(f64::is_finite)
++        && match (min, max) {
++            (Some(min), Some(max)) => max > min,
++            _ => true,
++        }
 +}
 +
 +fn supports_scroll_page_action(node: &NodeRef, action: Action) -> bool {
@@ -3413,7 +3415,7 @@ index 7be2e59..0771325 100644
  
  fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
      let role = node.role();
-@@ -114,7 +547,11 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -114,7 +549,11 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Document => NSAccessibilityGroupRole,
              Role::EmbeddedObject => NSAccessibilityGroupRole,
              Role::Emphasis => NSAccessibilityGroupRole,
@@ -3426,7 +3428,7 @@ index 7be2e59..0771325 100644
              Role::FigureCaption => NSAccessibilityGroupRole,
              Role::Figure => NSAccessibilityGroupRole,
              Role::Footer => NSAccessibilityGroupRole,
-@@ -122,7 +559,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -122,7 +561,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Grid => NSAccessibilityTableRole,
              Role::Group => NSAccessibilityGroupRole,
              Role::Header => NSAccessibilityGroupRole,
@@ -3438,7 +3440,7 @@ index 7be2e59..0771325 100644
              Role::Iframe => NSAccessibilityGroupRole,
              Role::IframePresentational => NSAccessibilityGroupRole,
              Role::ImeCandidate => NSAccessibilityUnknownRole,
-@@ -150,7 +590,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -150,7 +592,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Ruby => NSAccessibilityGroupRole,
              Role::RubyAnnotation => NSAccessibilityUnknownRole,
              Role::ScrollBar => NSAccessibilityScrollBarRole,
@@ -3450,7 +3452,7 @@ index 7be2e59..0771325 100644
              Role::Search => NSAccessibilityGroupRole,
              Role::Section => NSAccessibilityGroupRole,
              Role::SectionFooter => NSAccessibilityGroupRole,
-@@ -355,6 +798,12 @@ impl NodeWrapper<'_> {
+@@ -355,6 +800,12 @@ impl NodeWrapper<'_> {
                  return Some(Value::String(label));
              }
          }
@@ -3463,7 +3465,7 @@ index 7be2e59..0771325 100644
          if let Some(value) = self.0.value() {
              return Some(Value::String(value));
          }
-@@ -388,9 +837,77 @@ fn downcast_ref<T: ClassType>(obj: &NSObject) -> Option<&T> {
+@@ -388,9 +839,77 @@ fn downcast_ref<T: ClassType>(obj: &NSObject) -> Option<&T> {
          .then(|| unsafe { &*(obj as *const NSObject).cast::<T>() })
  }
  
@@ -3541,7 +3543,7 @@ index 7be2e59..0771325 100644
  }
  
  declare_class!(
-@@ -514,7 +1031,10 @@ declare_class!(
+@@ -514,7 +1033,10 @@ declare_class!(
          #[method_id(accessibilityRoleDescription)]
          fn role_description(&self) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -3553,7 +3555,7 @@ index 7be2e59..0771325 100644
                      Some(NSString::from_str(role_description))
                  } else {
                      unsafe { msg_send_id![super(self), accessibilityRoleDescription] }
-@@ -755,6 +1275,10 @@ declare_class!(
+@@ -755,6 +1277,10 @@ declare_class!(
          #[method(accessibilityNumberOfCharacters)]
          fn number_of_characters(&self) -> NSInteger {
              self.resolve(|node| {
@@ -3564,7 +3566,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      node.document_range().end().to_global_utf16_index() as _
                  } else {
-@@ -767,6 +1291,9 @@ declare_class!(
+@@ -767,6 +1293,9 @@ declare_class!(
          #[method_id(accessibilitySelectedText)]
          fn selected_text(&self) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -3574,7 +3576,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          let text = range.text();
-@@ -781,6 +1308,10 @@ declare_class!(
+@@ -781,6 +1310,10 @@ declare_class!(
          #[method(accessibilitySelectedTextRange)]
          fn selected_text_range(&self) -> NSRange {
              self.resolve(|node| {
@@ -3585,7 +3587,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          return to_ns_range(&range);
-@@ -794,6 +1325,10 @@ declare_class!(
+@@ -794,6 +1327,10 @@ declare_class!(
          #[method(accessibilityInsertionPointLineNumber)]
          fn insertion_point_line_number(&self) -> NSInteger {
              self.resolve(|node| {
@@ -3596,7 +3598,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      if let Some(pos) = node.text_selection_focus() {
                          return pos.to_line_index() as _;
-@@ -807,6 +1342,11 @@ declare_class!(
+@@ -807,6 +1344,11 @@ declare_class!(
          #[method(accessibilityRangeForLine:)]
          fn range_for_line(&self, line_index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -3608,7 +3610,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() && line_index >= 0 {
                      if let Some(range) = node.line_range_from_index(line_index as _) {
                          return to_ns_range(&range);
-@@ -827,6 +1367,12 @@ declare_class!(
+@@ -827,6 +1369,12 @@ declare_class!(
                      }
                  };
  
@@ -3621,7 +3623,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      let point = from_ns_point(&view, node, point);
                      let pos = node.text_position_at_point(point);
-@@ -840,6 +1386,11 @@ declare_class!(
+@@ -840,6 +1388,11 @@ declare_class!(
          #[method_id(accessibilityStringForRange:)]
          fn string_for_range(&self, range: NSRange) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -3633,7 +3635,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let text = range.text();
-@@ -854,6 +1405,12 @@ declare_class!(
+@@ -854,6 +1407,12 @@ declare_class!(
          #[method_id(accessibilityAttributedStringForRange:)]
          fn attributed_string_for_range(&self, range: NSRange) -> Option<Id<NSAttributedString>> {
              self.resolve(|node| {
@@ -3646,7 +3648,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let mut result = NSMutableAttributedString::new();
-@@ -967,6 +1524,15 @@ declare_class!(
+@@ -967,6 +1526,15 @@ declare_class!(
                      }
                  };
  
@@ -3662,7 +3664,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let rects = range.bounding_boxes();
-@@ -985,6 +1551,10 @@ declare_class!(
+@@ -985,6 +1553,10 @@ declare_class!(
          #[method(accessibilityLineForIndex:)]
          fn line_for_index(&self, index: NSInteger) -> NSInteger {
              self.resolve(|node| {
@@ -3673,7 +3675,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return pos.to_line_index() as _;
-@@ -998,6 +1568,10 @@ declare_class!(
+@@ -998,6 +1570,10 @@ declare_class!(
          #[method(accessibilityRangeForIndex:)]
          fn range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -3684,7 +3686,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return to_ns_range_for_character(&pos);
-@@ -1011,6 +1585,11 @@ declare_class!(
+@@ -1011,6 +1587,11 @@ declare_class!(
          #[method(accessibilityStyleRangeForIndex:)]
          fn style_range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -3696,7 +3698,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          let start = if pos.is_format_start() {
-@@ -1031,6 +1610,19 @@ declare_class!(
+@@ -1031,6 +1612,19 @@ declare_class!(
          #[method(setAccessibilitySelectedTextRange:)]
          fn set_selected_text_range(&self, range: NSRange) {
              self.resolve_with_context(|node, tree, context| {
@@ -3716,7 +3718,7 @@ index 7be2e59..0771325 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
-@@ -1096,6 +1688,8 @@ declare_class!(
+@@ -1096,6 +1690,8 @@ declare_class!(
                      return Some(NSString::from_str(node.braille_role_description().unwrap()))
                  } else if attr == ns_string!("AXDOMIdentifier") && node.has_html_id() {
                      return Some(NSString::from_str(node.html_id().unwrap()))
@@ -3725,7 +3727,7 @@ index 7be2e59..0771325 100644
                  }
  
                  None
-@@ -1103,15 +1697,136 @@ declare_class!(
+@@ -1103,15 +1699,136 @@ declare_class!(
              .flatten()
          }
  
@@ -3866,7 +3868,7 @@ index 7be2e59..0771325 100644
                      .map(|child| context.get_or_create_platform_node(child.id()))
                      .collect::<Vec<Id<PlatformNode>>>();
                  Some(NSArray::from_vec(platform_nodes))
-@@ -1126,8 +1841,8 @@ declare_class!(
+@@ -1126,8 +1843,8 @@ declare_class!(
                  if !wrapper.is_container_with_selectable_children() {
                      return None;
                  }
@@ -3877,7 +3879,7 @@ index 7be2e59..0771325 100644
                      .filter(|item| item.is_selected() == Some(true))
                      .map(|child| context.get_or_create_platform_node(child.id()))
                      .collect::<Vec<Id<PlatformNode>>>();
-@@ -1204,6 +1919,49 @@ declare_class!(
+@@ -1204,6 +1921,49 @@ declare_class!(
          // of the legacy methods below only needs to cover actions not already
          // handled by the newer methods.
  
@@ -3927,7 +3929,7 @@ index 7be2e59..0771325 100644
          #[method_id(accessibilityActionNames)]
          fn action_names(&self) -> Id<NSArray<NSString>> {
              let mut result = vec![];
-@@ -1211,6 +1969,11 @@ declare_class!(
+@@ -1211,6 +1971,11 @@ declare_class!(
                  if node.supports_action(Action::ScrollIntoView, &filter) {
                      result.push(ns_string!(SCROLL_TO_VISIBLE_ACTION).copy());
                  }
@@ -3939,7 +3941,7 @@ index 7be2e59..0771325 100644
              });
              NSArray::from_vec(result)
          }
-@@ -1227,6 +1990,21 @@ declare_class!(
+@@ -1227,6 +1992,21 @@ declare_class!(
                              data: None,
                          });
                      }
@@ -3961,7 +3963,7 @@ index 7be2e59..0771325 100644
                  }
              });
          }
-@@ -1260,7 +2038,7 @@ declare_class!(
+@@ -1260,7 +2040,7 @@ declare_class!(
                      || selector == sel!(accessibilityStyleRangeForIndex:)
                      || selector == sel!(setAccessibilitySelectedTextRange:)
                  {
@@ -3970,7 +3972,7 @@ index 7be2e59..0771325 100644
                  }
                  if selector == sel!(setAccessibilityValue:) {
                      return (node.supports_text_ranges() && !node.is_read_only()) || node.supports_action(Action::SetValue, &filter);
-@@ -1269,11 +2047,30 @@ declare_class!(
+@@ -1269,11 +2049,30 @@ declare_class!(
                      let wrapper = NodeWrapper(node);
                      return wrapper.is_item_like();
                  }
@@ -4005,7 +4007,7 @@ index 7be2e59..0771325 100644
                  }
                  if selector == sel!(setAccessibilitySelected:)
                      || selector == sel!(accessibilityPerformPick)
-@@ -1293,10 +2090,29 @@ declare_class!(
+@@ -1293,10 +2092,29 @@ declare_class!(
                      return node.has_braille_label()
                          || node.has_braille_role_description()
                          || node.has_html_id()
@@ -4035,7 +4037,7 @@ index 7be2e59..0771325 100644
                  selector == sel!(accessibilityParent)
                      || selector == sel!(accessibilityChildren)
                      || selector == sel!(accessibilityChildrenInNavigationOrder)
-@@ -1332,7 +2148,11 @@ declare_class!(
+@@ -1332,7 +2150,11 @@ declare_class!(
  
  impl PlatformNode {
      pub(crate) fn new(context: Weak<Context>, node_id: FullNodeId) -> Id<Self> {
@@ -4048,7 +4050,7 @@ index 7be2e59..0771325 100644
  
          unsafe { msg_send_id![super(this), init] }
      }
-@@ -1341,11 +2161,17 @@ impl PlatformNode {
+@@ -1341,11 +2163,17 @@ impl PlatformNode {
      where
          F: FnOnce(&NodeRef, &Tree, &Rc<Context>) -> T,
      {
@@ -4071,7 +4073,7 @@ index 7be2e59..0771325 100644
      }
  
      fn resolve<F, T>(&self, f: F) -> Option<T>
-@@ -1365,3 +2191,1088 @@ impl PlatformNode {
+@@ -1365,3 +2193,1158 @@ impl PlatformNode {
          })
      }
  }
@@ -5157,6 +5159,76 @@ index 7be2e59..0771325 100644
 +                    data: page,
 +                },
 +            ]
++        );
++    }
++
++    #[test]
++    fn scroll_page_actions_reject_single_non_finite_bound() {
++        assert!(!axis_can_scroll(Some(f64::NAN), None));
++        assert!(!axis_can_scroll(None, Some(f64::NAN)));
++        assert!(!axis_can_scroll(Some(f64::INFINITY), None));
++        assert!(!axis_can_scroll(None, Some(f64::NEG_INFINITY)));
++        assert!(!axis_can_scroll(Some(0.0), Some(f64::NAN)));
++        assert!(!axis_can_scroll(Some(f64::NAN), Some(100.0)));
++        assert!(!axis_can_scroll(Some(0.0), Some(0.0)));
++        assert!(!axis_can_scroll(Some(5.0), Some(4.0)));
++        assert!(axis_can_scroll(Some(0.0), None));
++        assert!(axis_can_scroll(None, Some(100.0)));
++        assert!(axis_can_scroll(None, None));
++        assert!(axis_can_scroll(Some(0.0), Some(100.0)));
++
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
++
++        // Only scroll_y_min supplied as NaN (no max): must not expose or perform scroll actions.
++        let mut nan_y_min = Node::new(Role::ScrollView);
++        nan_y_min.set_scroll_y_min(f64::NAN);
++        nan_y_min.add_action(Action::ScrollUp);
++        nan_y_min.add_action(Action::ScrollDown);
++
++        // Only scroll_x_max supplied as +inf (no min): must not expose or perform scroll actions.
++        let mut inf_x_max = Node::new(Role::ScrollView);
++        inf_x_max.set_scroll_x_max(f64::INFINITY);
++        inf_x_max.add_action(Action::ScrollLeft);
++        inf_x_max.add_action(Action::ScrollRight);
++
++        // Single finite bound remains scrollable.
++        let mut finite_min_only = Node::new(Role::ScrollView);
++        finite_min_only.set_scroll_y_min(0.0);
++        finite_min_only.add_action(Action::ScrollDown);
++
++        let (ctx, actions) = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), nan_y_min),
++                (NodeId(2), inf_x_max),
++                (NodeId(3), finite_min_only),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(0),
++        });
++
++        let nan_el = platform_node(&ctx, NodeId(1));
++        assert!(ax_action_names(&nan_el).is_empty());
++        perform_ax_action(&nan_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++
++        let inf_el = platform_node(&ctx, NodeId(2));
++        assert!(ax_action_names(&inf_el).is_empty());
++        perform_ax_action(&inf_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
++
++        let ok_el = platform_node(&ctx, NodeId(3));
++        assert_eq!(ax_action_names(&ok_el), vec![SCROLL_DOWN_BY_PAGE_ACTION]);
++        perform_ax_action(&ok_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++
++        assert_eq!(
++            *actions.borrow(),
++            vec![ActionRequest {
++                action: Action::ScrollDown,
++                target_tree: TreeId::ROOT,
++                target_node: NodeId(3),
++                data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
++            }]
 +        );
 +    }
 +}

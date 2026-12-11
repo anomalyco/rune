@@ -30,7 +30,7 @@ pub(crate) struct NodeCold {
     /// `El::time_scale`: this element's own factor; the scene multiplies ancestors' in.
     pub(in crate::runtime) time_scale: f32,
     pub(crate) scroll: Option<ScrollSpec>,
-    pub(in crate::runtime) scroll_axes: crate::el::ScrollAxes,
+    pub(crate) scroll_axes: crate::el::ScrollAxes,
     /// `El::help_when_truncated`.
     pub(crate) help_cut: bool,
     /// `El::help_open`.

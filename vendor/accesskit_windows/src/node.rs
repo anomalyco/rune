@@ -29,7 +29,7 @@ use windows::{
 };
 
 use crate::{
-    context::Context,
+    context::{Context, PartialScrollOffset},
     filters::{filter, filter_with_root_exception},
     long_text::{Text, byte_at_point, long_text},
     text::PlatformRange as PlatformTextRange,
@@ -1128,46 +1128,102 @@ impl PlatformNode {
     fn set_scroll_percent(&self, horizontal_percent: f64, vertical_percent: f64) -> Result<()> {
         let horiz = validate_scroll_percent(horizontal_percent)?;
         let vert = validate_scroll_percent(vertical_percent)?;
-        self.do_complex_action(|node, target_node, target_tree| {
-            if node.is_disabled() {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let context = self.upgrade_context()?;
+            if context.is_placeholder.load(Ordering::SeqCst) {
                 return Err(element_not_enabled());
             }
-            if horiz.is_none() && vert.is_none() {
-                return Ok(None);
+            enum Dispatch {
+                None,
+                Action(ActionRequest),
+                Partial(PartialScrollOffset),
             }
-            if !node.supports_action(Action::SetScrollOffset, &filter) {
-                return Err(invalid_operation());
+            let dispatch = {
+                let tree = context.read_tree();
+                let (node, target_node, target_tree) = self.node_with_location(&tree)?;
+                if node.is_disabled() {
+                    return Err(element_not_enabled());
+                }
+                if horiz.is_none() && vert.is_none() {
+                    Dispatch::None
+                } else if !node.supports_action(Action::SetScrollOffset, &filter) {
+                    return Err(invalid_operation());
+                } else {
+                    let mut buffer = StringBuffer::acquire();
+                    let wrapper = NodeWrapper {
+                        node: &node,
+                        string_buffer: &mut buffer,
+                    };
+                    let x = match horiz {
+                        Some(pct) => {
+                            let Some((_, min, max)) = wrapper.scroll_range_x() else {
+                                return Err(invalid_operation());
+                            };
+                            Some(offset_for_percent(pct, min, max))
+                        }
+                        None => None,
+                    };
+                    let y = match vert {
+                        Some(pct) => {
+                            let Some((_, min, max)) = wrapper.scroll_range_y() else {
+                                return Err(invalid_operation());
+                            };
+                            Some(offset_for_percent(pct, min, max))
+                        }
+                        None => None,
+                    };
+                    if let (Some(x), Some(y)) = (x, y) {
+                        let _ = context.resolve_pending_scroll_offset(
+                            node.id(),
+                            Some(x),
+                            Some(y),
+                            x,
+                            y,
+                        );
+                        Dispatch::Action(ActionRequest {
+                            action: Action::SetScrollOffset,
+                            target_tree,
+                            target_node,
+                            data: Some(ActionData::SetScrollOffset(Point::new(x, y))),
+                        })
+                    } else if context.scroll_offset_handler.is_some() {
+                        Dispatch::Partial(PartialScrollOffset {
+                            target_tree,
+                            target_node,
+                            x,
+                            y,
+                        })
+                    } else {
+                        let snap_x = node.scroll_x().filter(|v| v.is_finite()).unwrap_or(0.0);
+                        let snap_y = node.scroll_y().filter(|v| v.is_finite()).unwrap_or(0.0);
+                        let point = context.resolve_pending_scroll_offset(
+                            node.id(),
+                            x,
+                            y,
+                            snap_x,
+                            snap_y,
+                        );
+                        Dispatch::Action(ActionRequest {
+                            action: Action::SetScrollOffset,
+                            target_tree,
+                            target_node,
+                            data: Some(ActionData::SetScrollOffset(point)),
+                        })
+                    }
+                }
+            };
+            match dispatch {
+                Dispatch::None => {}
+                Dispatch::Action(request) => context.do_action(request),
+                Dispatch::Partial(offset) => {
+                    if let Some(handler) = &context.scroll_offset_handler {
+                        handler.call(offset);
+                    }
+                }
             }
-            let mut buffer = StringBuffer::acquire();
-            let wrapper = NodeWrapper {
-                node: &node,
-                string_buffer: &mut buffer,
-            };
-            let x = match horiz {
-                Some(pct) => {
-                    let Some((_, min, max)) = wrapper.scroll_range_x() else {
-                        return Err(invalid_operation());
-                    };
-                    offset_for_percent(pct, min, max)
-                }
-                None => node.scroll_x().filter(|v| v.is_finite()).unwrap_or(0.0),
-            };
-            let y = match vert {
-                Some(pct) => {
-                    let Some((_, min, max)) = wrapper.scroll_range_y() else {
-                        return Err(invalid_operation());
-                    };
-                    offset_for_percent(pct, min, max)
-                }
-                None => node.scroll_y().filter(|v| v.is_finite()).unwrap_or(0.0),
-            };
-            Ok(Some(ActionRequest {
-                action: Action::SetScrollOffset,
-                target_tree,
-                target_node,
-                data: Some(ActionData::SetScrollOffset(Point::new(x, y))),
-            }))
-        })
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err(element_not_available()))
     }
 
     fn is_root(&self, state: &TreeState) -> bool {
@@ -1732,7 +1788,25 @@ impl NodeWrapper<'_> {
 
     // Rune (vendor/accesskit_windows.patch): UIA ScrollPattern properties derived from
     // AccessKit's scroll_x / scroll_y offsets, bounds, and local viewport dimensions.
+    // Expose an axis (and UIA_ScrollPatternId itself) only when the node actually supports
+    // scroll actions on that axis and has positive finite scroll travel (max > min), excluding
+    // zero-range ScrollViews and read-only scroll-offset proxies.
+    fn supports_horizontal_scroll_action(&self) -> bool {
+        self.node.supports_action(Action::ScrollLeft, &filter)
+            || self.node.supports_action(Action::ScrollRight, &filter)
+            || self.node.supports_action(Action::SetScrollOffset, &filter)
+    }
+
+    fn supports_vertical_scroll_action(&self) -> bool {
+        self.node.supports_action(Action::ScrollUp, &filter)
+            || self.node.supports_action(Action::ScrollDown, &filter)
+            || self.node.supports_action(Action::SetScrollOffset, &filter)
+    }
+
     fn scroll_range_x(&self) -> Option<(f64, f64, f64)> {
+        if !self.supports_horizontal_scroll_action() {
+            return None;
+        }
         axis_scroll_range(
             self.node.scroll_x(),
             self.node.scroll_x_min(),
@@ -1741,6 +1815,9 @@ impl NodeWrapper<'_> {
     }
 
     fn scroll_range_y(&self) -> Option<(f64, f64, f64)> {
+        if !self.supports_vertical_scroll_action() {
+            return None;
+        }
         axis_scroll_range(
             self.node.scroll_y(),
             self.node.scroll_y_min(),
@@ -1757,9 +1834,7 @@ impl NodeWrapper<'_> {
     }
 
     fn is_scroll_pattern_supported(&self) -> bool {
-        self.node.role() == Role::ScrollView
-            || self.is_horizontally_scrollable()
-            || self.is_vertically_scrollable()
+        self.is_horizontally_scrollable() || self.is_vertically_scrollable()
     }
 
     fn horizontal_scroll_percent(&self) -> f64 {
@@ -1830,15 +1905,26 @@ fn scroll_view_size(viewport: Option<f64>, min: f64, max: f64) -> f64 {
     let Some(view) = viewport.filter(|v| v.is_finite() && *v > 0.0) else {
         return 0.0;
     };
+    if !min.is_finite() || !max.is_finite() || max <= min {
+        return 100.0;
+    }
     let span = max - min;
-    if !span.is_finite() {
+    let (scaled_view, scaled_span) = if span.is_finite() {
+        let scale = view.max(span);
+        (view / scale, span / scale)
+    } else {
+        // `max - min` overflowed `f64::MAX` (e.g. `min = -1e308, max = 1e308`): halve both
+        // viewport and bounds so neither subtraction nor addition overflows.
+        let half_span = max * 0.5 - min * 0.5;
+        let half_view = view * 0.5;
+        let scale = half_view.max(half_span);
+        (half_view / scale, half_span / scale)
+    };
+    let denom = scaled_view + scaled_span;
+    if !denom.is_finite() || denom <= 0.0 {
         return 0.0;
     }
-    let total = view + span;
-    if !total.is_finite() || total <= 0.0 {
-        return 0.0;
-    }
-    let pct = (view / total * 100.0).clamp(0.0, 100.0);
+    let pct = (scaled_view / denom * 100.0).clamp(0.0, 100.0);
     if pct == 0.0 { 0.0 } else { pct }
 }
 
@@ -2818,7 +2904,10 @@ mod table_tests {
 mod scroll_tests {
     use super::*;
     use accesskit::{Node, Rect, TreeInfo, TreeUpdate};
-    use crate::{context::ActionHandlerNoMut, window_handle::WindowHandle};
+    use crate::{
+        context::{ActionHandlerNoMut, ScrollOffsetHandler},
+        window_handle::WindowHandle,
+    };
     use std::sync::Mutex;
 
     struct RecordingActions(Arc<Mutex<Vec<ActionRequest>>>);
@@ -2845,6 +2934,35 @@ mod scroll_tests {
             false,
         );
         (ctx, actions)
+    }
+
+    fn make_context_with_partial(
+        nodes: Vec<(NodeId, Node)>,
+    ) -> (
+        Arc<Context>,
+        Arc<Mutex<Vec<ActionRequest>>>,
+        Arc<Mutex<Vec<PartialScrollOffset>>>,
+    ) {
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let partials = Arc::new(Mutex::new(Vec::new()));
+        let partials_cb = Arc::clone(&partials);
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let tree = Tree::new(update, false);
+        let ctx = Context::new_with_scroll_offset_handler(
+            WindowHandle(HWND::default()),
+            tree,
+            Arc::new(RecordingActions(Arc::clone(&actions))),
+            Some(ScrollOffsetHandler::new(move |offset| {
+                partials_cb.lock().unwrap().push(offset);
+            })),
+            false,
+        );
+        (ctx, actions, partials)
     }
 
     fn find_id(context: &Arc<Context>, key: &str) -> FullNodeId {
@@ -2893,6 +3011,8 @@ mod scroll_tests {
             NodeId(5),
             NodeId(6),
             NodeId(7),
+            NodeId(8),
+            NodeId(9),
         ]);
 
         // Vertical-only viewport (200x200 viewport, 1000pt tall -> max 800, 20% view size).
@@ -2938,7 +3058,7 @@ mod scroll_tests {
         board.add_action(Action::ScrollRight);
         board.add_action(Action::SetScrollOffset);
 
-        // Non-overflowing ScrollView (still exposes ScrollPattern with *Scrollable = false).
+        // Non-overflowing zero-range ScrollView: must NOT expose UIA_ScrollPatternId.
         let mut fits = Node::new(Role::ScrollView);
         fits.set_author_id("fits");
         fits.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
@@ -2973,6 +3093,22 @@ mod scroll_tests {
         let mut button = Node::new(Role::Button);
         button.set_author_id("btn");
 
+        // Read-only a11y_scroll_y proxy (positive travel range but NO scroll actions).
+        let mut ro_proxy = Node::new(Role::GenericContainer);
+        ro_proxy.set_author_id("ro_proxy");
+        ro_proxy.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+        ro_proxy.set_scroll_y(25.0);
+        ro_proxy.set_scroll_y_min(0.0);
+        ro_proxy.set_scroll_y_max(400.0);
+
+        // Read-only ScrollView without any scroll actions.
+        let mut ro_scrollview = Node::new(Role::ScrollView);
+        ro_scrollview.set_author_id("ro_scrollview");
+        ro_scrollview.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+        ro_scrollview.set_scroll_y(25.0);
+        ro_scrollview.set_scroll_y_min(0.0);
+        ro_scrollview.set_scroll_y_max(400.0);
+
         let (context, actions) = make_context(vec![
             (NodeId(0), root),
             (NodeId(1), pane),
@@ -2982,13 +3118,18 @@ mod scroll_tests {
             (NodeId(5), disabled),
             (NodeId(6), list),
             (NodeId(7), button),
+            (NodeId(8), ro_proxy),
+            (NodeId(9), ro_scrollview),
         ]);
 
-        // Plain button does not expose UIA_ScrollPatternId.
-        assert_eq!(
-            unsafe { provider_for(&context, "btn").GetPatternProvider(UIA_ScrollPatternId) },
-            Err(Error::empty())
-        );
+        // Plain button, zero-range ScrollView, and read-only scroll proxies do not expose UIA_ScrollPatternId.
+        for key in ["btn", "fits", "ro_proxy", "ro_scrollview"] {
+            assert_eq!(
+                unsafe { provider_for(&context, key).GetPatternProvider(UIA_ScrollPatternId) },
+                Err(Error::empty()),
+                "{key} must not expose UIA_ScrollPatternId"
+            );
+        }
 
         // Vertical pane properties & actions.
         let pane_pat = scroll_pattern(&context, "pane");
@@ -3040,7 +3181,8 @@ mod scroll_tests {
         );
         unsafe { strip_pat.SetScrollPercent(100.0, UIA_ScrollPatternNoScroll) }.unwrap();
 
-        // Dual-axis board: single-axis SetScrollPercent preserves the untouched axis, dual Scroll dispatches both.
+        // Dual-axis board: back-to-back single-axis SetScrollPercent preserves the first axis
+        // even before the next tree update; dual Scroll dispatches both axes.
         let board_pat = scroll_pattern(&context, "board");
         assert_eq!(unsafe { board_pat.HorizontallyScrollable() }.unwrap(), BOOL::from(true));
         assert_eq!(unsafe { board_pat.VerticallyScrollable() }.unwrap(), BOOL::from(true));
@@ -3050,21 +3192,8 @@ mod scroll_tests {
         assert_eq!(unsafe { board_pat.VerticalViewSize() }.unwrap(), 20.0);
         unsafe { board_pat.Scroll(ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement) }.unwrap();
         unsafe { board_pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll) }.unwrap();
-        unsafe { board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 0.0) }.unwrap();
+        unsafe { board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }.unwrap();
         unsafe { board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, UIA_ScrollPatternNoScroll) }.unwrap();
-
-        // Non-overflowing ScrollView exposes pattern with *Scrollable = false.
-        let fits_pat = scroll_pattern(&context, "fits");
-        assert_eq!(unsafe { fits_pat.HorizontallyScrollable() }.unwrap(), BOOL::from(false));
-        assert_eq!(unsafe { fits_pat.VerticallyScrollable() }.unwrap(), BOOL::from(false));
-        assert_eq!(unsafe { fits_pat.HorizontalScrollPercent() }.unwrap(), UIA_ScrollPatternNoScroll);
-        assert_eq!(unsafe { fits_pat.VerticalScrollPercent() }.unwrap(), UIA_ScrollPatternNoScroll);
-        assert_eq!(unsafe { fits_pat.HorizontalViewSize() }.unwrap(), 100.0);
-        assert_eq!(unsafe { fits_pat.VerticalViewSize() }.unwrap(), 100.0);
-        assert_eq!(
-            unsafe { fits_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) },
-            Err(invalid_operation())
-        );
 
         // Disabled ScrollView rejects Scroll and SetScrollPercent with UIA_E_ELEMENTNOTENABLED.
         let disabled_pat = scroll_pattern(&context, "disabled");
@@ -3138,7 +3267,7 @@ mod scroll_tests {
                     action: Action::SetScrollOffset,
                     target_tree: TreeId::ROOT,
                     target_node: NodeId(3),
-                    data: Some(ActionData::SetScrollOffset(Point::new(50.0, 0.0))),
+                    data: Some(ActionData::SetScrollOffset(Point::new(100.0, 200.0))),
                 },
             ]
         );
@@ -3157,6 +3286,84 @@ mod scroll_tests {
     }
 
     #[test]
+    fn set_scroll_percent_partial_handler_leaves_noscroll_axis_untouched() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut board = Node::new(Role::ScrollView);
+        board.set_author_id("board");
+        board.set_bounds(Rect::new(0.0, 0.0, 200.0, 100.0));
+        board.set_scroll_x(50.0);
+        board.set_scroll_x_min(0.0);
+        board.set_scroll_x_max(200.0);
+        board.set_scroll_y(100.0);
+        board.set_scroll_y_min(0.0);
+        board.set_scroll_y_max(400.0);
+        board.add_action(Action::ScrollUp);
+        board.add_action(Action::ScrollDown);
+        board.add_action(Action::ScrollLeft);
+        board.add_action(Action::ScrollRight);
+        board.add_action(Action::SetScrollOffset);
+
+        let (ctx, actions, partials) =
+            make_context_with_partial(vec![(NodeId(0), root), (NodeId(1), board)]);
+        let pat = scroll_pattern(&ctx, "board");
+
+        unsafe { pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll) }.unwrap();
+        unsafe { pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }.unwrap();
+        unsafe { pat.SetScrollPercent(25.0, 75.0) }.unwrap();
+
+        assert_eq!(
+            *partials.lock().unwrap(),
+            vec![
+                PartialScrollOffset {
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    x: Some(100.0),
+                    y: None,
+                },
+                PartialScrollOffset {
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    x: None,
+                    y: Some(200.0),
+                },
+            ]
+        );
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![ActionRequest {
+                action: Action::SetScrollOffset,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(1),
+                data: Some(ActionData::SetScrollOffset(Point::new(50.0, 300.0))),
+            }]
+        );
+    }
+
+    #[test]
+    fn scroll_view_size_avoids_finite_overflow() {
+        assert_eq!(scroll_view_size(Some(1e308), 0.0, 1e308), 50.0);
+        assert!((scroll_view_size(Some(1e308), -1e308, 1e308) - (100.0 / 3.0)).abs() < 1e-12);
+        assert_eq!(scroll_view_size(Some(1e308), 0.0, 1.0), 100.0);
+        assert_eq!(scroll_view_size(None, 0.0, 100.0), 0.0);
+        assert_eq!(scroll_view_size(Some(0.0), 0.0, 100.0), 0.0);
+
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut huge = Node::new(Role::ScrollView);
+        huge.set_author_id("huge");
+        huge.set_bounds(Rect::new(0.0, 0.0, 1e308, 1e308));
+        huge.set_scroll_y(0.0);
+        huge.set_scroll_y_min(0.0);
+        huge.set_scroll_y_max(1e308);
+        huge.add_action(Action::ScrollDown);
+        let (ctx, _) = make_context(vec![(NodeId(0), root), (NodeId(1), huge)]);
+        let pat = scroll_pattern(&ctx, "huge");
+        assert_eq!(unsafe { pat.VerticalViewSize() }.unwrap(), 50.0);
+    }
+
+    #[test]
     fn scroll_offset_and_bounds_updates_enqueue_uia_property_changes() {
         let make_tree = |y: f64, y_max: f64, x: Option<(f64, f64)>| {
             let mut root = Node::new(Role::Window);
@@ -3167,6 +3374,11 @@ mod scroll_tests {
             pane.set_scroll_y(y);
             pane.set_scroll_y_min(0.0);
             pane.set_scroll_y_max(y_max);
+            pane.add_action(Action::ScrollUp);
+            pane.add_action(Action::ScrollDown);
+            pane.add_action(Action::ScrollLeft);
+            pane.add_action(Action::ScrollRight);
+            pane.add_action(Action::SetScrollOffset);
             if let Some((x_pos, x_max)) = x {
                 pane.set_scroll_x(x_pos);
                 pane.set_scroll_x_min(0.0);
@@ -3183,30 +3395,28 @@ mod scroll_tests {
             )
         };
 
-        // Transition: content grows from non-scrollable to dual-axis scrollable and scrolls.
-        let t0 = make_tree(0.0, 0.0, None);
-        let t1 = make_tree(200.0, 800.0, Some((100.0, 200.0)));
-        let (ctx, _) = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
-        let element: IRawElementProviderSimple = ctx
-            .get_or_create_platform_node(t1.state().root().children().next().unwrap().id())
-            .into_interface();
-
-        let old_node = t0.state().root().children().next().unwrap();
-        let new_node = t1.state().root().children().next().unwrap();
-        let mut old_buf = Vec::new();
-        let mut new_buf = Vec::new();
-        let mut old_wrap = NodeWrapper {
-            node: &old_node,
-            string_buffer: &mut old_buf,
-        };
-        let mut new_wrap = NodeWrapper {
-            node: &new_node,
-            string_buffer: &mut new_buf,
-        };
-        let mut queue = Vec::new();
-        new_wrap.enqueue_property_changes(&mut queue, &ctx, &element, &mut old_wrap);
-
-        let prop = |id: UIA_PROPERTY_ID| {
+        fn diff_trees(t0: &Tree, t1: &Tree) -> Vec<QueuedEvent> {
+            let (ctx, _) = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
+            let element: IRawElementProviderSimple = ctx
+                .get_or_create_platform_node(t1.state().root().children().next().unwrap().id())
+                .into_interface();
+            let old_node = t0.state().root().children().next().unwrap();
+            let new_node = t1.state().root().children().next().unwrap();
+            let mut old_buf = Vec::new();
+            let mut new_buf = Vec::new();
+            let mut old_wrap = NodeWrapper {
+                node: &old_node,
+                string_buffer: &mut old_buf,
+            };
+            let mut new_wrap = NodeWrapper {
+                node: &new_node,
+                string_buffer: &mut new_buf,
+            };
+            let mut queue = Vec::new();
+            new_wrap.enqueue_property_changes(&mut queue, &ctx, &element, &mut old_wrap);
+            queue
+        }
+        fn prop(queue: &[QueuedEvent], id: UIA_PROPERTY_ID) -> Option<(&VARIANT, &VARIANT)> {
             queue.iter().find_map(|ev| match ev {
                 QueuedEvent::PropertyChanged {
                     property_id,
@@ -3216,36 +3426,55 @@ mod scroll_tests {
                 } if *property_id == id => Some((old_value, new_value)),
                 _ => None,
             })
-        };
+        }
 
-        let (oy, ny) = prop(UIA_ScrollVerticalScrollPercentPropertyId)
+        // Transition 1: vertical-only grows to dual-axis scrollable and scrolls.
+        let t_vert = make_tree(0.0, 400.0, None);
+        let t_dual = make_tree(200.0, 800.0, Some((100.0, 200.0)));
+        let queue = diff_trees(&t_vert, &t_dual);
+
+        let (oy, ny) = prop(&queue, UIA_ScrollVerticalScrollPercentPropertyId)
             .expect("VerticalScrollPercent change event");
-        assert_eq!(variant_f64(oy), UIA_ScrollPatternNoScroll);
+        assert_eq!(variant_f64(oy), 0.0);
         assert_eq!(variant_f64(ny), 25.0);
 
-        let (ox, nx) = prop(UIA_ScrollHorizontalScrollPercentPropertyId)
+        let (ox, nx) = prop(&queue, UIA_ScrollHorizontalScrollPercentPropertyId)
             .expect("HorizontalScrollPercent change event");
         assert_eq!(variant_f64(ox), UIA_ScrollPatternNoScroll);
         assert_eq!(variant_f64(nx), 50.0);
 
-        let (ov, nv) = prop(UIA_ScrollVerticalViewSizePropertyId)
+        let (ov, nv) = prop(&queue, UIA_ScrollVerticalViewSizePropertyId)
             .expect("VerticalViewSize change event");
-        assert_eq!(variant_f64(ov), 100.0);
+        assert!((variant_f64(ov) - (200.0 / 600.0 * 100.0)).abs() < 1e-9);
         assert_eq!(variant_f64(nv), 20.0);
 
-        let (ohv, nhv) = prop(UIA_ScrollHorizontalViewSizePropertyId)
+        let (ohv, nhv) = prop(&queue, UIA_ScrollHorizontalViewSizePropertyId)
             .expect("HorizontalViewSize change event");
         assert_eq!(variant_f64(ohv), 100.0);
         assert_eq!(variant_f64(nhv), 50.0);
 
-        let (ovs, nvs) = prop(UIA_ScrollVerticallyScrollablePropertyId)
+        let (ohs, nhs) = prop(&queue, UIA_ScrollHorizontallyScrollablePropertyId)
+            .expect("HorizontallyScrollable change event");
+        assert!(!variant_bool(ohs));
+        assert!(variant_bool(nhs));
+
+        // Transition 2: horizontal-only grows to dual-axis scrollable.
+        let t_horiz = make_tree(0.0, 0.0, Some((0.0, 200.0)));
+        let queue = diff_trees(&t_horiz, &t_dual);
+
+        let (ovs, nvs) = prop(&queue, UIA_ScrollVerticallyScrollablePropertyId)
             .expect("VerticallyScrollable change event");
         assert!(!variant_bool(ovs));
         assert!(variant_bool(nvs));
 
-        let (ohs, nhs) = prop(UIA_ScrollHorizontallyScrollablePropertyId)
-            .expect("HorizontallyScrollable change event");
-        assert!(!variant_bool(ohs));
-        assert!(variant_bool(nhs));
+        let (oy, ny) = prop(&queue, UIA_ScrollVerticalScrollPercentPropertyId)
+            .expect("VerticalScrollPercent change event");
+        assert_eq!(variant_f64(oy), UIA_ScrollPatternNoScroll);
+        assert_eq!(variant_f64(ny), 25.0);
+
+        let (ov, nv) = prop(&queue, UIA_ScrollVerticalViewSizePropertyId)
+            .expect("VerticalViewSize change event");
+        assert_eq!(variant_f64(ov), 100.0);
+        assert_eq!(variant_f64(nv), 20.0);
     }
 }

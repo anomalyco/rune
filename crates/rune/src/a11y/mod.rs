@@ -259,9 +259,22 @@ impl Announcement {
     }
 }
 
+/// An action queued by an adapter handler, either a standard AccessKit [`ActionRequest`] or a
+/// per-axis scroll-offset update (`None` leaves that axis untouched at its live runtime offset).
+enum InboxAction {
+    Request(ActionRequest),
+    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
+    SetScrollOffset {
+        target_tree: accesskit::TreeId,
+        target_node: accesskit::NodeId,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
+}
+
 /// An action request queued by an adapter handler paired with its runtime staleness fence.
 struct QueuedAction {
-    request: ActionRequest,
+    action: InboxAction,
     fence: SemanticActionFence,
 }
 
@@ -302,7 +315,22 @@ impl Inbox {
 
     fn push_action(&mut self, request: ActionRequest) {
         let fence = SemanticActionFence::Generation(self.published_revision);
-        self.actions.push(QueuedAction { request, fence });
+        self.actions.push(QueuedAction { action: InboxAction::Request(request), fence });
+    }
+
+    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
+    fn push_partial_scroll_offset(
+        &mut self,
+        target_tree: accesskit::TreeId,
+        target_node: accesskit::NodeId,
+        x: Option<f64>,
+        y: Option<f64>,
+    ) {
+        let fence = SemanticActionFence::Generation(self.published_revision);
+        self.actions.push(QueuedAction {
+            action: InboxAction::SetScrollOffset { target_tree, target_node, x, y },
+            fence,
+        });
     }
 
     fn take_pending(&mut self) -> PendingInbox {
@@ -411,12 +439,28 @@ impl AccessibilityLink {
         self.shared.push(|i| i.push_action(request));
     }
 
+    /// Queues one per-axis scroll-offset update (`None` leaves that axis untouched at its live
+    /// runtime offset) tagged with the link's latest published [`SemanticRevision`] generation.
+    #[cfg(test)]
+    pub(crate) fn queue_partial_scroll_offset(
+        &self,
+        target_tree: accesskit::TreeId,
+        target_node: accesskit::NodeId,
+        x: Option<f64>,
+        y: Option<f64>,
+    ) {
+        self.shared.push(|i| i.push_partial_scroll_offset(target_tree, target_node, x, y));
+    }
+
     /// Queues one AccessKit action request tagged with an explicit [`SemanticRevision`] generation
     /// (simulates an in-flight adapter action captured at an earlier published revision).
     #[cfg(test)]
     pub(crate) fn queue_action_at_revision(&self, request: ActionRequest, revision: SemanticRevision) {
         self.shared.push(|i| {
-            i.actions.push(QueuedAction { request, fence: SemanticActionFence::Generation(revision) });
+            i.actions.push(QueuedAction {
+                action: InboxAction::Request(request),
+                fence: SemanticActionFence::Generation(revision),
+            });
         });
     }
 
@@ -503,15 +547,24 @@ impl AccessibilityLink {
         queued |= view_was_current && tree::view_changed(host.view());
         for item in &inbox.actions {
             let result = if host.a11y().is_some() {
-                actions::action_fenced(&mut host, &item.request, item.fence)
+                match &item.action {
+                    InboxAction::Request(req) => actions::action_fenced(&mut host, req, item.fence),
+                    InboxAction::SetScrollOffset { target_tree, target_node, x, y } => {
+                        actions::set_scroll_offset_fenced(&mut host, *target_tree, *target_node, *x, *y, item.fence)
+                    }
+                }
             } else {
                 Err(SemanticActionRejection::InactiveTree)
             };
             let ran = result.is_ok();
             if log() {
+                let (ak, target_node) = match &item.action {
+                    InboxAction::Request(req) => (req.action, req.target_node),
+                    InboxAction::SetScrollOffset { target_node, .. } => (accesskit::Action::SetScrollOffset, *target_node),
+                };
                 match result {
-                    Ok(()) => eprintln!("rune: a11y {name:?}: {:?} on {:?} queued", item.request.action, item.request.target_node),
-                    Err(reason) => eprintln!("rune: a11y {name:?}: {:?} on {:?} refused ({reason:?})", item.request.action, item.request.target_node),
+                    Ok(()) => eprintln!("rune: a11y {name:?}: {ak:?} on {target_node:?} queued"),
+                    Err(reason) => eprintln!("rune: a11y {name:?}: {ak:?} on {target_node:?} refused ({reason:?})"),
                 }
             }
             queued |= ran;

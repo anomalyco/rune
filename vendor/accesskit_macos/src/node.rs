@@ -422,10 +422,12 @@ fn scroll_page_actions() -> [(&'static NSString, Action); 4] {
 }
 
 fn axis_can_scroll(min: Option<f64>, max: Option<f64>) -> bool {
-    match (min, max) {
-        (Some(min), Some(max)) => min.is_finite() && max.is_finite() && max > min,
-        _ => true,
-    }
+    min.is_none_or(f64::is_finite)
+        && max.is_none_or(f64::is_finite)
+        && match (min, max) {
+            (Some(min), Some(max)) => max > min,
+            _ => true,
+        }
 }
 
 fn supports_scroll_page_action(node: &NodeRef, action: Action) -> bool {
@@ -3273,6 +3275,76 @@ mod tests {
                     data: page,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn scroll_page_actions_reject_single_non_finite_bound() {
+        assert!(!axis_can_scroll(Some(f64::NAN), None));
+        assert!(!axis_can_scroll(None, Some(f64::NAN)));
+        assert!(!axis_can_scroll(Some(f64::INFINITY), None));
+        assert!(!axis_can_scroll(None, Some(f64::NEG_INFINITY)));
+        assert!(!axis_can_scroll(Some(0.0), Some(f64::NAN)));
+        assert!(!axis_can_scroll(Some(f64::NAN), Some(100.0)));
+        assert!(!axis_can_scroll(Some(0.0), Some(0.0)));
+        assert!(!axis_can_scroll(Some(5.0), Some(4.0)));
+        assert!(axis_can_scroll(Some(0.0), None));
+        assert!(axis_can_scroll(None, Some(100.0)));
+        assert!(axis_can_scroll(None, None));
+        assert!(axis_can_scroll(Some(0.0), Some(100.0)));
+
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+
+        // Only scroll_y_min supplied as NaN (no max): must not expose or perform scroll actions.
+        let mut nan_y_min = Node::new(Role::ScrollView);
+        nan_y_min.set_scroll_y_min(f64::NAN);
+        nan_y_min.add_action(Action::ScrollUp);
+        nan_y_min.add_action(Action::ScrollDown);
+
+        // Only scroll_x_max supplied as +inf (no min): must not expose or perform scroll actions.
+        let mut inf_x_max = Node::new(Role::ScrollView);
+        inf_x_max.set_scroll_x_max(f64::INFINITY);
+        inf_x_max.add_action(Action::ScrollLeft);
+        inf_x_max.add_action(Action::ScrollRight);
+
+        // Single finite bound remains scrollable.
+        let mut finite_min_only = Node::new(Role::ScrollView);
+        finite_min_only.set_scroll_y_min(0.0);
+        finite_min_only.add_action(Action::ScrollDown);
+
+        let (ctx, actions) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), nan_y_min),
+                (NodeId(2), inf_x_max),
+                (NodeId(3), finite_min_only),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        });
+
+        let nan_el = platform_node(&ctx, NodeId(1));
+        assert!(ax_action_names(&nan_el).is_empty());
+        perform_ax_action(&nan_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+
+        let inf_el = platform_node(&ctx, NodeId(2));
+        assert!(ax_action_names(&inf_el).is_empty());
+        perform_ax_action(&inf_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
+
+        let ok_el = platform_node(&ctx, NodeId(3));
+        assert_eq!(ax_action_names(&ok_el), vec![SCROLL_DOWN_BY_PAGE_ACTION]);
+        perform_ax_action(&ok_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+
+        assert_eq!(
+            *actions.borrow(),
+            vec![ActionRequest {
+                action: Action::ScrollDown,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(3),
+                data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+            }]
         );
     }
 }
