@@ -2,10 +2,10 @@
 //! - WebGPU (`pipelines.js`): Pass 1 diverts `createRenderPipeline` to `createRenderPipelineAsync`
 //!   under `without_pipeline_cache` (so stand-in pipelines never enter `DevicePipelineCache`) and
 //!   drops the discovery scaffold immediately before awaiting. Pass 2 replays the exact
-//!   `GPUShaderModule`s, layouts, and async-compiled `GPURenderPipeline`s into
-//!   `DevicePipelineCache` via `Renderer::try_new` and drops the warmup scaffold immediately, so
-//!   the real renderer (and shared-device islands) hit `DevicePipelineCache` with zero duplicate
-//!   WGSL->MSL compilation on Safari/WebKit and zero duplicate throwaway renderer retention.
+//!   `GPUShaderModule`s, layouts, and async-compiled `GPURenderPipeline`s into `Renderer::try_new`
+//!   (populating `DevicePipelineCache` for shared-device islands / format switches) and returns
+//!   that populated `Renderer` directly into `ReadyGpu`, eliminating a 3rd `Renderer::try_new` and
+//!   avoiding duplicate glyph-atlas textures, GPU buffers, and WGSL->MSL compilation on Safari/WebKit.
 //! - WebGL2 (`KHR_parallel_shader_compile`): enables deferred linking on `wgpu_hal::gles::Device`,
 //!   constructs the real `Renderer` once (because `wgpu-hal::gles` keys `program_cache` on
 //!   monotonic `ShaderId`), turns deferred linking back off, polls `COMPLETION_STATUS_KHR` across
@@ -29,12 +29,6 @@ extern "C" {
     #[wasm_bindgen(js_name = endReplay)]
     fn end_replay(diverted: &JsValue);
 }
-
-/// Marker returned by [`warm`] once async pipelines have been installed into
-/// `DevicePipelineCache`. Holds no duplicate `Renderer` or JS pipeline array: the compiled
-/// `wgpu::RenderPipeline`s and `GPUShaderModule`s live in `DevicePipelineCache` until the
-/// `wgpu::Device` is dropped or lost.
-pub(super) struct Warmed;
 
 struct HookGuard<'a> {
     diverted: &'a JsValue,
@@ -67,11 +61,12 @@ pub(super) fn surface_render_format(
     Some(super::web_math::select_surface_formats(preferred, &caps.formats, backend, srgb_blend).render)
 }
 
-/// Compiles the renderer's WebGPU pipelines asynchronously for `format` and installs the exact
+/// Compiles the renderer's WebGPU pipelines asynchronously for `format`, installs the exact
 /// compiled `GPUShaderModule`s, layouts, and `wgpu::RenderPipeline`s into `DevicePipelineCache`,
-/// dropping the temporary warmup scaffold immediately. Returns `None` when async compilation is
+/// and returns the live Pass-2 [`Renderer`] directly for `ReadyGpu` so `gpu_side` reuses it
+/// without calling `Renderer::try_new` a 3rd time. Returns `None` when async compilation is
 /// unsupported or any async pipeline failed (leaving `DevicePipelineCache` untouched).
-pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Warmed> {
+pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Renderer> {
     let js: &JsValue = device.as_webgpu()?.as_ref();
     if !can_divert(js) { return None; }
     let diverted = divert(js);
@@ -91,8 +86,8 @@ pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> 
     let pipelines = wasm_bindgen_futures::JsFuture::from(settled).await.ok()?;
     // Pass 2 (replay): run `Renderer::try_new` with `DevicePipelineCache` enabled while
     // `begin_replay` hands back the exact `GPUShaderModule`s, layouts, and async-compiled
-    // `GPURenderPipeline`s from Pass 1, then drop the warmup scaffold immediately so only the
-    // cached immutable shaders/layouts/pipelines remain in `DevicePipelineCache`.
+    // `GPURenderPipeline`s from Pass 1. Return that live `Renderer` directly so `gpu_side` reuses
+    // it without allocating duplicate glyph-atlas textures and GPU buffers in a 3rd `try_new`.
     if !begin_replay(&diverted, &pipelines) {
         return None;
     }
@@ -109,9 +104,7 @@ pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> 
         }
         return None;
     }
-    let populated = populated.ok()?;
-    drop(populated);
-    Some(Warmed)
+    populated.ok()
 }
 
 /// Result of preparing a WebGL2 `Renderer` with `KHR_parallel_shader_compile`.

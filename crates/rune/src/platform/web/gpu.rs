@@ -7,8 +7,8 @@ pub(super) use super::draw::{CpuFallbackOutcome, Draw};
 pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done};
 use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, poll_until_done}};
 
-/// An acquired web GPU device and canvas surface, plus an optional prebuilt renderer whose
-/// deferred WebGL2 shader links have already completed and passed verification.
+/// An acquired web GPU device and canvas surface, plus an optional prebuilt renderer (a Pass-2
+/// async-warmed WebGPU renderer from `pipelines::warm` or a verified deferred-link WebGL2 one).
 pub(super) struct ReadyGpu {
     pub(super) gpu: Gpu,
     pub(super) surface: wgpu::Surface<'static>,

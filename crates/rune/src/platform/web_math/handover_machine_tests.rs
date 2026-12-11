@@ -103,7 +103,13 @@ fn webgpu_handover_submits_zero_gpu_frames_while_waiting_for_uber_and_breaker_ch
     assert_eq!(state, HandoverState::ReadyToFlip);
     assert!(!state.waiting_for_gpu());
 
-    // 11. Next rAF draws the up-to-date GPU flip frame and completes atomically on submit.
+    // 11. Next rAF syncs RendererKind::Gpu BEFORE stepping/encoding the visible GPU flip frame,
+    //     prechecks any newly emitted GPU layer features, draws the flip frame, and completes atomically.
+    assert_eq!(
+        effects(state.step(&mut seq, HandoverEvent::BeginStep { checking_gpu: false })),
+        vec![HandoverEffect::SyncGpuRenderer],
+    );
+    assert_eq!(state, HandoverState::ReadyToFlip);
     assert_eq!(
         effects(state.step(&mut seq, HandoverEvent::PrepareFrame { checking_gpu: false })),
         vec![HandoverEffect::PrecheckFeatures],
@@ -369,4 +375,52 @@ fn gl_sync_poll_stops_on_deadline_device_error_or_cancel() {
     assert!(poll.step(&mut seq, GlSyncPollEvent::Cancel).is_empty());
     assert_eq!(poll, GlSyncPoll::Done);
     assert!(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: t0 + Duration::from_millis(8) }).is_empty());
+}
+
+#[test]
+fn begin_step_syncs_gpu_renderer_only_on_ready_to_flip_and_defers_if_checking() {
+    let mut seq = Seq::default();
+    let t0 = crate::time::now();
+
+    // Non-ReadyToFlip states keep RendererKind::Cpu while the CPU canvas is visible.
+    for mut state in [
+        HandoverState::Building { built: false },
+        HandoverState::Building { built: true },
+        HandoverState::WaitingChecks,
+        HandoverState::WaitingDone { attempt: seq.next(), deadline: t0 + FINISH_LIMIT },
+        HandoverState::Done,
+        HandoverState::Failed,
+    ] {
+        let before = state;
+        assert_eq!(
+            effects(state.step(&mut seq, HandoverEvent::BeginStep { checking_gpu: false })),
+            vec![],
+        );
+        assert_eq!(state, before);
+    }
+
+    // ReadyToFlip with pending checks defers to WaitingChecks without syncing GPU renderer.
+    let mut checking = HandoverState::ReadyToFlip;
+    assert_eq!(
+        effects(checking.step(&mut seq, HandoverEvent::BeginStep { checking_gpu: true })),
+        vec![],
+    );
+    assert_eq!(checking, HandoverState::WaitingChecks);
+
+    // ReadyToFlip with clear checks emits SyncGpuRenderer before PrepareFrame/PrecheckFeatures;
+    // if GPU-only view introduces an unchecked layer feature, Prechecked defers cleanly.
+    let mut flip = HandoverState::ReadyToFlip;
+    assert_eq!(
+        effects(flip.step(&mut seq, HandoverEvent::BeginStep { checking_gpu: false })),
+        vec![HandoverEffect::SyncGpuRenderer],
+    );
+    assert_eq!(
+        effects(flip.step(&mut seq, HandoverEvent::PrepareFrame { checking_gpu: false })),
+        vec![HandoverEffect::PrecheckFeatures],
+    );
+    assert_eq!(
+        effects(flip.step(&mut seq, HandoverEvent::Prechecked { checking_gpu: true })),
+        vec![],
+    );
+    assert_eq!(flip, HandoverState::WaitingChecks);
 }

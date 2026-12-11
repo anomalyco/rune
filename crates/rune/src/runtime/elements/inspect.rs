@@ -406,7 +406,15 @@ impl RuntimeCore {
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn record_presented_damage_u32(&mut self, rects: &[[u32; 4]]) {
-        self.frame.last_damage.record_u32_bounds(rects, self.env.scale);
+        self.record_presented_damage_u32_at_scale(rects, self.env.scale);
+    }
+
+    /// Records CPU-painted damage rectangles whose pixel coordinates were rasterized at `scale`
+    /// (for example a `2.0x` boot-capped web `CpuCanvas` backing buffer on a `3.0x` display).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn record_presented_damage_u32_at_scale(&mut self, rects: &[[u32; 4]], scale: f32) {
+        self.frame.last_damage.record_u32_bounds(rects, scale);
     }
 
     #[inline]

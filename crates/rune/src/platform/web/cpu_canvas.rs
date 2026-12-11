@@ -12,7 +12,7 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 use super::web_math::cpu_canvas::{
     CPU_IMAGE_STRIP_MAX_ROWS, NeedsGpuLogMask, WebCpuNeedsGpuAction, classify_cpu_needs_gpu,
-    cpu_strip_height, dirty_rect_strip_slices,
+    cpu_backing_scale, cpu_strip_height, dirty_rect_strip_slices,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
@@ -43,6 +43,11 @@ pub(super) struct CpuCanvas {
     /// The frame painted last, `size.0 * 4` bytes a row, B, G, R, A.
     buffer: Vec<u8>,
     size: (u32, u32),
+    /// Effective device-pixel ratio used for the most recently painted `buffer`.
+    scale: f32,
+    /// Whether this canvas is a temporary `CpuReason::PendingGpu` boot surface whose backing
+    /// buffer caps high-DPR displays (`> 2.0x`) to `2.0x` while keeping CSS bounds at `100%`.
+    boot_cap: bool,
     /// Reusable bounded `w x min(h, 256)` `ImageData` strip in the page's own memory: an
     /// `ImageData` backed directly by WASM linear memory takes Chromium tens of milliseconds to
     /// put, whereas uploading dirty rectangles in `<= 256`-row horizontal slices through a
@@ -102,10 +107,38 @@ impl CpuCanvas {
             transparent,
             buffer: Vec::new(),
             size: (0, 0),
+            scale: 1.0,
+            boot_cap: false,
             image: None,
             last_degraded: false,
             logged_needs_gpu: NeedsGpuLogMask::default(),
         })
+    }
+
+    /// Configures whether this canvas starts with the temporary `PendingGpu` `2.0x` DPR cap.
+    pub(super) fn with_boot_cap(mut self, cap: bool) -> Self {
+        self.boot_cap = cap;
+        self
+    }
+
+    /// Updates whether the temporary `PendingGpu` `2.0x` DPR cap remains active.
+    pub(super) fn set_boot_cap(&mut self, cap: bool) {
+        self.boot_cap = cap;
+    }
+
+    /// Whether the temporary `PendingGpu` `2.0x` DPR cap is enabled on this canvas.
+    pub(super) fn boot_cap(&self) -> bool {
+        self.boot_cap
+    }
+
+    /// Physical pixel size of the most recently painted CPU framebuffer.
+    pub(super) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Effective device-pixel ratio of the most recently painted CPU framebuffer.
+    pub(super) fn scale(&self) -> f32 {
+        self.scale
     }
 
     /// Keeps the CPU canvas's CSS bounds aligned with `over` if its inline box changed outside
@@ -125,14 +158,33 @@ impl CpuCanvas {
         }
     }
 
-    /// Paints the runtime's last frame at `size` physical pixels and puts what changed on the
-    /// canvas. Degradable GPU-only features (`LayerBlur`, `TurnedLayer`, nested `BackdropBlur`,
-    /// `Effect`, `NativeSurface`, `LinearBlend`) paint live via `Scene::degraded(true)` instead
-    /// of freezing frames; non-degradable reasons (`SlugText`, `OutlineGlyph`, `UnknownKind`,
-    /// `Target`) log once, leave the last frame up, and return `Err(reason)`.
-    pub(super) fn paint(&mut self, rt: &mut RuntimeCore, size: (u32, u32), has_compositor: bool, sync_caches: bool) -> Result<Cost, NeedsGpu> {
+    /// Paints the runtime's last frame at `size` physical pixels (or capped to `2.0x` DPR while
+    /// `cap_boot_dpr` is active on a high-DPR display, keeping CSS dimensions at `100% x 100%`)
+    /// and puts what changed on the canvas. Degradable GPU-only features (`LayerBlur`,
+    /// `TurnedLayer`, nested `BackdropBlur`, `Effect`, `NativeSurface`, `LinearBlend`) paint live
+    /// via `Scene::degraded(true)` instead of freezing frames; non-degradable reasons (`SlugText`,
+    /// `OutlineGlyph`, `UnknownKind`, `Target`) log once, leave the last frame up, and return
+    /// `Err(reason)`.
+    pub(super) fn paint(
+        &mut self,
+        rt: &mut RuntimeCore,
+        size: (u32, u32),
+        cap_boot_dpr: bool,
+        has_compositor: bool,
+        sync_caches: bool,
+    ) -> Result<Cost, NeedsGpu> {
         debug_assert_eq!(rt.renderer_kind(), crate::RendererKind::Cpu);
-        let (w, h) = (size.0.max(1), size.1.max(1));
+        let native_scale = rt.env.scale;
+        let backing_scale = cpu_backing_scale(native_scale, cap_boot_dpr);
+        let scaled = if backing_scale < native_scale {
+            rt.paint_at_scale(backing_scale).ok()
+        } else {
+            None
+        };
+        let (w, h, effective_scale) = match &scaled {
+            Some(s) => (s.size.0.max(1), s.size.1.max(1), s.scale),
+            None => (size.0.max(1), size.1.max(1), native_scale),
+        };
         if self.size != (w, h) {
             self.sync_bounds();
             // A new size clears the canvas, and the buffer starts again: every tile paints.
@@ -148,23 +200,52 @@ impl CpuCanvas {
         } else if self.image.is_none() {
             self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h))).ok();
         }
+        self.scale = effective_scale;
         let start = crate::time::Instant::now();
         self.painter.fill_masks(&mut rt.text.atlas);
         let filled = crate::time::Instant::now();
-        let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
-            .srgb_blend(rt.srgb_blend())
-            .fade_stops(rt.fade_stops())
-            .backdrop_filters(rt.backdrop_filters())
+        let (instances, backdrop_filters, fade_stops, srgb_blend, lcd_off, effective_sync_caches) =
+            match &scaled {
+                Some(s) => (
+                    s.instances.as_slice(),
+                    s.backdrop_filters.as_slice(),
+                    s.fade_stops,
+                    s.srgb_blend,
+                    self.transparent || s.grayscale_text,
+                    false,
+                ),
+                None => (
+                    rt.instances.as_slice(),
+                    rt.backdrop_filters(),
+                    rt.fade_stops(),
+                    rt.srgb_blend(),
+                    self.transparent,
+                    sync_caches,
+                ),
+            };
+        let mut scene = Scene::new(instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
+            .srgb_blend(srgb_blend)
+            .fade_stops(fade_stops)
+            .backdrop_filters(backdrop_filters)
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(has_compositor)
             .font_smoothing(rt.font_smoothing());
-        if self.transparent {
+        if lcd_off {
             scene = scene.lcd(false);
         }
         let (painted, degraded) = match self.painter.paint(&scene, &mut Target::new(&mut self.buffer, w, h)) {
             Ok(painted) => (painted, false),
             Err(reason) => {
-                let cause_idx = scene.needs_gpu_cause().and_then(|(_, idx)| idx);
+                // `rt.paint.keep` indexes live `rt.instances` at native DPR; when painting a
+                // boot-capped `ScaledPaint`, resolve element attribution against a native `Scene`
+                // on this cold error path so indices always match `rt.paint.keep`.
+                let cause_idx = if scaled.is_some() {
+                    native_scene_for_attribution(rt, size, has_compositor, self.transparent)
+                        .needs_gpu_cause()
+                        .and_then(|(_, idx)| idx)
+                } else {
+                    scene.needs_gpu_cause().and_then(|(_, idx)| idx)
+                };
                 match classify_cpu_needs_gpu(reason) {
                     WebCpuNeedsGpuAction::PaintDegraded(why) => {
                         if self.logged_needs_gpu.note(why) {
@@ -189,9 +270,16 @@ impl CpuCanvas {
                             }
                             Err(non_degradable) => {
                                 self.last_degraded = false;
-                                let block_idx = degraded_scene
-                                    .blocking_needs_gpu_cause()
-                                    .and_then(|(_, idx)| idx);
+                                let block_idx = if scaled.is_some() {
+                                    native_scene_for_attribution(rt, size, has_compositor, self.transparent)
+                                        .degraded(true)
+                                        .blocking_needs_gpu_cause()
+                                        .and_then(|(_, idx)| idx)
+                                } else {
+                                    degraded_scene
+                                        .blocking_needs_gpu_cause()
+                                        .and_then(|(_, idx)| idx)
+                                };
                                 let element = rt.needs_gpu_element_label(non_degradable, block_idx);
                                 if self.logged_needs_gpu.note(non_degradable) {
                                     let detail = match element.as_deref() {
@@ -242,7 +330,7 @@ impl CpuCanvas {
                 }
             }
         };
-        if sync_caches {
+        if effective_sync_caches {
             self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
         }
         self.last_degraded = degraded;
@@ -295,7 +383,7 @@ impl CpuCanvas {
                 }
             }
         }
-        rt.record_presented_damage_u32(plan.present_rects);
+        rt.record_presented_damage_u32_at_scale(plan.present_rects, effective_scale);
         let end = crate::time::Instant::now();
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let cost = Cost {
@@ -368,6 +456,35 @@ impl CpuCanvas {
         self.canvas.set_height(0);
         self.canvas.remove();
     }
+}
+
+/// Builds a temporary `Scene` borrowing live `rt.instances` for cold-path `NeedsGpu` element
+/// attribution when `CpuCanvas::paint` painted a boot-capped `ScaledPaint`.
+#[cold]
+#[inline(never)]
+fn native_scene_for_attribution<'a>(
+    rt: &'a RuntimeCore,
+    size: (u32, u32),
+    has_compositor: bool,
+    transparent: bool,
+) -> Scene<'a> {
+    let mut scene = Scene::new(
+        &rt.instances,
+        &rt.text.atlas,
+        &rt.images,
+        (size.0.max(1), size.1.max(1)),
+        rt.clear_color(),
+    )
+    .srgb_blend(rt.srgb_blend())
+    .fade_stops(rt.fade_stops())
+    .backdrop_filters(rt.backdrop_filters())
+    .native_surfaces(!rt.surfaces.is_empty())
+    .compositor(has_compositor)
+    .font_smoothing(rt.font_smoothing());
+    if transparent {
+        scene = scene.lcd(false);
+    }
+    scene
 }
 
 /// Whether the page attached `globalThis.__runeCpuFrames` to collect per-frame CPU timings.

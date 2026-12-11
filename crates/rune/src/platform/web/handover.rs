@@ -247,7 +247,7 @@ impl Browser {
             let (pending, proxy, shared) = (self.pending.clone(), self.proxy.clone(), self.shared.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 let result = gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await;
-                deliver_gpu(result, canvas_now, srgb_blend, pending, None, proxy, shared, false).await;
+                deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, false).await;
             });
         }
         #[cfg(not(feature = "webgl"))]
@@ -279,14 +279,17 @@ impl Browser {
             let side = made.and_then(|ready| {
                 gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
             });
-            // The renderer is made: the pipelines compiled ahead for it can go.
-            self.warmed.borrow_mut().take();
             let mut reset_loss = false;
+            let mut upgrade_redraw = false;
             let is_gl = match side {
                 Err(why) => {
                     web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({why})").into());
                     crate::marks::mark("web.gpu.failed");
                     let stage = r.draw.on_pending_gpu_failed(restoring);
+                    if let Some(cpu) = r.draw.cpu_mut() {
+                        cpu.set_boot_cap(false);
+                        upgrade_redraw = web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size);
+                    }
                     fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }
@@ -331,10 +334,13 @@ impl Browser {
                     is_gl
                 }
             };
-            (is_gl, reset_loss)
+            (is_gl, reset_loss, upgrade_redraw)
         };
         if watch_webgl.1 {
             rune_core::diagnostic::reset_code(rune_core::diagnostic::DiagnosticCode::GpuDeviceLost);
+        }
+        if watch_webgl.2 && let Some(window) = &self.window {
+            window.request_redraw();
         }
         if let Some((stage, why, window_key)) = fallback {
             rune_core::diagnostic::emit(
@@ -459,7 +465,8 @@ impl Browser {
                     if let Some(window) = &self.window { window.request_redraw(); }
                 }
                 HandoverEffect::FailTimeout => self.fail_handover_timeout(),
-                HandoverEffect::PrecheckFeatures
+                HandoverEffect::SyncGpuRenderer
+                | HandoverEffect::PrecheckFeatures
                 | HandoverEffect::DrawGpuFrame
                 | HandoverEffect::DrawFlipFrame
                 | HandoverEffect::ArmFinishWait { .. }
@@ -490,6 +497,15 @@ impl Browser {
         if !matches!(outcome, CpuCanvasFallback::Switched) {
             return;
         }
+        let upgrade_redraw = self.running.borrow_mut().as_mut().is_some_and(|r| {
+            r.draw.cpu_mut().is_some_and(|cpu| {
+                cpu.set_boot_cap(false);
+                web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
+            })
+        });
+        if upgrade_redraw && let Some(window) = &self.window {
+            window.request_redraw();
+        }
         self.cancel_webgpu_recovery();
         let _ = self.notify_gpu_fallback(
             crate::GpuFallbackStage::HandoverTimeout,
@@ -517,11 +533,25 @@ impl Browser {
             .or_else(|| self.app.as_ref().map(|a| a.srgb_blend))
             .unwrap_or(true);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
-        let (pending, warmed, proxy, shared) = (self.pending.clone(), self.warmed.clone(), self.proxy.clone(), self.shared.clone());
+        let (pending, proxy, shared) = (self.pending.clone(), self.proxy.clone(), self.shared.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let result = gpu::gpu(canvas, features, &shared.quitting, reject_software).await;
-            deliver_gpu(result, canvas_now, srgb_blend, pending, Some(warmed), proxy, shared, true).await;
+            deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, true).await;
         });
+    }
+
+    /// Canvas is ready on a `CpuFirst` page: when WebGPU compiles pipelines asynchronously, kick
+    /// off the async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode.
+    pub(super) fn on_cpu_first_canvas_ready(&mut self) {
+        let effects = {
+            let (seq, startup) = &mut self.gpu_startup;
+            startup.step(seq, web_math::GpuStartupEvent::CanvasReady {
+                has_navigator_gpu: health::has_navigator_gpu(),
+                compiles_async: pipelines::browser_compiles_async(),
+                webgl_enabled: cfg!(feature = "webgl"),
+            })
+        };
+        self.run_gpu_startup_effects(effects);
     }
 
     /// First CPU frame presented on a `CpuFirst` page: arms the GPU startup state machine.
@@ -604,18 +634,20 @@ impl Browser {
         crate::marks::mark("web.gpu.asked");
         let features = self.requested_features();
         let canvas_now = self.running.borrow().as_ref().map(|r| (r.size, r.app.rt().srgb_blend()));
-        let srgb_blend = canvas_now.map_or(true, |(_, s)| s);
+        let srgb_blend = canvas_now
+            .map(|(_, s)| s)
+            .or_else(|| self.app.as_ref().map(|a| a.srgb_blend))
+            .unwrap_or(true);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
-        let (pending, warmed, webgpu_err, proxy, shared) = (
+        let (pending, webgpu_err, proxy, shared) = (
             self.pending.clone(),
-            self.warmed.clone(),
             self.webgpu_err.clone(),
             self.proxy.clone(),
             self.shared.clone(),
         );
         wasm_bindgen_futures::spawn_local(async move {
             match gpu::try_webgpu(&canvas, features, reject_software).await {
-                Ok(pair) => deliver_gpu(Ok(pair), canvas_now, srgb_blend, pending, Some(warmed), proxy, shared, true).await,
+                Ok(pair) => deliver_gpu(Ok(pair), canvas_now, srgb_blend, pending, proxy, shared, true).await,
                 Err(err) => {
                     if shared.quitting.load(Ordering::Acquire) { return; }
                     *webgpu_err.borrow_mut() = Some(err);
@@ -653,7 +685,7 @@ impl Browser {
                     Err(format!("WebGPU ({webgpu}) and WebGL2 ({gl_err}) unavailable"))
                 }
             };
-            deliver_gpu(result, canvas_now, srgb_blend, pending, None, proxy, shared, true).await;
+            deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, true).await;
         });
     }
 
@@ -673,7 +705,8 @@ impl Browser {
 }
 
 /// Finishes an async GPU acquisition:
-/// - WebGPU: warms pipelines via `createRenderPipelineAsync` when available.
+/// - WebGPU: warms pipelines via `createRenderPipelineAsync` when available and hands the live
+///   Pass-2 `Renderer` directly into `ReadyGpu` so `gpu_side` skips a 3rd `Renderer::try_new`.
 /// - WebGL2: when `KHR_parallel_shader_compile` is supported, builds and links the real `Renderer`
 ///   once across browser turns via `pipelines::warm_webgl2` and hands it straight into `gpu_side`;
 ///   otherwise yields a browser macrotask so synchronous `Renderer::try_new` runs in its own task.
@@ -682,7 +715,6 @@ async fn deliver_gpu(
     canvas_now: Option<((u32, u32), bool)>,
     srgb_blend: bool,
     pending: std::rc::Rc<std::cell::RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
-    warmed: Option<std::rc::Rc<std::cell::RefCell<Option<pipelines::Warmed>>>>,
     proxy: winit::event_loop::EventLoopProxy<Wake>,
     shared: std::sync::Arc<crate::app::SharedCore>,
     mark_answered: bool,
@@ -737,20 +769,21 @@ async fn deliver_gpu(
                 }
             } else {
                 let srgb = canvas_now.map_or(srgb_blend, |(_, s)| s);
-                if let Some(warmed_slot) = &warmed
-                    && let Some(format) = pipelines::surface_render_format(&gpu, &surface, srgb)
-                    && let Some(w) = pipelines::warm(&gpu.device, format).await
-                {
-                    crate::marks::mark("web.gpu.warmed");
-                    *warmed_slot.borrow_mut() = Some(w);
-                }
-                Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
+                let renderer = if let Some(format) = pipelines::surface_render_format(&gpu, &surface, srgb) {
+                    let warmed = pipelines::warm(&gpu.device, format).await;
+                    if warmed.is_some() {
+                        crate::marks::mark("web.gpu.warmed");
+                    }
+                    warmed
+                } else {
+                    None
+                };
+                Ok(gpu::ReadyGpu { gpu, surface, renderer })
             }
         }
     };
     // A loop that has closed was quit while the GPU started.
     if shared.quitting.load(Ordering::Acquire) || proxy.send_event(Wake::Ready).is_err() {
-        if let Some(warmed_slot) = warmed { warmed_slot.borrow_mut().take(); }
         if let Ok(ready_gpu) = ready {
             drop(ready_gpu.renderer);
             ready_gpu.gpu.device.destroy();

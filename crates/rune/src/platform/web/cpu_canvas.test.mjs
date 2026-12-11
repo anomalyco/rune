@@ -374,3 +374,45 @@ test('putCpuRect uploads full and partial non-zero dirty rects in <= 256-row str
         }
     }
 });
+
+test('putCpuRect uploads a 2x-capped 3x-phone boot buffer (880 x 1912) in 8 bounded 256-row strips', () => {
+    // 440 x 956 CSS pt capped at 2.0x DPR -> 880 x 1912 px (7 * 256 + 120 = 1912).
+    const w = 880;
+    const h = 1912;
+    const stripH = 256;
+    const bgra = new Uint8Array(w * h * 4);
+    // Tag first pixel of the first and last rows to verify end-to-end swizzle alignment.
+    bgra[0] = 11; bgra[1] = 22; bgra[2] = 33; bgra[3] = 255;
+    const lastRow = (h - 1) * w * 4;
+    bgra[lastRow] = 44; bgra[lastRow + 1] = 55; bgra[lastRow + 2] = 66; bgra[lastRow + 3] = 255;
+
+    const strip = makeImageData(w, stripH, 0);
+    const ctx = makeCtx();
+    putCpuRect(ctx, strip, bgra, w, 0, 0, w, h, false, false);
+
+    assert.equal(ctx.calls.length, 8);
+    assert.deepEqual(ctx.calls[0], {
+        imageData: strip,
+        dx: 0,
+        dy: 0,
+        dirtyX: 0,
+        dirtyY: 0,
+        dirtyW: w,
+        dirtyH: 256,
+    });
+    assert.deepEqual(ctx.calls[7], {
+        imageData: strip,
+        dx: 0,
+        dy: 7 * 256,
+        dirtyX: 0,
+        dirtyY: 0,
+        dirtyW: w,
+        dirtyH: 120,
+    });
+    // The final strip holds row 1911 at strip row 119.
+    const lastInStrip = 119 * w * 4;
+    assert.deepEqual(
+        [strip.data[lastInStrip], strip.data[lastInStrip + 1], strip.data[lastInStrip + 2], strip.data[lastInStrip + 3]],
+        [66, 55, 44, 255],
+    );
+});
