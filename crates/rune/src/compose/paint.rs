@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::Frame;
+use crate::frame::stage::{FrameStage, StageGuard};
 use crate::render::pose::{PoseArmInput, StagedPoseOp};
 use crate::render::{Instance, Renderer};
 use crate::runtime::RuntimeCore;
@@ -26,20 +27,23 @@ pub(crate) fn draw_default_ui(
     if try_consume_staged_pose_ui(renderer, device, queue, encoder, target, rt, size, clear) {
         return;
     }
-    renderer.set_fade_stops(rt.fade_stops());
-    crate::frame::host_step::sync_effect_slices(renderer, rt);
-    let (clock_before, outlines_before, caches_before) = (
-        rt.text.atlas.clock(),
-        rt.text.atlas.outlines.generation(),
-        rt.text.atlas.resident_caches.len(),
-    );
-    let paint = rt.paint_buffers_mut();
-    renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
-    if rt.text.atlas.clock() != clock_before
-        || rt.text.atlas.outlines.generation() != outlines_before
-        || rt.text.atlas.resident_caches.len() < caches_before
     {
-        rt.invalidate();
+        let _upload = StageGuard::enter(FrameStage::Upload);
+        renderer.set_fade_stops(rt.fade_stops());
+        crate::frame::host_step::sync_effect_slices(renderer, rt);
+        let (clock_before, outlines_before, caches_before) = (
+            rt.text.atlas.clock(),
+            rt.text.atlas.outlines.generation(),
+            rt.text.atlas.resident_caches.len(),
+        );
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
+        if rt.text.atlas.clock() != clock_before
+            || rt.text.atlas.outlines.generation() != outlines_before
+            || rt.text.atlas.resident_caches.len() < caches_before
+        {
+            rt.invalidate();
+        }
     }
     renderer.draw(encoder, target, clear);
 }
@@ -155,6 +159,7 @@ impl<S: 'static> Frame<'_, S> {
     /// directly so only `f.rt` is borrowed.
     #[inline]
     pub fn prepare_ui(&mut self) {
+        let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         let (clock_before, outlines_before) = (
             self.rt.core().text.atlas.clock(),
@@ -181,6 +186,7 @@ impl<S: 'static> Frame<'_, S> {
     /// [`Runtime::paint_buffers_mut`](crate::Runtime::paint_buffers_mut).
     #[inline]
     pub fn prepare_ui_lists(&mut self, lists: &[&[Instance]]) -> Vec<std::ops::Range<u32>> {
+        let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         let (clock_before, outlines_before) = (
             self.rt.core().text.atlas.clock(),
@@ -212,5 +218,92 @@ impl<S: 'static> Frame<'_, S> {
             self.size,
             clear,
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::frame::stage::{FrameStage, StageBoundary, StageGuard, new_host_observability};
+    use crate::render::{Gpu, OFFSCREEN_FORMAT};
+    use crate::{App, AppSpec, Env, Runtime, el, text};
+
+    #[test]
+    fn draw_default_ui_brackets_prepare_ui_under_upload_stage() {
+        let Some(gpu) = Gpu::test_headless_or_noop() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("paint-upload-stage-test"),
+            size: wgpu::Extent3d { width: 64, height: 32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut rt = Runtime::new(
+            (),
+            |_, _| el().child(text("upload stage")),
+            (64.0, 32.0),
+            Env::default(),
+        );
+        rt.frame(0.0);
+
+        let events = Rc::new(RefCell::new(Vec::<(FrameStage, StageBoundary)>::new()));
+        let sink = events.clone();
+        let mut app = App::new(AppSpec::new("paint-stage", (64.0, 32.0), || (), |_, _| el()))
+            .on_frame_stage(move |e| sink.borrow_mut().push((e.stage(), e.boundary())));
+        let obs = new_host_observability(app.observability.take(), Some("main"));
+
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let _scope = obs.scope_stages(Some(1));
+            let _redraw = StageGuard::enter(FrameStage::Redraw);
+            let _encode = StageGuard::enter(FrameStage::Encode);
+            draw_default_ui(
+                &mut renderer,
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &view,
+                rt.core_mut(),
+                (64, 32),
+                [0.0; 4],
+            );
+        }
+        renderer.submit(&gpu.queue, encoder);
+
+        let recorded = events.borrow();
+        let mut stack = Vec::new();
+        let mut upload_inside_encode = 0usize;
+        for &(stage, boundary) in recorded.iter() {
+            match boundary {
+                StageBoundary::Begin => {
+                    if stage == FrameStage::Upload && stack.last() == Some(&FrameStage::Encode) {
+                        upload_inside_encode += 1;
+                    }
+                    if stage == FrameStage::GlyphAtlas {
+                        assert_eq!(
+                            stack.last(),
+                            Some(&FrameStage::Upload),
+                            "GlyphAtlas inside prepare_ui must nest under Upload, not Encode: {recorded:?}",
+                        );
+                    }
+                    stack.push(stage);
+                }
+                StageBoundary::End => {
+                    assert_eq!(stack.pop(), Some(stage), "unbalanced stage close: {recorded:?}");
+                }
+            }
+        }
+        assert!(stack.is_empty(), "unclosed stages: {stack:?}");
+        assert_eq!(upload_inside_encode, 1, "draw_default_ui must bracket prepare_ui in Upload: {recorded:?}");
     }
 }

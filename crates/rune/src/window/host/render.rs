@@ -28,6 +28,7 @@ pub(super) struct PreparedWindowFrame {
     pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
     pub(super) encoded_present_frame_id: Option<crate::present::FrameId>,
     pub(super) pose_only: bool,
+    pub(super) ui_prepared: bool,
 }
 
 /// Optional `frame-profile` timestamps and diagnostics carried across one window frame.
@@ -231,13 +232,8 @@ impl FrameProfile {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_window_render(
-    host: &mut Host,
-    drawable: wgpu::SurfaceTexture,
-    corners: f32,
-    looped: Option<&Vec<u32>>,
-    pose_plan: Option<crate::present::PosePlan>,
-    profile: &mut FrameProfile,
-    info: &mut StepInfo,
+    host: &mut Host, drawable: wgpu::SurfaceTexture, corners: f32, looped: Option<&Vec<u32>>,
+    pose_plan: Option<crate::present::PosePlan>, profile: &mut FrameProfile, info: &mut StepInfo,
 ) -> RenderPrep<PreparedWindowFrame> {
     let _upload = StageGuard::enter(FrameStage::Upload);
     let (size, has_alpha) = match host.win.as_ref() {
@@ -266,7 +262,7 @@ pub(super) fn prepare_window_render(
         return RenderPrep::Ready(PreparedWindowFrame {
             frame: drawable, view, encoder, target_format, size, part: None,
             whole_why: Some("retained pose"), present_rect: None, capture: None,
-            encoded_present_frame_id, pose_only: true,
+            encoded_present_frame_id, pose_only: true, ui_prepared: false,
         });
     }
     // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
@@ -296,7 +292,6 @@ pub(super) fn prepare_window_render(
         // The paint the instances come from, and on a loop-only frame the only ones it changed.
         renderer.next_instances_with_prefix(rt.paint_count(), looped.cloned(), rt.upload_prefix_proof(looped.is_some()), &rt.instances);
     }
-    profile.mark_uploaded();
     let encoder = create_frame_encoder(gpu);
     // Check retained pose arming BEFORE damage planning so an arming frame neither wastes
     // partial-damage work nor leaves stale armed damage rects behind on the renderer.
@@ -354,9 +349,25 @@ pub(super) fn prepare_window_render(
             }
         }
     };
+    // Run default-UI `prepare_ui` inside `FrameStage::Upload` so shadow diffing, compact glyph
+    // repacking, and staging writes are not misattributed to `FrameStage::Encode`.
+    let ui_prepared = if !host.app.has_compositor() && !pose_arming && !host.poll_gpu_loss()
+        && let Some((gpu, renderer)) = host.gpu.as_mut()
+    {
+        let rt = host.app.rt_mut();
+        renderer.set_fade_stops(rt.fade_stops());
+        let before = (rt.text.atlas.clock(), rt.text.atlas.outlines.generation(), rt.text.atlas.resident_caches.len());
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
+        if rt.text.atlas.clock() != before.0 || rt.text.atlas.outlines.generation() != before.1 || rt.text.atlas.resident_caches.len() < before.2 {
+            rt.invalidate();
+        }
+        true
+    } else { false };
+    profile.mark_uploaded();
     RenderPrep::Ready(PreparedWindowFrame {
         frame: drawable, view, encoder, target_format, size, part, whole_why,
-        present_rect: None, capture: None, encoded_present_frame_id, pose_only: false,
+        present_rect: None, capture: None, encoded_present_frame_id, pose_only: false, ui_prepared,
     })
 }
 
@@ -368,11 +379,7 @@ pub(in crate::window) struct RenderFrameOutcome {
 }
 
 pub(super) fn render_window_frame(
-    host: &mut Host,
-    prepared: &mut PreparedWindowFrame,
-    corners: f32,
-    profile: &mut FrameProfile,
-    info: &StepInfo,
+    host: &mut Host, prepared: &mut PreparedWindowFrame, corners: f32, profile: &mut FrameProfile, info: &StepInfo,
 ) -> RenderFrameOutcome {
     let _encode = StageGuard::enter(FrameStage::Encode);
     if host.poll_gpu_loss() { return RenderFrameOutcome { comp_animating: false, gpu_failed: true }; }
@@ -382,16 +389,12 @@ pub(super) fn render_window_frame(
     let target = l.alpha.as_ref().map_or(&prepared.view, |a| &a.view);
     let comp_animating = if host.app.has_compositor() {
         host.app.render_compositor(CompositorFrame {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            encoder: &mut prepared.encoder,
-            target,
-            format: prepared.target_format,
-            size: prepared.size,
-            dt: info.dt,
-            update_ms: info.update_ms,
-            ui: &mut *renderer,
+            device: &gpu.device, queue: &gpu.queue, encoder: &mut prepared.encoder, target,
+            format: prepared.target_format, size: prepared.size, dt: info.dt, update_ms: info.update_ms, ui: &mut *renderer,
         })
+    } else if prepared.ui_prepared {
+        renderer.draw(&mut prepared.encoder, target, host.app.rt().clear_color());
+        false
     } else {
         let rt = host.app.rt_mut();
         let clear = rt.clear_color();

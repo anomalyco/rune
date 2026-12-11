@@ -24,6 +24,12 @@ impl ReturnedQueue {
         atomics.normal_burst_gen.fetch_add(1, Ordering::Release);
     }
 
+    pub(crate) fn invalidate_normal_above_idle(&self, atomics: &StagingAtomics) {
+        let _q = self.lock();
+        atomics.normal_burst_gen.fetch_add(1, Ordering::Release);
+        atomics.normal_active_gen.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn invalidate_oversized(&self, atomics: &StagingAtomics) {
         let _q = self.lock();
         atomics.oversized_gen.fetch_add(1, Ordering::Release);
@@ -138,9 +144,9 @@ impl Staging {
         self.with_locked(|s, atomics, returned, retired| {
             if matches!(
                 ring::step(&mut s.normal, ring::Event::TrimAll),
-                Some(ring::Effect::InvalidateBurstReturns)
+                Some(ring::Effect::InvalidateAboveIdle)
             ) {
-                returned.invalidate_normal_burst(atomics);
+                returned.invalidate_normal_above_idle(atomics);
             }
             s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
             retired.extend(returned.take(atomics));
@@ -149,17 +155,17 @@ impl Staging {
     }
 
     /// Frees retained oversized (> `KEEP_CHUNK_MAX`) chunks, resets the oversized pool, transitions
-    /// the normal ring to `SmallActive`, invalidates in-flight burst (> `SMALL_ACTIVE_CHUNK_MAX`)
+    /// the normal ring to `SmallActive`, invalidates in-flight `> IDLE_KEEP_BYTES` (256 KiB–2 MiB)
     /// returns so they drop on completion, and trims idle normal chunks down to
     /// `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total), keeping one small chunk
-    /// warm so the next typical frame allocates nothing while releasing larger burst chunks.
+    /// warm so the next typical frame allocates nothing while releasing larger chunks.
     pub fn trim_oversized(&self) {
         self.with_locked(|s, atomics, returned, retired| {
             if matches!(
                 ring::step(&mut s.normal, ring::Event::SoftTrim),
-                Some(ring::Effect::InvalidateBurstReturns)
+                Some(ring::Effect::InvalidateAboveIdle)
             ) {
-                returned.invalidate_normal_burst(atomics);
+                returned.invalidate_normal_above_idle(atomics);
             }
             s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
             for mut chunk in returned.take(atomics) {

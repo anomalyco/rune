@@ -118,6 +118,7 @@ pub(crate) struct StagingAtomics {
     busy: AtomicBool,
     oversized_active: AtomicBool,
     oversized_in_flight: AtomicUsize,
+    normal_active_gen: AtomicU64,
     normal_burst_gen: AtomicU64,
     oversized_gen: AtomicU64,
     counters: InFlightCounters,
@@ -239,11 +240,12 @@ struct Inner {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum KeepGen { NormalBurst(u64), Oversized(u64) }
+pub(crate) enum KeepGen { NormalActive(u64), NormalBurst(u64), Oversized(u64) }
 
 impl KeepGen {
     fn is_live(self, atomics: &StagingAtomics) -> bool {
         match self {
+            Self::NormalActive(g) => atomics.normal_active_gen.load(Ordering::Acquire) == g,
             Self::NormalBurst(g) => atomics.normal_burst_gen.load(Ordering::Acquire) == g,
             Self::Oversized(g) => atomics.oversized_gen.load(Ordering::Acquire) == g,
         }
@@ -706,6 +708,8 @@ impl Inner {
                 Some(KeepGen::Oversized(atomics.oversized_gen.load(Ordering::Acquire)))
             } else if size > ring::SMALL_ACTIVE_CHUNK_MAX {
                 Some(KeepGen::NormalBurst(atomics.normal_burst_gen.load(Ordering::Acquire)))
+            } else if size > IDLE_KEEP_BYTES {
+                Some(KeepGen::NormalActive(atomics.normal_active_gen.load(Ordering::Acquire)))
             } else {
                 None
             };
