@@ -542,7 +542,9 @@ impl<S: 'static> TypedPage<S> {
 
     pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
         if let Some(rt) = &mut self.rt {
-            rt.notify_clock_change(kind);
+            rt.with_driver(&mut |core, app| {
+                core.notify_clock_change_with_driver(app, kind);
+            });
         }
     }
 

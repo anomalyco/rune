@@ -22,25 +22,26 @@ fn tx_wall_clock_deadline_fires_on_time_without_leaking() {
     let target = base + Duration::from_secs(60);
 
     struct State {
+        target: SystemTime,
         armed: bool,
         fires: u32,
         seen_wall: Option<SystemTime>,
     }
 
     let mut rt = Runtime::new(
-        State { armed: false, fires: 0, seen_wall: None },
+        State { target, armed: false, fires: 0, seen_wall: None },
         |_, _| el(),
         (100.0, 40.0),
         Env::default(),
     );
     rt.set_wall_time(base);
-    rt.poll(|s, _clock, tx| {
+    rt.poll = Some(|s, _clock, tx| {
         if !s.armed {
             s.armed = true;
-            tx.wake_at_wall_time(target);
+            tx.wake_at_wall_time(s.target);
             return false;
         }
-        if tx.wall_time() >= target {
+        if tx.wall_time() >= s.target {
             s.fires += 1;
             s.seen_wall = Some(tx.wall_time());
             return true;
@@ -71,13 +72,14 @@ fn tx_wall_clock_deadline_reevaluates_immediately_on_clock_jump_without_stale_ti
     let target = base + Duration::from_secs(60);
 
     struct State {
+        target: SystemTime,
         armed: bool,
         fires: u32,
         changes: Vec<ClockChangeKind>,
     }
 
     let mut rt = Runtime::new(
-        State { armed: false, fires: 0, changes: Vec::new() },
+        State { target, armed: false, fires: 0, changes: Vec::new() },
         |_, _| el(),
         (100.0, 40.0),
         Env::default(),
@@ -86,13 +88,13 @@ fn tx_wall_clock_deadline_reevaluates_immediately_on_clock_jump_without_stale_ti
     rt.on_clock_change(|s, kind, _tx| {
         s.changes.push(kind);
     });
-    rt.poll(|s, _clock, tx| {
+    rt.poll = Some(|s, _clock, tx| {
         if !s.armed {
             s.armed = true;
-            tx.wake_at_wall_time(target);
+            tx.wake_at_wall_time(s.target);
             return false;
         }
-        if tx.wall_time() >= target {
+        if tx.wall_time() >= s.target {
             s.fires += 1;
             return true;
         }
@@ -129,24 +131,25 @@ fn tx_wall_clock_deadline_steps_back_without_firing_early() {
     let target = base + Duration::from_secs(60);
 
     struct State {
+        target: SystemTime,
         armed: bool,
         fires: u32,
     }
 
     let mut rt = Runtime::new(
-        State { armed: false, fires: 0 },
+        State { target, armed: false, fires: 0 },
         |_, _| el(),
         (100.0, 40.0),
         Env::default(),
     );
     rt.set_wall_time(base);
-    rt.poll(|s, _clock, tx| {
+    rt.poll = Some(|s, _clock, tx| {
         if !s.armed {
             s.armed = true;
-            tx.wake_at_wall_time(target);
+            tx.wake_at_wall_time(s.target);
             return false;
         }
-        if tx.wall_time() >= target {
+        if tx.wall_time() >= s.target {
             s.fires += 1;
             return true;
         }
@@ -214,6 +217,8 @@ fn cx_wake_at_wall_time_rebuilds_view_and_memo_on_boundary_and_clears_on_unmount
     struct State {
         show_clock: bool,
         unrelated: u32,
+        minute1: SystemTime,
+        minute2: SystemTime,
         memo_builds: Rc<Cell<u32>>,
         seen_wall: Rc<Cell<i64>>,
     }
@@ -221,24 +226,26 @@ fn cx_wake_at_wall_time_rebuilds_view_and_memo_on_boundary_and_clears_on_unmount
     let memo_builds = Rc::new(Cell::new(0));
     let seen_wall = Rc::new(Cell::new(0));
 
-    let view = |s: &State, cx: &mut Cx<State>| {
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
         if !s.show_clock {
             return text(format!("off:{}", s.unrelated));
         }
-        memo(("wall-clock", 0u8), || {
+        memo("wall-clock", 0u8, || {
             s.memo_builds.set(s.memo_builds.get() + 1);
             let now = cx.wall_time();
             s.seen_wall.set(cx.unix_ms());
-            let next = if now < minute1 { minute1 } else { minute2 };
+            let next = if now < s.minute1 { s.minute1 } else { s.minute2 };
             cx.wake_at_wall_time(next);
             text(format!("now:{}", cx.unix_ms()))
         })
-    };
+    }
 
     let mut rt = Runtime::new(
         State {
             show_clock: true,
             unrelated: 0,
+            minute1,
+            minute2,
             memo_builds: Rc::clone(&memo_builds),
             seen_wall: Rc::clone(&seen_wall),
         },
@@ -274,20 +281,18 @@ fn cx_wake_at_wall_time_rebuilds_view_and_memo_on_boundary_and_clears_on_unmount
 
 #[test]
 fn notify_clock_change_bumps_generation_invalidates_memos_and_invokes_app_hook() {
+    #[derive(Default)]
     struct State {
         changes: Vec<ClockChangeKind>,
-        seen_gens: Rc<std::cell::RefCell<Vec<u64>>>,
+        seen_gens: std::cell::RefCell<Vec<u64>>,
     }
-
-    let seen_gens = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let gens_init = Rc::clone(&seen_gens);
 
     let spec = AppSpec::new(
         "clock-gen",
         (200.0, 80.0),
-        move || State { changes: Vec::new(), seen_gens: Rc::clone(&gens_init) },
+        State::default,
         |s: &State, cx: &mut Cx<State>| {
-            memo("clock-gen-memo", || {
+            memo("clock-gen-memo", 0u8, || {
                 let g = cx.clock_generation();
                 s.seen_gens.borrow_mut().push(g);
                 text(format!("gen:{g}"))
@@ -300,7 +305,7 @@ fn notify_clock_change_bumps_generation_invalidates_memos_and_invokes_app_hook()
 
     rt.frame(0.0);
     assert_eq!(rt.clock_generation(), 0);
-    assert_eq!(*seen_gens.borrow(), vec![0]);
+    assert_eq!(*rt.state.seen_gens.borrow(), [0]);
 
     for (idx, kind) in [
         ClockChangeKind::TimeZoneChanged,
@@ -318,11 +323,11 @@ fn notify_clock_change_bumps_generation_invalidates_memos_and_invokes_app_hook()
 
     assert_eq!(
         rt.state.changes,
-        vec![
+        [
             ClockChangeKind::TimeZoneChanged,
             ClockChangeKind::SignificantTimeChange,
             ClockChangeKind::SystemClockAdjusted,
         ],
     );
-    assert_eq!(*seen_gens.borrow(), vec![0, 1, 2, 3]);
+    assert_eq!(*rt.state.seen_gens.borrow(), [0, 1, 2, 3]);
 }
