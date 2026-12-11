@@ -24,7 +24,7 @@ pub(super) struct Shelf {
     pub(super) full: bool,
     pub(super) evicted: bool,
     pub(super) age: u64,
-    pub(crate) live_texels: u32,
+    pub(super) live_texels: u32,
 }
 
 impl Shelf {
@@ -80,7 +80,7 @@ impl Atlas {
         if page == 0 { &self.shelf } else { &self.pages[page - 1].shelf }
     }
 
-    pub(crate) fn shelf_mut(&mut self, page: usize) -> &mut Shelf {
+    pub(super) fn shelf_mut(&mut self, page: usize) -> &mut Shelf {
         if page == 0 { &mut self.shelf } else { &mut self.pages[page - 1].shelf }
     }
 

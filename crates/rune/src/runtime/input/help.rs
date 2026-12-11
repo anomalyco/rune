@@ -302,6 +302,7 @@ impl RuntimeCore {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn clear_help_hits(&mut self) {
         self.hit.clear_help_hits();

@@ -257,6 +257,7 @@ impl NodeColdSlot {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.as_deref().is_none_or(|e| e.cold.is_empty())

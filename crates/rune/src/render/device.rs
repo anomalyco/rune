@@ -135,13 +135,13 @@ impl Gpu {
 
     /// A device for a surface not made yet (`prewarm_gpu`, `warm_gpu`, `embed::LayerHost`):
     /// on the adapter a surface would get, with the surface uncaptured-error policy installed.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", target_os = "android", test)))]
     pub(crate) fn try_for_display(instance: wgpu::Instance, wanted: wgpu::Features) -> Result<Gpu, String> {
         Self::try_for_display_with_requirement(instance, wanted, false)
             .map_err(DisplayDeviceError::into_message)
     }
 
-    /// Like [`Self::try_for_display`], rejecting software adapters with
+    /// Like `Self::try_for_display`, rejecting software adapters with
     /// [`DisplayDeviceError::NoHardwareAdapter`] before `request_device` when `hardware_only` is
     /// true (while still honoring pinned `WGPU_ADAPTER_NAME` overrides).
     #[cfg(not(target_arch = "wasm32"))]

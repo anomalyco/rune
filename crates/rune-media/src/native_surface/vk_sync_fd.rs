@@ -6,7 +6,7 @@
 use crate::native_surface::dmabuf_barrier::{AccessMask, BarrierSpec, ImageLayout, PipelineStage};
 use crate::native_surface::fence::{WaitStep, poll_sync_fd};
 use ash::vk;
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use wgpu::hal::api::Vulkan;
 
 fn vk_layout(layout: ImageLayout) -> vk::ImageLayout {
@@ -169,8 +169,7 @@ pub(crate) fn import_sync_file_semaphore(
     match unsafe { ext.import_semaphore_fd(&info) } {
         Ok(()) => {
             // Vulkan now owns `raw_fd`; release `OwnedFd` without closing it.
-            let transferred = fd.into_raw_fd();
-            drop(transferred);
+            std::mem::forget(fd);
             Ok(semaphore)
         }
         Err(e) => {
