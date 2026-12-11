@@ -41,6 +41,8 @@ jobs:
         run: |
           cargo check -p rune-perf-monitor --features ui --all-targets
           cargo check -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
+      - name: Check rune-highlights on wasm32-unknown-unknown
+        run: cargo check --locked -p rune-highlights --target wasm32-unknown-unknown --lib
       - name: Check hot feature
         run: cargo check -p rune --features hot --lib --tests
       - name: Check test-support feature

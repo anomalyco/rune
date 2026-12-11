@@ -1,10 +1,10 @@
 //! Cross-platform web module configuration APIs and the explicit state machine governing lazy
 //! browser `highlights.wasm` loading.
 //!
-//! Keeping the state machine and `\0asm` header validation in pure Rust (parameterized over the
-//! compiled module type `M`) lets native unit tests exercise every transition, stale-attempt
-//! guard, URL reconfiguration path, and header check directly while `src/wasm_host.rs` supplies
-//! `M = js_sys::WebAssembly::Module` on `wasm32-unknown-unknown`.
+//! Keeping the state machine, `\0asm` header check, and export/import validation in pure Rust
+//! (parameterized over the compiled module type `M`) lets native unit tests exercise every
+//! transition, stale-attempt guard, URL reconfiguration path, and binary check directly while
+//! `src/wasm_host.rs` supplies `M = js_sys::WebAssembly::Module` on `wasm32-unknown-unknown`.
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use std::sync::Arc;
@@ -28,12 +28,16 @@ pub(crate) const MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const WASM_MAGIC: [u8; 4] = *b"\0asm";
 
+/// Bitmask requiring all 15 exported functions (`bits 0..15`) plus exported `"memory"` (`bit 15`).
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 16) - 1;
+
 /// Configures the URL from which browser `wasm32-unknown-unknown` builds fetch `highlights.wasm`
 /// (defaults to `"highlights.wasm"`). No-op on native and non-browser targets.
 ///
-/// Empty or whitespace-only URLs are ignored. Changing the URL while a previous load is in flight
-/// or after a previous load failed supersedes the old attempt so the new URL is used; once the
-/// module is already compiled and ready, later URL changes are ignored.
+/// Empty, whitespace-only, or unchanged URLs are ignored. Changing the URL while a previous load
+/// is in flight supersedes the old attempt immediately; changing the URL after failure or once
+/// already ready resets to unloaded so the next highlight request fetches from the new URL.
 pub fn set_web_highlights_url(url: impl AsRef<str>) {
     set_web_highlights_url_inner(url.as_ref());
 }
@@ -47,7 +51,7 @@ fn set_web_highlights_url_inner(url: &str) {
 fn set_web_highlights_url_inner(_url: &str) {}
 
 /// Returns a monotonic generation counter bumped when browser `wasm32-unknown-unknown` finishes
-/// fetching and compiling `highlights.wasm` into a ready `WebAssembly.Module`. Always `0` on
+/// fetching and compiling `highlights.wasm` into a validated `WebAssembly.Module`. Always `0` on
 /// native and non-browser targets where lexers are statically compiled into the binary.
 ///
 /// Host caches can include this generation in their cache key (or compare it against their last
@@ -83,6 +87,39 @@ pub(crate) fn is_valid_wasm_header(prefix: &[u8], total_len: usize) -> bool {
         && prefix[..WASM_MAGIC.len()] == WASM_MAGIC
 }
 
+/// Returns the bit for one required export of `vendor/highlights.wasm`, or `0` if unrelated.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn required_export_bit(name: &str, kind: &str) -> u32 {
+    match (name, kind) {
+        ("liveStage", "function") => 1 << 0,
+        ("liveInitDoc", "function") => 1 << 1,
+        ("liveApplyEdits", "function") => 1 << 2,
+        ("liveRun", "function") => 1 << 3,
+        ("liveLineCount", "function") => 1 << 4,
+        ("liveLineLen", "function") => 1 << 5,
+        ("liveLineByteLen", "function") => 1 << 6,
+        ("liveLineTextPtr", "function") => 1 << 7,
+        ("liveLineFlags", "function") => 1 << 8,
+        ("liveLineTokPtr", "function") => 1 << 9,
+        ("liveLineTokCount", "function") => 1 << 10,
+        ("liveChangesPtr", "function") => 1 << 11,
+        ("liveStats", "function") => 1 << 12,
+        ("highlight", "function") => 1 << 13,
+        ("highlightStream", "function") => 1 << 14,
+        ("memory", "memory") => 1 << 15,
+        _ => 0,
+    }
+}
+
+/// Whether the host supplies `(module, name, kind)` when instantiating `vendor/highlights.wasm`.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn is_supported_import(module: &str, name: &str, kind: &str) -> bool {
+    matches!(
+        (module, name, kind),
+        ("env", "is_id_start" | "is_id_continue", "function")
+    )
+}
+
 /// Explicit lifecycle state for browser `highlights.wasm` fetching and compilation.
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -102,9 +139,9 @@ pub(crate) enum ModuleState<M> {
 pub(crate) enum ModuleEvent<M> {
     /// A non-`PLAIN`, non-`AUTO` highlight or session requested the compiled module.
     Request,
-    /// Fetch and compilation for `attempt` succeeded with `module`.
+    /// Fetch, compilation, and export validation for `attempt` succeeded with `module`.
     Loaded { attempt: u64, module: M },
-    /// Fetch, response validation, or compilation for `attempt` failed.
+    /// Fetch, response validation, compilation, or export validation for `attempt` failed.
     LoadFailed { attempt: u64 },
     /// Host configured a new URL for `highlights.wasm`.
     SetUrl(String),
@@ -204,9 +241,6 @@ impl<M> ModuleMachine<M> {
                 | ModuleState::Failed => None,
             },
             ModuleEvent::SetUrl(raw_url) => {
-                if matches!(self.state, ModuleState::Ready(_)) {
-                    return None;
-                }
                 let trimmed = raw_url.trim();
                 if trimmed.is_empty() || trimmed == self.url {
                     return None;
@@ -215,7 +249,7 @@ impl<M> ModuleMachine<M> {
                 self.url.push_str(trimmed);
                 match self.state {
                     ModuleState::Unloaded => None,
-                    ModuleState::Failed => {
+                    ModuleState::Failed | ModuleState::Ready(_) => {
                         self.state = ModuleState::Unloaded;
                         None
                     }
@@ -227,7 +261,6 @@ impl<M> ModuleMachine<M> {
                             url: self.url.clone(),
                         })
                     }
-                    ModuleState::Ready(_) => None,
                 }
             }
         }

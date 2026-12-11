@@ -104,7 +104,11 @@ pub(super) fn resolve_spans(
         return Rc::from([]);
     }
     let theme_hash = hash_of(*theme);
-    let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
+    let hl_id = crate::syntax::cache_id_with_web_gen(hash_of((
+        highlighter.is_builtin(),
+        highlighter.id(),
+        extra_key,
+    )));
     cached(hash_of((0u8, hl_id, lang, theme_hash, code)), hl_id, lang, theme_hash, code, || {
         let (src, highlights) = match extra_key {
             Some(ek) => highlighter.clone().key(ek).highlight_with_src(lang, code),
@@ -163,7 +167,11 @@ pub(super) fn cached_syntax_src(
 ) -> Option<Rc<SharedSource>> {
     let code = crate::syntax::coloured_prefix(code);
     let theme_hash = hash_of(*theme);
-    let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
+    let hl_id = crate::syntax::cache_id_with_web_gen(hash_of((
+        highlighter.is_builtin(),
+        highlighter.id(),
+        extra_key,
+    )));
     let key = hash_of((0u8, hl_id, lang, theme_hash, code));
     SPAN_CACHE.with_borrow(|c| {
         c.peek(&key)

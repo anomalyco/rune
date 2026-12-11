@@ -66,11 +66,12 @@ pub use session::SessionStamp;
 pub use session::StepBudget;
 pub use session::StepResult;
 pub use session::Utf16Pos;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub use wasm_host::Wasm;
 pub use web_state::set_web_highlights_url;
 pub use web_state::set_web_waker;
 pub use web_state::web_ready_generation;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) use wasm_host::Wasm;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 include!(concat!(env!("OUT_DIR"), "/highlights.rs"));
@@ -179,7 +180,7 @@ pub struct Highlighter {
 const KEEP_PAGES: usize = 32;
 
 /// Where the source starts in the module's memory, and the room it needs after its end.
-const INPUT: usize = PAGE;
+pub(crate) const INPUT: usize = PAGE;
 const SLACK: usize = 96;
 
 /// Output mode 3: (UTF-16 end, token type) records per run, `u32::MAX` types marking where

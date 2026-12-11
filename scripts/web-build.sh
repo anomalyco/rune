@@ -346,6 +346,115 @@ sys.stdout.write(next(iter(dirs)))
     fi
 }
 
+# `rune-highlights` executes `vendor/highlights.wasm` natively via browser `WebAssembly` on
+# `wasm32-unknown-unknown` and fetches `highlights.wasm` beside `app.js` on the first syntax
+# highlight request. Locate it via the build's dep-info (`src/wasm_host.rs` is compiled iff
+# `rune-highlights` is linked for `wasm32-unknown-unknown`) or via `cargo metadata` for
+# git/registry dependencies.
+copy_highlights_wasm() {
+    local dep=$1 dest=$2 dir= has_dep=0 need_meta=1 full_meta=
+    if [[ -f $dep ]]; then
+        has_dep=1
+        dir=$(awk '
+            {
+                gsub(/\r$/, "")
+                gsub(/\\ /, "\034")
+                gsub(/\\/, "/")
+                n = split($0, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    gsub(/\034/, " ", a[i])
+                    sub(/:$/, "", a[i])
+                    if (a[i] ~ /(^|\/)rune-highlights\/vendor\/highlights\.wasm$/ || a[i] == "vendor/highlights.wasm") {
+                        sub(/\/highlights\.wasm$/, "", a[i])
+                        print a[i]
+                        exit
+                    }
+                    if (a[i] ~ /(^|\/)rune-highlights\/src\/wasm_host\.rs$/ || a[i] == "src/wasm_host.rs") {
+                        if (a[i] == "src/wasm_host.rs") {
+                            print "vendor"
+                        } else {
+                            sub(/\/src\/wasm_host\.rs$/, "/vendor", a[i])
+                            print a[i]
+                        }
+                        exit
+                    }
+                }
+            }
+        ' "$dep") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune-highlights" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $dir && $need_meta == 1 ]]; then
+        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+                echo "failed to locate Rune highlights.wasm: cargo metadata failed" >&2
+                return 1
+            fi
+        fi
+        dir=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkgs = {p["id"]: p for p in m["packages"]}
+members = set(m.get("workspace_members", []))
+root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
+if root is None:
+    root = next((p["id"] for p in m["packages"] if p["name"] == pkg_name), None)
+if root is None:
+    sys.exit(f"failed to locate Rune highlights.wasm: package {pkg_name!r} not in cargo metadata")
+resolve = m.get("resolve") or {}
+nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+if root not in nodes:
+    sys.exit(f"failed to locate Rune highlights.wasm: package {pkg_name!r} missing from resolve graph")
+seen, todo, hls = {root}, [root], []
+while todo:
+    cur = todo.pop()
+    node = nodes.get(cur)
+    if node is None:
+        continue
+    if pkgs[cur]["name"] == "rune-highlights":
+        hls.append(pkgs[cur])
+    allow_dev = cur == root and kind == "example"
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds") or [{"kind": None}]
+        if not any(dk.get("kind") is None or (allow_dev and dk.get("kind") == "dev") for dk in kinds):
+            continue
+        pid = dep["pkg"]
+        if pid not in seen and pid in pkgs:
+            seen.add(pid)
+            todo.append(pid)
+found = [p for p in hls if not (has_dep and p.get("source") is None)]
+if not found:
+    sys.exit(0)
+dirs = set()
+for p in found:
+    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    dirs.add((parts[0] + "/vendor") if len(parts) == 2 else "vendor")
+if len(dirs) != 1:
+    sys.exit("failed to locate Rune highlights.wasm: multiple rune-highlights packages found")
+sys.stdout.write(next(iter(dirs)))
+' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -n $dir ]]; then
+        if [[ $dir != /* && $dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$dir" ]]; then
+            dir="$root/$dir"
+        fi
+        if [[ ! -f "$dir/highlights.wasm" ]]; then
+            echo "missing Rune highlights module: $dir/highlights.wasm" >&2
+            return 1
+        fi
+        cp "$dir/highlights.wasm" "$dest/highlights.wasm"
+    fi
+}
+
 build_once() {
     local start=$SECONDS
     "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
@@ -372,6 +481,7 @@ build_once() {
     fi
     copy_inter_faces "${artifact%.wasm}.d" "$next" || return 1
     copy_math_assets "${artifact%.wasm}.d" "$next" || return 1
+    copy_highlights_wasm "${artifact%.wasm}.d" "$next" || return 1
     local entry
     for entry in "$next"/*; do
         if [[ -d $entry ]]; then

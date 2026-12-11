@@ -61,6 +61,7 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
         "rune-i18n",
         "rune-spell",
         "rune-edit",
+        "rune-highlights",
         "rune-kit-core",
     ];
     for name in crates {
@@ -199,6 +200,20 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
     assert_no_bare_wasm32_cfgs(
         "rune-embed",
         &["src/lib.rs", "src/events.rs", "src/host.rs"],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-highlights",
+        &[
+            "src/lib.rs",
+            "src/rt.rs",
+            "src/session.rs",
+            "src/session_tests.rs",
+            "src/tests.rs",
+            "src/wasm_host.rs",
+            "src/web_state.rs",
+            "src/web_state_tests.rs",
+        ],
     );
 
     assert_no_bare_wasm32_cfgs(

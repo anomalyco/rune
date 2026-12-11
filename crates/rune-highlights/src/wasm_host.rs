@@ -3,14 +3,15 @@
 //! main application module.
 //!
 //! - On the first non-`PLAIN`, non-`AUTO` highlight/session request, fetches `highlights.wasm`
-//!   (configurable via [`crate::set_web_highlights_url`]) and compiles it with
-//!   `WebAssembly.compileStreaming` (falling back to `Response.arrayBuffer` + `\0asm` header
-//!   validation + `WebAssembly.compile` if streaming/MIME checks fail).
+//!   (configurable via [`crate::set_web_highlights_url`]), compiles it with
+//!   `WebAssembly.compileStreaming` when available (falling back to `Response.arrayBuffer` +
+//!   `\0asm` header validation + `WebAssembly.compile` if streaming/MIME checks fail), and
+//!   validates all required exports and imports before transitioning to ready.
 //! - While loading or after failure, [`Wasm::try_new`] returns `None` so callers transparently
 //!   delegate to [`crate::Lang::AUTO`] with zero blank flash and zero panics.
 //! - Once compiled, [`Wasm::try_new`] instantiates `WebAssembly.Instance` synchronously, stores
 //!   the live JS handle in a thread-local table keyed by `u64`, and exposes a `Send` [`Wasm`]
-//!   handle with `#![forbid(unsafe_code)]` and an identical public method surface to native.
+//!   handle under `#![forbid(unsafe_code)]`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,12 +27,9 @@ use web_sys::{RequestInit, RequestMode, Response};
 
 use crate::rt::PAGE;
 use crate::web_state::{
-    MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect, ModuleEvent, ModuleMachine,
-    bump_ready_generation, is_valid_wasm_header,
+    ALL_EXPORTS_MASK, MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect, ModuleEvent, ModuleMachine,
+    bump_ready_generation, is_supported_import, is_valid_wasm_header, required_export_bit,
 };
-
-/// Initial linear memory pages declared by `vendor/highlights.wasm`.
-const INITIAL_PAGES: usize = 3;
 
 #[derive(Default)]
 struct LoaderState {
@@ -55,6 +53,8 @@ struct JsInstance {
     live_changes_ptr: Function,
     live_stats: Function,
     highlight: Function,
+    // Kept for parity with `vendor/highlights.wasm`'s full 15-function export surface.
+    #[allow(dead_code)]
     highlight_stream: Function,
     mem_slot: Rc<RefCell<Option<WebAssembly::Memory>>>,
     _is_id_start: Closure<dyn Fn(i32, i32) -> i32>,
@@ -107,6 +107,63 @@ fn run_effect(effect: Option<ModuleEffect>) {
     }
 }
 
+fn supports_compile_streaming() -> bool {
+    let global = js_sys::global();
+    let Ok(wasm_ns) = Reflect::get(&global, &JsValue::from_str("WebAssembly")) else {
+        return false;
+    };
+    if !wasm_ns.is_object() {
+        return false;
+    }
+    Reflect::get(&wasm_ns, &JsValue::from_str("compileStreaming"))
+        .is_ok_and(|v| v.is_instance_of::<Function>())
+}
+
+fn validate_compiled_module(module: &WebAssembly::Module) -> bool {
+    let exports = WebAssembly::Module::exports(module);
+    let mut mask = 0u32;
+    for i in 0..exports.length() {
+        let entry = exports.get(i);
+        let Some(name) = Reflect::get(&entry, &JsValue::from_str("name"))
+            .ok()
+            .and_then(|v| v.as_string())
+        else {
+            continue;
+        };
+        let Some(kind) = Reflect::get(&entry, &JsValue::from_str("kind"))
+            .ok()
+            .and_then(|v| v.as_string())
+        else {
+            continue;
+        };
+        mask |= required_export_bit(&name, &kind);
+    }
+    if mask != ALL_EXPORTS_MASK {
+        return false;
+    }
+
+    let imports = WebAssembly::Module::imports(module);
+    for i in 0..imports.length() {
+        let entry = imports.get(i);
+        let module_name = Reflect::get(&entry, &JsValue::from_str("module"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        let name = Reflect::get(&entry, &JsValue::from_str("name"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        let kind = Reflect::get(&entry, &JsValue::from_str("kind"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        if !is_supported_import(&module_name, &name, &kind) {
+            return false;
+        }
+    }
+    true
+}
+
 async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
     let window = web_sys::window()?;
     let init = RequestInit::new();
@@ -120,17 +177,19 @@ async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
         return None;
     }
 
-    // Prefer streaming compilation on a cloned response so a MIME-type rejection (for example a
-    // static file server returning `application/octet-stream`) falls back to `arrayBuffer` +
-    // `WebAssembly.compile` without issuing a second network request.
-    if let Ok(cloned) = response.clone() {
+    // Prefer streaming compilation on a cloned response when the host exposes
+    // `WebAssembly.compileStreaming`, falling back to `arrayBuffer` + `WebAssembly.compile`
+    // without a second network request if MIME checks reject or streaming is absent.
+    if supports_compile_streaming()
+        && let Ok(cloned) = response.clone()
+    {
         let cloned_val: &JsValue = cloned.as_ref();
         let resolved = Promise::resolve(cloned_val);
         let stream_promise = WebAssembly::compile_streaming(&resolved);
         if let Ok(val) = JsFuture::from(stream_promise).await
             && let Ok(module) = val.dyn_into::<WebAssembly::Module>()
         {
-            return Some(module);
+            return validate_compiled_module(&module).then_some(module);
         }
     }
 
@@ -142,11 +201,12 @@ async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
         return None;
     }
     let compile_promise = WebAssembly::compile(buf.as_ref());
-    JsFuture::from(compile_promise)
+    let module = JsFuture::from(compile_promise)
         .await
         .ok()?
         .dyn_into::<WebAssembly::Module>()
-        .ok()
+        .ok()?;
+    validate_compiled_module(&module).then_some(module)
 }
 
 fn has_valid_wasm_header(buf: &ArrayBuffer) -> bool {
@@ -242,7 +302,7 @@ fn instantiate_wasm(module: &WebAssembly::Module) -> Option<Wasm> {
     *mem_slot.borrow_mut() = Some(memory.clone());
 
     let mut mem = Vec::new();
-    pull_all(&memory, &mut mem);
+    pull_preserving_staged(&memory, &mut mem, None);
 
     let js_inst = JsInstance {
         memory,
@@ -344,14 +404,56 @@ fn push_all(memory: &WebAssembly::Memory, mem: &[u8]) {
     push_range(memory, mem, 0, mem.len());
 }
 
-fn pull_all(memory: &WebAssembly::Memory, mem: &mut Vec<u8>) {
+fn pull_range(memory: &WebAssembly::Memory, mem: &mut [u8], start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = start.checked_add(len).unwrap_or_else(|| crate::rt::trap());
+    let buf = memory.buffer();
+    let view = Uint8Array::new(&buf);
+    let guest_len = view.length() as usize;
+    if end > guest_len || end > mem.len() {
+        crate::rt::trap();
+    }
+    let start_u32 = u32::try_from(start).unwrap_or_else(|_| crate::rt::trap());
+    let end_u32 = u32::try_from(end).unwrap_or_else(|_| crate::rt::trap());
+    view.subarray(start_u32, end_u32)
+        .copy_to(&mut mem[start..end]);
+}
+
+/// Pulls guest linear memory into `mem` while never overwriting an active host staging range
+/// (`staged = Some((sptr, slen))`) that has not yet been submitted to `live_init_doc` or
+/// `live_apply_edits`.
+fn pull_preserving_staged(
+    memory: &WebAssembly::Memory,
+    mem: &mut Vec<u8>,
+    staged: Option<(usize, usize)>,
+) {
     let buf = memory.buffer();
     let view = Uint8Array::new(&buf);
     let guest_len = view.length() as usize;
     resize_mem_bounded(mem, guest_len);
-    if guest_len > 0 {
-        view.copy_to(mem);
+    if guest_len == 0 {
+        return;
     }
+    if let Some((sptr, slen)) = staged
+        && slen > 0
+        && let Some(send) = sptr.checked_add(slen)
+        && send <= guest_len
+    {
+        if sptr > 0 {
+            let sptr_u32 = u32::try_from(sptr).unwrap_or_else(|_| crate::rt::trap());
+            view.subarray(0, sptr_u32).copy_to(&mut mem[..sptr]);
+        }
+        if send < guest_len {
+            let send_u32 = u32::try_from(send).unwrap_or_else(|_| crate::rt::trap());
+            let end_u32 = u32::try_from(guest_len).unwrap_or_else(|_| crate::rt::trap());
+            view.subarray(send_u32, end_u32)
+                .copy_to(&mut mem[send..guest_len]);
+        }
+        return;
+    }
+    view.copy_to(mem);
 }
 
 fn js_i32(val: i32) -> JsValue {
@@ -385,9 +487,6 @@ fn call3(func: &Function, a0: i32, a1: i32, a2: i32) -> JsValue {
 }
 
 fn with_instance<R>(id: u64, f: impl FnOnce(&JsInstance) -> R) -> R {
-    if id == 0 {
-        crate::rt::trap();
-    }
     INSTANCES.with(|cell| {
         let map = cell.borrow();
         let inst = map.get(&id).unwrap_or_else(|| crate::rt::trap());
@@ -400,9 +499,9 @@ fn with_instance<R>(id: u64, f: impl FnOnce(&JsInstance) -> R) -> R {
 ///
 /// Storing the JS instance handle in a thread-local table keyed by `id` keeps `Wasm` `Send` under
 /// `#![forbid(unsafe_code)]`, preserving `HighlightSession: Send` across all targets.
-pub struct Wasm {
+pub(crate) struct Wasm {
     id: u64,
-    pub mem: Vec<u8>,
+    pub(crate) mem: Vec<u8>,
     mem_dirty: bool,
     staged: Option<(usize, usize)>,
 }
@@ -414,9 +513,6 @@ const _: fn() = || {
 
 impl Drop for Wasm {
     fn drop(&mut self) {
-        if self.id == 0 {
-            return;
-        }
         INSTANCES.with(|cell| {
             if let Ok(mut map) = cell.try_borrow_mut()
                 && let Some(inst) = map.remove(&self.id)
@@ -428,15 +524,9 @@ impl Drop for Wasm {
     }
 }
 
-impl Default for Wasm {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Wasm {
     /// Synchronously instantiates a live `WebAssembly.Instance` when `highlights.wasm` is already
-    /// compiled and ready; otherwise kicks off streaming compilation (if unloaded) and returns
+    /// compiled and validated; otherwise kicks off streaming compilation (if unloaded) and returns
     /// `None` so callers can delegate to [`crate::Lang::AUTO`].
     pub(crate) fn try_new() -> Option<Wasm> {
         let (module, effect) = LOADER.with(|cell| {
@@ -453,21 +543,7 @@ impl Wasm {
         None
     }
 
-    /// Creates a `Wasm` handle backed by a compiled browser `WebAssembly.Instance` when ready, or
-    /// an unbacked zeroed buffer (kicking off async compilation) whose exported calls trap.
-    ///
-    /// [`crate::Highlighter`] and [`crate::HighlightSession`] use [`Self::try_new`] so callers
-    /// degrade to [`crate::Lang::AUTO`] instead of allocating or trapping while loading.
-    pub fn new() -> Wasm {
-        Self::try_new().unwrap_or_else(|| Wasm {
-            id: 0,
-            mem: vec![0u8; INITIAL_PAGES * PAGE],
-            mem_dirty: false,
-            staged: None,
-        })
-    }
-
-    pub fn live_stage(&mut self, a0: i32) -> i32 {
+    pub(crate) fn live_stage(&mut self, a0: i32) -> i32 {
         let ptr = with_instance(self.id, |inst| {
             let ptr = to_i32(call1(&inst.live_stage, a0));
             sync_guest_len(&inst.memory, &mut self.mem);
@@ -478,7 +554,7 @@ impl Wasm {
         ptr
     }
 
-    pub fn live_init_doc(&mut self, a0: i32, a1: i32, a2: i32) {
+    pub(crate) fn live_init_doc(&mut self, a0: i32, a1: i32, a2: i32) {
         self.staged = None;
         let start = a0 as u32 as usize;
         let len = a1 as u32 as usize;
@@ -490,7 +566,7 @@ impl Wasm {
         self.mem_dirty = true;
     }
 
-    pub fn live_apply_edits(&mut self, a0: i32, a1: i32) {
+    pub(crate) fn live_apply_edits(&mut self, a0: i32, a1: i32) {
         let ptr = a0 as u32 as usize;
         let staged = self.staged.take();
         with_instance(self.id, |inst| {
@@ -498,7 +574,9 @@ impl Wasm {
                 Some((sptr, slen)) if sptr == ptr => {
                     push_range(&inst.memory, &self.mem, sptr, slen)
                 }
-                _ => push_all(&inst.memory, &self.mem),
+                // Never overwrite live guest memory with stale/unpulled host pages.
+                _ if !self.mem_dirty => push_all(&inst.memory, &self.mem),
+                _ => crate::rt::trap(),
             }
             drop(call2(&inst.live_apply_edits, a0, a1));
             sync_guest_len(&inst.memory, &mut self.mem);
@@ -506,7 +584,7 @@ impl Wasm {
         self.mem_dirty = true;
     }
 
-    pub fn live_run(&mut self, a0: i32, a1: i32, a2: i32) -> i32 {
+    pub(crate) fn live_run(&mut self, a0: i32, a1: i32, a2: i32) -> i32 {
         let res = with_instance(self.id, |inst| {
             let res = to_i32(call3(&inst.live_run, a0, a1, a2));
             sync_guest_len(&inst.memory, &mut self.mem);
@@ -516,77 +594,103 @@ impl Wasm {
         res
     }
 
-    pub fn live_line_count(&mut self) -> i32 {
+    pub(crate) fn live_line_count(&mut self) -> i32 {
         with_instance(self.id, |inst| to_i32(call0(&inst.live_line_count)))
     }
 
-    pub fn live_line_len(&mut self, a0: i32) -> i32 {
+    pub(crate) fn live_line_len(&mut self, a0: i32) -> i32 {
         with_instance(self.id, |inst| to_i32(call1(&inst.live_line_len, a0)))
     }
 
-    pub fn live_line_byte_len(&mut self, a0: i32) -> i32 {
+    pub(crate) fn live_line_byte_len(&mut self, a0: i32) -> i32 {
         with_instance(self.id, |inst| to_i32(call1(&inst.live_line_byte_len, a0)))
     }
 
-    pub fn live_line_text_ptr(&mut self, a0: i32) -> i32 {
+    pub(crate) fn live_line_text_ptr(&mut self, a0: i32) -> i32 {
+        let staged = self.staged;
         with_instance(self.id, |inst| {
             if self.mem_dirty {
-                pull_all(&inst.memory, &mut self.mem);
-                self.mem_dirty = false;
+                pull_preserving_staged(&inst.memory, &mut self.mem, staged);
+                self.mem_dirty = staged.is_some();
             }
             to_i32(call1(&inst.live_line_text_ptr, a0))
         })
     }
 
-    pub fn live_line_flags(&mut self, a0: i32) -> i32 {
+    pub(crate) fn live_line_flags(&mut self, a0: i32) -> i32 {
         with_instance(self.id, |inst| to_i32(call1(&inst.live_line_flags, a0)))
     }
 
-    pub fn live_line_tok_ptr(&mut self, a0: i32) -> i32 {
+    pub(crate) fn live_line_tok_ptr(&mut self, a0: i32) -> i32 {
+        let staged = self.staged;
         with_instance(self.id, |inst| {
             if self.mem_dirty {
-                pull_all(&inst.memory, &mut self.mem);
-                self.mem_dirty = false;
+                pull_preserving_staged(&inst.memory, &mut self.mem, staged);
+                self.mem_dirty = staged.is_some();
             }
             to_i32(call1(&inst.live_line_tok_ptr, a0))
         })
     }
 
-    pub fn live_line_tok_count(&mut self, a0: i32) -> i32 {
+    pub(crate) fn live_line_tok_count(&mut self, a0: i32) -> i32 {
         with_instance(self.id, |inst| to_i32(call1(&inst.live_line_tok_count, a0)))
     }
 
-    pub fn live_changes_ptr(&mut self) -> i32 {
+    pub(crate) fn live_changes_ptr(&mut self) -> i32 {
+        let staged = self.staged;
         with_instance(self.id, |inst| {
             if self.mem_dirty {
-                pull_all(&inst.memory, &mut self.mem);
-                self.mem_dirty = false;
+                pull_preserving_staged(&inst.memory, &mut self.mem, staged);
+                self.mem_dirty = staged.is_some();
             }
             to_i32(call0(&inst.live_changes_ptr))
         })
     }
 
-    pub fn live_stats(&mut self, a0: i32) -> i32 {
+    pub(crate) fn live_stats(&mut self, a0: i32) -> i32 {
         with_instance(self.id, |inst| to_i32(call1(&inst.live_stats, a0)))
     }
 
-    pub fn highlight(&mut self) {
+    fn run_highlight_slice(&mut self, call: impl FnOnce(&JsInstance)) {
         self.staged = None;
+        if self.mem.len() < 14 {
+            crate::rt::trap();
+        }
+        let len = u32::from_le_bytes([self.mem[2], self.mem[3], self.mem[4], self.mem[5]]) as usize;
+        let input_len = len.checked_add(1).unwrap_or_else(|| crate::rt::trap());
+        let input_end = crate::INPUT
+            .checked_add(input_len)
+            .unwrap_or_else(|| crate::rt::trap());
+        if input_end > self.mem.len() {
+            crate::rt::trap();
+        }
         with_instance(self.id, |inst| {
-            push_all(&inst.memory, &self.mem);
-            drop(call0(&inst.highlight));
-            pull_all(&inst.memory, &mut self.mem);
+            // Ensure guest memory covers `self.mem.len()` (including trailing SIMD slack bytes),
+            // then copy only the 6-byte header and `INPUT..INPUT + len + 1` input slice.
+            ensure_guest_capacity(&inst.memory, self.mem.len());
+            push_range(&inst.memory, &self.mem, 0, 6);
+            push_range(&inst.memory, &self.mem, crate::INPUT, input_len);
+            call(inst);
+            sync_guest_len(&inst.memory, &mut self.mem);
+            // Pull only the 8-byte `(out_ptr, out_len)` output header and its record slice.
+            pull_range(&inst.memory, &mut self.mem, 6, 8);
+            let out_ptr =
+                u32::from_le_bytes([self.mem[6], self.mem[7], self.mem[8], self.mem[9]]) as usize;
+            let out_len =
+                u32::from_le_bytes([self.mem[10], self.mem[11], self.mem[12], self.mem[13]])
+                    as usize;
+            pull_range(&inst.memory, &mut self.mem, out_ptr, out_len);
         });
-        self.mem_dirty = false;
+        self.mem_dirty = true;
     }
 
-    pub fn highlight_stream(&mut self, a0: i32) {
-        self.staged = None;
-        with_instance(self.id, |inst| {
-            push_all(&inst.memory, &self.mem);
-            drop(call1(&inst.highlight_stream, a0));
-            pull_all(&inst.memory, &mut self.mem);
-        });
-        self.mem_dirty = false;
+    pub(crate) fn highlight(&mut self) {
+        self.run_highlight_slice(|inst| drop(call0(&inst.highlight)));
+    }
+
+    // Kept for parity with `vendor/highlights.wasm`'s full 15-function export surface.
+    #[allow(dead_code)]
+    pub(crate) fn highlight_stream(&mut self, a0: i32) {
+        self.run_highlight_slice(|inst| drop(call1(&inst.highlight_stream, a0)));
     }
 }
