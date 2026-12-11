@@ -108,8 +108,8 @@ pub(super) struct Bridge {
     scroll_x: Vec<(String, f32, bool)>,
     /// The IME area the page's text field was last put at.
     pub(super) caret: Option<[f32; 4]>,
-    /// Latest resolved visual viewport band `[top, bottom, layout_h]`, last synced values, and keyboard tracker.
-    visual_viewport: Option<[f32; 3]>, visual_viewport_sent: Option<[f32; 3]>, app_handles_keyboard_sent: bool,
+    /// Latest resolved visual viewport sample, last synced unzoomed bridge band, and keyboard tracker.
+    visual_viewport: Option<web_math::viewport_keyboard::WebVisualViewport>, visual_viewport_sent: Option<[f32; 3]>, app_handles_keyboard_sent: bool,
     embedded_viewport: bool, viewport_kb: web_math::viewport_keyboard::WebViewportKeyboard,
     /// `Tx::announce`'s calls the page's live regions have said.
     announced: u32,
@@ -234,13 +234,14 @@ impl Running {
         }
         let autoscroll = rt.autoscroll_active();
         if self.input.autoscroll != autoscroll { self.input.autoscroll = autoscroll; sync_autoscroll(&self.input.handle, autoscroll); }
+        let bridge_band = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| v.band);
         let app_handles_keyboard = rt.keyboard_inset_read();
-        if self.input.visual_viewport != self.input.visual_viewport_sent
+        if bridge_band != self.input.visual_viewport_sent
             || self.input.app_handles_keyboard_sent != app_handles_keyboard
         {
-            self.input.visual_viewport_sent = self.input.visual_viewport;
+            self.input.visual_viewport_sent = bridge_band;
             self.input.app_handles_keyboard_sent = app_handles_keyboard;
-            let [top, bottom, layout_h] = self.input.visual_viewport.unwrap_or([0.0; 3]);
+            let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
             sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
         }
         let (sans, mono) = rt.font_families();

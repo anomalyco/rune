@@ -824,8 +824,14 @@ export function viewport(canvas, callback, embedded) {
         if (!embedded && v && layoutH > 0) {
             const top = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
             const vh = typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : layoutH;
-            const bottom = Math.min(layoutH, top + vh);
-            if (bottom > top) visual = scale > 1.01 ? [top, bottom, layoutH, scale] : [top, bottom, layoutH];
+            if (scale > 1.01) {
+                // Report unclamped `top + vh` so `(bottom - top) * scale == vh * scale` stays exact
+                // even during iOS bottom rubber-band overscroll where `top + vh > layoutH`.
+                visual = [top, top + vh, layoutH, scale];
+            } else {
+                const bottom = Math.min(layoutH, top + vh);
+                if (bottom > top) visual = [top, bottom, layoutH];
+            }
         }
         return {
             h: largestHeight || innerHeight,

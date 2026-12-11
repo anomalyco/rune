@@ -179,12 +179,22 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 2]]);
 
-    // Accessibility 2x pinch-zoom with an open 337px keyboard (height = 362 / 2 = 181).
+    // Accessibility 2x pinch-zoom with an open 337px keyboard (height = 362 / 2 = 181) across pans.
     events.length = 0;
     visualViewport.offsetTop = 0;
     visualViewport.height = 181;
     visualViewport.dispatchEvent({ type: 'resize' });
-    assert.deepEqual(events.map(e => e.visual), [[0, 181, 699, 2]]);
+    visualViewport.offsetTop = 350;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [[0, 181, 699, 2], [350, 531, 699, 2]]);
+
+    // Bottom rubber-band overscroll under 2x pinch-zoom (top + vh > layoutH): keep `top + vh` unclamped
+    // so Rust computes exact `vh * scale = 349.5 * 2 = 699` instead of falsely seeing a keyboard.
+    events.length = 0;
+    visualViewport.offsetTop = 400;
+    visualViewport.height = 349.5;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [[400, 749.5, 699, 2]]);
 
     // Boundary check: scale <= 1.01 reports 3-element unzoomed band; scale > 1.01 includes scale.
     events.length = 0;

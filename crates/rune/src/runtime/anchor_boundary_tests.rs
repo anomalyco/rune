@@ -401,4 +401,40 @@ fn anchored_overlays_respect_safe_area_keyboard_inset_and_backdrop() {
     assert_eq!(rt_land.presented("r-pop").unwrap().0, [596.0, 100.0, 120.0, 40.0]);
     // Centered popover near left notch shifts right to left_min = 59 + 8 = 67.
     assert_eq!(rt_land.presented("l-pop").unwrap().0, [67.0, 128.0, 120.0, 40.0]);
+
+    // Chained submenu anchored to an item inside a parent menu that flipped above due to
+    // keyboard_inset stays attached to the flipped parent menu (never detaches behind keyboard).
+    struct Chained {
+        sub_rect: Cell<Option<[f32; 4]>>,
+    }
+    fn chained_view(s: &Chained, cx: &mut Cx<Chained>) -> El {
+        s.sub_rect.set(cx.layout("submenu"));
+        let parent_menu = col()
+            .key("parent-menu")
+            .size(120.0, 80.0)
+            .anchored("btn", Side::Bottom, Align::Start, 4.0)
+            .child(el().key("sub-item").size(120.0, 30.0));
+        let submenu = col()
+            .key("submenu")
+            .size(100.0, 50.0)
+            .anchored("sub-item", Side::Right, Align::Start, 4.0);
+        col()
+            .size(390.0, 844.0)
+            .child(el().key("btn").absolute(20.0, 440.0).size(80.0, 24.0))
+            .child(parent_menu)
+            .child(submenu)
+    }
+    let mut rt_chain = Runtime::new(
+        Chained { sub_rect: Cell::new(None) },
+        chained_view,
+        (390.0, 844.0),
+        Env::new(true, 1.0),
+    );
+    rt_chain.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt_chain.set_keyboard_inset(336.0);
+    rt_chain.frame(0.0);
+    // parent-menu flips above btn to [20, 356, 120, 80]; submenu attaches beside sub-item at [144, 356, 100, 50].
+    assert_eq!(rt_chain.presented("parent-menu").unwrap().0, [20.0, 356.0, 120.0, 80.0]);
+    assert_eq!(rt_chain.presented("submenu").unwrap().0, [144.0, 356.0, 100.0, 50.0]);
+    assert_eq!(rt_chain.state.sub_rect.get(), Some([144.0, 356.0, 100.0, 50.0]));
 }

@@ -582,7 +582,7 @@ impl<S> Cx<S> {
         /// Overlay bottom overlap of an on-screen software keyboard in logical points (`0.0` when
         /// closed, on desktop/headless, or when the host already shrank [`Self::window_size`] under
         /// `resizes-content` — see [`Self::keyboard_resizes_viewport`]). Populated on Android, iOS,
-        /// and Web (from unzoomed `visualViewport`, ignoring pinch-zoom `scale > 1.01`), or via
+        /// and Web (from `visualViewport`, preserving keyboard overlap under pinch-zoom), or via
         /// [`Runtime::set_keyboard_inset`](crate::Runtime::set_keyboard_inset). Kept separate from
         /// [`Self::safe_area`] so [`El::on_edge_drag`](crate::El::on_edge_drag) bands stay fixed;
         /// combine with `cx.safe_area()[2].max(cx.keyboard_inset())`. Changes re-run the view/memos.

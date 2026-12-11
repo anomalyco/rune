@@ -189,16 +189,17 @@ pub(in crate::runtime) fn resolved_placement(
     a: &Anchor,
     size: (f32, f32),
     vp: (f32, f32),
-    win: [f32; 4],
+    inset_win: [f32; 4],
 ) -> (Side, Align) {
-    let target = sticky::anchored_target(nodes, tables, scrolls, virtuals, j, vp);
+    let win = if a.backdrop { [0.0, 0.0, vp.0, vp.1] } else { inset_win };
+    let target = sticky::anchored_target(nodes, tables, scrolls, virtuals, j, vp, inset_win);
     let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
     if (k - 1.0).abs() <= 1e-5 {
         let bounds = anchor_bounds(nodes, tables, scrolls, virtuals, b, vp, win);
         let (_, _, side, align) = anchor_position(a, target, size, bounds);
         return (side, align);
     }
-    let target = zoomed_rect(nodes, tables, scrolls, virtuals, j, target, vp);
+    let target = zoomed_rect(nodes, tables, scrolls, virtuals, j, target, vp, inset_win);
     let bounds = anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, vp, win);
     let zoomed = zoomed_gap(a, k);
     let (_, _, side, align) = anchor_position(&zoomed, target, (size.0 * k, size.1 * k), bounds);
@@ -253,13 +254,14 @@ impl Measurement<'_> {
                     let b = boundary_index(nodes, i);
                     if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
                         // Anchors inside scroll viewports sit where they are scrolled (and stuck) to.
-                        let win = self.anchor_window_bounds(a.backdrop);
-                        let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport);
+                        let inset_win = self.anchor_window_bounds(false);
+                        let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+                        let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
                         let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                         let (ax, ay, mut side, mut align) = anchor_position(a, target, (l.w, l.h), bounds);
                         let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
                         if (k - 1.0).abs() > 1e-5 {
-                            let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport);
+                            let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
                             let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                             let za = zoomed_gap(a, k);
                             (_, _, side, align) = anchor_position(&za, zt, (l.w * k, l.h * k), zb);
@@ -342,14 +344,15 @@ impl Measurement<'_> {
                     continue;
                 }
                 let a = nodes[i].above.as_ref().unwrap().clone();
-                let win = self.anchor_window_bounds(a.backdrop);
-                let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport);
+                let inset_win = self.anchor_window_bounds(false);
+                let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+                let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
                 let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                 let (w, h) = (nodes[i].local.w, nodes[i].local.h);
                 let (x, y, mut side, mut align) = anchor_position(&a, target, (w, h), bounds);
                 let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
                 if (k - 1.0).abs() > 1e-5 {
-                    let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport);
+                    let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
                     let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                     let za = zoomed_gap(&a, k);
                     (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
@@ -397,11 +400,12 @@ impl Measurement<'_> {
             let Some(a) = n.above.as_ref().filter(|a| a.fit) else { continue };
             let Some(j) = anchor_index(nodes, i, a) else { continue };
             let b = boundary_index(nodes, i);
-            let win = self.anchor_window_bounds(a.backdrop);
-            let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport);
+            let inset_win = self.anchor_window_bounds(false);
+            let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+            let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
             // It draws `k` times its layout size beside where the anchor draws.
             let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
-            let target = if k == 1.0 { target } else { zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport) };
+            let target = if k == 1.0 { target } else { zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win) };
             let bounds = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
             let zoomed;
             let a = if k == 1.0 { a } else { zoomed = zoomed_gap(a, k); &zoomed };

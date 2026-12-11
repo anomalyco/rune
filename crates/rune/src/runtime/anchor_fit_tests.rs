@@ -500,6 +500,14 @@ fn anchored_fit_clamps_to_safe_area_keyboard_inset_visible_viewport_and_zoom() {
     let r = rt.presented("menu").unwrap().0;
     assert_eq!((r[1], r[3]), (128.0, 263.0));
 
+    // Clearing explicit override and setting visual_viewport_y directly also relayouts anchored_fit.
+    // Band [70, 440] -> bottom_max = 432, room below = 432 - 128 = 304 -> fitted height = 303.
+    rt.set_visible_viewport(None);
+    rt.core_mut().set_visual_viewport_y(Some((70.0, 440.0)));
+    rt.frame(2.0 / 60.0);
+    let r = rt.presented("menu").unwrap().0;
+    assert_eq!((r[1], r[3]), (128.0, 303.0));
+
     // Cx::zoom(2.0) divides safe_area and keyboard_inset once into view points.
     fn zoomed_fit_view(_: &(), cx: &mut Cx<()>) -> El {
         cx.zoom(2.0);

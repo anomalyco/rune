@@ -115,7 +115,7 @@ impl RuntimeCore {
         let mut released_layouts = Vec::new();
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
-        let m = measurement!(self, {
+        let mut m = measurement!(self, {
             app,
             a11y_active: false,
             a11y_view: None,
@@ -170,6 +170,7 @@ impl RuntimeCore {
             panic: &mut panic,
             frozen_texts: None,
         });
+        m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)
     }

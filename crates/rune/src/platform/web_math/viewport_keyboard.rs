@@ -36,7 +36,7 @@ pub(crate) struct WebViewportSample {
     /// Browser `100lvh` height in CSS points (`0.0` when unavailable).
     pub(crate) large_h: f32,
     /// Resolved unscaled `window.visualViewport` band `[top, bottom, layout_h]`, or `None` when
-    /// embedded, unavailable, or pure pinch-zoom (`offsetTop + height * scale >= layout_h - EPS`).
+    /// embedded, unavailable, or pure pinch-zoom (`height * scale >= layout_h - EPS`).
     pub(crate) visual: Option<[f32; 3]>,
     /// True for inline `App::canvas_id` islands and `App::web_document` page mode.
     pub(crate) embedded: bool,
@@ -116,7 +116,7 @@ impl WebViewportKeyboard {
                 let inset = if bottom_gap > EPS { bottom_gap } else { 0.0 };
                 (band, inset)
             }
-            // Pinch-zoom (`scale > 1.01`) or missing `visualViewport`: never report as keyboard.
+            // Pure pinch-zoom or missing `visualViewport`: never report as keyboard.
             None => (None, 0.0),
         };
 
@@ -225,15 +225,30 @@ impl WebViewportKeyboard {
     }
 }
 
+/// Parsed browser `visualViewport` vertical band plus whether pinch-zoom (`scale > 1.01`) is active.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WebVisualViewport {
+    /// Resolved unscaled `[top, bottom, layout_h]` band in layout CSS points.
+    pub(crate) band: [f32; 3],
+    /// True when `visualViewport.scale > 1.01` (legacy `keyboardShift` stays disabled while zoomed).
+    pub(crate) zoomed: bool,
+}
+
 /// Resolves a raw browser `visualViewport` band `(top, bottom, layout_h)` at pinch-zoom `scale`
-/// into an unscaled layout-viewport band `[top, unscaled_bottom, layout_h]`, or `None` when
-/// invalid or pure pinch-zoom (`top + (bottom - top) * scale >= layout_h - EPS`).
+/// into an unscaled layout-viewport band, or `None` when invalid or pure pinch-zoom
+/// (`(bottom - top) * scale >= layout_h - EPS`).
+///
+/// Under pinch-zoom (`scale > 1.01`), an open virtual keyboard shrinks the unscaled screen height
+/// `unscaled_h = (bottom - top) * scale` below `layout_h`, independent of pan `top` (`offsetTop`)
+/// and bottom rubber-band overscroll; reporting `[0.0, unscaled_h, layout_h]` yields exact
+/// `keyboard_inset = layout_h - unscaled_h` without feeding zoom-pan `offsetTop` into layout or
+/// anchored overlays.
 pub(crate) fn resolve_scaled_visual_viewport(
     top: f32,
     bottom: f32,
     layout_h: f32,
     scale: f32,
-) -> Option<[f32; 3]> {
+) -> Option<WebVisualViewport> {
     if !top.is_finite()
         || !bottom.is_finite()
         || !layout_h.is_finite()
@@ -245,19 +260,29 @@ pub(crate) fn resolve_scaled_visual_viewport(
         return None;
     }
     if scale <= PINCH_ZOOM_SCALE_THRESHOLD {
-        return Some([top, bottom, layout_h]);
+        let clamped_bottom = bottom.min(layout_h);
+        if clamped_bottom <= top {
+            return None;
+        }
+        return Some(WebVisualViewport {
+            band: [top, clamped_bottom, layout_h],
+            zoomed: false,
+        });
     }
-    let unscaled_bottom = top + (bottom - top) * scale;
-    if !unscaled_bottom.is_finite() || unscaled_bottom >= layout_h - EPS {
+    let unscaled_h = (bottom - top) * scale;
+    if !unscaled_h.is_finite() || unscaled_h >= layout_h - EPS {
         return None;
     }
-    Some([top, unscaled_bottom, layout_h])
+    Some(WebVisualViewport {
+        band: [0.0, unscaled_h, layout_h],
+        zoomed: true,
+    })
 }
 
 /// Parses a `platform.js` `visual` JSON array (`[top, bottom, layout_h]` when unzoomed or
-/// `[top, bottom, layout_h, scale]` when pinch-zoomed past `1.01`), returning the unscaled
-/// vertical band or `None` on pure pinch-zoom / invalid input.
-pub(crate) fn parse_web_visual_viewport(value: &serde_json::Value) -> Option<[f32; 3]> {
+/// unclamped `[top, top + vh, layout_h, scale]` when pinch-zoomed past `1.01`), returning the
+/// resolved unscaled band + zoom flag, or `None` on pure pinch-zoom / invalid input.
+pub(crate) fn parse_web_visual_viewport(value: &serde_json::Value) -> Option<WebVisualViewport> {
     let [top, bottom, layout_h] = super::platform_events::parse_visual_viewport(value)?;
     let scale = match value.as_array()?.get(3) {
         None => 1.0,

@@ -444,7 +444,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
-        visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, viewportOffsetY: 0, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
+        visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, resettingScroll: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false,
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
@@ -1450,6 +1450,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.canvasObserver.observe(canvas);
         }
         syncEmbeddedMirrorBox(h);
+    }
+    if (!embedded && !page) {
+        listen(window, 'scroll', () => {
+            if (!h.disposed) resetAppScrollDrift(h);
+        }, { passive: true });
     }
     if (page) {
         const scrolled = () => {
@@ -2857,32 +2862,31 @@ function keyboardShift(h) {
     return Math.min(need, maxKeepTop, coveredBottom);
 }
 
-// Positive downward offset (px, >= 0) compensating iOS Safari `visualViewport.offsetTop` pan
-// while the app manages its own keyboard docking (`appHandlesKeyboard`), keeping the canvas
-// header pinned to the top of the visual viewport without ever translating upward.
-function viewportOffsetTop(h) {
-    if (h.embedded || h.page || !h.appHandlesKeyboard || !h.visualViewport) return 0;
-    const top = h.visualViewport.top;
-    return Number.isFinite(top) && top > 0.5 ? top : 0;
+// Corrects iOS Safari document `window.scrollY` drift when a full-window app manages its own
+// keyboard layout (`appHandlesKeyboard`), guarded by a sub-pixel deadband and re-entrancy lock.
+function resetAppScrollDrift(h) {
+    if (!h.appHandlesKeyboard || h.embedded || h.page || h.disposed || h.resettingScroll) return;
+    if (h.pressedPointers.size > 0) return;
+    const win = globalThis.window;
+    if (!win || typeof win.scrollTo !== 'function') return;
+    const sy = win.scrollY;
+    if (!Number.isFinite(sy) || Math.abs(sy) <= 0.5) return;
+    h.resettingScroll = true;
+    try {
+        win.scrollTo(0, 0);
+    } finally {
+        h.resettingScroll = false;
+    }
 }
 
 function applyKeyboardShift(h) {
     if (h.pressedPointers.size > 0) return;
-    if (h.appHandlesKeyboard && !h.embedded && !h.page) {
-        const win = globalThis.window;
-        if (win && Number.isFinite(win.scrollY) && win.scrollY !== 0 && typeof win.scrollTo === 'function') {
-            win.scrollTo(0, 0);
-        }
-    }
+    resetAppScrollDrift(h);
     const shift = keyboardShift(h);
-    const offsetTop = viewportOffsetTop(h);
-    const prevShift = h.keyboardShiftY || 0;
-    const prevOffset = h.viewportOffsetY || 0;
-    if (Math.abs(shift - prevShift) < 0.5 && Math.abs(offsetTop - prevOffset) < 0.5) return;
+    const prev = h.keyboardShiftY || 0;
+    if (Math.abs(shift - prev) < 0.5) return;
     h.keyboardShiftY = shift;
-    h.viewportOffsetY = offsetTop;
-    const translateY = offsetTop - shift;
-    const value = Math.abs(translateY) >= 0.5 ? `translate3d(0, ${translateY}px, 0)` : '';
+    const value = shift > 0 ? `translate3d(0, ${-shift}px, 0)` : '';
     const sibling = h.canvas.previousElementSibling;
     const targets = sibling?.hasAttribute?.('data-rune-cpu') ? [h.canvas, sibling, h.a11y] : [h.canvas, h.a11y];
     if (h.webImages) targets.push(h.webImages);
@@ -2909,11 +2913,12 @@ function visualViewportBox() {
     return { left: 0, top: 0, right: layoutW, bottom: layoutH, width: layoutW, height: layoutH };
 }
 
-// Updates the visual viewport vertical band `[top, bottom]` within `layoutH` (CSS px) and
-// whether the app consumes `Cx::keyboard_inset` / `Cx::visible_viewport`. Legacy apps without
+// Updates the unzoomed visual viewport vertical band `[top, bottom]` within `layoutH` (CSS px)
+// and whether the app consumes `Cx::keyboard_inset` / `Cx::visible_viewport`. Legacy apps without
 // `appHandlesKeyboard` shift covered fields upward; apps handling keyboard layout keep
-// `keyboardShiftY = 0`, reset `window.scrollY` drift, and compensate `visualViewport.offsetTop`.
-// Passing `layoutH <= 0` or `bottom <= top` clears any active shift or offset.
+// `keyboardShiftY = 0` (matching `Cx::visible_viewport` / `Cx::keyboard_inset` / `El::anchored`
+// in one 1:1 coordinate frame) while resetting iOS `window.scrollY` drift.
+// Passing `layoutH <= 0` or `bottom <= top` clears any active shift.
 export function syncVisualViewport(h, top, bottom, layoutH, appHandlesKeyboard = false) {
     h.appHandlesKeyboard = !!appHandlesKeyboard;
     h.visualViewport = layoutH > 0 && bottom > top ? { top, bottom, layoutH } : null;
@@ -2922,14 +2927,15 @@ export function syncVisualViewport(h, top, bottom, layoutH, appHandlesKeyboard =
 }
 
 // Canvas origin in layout-viewport (`position: fixed`) CSS coordinates: embedded and page
-// canvases use `getBoundingClientRect()` while full-window fixed canvases track their vertical
-// transform (`viewportOffsetY - keyboardShiftY`).
+// canvases use `getBoundingClientRect()` while full-window fixed canvases apply `keyboardShiftY`.
+// `position: fixed` shares layout-viewport coordinates with the canvas under pinch-zoom, so
+// `visualViewport.offsetLeft/offsetTop` is intentionally not added here.
 function caretOrigin(h) {
     if (h.embedded || h.page) {
         const box = h.canvas.getBoundingClientRect();
         return [Number.isFinite(box.left) ? box.left : 0, Number.isFinite(box.top) ? box.top : 0];
     }
-    return [0, (h.viewportOffsetY || 0) - (h.keyboardShiftY || 0)];
+    return [0, -(h.keyboardShiftY || 0)];
 }
 
 function placeCaretFields(h) {
@@ -4176,10 +4182,12 @@ export function cancelTouchHoldConfirm(h) {
     if (pending.timer) clearTimeout(pending.timer);
 }
 
-// Waits one post-deadline animation frame and a trailing user-visible macrotask (re-yielding up
-// to 2 turns if input is pending) before confirming a due touch hold. One rAF lets any
-// rAF-aligned touchmove or discrete pointerup cancel the hold while shaving 20-45 ms off iOS
-// long-press responsiveness compared to waiting two rAFs plus a background task.
+// Waits two animation frames and a trailing user-visible macrotask (re-yielding up to 2 turns if
+// input is pending) before confirming a due touch hold. After a main-thread stall, the first rAF
+// commits any overdue frame from the stall (flushing compositor/browser acks), the second rAF
+// runs on a fresh post-stall BeginMainFrame after rAF-aligned touchmove and discrete pointerup
+// delivery so stalled taps never mis-fire as long presses on Chromium, and `user-visible` priority
+// avoids `background` scheduler throttling once both frames have cleared.
 export function scheduleTouchHoldConfirm(h, attempt) {
     cancelTouchHoldConfirm(h);
     if (h.disposed) return;
@@ -4213,7 +4221,11 @@ export function scheduleTouchHoldConfirm(h, attempt) {
         token.raf = globalThis.requestAnimationFrame(() => {
             token.raf = 0;
             if (isCancelled()) return;
-            scheduleTask();
+            token.raf = globalThis.requestAnimationFrame(() => {
+                token.raf = 0;
+                if (isCancelled()) return;
+                scheduleTask();
+            });
         });
     } else {
         scheduleTask();
@@ -4289,9 +4301,8 @@ function ensureWebImagesLayer(h) {
     } else {
         layer.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;';
     }
-    const translateY = (h.viewportOffsetY || 0) - (h.keyboardShiftY || 0);
-    if (Math.abs(translateY) >= 0.5) {
-        layer.style.transform = `translate3d(0, ${translateY}px, 0)`;
+    if (h.keyboardShiftY > 0) {
+        layer.style.transform = `translate3d(0, ${-h.keyboardShiftY}px, 0)`;
     }
     // Place directly before a11y (same z-index, earlier in DOM order) so the images sit above
     // the canvas while the a11y mirror stays above them for selection and focus outlines.
@@ -4951,9 +4962,8 @@ export function destroy(h) {
     h.a11yByPath.clear();
     h.mirrorSel = false;
     h.scrollEls.clear();
-    if (h.keyboardShiftY || h.viewportOffsetY) {
+    if (h.keyboardShiftY) {
         h.keyboardShiftY = 0;
-        h.viewportOffsetY = 0;
         const sibling = h.canvas.previousElementSibling;
         if (sibling?.hasAttribute?.('data-rune-cpu')) sibling.style.transform = '';
         h.canvas.style.transform = '';
