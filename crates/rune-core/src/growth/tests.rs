@@ -848,3 +848,35 @@ fn stage_eps_uses_settle_when_aim_equals_target_without_final_frame_pop() {
     assert!(!g.moving() && !g.staged(), "fold must settle cleanly within 2 s");
     assert!((g.h - 395.0).abs() <= 1e-4 && g.v == 0.0, "expected settled 395.0, got h={} v={}", g.h, g.v);
 }
+
+#[test]
+fn large_coordinate_staged_fold_converges_without_f32_stall() {
+    let slow = Spring::new(1.0, 0.0);
+    for (stage, lift) in [
+        (Stage::StopAt(65_002.0), Lift::None),
+        (Stage::RideTo(65_002.0), Lift::None),
+        (Stage::RideTo(65_002.0), Lift::Easing { a: 65_002.0, b: -1.0 }),
+    ] {
+        let mut g = GrowTrack::settled(65_000.0);
+        g.set_kind(false, false, Some((FoldGlide { spring: slow, feather: None }, f32::INFINITY)));
+        g.retarget(65_002.0);
+        g.stage = stage;
+        g.lift = lift;
+        let mut frames = 0usize;
+        while g.moving() && frames < 240 {
+            for dt in substeps(1.0 / 60.0) {
+                g.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+            }
+            frames += 1;
+        }
+        assert!(frames > 15, "{stage:?}: must animate smoothly instead of snapping (frames={frames})");
+        assert!(
+            !g.moving() && !g.staged(),
+            "{stage:?} stalled at h={} (rem={}, v={})",
+            g.h,
+            65_002.0 - g.h,
+            g.v,
+        );
+        assert!((g.h - 65_002.0).abs() <= 1e-4 && g.v == 0.0, "expected settled 65_002.0, got h={} v={}", g.h, g.v);
+    }
+}

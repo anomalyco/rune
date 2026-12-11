@@ -660,3 +660,90 @@ fn collapse_tail_end_ignores_growing_stack_climbing_from_below() {
     }
     assert!(crossed_window, "faster opening row + slower shrinking tail must cross (818.0, 818.5]");
 }
+
+#[test]
+fn collapse_tail_end_preserves_hold_on_shrinking_pending_rewrap() {
+    struct HoldState {
+        side_w: f32,
+        row_h: f32,
+    }
+    fn view(s: &HoldState, _: &mut Cx<HoldState>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .child(el().key("base").w_full().h(500.0))
+            .child(el().key("rewrap").w_full().h(s.row_h));
+        row()
+            .size(480.0, 220.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .grow(1.0)
+                    .shrink()
+                    .h_full()
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(rows),
+            )
+            .child(el().key("side").w(s.side_w).h_full())
+    }
+
+    let mut rt = Runtime::new(
+        HoldState { side_w: 160.0, row_h: 100.0 },
+        view,
+        (480.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(scroll_state(&rt, "scroll").max, 380.0);
+    assert_eq!(scroll_state(&rt, "scroll").offset, 380.0);
+
+    // Widen the stack inside the same window so the new shorter row height (99.75 pt) sits in
+    // `pending_heights` during the width hold: layout end is 379.75 while presented max is 380.0.
+    rt.update(|s, _| {
+        s.side_w = 0.0;
+        s.row_h = 99.75;
+    });
+    rt.frame(0.0);
+
+    let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    let scroll_idx = rt.tree.node_index[&scroll_id];
+    let rows_id = rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
+    assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
+    assert!(rt.motion.stacks[&rows_id].moving, "width hold must keep stack moving");
+    assert!(
+        !rt.viewport_growing(scroll_idx),
+        "strictly shrinking pending rewrap must not mark viewport_growing",
+    );
+
+    {
+        let st = rt.scroll.scrolls.get_mut(&scroll_id).unwrap();
+        st.offset = 379.75;
+        st.pin();
+    }
+    for f in 0..8 {
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
+        assert!(!rt.viewport_growing(scroll_idx));
+        let st = scroll_state(&rt, "scroll");
+        assert!((st.max - 380.0).abs() <= 1e-6);
+        assert!(
+            (st.offset - 379.75).abs() <= 1e-6,
+            "frame {f}: shrinking pending rewrap broke collapse hold (offset={}, max={})",
+            st.offset,
+            st.max,
+        );
+    }
+
+    // Conversely, a pending rewrap taller than current height must still report `viewport_growing`.
+    rt.update(|s, _| {
+        s.side_w = 160.0;
+        s.row_h = 120.0;
+    });
+    rt.frame(0.0);
+    assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
+    assert!(
+        rt.viewport_growing(scroll_idx),
+        "growing pending rewrap must report viewport_growing",
+    );
+}

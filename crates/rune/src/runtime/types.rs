@@ -292,6 +292,15 @@ pub(super) struct Stack {
     pub(super) runs: Vec<growth_runs::GrowthRun>,
 }
 
+impl Stack {
+    /// Whether row `id` currently has an active or deferred target taller than its height.
+    #[inline]
+    pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {
+        g.target > g.h + 1.0 / 128.0
+            || self.pending_heights.get(id).is_some_and(|&h| h > g.h + 1.0 / 128.0)
+    }
+}
+
 /// A growth stack whose width changed: its rows measure at the new width at once, but their
 /// new heights wait until the width is stable, and a streaming row shrinks only a while after.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

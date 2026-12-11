@@ -66,6 +66,9 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) stacks: HashMap<NodeId, Stack>,
     /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
     pub(super) fold_headers: HashMap<NodeId, String>,
+    /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
+    /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
+    pub(super) ride_dy: HashMap<NodeId, f32>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
     /// Intentional cuts landed on the current frame while tracing (`--trace`).
@@ -124,6 +127,7 @@ impl MotionState {
             grows: HashMap::default(),
             stacks: HashMap::default(),
             fold_headers: HashMap::default(),
+            ride_dy: HashMap::default(),
             landing_holds: Default::default(),
             landed: Default::default(),
             reveals: HashMap::default(),
@@ -165,6 +169,8 @@ impl MotionState {
         self.fold_headers
             .retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.fold_headers, 16);
+        self.ride_dy.retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.ride_dy, 16);
         self.landing_holds.rest();
         self.landed.rest();
         shrink_map(&mut self.reveals, 32);
@@ -214,6 +220,7 @@ impl MotionState {
             .saturating_add(mb(&self.grows))
             .saturating_add(mb(&self.stacks))
             .saturating_add(mb(&self.fold_headers))
+            .saturating_add(mb(&self.ride_dy))
             .saturating_add(mb(&self.reveals))
             .saturating_add(vb(&self.reveals_kept))
             .saturating_add(vb(&self.matched))
@@ -508,6 +515,9 @@ impl MotionState {
                 }
                 keep
             });
+        }
+        if !self.ride_dy.is_empty() {
+            self.ride_dy.retain(|id, _| node_index.contains_key(id));
         }
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));

@@ -182,7 +182,7 @@ impl GrowTrack {
         } else {
             self.h
         };
-        let rem = (self.target - self.h).max(0.0);
+        let rem = (f64::from(self.target) - self.exact_h()).max(0.0) as f32;
         let d_stop = (self.target - h_z).max(0.0);
         let v_parab = ((beta * beta + 8.0 * a_stop * d_stop).sqrt() - beta) * 0.5;
         let k_app = if superseded {
@@ -234,13 +234,13 @@ impl GrowTrack {
         } else {
             self.v = v_next;
         }
-        let next_h = self.h + self.v * dt;
-        if next_h >= self.target {
-            self.h = self.target;
+        let next_h = self.exact_h() + f64::from(self.v) * f64::from(dt);
+        if next_h >= f64::from(self.target) {
+            self.set_exact_h(f64::from(self.target));
             self.v = 0.0;
             self.a = 0.0;
         } else {
-            self.h = next_h;
+            self.set_exact_h(next_h);
         }
         self.age += dt;
     }

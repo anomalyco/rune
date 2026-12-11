@@ -288,9 +288,12 @@ impl RuntimeCore {
         {
             self.scroll.requests.step(requests::Event::NewTail { viewport: &nodes[s].path, key: &nodes[last].path });
         }
-        stack.growing = !stack.pending_heights.is_empty()
-            || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.target > g.h + 1.0 / 128.0));
-        stack.moving = stack.growing || !stack.closing.is_empty()
+        stack.growing = order.iter().any(|r| {
+            self.motion.grows.get(r).is_some_and(|g| stack.row_growing(r, g))
+        });
+        stack.moving = stack.growing
+            || !stack.pending_heights.is_empty()
+            || !stack.closing.is_empty()
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.moving()));
         // Order holds the rows this commit brought and the ones still closing; no others.
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
