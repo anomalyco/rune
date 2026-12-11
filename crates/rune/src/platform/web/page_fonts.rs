@@ -8,11 +8,10 @@
 //! updates automatically when host-page CSS `@font-face` fonts finish loading.
 
 use std::borrow::Cow;
-use std::fmt::Write as _;
-use std::sync::Arc;
 
-use parley::fontique::{Blob, Collection, CollectionOptions, FontStyle};
 use wasm_bindgen::{JsCast, prelude::*};
+
+use super::web_math::page_fonts::{extract_face0_meta, write_weight_descriptor};
 
 #[wasm_bindgen(module = "/src/platform/web/platform.js")]
 extern "C" {
@@ -101,9 +100,10 @@ pub(super) fn share_later(fonts: &'static [&'static [u8]]) {
     });
 }
 
-/// Adds each font file's faces to the page under the family names Rune knows them by.
+/// Adds each font file's face 0 to the page under the family name Rune knows it by, inspecting
+/// SFNT tables directly without cloning the font bytes.
 pub(super) fn share<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) {
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut weight_buf = String::with_capacity(16);
     for bytes in fonts {
         let sfnt: Cow<'a, [u8]> = if crate::text::is_woff2(bytes) {
             let Ok(decoded) = crate::text::decode_woff2(bytes) else {
@@ -113,22 +113,12 @@ pub(super) fn share<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) {
         } else {
             Cow::Borrowed(bytes)
         };
-        let mut weight_buf = String::with_capacity(16);
-        for (id, faces) in collection.register_fonts(Blob::new(Arc::new(sfnt.into_owned())), None) {
-            let Some(family) = collection.family_name(id) else { continue };
-            // A collection file's later faces would need their own file; its first is the one.
-            for face in faces.iter().filter(|f| f.index() == 0) {
-                weight_buf.clear();
-                if let Some(r) = crate::text::face_weights::declared(family, face.weight().value()) {
-                    write!(weight_buf, "{} {}", r.0, r.1).ok();
-                } else if let Some(a) = face.axes().iter().find(|a| a.tag.to_be_bytes() == *b"wght") {
-                    write!(weight_buf, "{} {}", a.min, a.max).ok();
-                } else {
-                    write!(weight_buf, "{}", face.weight().value()).ok();
-                }
-                let style = match face.style() { FontStyle::Normal => "normal", FontStyle::Italic => "italic", FontStyle::Oblique(_) => "oblique" };
-                add_font_face(family, bytes, &weight_buf, style);
-            }
-        }
+        // A collection file's later faces would need their own file; its first is the one.
+        let Some(meta) = extract_face0_meta(&sfnt) else {
+            continue;
+        };
+        let declared = crate::text::face_weights::declared(&meta.family, meta.weight);
+        write_weight_descriptor(&mut weight_buf, meta.weight, meta.wght_axis, declared);
+        add_font_face(&meta.family, bytes, &weight_buf, meta.style.as_css());
     }
 }

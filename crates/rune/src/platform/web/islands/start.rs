@@ -112,16 +112,39 @@ impl IslandManager {
             {
                 *pending_gpu.borrow_mut() = Some(share_webgpu_canvas(shared_gpu, &canvas));
             } else {
-                let (gpu_slot, gpu_proxy, features, shared_core) = (
+                let (gpu_slot, gpu_proxy, features, srgb_blend, shared_core, control) = (
                     pending_gpu.clone(),
                     proxy.clone(),
                     pending.compositor_features,
+                    pending.srgb_blend,
                     pending.shared.clone(),
+                    pending.control.clone(),
                 );
                 wasm_bindgen_futures::spawn_local(async move {
-                    let res = gpu::gpu(canvas, features, &shared_core.quitting, false)
-                        .await
-                        .map(|(gpu, surface)| gpu::ReadyGpu { gpu, surface, renderer: None });
+                    let res = match gpu::gpu(canvas, features, &shared_core.quitting, false).await {
+                        Ok((gpu, surface)) => {
+                            let backend = gpu.adapter.get_info().backend;
+                            if backend == wgpu::Backend::BrowserWebGpu
+                                && let Some(format) = super::super::pipelines::surface_render_format(&gpu, &surface, srgb_blend)
+                                && super::super::pipelines::warm(&gpu.device, format).await.is_some()
+                            {
+                                crate::marks::mark("web.gpu.warmed");
+                            }
+                            if shared_core.quitting.load(std::sync::atomic::Ordering::Acquire)
+                                || control.unmount_requested()
+                            {
+                                gpu.device.destroy();
+                                // Mark the cancelled slot unmounted and wake `Wake::Islands` so
+                                // `IslandManager` removes the slot, unregisters its canvas ID from
+                                // `IslandRegistry`, and restores borrowed canvas styles.
+                                crate::app::IslandHandle { inner: control }.unmount();
+                                gpu_proxy.send_event(Wake::Islands).ok();
+                                return;
+                            }
+                            Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
+                        }
+                        Err(err) => Err(err),
+                    };
                     *gpu_slot.borrow_mut() = Some(res);
                     gpu_proxy.send_event(Wake::Islands).ok();
                 });
@@ -163,6 +186,12 @@ impl IslandManager {
         let mut spawned_sub_islands = Vec::new();
         for slot in &mut self.slots {
             if slot.running.borrow().is_some() || slot.pending.is_none() {
+                continue;
+            }
+            if slot.control.unmount_requested()
+                || slot.shared.quitting.load(std::sync::atomic::Ordering::Acquire)
+            {
+                failed_ids.push(slot.id);
                 continue;
             }
             if slot.fonts.borrow().is_none() || slot.pending_gpu.borrow().is_none() {

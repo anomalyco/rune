@@ -736,8 +736,9 @@ async fn deliver_gpu(
                     Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
                 }
             } else {
-                if let (Some((size, srgb)), Some(warmed_slot)) = (canvas_now, &warmed)
-                    && let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb, false)
+                let srgb = canvas_now.map_or(srgb_blend, |(_, s)| s);
+                if let Some(warmed_slot) = &warmed
+                    && let Some(format) = pipelines::surface_render_format(&gpu, &surface, srgb)
                     && let Some(w) = pipelines::warm(&gpu.device, format).await
                 {
                     crate::marks::mark("web.gpu.warmed");
