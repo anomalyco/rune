@@ -650,7 +650,9 @@ impl RuntimeCore {
                 .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
             let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
-            if !items.is_empty() {
+            if let Some(handled) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, tx) {
+                if handled { return true; }
+            } else if !items.is_empty() {
                 let vertical = VERTICAL_ROLES.contains(&self.tree.nodes[g].role());
                 // A right-to-left row's first item is at its right: Left goes on to the next.
                 let (back, ahead) = if self.tree.nodes[g].flow() == crate::el::Flow::Rtl { (Key::Right, Key::Left) } else { (Key::Left, Key::Right) };
@@ -741,7 +743,7 @@ impl RuntimeCore {
     /// The item Page Down (or Up) moves to from `items[pos]`: the farthest one still inside a
     /// viewport's height of it, as a list's highlight pages in AppKit, at least one item on and
     /// stopping at the ends. Without a scroll view around it, the last (or first).
-    fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
+    pub(super) fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
         let at = &self.tree.nodes[items[pos]];
         let page = std::iter::successors(at.parent(), |&p| self.tree.nodes[p].parent())
             .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.tree.nodes[v].local.h);

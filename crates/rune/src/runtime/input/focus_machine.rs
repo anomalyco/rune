@@ -322,6 +322,17 @@ pub(in crate::runtime) enum FocusRequest {
     Focus(Option<String>, String, bool, crate::el::FocusAsk),
 }
 
+/// Deferred focus transfer to an unmounted virtual list row being scrolled into view by
+/// `focus_group` navigation (`Arrow`, `Home`, `End`, `PageUp`/`PageDown`, type-select).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct PendingVirtualFocus {
+    pub(in crate::runtime) group_path: String,
+    pub(in crate::runtime) list_path: String,
+    pub(in crate::runtime) row_key: String,
+    pub(in crate::runtime) prefer_last: bool,
+    pub(in crate::runtime) ring: bool,
+}
+
 /// A list's type-select: nothing typed, or a prefix and when its last letter arrived.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum TypeSelect {
@@ -476,6 +487,8 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) focus_request: Option<FocusRequest>,
     /// `Tx::focus_when_shown*` still waiting for its element: optional ancestor scope key, target key, and whether its ring shows.
     pub(in crate::runtime) focus_owed: Option<(Option<String>, String, bool)>,
+    /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
+    pub(in crate::runtime) pending_virtual_focus: Option<PendingVirtualFocus>,
     /// Focused text fields that unmounted without being blurred: while another field holds focus,
     /// remounting one with its old `focused = true` flag does not steal focus back.
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,
@@ -547,6 +560,7 @@ impl KeyboardState {
             focus_before_commit: None,
             focus_request: None,
             focus_owed: None,
+            pending_virtual_focus: None,
             focus_returned: false,
             last_key_consumed: false,
             in_magic_tap: false,

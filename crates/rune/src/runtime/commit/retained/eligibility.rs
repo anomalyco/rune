@@ -625,7 +625,7 @@ impl RuntimeCore {
         if self.host.content_sizing.fits_any() {
             return Some(RetainedFallbackReason::ContentSizingWindow);
         }
-        if self.kbd.focus_request.is_some() {
+        if self.kbd.focus_request.is_some() || self.kbd.pending_virtual_focus.is_some() {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
         if self.commit.layout.live_count() != self.tree.nodes.len() {

@@ -12,6 +12,7 @@ mod magic_tap_tests;
 mod query;
 mod set;
 mod sync;
+mod virtual_group;
 
 pub(in crate::runtime) use link_focus::ReportedLinkFocus;
 pub(in crate::runtime) use query::is_menu_modal_node;
@@ -738,6 +739,9 @@ mod tab_always_tests;
 
 #[cfg(test)]
 mod type_select_tests;
+
+#[cfg(test)]
+mod virtual_group_tests;
 #[cfg(test)]
 #[path = "../focus_tests.rs"]
 mod tests;

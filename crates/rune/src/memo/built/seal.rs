@@ -243,6 +243,7 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             + usize::from(r.virtual_row_heights.is_some())
             + usize::from(r.virtual_row_estimates.is_some())
             + usize::from(r.virtual_row_set_pos.is_some())
+            + usize::from(r.virtual_row_labels.is_some())
             + usize::from(r.virtual_items.is_some());
         bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
         if let Some(sh) = r.virtual_sticky_headers.as_deref() {

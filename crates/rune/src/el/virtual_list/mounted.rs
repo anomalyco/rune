@@ -346,6 +346,7 @@ impl VirtualList {
         self.grid_row_map.clear();
         self.grid_avail_w = 0.0;
         self.set_pos = None;
+        self.row_labels = None;
         self.eager_set_items = None;
         self.shown.clear();
         self.drawn.clear();

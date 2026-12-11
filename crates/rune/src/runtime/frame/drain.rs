@@ -160,6 +160,7 @@ impl RuntimeCore {
             // The user's own key or press takes over from a `Tx::focus_when_shown` still waiting.
             if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)) {
                 self.kbd.focus_owed = None;
+                self.kbd.pending_virtual_focus = None;
             }
             // State may have requested focus on a newly mounted field. Resolve the new tree before
             // routing this frame's text, not after it has gone to the previous field.

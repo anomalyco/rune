@@ -157,6 +157,7 @@ impl Measurement<'_> {
         }
         v.indexed = source.is_some();
         v.set_pos = el.cold.virtual_row_set_pos.clone();
+        v.row_labels = el.cold.virtual_row_labels.clone();
         v.eager_set_items = (source.is_none() && v.set_pos.is_none())
             .then(|| crate::el::virtual_rows::EagerSetItems::from_children(&el.children));
         #[cfg(debug_assertions)]

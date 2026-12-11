@@ -7,7 +7,7 @@ use crate::El;
 use crate::el::ElFlags;
 use crate::states::downcast;
 
-use super::{RowHeights, RowSetPos, RowSource};
+use super::{RowHeights, RowLabels, RowSetPos, RowSource};
 
 impl El {
     /// Window keyed rows of a growth stack inside a vertical scroll viewport.
@@ -374,6 +374,40 @@ impl El {
         f: impl Fn(usize) -> Option<(usize, Option<usize>)> + 'static,
     ) -> Self {
         self.cold_mut().virtual_row_set_pos = Some(RowSetPos(Rc::new(f)));
+        self
+    }
+
+    /// Supplies a lightweight searchable label per item index `0..count` for a virtual list
+    /// inside an [`El::focus_group`] (`menu`, `listbox`, `list`, `tree`, `tablist`), so
+    /// type-select jumps to matching unmounted rows and scrolls them into view without eagerly
+    /// building every row.
+    ///
+    /// Return an empty string (`""`) for non-selectable rows such as section headers or dividers
+    /// so type-select skips them. When omitted, type-select searches mounted rows' [`El::label`]s
+    /// only.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, el};
+    /// # struct App { names: Vec<String> }
+    /// # let s = App { names: vec!["Apple".into(), "Zebra".into()] };
+    /// # let _list: rune::El =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("list").role("listbox").focus_group().growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.names.len(),
+    ///             24.0,
+    ///             |_: &App, i| format!("row-{i}").into(),
+    ///             |s: &App, i| el().h(24.0).role("option").label(&s.names[i]).focusable(true),
+    ///         )
+    ///         .virtual_row_labels(|s: &App, i| s.names[i].as_str().into()),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_row_labels<S: 'static>(
+        mut self,
+        label: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+    ) -> Self {
+        self.cold_mut().virtual_row_labels = Some(RowLabels::new(label));
         self
     }
 

@@ -89,6 +89,43 @@ impl std::fmt::Debug for RowSetPos {
     }
 }
 
+type RowLabelFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>;
+
+/// Callback from [`El::virtual_row_labels`](crate::El::virtual_row_labels), supplying a
+/// searchable label per item index from window state for type-select across unmounted rows.
+#[derive(Clone)]
+pub(crate) struct RowLabels(pub(crate) Rc<RowLabelFn>);
+
+impl RowLabels {
+    pub(crate) fn new<S: 'static>(
+        f: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+    ) -> Self {
+        Self(Rc::new(key_fn(move |s, i| f(state::<S>(s), i))))
+    }
+
+    pub(crate) fn new_erased(
+        f: impl for<'a> Fn(crate::states::StateRef<'a>, usize) -> Cow<'a, str> + 'static,
+    ) -> Self {
+        Self(Rc::new(key_fn(move |s, i| f(crate::states::StateRef::new(s), i))))
+    }
+
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub(crate) fn get<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
+        (self.0)(state, index)
+    }
+}
+
+impl std::fmt::Debug for RowLabels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowLabels(..)")
+    }
+}
+
 /// Ordered-set item ordinals computed from all eager [`El::virtualize`](crate::El::virtualize)
 /// children before windowing culls offscreen rows, matching Chromium's `ComputeSetSizePosInSet`.
 #[derive(Debug, Default)]
