@@ -45,7 +45,16 @@ pub(in crate::runtime) fn offset_snap_rect(
 /// parent's resting rounding match. Each edge's correction toward its resting rounding passes
 /// through `ease(edge, correction)`.
 #[inline]
-pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, mut ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
+pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
+    snap_with(r, motion, rigid, parent, false, ease)
+}
+
+/// Like [`snap`], with `cap_thin` keeping out-of-flow/pinned thin bars (`0.5 <= extent <= 1.5` px,
+/// matching [`line_width`] for 1 pt strokes at 1×–1.5×) at a uniform 1 px extent instead of
+/// doubling to 2 px when `rest_a` and `rest_b` straddle a half-pixel. In-flow boxes pass
+/// `cap_thin = false` so flush flex/grid siblings share their rounded edge with zero seam.
+#[inline]
+pub(super) fn snap_with(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, cap_thin: bool, mut ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
     let mut out = r;
     let mut rest = Rest { exact: [0.0; 4], at: [0.0; 4] };
     // A scaled layer's edges and its scaled rigid translation each land a little off the 1/64 px
@@ -66,10 +75,7 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
         let shift = round(rigid[axis]);
         let (lo, hi) = parent.and_then(|p| resting(p, axis, (rest_a, rest_b))).unwrap_or_else(|| {
             let lo = round(rest_a);
-            // Keep thin rules/underlines (`0.5 <= extent <= 1.5` px, matching `line_width` for
-            // 1 pt strokes at 1x–1.5x) at a uniform 1 px thickness instead of doubling to 2 px
-            // when `rest_a` and `rest_b` straddle opposite sides of a half-pixel.
-            let hi = if extent <= 1.5 { lo + 1.0 } else { round(rest_b).max(lo + 1.0) };
+            let hi = if cap_thin && extent <= 1.5 { lo + 1.0 } else { round(rest_b).max(lo + 1.0) };
             (lo, hi)
         });
         (rest.at[a], rest.at[b]) = (lo, hi);
@@ -132,9 +138,9 @@ pub(in crate::runtime) fn frames(v: &crate::el::Visual) -> bool {
 
 /// The correction a box at rest last frame drew with, now that it starts to glide from `r`:
 /// its rounding here, eased toward its centred one over the first pixel it is off centre.
-pub(super) fn start(r: [f32; 4], rigid: [f32; 2], parent: Option<Rest>) -> [f32; 4] {
+pub(super) fn start(r: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, cap_thin: bool) -> [f32; 4] {
     let mut now = [0.0; 4];
-    snap(r, [0.0; 4], rigid, None, |k, c| {
+    snap_with(r, [0.0; 4], rigid, None, cap_thin, |k, c| {
         now[k] = c;
         c
     });

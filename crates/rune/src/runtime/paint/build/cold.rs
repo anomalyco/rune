@@ -273,6 +273,64 @@ impl RuntimeCore {
         pcold.paint_fade_origin[slot] = o1;
     }
 
+    /// Pre-scroll vertical rigid translation `(rigid_y, rigid_err, snap_contain_y, outer_scroll)`
+    /// for a vertical sticky element pinned to scroll viewport `v`'s edge.
+    pub(in crate::runtime) fn sticky_pinned_base_y(
+        &self,
+        v: usize,
+    ) -> (f32, f64, f32, Option<InhCold>) {
+        let Some(&v_inh) = self.paint.inh_scratch.get(v) else {
+            return (0.0, 0.0, 0.0, None);
+        };
+        let vn = &self.tree.nodes[v];
+        let v_cold = self.paint.inh_cold_of(&v_inh);
+        let snap_contain_y = v_cold.snap_contain[1];
+        let self_contained = vn.vis.cold.get().and_then(|c| c.paint_contain)
+            == Some(crate::el::PaintContain::SelfOrigin);
+        if self_contained || vn.above.is_some() {
+            return (snap_contain_y, 0.0, snap_contain_y, None);
+        }
+        let base_inh = vn
+            .parent()
+            .and_then(|p| self.paint.inh_scratch.get(p).copied())
+            .unwrap_or_else(|| self.root_inh());
+        let base_cold = *self.paint.inh_cold_of(&base_inh);
+        let rdy = self.paint.row_dy_at(v);
+        let vorig = self.virtual_growth_origin(v);
+        let vstuck = self.scroll.stuck.get(v).map_or(0.0, |s| s[1]);
+        let contain_delta = snap_contain_y - base_cold.snap_contain[1];
+        let (rigid_y, rigid_err) = if rdy == 0.0 && vorig == 0.0 && vstuck == 0.0 {
+            if contain_delta == 0.0 {
+                (base_inh.rigid[1], base_cold.scroll_rigid_err)
+            } else {
+                let mut ry = base_inh.rigid[1];
+                let mut re = base_cold.scroll_rigid_err;
+                if re != 0.0 {
+                    scroll_pose::add_f32_err(&mut ry, &mut re, contain_delta);
+                } else {
+                    ry += contain_delta;
+                }
+                (ry, re)
+            }
+        } else {
+            let drawn = self
+                .scroll
+                .scrolls
+                .get(&vn.id)
+                .map_or(0.0, |st| st.drawn.y());
+            let sum = (f64::from(v_inh.rigid[1]) + v_cold.scroll_rigid_err) + drawn;
+            let ry = sum as f32;
+            let re = if base_cold.in_scroll {
+                sum - f64::from(ry)
+            } else {
+                0.0
+            };
+            (ry, re)
+        };
+        let outer_scroll = base_cold.in_scroll.then_some(base_cold);
+        (rigid_y, rigid_err, snap_contain_y, outer_scroll)
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_sticky_inh_active(
@@ -319,40 +377,75 @@ impl RuntimeCore {
             }
             pinh.dy += dy;
             pinh.scroll_rigid(1, dy);
-            // A header stuck vertically cancels the viewport scroll offset and pins to the
-            // viewport edge; drop any inherited content-reflow phase so it stays flush with it.
-            // Also clear when already flush at the sticky edge (`dy == 0.0` at `scroll == 0.0`)
-            // so scrolling slightly never flips `in_scroll` / `snap_phase` on a stationary header.
-            let edge_eps = 1.0 / (64.0 * self.env.scale.max(1.0)) + 1e-4;
-            let at_sticky_edge = match edge {
+            // When pinned to the viewport's sticky edge (including already flush at `scroll == 0`),
+            // rebase vertical rigid snap and scroll phase to the viewport's own pre-scroll state.
+            // Keeping the document-to-edge offset `-(H - edge)` inside `pinh.rigid[1]` while
+            // dropping `snap_phase` would evaluate `round(H) + round(edge - H)` instead of
+            // `round(edge)`, causing a 1 px backward jump or gap on non-flush sticky headers.
+            let pinned_to_edge = match edge {
                 crate::el::StickyEdge::Top => {
                     frame[0].is_finite()
-                        && (top - (frame[0] + eff_inset)).abs() <= edge_eps
-                        && frame[3] > rect[1]
+                        && ((top + dy) - (frame[0] + eff_inset)).abs() <= 1e-3
+                        && (dy > 0.0 || frame[3] > rect[1])
                 }
                 crate::el::StickyEdge::Bottom => {
                     frame[1].is_finite()
-                        && (rect[1] - (frame[1] - eff_inset)).abs() <= edge_eps
-                        && frame[2] < rect[0]
+                        && ((rect[1] + dy) - (frame[1] - eff_inset)).abs() <= 1e-3
+                        && (dy < 0.0 || frame[2] < rect[0])
                 }
                 crate::el::StickyEdge::Left | crate::el::StickyEdge::Right => false,
             };
-            let clear_snap = (dy != 0.0 || at_sticky_edge) && {
+            if pinned_to_edge && let Some(v) = viewport {
+                let (rigid_y, rigid_err, snap_contain_y, outer_scroll) =
+                    self.sticky_pinned_base_y(v);
+                pinh.rigid[1] = rigid_y;
                 let c = pcold_buf
                     .as_ref()
                     .unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-                c.in_scroll
-                    || c.snap_phase != 0.0
-                    || c.snap_phase_err != 0.0
-                    || c.snap_phase_exact != 0.0
-                    || c.snap_shift_int != 0
-                    || c.scroll_dy_err != 0.0
-                    || c.scroll_rigid_err != 0.0
-                    || c.has_exact_anchor
-            };
-            if clear_snap {
-                let pc = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
-                pc.clear_scroll_snap();
+                let need_cold = match outer_scroll {
+                    Some(oc) => {
+                        !c.in_scroll
+                            || c.snap_phase != oc.snap_phase
+                            || c.snap_phase_err != oc.snap_phase_err
+                            || c.snap_phase_exact != oc.snap_phase_exact
+                            || c.snap_shift_int != oc.snap_shift_int
+                            || c.scroll_dy_err != oc.scroll_dy_err
+                            || c.scroll_rigid_err != rigid_err
+                            || c.exact_anchor_y != oc.exact_anchor_y
+                            || c.exact_anchor_to_y != oc.exact_anchor_to_y
+                            || c.has_exact_anchor != oc.has_exact_anchor
+                            || c.snap_contain[1] != snap_contain_y
+                    }
+                    None => {
+                        c.in_scroll
+                            || c.snap_phase != 0.0
+                            || c.snap_phase_err != 0.0
+                            || c.snap_phase_exact != 0.0
+                            || c.snap_shift_int != 0
+                            || c.scroll_dy_err != 0.0
+                            || c.scroll_rigid_err != 0.0
+                            || c.has_exact_anchor
+                            || c.snap_contain[1] != snap_contain_y
+                    }
+                };
+                if need_cold {
+                    let pc = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
+                    if let Some(oc) = outer_scroll {
+                        pc.snap_phase = oc.snap_phase;
+                        pc.snap_phase_err = oc.snap_phase_err;
+                        pc.snap_phase_exact = oc.snap_phase_exact;
+                        pc.snap_shift_int = oc.snap_shift_int;
+                        pc.scroll_dy_err = oc.scroll_dy_err;
+                        pc.scroll_rigid_err = rigid_err;
+                        pc.exact_anchor_y = oc.exact_anchor_y;
+                        pc.exact_anchor_to_y = oc.exact_anchor_to_y;
+                        pc.has_exact_anchor = oc.has_exact_anchor;
+                        pc.in_scroll = true;
+                    } else {
+                        pc.clear_scroll_snap();
+                    }
+                    pc.snap_contain[1] = snap_contain_y;
+                }
             }
             let slot = if edge == crate::el::StickyEdge::Top {
                 1

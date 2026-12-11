@@ -44,7 +44,7 @@ use rune_motion::{NodeId, Presented, Rect};
 use crate::runtime::HashMap;
 
 mod edges;
-use edges::{resting, start};
+use edges::{resting, snap_with, start};
 pub(in crate::runtime) use edges::{frames, hairline, line_width, offset_delta_px, offset_snap_rect, snap};
 
 /// How far each edge of a moving node is from where it comes to rest (device px), and that
@@ -231,6 +231,7 @@ pub(in crate::runtime) struct RigidSnap {
     pub(in crate::runtime) off_d_rest: [f32; 2],
     pub(in crate::runtime) off_d_now: [f32; 2],
     pub(in crate::runtime) parent_off_shift: [f32; 2],
+    pub(in crate::runtime) cap_thin: bool,
 }
 
 impl RigidSnap {
@@ -443,17 +444,18 @@ impl Glides {
     /// `rigid` from `Inherit::rigid` in device px and `parent` from `Inherit::parent`, and its
     /// resting edges for its children.
     #[inline]
-    pub(in crate::runtime) fn at_rest(&mut self, id: NodeId, r: [f32; 4], rigid: [f32; 2], parent: Option<Parent>) -> ([f32; 4], Option<Parent>) {
+    pub(in crate::runtime) fn at_rest(&mut self, id: NodeId, r: [f32; 4], rigid: [f32; 2], parent: Option<Parent>, cap_thin: bool) -> ([f32; 4], Option<Parent>) {
         // Centred in a parent that still glides, it goes with the parent's glide.
         let gliding = |p: &Parent| p.left != [0.0; 4] && (0..2).any(|a| resting(p.rest, a, (r[a] - rigid[a], r[a + 2] - rigid[a])).is_some());
         if let Some(p) = parent.filter(gliding) {
-            let (out, parent) = self.glide(id, Motion { by: [0.0; 4], rest: r, k: 1.0 }, r, RigidSnap::rigid_only(rigid), Some(p));
+            let ctx = RigidSnap { cap_thin, ..RigidSnap::rigid_only(rigid) };
+            let (out, parent) = self.glide(id, Motion { by: [0.0; 4], rest: r, k: 1.0 }, r, ctx, Some(p));
             return (out, Some(parent));
         }
         if self.gliding & glide_bit(id) != 0 {
             self.glides.remove(&id);
         }
-        let (out, rest) = snap(r, [0.0; 4], rigid, parent.map(|p| p.rest), |_, c| c);
+        let (out, rest) = snap_with(r, [0.0; 4], rigid, parent.map(|p| p.rest), cap_thin, |_, c| c);
         (out, Some(Parent { rest, now: rest, left: [0.0; 4] }))
     }
 
@@ -462,7 +464,7 @@ impl Glides {
     /// [`Self::at_rest`]. `layer` is `Inherit::layer` and `sc` the node's scale. Its resting
     /// edges come back only where it snaps on the plain grid.
     pub(in crate::runtime) fn snapped(&mut self, id: NodeId, motion: Option<Motion>, (r, unscaled): ([f32; 4], [f32; 4]), snap_ctx: RigidSnap, (layer, sc): (u32, f32), parent: Option<Parent>) -> ([f32; 4], Option<Parent>) {
-        let rigid = snap_ctx.rigid;
+        let (rigid, cap_thin) = (snap_ctx.rigid, snap_ctx.cap_thin);
         // Snapping to the unscaled grid fades in over the last pixel scaling moves the edges, so
         // a scale settling at 1 lands on the grid without a jump. In a layer that is how far
         // its scale moves the layer's edges, the same for every box in it.
@@ -478,12 +480,12 @@ impl Glides {
         let mut rest = None;
         if weight > 0.0 {
             let (snapped, at) = match motion {
-                None => self.at_rest(id, unscaled, rigid, parent),
+                None => self.at_rest(id, unscaled, rigid, parent, cap_thin),
                 Some(m) if l.to == 0.0 || weight >= 1.0 => {
                     let (out, at) = self.glide(id, m, unscaled, snap_ctx, parent);
                     (out, Some(at))
                 }
-                Some(m) => (snap(unscaled, m.by, rigid, None, |_, c| c).0, None),
+                Some(m) => (snap_with(unscaled, m.by, rigid, None, cap_thin, |_, c| c).0, None),
             };
             rest = at.filter(|_| plain || near_unscaled);
             for k in 0..4 {
@@ -508,7 +510,7 @@ impl Glides {
             });
             // Each box lets go of it over the first pixel it moves from that rest.
             let w = w * (1.0 - weight) * (1.0 - far(r, m)).clamp(0.0, 1.0);
-            let (at, _) = snap(m, [0.0; 4], rigid, None, |_, c| c);
+            let (at, _) = snap_with(m, [0.0; 4], rigid, None, cap_thin, |_, c| c);
             for k in 0..4 {
                 let c = (at[k] - m[k]) * w;
                 out[k] += c;
@@ -516,10 +518,10 @@ impl Glides {
             }
         }
         let at = match motion {
-            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, RigidSnap::rigid_only(rigid), None).0,
-            _ if l.to > 0.0 => self.at_rest(id, r, rigid, None).0,
+            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, RigidSnap { cap_thin, ..RigidSnap::rigid_only(rigid) }, None).0,
+            _ if l.to > 0.0 => self.at_rest(id, r, rigid, None, cap_thin).0,
             // Moving: where holding still would take it, to know if it has anywhere to go.
-            _ => snap(r, [0.0; 4], rigid, None, |_, c| c).0,
+            _ => snap_with(r, [0.0; 4], rigid, None, cap_thin, |_, c| c).0,
         };
         if l.to == 1.0 && weight == 0.0 {
             return (at, None);
@@ -534,7 +536,7 @@ impl Glides {
     }
 
     fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], snap_ctx: RigidSnap, parent: Option<Parent>) -> ([f32; 4], Parent) {
-        let RigidSnap { rigid, self_origin, self_delta, off_d_rest, off_d_now, parent_off_shift } = snap_ctx;
+        let RigidSnap { rigid, self_origin, self_delta, off_d_rest, off_d_now, parent_off_shift, cap_thin } = snap_ctx;
         let free: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
         let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
         let mut g = match self.glides.get(&id) {
@@ -592,7 +594,7 @@ impl Glides {
                                 }
                             }
                         });
-                        let c = start(r_start, r_prev, p_now);
+                        let c = start(r_start, r_prev, p_now, cap_thin);
                         core::array::from_fn(|k| c[k] + shift[k % 2] + off_shift[k % 2])
                     }
                 };
@@ -600,7 +602,7 @@ impl Glides {
                 Glide { rest: m.rest, k: m.k, rest_px, from, to: from, span: m.by, seen: 0, self_origin, off_d: off_d_rest, follow, parent: parent_rest }
             }
         };
-        let (out, rest) = snap(r, m.by, rigid, parent.map(|p| p.rest), |k, c| {
+        let (out, rest) = snap_with(r, m.by, rigid, parent.map(|p| p.rest), cap_thin, |k, c| {
             g.to[k] = c;
             g.at(k, c, m.by[k], follow[k])
         });

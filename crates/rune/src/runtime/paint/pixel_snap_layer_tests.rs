@@ -28,17 +28,17 @@ fn a_node_at_rest_lets_go_of_its_glide_and_others_keep_theirs() {
     let still = snap(r, [0.0; 4], [0.0; 2], None, |_, c| c).0;
     let mut g = Glides::default();
     g.begin_frame(0.0, size);
-    assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+    assert_eq!(g.at_rest(a, r, [0.0; 2], None, false).0, still);
     assert!(g.glides.is_empty() && g.gliding == 0, "nothing glides: at rest records nothing");
 
     g.begin_frame(1.0 / 60.0, size);
     g.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None);
     assert!(g.glides.contains_key(&a) && g.gliding & glide_bit(a) != 0);
-    assert_eq!(g.at_rest(b, r, [0.0; 2], None).0, still);
+    assert_eq!(g.at_rest(b, r, [0.0; 2], None, false).0, still);
     assert!(g.glides.contains_key(&a) && !g.glides.contains_key(&b), "another node at rest leaves a's glide");
 
     g.begin_frame(2.0 / 60.0, size);
-    assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+    assert_eq!(g.at_rest(a, r, [0.0; 2], None, false).0, still);
     assert!(!g.glides.contains_key(&a), "a at rest lets go of its glide");
 
     // Gliding again starts over from where it draws at rest, as a node that never glided.

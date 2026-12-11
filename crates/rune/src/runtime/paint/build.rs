@@ -460,10 +460,11 @@ impl RuntimeCore {
             } else {
                 pcold.snap_layer
             };
+            let cap_thin = !n.in_flow();
             let (mut r, snap_rest) = if !snaps {
                 (r_paint_exact, None)
             } else if rest.is_none() && !press_gliding && frac_rest_edges.is_none() && unscaled {
-                self.paint.pixel_snap.at_rest(n.id, r_paint_exact, rigid, pcold.snap_parent.filter(|_| !marquee_snap))
+                self.paint.pixel_snap.at_rest(n.id, r_paint_exact, rigid, pcold.snap_parent.filter(|_| !marquee_snap), cap_thin)
             } else {
                 let growth_row = row_h >= 0.0;
                 let mut frac_applied = false;
@@ -508,6 +509,7 @@ impl RuntimeCore {
                     off_d_rest,
                     off_d_now,
                     parent_off_shift,
+                    cap_thin,
                 };
                 self.paint.pixel_snap.snapped(n.id, motion, (r_paint_exact, raw), snap_ctx, (snap_layer, sc), pcold.snap_parent.filter(|_| !marquee_snap))
             };
