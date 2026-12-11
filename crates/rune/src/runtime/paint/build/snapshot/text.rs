@@ -15,8 +15,9 @@ mod redacted;
 use super::*;
 use super::super::*;
 
-/// High bit reserved by `rune-text`'s synthetic-bold pass inside `Ink(u32)`.
-const INK_INDEX_MASK: u32 = 0x7FFF_FFFF;
+/// Low 21 bits carry the layout-span ordinal inside `Ink(u32)`; bits 21..=31 are reserved by
+/// `rune-text` for monospace cell-centering shift (bits 21..=30) and synthetic bold (bit 31).
+const INK_INDEX_MASK: u32 = 0x001F_FFFF;
 
 /// Resolved line-decoration styles covering one cluster or text sub-run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

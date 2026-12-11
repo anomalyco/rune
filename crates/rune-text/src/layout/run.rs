@@ -68,6 +68,7 @@ impl RunLayout {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
                 let mut coords = Vec::new();
                 let face = Face::of(&glyph_run, &mut coords);
+                let shift_x = super::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
                 faces.push(RunFace { face, coords });
                 let face = faces.len() as u16 - 1;
                 // Glyphs belong to the cluster they were shaped in (by count, not by x), so a
@@ -86,7 +87,7 @@ impl RunLayout {
                 let mut rel = glyph_run.offset();
                 for g in glyph_run.glyphs() {
                     let byte = owners.next().unwrap_or(0);
-                    glyphs.push((grapheme_of(byte) as u32, glyphs.len() as u32, RunGlyph { face, id: g.id, x: rel + g.x, y: g.y }));
+                    glyphs.push((grapheme_of(byte) as u32, glyphs.len() as u32, RunGlyph { face, id: g.id, x: rel + (g.x + shift_x), y: g.y }));
                     rel += g.advance;
                 }
             }

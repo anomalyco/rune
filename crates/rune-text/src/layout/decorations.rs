@@ -173,7 +173,7 @@ impl TextSystem {
             let mut line_end = None;
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-                let ink = gr.style().brush.0 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD;
+                let ink = super::mono_cells::ink_span_index(gr.style().brush.0);
                 if ink == 0 {
                     continue;
                 }

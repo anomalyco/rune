@@ -381,7 +381,7 @@ impl TextSystem {
     }
 
     /// The font text in `family` at `weight` shapes with first.
-    fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
+    pub(crate) fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
         if self.needs_system_mono(family, false) {
             self.system_mono();
         }

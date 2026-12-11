@@ -193,12 +193,13 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(run) = item else { continue };
                 let face = Face::of(&run, &mut coords);
+                let shift_x = crate::layout::mono_cells::center_shift_px(run.style().brush.0, face.size);
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
                 let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
                 let outlines = font.outline_glyphs();
                 let mut x = run.offset();
                 for g in run.glyphs() {
-                    let (pen_x, pen_y) = (x + g.x, face.baseline + g.y);
+                    let (pen_x, pen_y) = (x + (g.x + shift_x), face.baseline + g.y);
                     let color = crate::raster::colr::rasterize_rgba(&font, g.id, face.size, &coords)
                         .or_else(|| crate::raster::bitmap::rasterize_color_rgba(&font, g.id, face.size));
                     if let Some((rgba, at)) = color {

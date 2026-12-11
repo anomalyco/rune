@@ -32,7 +32,7 @@ pub(crate) fn inks(ranges: &[Range<usize>], spans: &[Span]) -> Vec<(Range<usize>
             let ink = i
                 .checked_add(1)
                 .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n < SYNTHETIC_BOLD)
+                .filter(|&n| n <= crate::layout::mono_cells::INK_SPAN_MASK)
                 .unwrap_or(0);
             (s.start as usize..s.end as usize, ink)
         }),
