@@ -264,6 +264,7 @@ mod live {
             if !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
             let Some(l) = host.win.as_mut() else { return Gate::Skip };
             l.timer_frame.drawn();
+            let mut presumed_shown = false;
             if !hidden {
                 if !l.natively_occluded() {
                     l.native.prime.stop();
@@ -272,24 +273,29 @@ mod live {
                     state.frame_scope.end();
                     host.missed_frame(Missed::Occluded, false);
                     return Gate::Skip;
-                } else if !crate::platform::macos::launching() {
-                    l.native.prime.spend();
+                } else {
+                    presumed_shown = true;
+                    if !crate::platform::macos::launching() {
+                        l.native.prime.spend();
+                    }
                 }
             }
             let meter_paced = l.paced_for_stats() || state.resizing;
-            state.finish_gate(host, hidden, false, meter_paced)
+            state.finish_gate(host, hidden, false, meter_paced, presumed_shown)
         }
 
         fn advance_runtime(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) -> (bool, f64) {
-            let _ = host.flush_edr_for_frame();
             let native_materials = host.win.as_ref().is_some_and(|l| l.native.materials.native());
             host.app.rt_mut().paint.set_native_materials(native_materials);
-            let res = host.app.clock_advance(&mut host.clock, now, state.hidden);
-            host.ensure_edr_observer();
-            res
+            host.app.clock_advance(&mut host.clock, now, state.hidden)
         }
 
-        fn before_sync_platform(&mut self, host: &mut Host, info: &mut StepInfo) {
+        fn before_sync_platform(
+            &mut self,
+            host: &mut Host,
+            state: &mut CpuFrameState,
+            info: &mut StepInfo,
+        ) {
             let (transparent, found) = {
                 let rt = host.app.rt();
                 (rt.transparent, !rt.system_materials().is_empty())
@@ -307,6 +313,7 @@ mod live {
                 host.app.rt_mut().paint.set_native_materials(now_native);
             }
             if rebuild {
+                state.ran_loop_step = false;
                 let more = host.app.frame(0.0);
                 info.runtime_animating |= more;
                 info.animating |= more;

@@ -10,7 +10,7 @@ use super::*;
 ///
 /// Bracketed in [`crate::frame::profile::Phase::Paint`] so `FrameDecision::LoopOnly` instance
 /// patching attributes to `FrameStage::Paint` instead of uninstrumented `FrameStage::Runtime`.
-pub(super) fn loop_step(
+pub(in crate::window) fn loop_step(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,
     at: Instant,

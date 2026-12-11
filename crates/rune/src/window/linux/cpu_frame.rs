@@ -236,7 +236,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
-        state.finish_gate(host, false, owed, meter_paced)
+        state.finish_gate(host, false, owed, meter_paced, false)
     }
 
     fn after_sync_platform(&mut self, host: &mut Host, _info: &StepInfo) {
