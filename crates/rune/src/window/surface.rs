@@ -527,7 +527,11 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
     wide_color_depth: &mut WideColorDepth,
     meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>) -> bool {
     if is_wide_color_config(config) {
-        return wide_color::reblend_wide_color(surface, gpu, config, renderer, rt, wide_color_depth, meter);
+        let ok = wide_color::reblend_wide_color(surface, gpu, config, renderer, rt, wide_color_depth, meter);
+        if ok {
+            rt.set_outline_gliding(gpu.outline_gliding());
+        }
+        return ok;
     }
     *wide_color_depth = rt.wide_color_depth();
     let srgb = rt.srgb_blend();
@@ -579,6 +583,7 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
         rt.invalidate();
     }
     renderer.attach_text(&mut rt.text.atlas);
+    rt.set_outline_gliding(gpu.outline_gliding());
     if alpha.is_some() {
         *alpha = Some(crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target, (config.width, config.height)));
     }
@@ -600,6 +605,9 @@ pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Render
     }
     // Before the first frame, so its glyph masks go to the GPU fill when the renderer has one.
     renderer.attach_text(&mut rt.text.atlas);
+    if let Some(outline_gliding) = renderer.outline_gliding() {
+        rt.set_outline_gliding(outline_gliding);
+    }
 }
 
 /// A renderer that drew a hand-over frame went without taking the window (a failed CPU-to-GPU

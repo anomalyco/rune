@@ -22,6 +22,7 @@ impl Gpu {
         let backend = info.backend;
         #[cfg(not(target_arch = "wasm32"))]
         let whole_frames_reason = rune_gpu::present_policy::whole_frames_reason(&info);
+        let outline_gliding = rune_gpu::present_policy::outline_gliding_for_adapter(&info);
         crate::render::gpu_events::record_ready(draws_surfaces, backend);
         crate::render::ensure_host_services();
         let pipelines = crate::render::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
@@ -38,6 +39,7 @@ impl Gpu {
             backend,
             #[cfg(not(target_arch = "wasm32"))]
             whole_frames_reason,
+            outline_gliding,
             callbacks,
             removal,
             lease,
@@ -158,6 +160,7 @@ impl Gpu {
         GpuHost {
             instance: self.instance.clone(),
             adapter: self.adapter.clone(),
+            outline_gliding: self.outline_gliding,
             callbacks: self.callbacks.clone(),
             lease: Arc::downgrade(&self.lease),
         }

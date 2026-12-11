@@ -34,10 +34,19 @@ impl RuntimeCore {
             return None;
         }
         let plan = if r.inh == inh {
-            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
-                && (!(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]) || pcold.rigid_corr != [0.0; 2])
-            {
-                return None;
+            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
+                let s = self.env.scale;
+                let subpx_x = pcold.rigid_gliding[0] && {
+                    let rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
+                    (rx - rx.round()).abs() >= 1.0 / 256.0
+                };
+                let subpx_y = pcold.rigid_gliding[1] && {
+                    let ry = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
+                    (ry - ry.round()).abs() >= 1.0 / 256.0
+                };
+                if !self.text.draws_outline_glides() || !(subpx_x || subpx_y) || pcold.rigid_corr != [0.0; 2] {
+                    return None;
+                }
             }
             None
         } else {

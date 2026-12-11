@@ -246,6 +246,7 @@ pub(super) fn gpu_side(
     }));
     renderer.set_srgb_blend(!format.is_srgb());
     renderer.attach_text(&mut rt.text.atlas);
+    rt.set_outline_gliding(gpu.outline_gliding());
     // Re-upload every placed glyph row and outline record on a fresh renderer (for example after
     // a WebGL2 context restore, where a previous renderer had already cleared `atlas.dirty`).
     rt.invalidate_text_atlas();

@@ -152,6 +152,7 @@ pub(crate) struct GpuCallbacks {
 pub(crate) struct GpuHost {
     pub(super) instance: wgpu::Instance,
     pub(super) adapter: wgpu::Adapter,
+    pub(super) outline_gliding: bool,
     pub(super) callbacks: GpuCallbacks,
     /// The `Gpu`'s device and queue, weakly: `Frame::gpu_handle` lends them to workers.
     pub(super) lease: std::sync::Weak<crate::compose::Lease>,

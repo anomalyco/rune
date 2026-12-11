@@ -482,12 +482,14 @@ pub(super) fn plan(
         return None;
     }
     let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
+    let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
+        || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
     if (sr.flags & HAS_OUTLINE_GLYPH) != 0
-        && (!next_gliding || pcold.rigid_corr != [0.0; 2])
+        && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || pcold.rigid_corr != [0.0; 2])
     {
         return None;
     }
-    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && rt.text.draws_outlines() {
+    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && rt.text.draws_outline_glides() {
         return None;
     }
 

@@ -74,6 +74,31 @@ impl TextSystem {
     /// How glyphs rasterise and place ([`FontSmoothing`]).
     pub fn font_smoothing(&self) -> FontSmoothing { self.requested }
 
+    /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
+    /// outlines (`true` by default; `false` on low-fill-rate GPUs).
+    #[doc(hidden)]
+    #[inline]
+    pub fn outline_gliding(&self) -> bool { self.outline_gliding }
+
+    /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
+    /// per-pixel outlines. Returns `true` if the setting changed.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_outline_gliding(&mut self, enabled: bool) -> bool {
+        if self.outline_gliding == enabled {
+            return false;
+        }
+        self.outline_gliding = enabled;
+        true
+    }
+
+    /// Whether fixed-scale translation/scroll glides currently emit per-pixel Windfoil outlines.
+    #[doc(hidden)]
+    #[inline]
+    pub fn draws_outline_glides(&self) -> bool {
+        self.outline_gliding && self.draws_outlines()
+    }
+
     /// Whether the next `begin_frame_pinned` will switch `smoothing` to match `requested` and `lcd_ok()`.
     #[doc(hidden)]
     #[inline]
@@ -89,7 +114,7 @@ impl TextSystem {
     pub fn emit_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
-        (self.atlas.clock, self.color_epoch, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd, self.subpixel_order()).hash(&mut h);
+        (self.atlas.clock, self.color_epoch, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd, self.subpixel_order(), self.outline_gliding).hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
         self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
         h.finish()

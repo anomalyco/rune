@@ -131,6 +131,9 @@ impl<S: 'static> Runtime<S> {
         pub fn reveal_fps() -> f32;
         pub fn fade_stops() -> [f32; 2];
         pub fn font_smoothing() -> crate::FontSmoothing;
+        /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
+        /// outlines (`true` by default; `false` on low-fill-rate GPUs).
+        pub fn outline_gliding() -> bool;
         pub fn subpixel_order() -> crate::SubpixelOrder;
         pub fn clear_color() -> [f32; 4];
         /// Current Extended Dynamic Range (EDR) headroom of the display hosting this window, matching
@@ -454,6 +457,10 @@ impl<S: 'static> Runtime<S> {
         /// ```
         pub fn set_reveal_fps(fps: f32);
         pub fn set_font_smoothing(mode: crate::FontSmoothing);
+        /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
+        /// per-pixel outlines (`true` by default). Setting this to `false` keeps fixed-scale glides
+        /// on cached atlas quads while actual scale animations still emit per-pixel outlines.
+        pub fn set_outline_gliding(enabled: bool);
         pub fn set_subpixel_order(order: crate::SubpixelOrder);
         /// Overrides the visible unoccluded viewport rectangle `[x, y, width, height]` in logical
         /// window points reported by [`Cx::visible_viewport`](crate::Cx::visible_viewport) (divided
