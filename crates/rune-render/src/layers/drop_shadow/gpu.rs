@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use super::{
-    DropShadowBlurUniforms, DropShadowCompositeUniforms, LayerDropShadowDraw,
-    MAX_DROP_SHADOW_BLUR_SLOTS, MAX_DROP_SHADOWS, StagedAccum, blur_dimensions,
-    build_composite_plan, canon_bits, push_blur_pass_uniforms,
+    DropShadowBlurUniforms, DropShadowCompositeUniforms, LAYER_DROP_SHADOW_PARAM,
+    LayerDropShadowDraw, MAX_DROP_SHADOW_BLUR_SLOTS, MAX_DROP_SHADOWS, StagedAccum,
+    blur_dimensions, build_composite_plan, canon_bits, compute_content_bounds,
+    push_blur_pass_uniforms,
 };
 use super::pipelines::{DropShadowPipelines, make_accum_texture, make_r8_texture};
 use crate::layers::encode::TargetEncodeSync;
-use crate::layers::{Disposition, Planned, union};
+use crate::layers::{Disposition, Planned};
 use crate::{Blend, BlendMode, Instance, Kind, Renderer};
 
 /// Bucket granularity for `R8Unorm` alpha-blur textures (matches `layer_blur::WORK_BUCKET`).
@@ -307,20 +308,13 @@ fn analyze_drop_shadow_content(
     let l = renderer.layers.plan[layer_index];
     let start = (l.begin as usize).saturating_add(1);
     let end = (l.end as usize).min(instances.len());
-    let mut raw = [
-        draw.box_rect[0],
-        draw.box_rect[1],
-        draw.box_rect[0] + draw.box_rect[2],
-        draw.box_rect[1] + draw.box_rect[3],
-    ];
-    if start < end {
-        for inst in &instances[start..end] {
-            if !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
-                let (x0, y0, x1, y1) = inst.layer_bounds_non_scope();
-                union(&mut raw, [x0, y0, x1, y1]);
-            }
-        }
-    }
+    let raw = compute_content_bounds(
+        &renderer.layers.plan,
+        &renderer.layers.pending_drop_shadows,
+        layer_index,
+        draw,
+        instances,
+    );
     let clipped = layer_rect[0] > raw[0] + 0.5
         || layer_rect[1] > raw[1] + 0.5
         || layer_rect[0] + layer_rect[2] < raw[2] - 0.5
@@ -363,7 +357,7 @@ fn analyze_drop_shadow_content(
     h.write_u8(u8::from(clipped));
     h.write_usize(end.saturating_sub(start));
     if start < end {
-        for inst in &instances[start..end] {
+        for (off, inst) in instances[start..end].iter().enumerate() {
             if inst.kind() == Some(Kind::Image) {
                 image_mask |= 1u64 << (inst.params[0] as usize).min(63);
             }
@@ -371,6 +365,17 @@ fn analyze_drop_shadow_content(
                 inst.hash_relative([0.0, 0.0], &mut h);
             } else {
                 inst.hash_relative(content_origin, &mut h);
+                if inst.kind() == Some(Kind::Layer) && inst.params[3] == LAYER_DROP_SHADOW_PARAM {
+                    let idx = (start + off) as u32;
+                    if let Ok(ds_idx) = renderer
+                        .layers
+                        .pending_drop_shadows
+                        .binary_search_by_key(&idx, |d| d.layer_instance)
+                    {
+                        renderer.layers.pending_drop_shadows[ds_idx]
+                            .hash_relative(content_origin, &mut h);
+                    }
+                }
             }
         }
     }

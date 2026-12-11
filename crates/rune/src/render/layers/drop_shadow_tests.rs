@@ -158,7 +158,13 @@ fn draw_record_reach_dedup_translate_and_visual_diff() {
     let hash_before = draw.state_hash;
     draw.translate(-10.0, -20.0);
     assert_eq!(draw.box_rect, [0.0, 0.0, 100.0, 80.0]);
-    assert_ne!(draw.state_hash, hash_before);
+    assert_eq!(draw.state_hash, hash_before, "state_hash must stay invariant under uniform translate");
+    let resized = LayerDropShadowDraw::new(3, [0.0, 0.0, 101.0, 80.0], &[e0, e1, e2]).unwrap();
+    assert_ne!(resized.state_hash, hash_before);
+    let mut e0_shifted = e0;
+    e0_shifted.offset_px[0] += 1.0;
+    let shifted_off = LayerDropShadowDraw::new(3, [0.0, 0.0, 100.0, 80.0], &[e0_shifted, e1, e2]).unwrap();
+    assert_ne!(shifted_off.state_hash, hash_before);
 
     // Zero-alpha entries emit None.
     assert!(LayerDropShadowDraw::new(0, [0.0, 0.0, 50.0, 50.0], &[DropShadowEntry::default()]).is_none());
@@ -648,4 +654,126 @@ fn gpu_board_idle_zero_frames_and_pan_reuses_blur_cache() {
     r6.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t6, &mut rt6);
     assert_eq!(r6.core.layers.drop_shadow.cache_misses, 6);
     assert_eq!(r6.core.layers.drop_shadow.cache_hits, 6);
+}
+
+#[test]
+fn gpu_nested_drop_shadow_pan_reuses_blur_cache_and_bounds_preserve_halo() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+
+    // 1. Panning a parent El::drop_shadow containing a nested child El::drop_shadow reuses both
+    //    cached blurs (0 misses, 0 blur passes) under integer & fractional pans, while relative
+    //    child movement or child shadow parameter edits still invalidate the parent blur key.
+    struct NestedPanState {
+        pan: Live<[f32; 2]>,
+        child_dx: f32,
+        child_blur: f32,
+    }
+    let pan = Live::new([0.0f32, 0.0]);
+    let mut rt = Runtime::new(
+        NestedPanState { pan: pan.clone(), child_dx: 0.0, child_blur: 12.0 },
+        |s: &NestedPanState, _: &mut Cx<NestedPanState>| {
+            el().size(480.0, 480.0).fill(Color::WHITE).child(
+                el().size(480.0, 480.0).live_offset(&s.pan).child(
+                    el().key("parent")
+                        .absolute(60.0, 60.0)
+                        .size(160.0, 160.0)
+                        .drop_shadow(0.0, 8.0, 12.0, Color::BLACK.alpha(0.45))
+                        .child(
+                            el().key("child")
+                                .absolute(20.0 + s.child_dx, 20.0)
+                                .size(80.0, 80.0)
+                                .fill(Color::BLACK)
+                                .drop_shadow(12.0, 16.0, s.child_blur, Color::BLACK.alpha(0.5)),
+                        ),
+                ),
+            )
+        },
+        (480.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 480, 480);
+
+    rt.frame(0.0);
+    assert_eq!(rt.core().layer_drop_shadows().len(), 2);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert_eq!(renderer.core.layers.drop_shadow.cache_misses, 2);
+    assert_eq!(renderer.core.layers.drop_shadow.cache_hits, 0);
+
+    for &(dx, dy) in &[(14.0, 10.0), (23.5, 17.25), (36.0, 28.0)] {
+        let misses = renderer.core.layers.drop_shadow.cache_misses;
+        let hits = renderer.core.layers.drop_shadow.cache_hits;
+        let passes = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        pan.set([dx, dy]);
+        rt.frame(1.0 / 60.0);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        assert_eq!(renderer.core.layers.drop_shadow.cache_misses, misses, "nested pan ({dx}, {dy}): 0 misses");
+        assert_eq!(
+            renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed),
+            passes,
+            "nested pan ({dx}, {dy}): 0 blur passes",
+        );
+        assert_eq!(renderer.core.layers.drop_shadow.cache_hits - hits, 2, "parent + child reuse cached blurs");
+    }
+
+    // Relative child move invalidates parent blur while child still reuses its own cached blur.
+    let misses_before_move = renderer.core.layers.drop_shadow.cache_misses;
+    let hits_before_move = renderer.core.layers.drop_shadow.cache_hits;
+    rt.update(|s, _| s.child_dx = 12.0);
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert_eq!(renderer.core.layers.drop_shadow.cache_misses - misses_before_move, 1);
+    assert_eq!(renderer.core.layers.drop_shadow.cache_hits - hits_before_move, 1);
+
+    // Changing child blur radius invalidates both child and parent blurs.
+    let misses_before_blur = renderer.core.layers.drop_shadow.cache_misses;
+    rt.update(|s, _| s.child_blur = 24.0);
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert_eq!(renderer.core.layers.drop_shadow.cache_misses - misses_before_blur, 2);
+
+    // 2. Recursive nested drop-shadow halo expansion (grandparent -> parent -> child): child's red
+    //    shadow extends +110 px right of primitive bounds, parent casts a blue shadow of that halo
+    //    +60 px down, and grandparent casts a green shadow of parent's halo another +70 px down.
+    let mut rt_halo = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+            const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+            const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+            el().size(360.0, 360.0).fill(Color::WHITE).child(
+                el().key("grand")
+                    .absolute(40.0, 40.0)
+                    .size(80.0, 80.0)
+                    .drop_shadow(0.0, 70.0, 8.0, GREEN)
+                    .child(
+                        el().key("parent")
+                            .absolute(0.0, 0.0)
+                            .size(80.0, 80.0)
+                            .drop_shadow(0.0, 60.0, 8.0, BLUE)
+                            .child(
+                                el().key("child")
+                                    .absolute(10.0, 10.0)
+                                    .size(60.0, 60.0)
+                                    .fill(Color::BLACK)
+                                    .drop_shadow(110.0, 0.0, 8.0, RED),
+                            ),
+                    ),
+            )
+        },
+        (360.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt_halo.frame(0.0);
+    assert_eq!(rt_halo.core().layer_drop_shadows().len(), 3);
+    let mut r_halo = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let t_halo = Offscreen::new(&gpu.device, 360, 360);
+    r_halo.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t_halo, &mut rt_halo);
+    let rgba = t_halo.read(&gpu.device);
+    let child_halo = pixel_at(&rgba, 360, 190, 80);
+    assert!(child_halo[0] > 240 && child_halo[1] < 15 && child_halo[2] < 15, "child red halo uncropped: {child_halo:?}");
+    let parent_halo = pixel_at(&rgba, 360, 190, 140);
+    assert!(parent_halo[0] < 15 && parent_halo[1] < 15 && parent_halo[2] > 240, "parent blue shadow of child halo uncropped: {parent_halo:?}");
+    let grand_halo = pixel_at(&rgba, 360, 190, 210);
+    assert!(grand_halo[0] < 15 && grand_halo[1] > 240 && grand_halo[2] < 15, "grandparent green shadow of nested halo uncropped: {grand_halo:?}");
 }

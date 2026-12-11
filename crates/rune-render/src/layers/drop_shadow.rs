@@ -88,14 +88,17 @@ impl DropShadowEntry {
     }
 }
 
+/// Hashes translation-invariant shadow state (`box_size`, active entries, outward `reach_px`).
+/// Absolute `box_rect[0..2]` lives on `marker.rect` (hashed relative to enclosing origins by
+/// `Instance::hash_relative`), keeping `state_hash` and `marker.uv` invariant under uniform pan.
 fn hash_drop_shadow_state(
-    box_rect: [f32; 4],
+    box_size: [f32; 2],
     count: u8,
     shadows: &[DropShadowEntry; MAX_DROP_SHADOWS],
     reach_px: [f32; 4],
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
-    for v in box_rect {
+    for v in box_size {
         h.write_u32(canon_bits(v));
     }
     h.write_u8(count);
@@ -129,8 +132,9 @@ pub struct LayerDropShadowDraw {
     /// Maximum outward reach `[left, top, right, bottom]` in device pixels extending past the
     /// sharp layer (`|offset| + 3*sigma`).
     pub reach_px: [f32; 4],
-    /// Canonical bitwise hash packed into the opening `Kind::Layer` marker's `uv` so instance
-    /// diffing detects every shadow change immediately.
+    /// Translation-invariant canonical bitwise hash (`box_rect[2..4]`, active shadows, `reach_px`)
+    /// packed into the opening `Kind::Layer` marker's `uv` so instance diffing detects every shadow
+    /// change immediately without breaking pan-invariant relative hashing.
     pub state_hash: u64,
 }
 
@@ -160,7 +164,7 @@ impl LayerDropShadowDraw {
             return None;
         }
         let count_u8 = count as u8;
-        let state_hash = hash_drop_shadow_state(box_rect, count_u8, &shadows, reach_px);
+        let state_hash = hash_drop_shadow_state([box_rect[2], box_rect[3]], count_u8, &shadows, reach_px);
         Some(Self {
             layer_instance,
             box_rect,
@@ -178,10 +182,34 @@ impl LayerDropShadowDraw {
     }
 
     /// Translates the element box in device pixels (used by isolated subtree captures).
+    /// `state_hash` is translation-invariant (position lives in `box_rect[0..2]` / `marker.rect`).
     pub fn translate(&mut self, dx: f32, dy: f32) {
         self.box_rect[0] = clean_f32(self.box_rect[0] + dx);
         self.box_rect[1] = clean_f32(self.box_rect[1] + dy);
-        self.state_hash = hash_drop_shadow_state(self.box_rect, self.count, &self.shadows, self.reach_px);
+    }
+
+    /// Hashes this draw's box and shadow parameters relative to `origin` (1/64 px quantization
+    /// matching `Instance::hash_relative`) so an enclosing layer's blur cache key stays invariant
+    /// under uniform pans while invalidating on relative moves, resizes, or shadow parameter edits.
+    pub(super) fn hash_relative<H: Hasher>(&self, origin: [f32; 2], h: &mut H) {
+        let q = |v: f32| (v * 64.0).round() as i64;
+        h.write_i64(q(self.box_rect[0] - origin[0]));
+        h.write_i64(q(self.box_rect[1] - origin[1]));
+        h.write_i64(q(self.box_rect[2]));
+        h.write_i64(q(self.box_rect[3]));
+        h.write_u8(self.count);
+        for sh in self.entries() {
+            for v in sh.offset_px {
+                h.write_u32(canon_bits(v));
+            }
+            h.write_u32(canon_bits(sh.sigma_px));
+            for v in sh.color {
+                h.write_u32(canon_bits(v));
+            }
+        }
+        for v in self.reach_px {
+            h.write_u32(canon_bits(v));
+        }
     }
 
     /// Shifts `layer_instance` when earlier instances are inserted at `at`.
@@ -480,4 +508,159 @@ pub(super) fn build_composite_plan(
     u_final.blur_map[0] = [acc_lo[0], acc_lo[1], 1.0 / acc_scale[0], 1.0 / acc_scale[1]];
     u_final.blur_size[0] = [acc_used[0], acc_used[1], 0.0, 0.0];
     (u_final, [None; MAX_DROP_SHADOW_BLUR_SLOTS], Some(StagedAccum { used: acc_used, batches }))
+}
+
+#[inline]
+fn union_non_empty(dst: &mut [f32; 4], has: &mut bool, b: [f32; 4]) {
+    if b[2] <= b[0] || b[3] <= b[1] {
+        return;
+    }
+    if *has {
+        crate::layers::union(dst, b);
+    } else {
+        *dst = b;
+        *has = true;
+    }
+}
+
+struct ChildScopeBounds {
+    bounds: [f32; 4],
+    has_bounds: bool,
+    clip: [f32; 4],
+    grow: f32,
+    reach: [f32; 4],
+    turn: Option<crate::LayerTransform>,
+    hidden: bool,
+}
+
+/// Computes un-snapped content bounds `[x0, y0, x1, y1]` for drop-shadow layer `layer_index`,
+/// recursively expanding nested child layers by their blur, motion-blur, and drop-shadow halo
+/// reach so parent capture/blur targets never crop nested drop shadows while remaining exact
+/// under uniform integer and fractional pans.
+pub(super) fn compute_content_bounds(
+    plan: &[crate::layers::Layer],
+    pending_drop_shadows: &[LayerDropShadowDraw],
+    layer_index: usize,
+    draw: &LayerDropShadowDraw,
+    instances: &[crate::Instance],
+) -> [f32; 4] {
+    let l = plan[layer_index];
+    let start = (l.begin as usize).saturating_add(1);
+    let end = (l.end as usize).min(instances.len());
+    let mut raw = [
+        draw.box_rect[0],
+        draw.box_rect[1],
+        draw.box_rect[0] + draw.box_rect[2],
+        draw.box_rect[1] + draw.box_rect[3],
+    ];
+    let mut raw_has = raw[2] > raw[0] && raw[3] > raw[1];
+    if start >= end {
+        return raw;
+    }
+    let mut stack: Vec<ChildScopeBounds> = Vec::new();
+    let mut plan_cursor = layer_index + 1;
+    for (off, inst) in instances[start..end].iter().enumerate() {
+        match inst.kind() {
+            Some(crate::Kind::Layer) => {
+                let idx = (start + off) as u32;
+                while plan_cursor < plan.len() && plan[plan_cursor].begin < idx {
+                    plan_cursor += 1;
+                }
+                let cl = plan.get(plan_cursor).filter(|c| c.begin == idx).copied();
+                if cl.is_some() {
+                    plan_cursor += 1;
+                }
+                let parent_hidden = stack.last().is_some_and(|s| s.hidden);
+                let mut bounds = [
+                    inst.rect[0],
+                    inst.rect[1],
+                    inst.rect[0] + inst.rect[2],
+                    inst.rect[1] + inst.rect[3],
+                ];
+                let mut has_bounds = bounds[2] > bounds[0] && bounds[3] > bounds[1];
+                let (clip, grow, reach, turn, hidden) = if let Some(cl) = cl {
+                    if let Some(ds_i) = cl.drop_shadow
+                        && let Some(cd) = pending_drop_shadows.get(ds_i)
+                    {
+                        union_non_empty(
+                            &mut bounds,
+                            &mut has_bounds,
+                            [
+                                cd.box_rect[0],
+                                cd.box_rect[1],
+                                cd.box_rect[0] + cd.box_rect[2],
+                                cd.box_rect[1] + cd.box_rect[3],
+                            ],
+                        );
+                    }
+                    let grow = (3.0 * cl.blur).ceil();
+                    let rx = cl.motion_blur_reach[0].ceil();
+                    let ry = cl.motion_blur_reach[1].ceil();
+                    let [dsl, dst, dsr, dsb] = cl.drop_shadow_reach.map(f32::ceil);
+                    let empty_clip = !(cl.clip[2] > cl.clip[0] && cl.clip[3] > cl.clip[1]);
+                    let hidden = parent_hidden
+                        || cl.opacity == 0.0
+                        || empty_clip
+                        || cl.turn.is_some_and(crate::LayerTransform::is_singular);
+                    (cl.clip, grow, [rx + dsl, ry + dst, rx + dsr, ry + dsb], cl.turn, hidden)
+                } else {
+                    let turn = inst.layer_transform();
+                    let empty_clip = !(inst.clip[2] > inst.clip[0] && inst.clip[3] > inst.clip[1]);
+                    let hidden = parent_hidden
+                        || inst.fill[3] <= 0.0
+                        || empty_clip
+                        || turn.is_some_and(crate::LayerTransform::is_singular);
+                    (inst.clip, 0.0, [0.0; 4], turn, hidden)
+                };
+                stack.push(ChildScopeBounds { bounds, has_bounds, clip, grow, reach, turn, hidden });
+            }
+            Some(crate::Kind::LayerEnd) => {
+                let Some(scope) = stack.pop() else { continue };
+                if scope.hidden || !scope.has_bounds {
+                    continue;
+                }
+                let mut b = [
+                    scope.bounds[0] - scope.grow,
+                    scope.bounds[1] - scope.grow,
+                    scope.bounds[2] + scope.grow,
+                    scope.bounds[3] + scope.grow,
+                ];
+                let [rl, rt, rr, rb] = scope.reach;
+                if scope.turn.is_none() {
+                    b = [
+                        b[0].max(scope.clip[0] - scope.grow - rr),
+                        b[1].max(scope.clip[1] - scope.grow - rb),
+                        b[2].min(scope.clip[2] + scope.grow + rl),
+                        b[3].min(scope.clip[3] + scope.grow + rt),
+                    ];
+                }
+                if !(b[2] > b[0] && b[3] > b[1]) {
+                    continue;
+                }
+                if let Some(lt) = scope.turn {
+                    b = lt.forward_bounds(b);
+                }
+                if b[2] > b[0] && b[3] > b[1] && (rl > 0.0 || rt > 0.0 || rr > 0.0 || rb > 0.0) {
+                    b = [b[0] - rl, b[1] - rt, b[2] + rr, b[3] + rb];
+                }
+                if let Some(parent) = stack.last_mut() {
+                    union_non_empty(&mut parent.bounds, &mut parent.has_bounds, b);
+                } else {
+                    union_non_empty(&mut raw, &mut raw_has, b);
+                }
+            }
+            _ => {
+                if stack.last().is_some_and(|s| s.hidden) {
+                    continue;
+                }
+                let (x0, y0, x1, y1) = inst.layer_bounds_non_scope();
+                if let Some(top) = stack.last_mut() {
+                    union_non_empty(&mut top.bounds, &mut top.has_bounds, [x0, y0, x1, y1]);
+                } else {
+                    union_non_empty(&mut raw, &mut raw_has, [x0, y0, x1, y1]);
+                }
+            }
+        }
+    }
+    raw
 }
