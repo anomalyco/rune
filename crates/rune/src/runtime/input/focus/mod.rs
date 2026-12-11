@@ -538,6 +538,28 @@ fn collect_host_surface_nodes(nodes: &[Node], host: usize, host_nodes: &[bool]) 
     out
 }
 
+/// Whether modal node `i` is a menu modal (`role == "menu"` on itself or on a non-modal direct
+/// child of a non-dialog/non-listbox wrapper). Dialog (`"dialog"`, `"alertdialog"`) and select
+/// listbox (`"listbox"`) modals are never classified as menus even if they contain a `"menu"`
+/// child, and a separate nested modal child never reclassifies its enclosing modal.
+pub(in crate::runtime) fn is_menu_modal_node(nodes: &[Node], i: usize) -> bool {
+    let Some(node) = nodes.get(i) else { return false };
+    let role = node.role();
+    if role == "menu" {
+        return true;
+    }
+    if matches!(role, "dialog" | "alertdialog" | "listbox") {
+        return false;
+    }
+    (i.saturating_add(1)..nodes.len())
+        .take_while(|&j| nodes[j].parent().is_some_and(|p| p >= i))
+        .any(|j| {
+            nodes[j].parent() == Some(i)
+                && nodes[j].role() == "menu"
+                && !nodes[j].handlers.get().is_some_and(|h| h.modal.is_some())
+        })
+}
+
 impl ModalScope {
     pub(in crate::runtime) fn rest(&mut self) {
         for layer in &mut self.layers {
@@ -643,15 +665,9 @@ impl ModalScope {
             });
         }
         let outer_non_menu_blocked = if all.len() >= 2 {
-            let is_menu = |idx: usize| {
-                let menu = |j: usize| nodes.get(j).is_some_and(|n| n.role() == "menu");
-                menu(idx) || (idx.saturating_add(1)..nodes.len())
-                    .take_while(|&j| nodes[j].parent().is_some_and(|p| p >= idx))
-                    .any(|j| nodes[j].parent() == Some(idx) && menu(j))
-            };
-            if layers.iter().any(|l| is_menu(l.index)) {
+            if layers.iter().any(|l| is_menu_modal_node(nodes, l.index)) {
                 let non_menu: Vec<(usize, Option<usize>)> =
-                    all.iter().copied().filter(|&(m, _)| !is_menu(m)).collect();
+                    all.iter().copied().filter(|&(m, _)| !is_menu_modal_node(nodes, m)).collect();
                 if non_menu.is_empty() {
                     None
                 } else {
