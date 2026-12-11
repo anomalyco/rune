@@ -124,7 +124,7 @@ fn trim_unused_shadow_keeps_recent_shadow_and_demotes_after_quiet_threshold() {
     let runs_after_init = renderer.uploads.batch_runs;
 
     // Active streaming/animating (< SHADOW_QUIET_AFTER): shadow stays resident.
-    assert!(!renderer.uploads.trim_unused_shadow(before_upload + std::time::Duration::from_secs(1)));
+    assert!(!renderer.uploads.trim_unused_shadow(before_upload + SHADOW_QUIET_AFTER / 2));
     assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK);
     assert_eq!(renderer.uploads.hash_block_capacity(), 0);
     assert!(renderer.last_instances().is_some());
@@ -135,7 +135,7 @@ fn trim_unused_shadow_keeps_recent_shadow_and_demotes_after_quiet_threshold() {
     renderer.next_instances(2, None, &instances);
     renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
     let after_second = crate::time::now();
-    assert!(!renderer.uploads.trim_unused_shadow(before_second + std::time::Duration::from_secs(1)));
+    assert!(!renderer.uploads.trim_unused_shadow(before_second + SHADOW_QUIET_AFTER / 2));
     assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK);
 
     // Quiet active period (>= SHADOW_QUIET_AFTER): demotes Shadow -> Hashes once and drops shadow.

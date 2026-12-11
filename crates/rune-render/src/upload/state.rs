@@ -246,6 +246,11 @@ impl Uploads {
         self.atlas_rect = Vec::new();
         if self.lists.is_empty() {
             self.lists = Vec::new();
+        } else {
+            let cap = self.lists.len().saturating_add(self.lists.len() >> 2);
+            if self.lists.capacity() > cap {
+                self.lists.shrink_to(cap);
+            }
         }
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();

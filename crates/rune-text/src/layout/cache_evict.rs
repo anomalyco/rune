@@ -69,17 +69,17 @@ impl LayoutCxScratch {
 
 /// Heap bytes of `layouts` kept after the commits that used them, so a dense inactive tab
 /// stays warm on back-and-forth return without hoarding many inactive tabs while active.
-/// 1 MiB (`1.75 MiB` combined across all four active stale caches) caps multi-tab spikes
+/// 384 KiB (`672 KiB` combined across all four active stale caches) caps multi-tab spikes
 /// between active trims; live entries used in the current and previous commits (or still held
 /// by mounted nodes via `touch_kept_layouts`) are never evicted regardless of budget, and
 /// `TextSystem::rest` still evicts every stale entry to 0 on idle.
-pub(crate) const STALE_BYTES: usize = 1 << 20;
+pub(crate) const STALE_BYTES: usize = 384 << 10;
 /// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
-pub(crate) const STALE_PARAGRAPH_BYTES: usize = 256 << 10;
+pub(crate) const STALE_PARAGRAPH_BYTES: usize = 96 << 10;
 /// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
-pub(crate) const STALE_ELISION_BYTES: usize = 256 << 10;
+pub(crate) const STALE_ELISION_BYTES: usize = 96 << 10;
 /// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
-pub(crate) const STALE_RUN_BYTES: usize = 256 << 10;
+pub(crate) const STALE_RUN_BYTES: usize = 96 << 10;
 
 /// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
 /// least recently used first. A view's layouts all share the commit it was last shown in, so

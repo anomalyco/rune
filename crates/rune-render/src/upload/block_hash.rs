@@ -83,7 +83,7 @@ pub fn index_in_scopes(idx: u32, scopes: &[(u32, u32)]) -> bool {
 /// Quiet duration after the last UI upload before `Renderer::trim_unused` demotes
 /// `Baseline::Shadow` (`128 B/instance`) to compact `Baseline::Hashes` (`24 B` / 64 instances).
 #[cfg(not(target_arch = "wasm32"))]
-pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Explicit CPU tracking state for what the GPU instance buffer currently holds.
 ///
@@ -161,15 +161,21 @@ impl Baseline {
     }
 
     /// Shrinks active `Shadow`/`Hashes` during sustained drawing: frees empty vecs and trims
-    /// shadow slack past `max(50%, 256)` over `len.max(256)` down to 25% warm headroom.
+    /// shadow slack past 15% over `len.max(256)` down to 6.25% (`1.0625×`) warm headroom.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_if_oversized(&mut self) -> bool {
         match self {
-            Self::Shadow { instances, .. } if instances.is_empty() && instances.capacity() > 0 => { *instances = Vec::new(); true }
+            Self::Shadow { instances, .. } if instances.is_empty() && instances.capacity() > 0 => {
+                *instances = Vec::new();
+                true
+            }
             Self::Shadow { instances, .. } if !instances.is_empty() => {
                 let target = instances.len().max(256);
-                if instances.capacity() <= target.saturating_add((target / 2).max(256)) { return false; }
-                instances.shrink_to(target.saturating_add(target / 4));
+                let max_cap = target.saturating_add(target.saturating_mul(3) / 20);
+                if instances.capacity() <= max_cap {
+                    return false;
+                }
+                instances.shrink_to(target.saturating_add(target >> 4));
                 true
             }
             Self::Hashes { .. } => self.shrink_digests(),

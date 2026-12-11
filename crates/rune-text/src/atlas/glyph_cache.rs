@@ -30,12 +30,12 @@ const ENTRY_BYTES: usize = 1 << 20;
 /// `Rc<Layout>` is only held by the stale layout cache (`strong_count() == 1`).
 const SOFT_TRIM_STALE_FRAMES: u64 = 120;
 /// Frames since last paint before active soft trim evicts an offscreen entry even while its
-/// `Rc<Layout>` is still held by a mounted/memoized node (`~3.6 s` at 165 Hz).
-const MOUNTED_COLD_FRAMES: u64 = 600;
+/// `Rc<Layout>` is still held by a mounted/memoized node (`~1.5 s` at 120 Hz / `~1.1 s` at 165 Hz).
+const MOUNTED_COLD_FRAMES: u64 = 180;
 /// Soft active byte ceiling during `GlyphCache::trim_with(false, ...)`: if surviving entries
 /// still exceed this after age-based eviction, LRU entries older than `SOFT_TRIM_STALE_FRAMES`
 /// are evicted down to this budget.
-const ACTIVE_SOFT_BYTES: usize = 1536 << 10;
+const ACTIVE_SOFT_BYTES: usize = 512 << 10;
 /// A line not flattened yet.
 const UNFLAT: u32 = u32::MAX;
 
