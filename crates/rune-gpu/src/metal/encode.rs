@@ -18,7 +18,7 @@ use objc2::runtime::ProtocolObject;
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
-use crate::lazy_init::{Effect, Event, LazyInit, Subresource, SubresourceRange};
+use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 use super::clear::lazy_prepare_subresources;
 use super::compute::MetalComputePass;
 use super::pass::MetalPass;
@@ -46,7 +46,11 @@ pub(super) struct Rec {
     /// Deduplicated BLAS allocations referenced indirectly by TLAS builds/passes on macOS 15+.
     rt_dependencies: Vec<Arc<super::ray_query::BlasRaw>>,
     /// Deferred `WriteFull` lazy-init transitions committed on `Queue::submit` (dropped if unsubmitted).
-    pending_inits: Vec<(Arc<TextureRaw>, SubresourceRange)>,
+    pub(super) pending_inits: Vec<(Arc<TextureRaw>, SubresourceRange)>,
+    /// Deferred shared-texture reads/loads checked and CPU-zeroed at `Queue::submit` if still uninit.
+    pub(super) pending_cpu_zeroes: Vec<(Arc<TextureRaw>, SubresourceRange)>,
+    /// Deferred shared-texture `StoreOp::Discard` transitions committed on `Queue::submit`.
+    pub(super) pending_discards: Vec<(Arc<TextureRaw>, Subresource)>,
     /// Set when `poison` recorded the first device loss so callers dispatch outside `Rec`.
     dispatch_lost: bool,
     #[cfg(debug_assertions)]
@@ -101,6 +105,8 @@ pub(super) struct Recorded {
     pub(super) drawable: bool,
     pub(super) has_external_wait: bool,
     pending_inits: Vec<(Arc<TextureRaw>, SubresourceRange)>,
+    pending_cpu_zeroes: Vec<(Arc<TextureRaw>, SubresourceRange)>,
+    pending_discards: Vec<(Arc<TextureRaw>, Subresource)>,
     pub(super) shared: Arc<Shared>,
 }
 
@@ -123,6 +129,8 @@ impl Rec {
         self.signals.clear();
         self.rt_dependencies.clear();
         self.pending_inits.clear();
+        self.pending_cpu_zeroes.clear();
+        self.pending_discards.clear();
         let mut st = self.shared.state.lock();
         if self.shared.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned()) {
             self.dispatch_lost = true;
@@ -196,28 +204,6 @@ impl Rec {
         }
     }
 
-    pub(super) fn record_pending_init(&mut self, tex: &Arc<TextureRaw>, range: SubresourceRange) {
-        if tex.lazy_init.as_ref().is_some_and(LazyInit::has_uninit) {
-            self.pending_inits.push((tex.clone(), range));
-        }
-    }
-
-    pub(super) fn has_pending_init(&self, tex: &Arc<TextureRaw>, sub: Subresource) -> bool {
-        self.pending_inits.iter().any(|(t, r)| Arc::ptr_eq(t, tex) && r.contains(sub))
-    }
-
-    pub(super) fn cancel_pending_init(&mut self, tex: &Arc<TextureRaw>, sub: Subresource) {
-        let mut i = 0;
-        while i < self.pending_inits.len() {
-            if Arc::ptr_eq(&self.pending_inits[i].0, tex) && self.pending_inits[i].1.contains(sub) {
-                let (t, r) = self.pending_inits.swap_remove(i);
-                self.pending_inits.extend(r.without(sub).map(|part| (t.clone(), part)));
-            } else {
-                i += 1;
-            }
-        }
-    }
-
     pub(super) fn shared(&self) -> &Shared { &self.shared }
 
     pub(super) fn shared_arc(&self) -> Arc<Shared> { self.shared.clone() }
@@ -247,6 +233,8 @@ impl MetalEncoder {
                 signals: Vec::new(),
                 rt_dependencies: Vec::new(),
                 pending_inits: Vec::new(),
+                pending_cpu_zeroes: Vec::new(),
+                pending_discards: Vec::new(),
                 dispatch_lost: false,
                 #[cfg(debug_assertions)]
                 label: label.map(Box::from),
@@ -306,12 +294,26 @@ impl MetalCommandBuffer {
 }
 
 impl Recorded {
+    /// Takes deferred shared-texture CPU-zero checks to run before `Queue::submit` commits this buffer.
+    pub(super) fn take_pending_cpu_zeroes(&mut self) -> Vec<(Arc<TextureRaw>, SubresourceRange)> {
+        std::mem::take(&mut self.pending_cpu_zeroes)
+    }
+
     /// Publishes deferred `WriteFull` lazy-init transitions once `Queue::submit` commits this buffer.
     pub(super) fn commit_pending_inits(&mut self) {
         for (tex, range) in self.pending_inits.drain(..) {
             if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
                 let effects = lazy.step(Event::WriteFull(range));
                 debug_assert!(effects.is_empty());
+            }
+        }
+    }
+
+    /// Publishes deferred shared-texture `StoreOp::Discard` transitions once `Queue::submit` commits this buffer.
+    pub(super) fn commit_pending_discards(&mut self) {
+        for (tex, sub) in self.pending_discards.drain(..) {
+            if let Some(lazy) = &tex.lazy_init {
+                lazy.mark_discarded(sub);
             }
         }
     }
@@ -713,7 +715,16 @@ impl CommandEncoderInterface for MetalEncoder {
                     cb.encodeSignalEvent_value(&event, value);
                     rec.keep([Arc::new(KeptEvent(event)) as _]);
                 }
-                Recorded { cb, keep: std::mem::take(&mut rec.keep), drawable: rec.drawable, has_external_wait: rec.has_external_wait, pending_inits: std::mem::take(&mut rec.pending_inits), shared: rec.shared.clone() }
+                Recorded {
+                    cb,
+                    keep: std::mem::take(&mut rec.keep),
+                    drawable: rec.drawable,
+                    has_external_wait: rec.has_external_wait,
+                    pending_inits: std::mem::take(&mut rec.pending_inits),
+                    pending_cpu_zeroes: std::mem::take(&mut rec.pending_cpu_zeroes),
+                    pending_discards: std::mem::take(&mut rec.pending_discards),
+                    shared: rec.shared.clone(),
+                }
             })
         });
         DispatchCommandBuffer::custom(MetalCommandBuffer(Mutex::new(recorded)))

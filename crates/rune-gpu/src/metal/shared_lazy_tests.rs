@@ -29,26 +29,16 @@ const LOAD_WGSL: &str = r#"
 }
 "#;
 
-fn shared_of(device: &wgpu::Device) -> Arc<Shared> {
-    device.as_custom::<MetalDevice>().unwrap().shared.clone()
-}
+fn shared_of(device: &wgpu::Device) -> Arc<Shared> { device.as_custom::<MetalDevice>().unwrap().shared.clone() }
 
 fn enable_shared_textures(device: &wgpu::Device) -> bool {
     let shared = shared_of(device);
-    if !shared.device.supportsFamily(MTLGPUFamily::Apple1) {
-        return false;
-    }
+    if !shared.device.supportsFamily(MTLGPUFamily::Apple1) { return false; }
     shared.set_shared_textures(true);
     true
 }
 
-fn make_2d(
-    device: &wgpu::Device,
-    (width, height): (u32, u32),
-    mips: u32,
-    format: wgpu::TextureFormat,
-    usage: U,
-) -> wgpu::Texture {
+fn make_2d(device: &wgpu::Device, (width, height): (u32, u32), mips: u32, format: wgpu::TextureFormat, usage: U) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shared lazy test"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -68,28 +58,13 @@ fn pollute_subresource(tex: &wgpu::Texture, mip: u32, layer: u32, byte: u8) {
     let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
     let mtl = raw.raw.as_ref().expect("valid MTLTexture");
     let block = raw.format.block_copy_size(None).expect("uncompressed format") as usize;
-    let w = (mtl.width() >> mip as usize).max(1);
-    let h = (mtl.height() >> mip as usize).max(1);
+    let (w, h) = ((mtl.width() >> mip as usize).max(1), (mtl.height() >> mip as usize).max(1));
     let row = w * block;
     let dirty = vec![byte; row * h];
-    let ptr = NonNull::new(dirty.as_ptr().cast_mut())
-        .expect("non-null slice")
-        .cast::<core::ffi::c_void>();
-    let region = MTLRegion {
-        origin: MTLOrigin { x: 0, y: 0, z: 0 },
-        size: MTLSize { width: w, height: h, depth: 1 },
-    };
+    let ptr = NonNull::new(dirty.as_ptr().cast_mut()).expect("non-null slice").cast::<core::ffi::c_void>();
+    let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
     // SAFETY: `dirty` holds `w * h * block` bytes matching `region` at `(mip, layer)`.
-    unsafe {
-        mtl.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-            region,
-            mip as usize,
-            layer as usize,
-            ptr,
-            row,
-            0,
-        );
-    }
+    unsafe { mtl.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, layer as usize, ptr, row, 0); }
 }
 
 struct LoadHarness {
@@ -124,26 +99,14 @@ impl LoadHarness {
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("load harness"),
             layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
@@ -153,18 +116,11 @@ impl LoadHarness {
     }
 
     fn bind_mip(&self, device: &wgpu::Device, tex: &wgpu::Texture, mip: u32) -> wgpu::BindGroup {
-        let view = tex.create_view(&wgpu::TextureViewDescriptor {
-            base_mip_level: mip,
-            mip_level_count: Some(1),
-            ..Default::default()
-        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: mip, mip_level_count: Some(1), ..Default::default() });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
         })
     }
 
@@ -175,10 +131,7 @@ impl LoadHarness {
                 view: target,
                 resolve_target: None,
                 depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
             })],
             ..Default::default()
         });
@@ -207,17 +160,12 @@ fn read_rgba_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Tex
         tex.size(),
     );
     queue.submit([enc.finish()]);
-    let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let mapped = slice.get_mapped_range().unwrap();
+    let mapped = map_read_bytes(device, &buf);
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h as usize {
         let start = y * row as usize;
         out.extend_from_slice(&mapped[start..start + (w * 4) as usize]);
     }
-    drop(mapped);
-    buf.unmap();
     out
 }
 
@@ -226,6 +174,58 @@ fn fill_rgba(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
     for c in out.as_chunks_mut::<4>().0 {
         c.copy_from_slice(&px);
     }
+    out
+}
+
+fn r8_pass(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, store: wgpu::StoreOp) {
+    let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations { load, store },
+        })],
+        ..Default::default()
+    });
+}
+
+fn submit_sample(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    harness: &LoadHarness,
+    tex: &wgpu::Texture,
+    mip: u32,
+) -> wgpu::Texture {
+    let (w, h) = ((tex.width() >> mip).max(1), (tex.height() >> mip).max(1));
+    let target = make_2d(device, (w, h), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let view = target.create_view(&Default::default());
+    let group = harness.bind_mip(device, tex, mip);
+    let mut enc = device.create_command_encoder(&Default::default());
+    harness.draw(&mut enc, &view, &group);
+    queue.submit([enc.finish()]);
+    target
+}
+
+fn make_copy_src_buf(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> wgpu::Buffer {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("copy src"),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buf, 0, bytes);
+    buf
+}
+
+fn map_read_bytes(device: &wgpu::Device, buf: &wgpu::Buffer) -> Vec<u8> {
+    let slice = buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let out = mapped.to_vec();
+    drop(mapped);
+    buf.unmap();
     out
 }
 
@@ -271,12 +271,7 @@ fn full_first_write_skips_cpu_zeroing_and_preserves_exact_bytes() {
     assert!(!raw.lazy_init.as_ref().unwrap().has_uninit(), "full first write marks subresource initialized");
     assert_eq!(shared.blit_encoders(), blits_before, "full first write creates 0 blit encoders");
 
-    let target = make_2d(&device, (w, h), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-    let target_view = target.create_view(&Default::default());
-    let group = harness.bind_mip(&device, &tex, 0);
-    let mut enc = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc, &target_view, &group);
-    queue.submit([enc.finish()]);
+    let target = submit_sample(&device, &queue, &harness, &tex, 0);
     assert_eq!(shared.blit_encoders(), blits_before, "sampling after full write creates 0 blit encoders");
     assert_eq!(raw.zero_count(), 0, "sampling after full write must not zero");
     assert_eq!(read_rgba_texture(&device, &queue, &target), pattern);
@@ -292,12 +287,7 @@ fn full_first_write_skips_cpu_zeroing_and_preserves_exact_bytes() {
     assert_eq!(staging.stats().direct, 1);
     assert_eq!(raw2.zero_count(), 0, "full write_texture_rows must skip CPU zeroing");
     assert_eq!(shared.blit_encoders(), blits_before_staging);
-    let target2 = make_2d(&device, (64, 64), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-    let target2_view = target2.create_view(&Default::default());
-    let group2 = harness.bind_mip(&device, &tex2, 0);
-    let mut enc2 = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc2, &target2_view, &group2);
-    queue.submit([enc2.finish()]);
+    let target2 = submit_sample(&device, &queue, &harness, &tex2, 0);
     assert_eq!(shared.blit_encoders(), blits_before_staging);
     assert_eq!(read_rgba_texture(&device, &queue, &target2), solid);
 }
@@ -322,12 +312,7 @@ fn read_before_write_zeroes_on_cpu_for_sample_copy_and_load_op() {
     pollute_subresource(&sampled, 0, 0, 0xCD);
     assert_eq!(sampled_raw.zero_count(), 0);
 
-    let target = make_2d(&device, (128, 96), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-    let target_view = target.create_view(&Default::default());
-    let group = harness.bind_mip(&device, &sampled, 0);
-    let mut enc = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc, &target_view, &group);
-    queue.submit([enc.finish()]);
+    let target = submit_sample(&device, &queue, &harness, &sampled, 0);
     assert_eq!(sampled_raw.zero_count(), 1, "sampling unwritten Shared texture zeroes once on CPU");
     assert_eq!(shared.shared_texture_zeros(), zeros_before + 1);
     assert!(!sampled_raw.lazy_init.as_ref().unwrap().has_uninit());
@@ -375,68 +360,29 @@ fn read_before_write_zeroes_on_cpu_for_sample_copy_and_load_op() {
     pollute_subresource(&r8_load, 0, 0, 0xCD);
     let r8_load_view = r8_load.create_view(&Default::default());
     let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("shared r8 load"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &r8_load_view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            ..Default::default()
-        });
-    }
+    r8_pass(&mut enc, &r8_load_view, wgpu::LoadOp::Load, wgpu::StoreOp::Store);
     queue.submit([enc.finish()]);
     assert!(!r8_load_raw.lazy_init.as_ref().unwrap().has_uninit());
     assert_eq!(shared.blit_encoders(), blits_before_load, "LoadOp::Load on Shared R8 creates 0 blit encoders");
 
-    let r8_target = make_2d(&device, (32, 32), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-    let r8_target_view = r8_target.create_view(&Default::default());
-    let r8_group = harness.bind_mip(&device, &r8_load, 0);
-    let mut enc = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc, &r8_target_view, &r8_group);
-    queue.submit([enc.finish()]);
+    let r8_target = submit_sample(&device, &queue, &harness, &r8_load, 0);
     assert_eq!(shared.blit_encoders(), blits_before_load);
     let load_px = read_rgba_texture(&device, &queue, &r8_target);
     assert!(load_px.as_chunks::<4>().0.iter().all(|px| px[0] == 0), "LoadOp::Load on unwritten Shared R8 must read 0");
 
     let blits_before_clear = shared.blit_encoders();
-    let r8_clear = make_2d(
-        &device,
-        (32, 32),
-        1,
-        wgpu::TextureFormat::R8Unorm,
-        U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT,
-    );
+    let r8_clear = make_2d(&device, (32, 32), 1, wgpu::TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT);
     let r8_clear_raw = &r8_clear.as_custom::<MetalTexture>().unwrap().raw;
     pollute_subresource(&r8_clear, 0, 0, 0xCD);
     let r8_clear_view = r8_clear.create_view(&Default::default());
     let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("shared r8 clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &r8_clear_view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-    }
+    r8_pass(&mut enc, &r8_clear_view, wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }), wgpu::StoreOp::Store);
     queue.submit([enc.finish()]);
     assert_eq!(r8_clear_raw.zero_count(), 0, "LoadOp::Clear must mark initialized without CPU zeroing");
     assert!(!r8_clear_raw.lazy_init.as_ref().unwrap().has_uninit());
     assert_eq!(shared.blit_encoders(), blits_before_clear, "LoadOp::Clear creates 0 blit encoders");
-    let r8_clear_group = harness.bind_mip(&device, &r8_clear, 0);
-    let mut enc = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc, &r8_target_view, &r8_clear_group);
-    queue.submit([enc.finish()]);
-    let clear_px = read_rgba_texture(&device, &queue, &r8_target);
+    let r8_clear_target = submit_sample(&device, &queue, &harness, &r8_clear, 0);
+    let clear_px = read_rgba_texture(&device, &queue, &r8_clear_target);
     assert!(clear_px.as_chunks::<4>().0.iter().all(|px| px[0] == 255), "LoadOp::Clear wrote 255");
 }
 
@@ -462,39 +408,22 @@ fn partial_first_write_zeroes_before_writing_rect() {
     let tex = make_2d(&device, (w, h), 1, wgpu::TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST);
     let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
     pollute_subresource(&tex, 0, 0, 0xCD);
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d { x: 10, y: 10, z: 0 },
-            aspect: wgpu::TextureAspect::All,
-        },
-        &patch_a,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(100 * 4), rows_per_image: None },
-        wgpu::Extent3d { width: 100, height: 100, depth_or_array_layers: 1 },
-    );
+    let write_rect = |t: &wgpu::Texture, x, y, rw, rh, data: &[u8]| {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(rw * 4), rows_per_image: None },
+            wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+        );
+    };
+    write_rect(&tex, 10, 10, 100, 100, &patch_a);
     assert_eq!(raw.zero_count(), 1, "partial first write zeroes subresource once on CPU");
     assert_eq!(shared.blit_encoders(), blits_before);
 
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d { x: 150, y: 150, z: 0 },
-            aspect: wgpu::TextureAspect::All,
-        },
-        &patch_b,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * 4), rows_per_image: None },
-        wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
-    );
+    write_rect(&tex, 150, 150, 16, 16, &patch_b);
     assert_eq!(raw.zero_count(), 1, "subsequent partial write must not re-zero");
 
-    let target = make_2d(&device, (w, h), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-    let target_view = target.create_view(&Default::default());
-    let group = harness.bind_mip(&device, &tex, 0);
-    let mut enc = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc, &target_view, &group);
-    queue.submit([enc.finish()]);
+    let target = submit_sample(&device, &queue, &harness, &tex, 0);
     assert_eq!(shared.blit_encoders(), blits_before, "partial write + sample creates 0 blit encoders");
     let pixels = read_rgba_texture(&device, &queue, &target);
     for y in 0..h {
@@ -523,12 +452,9 @@ fn partial_first_write_zeroes_before_writing_rect() {
     assert_eq!(raw2.zero_count(), 1, "partial write_texture_rect_in_place zeroes once on CPU");
     assert_eq!(shared.blit_encoders(), blits_before_rect);
 
-    let group2 = harness.bind_mip(&device, &tex2, 0);
-    let mut enc2 = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc2, &target_view, &group2);
-    queue.submit([enc2.finish()]);
+    let target2 = submit_sample(&device, &queue, &harness, &tex2, 0);
     assert_eq!(shared.blit_encoders(), blits_before_rect);
-    let pixels2 = read_rgba_texture(&device, &queue, &target);
+    let pixels2 = read_rgba_texture(&device, &queue, &target2);
     for y in 0..h {
         for x in 0..w {
             let at = ((y * w + x) * 4) as usize;
@@ -593,24 +519,14 @@ fn multi_mip_full_write_mip0_and_sample_mip1_zeroes_only_mip1() {
     assert!(lazy.is_uninit(Subresource { mip: 2, layer: 0 }));
 
     // Sample mip 1 -> zeroes ONLY mip 1 on CPU, leaving mip 2 uninitialized and 0 blit encoders.
-    let target1 = make_2d(&device, (32, 32), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-    let target1_view = target1.create_view(&Default::default());
-    let group1 = harness.bind_mip(&device, &tex, 1);
-    let mut enc = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc, &target1_view, &group1);
-    queue.submit([enc.finish()]);
+    let target1 = submit_sample(&device, &queue, &harness, &tex, 1);
     assert_eq!(raw.zero_count(), 1, "sampling mip 1 must zero only mip 1");
     assert!(!lazy.is_uninit(Subresource { mip: 1, layer: 0 }));
     assert!(lazy.is_uninit(Subresource { mip: 2, layer: 0 }), "mip 2 must stay uninitialized");
     assert_eq!(shared.blit_encoders(), blits_before, "multi-mip lazy zeroing creates 0 blit encoders");
 
     // Sample mip 0 to verify its bytes were never clobbered.
-    let target0 = make_2d(&device, (64, 64), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-    let target0_view = target0.create_view(&Default::default());
-    let group0 = harness.bind_mip(&device, &tex, 0);
-    let mut enc0 = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc0, &target0_view, &group0);
-    queue.submit([enc0.finish()]);
+    let target0 = submit_sample(&device, &queue, &harness, &tex, 0);
     assert_eq!(raw.zero_count(), 1);
     assert_eq!(shared.blit_encoders(), blits_before);
 
@@ -650,13 +566,7 @@ fn partial_encoder_copy_into_shared_texture_zeroes_on_cpu() {
             src_bytes[y * row + x * 4..y * row + x * 4 + 4].copy_from_slice(&color);
         }
     }
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("partial copy src"),
-        size: src_bytes.len() as u64,
-        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&buf, 0, &src_bytes);
+    let buf = make_copy_src_buf(&device, &queue, &src_bytes);
 
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_buffer_to_texture(
@@ -681,12 +591,7 @@ fn partial_encoder_copy_into_shared_texture_zeroes_on_cpu() {
         "only the copy_buffer_to_texture blit encoder is created; 0 blit encoders for zeroing",
     );
 
-    let target = make_2d(&device, (32, 32), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-    let target_view = target.create_view(&Default::default());
-    let group = harness.bind_mip(&device, &tex, 0);
-    let mut enc = device.create_command_encoder(&Default::default());
-    harness.draw(&mut enc, &target_view, &group);
-    queue.submit([enc.finish()]);
+    let target = submit_sample(&device, &queue, &harness, &tex, 0);
     let pixels = read_rgba_texture(&device, &queue, &target);
     for y in 0..32u32 {
         for x in 0..32u32 {
@@ -709,13 +614,7 @@ fn dropped_full_copy_encoder_and_cb_still_zero_shared_texture_on_read() {
     let harness = LoadHarness::new(&device);
     let color = [11u8, 22, 33, 255];
     let src_bytes = fill_rgba(64, 4, color);
-    let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("full copy src"),
-        size: src_bytes.len() as u64,
-        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&src_buf, 0, &src_bytes);
+    let src_buf = make_copy_src_buf(&device, &queue, &src_bytes);
     let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) };
     let buf_copy = || wgpu::TexelCopyBufferInfo { buffer: &src_buf, layout };
 
@@ -756,12 +655,7 @@ fn dropped_full_copy_encoder_and_cb_still_zero_shared_texture_on_read() {
 
     // Later reads on both textures must still zero them on the CPU and observe exact zeros.
     for (label, t, r) in [("buffer_to_texture", &tex, raw), ("texture_to_texture", &tex2, raw2)] {
-        let target = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
-        let view = target.create_view(&Default::default());
-        let group = harness.bind_mip(&device, t, 0);
-        let mut enc = device.create_command_encoder(&Default::default());
-        harness.draw(&mut enc, &view, &group);
-        queue.submit([enc.finish()]);
+        let target = submit_sample(&device, &queue, &harness, t, 0);
         assert_eq!(r.zero_count(), 1, "{label}: read after dropped copy must zero once");
         assert!(!r.lazy_init.as_ref().unwrap().has_uninit());
         assert!(read_rgba_texture(&device, &queue, &target).iter().all(|&b| b == 0), "{label}: must read zeros");
@@ -783,4 +677,121 @@ fn dropped_full_copy_encoder_and_cb_still_zero_shared_texture_on_read() {
     assert!(!raw3.lazy_init.as_ref().unwrap().has_uninit(), "submit commits deferred full-copy init");
     assert_eq!(raw3.zero_count(), 0);
     assert_eq!(read_rgba_texture(&device, &queue, &target3), src_bytes);
+}
+
+/// Cross-encoder coherence: when Encoder A records a full copy into an uninitialized Shared
+/// texture and Encoder B records `LoadOp::Load`, shader sampling, or `copy_texture_to_buffer`
+/// BEFORE A is submitted, submitting A then B preserves A's exact pixels (skipping CPU zeroing),
+/// whereas submitting B alone zeroes the texture on the CPU to 0 with 0 extra blit encoders.
+#[test]
+fn cross_encoder_deferred_cpu_zero_preserves_prior_copy_and_zeroes_alone() {
+    let (device, queue) = gpu();
+    if !enable_shared_textures(&device) {
+        return;
+    }
+    let shared = shared_of(&device);
+    let harness = LoadHarness::new(&device);
+    let r8_bytes = vec![200u8; 256 * 4];
+    let r8_buf = make_copy_src_buf(&device, &queue, &r8_bytes);
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) };
+    let r8_copy = || wgpu::TexelCopyBufferInfo { buffer: &r8_buf, layout };
+
+    // 1. LoadOp::Load on Shared R8Unorm target: A then B preserves 200; B alone zeroes to 0.
+    for submit_a in [true, false] {
+        let tex = make_2d(&device, (256, 4), 1, wgpu::TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT);
+        let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+        assert!(raw.is_shared());
+        pollute_subresource(&tex, 0, 0, 0xCD);
+        let view = tex.create_view(&Default::default());
+        let mut enc_a = device.create_command_encoder(&Default::default());
+        enc_a.copy_buffer_to_texture(r8_copy(), tex.as_image_copy(), tex.size());
+        let blits_after_a = shared.blit_encoders();
+        let mut enc_b = device.create_command_encoder(&Default::default());
+        r8_pass(&mut enc_b, &view, wgpu::LoadOp::Load, wgpu::StoreOp::Store);
+        assert!(raw.lazy_init.as_ref().unwrap().has_uninit(), "deferred until submit");
+        assert_eq!(raw.zero_count(), 0);
+        if submit_a {
+            queue.submit([enc_a.finish(), enc_b.finish()]);
+            assert_eq!(raw.zero_count(), 0, "A then B LoadOp::Load must skip CPU zeroing");
+        } else {
+            drop(enc_a);
+            queue.submit([enc_b.finish()]);
+            assert_eq!(raw.zero_count(), 1, "B alone LoadOp::Load must CPU-zero");
+        }
+        assert!(!raw.lazy_init.as_ref().unwrap().has_uninit());
+        assert_eq!(shared.blit_encoders(), blits_after_a, "B must create 0 blit encoders");
+        let target = submit_sample(&device, &queue, &harness, &tex, 0);
+        let want = if submit_a { 200 } else { 0 };
+        let px = read_rgba_texture(&device, &queue, &target);
+        assert!(px.as_chunks::<4>().0.iter().all(|p| p[0] == want), "submit_a={submit_a}: expected {want}");
+    }
+
+    // 2. Shader sampling on Shared Rgba8Unorm: A then B reads A's pixels; B alone reads 0.
+    let rgba_bytes = fill_rgba(64, 4, [45, 160, 220, 255]);
+    let rgba_buf = make_copy_src_buf(&device, &queue, &rgba_bytes);
+    let rgba_copy = || wgpu::TexelCopyBufferInfo { buffer: &rgba_buf, layout };
+    for submit_a in [true, false] {
+        let tex = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST);
+        let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+        pollute_subresource(&tex, 0, 0, 0xCD);
+        let target = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
+        let tview = target.create_view(&Default::default());
+        let group = harness.bind_mip(&device, &tex, 0);
+        let mut enc_a = device.create_command_encoder(&Default::default());
+        enc_a.copy_buffer_to_texture(rgba_copy(), tex.as_image_copy(), tex.size());
+        let blits_after_a = shared.blit_encoders();
+        let mut enc_b = device.create_command_encoder(&Default::default());
+        harness.draw(&mut enc_b, &tview, &group);
+        assert!(raw.lazy_init.as_ref().unwrap().has_uninit());
+        assert_eq!(raw.zero_count(), 0);
+        if submit_a {
+            queue.submit([enc_a.finish(), enc_b.finish()]);
+            assert_eq!(raw.zero_count(), 0, "A then B sample must skip CPU zeroing");
+            assert_eq!(read_rgba_texture(&device, &queue, &target), rgba_bytes);
+        } else {
+            drop(enc_a);
+            queue.submit([enc_b.finish()]);
+            assert_eq!(raw.zero_count(), 1, "B alone sample must CPU-zero");
+            assert!(read_rgba_texture(&device, &queue, &target).iter().all(|&b| b == 0));
+        }
+        assert!(!raw.lazy_init.as_ref().unwrap().has_uninit());
+        assert_eq!(shared.blit_encoders(), blits_after_a + 1, "only read_rgba_texture added a blit");
+    }
+
+    // 3. copy_texture_to_buffer on Shared R8Unorm target: A then B preserves 200; B alone reads 0.
+    for submit_a in [true, false] {
+        let tex = MetalTexture::new_shared_for_test(&shared, &wgpu::TextureDescriptor {
+            label: Some("shared r8 copy_src"),
+            size: wgpu::Extent3d { width: 256, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: U::RENDER_ATTACHMENT | U::COPY_DST | U::COPY_SRC | U::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+        pollute_subresource(&tex, 0, 0, 0xCD);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r8 readback"),
+            size: r8_bytes.len() as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc_a = device.create_command_encoder(&Default::default());
+        enc_a.copy_buffer_to_texture(r8_copy(), tex.as_image_copy(), tex.size());
+        let mut enc_b = device.create_command_encoder(&Default::default());
+        enc_b.copy_texture_to_buffer(tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &readback, layout }, tex.size());
+        if submit_a {
+            queue.submit([enc_a.finish(), enc_b.finish()]);
+            assert_eq!(raw.zero_count(), 0, "A then B copy_texture_to_buffer must skip CPU zeroing");
+            assert!(map_read_bytes(&device, &readback).iter().all(|&b| b == 200));
+        } else {
+            drop(enc_a);
+            queue.submit([enc_b.finish()]);
+            assert_eq!(raw.zero_count(), 1, "B alone copy_texture_to_buffer must CPU-zero");
+            assert!(map_read_bytes(&device, &readback).iter().all(|&b| b == 0));
+        }
+        assert!(!raw.lazy_init.as_ref().unwrap().has_uninit());
+    }
 }

@@ -336,7 +336,14 @@ pub(super) fn bind_group_raw(
         return;
     }
     for (tex, range) in &group.lazy_views {
-        if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
+        let Some(lazy) = &tex.lazy_init else { continue };
+        if tex.is_shared() {
+            if tex.needs_lazy_view() {
+                rec.lock().record_pending_cpu_zero(tex, *range);
+            }
+            continue;
+        }
+        if lazy.has_uninit() {
             let (shared, needed) = {
                 let rec_guard = rec.lock();
                 let needed: Vec<Subresource> = lazy

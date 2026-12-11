@@ -16,14 +16,14 @@ use objc2_metal::{
 };
 use wgpu::custom::DispatchTexture;
 
-use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
+use crate::lazy_init::{Event, Subresource, SubresourceRange};
 use crate::mipmap::{MipmapError, validate_metal_blit};
 use crate::texture_clear::{
     ClearAspect, ClearMode, ClearTarget, buffer_copy_layout, mip_extent, plan_clear_texture,
 };
 
 use super::device::{MetalDevice, Shared};
-use super::encode::{MetalEncoder, Rec, ZEROS, zero_shared_subresource};
+use super::encode::{MetalEncoder, Rec, ZEROS};
 use super::resource::{MetalTexture, TextureRaw};
 
 /// Clears the requested `aspect` of one `(mip, layer)` of a `RenderTarget` texture to zero via a
@@ -82,12 +82,126 @@ pub(super) fn clear_subresource_aspect(
     true
 }
 
+fn range_covers(outer: SubresourceRange, inner: SubresourceRange) -> bool {
+    inner.base_mip >= outer.base_mip
+        && inner.base_mip.saturating_add(inner.mips) <= outer.base_mip.saturating_add(outer.mips)
+        && inner.base_layer >= outer.base_layer
+        && inner.base_layer.saturating_add(inner.layers)
+            <= outer.base_layer.saturating_add(outer.layers)
+}
+
+impl Rec {
+    pub(super) fn record_pending_init(&mut self, tex: &Arc<TextureRaw>, range: SubresourceRange) {
+        self.pending_discards
+            .retain(|(t, s)| !(Arc::ptr_eq(t, tex) && range.contains(*s)));
+        if tex.needs_lazy_view()
+            && !self
+                .pending_inits
+                .iter()
+                .any(|(t, r)| Arc::ptr_eq(t, tex) && range_covers(*r, range))
+        {
+            self.pending_inits.push((tex.clone(), range));
+        }
+    }
+
+    pub(super) fn has_pending_init(&self, tex: &Arc<TextureRaw>, sub: Subresource) -> bool {
+        self.pending_inits
+            .iter()
+            .any(|(t, r)| Arc::ptr_eq(t, tex) && r.contains(sub))
+    }
+
+    pub(super) fn cancel_pending_init(&mut self, tex: &Arc<TextureRaw>, sub: Subresource) {
+        let mut i = 0;
+        while i < self.pending_inits.len() {
+            if Arc::ptr_eq(&self.pending_inits[i].0, tex) && self.pending_inits[i].1.contains(sub) {
+                let (t, r) = self.pending_inits.swap_remove(i);
+                self.pending_inits
+                    .extend(r.without(sub).map(|part| (t.clone(), part)));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub(super) fn record_pending_discard(&mut self, tex: &Arc<TextureRaw>, sub: Subresource) {
+        self.cancel_pending_init(tex, sub);
+        if !self.has_pending_discard(tex, sub) {
+            self.pending_discards.push((tex.clone(), sub));
+        }
+    }
+
+    pub(super) fn has_pending_discard(&self, tex: &Arc<TextureRaw>, sub: Subresource) -> bool {
+        self.pending_discards
+            .iter()
+            .any(|(t, s)| Arc::ptr_eq(t, tex) && *s == sub)
+    }
+
+    pub(super) fn take_pending_discards_in(
+        &mut self,
+        tex: &Arc<TextureRaw>,
+        range: SubresourceRange,
+    ) -> Vec<Subresource> {
+        if self.pending_discards.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.pending_discards.retain(|(t, s)| {
+            if Arc::ptr_eq(t, tex) && range.contains(*s) {
+                out.push(*s);
+                false
+            } else {
+                true
+            }
+        });
+        out
+    }
+
+    /// Defers a shared-texture CPU-zero check to `Queue::submit` for every subresource in `range`
+    /// not already initialized earlier in this encoder.
+    pub(super) fn record_pending_cpu_zero(
+        &mut self,
+        tex: &Arc<TextureRaw>,
+        range: SubresourceRange,
+    ) {
+        if range.mips == 0 || range.layers == 0 || !tex.needs_lazy_view() {
+            return;
+        }
+        if !self.pending_inits.iter().any(|(t, _)| Arc::ptr_eq(t, tex)) {
+            if !self
+                .pending_cpu_zeroes
+                .iter()
+                .any(|(t, r)| Arc::ptr_eq(t, tex) && range_covers(*r, range))
+            {
+                self.pending_cpu_zeroes.push((tex.clone(), range));
+            }
+            return;
+        }
+        let end_layer = range.base_layer.saturating_add(range.layers).min(tex.layers);
+        let end_mip = range.base_mip.saturating_add(range.mips).min(tex.mips);
+        for layer in range.base_layer..end_layer {
+            for mip in range.base_mip..end_mip {
+                let sub = Subresource { mip, layer };
+                if !self.has_pending_init(tex, sub)
+                    && !self
+                        .pending_cpu_zeroes
+                        .iter()
+                        .any(|(t, r)| Arc::ptr_eq(t, tex) && r.contains(sub))
+                {
+                    self.pending_cpu_zeroes
+                        .push((tex.clone(), SubresourceRange::single(mip, layer)));
+                }
+            }
+        }
+    }
+}
+
 /// Zeroes uninitialized subresources in `range` not already covered by `rec.pending_inits`.
 ///
-/// Idle or non-`RENDER_ATTACHMENT` `Shared` textures zero on the CPU while holding `lazy_init`'s
-/// leaf lock before publishing the initialized state. GPU clear passes defer `lazy_init`
-/// publication via `rec.pending_inits` when `defer_gpu_init` is `true`, so dropping an unsubmitted
-/// command buffer leaves those subresources uninitialized.
+/// `Shared` textures defer their CPU-zero check to `Queue::submit` via `rec.pending_cpu_zeroes`
+/// so an earlier encoder's unsubmitted full write is preserved when submitted first (subresources
+/// discarded earlier in the same encoder clear inline via a render pass so the clear runs after
+/// the discard). Private GPU clear passes defer `lazy_init` publication via `rec.pending_inits`
+/// when `defer_gpu_init` is `true`.
 pub(super) fn lazy_prepare_subresources(
     rec: &mut Rec,
     tex: &Arc<TextureRaw>,
@@ -95,6 +209,30 @@ pub(super) fn lazy_prepare_subresources(
     defer_gpu_init: bool,
 ) -> bool {
     let Some(lazy) = &tex.lazy_init else { return true };
+    if tex.is_shared() {
+        let discarded = rec.take_pending_discards_in(tex, range);
+        if !discarded.is_empty() {
+            let shared = rec.shared_arc();
+            let Some(cb) = rec.pass_buffer() else { return false };
+            let aspect = ClearAspect::for_format_all(tex.format);
+            for &sub in &discarded {
+                if !clear_subresource_aspect(&shared, cb, tex, sub.mip, sub.layer, aspect) {
+                    rec.poison("Metal could not create a clear render encoder");
+                    return false;
+                }
+            }
+            for sub in discarded {
+                rec.record_pending_init(tex, SubresourceRange::single(sub.mip, sub.layer));
+            }
+            if let Some(uses) = &tex.uses {
+                rec.keep.use_texture(uses);
+            }
+            rec.keep.push(tex.clone());
+        }
+        rec.record_pending_cpu_zero(tex, range);
+        rec.record_pending_init(tex, range);
+        return true;
+    }
     if !lazy.has_uninit() {
         return true;
     }
@@ -107,20 +245,6 @@ pub(super) fn lazy_prepare_subresources(
         return true;
     }
     let shared = rec.shared_arc();
-    if tex.is_shared()
-        && (tex.wait_idle(&shared) || !tex.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
-    {
-        for sub in needed {
-            lazy.step_with(Event::Read(SubresourceRange::single(sub.mip, sub.layer)), |effects| {
-                for effect in effects {
-                    if let Effect::ClearSubresource(s) = effect {
-                        zero_shared_subresource(&shared, tex, s);
-                    }
-                }
-            });
-        }
-        return true;
-    }
     let Some(cb) = rec.pass_buffer() else { return false };
     let aspect = ClearAspect::for_format_all(tex.format);
     for &sub in &needed {
@@ -142,16 +266,24 @@ pub(super) fn lazy_prepare_subresources(
     true
 }
 
-fn mark_initialized(tex: &TextureRaw, mips: &Range<u32>, layers: &Range<u32>) {
-    if let Some(lazy) = &tex.lazy_init
+fn mark_range_initialized(
+    rec: &mut Rec,
+    tex: &Arc<TextureRaw>,
+    mips: &Range<u32>,
+    layers: &Range<u32>,
+) {
+    let range = SubresourceRange {
+        base_mip: mips.start,
+        mips: mips.end.saturating_sub(mips.start),
+        base_layer: layers.start,
+        layers: layers.end.saturating_sub(layers.start),
+    };
+    if tex.is_shared() {
+        rec.record_pending_init(tex, range);
+    } else if let Some(lazy) = &tex.lazy_init
         && lazy.has_uninit()
     {
-        let effects = lazy.step(Event::WriteFull(SubresourceRange {
-            base_mip: mips.start,
-            mips: mips.end.saturating_sub(mips.start),
-            base_layer: layers.start,
-            layers: layers.end.saturating_sub(layers.start),
-        }));
+        let effects = lazy.step(Event::WriteFull(range));
         debug_assert!(
             effects.is_empty(),
             "Event::WriteFull never emits lazy-clear effects"
@@ -221,7 +353,7 @@ pub(super) fn encode_clear_texture(
                         }
                     }
                 }
-                mark_initialized(&tex, &plan.mips, &plan.layers);
+                mark_range_initialized(rec, &tex, &plan.mips, &plan.layers);
                 rec.drawable |= tex.drawable;
                 if let Some(uses) = &tex.uses {
                     rec.keep.use_texture(uses);
@@ -295,7 +427,7 @@ pub(super) fn encode_clear_texture(
                         }
                     }
                 }
-                mark_initialized(&tex, &plan.mips, &plan.layers);
+                mark_range_initialized(rec, &tex, &plan.mips, &plan.layers);
                 rec.drawable |= tex.drawable;
                 if let Some(uses) = &tex.uses {
                     rec.keep.use_texture(uses);
@@ -391,7 +523,7 @@ pub(super) fn encode_generate_mipmaps(
         }
         let Some(blit) = rec.blit("generate_mipmaps") else { return };
         blit.generateMipmapsForTexture(raw);
-        mark_initialized(&tex, &(1..tex.mips), &(0..tex.layers));
+        mark_range_initialized(rec, &tex, &(1..tex.mips), &(0..tex.layers));
         rec.drawable |= tex.drawable;
         if let Some(uses) = &tex.uses {
             rec.keep.use_texture(uses);

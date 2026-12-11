@@ -22,7 +22,7 @@ use super::super::encode::{clear_subresource, zero_shared_subresource};
 use super::super::ray_query::BlasRaw;
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
-use super::{Callback, Clears, Held, Keep, Pending, State, Uploads};
+use super::{Callback, Clears, Held, Keep, Pending, State, Uploads, completed};
 
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
 static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
@@ -220,6 +220,111 @@ impl Shared {
         self.flush_held(st);
         self.commit_clears(st);
         self.commit_uploads(st);
+    }
+
+    /// Zeroes still-uninitialized shared-texture subresources queued by a command buffer right
+    /// before `Queue::submit` commits it.
+    ///
+    /// Running this check in submission order (after earlier buffers publish `pending_inits`)
+    /// preserves writes recorded in an earlier encoder that had not yet been submitted when the
+    /// reader was encoded, while still zeroing on the CPU when no earlier write initialized the
+    /// subresource. Waits for any earlier committed buffer in `st.retire` referencing `tex`
+    /// before calling `replaceRegion` so GPU writes (e.g. `StoreOp::Discard`) and CPU zeroing
+    /// never race.
+    pub(in super::super) fn prepare_pending_cpu_zeroes(
+        &self,
+        st: &mut State,
+        zeroes: impl IntoIterator<Item = (Arc<TextureRaw>, SubresourceRange)>,
+    ) {
+        for (tex, range) in zeroes {
+            if !tex.is_valid() {
+                continue;
+            }
+            let Some(lazy) = &tex.lazy_init else {
+                continue;
+            };
+            if !lazy.has_uninit() {
+                continue;
+            }
+            let needed = lazy.uninit_in(range);
+            if needed.is_empty() {
+                continue;
+            }
+            let in_flight_target = tex.uses.as_ref().and_then(|uses| {
+                st.retire
+                    .iter()
+                    .rev()
+                    .find(|p| p.keep.uses_texture(uses) && !completed(&p.cb))
+                    .map(|p| p.value)
+            });
+            if let Some(target) = in_flight_target {
+                let blocked_on_external = st
+                    .retire
+                    .iter()
+                    .any(|p| p.value <= target && p.has_external_wait && !completed(&p.cb));
+                if blocked_on_external
+                    && tex.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                {
+                    let mut to_clear = Vec::new();
+                    for sub in needed {
+                        for effect in lazy.step(Event::Read(SubresourceRange::single(sub.mip, sub.layer))) {
+                            if let Effect::ClearSubresource(s) = effect {
+                                to_clear.push(s);
+                            }
+                        }
+                    }
+                    if !to_clear.is_empty() {
+                        let Some(cb) = self.command_buffer() else {
+                            self.record_lost(
+                                st,
+                                wgpu::DeviceLostReason::Unknown,
+                                "Metal could not create a command buffer".to_owned(),
+                            );
+                            continue;
+                        };
+                        let mut ok = true;
+                        for sub in to_clear {
+                            if !clear_subresource(self, &cb, &tex, sub.mip, sub.layer) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            let mut keep = st.take_keep(2);
+                            if let Some(uses) = &tex.uses {
+                                keep.use_texture(uses);
+                            }
+                            keep.push(tex.clone());
+                            self.commit_standalone(st, cb, keep);
+                        } else {
+                            drop(cb);
+                            self.record_lost(
+                                st,
+                                wgpu::DeviceLostReason::Unknown,
+                                "Metal could not create a clear render encoder".to_owned(),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if !blocked_on_external {
+                    for p in &st.retire {
+                        if p.value <= target && !completed(&p.cb) {
+                            p.cb.waitUntilCompleted();
+                        }
+                    }
+                }
+            }
+            for sub in needed {
+                lazy.step_with(Event::Read(SubresourceRange::single(sub.mip, sub.layer)), |effects| {
+                    for effect in effects {
+                        if let Effect::ClearSubresource(s) = effect {
+                            zero_shared_subresource(self, &tex, s);
+                        }
+                    }
+                });
+            }
+        }
     }
 
     /// Zeroes uninitialized `subresources` of `texture` and marks them initialized.

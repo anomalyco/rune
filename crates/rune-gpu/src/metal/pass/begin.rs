@@ -51,38 +51,61 @@ fn resolve_lazy_load_op<V>(
     store_op: wgpu::StoreOp,
     zero: V,
 ) -> wgpu::LoadOp<V> {
-    if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init {
-        let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-        let pending = {
-            let mut rec_guard = rec.lock();
-            let pending = rec_guard.has_pending_init(tex, sub);
-            if pending && store_op == wgpu::StoreOp::Discard {
-                rec_guard.cancel_pending_init(tex, sub);
-            }
-            pending
-        };
-        if !pending && lazy.has_uninit() {
-            let load = match load_op {
-                wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                wgpu::LoadOp::Load => LoadKind::Load,
-                wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-            };
-            let store = match store_op {
-                wgpu::StoreOp::Store => StoreKind::Store,
-                wgpu::StoreOp::Discard => StoreKind::Discard,
-            };
-            let mut promote = false;
-            for effect in lazy.step(Event::Attach { sub, load, store }) {
-                if let Effect::PromoteLoadToClear = effect {
-                    promote = true;
+    let Some(tex) = &target.texture else { return load_op };
+    let Some(lazy) = &tex.lazy_init else { return load_op };
+    let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
+    let range = SubresourceRange::single(sub.mip, sub.layer);
+    if tex.is_shared() {
+        let mut rec_guard = rec.lock();
+        let pending_discard = rec_guard.has_pending_discard(tex, sub);
+        let pending_init = rec_guard.has_pending_init(tex, sub);
+        match load_op {
+            wgpu::LoadOp::Clear(_) => {}
+            wgpu::LoadOp::Load => {
+                if pending_discard {
+                    load_op = wgpu::LoadOp::Clear(zero);
+                } else if !pending_init {
+                    rec_guard.record_pending_cpu_zero(tex, range);
                 }
             }
-            if promote {
-                load_op = wgpu::LoadOp::Clear(zero);
+            wgpu::LoadOp::DontCare(_) => {
+                if pending_discard || (!pending_init && lazy.has_uninit()) {
+                    load_op = wgpu::LoadOp::Clear(zero);
+                }
             }
         }
-        if store_op == wgpu::StoreOp::Discard && tex.is_shared() {
-            lazy.mark_discarded(sub);
+        match store_op {
+            wgpu::StoreOp::Store => rec_guard.record_pending_init(tex, range),
+            wgpu::StoreOp::Discard => rec_guard.record_pending_discard(tex, sub),
+        }
+        return load_op;
+    }
+    let pending = {
+        let mut rec_guard = rec.lock();
+        let pending = rec_guard.has_pending_init(tex, sub);
+        if pending && store_op == wgpu::StoreOp::Discard {
+            rec_guard.cancel_pending_init(tex, sub);
+        }
+        pending
+    };
+    if !pending && lazy.has_uninit() {
+        let load = match load_op {
+            wgpu::LoadOp::Clear(_) => LoadKind::Clear,
+            wgpu::LoadOp::Load => LoadKind::Load,
+            wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
+        };
+        let store = match store_op {
+            wgpu::StoreOp::Store => StoreKind::Store,
+            wgpu::StoreOp::Discard => StoreKind::Discard,
+        };
+        let mut promote = false;
+        for effect in lazy.step(Event::Attach { sub, load, store }) {
+            if let Effect::PromoteLoadToClear = effect {
+                promote = true;
+            }
+        }
+        if promote {
+            load_op = wgpu::LoadOp::Clear(zero);
         }
     }
     load_op
@@ -134,10 +157,13 @@ impl MetalPass {
             drawable |= target.drawable;
             retain_view(&mut keep, target);
             if let Some(resolve) = resolve {
-                if let Some(tex) = &resolve.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                    let _ = lazy.step(Event::WriteFull(SubresourceRange {
-                        base_mip: resolve.range.base_mip, mips: 1, base_layer: resolve.range.base_layer, layers: 1,
-                    }));
+                if let Some(tex) = &resolve.texture && let Some(lazy) = &tex.lazy_init {
+                    let range = SubresourceRange::single(resolve.range.base_mip, resolve.range.base_layer);
+                    if tex.is_shared() {
+                        rec.lock().record_pending_init(tex, range);
+                    } else if lazy.has_uninit() {
+                        let _ = lazy.step(Event::WriteFull(range));
+                    }
                 }
                 drawable |= resolve.drawable;
                 retain_view(&mut keep, resolve);

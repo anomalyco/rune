@@ -163,7 +163,9 @@ impl QueueInterface for MetalQueue {
                 self.0.flush_held(&mut st);
                 let drawable = recorded.drawable;
                 let has_external_wait = recorded.has_external_wait;
+                self.0.prepare_pending_cpu_zeroes(&mut st, recorded.take_pending_cpu_zeroes());
                 recorded.commit_pending_inits();
+                recorded.commit_pending_discards();
                 let (cb, keep) = recorded.close();
                 st.last += 1;
                 let value = st.last;
