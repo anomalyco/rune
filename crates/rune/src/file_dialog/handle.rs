@@ -514,14 +514,15 @@ pub(crate) fn read_file_range(
     if len == 0 || offset > i64::MAX as u64 {
         return Ok(Vec::new());
     }
-    let cap = match file.metadata() {
-        Ok(meta) if meta.is_file() && meta.len() > offset => {
-            let remaining = meta.len() - offset;
+    let cap = match file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) {
+        Some(file_len) if offset >= file_len => return Ok(Vec::new()),
+        Some(file_len) => {
+            let remaining = file_len - offset;
             usize::try_from(remaining.min(len as u64))
                 .unwrap_or(len)
                 .min(MAX_RANGE_PREALLOC)
         }
-        _ => 0,
+        None => 0,
     };
     if offset > 0 {
         match file.seek(io::SeekFrom::Start(offset)) {
@@ -548,6 +549,12 @@ pub(super) fn web_slice_bounds(offset: u64, len: usize) -> io::Result<(f64, f64)
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "byte range offset exceeds JavaScript safe integer limit (2^53 - 1)",
+        ));
+    }
+    if len > isize::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "byte range length exceeds maximum allocation size (isize::MAX)",
         ));
     }
     let end = offset.saturating_add(len as u64);

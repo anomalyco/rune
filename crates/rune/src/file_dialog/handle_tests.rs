@@ -322,11 +322,13 @@ fn assert_ranged_reads(handle: &FileHandle, expected: &[u8]) {
         &expected[expected.len() - 6..]
     );
 
-    // 4. Offset exactly at EOF and well past EOF (including u64::MAX) return empty Vec.
+    // 4. Offset exactly at EOF and well past EOF (including i64::MAX and u64::MAX) return empty Vec.
     let eof = expected.len() as u64;
     assert!(handle.read_range_bytes(eof, 16).unwrap().is_empty());
     assert!(pollster::block_on(handle.read_range(eof, 16)).unwrap().is_empty());
     assert!(handle.read_range_bytes(eof + 1024, 16).unwrap().is_empty());
+    assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
     assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
     assert!(pollster::block_on(handle.read_range(u64::MAX, 16)).unwrap().is_empty());
 
@@ -444,4 +446,27 @@ fn web_slice_bounds_enforces_js_safe_integer_range() {
 
     let err_u64_max = handle::web_slice_bounds(u64::MAX, 1).unwrap_err();
     assert_eq!(err_u64_max.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn path_handle_read_range_at_i64_max_on_short_file_returns_empty() {
+    let path = temp_path("i64-max");
+    let handle = FileHandle::from_path(&path);
+    handle.write_bytes(b"short").unwrap();
+
+    assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn web_slice_bounds_rejects_len_above_isize_max() {
+    let err_over_isize = handle::web_slice_bounds(0, (isize::MAX as usize) + 1).unwrap_err();
+    assert_eq!(err_over_isize.kind(), io::ErrorKind::InvalidInput);
+    assert!(err_over_isize.to_string().contains("isize::MAX"));
+
+    let err_usize_max = handle::web_slice_bounds(0, usize::MAX).unwrap_err();
+    assert_eq!(err_usize_max.kind(), io::ErrorKind::InvalidInput);
+    assert!(err_usize_max.to_string().contains("isize::MAX"));
 }
