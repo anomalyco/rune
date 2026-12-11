@@ -277,7 +277,10 @@ fn percent_vs_point_inset_equality_and_live_commit_transitions() {
     .into_iter()
     .enumerate()
     {
-        rt.update(move |m, _| *m = next);
+        rt.update(move |m, tx| {
+            *m = next;
+            tx.instant();
+        });
         rt.frame((i + 1) as f64 / 60.0);
         assert_rect_close(rect_of(&rt, "pos-box"), want, label);
     }
