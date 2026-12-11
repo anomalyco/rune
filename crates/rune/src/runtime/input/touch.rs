@@ -522,7 +522,7 @@ impl RuntimeCore {
     /// field's focus and soft keyboard undisturbed.
     fn commit_touch_tap(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         self.move_pointer(app, x, y, false, false);
-        if self.pointer.press.held().is_some_and(|h| !h.inside()) { return; }
+        if self.pointer.press.held().is_some_and(|h| !h.inside() || h.modified_press.is_some()) { return; }
         let target = self.primary_target(x, y);
         if target.and_then(|t| self.textbox_input(t)).is_none() { self.edit.clear_input_click(); }
         self.press_selection(target, x, y);

@@ -21,6 +21,36 @@ pub(crate) struct CustomA11yAction {
     pub handler: PressFn,
 }
 
+/// One pointer-only modifier-chord press handler registered via [`crate::El::on_press_with`].
+#[derive(Clone)]
+pub(crate) struct ModifiedPress {
+    pub mods: crate::Mods,
+    pub handler: PressFn,
+}
+
+/// Canonical platform-folded chord bitmask for an authored [`crate::Mods`] specification.
+#[inline]
+pub(crate) fn mod_chord_bits(mods: crate::Mods, platform: crate::KeyPlatform) -> u8 {
+    use crate::edit::{ALT, CTRL, PRIMARY, SHIFT, SUPER};
+    let mut bits = 0u8;
+    if mods.cmd {
+        bits |= PRIMARY;
+    }
+    if mods.ctrl {
+        bits |= if platform == crate::KeyPlatform::Mac { CTRL } else { PRIMARY };
+    }
+    if mods.logo {
+        bits |= if platform == crate::KeyPlatform::Mac { PRIMARY } else { SUPER };
+    }
+    if mods.alt {
+        bits |= ALT;
+    }
+    if mods.shift {
+        bits |= SHIFT;
+    }
+    bits
+}
+
 /// Normalized configuration and callback for [`crate::El::on_intersection`], stored behind
 /// `Option<Box<_>>` inside `Cold<HandlersRare>` so elements without one pay one pointer.
 #[derive(Clone)]
@@ -122,6 +152,10 @@ pub(crate) struct HandlersRare {
     pub on_double_press: Option<PressFn>,
     /// `El::on_middle_press`.
     pub on_middle_press: Option<PressFn>,
+    /// `El::on_press_with`: pointer-only modifier-chord press handlers (`Alt+click`, `Cmd+click`,
+    /// etc.), boxed so elements without them pay one pointer inside `Cold<HandlersRare>`.
+    #[allow(clippy::box_collection, reason = "boxed so an element without modified-press handlers pays one pointer, not a Vec's three")]
+    pub modified_presses: Option<Box<Vec<ModifiedPress>>>,
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     pub on_any_press: Option<AnyPressFn>,
     /// `El::on_pressing_change`: passive press-ownership observer (`true` on press begin,
@@ -288,6 +322,34 @@ impl Handlers {
     }
 
     #[inline]
+    pub(crate) fn has_modified_press(&self) -> bool {
+        self.rare
+            .get()
+            .is_some_and(|r| r.modified_presses.as_deref().is_some_and(|m| !m.is_empty()))
+    }
+
+    /// Returns the matching [`crate::El::on_press_with`] handler for `held_mods` on `platform`
+    /// (ignoring empty modifier chords; last matching registration wins).
+    pub(crate) fn matching_modified_press(
+        &self,
+        held_mods: crate::Mods,
+        platform: crate::KeyPlatform,
+    ) -> Option<PressFn> {
+        let got = crate::edit::held(held_mods, platform);
+        if got == 0 {
+            return None;
+        }
+        let list = self.rare.get()?.modified_presses.as_deref()?;
+        list.iter()
+            .rev()
+            .find(|entry| {
+                let want = mod_chord_bits(entry.mods, platform);
+                want != 0 && want == got
+            })
+            .map(|entry| entry.handler.clone())
+    }
+
+    #[inline]
     pub(crate) fn has_primary(&self) -> bool {
         self.on_press.is_some()
             || self.on_hover.is_some()
@@ -312,6 +374,7 @@ impl Handlers {
                     || r.pointer_lock.is_some()
                     || r.on_double_press.is_some()
                     || r.on_middle_press.is_some()
+                    || r.modified_presses.as_deref().is_some_and(|m| !m.is_empty())
                     || r.on_drag.is_some()
                     || r.drag_out.is_some()
                     || r.app_drag.is_some()
@@ -354,6 +417,7 @@ impl Empty for HandlersRare {
         menu_bar_key: None,
         on_double_press: None,
         on_middle_press: None,
+        modified_presses: None,
         on_any_press: None,
         on_pressing_change: None,
         on_focus_change: None,

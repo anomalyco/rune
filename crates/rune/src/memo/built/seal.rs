@@ -154,6 +154,12 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             }
             closures += acts.len();
         }
+        if let Some(mp) = r.modified_presses.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(mp))
+                .saturating_add(vec_cap_bytes(mp));
+            closures += mp.len();
+        }
         if let Some(g) = r.gestures.as_deref() {
             bytes = bytes
                 .saturating_add(std::mem::size_of_val(g))

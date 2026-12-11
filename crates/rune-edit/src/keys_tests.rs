@@ -271,3 +271,17 @@ fn browser_platform_detects_windows_mac_and_linux_with_uad_precedence() {
         );
     }
 }
+
+#[test]
+fn mods_constants_and_combinators() {
+    assert!(Mods::NONE.is_empty());
+    assert_eq!(Mods::NONE, Mods::default());
+    assert!(!Mods::ALT.is_empty());
+    assert!(Mods::CMD.primary());
+    const CHORD: Mods = Mods::CTRL.union(Mods::SHIFT);
+    assert_eq!(CHORD, Mods::CTRL | Mods::SHIFT);
+    assert!(CHORD.ctrl && CHORD.shift && !CHORD.alt && !CHORD.cmd && !CHORD.logo);
+    let mut acc = Mods::ALT;
+    acc |= Mods::LOGO;
+    assert_eq!(acc, Mods { alt: true, logo: true, ..Mods::NONE });
+}

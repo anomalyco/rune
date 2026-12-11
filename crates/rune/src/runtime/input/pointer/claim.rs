@@ -136,6 +136,7 @@ impl RuntimeCore {
         let Some(held) = self.pointer.press.held() else { return ClaimCandidates::default() };
         if held.touch
             || held.button != crate::PointerButton::Primary
+            || held.modified_press.is_some()
             || held.drag_handler.is_some()
             || held.drag_out.is_some()
             || held.hit == capture::Hit::Cancelled

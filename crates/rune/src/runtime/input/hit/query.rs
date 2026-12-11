@@ -484,6 +484,57 @@ impl RuntimeCore {
         Some(self.resolve_selectable_target(i, x, y))
     }
 
+    /// Whether node `i` owns primary clicks at `(x, y)` so a modified press over it must not fall
+    /// through to an ancestor's [`crate::El::on_press_with`].
+    fn owns_primary_press_at(&self, i: usize, x: f32, y: f32) -> bool {
+        let n = &self.tree.nodes[i];
+        n.handlers.get().is_some_and(|h| {
+            h.on_press.is_some()
+                || h.on_double_press.is_some()
+                || h.on_drag.is_some()
+                || h.drag_out.is_some()
+                || h.app_drag.is_some()
+                || h.pointer_lock.is_some()
+                || h.has_long_press()
+                || h.modal.is_some()
+        }) || n.input.is_some()
+            || n.role() == "textbox"
+            || (n.role() == "button" && n.vis_flags.hit())
+            || n.window_drag() != crate::el::WindowDrag::None
+            || self.is_line_widget_child(i)
+            || self.link_at(i, x, y).is_some()
+    }
+
+    /// The innermost live, enabled element under `(x, y)` whose [`crate::El::on_press_with`]
+    /// matches the currently held modifiers, stopping at any intervening primary-press owner,
+    /// modal boundary, exiting/disallowed node, or disabled control.
+    pub(in crate::runtime) fn modified_press_target(&self, x: f32, y: f32) -> Option<usize> {
+        let held_mods = self.kbd.held_mods;
+        let platform = self.kbd.key_platform;
+        if crate::edit::held(held_mods, platform) == 0 {
+            return None;
+        }
+        let mut cur = self.top_hit(x, y);
+        while let Some(i) = cur {
+            if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) {
+                return None;
+            }
+            let n = &self.tree.nodes[i];
+            if n.handlers
+                .get()
+                .and_then(|h| h.matching_modified_press(held_mods, platform))
+                .is_some()
+            {
+                return Some(i);
+            }
+            if self.owns_primary_press_at(i, x, y) {
+                return None;
+            }
+            cur = n.parent();
+        }
+        None
+    }
+
     /// The hovered primary target at `(x, y)` (for `on_hover` and `focus_highlight`), gated
     /// against `top_hover_hit` to match CSS `:hover` occlusion: any overlying `.hit()` cover
     /// blocks targets beneath it, while layers marked `El::hover_passes_below` let hover pass.

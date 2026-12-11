@@ -86,6 +86,7 @@ impl RuntimeCore {
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
             | Action::MiddlePress(p, _)
+            | Action::ModifiedPress(p, ..)
             | Action::AnyPress(p, ..)
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
@@ -200,6 +201,7 @@ impl Action {
             | Action::Press(..)
             | Action::DoublePress(..)
             | Action::MiddlePress(..)
+            | Action::ModifiedPress(..)
             | Action::AnyPress(..)
             | Action::Link(..)
             | Action::LinkSecondary(..)
@@ -450,6 +452,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Press(..) => "on_press",
         Action::DoublePress(..) => "on_double_press",
         Action::MiddlePress(..) => "on_middle_press",
+        Action::ModifiedPress(..) => "on_press_with",
         Action::AnyPress(..) => "on_any_press",
         Action::Link(..) => "on_link",
         Action::LinkSecondary(..) => "on_link_secondary",
@@ -503,6 +506,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
         | Action::MiddlePress(path, ..)
+        | Action::ModifiedPress(path, ..)
         | Action::AnyPress(path, ..)
         | Action::Link(path, ..)
         | Action::LinkSecondary(path, ..)
@@ -580,6 +584,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::Press(..)
         | Action::DoublePress(..)
         | Action::MiddlePress(..)
+        | Action::ModifiedPress(..)
         | Action::AnimComplete { .. }
         | Action::AnyPress(..)
         | Action::Link(..)

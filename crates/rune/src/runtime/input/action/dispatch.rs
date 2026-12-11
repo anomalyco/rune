@@ -167,6 +167,22 @@ impl RuntimeCore {
                 f(app.states(), one);
                 true
             }
+            Action::ModifiedPress(path, mods, touch, point) => {
+                let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
+                let Some(f) = self.tree.nodes[i]
+                    .handlers
+                    .get()
+                    .and_then(|h| h.matching_modified_press(mods, self.kbd.key_platform))
+                else {
+                    return false;
+                };
+                log_event!(self, "modified press {path}");
+                one.button = crate::PointerButton::Primary;
+                one.touch_tap = touch;
+                one.press_point = point.map(Box::new);
+                f(app.states(), one);
+                true
+            }
             Action::AnyPress(path, button, point) => {
                 let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i)) else { return false };
                 let Some(f) = self.tree.nodes[i].handlers.on_any_press.clone() else { return false };

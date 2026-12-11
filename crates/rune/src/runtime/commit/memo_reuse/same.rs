@@ -412,6 +412,7 @@ fn same_handlers_rare(
         menu_bar_key,
         on_double_press,
         on_middle_press,
+        modified_presses,
         on_any_press,
         on_pressing_change,
         on_focus_change,
@@ -490,6 +491,12 @@ fn same_handlers_rare(
         && opt_rc_eq(&a.on_spellcheck_languages, on_spellcheck_languages)
         && opt_rc_eq(&a.on_double_press, on_double_press)
         && opt_rc_eq(&a.on_middle_press, on_middle_press)
+        && match (&a.modified_presses, modified_presses) {
+            (None, None) => true,
+            (Some(ma), Some(mb)) => ma.len() == mb.len()
+                && ma.iter().zip(mb.iter()).all(|(x, y)| x.mods == y.mods && Rc::ptr_eq(&x.handler, &y.handler)),
+            _ => false,
+        }
         && opt_rc_eq(&a.on_any_press, on_any_press)
         && opt_rc_eq(&a.on_pressing_change, on_pressing_change)
         && opt_rc_eq(&a.on_focus_change, on_focus_change)

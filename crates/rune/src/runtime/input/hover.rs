@@ -38,7 +38,8 @@ impl RuntimeCore {
     #[inline]
     fn press_retains_hover_capture(&self) -> bool {
         self.pointer.press.held().is_some_and(|h| {
-            !(h.pressed_on_down
+            h.modified_press.is_none()
+                && !(h.pressed_on_down
                 && h.drag_handler.is_none()
                 && h.drag_out.is_none()
                 && !self.pointer.app_drag.is_pending()
