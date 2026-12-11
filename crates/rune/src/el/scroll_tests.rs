@@ -85,3 +85,45 @@ fn stick_bottom_stop_at_normalizes_and_clears_without_growing_el_or_tx() {
     assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+
+#[test]
+fn overscroll_behavior_builders_and_invariants() {
+    use super::OverscrollBehavior;
+
+    assert_eq!(OverscrollBehavior::default(), OverscrollBehavior::Auto);
+    assert!(!OverscrollBehavior::Auto.stops_chaining());
+    assert!(OverscrollBehavior::Auto.allows_rubber_band());
+    assert!(OverscrollBehavior::Contain.stops_chaining());
+    assert!(OverscrollBehavior::Contain.allows_rubber_band());
+    assert!(OverscrollBehavior::None.stops_chaining());
+    assert!(!OverscrollBehavior::None.allows_rubber_band());
+
+    // Default Auto does not allocate ElCold on a plain element.
+    let plain = crate::el().overscroll_behavior(OverscrollBehavior::Auto);
+    assert!(plain.cold.is_empty());
+    assert_eq!(plain.cold.scroll_edges.overscroll(true), OverscrollBehavior::Auto);
+    assert_eq!(plain.cold.scroll_edges.overscroll(false), OverscrollBehavior::Auto);
+
+    let mut both = crate::el()
+        .scroll(ScrollSpec::default())
+        .overscroll_behavior(OverscrollBehavior::Contain);
+    assert_eq!(both.cold.scroll_edges.overscroll_x, OverscrollBehavior::Contain);
+    assert_eq!(both.cold.scroll_edges.overscroll_y, OverscrollBehavior::Contain);
+
+    both.set_overscroll_behavior_x(OverscrollBehavior::None);
+    assert_eq!(both.cold.scroll_edges.overscroll_x, OverscrollBehavior::None);
+    assert_eq!(both.cold.scroll_edges.overscroll_y, OverscrollBehavior::Contain);
+
+    both.set_overscroll_behavior_y(OverscrollBehavior::Auto);
+    assert_eq!(both.cold.scroll_edges.overscroll_x, OverscrollBehavior::None);
+    assert_eq!(both.cold.scroll_edges.overscroll_y, OverscrollBehavior::Auto);
+
+    both.set_overscroll_behavior(OverscrollBehavior::Auto);
+    assert_eq!(both.cold.scroll_edges.overscroll_x, OverscrollBehavior::Auto);
+    assert_eq!(both.cold.scroll_edges.overscroll_y, OverscrollBehavior::Auto);
+
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}

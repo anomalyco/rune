@@ -438,10 +438,10 @@ fn horizontal_anchor_shift_during_touch_drag_preserves_overscroll_and_origin() {
     assert!(pulled < -40.0, "expected negative horizontal overscroll, got {pulled}");
 
     // Zero-delta shift is a no-op; positive delta keeps rubber-band aligned with TouchEffect::Pan.
-    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 0.0);
+    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 0.0, crate::OverscrollBehavior::Auto);
     assert_eq!(rt.scroll.scrolls[&strip].x.offset, pulled);
 
-    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 40.0);
+    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 40.0, crate::OverscrollBehavior::Auto);
     let shifted = rt.scroll.scrolls[&strip].x.offset;
     assert!(shifted < -20.0, "remains in negative horizontal overscroll: {shifted}");
     rt.touch_scroll_move(strip, 120.0);
@@ -462,7 +462,7 @@ fn horizontal_anchor_shift_during_touch_drag_preserves_overscroll_and_origin() {
     let pulled_right = rt.scroll.scrolls[&strip].x.offset;
     assert!(pulled_right > max_x + 30.0);
 
-    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 40.0);
+    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 40.0, crate::OverscrollBehavior::Auto);
     let shifted_right = rt.scroll.scrolls[&strip].x.offset;
     assert!((shifted_right - (pulled_right + 40.0)).abs() < 1e-6);
     rt.touch_scroll_move(strip, -120.0);

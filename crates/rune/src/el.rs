@@ -122,7 +122,7 @@ pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
 pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
-pub use scroll::{DragAutoScroll, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
+pub use scroll::{DragAutoScroll, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
 pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};

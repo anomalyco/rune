@@ -637,6 +637,18 @@ pub(crate) struct ScrollEdges {
     pub(crate) x_wheel: bool,
     /// Explicit drag edge auto-scroll configuration (`None` = default for active payload drags).
     pub(crate) drag_auto_scroll: Option<DragAutoScroll>,
+    /// Horizontal overscroll behavior (`El::overscroll_behavior`, `El::overscroll_behavior_x`).
+    pub(crate) overscroll_x: OverscrollBehavior,
+    /// Vertical overscroll behavior (`El::overscroll_behavior`, `El::overscroll_behavior_y`).
+    pub(crate) overscroll_y: OverscrollBehavior,
+}
+
+impl ScrollEdges {
+    /// Configured [`OverscrollBehavior`] on `horizontal` (`true` = X, `false` = Y).
+    #[inline]
+    pub(crate) const fn overscroll(&self, horizontal: bool) -> OverscrollBehavior {
+        if horizontal { self.overscroll_x } else { self.overscroll_y }
+    }
 }
 
 /// The axes a scroll viewport moves on: `El::scroll` (vertical), `El::scroll_x`, `El::scroll_xy`.
@@ -660,6 +672,9 @@ impl ScrollAxes {
         if horizontal { self.x() } else { self.y() }
     }
 }
+
+mod overscroll;
+pub use overscroll::OverscrollBehavior;
 
 mod snap;
 pub use snap::*;

@@ -603,7 +603,12 @@ impl RuntimeCore {
                     st.offset < 0.0 || st.offset > st.max
                 }
             });
-            if overscrolled && self.scroll.trackpad_momentum() && !self.reduced_motion && !self.settled {
+            if overscrolled
+                && self.scroll.trackpad_momentum()
+                && self.allows_rubber_band(id, horizontal)
+                && !self.reduced_motion
+                && !self.settled
+            {
                 *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal });
             } else {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {

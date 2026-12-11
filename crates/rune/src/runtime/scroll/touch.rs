@@ -303,6 +303,26 @@ impl RuntimeCore {
                     let Some(offset_vel) = self.scroll.scrolls.get(&id).map(|st| {
                         if horizontal { st.x.toward(clamped) as f32 } else { -clamped as f32 }
                     }) else { continue };
+                    let at_wall = !self.allows_rubber_band(id, horizontal)
+                        && self.scroll.scrolls.get(&id).is_some_and(|st| {
+                            let (off, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
+                            (off <= 0.0 && offset_vel < 0.0) || (off >= max && offset_vel > 0.0)
+                        });
+                    if at_wall {
+                        if !horizontal {
+                            let stick = self.tree.node_index.get(&id)
+                                .and_then(|&i| self.tree.nodes[i].scroll)
+                                .is_some_and(|s| s.stick_bottom);
+                            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                                st.land(stick);
+                            }
+                        } else if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                            st.x.motion = XMotion::Rest;
+                        }
+                        *self.pointer.touch_scroll_mut() = None;
+                        self.snap_at_rest(id, horizontal);
+                        continue;
+                    }
                     if self.start_snap_fling(id, horizontal, offset_vel) {
                         *self.pointer.touch_scroll_mut() = None;
                         continue;
@@ -313,12 +333,15 @@ impl RuntimeCore {
                 }
                 TouchEffect::Pan { id, origin, horizontal, d } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
+                    let allow_rubber = self.allows_rubber_band(id, horizontal);
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.now_clock());
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                     let toward = if horizontal { st.x.toward(f64::from(d)) } else { -f64::from(d) };
                     let (offset, max) = st.axis(horizontal);
                     let before = *offset;
-                    *offset = rubber_band(origin + toward, max);
+                    let raw = origin + toward;
+                    let clamped = raw.clamp(0.0, max);
+                    *offset = if allow_rubber { rubber_band(raw, max) } else { clamped };
                     let moved = (*offset - before).abs() > 1e-6;
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
@@ -330,9 +353,13 @@ impl RuntimeCore {
                     }
                     if !horizontal { self.cancel_glide_reveal_for(id); }
                     self.scroll_cancels_press(id);
+                    if !allow_rubber && (clamped - raw).abs() > 1e-6 {
+                        self.step_touch(TouchEvent::AnchorShift { id, horizontal, delta: clamped - raw });
+                    }
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
+                    let allow_rubber = self.allows_rubber_band(id, horizontal);
                     let trackpad_hold = match self.scroll.trackpad_state() {
                         scroll_trackpad::State::Panning { id: tp_id, horizontal: tp_h, .. } => {
                             tp_id == id && tp_h == horizontal
@@ -352,10 +379,10 @@ impl RuntimeCore {
                         let old_raw = inv_rubber_band(*offset, old_max);
                         let max = overflow.max(0.0);
                         // Direct finger drag stays rubber-banded under reduced motion so
-                        // pull-to-refresh still sees overscroll; synthesized trackpad holds
-                        // and deliberate settle cuts still clamp while held (`Coast` skips
-                        // the spring return on release).
-                        if self.settled || (self.reduced_motion && trackpad_hold) {
+                        // pull-to-refresh still sees overscroll; synthesized trackpad holds,
+                        // per-viewport `OverscrollBehavior::None`, and deliberate settle cuts
+                        // still clamp while held (`Coast` skips the spring return on release).
+                        if self.settled || !allow_rubber || (self.reduced_motion && trackpad_hold) {
                             *offset = offset.clamp(0.0, max);
                         }
                         // Bounds can expand or shrink past the elastic edge mid-drag (for
@@ -373,6 +400,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::Coast { id, horizontal, overflow, dt } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
+                    let allow_rubber = self.allows_rubber_band(id, horizontal);
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
                     let (moving, hand_stepped) = {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
@@ -387,13 +415,24 @@ impl RuntimeCore {
                             v = 0.0;
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
                         } else if *offset != edge {
-                            (*offset, v) = rebound(*offset, v, edge, dt);
-                            if (*offset - edge).abs() < 0.1 && v.abs() < 1.0 { *offset = edge; v = 0.0; }
+                            if allow_rubber {
+                                (*offset, v) = rebound(*offset, v, edge, dt);
+                                if (*offset - edge).abs() < 0.1 && v.abs() < 1.0 { *offset = edge; v = 0.0; }
+                            } else {
+                                *offset = edge;
+                                v = 0.0;
+                            }
                             if dt > 0.0 || (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
                         } else {
                             let decay = (-SCROLL_DECAY * dt).exp();
-                            *offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
-                            v *= decay;
+                            let next = *offset + f64::from(v * (1.0 - decay) / SCROLL_DECAY);
+                            if !allow_rubber && (next < 0.0 || next > max) {
+                                *offset = next.clamp(0.0, max);
+                                v = 0.0;
+                            } else {
+                                *offset = next;
+                                v *= decay;
+                            }
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };
                         let moved = (*offset - before).abs() > 1e-6;

@@ -206,6 +206,8 @@ impl crate::cold::Empty for NodeRare {
             resize_proportion: false,
             x_wheel: false,
             drag_auto_scroll: None,
+            overscroll_x: crate::el::OverscrollBehavior::Auto,
+            overscroll_y: crate::el::OverscrollBehavior::Auto,
         },
         wheel_scrolls: None,
         stick_bottom_stop: None,

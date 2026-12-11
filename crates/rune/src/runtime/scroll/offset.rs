@@ -584,21 +584,15 @@ impl ScrollState {
 
     /// Shifts the vertical offset by `delta` points when content above a virtual list's anchor
     /// changed height, carrying a running glide's target offset along with it and coordinating
-    /// with any active [`scroll_touch::TouchScroll`] on this viewport's vertical axis so
-    /// rubber-band overscroll is never clamped back to `0.0` and stays aligned with `TouchEffect::Pan`.
-    pub(in crate::runtime) fn shift_anchor(&mut self, delta: f64, touch: scroll_touch::TouchHold) {
-        if delta == 0.0 || !delta.is_finite() { return; }
+    /// with any active [`scroll_touch::TouchScroll`] on this viewport's vertical axis: preserves
+    /// rubber-band overscroll aligned with `TouchEffect::Pan` when `overscroll_y` allows it,
+    /// and clamps flush to `[0.0, max]` when [`crate::OverscrollBehavior::None`]. Returns the raw
+    /// origin delta to apply to an active `TouchScroll` on this axis.
+    pub(in crate::runtime) fn shift_anchor(&mut self, delta: f64, touch: scroll_touch::TouchHold, overscroll_y: crate::OverscrollBehavior) -> f64 {
+        if delta == 0.0 || !delta.is_finite() { return 0.0; }
         let before = self.offset;
-        self.offset = match touch {
-            scroll_touch::TouchHold::Active => {
-                let next_max = if self.max > 0.0 { (self.max + delta).max(0.0) } else { 0.0 };
-                let to = scroll_touch::inv_rubber_band(self.offset, self.max) + delta;
-                self.max = next_max;
-                scroll_touch::rubber_band(to, next_max)
-            }
-            scroll_touch::TouchHold::Coasting if before < 0.0 => before + delta,
-            scroll_touch::TouchHold::Coasting | scroll_touch::TouchHold::None => (before + delta).max(0.0),
-        };
+        let (next, origin_delta) = shift_axis_offset(before, &mut self.max, delta, touch, overscroll_y);
+        self.offset = next;
         let actual = self.offset - before;
         if actual.abs() > 1e-6 {
             self.note_anchor_shift(actual);
@@ -607,29 +601,25 @@ impl ScrollState {
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut self.mode {
             *to = (*to + delta).max(0.0);
         }
+        origin_delta
     }
 
     /// Anchor-preserving horizontal offset shift for horizontal virtual lists, coordinating with
-    /// any active [`scroll_touch::TouchScroll`] on this viewport's horizontal axis.
-    pub(in crate::runtime) fn shift_anchor_x(&mut self, delta: f64, touch: scroll_touch::TouchHold) {
-        if delta == 0.0 || !delta.is_finite() { return; }
+    /// any active [`scroll_touch::TouchScroll`] on this viewport's horizontal axis: clamps flush
+    /// to `[0.0, max]` when `overscroll_x` is [`crate::OverscrollBehavior::None`]. Returns the
+    /// raw origin delta to apply to an active `TouchScroll` on this axis.
+    pub(in crate::runtime) fn shift_anchor_x(&mut self, delta: f64, touch: scroll_touch::TouchHold, overscroll_x: crate::OverscrollBehavior) -> f64 {
+        if delta == 0.0 || !delta.is_finite() { return 0.0; }
         let before = self.x.offset;
-        self.x.offset = match touch {
-            scroll_touch::TouchHold::Active => {
-                let next_max = if self.x.max > 0.0 { (self.x.max + delta).max(0.0) } else { 0.0 };
-                let to = scroll_touch::inv_rubber_band(self.x.offset, self.x.max) + delta;
-                self.x.max = next_max;
-                scroll_touch::rubber_band(to, next_max)
-            }
-            scroll_touch::TouchHold::Coasting if before < 0.0 => before + delta,
-            scroll_touch::TouchHold::Coasting | scroll_touch::TouchHold::None => (before + delta).max(0.0),
-        };
+        let (next, origin_delta) = shift_axis_offset(before, &mut self.x.max, delta, touch, overscroll_x);
+        self.x.offset = next;
         if (self.x.offset - before).abs() > 1e-6 {
             self.note_source(crate::ScrollSource::Programmatic);
         }
         if let XMotion::Glide { aim, .. } = &mut self.x.motion {
             *aim = (*aim + delta).max(0.0);
         }
+        origin_delta
     }
 
     /// Records an anchor-preserving vertical offset shift (points) so stationary rows keep their
@@ -665,27 +655,56 @@ impl ScrollState {
     }
 }
 
+/// Computes `(next_offset, touch_origin_delta)` for a virtual-list anchor shift on one axis,
+/// clamping flush to `[0.0, max]` when `overscroll` is [`crate::OverscrollBehavior::None`].
+fn shift_axis_offset(before: f64, max: &mut f64, delta: f64, touch: scroll_touch::TouchHold, overscroll: crate::OverscrollBehavior) -> (f64, f64) {
+    let allow_rubber = overscroll.allows_rubber_band();
+    match touch {
+        scroll_touch::TouchHold::Active => {
+            let next_max = if *max > 0.0 { (*max + delta).max(0.0) } else { 0.0 };
+            let old_raw = scroll_touch::inv_rubber_band(before, *max);
+            let to = old_raw + delta;
+            *max = next_max;
+            if allow_rubber {
+                (scroll_touch::rubber_band(to, next_max), delta)
+            } else {
+                let clamped = to.clamp(0.0, next_max);
+                (clamped, clamped - old_raw)
+            }
+        }
+        scroll_touch::TouchHold::Coasting if !allow_rubber => {
+            let next_max = if *max > 0.0 { (*max + delta).max(0.0) } else { 0.0 };
+            *max = next_max;
+            ((before + delta).clamp(0.0, next_max), 0.0)
+        }
+        scroll_touch::TouchHold::Coasting if before < 0.0 => (before + delta, 0.0),
+        scroll_touch::TouchHold::Coasting | scroll_touch::TouchHold::None => ((before + delta).max(0.0), 0.0),
+    }
+}
+
 /// Shifts viewport `id`'s anchor offset on `horizontal` (or vertical) by `delta` points while
-/// keeping any active [`scroll_touch::TouchScroll`] origin and rubber-band overscroll aligned.
+/// keeping any active [`scroll_touch::TouchScroll`] origin and rubber-band overscroll aligned
+/// (clamping flush to `[0.0, max]` when `overscroll` is [`crate::OverscrollBehavior::None`]).
 pub(in crate::runtime) fn shift_scroll_anchor(
     scrolls: &mut HashMap<NodeId, ScrollState>,
     touch_scroll: &mut Option<scroll_touch::TouchScroll>,
     id: NodeId,
     horizontal: bool,
     delta: f64,
+    overscroll: crate::OverscrollBehavior,
 ) {
     if delta == 0.0 || !delta.is_finite() { return; }
     let Some(st) = scrolls.get_mut(&id) else { return };
     let hold = scroll_touch::TouchScroll::hold_for(*touch_scroll, id, horizontal);
-    if horizontal {
-        st.shift_anchor_x(delta, hold);
+    let origin_delta = if horizontal {
+        st.shift_anchor_x(delta, hold, overscroll)
     } else {
-        st.shift_anchor(delta, hold);
-    }
-    if matches!(hold, scroll_touch::TouchHold::Active) {
+        st.shift_anchor(delta, hold, overscroll)
+    };
+    if matches!(hold, scroll_touch::TouchHold::Active) && origin_delta != 0.0 && origin_delta.is_finite() {
         let _ = scroll_touch::step(
             touch_scroll,
-            scroll_touch::TouchEvent::AnchorShift { id, horizontal, delta },
+            scroll_touch::TouchEvent::AnchorShift { id, horizontal, delta: origin_delta },
         );
     }
 }

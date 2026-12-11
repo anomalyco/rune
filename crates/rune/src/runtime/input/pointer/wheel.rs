@@ -18,8 +18,60 @@ impl RuntimeCore {
         n.scroll.is_some() && n.scroll_axes.has(horizontal) && !self.subtree_exiting(i) && self.allowed(i)
     }
 
+    /// Configured [`crate::OverscrollBehavior`] for live node `i` on `horizontal`.
+    #[inline]
+    pub(in crate::runtime) fn node_overscroll(&self, i: usize, horizontal: bool) -> crate::OverscrollBehavior {
+        self.tree.nodes[i].scroll_edges.overscroll(horizontal)
+    }
+
+    /// Configured [`crate::OverscrollBehavior`] for live viewport `id` on `horizontal`, defaulting
+    /// to [`crate::OverscrollBehavior::Auto`] when `id` is not in the live tree.
+    #[inline]
+    pub(in crate::runtime) fn viewport_overscroll(&self, id: NodeId, horizontal: bool) -> crate::OverscrollBehavior {
+        self.tree
+            .node_index
+            .get(&id)
+            .map_or(crate::OverscrollBehavior::Auto, |&i| self.node_overscroll(i, horizontal))
+    }
+
+    /// Whether viewport `id` permits local elastic rubber-banding on `horizontal`.
+    #[inline]
+    pub(in crate::runtime) fn allows_rubber_band(&self, id: NodeId, horizontal: bool) -> bool {
+        self.viewport_overscroll(id, horizontal).allows_rubber_band()
+    }
+
+    /// Whether any live, reachable scroll viewport on `horizontal` in the wheel chain from `(x, y)`
+    /// stops scroll chaining ([`crate::OverscrollBehavior::Contain`] or
+    /// [`crate::OverscrollBehavior::None`]).
+    pub(in crate::runtime) fn scroll_chain_contained(
+        &self,
+        x: f32,
+        y: f32,
+        horizontal: bool,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) -> bool {
+        let mut at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+        };
+        let mut handed = false;
+        while let Some(i) = at {
+            if self.is_scroll_viewport(i, horizontal) && self.node_overscroll(i, horizontal).stops_chaining() {
+                return true;
+            }
+            let hand = (!handed).then(|| self.tree.nodes[i].wheel_scrolls.as_deref()).flatten()
+                .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
+            handed |= hand.is_some();
+            at = hand.or_else(|| self.tree.nodes[i].parent());
+        }
+        false
+    }
+
     /// Walks up from `start` through ancestors to the first live, reachable scroll viewport on
     /// `horizontal` whose scroll state satisfies `has_room`.
+    ///
+    /// Stops without chaining past any scroll viewport on `horizontal` whose
+    /// [`crate::OverscrollBehavior`] is `Contain` or `None`.
     ///
     /// An element that names the viewport it scrolls (`El::wheel_scrolls`, an overlay scroll bar's
     /// track beside the viewport it follows) hands the wheel to that viewport first, then chains on
@@ -27,10 +79,13 @@ impl RuntimeCore {
     fn scroll_in_chain(&self, mut at: Option<usize>, horizontal: bool, has_room: impl Fn(&ScrollState) -> bool) -> Option<NodeId> {
         let mut handed = false;
         while let Some(i) = at {
-            if self.is_scroll_viewport(i, horizontal)
-                && self.scroll.scrolls.get(&self.tree.nodes[i].id).is_some_and(&has_room)
-            {
-                return Some(self.tree.nodes[i].id);
+            if self.is_scroll_viewport(i, horizontal) {
+                if self.scroll.scrolls.get(&self.tree.nodes[i].id).is_some_and(&has_room) {
+                    return Some(self.tree.nodes[i].id);
+                }
+                if self.node_overscroll(i, horizontal).stops_chaining() {
+                    return None;
+                }
             }
             let hand = (!handed).then(|| self.tree.nodes[i].wheel_scrolls.as_deref()).flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
@@ -123,7 +178,7 @@ impl RuntimeCore {
                 if n.scroll_axes == crate::el::ScrollAxes::X && n.scroll_edges.x_wheel {
                     let cur = match st.x.motion { XMotion::Wheel(c) => c.target(), _ => st.x.offset };
                     let has_room = st.x.max > 0.0 && if ev.dy < 0.0 { cur + 0.5 < st.x.max } else { cur > 0.5 };
-                    if has_room {
+                    if has_room || n.scroll_edges.overscroll_x.stops_chaining() {
                         let mapped_dx = match st.x.flow {
                             crate::el::Flow::Ltr => ev.dy,
                             crate::el::Flow::Rtl => -ev.dy,
@@ -133,7 +188,7 @@ impl RuntimeCore {
                 } else if n.scroll_axes.y() {
                     let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
                     let has_room = if ev.dy > 0.0 { cur > 0.0 } else { cur < st.max };
-                    if has_room {
+                    if has_room || n.scroll_edges.overscroll_y.stops_chaining() {
                         return None;
                     }
                 }
