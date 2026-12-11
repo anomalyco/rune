@@ -2,7 +2,7 @@
 //! an exact analytic step), so the point under the pointer stays put while they glide and a new
 //! target mid-glide keeps the velocity it has.
 
-use super::math::ZoomView;
+use super::math::{ZoomBounds, ZoomView};
 
 /// `FLIGHT_SPRING` (`image-flight.ts`): 0.3 s, no bounce.
 const DURATION: f64 = 0.3;
@@ -75,5 +75,39 @@ impl Glide {
     pub fn step(&mut self, dt: f64) -> bool {
         for s in [&mut self.scale, &mut self.x, &mut self.y] { s.step(dt); }
         !(self.scale.resting() && self.x.resting() && self.y.resting())
+    }
+
+    /// Clamps scale (both displayed value and target) to `[1.0, bounds.max_scale]` and re-clamps
+    /// pan offsets to the new viewport bounds without disturbing in-bounds springs.
+    pub fn clamp(&mut self, bounds: &ZoomBounds) {
+        let max = f64::from(bounds.max_scale.max(1.0));
+        if self.scale.value > max {
+            self.scale.value = max;
+            self.scale.velocity = 0.0;
+        } else if self.scale.value < 1.0 {
+            self.scale.value = 1.0;
+            self.scale.velocity = 0.0;
+        }
+        if self.scale.target > max {
+            self.scale.target = max;
+        } else if self.scale.target < 1.0 {
+            self.scale.target = 1.0;
+        }
+        let shown_scale = self.scale.value as f32;
+        let goal_scale = self.scale.target as f32;
+        clamp_spring_axis(&mut self.x, shown_scale, goal_scale, bounds.width, bounds.viewport_width);
+        clamp_spring_axis(&mut self.y, shown_scale, goal_scale, bounds.height, bounds.viewport_height);
+    }
+}
+
+fn clamp_spring_axis(s: &mut Spring, shown_scale: f32, goal_scale: f32, size: f32, viewport: f32) {
+    let shown_lim = f64::from(((size * shown_scale - viewport) / 2.0).max(0.0));
+    if s.value < -shown_lim || s.value > shown_lim {
+        s.value = s.value.clamp(-shown_lim, shown_lim) + 0.0;
+        s.velocity = 0.0;
+    }
+    let goal_lim = f64::from(((size * goal_scale - viewport) / 2.0).max(0.0));
+    if s.target < -goal_lim || s.target > goal_lim {
+        s.target = s.target.clamp(-goal_lim, goal_lim) + 0.0;
     }
 }

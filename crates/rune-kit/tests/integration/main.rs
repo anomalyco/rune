@@ -28,6 +28,7 @@ mod hover_within;
 mod i18n_rtl;
 mod icon_button_metrics;
 mod image_zoom;
+mod image_zoom_auto;
 mod interactive;
 mod keybind;
 mod kit_metrics;

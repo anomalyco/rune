@@ -31,6 +31,28 @@ pub(super) fn root_el(label: Option<String>, focus_return: Option<String>) -> El
     root
 }
 
+/// Flex-flow variant of [`root_el`] for [`super::Preview::build_auto`]: fills its parent pane
+/// (`w_full`, `h_full`, `grow(1.0)`) without absolute positioning so it embeds inside flex rows,
+/// columns and split panes.
+pub(super) fn root_el_auto(label: Option<String>, focus_return: Option<String>) -> El {
+    let mut root = el()
+        .key(KEY)
+        .role("dialog")
+        .label(label.unwrap_or_else(|| DEFAULT_LABEL.to_owned()))
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .focusable(true)
+        .no_focus_ring();
+    if let Some(key) = focus_return {
+        root = root.focus_return(key);
+    }
+    root
+}
+
 /// Points between the window's top and bottom edges and the body the preview lays out in.
 const BAND: f32 = 44.0;
 /// [`BAND`] grown by as much as the controls bar's tallest control grows with the kit's text
