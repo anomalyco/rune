@@ -403,7 +403,7 @@ impl El {
                     }
                 }
                 if let Some(icon) = k.icon {
-                    cold.help_icons.push((idx, icon));
+                    cold.rare.help_icons.push((idx, icon));
                 }
                 idx += 1;
             }

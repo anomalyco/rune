@@ -227,8 +227,8 @@ fn collect_portals(
     };
 
     if has_own_portals
-        && let Some(c) = el.cold.get_mut_if_some()
-        && let Some(p) = c.portal.as_deref_mut()
+        && let Some(r) = el.cold.rare_get_mut_if_some()
+        && let Some(p) = r.portal.as_deref_mut()
     {
         let drained = std::mem::take(&mut p.portals);
         p.owns_portal = true;

@@ -670,3 +670,94 @@ fn preserve_inline_inset_and_remap_oof_candidates_after_compaction() {
         after_abs.x
     );
 }
+
+#[test]
+fn trim_compacts_interior_dead_holes_above_25_percent_and_256_slots() {
+    let mut store = LayoutStore::new();
+    let sync_with_holes = |store: &mut LayoutStore, middle_count: usize, tail_count: usize| -> (SlotId, Vec<SlotId>) {
+        store.begin_commit();
+        let total = 1 + middle_count + tail_count;
+        let mut slots = vec![SlotId(0); total];
+        let mut children = Vec::with_capacity(middle_count + tail_count);
+        for i in 0..middle_count {
+            let me = (1 + i) as u32;
+            let key = 10_000 + i as u64;
+            let m = store.begin_children();
+            let mut st = CompactStyle::rune_base(FlexDirection::Row);
+            st.set_width(length(20.0));
+            st.set_height(length(2.0));
+            let (s, _) = store.sync_node(key, me, st, None, false, m, false);
+            slots[me as usize] = s;
+            children.push(s);
+        }
+        for i in 0..tail_count {
+            let me = (1 + middle_count + i) as u32;
+            let key = 20_000 + i as u64;
+            let m = store.begin_children();
+            let mut st = CompactStyle::rune_base(FlexDirection::Row);
+            st.set_width(length(24.0 + (i % 5) as f32));
+            st.set_height(length(3.0));
+            let (s, _) = store.sync_node(key, me, st, None, false, m, false);
+            slots[me as usize] = s;
+            children.push(s);
+        }
+        let rm = store.begin_children();
+        for c in children {
+            store.push_child(c);
+        }
+        let mut rst = CompactStyle::rune_base(FlexDirection::Column);
+        rst.set_width(length(300.0));
+        rst.set_height(length(400.0));
+        let (mut root, _) = store.sync_node(1, 0, rst, None, false, rm, false);
+        slots[0] = root;
+        store.end_commit(&mut root, |me, slot| slots[me as usize] = slot);
+        (root, slots)
+    };
+
+    let room = Size {
+        width: AvailableSpace::Definite(300.0),
+        height: AvailableSpace::Definite(400.0),
+    };
+    let (root1, _) = sync_with_holes(&mut store, 450, 1100);
+    store.compute_layout(root1, room, |inputs, _, style| {
+        crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO)
+    });
+    assert_eq!(store.live_count(), 1551);
+
+    // Drop 450 interior nodes leaving 1101 live nodes: 450/1551 = 29% dead holes (>= 256)
+    // while capacity (2048) <= 2 * 1101 so `needs_compact()` stays false.
+    let (mut root2, mut slots2) = sync_with_holes(&mut store, 0, 1100);
+    store.compute_layout(root2, room, |inputs, _, style| {
+        crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO)
+    });
+    assert_eq!(store.live_count(), 1101);
+    assert!(!store.needs_compact(), "2048 <= 2 * 1101 does not cross 2x threshold");
+
+    let pre_root = store.box_layout(root2);
+    let pre_first = store.box_layout(slots2[1]);
+    let pre_mid = store.box_layout(slots2[550]);
+    let pre_last = store.box_layout(slots2[1100]);
+    let cap_before = store.storage_stats().slot_capacity;
+
+    // Active trim compacts the 450 interior holes and remaps all live SlotIds cleanly.
+    store.trim(false, Some(&mut root2), |me, slot| slots2[me as usize] = slot);
+    let active_cap = store.storage_stats().slot_capacity;
+    assert!(
+        active_cap <= 1101 + 1101 / 4 && active_cap < cap_before,
+        "active trim must compact >25% interior holes: before={cap_before} after={active_cap}"
+    );
+    assert_eq!(store.box_layout(root2), pre_root);
+    assert_eq!(store.box_layout(slots2[1]), pre_first);
+    assert_eq!(store.box_layout(slots2[550]), pre_mid);
+    assert_eq!(store.box_layout(slots2[1100]), pre_last);
+
+    // Idle rest shrinks further to exact live count and stays idempotent.
+    store.trim(true, Some(&mut root2), |me, slot| slots2[me as usize] = slot);
+    let idle_cap = store.storage_stats().slot_capacity;
+    assert_eq!(idle_cap, 1101);
+    let bytes_once = store.storage_stats().total_retained_bytes;
+    store.trim(true, Some(&mut root2), |me, slot| slots2[me as usize] = slot);
+    assert_eq!(store.storage_stats().total_retained_bytes, bytes_once);
+    assert_eq!(store.box_layout(root2), pre_root);
+    assert_eq!(store.box_layout(slots2[1100]), pre_last);
+}

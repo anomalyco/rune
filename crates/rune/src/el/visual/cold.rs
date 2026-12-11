@@ -1,8 +1,9 @@
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use rune_motion::{Anim, Transition};
 
-use crate::cold::Empty;
+use crate::cold::{Cold, Empty};
 use crate::color::Color;
 use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
@@ -10,10 +11,71 @@ use crate::text::IconSource;
 
 use super::{ClipAxes, PaintContain, ShapeBuilder, SubtreeTransform};
 
-/// Rarely set visual extras shared behind `Cold<VisualCold>` so common boxes and text pay 8 bytes.
+/// Common visual extras kept inline (`<= 128 B` on 64-bit) behind `Cold<VisualCold>` so icons,
+/// clips, group-opacity elements, and hover/press fill overrides avoid allocating the ~600 B
+/// [`VisualRare`] tail. Rare fields auto-deref through `rare` with zero allocation on reads.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct VisualCold {
+    pub(crate) rare: Cold<VisualRare>,
+    pub icon: Option<(IconSource, Color)>,
+    /// Soft clip of children to this rect: fade widths left, top, right, bottom. A negative
+    /// width ramps linearly (`El::clip_fade_linear`).
+    pub clip: Option<[f32; 4]>,
+    /// `El::hover_fill`: replacement fill colour while hovered.
+    pub(crate) hover_fill: Option<Color>,
+    /// `El::press_fill`: replacement fill colour while pressed.
+    pub(crate) press_fill: Option<Color>,
+    /// Opacity factor (rest, hovered) following the nearest ancestor group's hover.
+    pub group_opacity: Option<[f32; 2]>,
+    /// Rounded clip of this element and its subtree, applied after subtree filters.
+    pub clip_radius: Option<f32>,
+    /// Axes constrained by `clip` (`Both` for `clip_soft`/`clip_fade`, `X` for `clip_x`/`clip_fade_x*`, `Y` for `clip_y`).
+    pub(crate) clip_axes: ClipAxes,
+    /// `El::clip_in_scroll`: clamps this element's rounded clip mask along the scrolling axes of
+    /// its nearest scroll viewport ancestor.
+    pub(crate) clip_in_scroll: bool,
+    /// `El::clip_fade_while_moving`: applies `clip`'s soft fade ramps only while a descendant in
+    /// this element's subtree animates `prop::OFFSET` or `prop::PRESENCE`.
+    pub(crate) clip_fade_while_moving: bool,
+    /// A scroll area's wrapper (`El::wrap_scroll_area`): rectangular clips and fades set on it
+    /// go to its first child, the viewport, so what it draws beside that stays whole.
+    pub(crate) clip_to_content: bool,
+    /// The icon's colour came from `El::color`; without it the icon takes the window's
+    /// foreground (`Cx::foreground`) when the view sets one.
+    pub(crate) icon_inked: bool,
+    /// A colour icon draws as its silhouette in the icon's colour (`El::icon_one_color`).
+    pub(crate) icon_one_color: bool,
+    /// `El::hover_alone`: while the pointer is on this element, the hover tracks of the
+    /// elements it sits inside stay off.
+    pub hover_alone: bool,
+    /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
+    pub(crate) mirror_rtl: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VisualCold>() <= 128);
+
+impl Deref for VisualCold {
+    type Target = VisualRare;
+    #[inline(always)]
+    fn deref(&self) -> &VisualRare {
+        &self.rare
+    }
+}
+
+impl DerefMut for VisualCold {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut VisualRare {
+        &mut self.rare
+    }
+}
+
+/// Rarely set visual effects, shadows, gradients, border extras, outlines, shapes, images, shaders,
+/// backdrop filters, blend modes, and motion overrides stored behind `VisualCold::rare`.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct VisualRare {
     #[cfg(feature = "media")]
     pub surface: Option<(crate::NativeSurface, crate::SurfaceFit)>,
     /// Where a surface or `pixels_fit` image sits in the rect (`El::surface_anchor`, `El::surface_unscaled`).
@@ -32,31 +94,12 @@ pub struct VisualCold {
     /// Outer shadows leave this element's interior clear even with no fill (`El::shadow_outside`).
     pub(crate) shadow_outside: bool,
     pub blur_motion: Option<Box<Anim>>,
-    /// Soft clip of children to this rect: fade widths left, top, right, bottom. A negative
-    /// width ramps linearly (`El::clip_fade_linear`).
-    pub clip: Option<[f32; 4]>,
-    /// Axes constrained by `clip` (`Both` for `clip_soft`/`clip_fade`, `X` for `clip_x`/`clip_fade_x*`, `Y` for `clip_y`).
-    pub(crate) clip_axes: ClipAxes,
-    /// Rounded clip of this element and its subtree, applied after subtree filters.
-    pub clip_radius: Option<f32>,
     /// Per-corner clip radii override (`[tl, tr, br, bl]`, in points).
     pub(crate) clip_corners: Option<[f32; 4]>,
-    /// `El::clip_in_scroll`: clamps this element's rounded clip mask along the scrolling axes of
-    /// its nearest scroll viewport ancestor.
-    pub(crate) clip_in_scroll: bool,
-    /// `El::clip_fade_while_moving`: applies `clip`'s soft fade ramps only while a descendant in
-    /// this element's subtree animates `prop::OFFSET` or `prop::PRESENCE`.
-    pub(crate) clip_fade_while_moving: bool,
     /// Round holes through this element and its subtree (`El::cutout_circle`,
     /// `El::cutout_circles`): centre x and y from the element's top-left, and the radii clear
     /// within and whole from, in points.
     pub(crate) cutouts: Vec<[f32; 4]>,
-    pub icon: Option<(IconSource, Color)>,
-    /// The icon's colour came from `El::color`; without it the icon takes the window's
-    /// foreground (`Cx::foreground`) when the view sets one.
-    pub(crate) icon_inked: bool,
-    /// A colour icon draws as its silhouette in the icon's colour (`El::icon_one_color`).
-    pub(crate) icon_one_color: bool,
     /// Per-element SVG `stroke-width` multiplier (`El::icon_stroke_scale`); default `1.0`.
     pub(crate) icon_stroke_scale: f32,
     /// Per-element animated SVG icon sampling rate (`El::icon_anim_fps`); default `30.0` Hz.
@@ -110,17 +153,12 @@ pub struct VisualCold {
     pub(crate) hover_within: Option<Rc<(Anim, Anim)>>,
     /// The press tracks' down and up curves (default: instant down, snappy/pop up).
     pub(crate) press_motion: Option<Rc<(Anim, Anim)>>,
-    /// Opacity factor (rest, hovered) following the nearest ancestor group's hover.
-    pub group_opacity: Option<[f32; 2]>,
     /// Text or icon colour while the nearest ancestor group is hovered.
     pub group_color: Option<Color>,
     /// `El::group_fill`: replacement fill colour while the nearest ancestor hover group is lit.
     pub(crate) group_fill: Option<Color>,
     /// `El::group_border`: replacement border colour while the nearest ancestor hover group is lit.
     pub(crate) group_border: Option<Color>,
-    /// `El::hover_alone`: while the pointer is on this element, the hover tracks of the
-    /// elements it sits inside stay off.
-    pub hover_alone: bool,
     /// `El::hover_group_shared`: the key of the elements whose hover this group shares.
     pub(crate) hover_share: Option<Rc<str>>,
     /// `El::hover_group_pointer`: only the pointer lights this group, not keyboard focus in it.
@@ -159,9 +197,6 @@ pub struct VisualCold {
     /// `El::motion(Spring::NONE)` written on this element itself, not inherited or from a
     /// token: what that spring governs here lands at once by design.
     pub(crate) instant_motion: bool,
-    /// A scroll area's wrapper (`El::wrap_scroll_area`): rectangular clips and fades set on it
-    /// go to its first child, the viewport, so what it draws beside that stays whole.
-    pub(crate) clip_to_content: bool,
     /// `El::matched_crop`: a matched flight keeps the content at its own size, cropped.
     pub(crate) flight_crop: bool,
     /// `El::matched_in_place`: a matched flight stays in its destination's paint order and layers.
@@ -171,10 +206,6 @@ pub struct VisualCold {
     pub(crate) row_face: Option<&'static str>,
     /// `El::press_color`: its text and icons' colour while a press on it is held.
     pub(crate) press_color: Option<Color>,
-    /// `El::hover_fill`: replacement fill colour while hovered.
-    pub(crate) hover_fill: Option<Color>,
-    /// `El::press_fill`: replacement fill colour while pressed.
-    pub(crate) press_fill: Option<Color>,
     /// `El::hover_border`: replacement border colour while hovered.
     pub(crate) hover_border: Option<Color>,
     /// `El::press_border`: replacement border colour while pressed.
@@ -239,8 +270,6 @@ pub struct VisualCold {
     pub(crate) motion_blur: Option<Box<crate::el::motion::MotionBlur>>,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
-    /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
-    pub(crate) mirror_rtl: bool,
     /// `El::paint_order`: where it paints among its siblings; 0 is tree order.
     pub(crate) paint_order: i16,
     /// Per-element tri-state overrides for screen-unit scaling (`El::scale_mode`,
@@ -254,14 +283,70 @@ impl VisualCold {
     #[inline(always)]
     pub(crate) fn has_surface(&self) -> bool {
         #[cfg(feature = "media")]
-        { self.surface.is_some() }
+        { self.rare.get().is_some_and(|r| r.surface.is_some()) }
         #[cfg(not(feature = "media"))]
         { false }
     }
 }
 
+#[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+#[inline]
+fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
+    if opt.is_some() { std::mem::size_of::<T>() } else { 0 }
+}
+
+impl VisualRare {
+    /// Retained heap bytes owned by this `VisualRare` box (excluding the enclosing `Rc` header).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(vec_cap_bytes(&self.shadows))
+            .saturating_add(vec_cap_bytes(&self.cutouts))
+            .saturating_add(opt_box_bytes(&self.blur_motion))
+            .saturating_add(opt_box_bytes(&self.gradient))
+            .saturating_add(opt_box_bytes(&self.radial))
+            .saturating_add(opt_box_bytes(&self.dot_cycle))
+            .saturating_add(opt_box_bytes(&self.offset_motion))
+            .saturating_add(opt_box_bytes(&self.scale_motion))
+            .saturating_add(opt_box_bytes(&self.rotate_motion))
+            .saturating_add(opt_box_bytes(&self.rotate_y_motion))
+            .saturating_add(opt_box_bytes(&self.child_exit))
+            .saturating_add(opt_box_bytes(&self.child_exit_motion))
+            .saturating_add(opt_box_bytes(&self.child_exit_opacity_motion))
+            .saturating_add(opt_box_bytes(&self.brightness_motion))
+            .saturating_add(opt_box_bytes(&self.backdrop_color_matrix))
+            .saturating_add(opt_box_bytes(&self.color_matrix))
+            .saturating_add(opt_box_bytes(&self.affine))
+            .saturating_add(opt_box_bytes(&self.mask))
+            .saturating_add(opt_box_bytes(&self.motion_blur))
+    }
+}
+
 impl Empty for VisualCold {
     const EMPTY: &'static Self = &VisualCold {
+        rare: Cold::NONE,
+        icon: None,
+        clip: None,
+        hover_fill: None,
+        press_fill: None,
+        group_opacity: None,
+        clip_radius: None,
+        clip_axes: ClipAxes::Both,
+        clip_in_scroll: false,
+        clip_fade_while_moving: false,
+        clip_to_content: false,
+        icon_inked: false,
+        icon_one_color: false,
+        hover_alone: false,
+        mirror_rtl: false,
+    };
+}
+
+impl Empty for VisualRare {
+    const EMPTY: &'static Self = &VisualRare {
         #[cfg(feature = "media")]
         surface: None,
         surface_place: crate::SurfacePlace::CENTRED,
@@ -273,16 +358,8 @@ impl Empty for VisualCold {
         shadows: Vec::new(),
         shadow_outside: false,
         blur_motion: None,
-        clip: None,
-        clip_axes: ClipAxes::Both,
-        clip_radius: None,
         clip_corners: None,
-        clip_in_scroll: false,
-        clip_fade_while_moving: false,
         cutouts: Vec::new(),
-        icon: None,
-        icon_inked: false,
-        icon_one_color: false,
         icon_stroke_scale: 1.0,
         icon_anim_rate: crate::AnimRate::ICON_DEFAULT,
         icon_playback: crate::AnimPlayback::AUTO,
@@ -308,11 +385,9 @@ impl Empty for VisualCold {
         hover_motion_default: false,
         hover_within: None,
         press_motion: None,
-        group_opacity: None,
         group_color: None,
         group_fill: None,
         group_border: None,
-        hover_alone: false,
         hover_share: None,
         hover_pointer_only: false,
         group_focus: None,
@@ -331,14 +406,11 @@ impl Empty for VisualCold {
         exit_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
-        clip_to_content: false,
         flight_crop: false,
         flight_in_place: false,
         hold_landing: false,
         row_face: None,
         press_color: None,
-        hover_fill: None,
-        press_fill: None,
         hover_border: None,
         press_border: None,
         brightness: 1.0,
@@ -368,7 +440,6 @@ impl Empty for VisualCold {
         mask: None,
         motion_blur: None,
         mark: 0,
-        mirror_rtl: false,
         paint_order: 0,
         screen_units: crate::el::ScreenUnitOverride::INHERIT,
     };

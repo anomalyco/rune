@@ -592,8 +592,8 @@ impl El {
         /// ```
         [cold(loop_times)] loop_times(times: u32) => Some(times);
         /// Removes any [`Self::motion_blur`] configuration without allocating cold storage if unset.
-        [el(e)] clear_motion_blur() => if let Some(cold) = e.vis.cold.get_mut_if_some() {
-            cold.motion_blur = None;
+        [el(e)] clear_motion_blur() => if let Some(rare) = e.vis.cold.rare_get_mut_if_some() {
+            rare.motion_blur = None;
         };
         /// Bind directional shutter motion blur (`[dx, dy]` logical points over the shutter) to a
         /// latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween) without rebuilding or
@@ -645,8 +645,8 @@ impl El {
     /// without allocating cold storage.
     pub fn motion_blur(mut self, blur: MotionBlur) -> Self {
         if blur == MotionBlur::NONE {
-            if let Some(cold) = self.vis.cold.get_mut_if_some() {
-                cold.motion_blur = None;
+            if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
+                rare.motion_blur = None;
             }
             return self;
         }

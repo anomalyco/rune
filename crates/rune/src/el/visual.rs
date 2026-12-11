@@ -8,7 +8,7 @@ pub(crate) use crate::el::visuals::slot::{VisualBox, VisualColdSlot};
 use crate::shape::Shape;
 
 mod cold;
-pub use cold::VisualCold;
+pub use cold::{VisualCold, VisualRare};
 
 /// Default element-local perspective distance in logical points when `El::perspective` is
 /// unset, non-positive, or non-finite.

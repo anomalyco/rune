@@ -68,7 +68,7 @@ impl El {
     /// `fold_glide`.
     pub fn fold_feather(mut self, pt: f32) -> Self {
         debug_assert!(self.cold.glide.is_some(), "fold_feather without fold_glide");
-        if let Some(g) = self.cold.get_mut_if_some().and_then(|c| c.glide.as_mut()) {
+        if let Some(g) = self.cold.rare_get_mut_if_some().and_then(|r| r.glide.as_mut()) {
             g.feather = Some(pt.max(0.0));
         }
         self

@@ -115,8 +115,8 @@ impl Measurement<'_> {
         el.expand_memo();
         // Caller-applied modifiers on a memo root (e.g. `.opacity(..)` or `.py(..)` on a region
         // whose root is a `virtual_rows` list) must not be recorded as the memo's canonical slice.
-        if had_memo && !root_matches && let Some(c) = el.cold.get_mut_if_some() {
-            c.expanded_memo = None;
+        if had_memo && !root_matches && let Some(r) = el.cold.rare_get_mut_if_some() {
+            r.expanded_memo = None;
         }
         let in_region = memo_region.unwrap_or(in_region);
         let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT);
@@ -143,7 +143,7 @@ impl Measurement<'_> {
                 Some(w) => w,
                 None => self.window(el, &path, estimate, scroll, bound_w, tx, force_all, flow),
             };
-            let source = el.cold.get_mut_if_some().and_then(|c| c.virtual_rows.take());
+            let source = el.cold.rare_get_mut_if_some().and_then(|r| r.virtual_rows.take());
             for (i, key) in w.renamed {
                 el.children[i].key.set_text(key);
             }

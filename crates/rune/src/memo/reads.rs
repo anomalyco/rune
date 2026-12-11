@@ -264,6 +264,43 @@ impl Reads {
         for read in &self.deferred { read.replay_cx(replayed); }
     }
 
+    /// Releases doubling slack on sealed read vectors and owned key strings before storing them
+    /// in a cached memo or retained-region entry.
+    pub(super) fn shrink_to_fit(&mut self) {
+        if self.cx.capacity() > self.cx.len() {
+            self.cx.shrink_to_fit();
+        }
+        if self.states.capacity() > self.states.len() {
+            self.states.shrink_to_fit();
+        }
+        if self.deps.capacity() > self.deps.len() {
+            self.deps.shrink_to_fit();
+        }
+        if self.deferred.capacity() > self.deferred.len() {
+            self.deferred.shrink_to_fit();
+        }
+        for read in &mut self.cx {
+            match read {
+                Read::Caret(k, _)
+                | Read::Layout(k, _)
+                | Read::LayoutWith(k, _, _)
+                | Read::AnchorPlacement(k, _)
+                | Read::FieldSelection(k, _) => {
+                    if k.capacity() > k.len() {
+                        k.shrink_to_fit();
+                    }
+                }
+                Read::Selection(_)
+                | Read::WindowSize(_)
+                | Read::VisibleViewport(_)
+                | Read::UnoccludedViewportSize(_)
+                | Read::KeyboardResizesViewport(_)
+                | Read::PopupOpen(..)
+                | Read::EdrHeadroom(..) => {}
+            }
+        }
+    }
+
     /// Counts the reads as made again, as a reused memo's are: what was built from them is
     /// used again without being built.
     pub(crate) fn replay(&self) {
@@ -285,10 +322,15 @@ fn end_recording(
     deps: Vec<crate::tracked::RecordedDep>,
 ) -> Reads {
     let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
-    reads.states.extend(states);
+    if !states.is_empty() {
+        reads.states.extend(states);
+    }
     dedup_states(&mut reads.states);
-    reads.deps.extend(deps);
+    if !deps.is_empty() {
+        reads.deps.extend(deps);
+    }
     dedup_deps(&mut reads.deps);
+    reads.shrink_to_fit();
     SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) { note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deps, &reads.deferred) });
     reads
 }

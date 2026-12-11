@@ -87,7 +87,7 @@ impl El {
         self
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.outside = enabled; }
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(r) = h.rare.get_mut_if_some() && let Some(m) = &mut r.modal { m.outside = enabled; }
         self
     }
     /// Dismiss this modal on a non-momentum wheel event outside its scope and route that wheel
@@ -110,7 +110,7 @@ impl El {
     ///     .modal_wheel_outside(true);
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.wheel_outside = enabled; }
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(r) = h.rare.get_mut_if_some() && let Some(m) = &mut r.modal { m.wheel_outside = enabled; }
         self
     }
     /// Override whether a secondary press (right-click) outside this dismissible modal reposts
@@ -137,7 +137,7 @@ impl El {
     ///     .modal_secondary_repost(true);
     /// ```
     pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(r) = h.rare.get_mut_if_some() && let Some(m) = &mut r.modal {
             m.secondary_repost = Some(repost);
         }
         self
@@ -149,7 +149,7 @@ impl El {
     /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
     /// back to whole-window isolation. Ignored on non-modals.
     pub fn modal_scope(mut self, host: impl Into<String>) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(r) = h.rare.get_mut_if_some() && let Some(m) = &mut r.modal {
             let key = host.into();
             m.scope = (!key.is_empty()).then_some(key);
         }

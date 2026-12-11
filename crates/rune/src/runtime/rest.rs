@@ -239,7 +239,7 @@ impl RuntimeCore {
         self.hit.release_hidden();
         self.commit.clear_memo();
         self.commit.layout = LayoutEngine::with_capacity(0);
-        self.commit.rest();
+        self.commit.rest(&mut self.tree.nodes);
         self.commit.dirty = true;
         self.commit.relayout = true;
         self.tree.sync_nodes_gauge(false);
@@ -324,7 +324,7 @@ impl RuntimeCore {
         self.prune_path_ids();
         self.tree.rest(drop_spare, !self.commit.memo.is_empty());
         let now_s = self.now_clock();
-        self.commit.trim_unused(now_s);
+        self.commit.trim_unused(now_s, &mut self.tree.nodes);
         self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
@@ -343,7 +343,7 @@ impl RuntimeCore {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(true, !self.commit.memo.is_empty());
-        self.commit.rest();
+        self.commit.rest(&mut self.tree.nodes);
         self.touch_visible_glyph_cache();
         self.text.rest();
         let moved = self.images.rest_with_moves();

@@ -483,7 +483,7 @@ pub(super) fn finish_build(
             Some(ScopeFrame::Digest { owner_path, .. }) => owner_path,
             _ => None,
         };
-        let nested = s.nested.pop().unwrap_or_default();
+        let mut nested = s.nested.pop().unwrap_or_default();
         let mut reads = s.reads.pop().unwrap_or_default();
         if !states.is_empty() {
             reads.states.extend(states);
@@ -507,6 +507,10 @@ pub(super) fn finish_build(
         }
         if !store {
             return el;
+        }
+        reads.shrink_to_fit();
+        if nested.capacity() > nested.len() {
+            nested.shrink_to_fit();
         }
         let meta = match &id {
             EntryKey::Named(name) if named => Some((public_memo_id(name), version)),

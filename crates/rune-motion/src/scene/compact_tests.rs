@@ -791,3 +791,68 @@ fn settled_at_base_tracks_retire_and_idle_out_buffer_shrinks_to_256() {
     assert!(!scene.frame_at(8.0).animating);
     assert_eq!(scene.presented(sample_id).unwrap().rect, Rect::new(32.0, 0.0, 240.0, 8.0));
 }
+
+#[test]
+fn shrink_to_live_bounds_active_out_capacity_and_compacts_at_one_point_five_x() {
+    // 1. Active loop on a 1,500-node scene shrinks Scene::out and paint_changed to <= 256 while
+    // preserving unread changed entries and running animations.
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.insert(root, NodeSpec::new(Rect::new(0.0, 0.0, 1000.0, 800.0)), Mount::Initial);
+    for i in 0..1500u64 {
+        scene.insert(
+            NodeId(10 + i),
+            NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 200.0, 4.0)).parent(root),
+            Mount::Initial,
+        );
+    }
+    scene.frame_at(0.0);
+    assert!(scene.out.capacity() >= 1500);
+    assert!(scene.paint_changed.capacity() >= 1500);
+
+    let active_node = NodeId(10);
+    scene.animate(active_node, prop::OPACITY, 0.25, Spring::new(1.0, 0.0));
+    let mid = scene.frame_at(0.05);
+    assert!(mid.animating);
+    assert!(scene.store.is_animating_any());
+    assert_eq!(scene.out.len(), 1);
+    let unread = scene.changed().to_vec();
+
+    scene.shrink_to_live();
+    assert!(scene.store.is_animating_any(), "active spring stays running");
+    assert_eq!(scene.changed(), unread.as_slice(), "unread changed entry preserved");
+    assert!(
+        scene.out.capacity() <= 256,
+        "active Scene::out must shrink to <= 256: {}",
+        scene.out.capacity()
+    );
+    assert!(
+        scene.paint_changed.capacity() <= 256,
+        "active Scene::paint_changed must shrink to <= 256: {}",
+        scene.paint_changed.capacity()
+    );
+
+    // 2. nodes_sparse compacts at 1.5x (not 2.0x) and stays idempotent at hashbrown boundaries
+    // (live = 113 has with_capacity(113).capacity() == 224 > 113 * 1.5 = 169).
+    let mut sparse = Scene::new();
+    for i in 0..200u64 {
+        sparse.insert(
+            NodeId(1 + i),
+            NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)),
+            Mount::Initial,
+        );
+    }
+    sparse.frame_at(0.0);
+    for i in 113..200u64 {
+        sparse.unmount(NodeId(1 + i));
+    }
+    sparse.frame_at(0.1);
+    assert_eq!(sparse.len(), 113);
+    assert!(sparse.nodes.capacity() >= 200 && sparse.nodes.capacity() > 113 + 113 / 2);
+
+    sparse.shrink_to_live();
+    assert_eq!(sparse.nodes.capacity(), 113, "nodes compacted at 1.5x threshold");
+    let bytes_once = sparse.estimated_bytes();
+    sparse.shrink_to_live();
+    assert_eq!(sparse.estimated_bytes(), bytes_once, "1.5x shrink_to_live is idempotent at live=113");
+}

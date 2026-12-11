@@ -17,9 +17,9 @@ impl El {
         /// with that spread.
         [fn(e)] border / set_border(width: f32, c: Color) => {
             e.vis.set_border(width, c);
-            if let Some(cold) = e.vis.cold.get_mut_if_some() {
-                cold.border_bottom = None;
-                cold.border_sides = None;
+            if let Some(rare) = e.vis.cold.rare_get_mut_if_some() {
+                rare.border_bottom = None;
+                rare.border_sides = None;
             }
         };
         [fn(e)] opacity / set_opacity(o: f32) => { e.vis.opacity = o; };
@@ -319,7 +319,7 @@ impl El {
             e.set_clip_with_axes([left, top, right, bottom].map(Self::neg_clip_fade), crate::el::ClipAxes::Both);
         /// Removes any linear alpha mask set by [`Self::mask_linear`], [`Self::mask_fade_x`], or
         /// [`Self::mask_fade_y`]. No-op without cold allocation when no mask is set.
-        [el(e)] clear_mask() => if let Some(cold) = e.vis.cold.get_mut_if_some() { cold.mask = None; };
+        [el(e)] clear_mask() => if let Some(rare) = e.vis.cold.rare_get_mut_if_some() { rare.mask = None; };
     }
 
     /// A border with its own width on each side, `[top, right, bottom, left]` points, in one
@@ -335,7 +335,7 @@ impl El {
         self.vis
             .set_border(widths.into_iter().fold(0.0, f32::max), c);
         let uniform = widths.iter().all(|&w| w == widths[0]);
-        if !uniform || self.vis.cold.get_mut_if_some().is_some() {
+        if !uniform || self.vis.cold.rare_get().is_some() {
             let cold = self.vis.cold_mut();
             cold.border_bottom = None;
             cold.border_sides = (!uniform).then_some(widths);

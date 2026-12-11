@@ -312,22 +312,31 @@ impl CommitState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
+    pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64, nodes: &mut [Node]) {
         self.memo.trim_unused(now_s);
         self.retained.trim_unused();
         self.recent_virtuals.trim_unused(now_s);
-        self.layout.trim_in_place(false);
+        self.trim_layout(false, nodes);
         self.shrink_tables();
         self.sync_layout_gauge();
     }
 
-    pub(in crate::runtime) fn rest(&mut self) {
+    pub(in crate::runtime) fn rest(&mut self, nodes: &mut [Node]) {
         self.memo.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
-        self.layout.trim_in_place(true);
+        self.trim_layout(true, nodes);
         self.shrink_tables();
         self.sync_layout_gauge();
+    }
+
+    fn trim_layout(&mut self, idle_rest: bool, nodes: &mut [Node]) {
+        self.layout.trim(idle_rest, None, |me, slot| {
+            debug_assert!((me as usize) < nodes.len());
+            if let Some(n) = nodes.get_mut(me as usize) {
+                n.taffy = slot;
+            }
+        });
     }
 
     /// Syncs `rune.runtime.layout` and `rune.runtime.virtuals` (exact on `trim_unused`/`rest`, commit-sampled otherwise).

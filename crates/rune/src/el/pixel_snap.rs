@@ -53,8 +53,8 @@ impl El {
     pub fn pixel_snap_offset(mut self, on: bool) -> Self {
         if !on {
             self.vis.cold_mut().no_offset_snap = true;
-        } else if let Some(c) = self.vis.cold.get_mut_if_some() {
-            c.no_offset_snap = false;
+        } else if let Some(r) = self.vis.cold.rare_get_mut_if_some() {
+            r.no_offset_snap = false;
         }
         self
     }

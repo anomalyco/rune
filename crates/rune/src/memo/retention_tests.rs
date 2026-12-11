@@ -636,7 +636,9 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             .on_double_press(|_: &mut ()| {})
             .on_hover(|_: &mut ()| {})
     });
-    let expected_handlers = (std::mem::size_of::<crate::el::Handlers>() + 3 * CLOSURE_BOX_BYTES) as u64;
+    let expected_handlers = (std::mem::size_of::<crate::el::Handlers>()
+        + std::mem::size_of::<crate::el::HandlersRare>()
+        + 3 * CLOSURE_BOX_BYTES) as u64;
     assert_eq!(
         with_handlers - plain_el,
         expected_handlers,
@@ -670,6 +672,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         )
     });
     let expected_virtual_rows = (std::mem::size_of::<crate::el::ElCold>()
+        + std::mem::size_of::<crate::el::ElRare>()
         + std::mem::size_of::<crate::el::virtual_rows::RowSource>()
         + 2 * CLOSURE_BOX_BYTES) as u64;
     assert_eq!(
@@ -804,4 +807,106 @@ fn default_cold_max_bytes_enforces_three_mib_ceiling() {
         "cold entry over 3 MiB drops immediately on unmount",
     );
     assert!(cache.cold_bytes() <= COLD_MAX_BYTES);
+}
+
+#[test]
+fn sealed_memo_reads_and_nested_have_zero_slack_and_tight_map_shrink() {
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            None,
+            LayoutRects::default(),
+        )
+    };
+
+    let tracked: Vec<Tracked<u32>> = (0..5u32).map(Tracked::new).collect();
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(region("parent", || {
+        // Read each tracked cell multiple times so dedup + shrink_to_fit drops all slack.
+        let mut sum = 0u32;
+        for _ in 0..3 {
+            for t in &tracked {
+                sum = sum.wrapping_add(**t);
+            }
+        }
+        // Record 5 Cx layout reads (past power-of-two Vec cap 4 -> 8) and 5 nested memos.
+        for i in 0..5 {
+            let _ = super::layout(&format!("box-key-{i}"));
+        }
+        let mut c = col();
+        for i in 0..5 {
+            c = c.child(memo(format!("child-{i}"), sum, el));
+        }
+        c
+    }));
+    let (recorded_val, recorded_reads) = super::reads::recording(|| {
+        let mut acc = 0u32;
+        for _ in 0..3 {
+            for t in &tracked {
+                acc = acc.wrapping_add(**t);
+            }
+        }
+        for i in 0..5 {
+            let _ = super::layout(&format!("rec-key-{i}"));
+        }
+        acc
+    });
+    assert_eq!(recorded_val, 30);
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    let entry = &cache.entries["parent"];
+    assert_eq!(entry.reads.states.len(), 5);
+    assert_eq!(entry.reads.states.capacity(), entry.reads.states.len(), "sealed states must have zero slack");
+    assert_eq!(entry.reads.deps.capacity(), entry.reads.deps.len(), "sealed deps must have zero slack");
+    assert_eq!(entry.reads.cx.len(), 5);
+    assert_eq!(entry.reads.cx.capacity(), entry.reads.cx.len(), "sealed cx must have zero slack");
+    assert_eq!(entry.reads.deferred.capacity(), entry.reads.deferred.len(), "sealed deferred must have zero slack");
+    assert_eq!(entry.nested.len(), 5);
+    assert_eq!(entry.nested.capacity(), entry.nested.len(), "sealed Entry::nested must have zero slack");
+
+    assert_eq!(recorded_reads.states.len(), 5);
+    assert_eq!(recorded_reads.states.capacity(), recorded_reads.states.len(), "end_recording states must have zero slack");
+    assert_eq!(recorded_reads.deps.capacity(), recorded_reads.deps.len(), "end_recording deps must have zero slack");
+    assert_eq!(recorded_reads.cx.len(), 5);
+    assert_eq!(recorded_reads.cx.capacity(), recorded_reads.cx.len(), "end_recording cx must have zero slack");
+    assert_eq!(recorded_reads.deferred.capacity(), recorded_reads.deferred.len(), "end_recording deferred must have zero slack");
+
+    // Populate 200 live memos, then drop 100 and rest(): 1.25x hysteresis shrinks entries below 200-entry peak.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for i in 0..200u32 {
+        drop(memo(format!("m-{i}"), 0u32, el));
+    }
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    let peak_cap = cache.entries.capacity();
+    assert!(peak_cap >= 200);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for i in 0..100u32 {
+        drop(memo(format!("m-{i}"), 0u32, el));
+    }
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    cache.rest();
+    assert_eq!(cache.entries.len(), 100);
+    assert!(
+        cache.entries.capacity() < peak_cap,
+        "1.25x shrink_sparse hysteresis must shrink entries below peak: {} < {peak_cap}",
+        cache.entries.capacity()
+    );
 }

@@ -83,6 +83,17 @@ impl LayoutStore {
         }
     }
 
+    /// Minimum dead slot count before interior-hole compaction triggers on trim/rest.
+    const INTERIOR_COMPACT_MIN_DEAD: usize = 256;
+
+    /// Whether `slots` carries interior free holes exceeding 25% of `slots.len()` (with at least
+    /// `256` dead slots).
+    #[inline]
+    fn has_interior_holes(&self, live: usize) -> bool {
+        let dead = self.slots.len().saturating_sub(live);
+        dead >= Self::INTERIOR_COMPACT_MIN_DEAD && dead.saturating_mul(4) > self.slots.len()
+    }
+
     /// Whether `slots` capacity exceeds the 2x live-node trim threshold (`(live * 2).max(64)`).
     #[inline]
     pub fn needs_compact(&self) -> bool {
@@ -251,7 +262,8 @@ impl LayoutStore {
 
     /// Trims oversized slot, hash-table, child-arena, and overflow-slab capacity between commits.
     ///
-    /// Compacts slots whenever `slots.capacity() > (live * 2).max(64)`, remapping every live
+    /// Compacts slots whenever `slots.capacity() > (live * 2).max(64)` or interior dead holes
+    /// exceed 25% of `slots.len()` (with at least `256` dead slots), remapping every live
     /// `SlotId` across `by_key`, `curr_children`, `mutated_slots`, `grid_infos`, `measures`,
     /// `resolved_insets`, `cache_overflows` (including cached `OofCandidates`), `root`, and `remap`.
     /// When `!idle_rest`, warm `CompactCache` entries are preserved; when `idle_rest`,
@@ -294,37 +306,22 @@ impl LayoutStore {
             return;
         }
         let slot_limit = live.saturating_mul(2).max(64);
-        let compacted = if self.slots.capacity() > slot_limit {
+        let compacted = if self.slots.capacity() > slot_limit || self.has_interior_holes(live) {
             let cap = if idle_rest {
                 live
             } else {
-                live.saturating_add(live / 2).max(32)
+                live.saturating_add(live / 4).max(32)
             };
             self.compact_slots_inner(idle_rest, cap, root, remap);
             true
         } else {
+            self.trim_slots_in_place(idle_rest);
             false
         };
         self.trim_auxiliary_buffers(idle_rest, compacted);
     }
 
-    /// Trims auxiliary tables, trailing dead slots, and (when `idle_rest`) measure-only overflow
-    /// entries and double-buffered child arenas between commits without renumbering any live
-    /// `SlotId` or clearing live `MUTATED_BIT` flags.
-    pub fn trim_in_place(&mut self, idle_rest: bool) {
-        debug_assert_eq!(
-            self.phase,
-            CommitPhase::BetweenCommits,
-            "LayoutStore::trim_in_place must be called between flatten passes"
-        );
-        if self.phase != CommitPhase::BetweenCommits {
-            return;
-        }
-        let live = self.by_key.len();
-        if live == 0 {
-            self.trim(idle_rest, None, |_, _| {});
-            return;
-        }
+    fn trim_slots_in_place(&mut self, idle_rest: bool) {
         let prev_len = self.slots.len();
         let dead = self.node_idx.iter().rev().take_while(|&&n| n == UNMOUNTED).count();
         if dead > 0 {
@@ -352,6 +349,25 @@ impl LayoutStore {
                 self.node_idx.shrink_to(cap);
             }
         }
+    }
+
+    /// Trims auxiliary tables, trailing dead slots, and (when `idle_rest`) measure-only overflow
+    /// entries and double-buffered child arenas between commits without renumbering any live
+    /// `SlotId` or clearing live `MUTATED_BIT` flags.
+    pub fn trim_in_place(&mut self, idle_rest: bool) {
+        debug_assert_eq!(
+            self.phase,
+            CommitPhase::BetweenCommits,
+            "LayoutStore::trim_in_place must be called between flatten passes"
+        );
+        if self.phase != CommitPhase::BetweenCommits {
+            return;
+        }
+        if self.by_key.is_empty() {
+            self.trim(idle_rest, None, |_, _| {});
+            return;
+        }
+        self.trim_slots_in_place(idle_rest);
         self.trim_auxiliary_buffers(idle_rest, false);
     }
 
