@@ -536,8 +536,11 @@ pub(super) fn prepare_gpu_frame(
         side.damage.reset();
         (false, None, Some("retained pose arm"))
     } else {
+        // A spliced versioned shape keeps its indices, so it goes through `Damage::plan`, which diffs
+        // the full list and unions old and new bounds; the CPU still skips view, commit, layout, paint.
         let cycle_ok = tick
             && in_place
+            && !rt.cycle_shape_spliced()
             && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color(), swap, atlas, fade_stops).is_ok();
         let armed_cycle = cycle_ok
             && side.renderer.arm_cycle(

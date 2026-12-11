@@ -45,6 +45,9 @@ pub(in crate::runtime) struct CyclePaint {
     /// True if any keyed `El::cycle` slot (or keyed descendant) has a non-unit opacity factor
     /// (`opacity_scale != 1.0`), so active `Rewind` falls back to avoid 1-ULP quantization drift.
     pub(super) has_inexact_rewind_cycle: bool,
+    /// True if a step spliced a passive `El::shape_with_rev` revision in place: the instances keep
+    /// the last paint's indices, but a retained texture still holds the old revision's pixels.
+    pub(super) shape_spliced: bool,
     pub(super) rewind_changed: Vec<usize>,
     pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
@@ -482,6 +485,7 @@ impl CyclePaint {
         self.opened = (usize::MAX, 0);
         self.has_keyed_cycle = false;
         self.has_inexact_rewind_cycle = false;
+        self.shape_spliced = false;
         self.rewind_changed.clear();
         self.rewind_deltas.clear();
         self.mixed = false;
