@@ -434,6 +434,7 @@ fn same_handlers_rare(
         claims_drag_axis,
         edge_drags,
         long_press,
+        system_context_menu,
         keymap,
         control_click_presses,
         on_drag_start,
@@ -527,6 +528,11 @@ fn same_handlers_rare(
         && match (&a.long_press, long_press) {
             (None, None) => true,
             (Some(la), Some(lb)) => la.same(lb),
+            _ => false,
+        }
+        && match (&a.system_context_menu, system_context_menu) {
+            (None, None) => true,
+            (Some(sa), Some(sb)) => sa.same(sb),
             _ => false,
         }
         && match (&a.keymap, keymap) {

@@ -36,6 +36,7 @@ use super::text::input::{self as text_input_host, TextInputHost};
 use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManager};
 use super::text::undo::UndoGestureState;
 
+mod context_menu;
 mod lifecycle;
 mod pointer;
 mod scale;
@@ -86,6 +87,7 @@ struct ViewCell {
     text_host: RefCell<TextInputHost>,
     selection_host: RefCell<selection::SelectionUiHost>,
     pointer_host: RefCell<pointer::PointerHost>,
+    context_menu_host: RefCell<context_menu::ContextMenuHost>,
 }
 
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
@@ -170,6 +172,83 @@ pub(super) unsafe fn query_pointer_target(
         return crate::runtime::PointerTarget::default();
     }
     target
+}
+
+pub(super) unsafe fn query_system_context_menu(
+    view: &Retained<AnyObject>,
+    x: f32,
+    y: f32,
+) -> Option<crate::SystemContextMenuTarget> {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return None;
+    }
+    let target = cell_ref.pump.guard_read(
+        || {
+            let Ok(guard) = cell_ref.inner.try_borrow() else {
+                return None;
+            };
+            guard
+                .as_ref()
+                .and_then(|inner| inner.app.system_context_menu_at(x, y))
+        },
+        |ev| {
+            // SAFETY: `view` is strongly retained on the main thread and `cell_ref.inner` is
+            // unborrowed once `read` exits (normally or via unwind).
+            unsafe { step_view_retained(view, ev) };
+        },
+    )?;
+    if !cell_ref.slot.is_alive() {
+        return None;
+    }
+    if target.is_some()
+        && let Ok(mut guard) = cell_ref.inner.try_borrow_mut()
+        && let Some(inner) = guard.as_mut()
+    {
+        inner.app.cancel_pointer();
+    }
+    target
+}
+
+pub(super) unsafe fn dispatch_system_context_menu_action(
+    view: &Retained<AnyObject>,
+    generation: u64,
+    command_id: u32,
+) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return;
+    }
+    // SAFETY: main-thread resolution on `context_menu_host` before borrowing `cell_ref.inner`.
+    let Some((path, action_id)) =
+        (unsafe { context_menu::resolve_action(&cell_ref.context_menu_host, generation, command_id) })
+    else {
+        return;
+    };
+    let handled = {
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return;
+        };
+        guard
+            .as_mut()
+            .is_some_and(|inner| inner.app.invoke_system_context_menu_action(&path, &action_id))
+    };
+    if handled && cell_ref.slot.is_alive() {
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
 }
 
 pub(super) unsafe fn query_can_perform(this: *mut AnyObject, action: EditAction) -> bool {
@@ -369,6 +448,9 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup attaching `UIHoverGestureRecognizer` and
     // `UIPointerInteraction` (iPadOS 13.4+) when available on the running OS.
     let pointer_host = unsafe { pointer::PointerHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching `UIContextMenuInteraction` (iOS 13+).
+    let context_menu_host =
+        unsafe { context_menu::ContextMenuHost::attach(&*view, Arc::clone(&slot)) };
     let native_views = {
         let nv = crate::native_view::ios::NativeViews::default();
         let wake_nv = waker.clone();
@@ -400,6 +482,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         text_host: RefCell::new(TextInputHost::default()),
         selection_host: RefCell::new(selection::SelectionUiHost::default()),
         pointer_host: RefCell::new(pointer_host),
+        context_menu_host: RefCell::new(context_menu_host),
     }));
     // SAFETY: `view` is the freshly initialized `RuneView`; `set_cell_ptr` writes `_runeState`
     // through `Ivar::load_ptr` without forming `&mut AnyObject` while `WakeSlot` and observers

@@ -251,6 +251,7 @@ fn handlers_retained_bytes(
             .saturating_add(opt_box_bytes(&r.app_drop))
             .saturating_add(opt_box_bytes(&r.edge_drags))
             .saturating_add(opt_box_bytes(&r.long_press))
+            .saturating_add(opt_box_bytes(&r.system_context_menu))
             .saturating_add(opt_box_bytes(&r.on_intersection));
         if let Some(m) = &r.modal
             && let Some(scope) = &m.scope
