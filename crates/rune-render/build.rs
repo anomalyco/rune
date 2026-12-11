@@ -442,7 +442,6 @@ fn main() {
          pub(crate) const BLUR_ATLAS_COMPOSITE_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const BLUR_ATLAS_COMPOSITE_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
-
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",

@@ -123,31 +123,43 @@ fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blur_passes() {
-    use super::tests::pixels;
+    use super::tests::{pixels, rgba};
     let Some(gpu) = Gpu::test_headless() else { return };
     let viewport = (96u32, 96u32);
-    let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let bounds = [24.0, 24.0, 40.0, 32.0];
     let color = [0.85, 0.35, 0.2, 1.0];
+    let opacity = 0.8f32;
 
+    // Independent discrete Gaussian oracle (zero intermediate 8-bit quantization).
+    let cov1d = |pos: i32, start: i32, end: i32, sigma: f32| -> f32 {
+        let radius = (3.0 * sigma).ceil() as i32;
+        let w = |d: i32| (-0.5 * (d as f32 / sigma).powi(2)).exp();
+        let total: f32 = (-radius..=radius).map(w).sum();
+        (-radius..=radius)
+            .filter(|d| (start..end).contains(&(pos + d)))
+            .map(w)
+            .sum::<f32>()
+            / total
+    };
+
+    // 1. On SDR `OFFSCREEN_FORMAT` (Rgba8Unorm): 2D composite matches two-pass separable <= 1/255.
+    let sdr_target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT);
     for sigma in [0.25f32, 0.67, 1.33] {
-        // Batched Small-sigma path (0 blur passes).
-        let scene = blurred_tile_opacity(bounds, sigma, 0.8, color);
-        let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        let scene = blurred_tile_opacity(bounds, sigma, opacity, color);
+        let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
         assert!(batched.layers.blur_atlas.has_active());
         assert_eq!(batched.blur_passes(), 0, "sigma={sigma} must run 0 blur passes");
         assert!(batched.layers.blur_pool.is_empty(), "sigma={sigma} needs 0 scratch textures");
-        let batched_px = pixels(&gpu, &batched, &target);
+        let batched_px = pixels(&gpu, &batched, &sdr_target);
 
-        // Two-pass separable reference via own-target uncached layer_blur::Scratch (identical padded bounds).
-        let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         reference.layers.blur_atlas.max_atlas_dim_override = Some(0);
         reference.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
         assert!(!reference.layers.blur_atlas.has_active());
         assert_eq!(reference.blur_passes(), 2, "reference runs two-pass separable blur");
-        let ref_px = pixels(&gpu, &reference, &target);
+        let ref_px = pixels(&gpu, &reference, &sdr_target);
 
         for y in 0..viewport.1 as usize {
             for x in 0..viewport.0 as usize {
@@ -155,7 +167,46 @@ fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blu
                 for c in 0..4 {
                     assert!(
                         batched_px[at + c].abs_diff(ref_px[at + c]) <= 1,
-                        "small-sigma={sigma} at ({x},{y}) ch={c}: 2d={} sep={}",
+                        "SDR small-sigma={sigma} at ({x},{y}) ch={c}: 2d={} sep={}",
+                        batched_px[at + c],
+                        ref_px[at + c],
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. On `OFFSCREEN_FORMAT_LINEAR` (Rgba8UnormSrgb): 2D composite avoids the two cascaded
+    //    8-bit sRGB intermediate quantizations that drift in the 12.92x dark sRGB toe, matching
+    //    the exact discrete Gaussian oracle within <= 1/255 and two-pass Rgba8UnormSrgb <= 2/255.
+    let lin_target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
+    for sigma in [0.25f32, 0.67, 1.33] {
+        let scene = blurred_tile_opacity(bounds, sigma, opacity, color);
+        let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
+        assert_eq!(batched.blur_passes(), 0);
+        let batched_px = pixels(&gpu, &batched, &lin_target);
+
+        let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        reference.layers.blur_atlas.max_atlas_dim_override = Some(0);
+        reference.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
+        let ref_px = pixels(&gpu, &reference, &lin_target);
+
+        for y in 0..viewport.1 as usize {
+            for x in 0..viewport.0 as usize {
+                let k = cov1d(x as i32, 24, 64, sigma) * cov1d(y as i32, 24, 56, sigma) * opacity;
+                let oracle = rgba([color[0] * k, color[1] * k, color[2] * k, color[3] * k]);
+                let at = (y * viewport.0 as usize + x) * 4;
+                for c in 0..4 {
+                    assert!(
+                        batched_px[at + c].abs_diff(oracle[c]) <= 1,
+                        "linear small-sigma={sigma} at ({x},{y}) ch={c}: 2d={} oracle={}",
+                        batched_px[at + c],
+                        oracle[c],
+                    );
+                    assert!(
+                        batched_px[at + c].abs_diff(ref_px[at + c]) <= 2,
+                        "linear small-sigma={sigma} at ({x},{y}) ch={c}: 2d={} sep={}",
                         batched_px[at + c],
                         ref_px[at + c],
                     );
@@ -252,7 +303,10 @@ fn transition_blur_pass_and_state_switches_are_constant_from_n8_to_n256_and_rele
 fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_overlaps() {
     use super::tests::pixels;
     let Some(gpu) = Gpu::test_headless() else { return };
-    let viewport = (400u32, 400u32);
+    // 10x10 grid of 56x56 cells (16x16 tiles centered at +20 => 40 px gap > 2 * 12 px max 3*sigma
+    // halo so neighbours never spill into a tile's solo-comparison cell).
+    const CELL: usize = 56;
+    let viewport = ((CELL * 10) as u32, (CELL * 10) as u32);
     let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
 
@@ -269,7 +323,7 @@ fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_ov
             };
             let opacity = 0.6 + ((i % 4) as f32) * 0.1;
             let color = [0.2 + 0.07 * col, 0.2 + 0.07 * row, 0.9 - 0.05 * col, 1.0];
-            ([col * 40.0 + 10.0, row * 40.0 + 10.0, 16.0, 16.0], sigma, opacity, color)
+            ([col * CELL as f32 + 20.0, row * CELL as f32 + 20.0, 16.0, 16.0], sigma, opacity, color)
         })
         .collect();
     let batched_scene: Vec<Instance> = tiles
@@ -287,10 +341,10 @@ fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_ov
         let mut solo = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
         solo.prepare(&gpu.device, &gpu.queue, &mut atlas, &blurred_tile_opacity(bounds, sigma, opacity, color), viewport);
         let solo_px = pixels(&gpu, &solo, &target);
-        let cell_x = (idx % 10) * 40;
-        let cell_y = (idx / 10) * 40;
-        for y in cell_y..cell_y + 40 {
-            for x in cell_x..cell_x + 40 {
+        let cell_x = (idx % 10) * CELL;
+        let cell_y = (idx / 10) * CELL;
+        for y in cell_y..cell_y + CELL {
+            for x in cell_x..cell_x + CELL {
                 let at = (y * viewport.0 as usize + x) * 4;
                 for c in 0..4 {
                     assert!(
