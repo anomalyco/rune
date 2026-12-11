@@ -13,16 +13,20 @@
 //! and `RUNE_DIRS_ROOT` puts it at `<root>/config`, so a headless run or a test script keeps its
 //! settings apart from the real ones. [`Prefs::memory`] keeps nothing on disk.
 //!
-//! Every `set` and `remove` rewrites the file whole through a temporary file and a rename, so a
-//! crash leaves the old settings or the new, never half. Nothing runs in the background and
-//! nothing watches the file: a second process's changes show up at the next `open`. A file that
-//! doesn't parse is moved to `prefs.json.bad` and the store starts empty.
+//! Every `set` and `remove` reloads the latest persisted settings under an advisory sibling lock
+//! (`prefs.json.lock` when the platform supports file locking), applies only that key, refreshes
+//! this handle's in-memory snapshot, and rewrites the file through a temporary file and a rename
+//! so a crash leaves the old settings or the new, never half. Two processes or handles editing
+//! different keys keep each other's changes; `clear` removes every key, and `reload` pulls in
+//! changes without writing. Nothing runs in the background and nothing watches the file. A file
+//! that doesn't parse is moved to `prefs.json.bad` and the store starts empty.
 //!
 //! On the web the settings are the same JSON in the page's `localStorage`, under the key
-//! `rune.prefs.<app id>`, rewritten whole by every `set` and `remove`; an entry that doesn't
-//! parse is kept under `rune.prefs.<app id>.bad` and the store starts empty. Where there is no
-//! storage (a worker, storage turned off) or no config directory can be found, the store is in
-//! memory and `is_persistent` says so.
+//! `rune.prefs.<app id>`. Each `set` and `remove` reads the latest entry before applying its key
+//! and writing it back so sibling browser tabs keep keys they wrote; an entry that doesn't parse
+//! is kept under `rune.prefs.<app id>.bad` and the store starts empty. Where there is no storage
+//! (a worker, storage turned off) or no config directory can be found, the store is in memory and
+//! `is_persistent` says so.
 use std::{
     collections::BTreeMap,
     fmt, io,
@@ -73,7 +77,7 @@ pub struct Prefs {
 enum Backend {
     /// Nowhere: [`Prefs::memory`], or no place to keep them.
     Memory,
-    /// A JSON file, rewritten whole on each change.
+    /// A JSON file, merged and rewritten atomically on each change.
     File(PathBuf),
     /// A key in a string store: the page's `localStorage` on the web.
     Store(store::Keyed),
@@ -129,56 +133,312 @@ impl Prefs {
         T::deserialize(self.values.get(key)?).ok()
     }
 
-    /// Sets `key` and saves. On an error the value is still set for this run.
+    /// Sets `key` and saves. Reloads the latest persisted settings before applying `key` so
+    /// concurrent tabs or processes keep keys they wrote. On an error the value is still set for
+    /// this run.
     pub fn set<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), PrefsError> {
         let value = serde_json::to_value(value).map_err(|e| PrefsError::Serialize(e.to_string()))?;
-        // Overwriting an existing key reuses its owned `String` instead of allocating a new one.
-        if let Some(slot) = self.values.get_mut(key) {
-            *slot = value;
-        } else {
-            self.values.insert(key.to_owned(), value);
-        }
-        self.save()
+        self.mutate(Mutation::Set(key, value))
     }
 
-    /// Unsets `key` and saves.
+    /// Unsets `key` and saves. Reloads the latest persisted settings before removing `key` so
+    /// concurrent tabs or processes keep sibling keys they wrote.
     pub fn remove(&mut self, key: &str) -> Result<(), PrefsError> {
-        if self.values.remove(key).is_none() { return Ok(()); }
-        self.save()
+        self.mutate(Mutation::Remove(key))
+    }
+
+    /// Removes every key and saves. On an error the store is still empty for this run.
+    pub fn clear(&mut self) -> Result<(), PrefsError> {
+        self.values.clear();
+        match &self.backend {
+            Backend::Memory => Ok(()),
+            Backend::Store(keyed) => keyed.save(&self.values),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Backend::File(_) => Err(unsupported_file_error()),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Backend::File(path) => clear_file(path, &self.values),
+        }
+    }
+
+    /// Reloads settings from the backing store, returning `true` if any value changed.
+    pub fn reload(&mut self) -> bool {
+        match &self.backend {
+            Backend::Memory => false,
+            Backend::Store(keyed) => match keyed.try_load() {
+                Ok(existing) => {
+                    let fresh = existing.unwrap_or_default();
+                    let changed = fresh != self.values;
+                    self.values = fresh;
+                    changed
+                }
+                Err(_) => false,
+            },
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Backend::File(_) => false,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Backend::File(path) => match try_load_shared(path) {
+                Ok(existing) => {
+                    let fresh = existing.unwrap_or_default();
+                    let changed = fresh != self.values;
+                    self.values = fresh;
+                    changed
+                }
+                Err(_) => false,
+            },
+        }
     }
 
     /// Whether `key` has a value of any type.
     pub fn contains(&self, key: &str) -> bool { self.values.contains_key(key) }
 
-    fn save(&self) -> Result<(), PrefsError> {
-        let path = match &self.backend {
-            Backend::Memory => return Ok(()),
-            Backend::Store(keyed) => return keyed.save(&self.values),
-            Backend::File(path) => path,
-        };
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            let _ = path;
-            Err(PrefsError::Io(io::Error::new(io::ErrorKind::Unsupported, "prefs files are unsupported on web")))
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            let json = serde_json::to_vec_pretty(&self.values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
-            write_atomic(path, &json).map_err(PrefsError::Io)
+    fn mutate(&mut self, op: Mutation<'_>) -> Result<(), PrefsError> {
+        match &self.backend {
+            Backend::Memory => {
+                op.apply(&mut self.values);
+                Ok(())
+            }
+            Backend::Store(keyed) => {
+                let existing = match keyed.try_load() {
+                    Ok(existing) => existing,
+                    Err(err) => {
+                        op.apply(&mut self.values);
+                        return Err(err);
+                    }
+                };
+                let mut merged = match existing {
+                    Some(values) => values,
+                    None => {
+                        if matches!(&op, Mutation::Remove(_)) {
+                            op.apply(&mut self.values);
+                            return Ok(());
+                        }
+                        BTreeMap::new()
+                    }
+                };
+                let key = op.key();
+                let is_set = matches!(&op, Mutation::Set(..));
+                if !op.apply(&mut merged) {
+                    self.values = merged;
+                    return Ok(());
+                }
+                match keyed.save(&merged) {
+                    Ok(()) => {
+                        self.values = merged;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        apply_fallback(is_set, key, &mut merged, &mut self.values);
+                        Err(err)
+                    }
+                }
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Backend::File(_) => {
+                op.apply(&mut self.values);
+                Err(unsupported_file_error())
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Backend::File(path) => mutate_file(path, &mut self.values, op),
         }
     }
 }
 
+enum Mutation<'a> {
+    Set(&'a str, Value),
+    Remove(&'a str),
+}
+
+impl<'a> Mutation<'a> {
+    fn key(&self) -> &'a str {
+        match self {
+            Self::Set(key, _) | Self::Remove(key) => key,
+        }
+    }
+
+    /// Applies this single-key delta to `values`, returning `true` when the map needs saving.
+    fn apply(self, values: &mut BTreeMap<String, Value>) -> bool {
+        match self {
+            Self::Set(key, value) => {
+                insert_key(values, key, value);
+                true
+            }
+            Self::Remove(key) => values.remove(key).is_some(),
+        }
+    }
+}
+
+fn insert_key(values: &mut BTreeMap<String, Value>, key: &str, value: Value) {
+    // Overwriting an existing key reuses its owned `String` instead of allocating a new one.
+    if let Some(slot) = values.get_mut(key) {
+        *slot = value;
+    } else {
+        values.insert(key.to_owned(), value);
+    }
+}
+
+fn apply_fallback(
+    is_set: bool,
+    key: &str,
+    merged: &mut BTreeMap<String, Value>,
+    values: &mut BTreeMap<String, Value>,
+) {
+    if is_set {
+        if let Some(value) = merged.remove(key) {
+            insert_key(values, key, value);
+        }
+    } else {
+        values.remove(key);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn unsupported_file_error() -> PrefsError {
+    PrefsError::Io(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "prefs files are unsupported on web",
+    ))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn load(_path: &Path) -> BTreeMap<String, Value> { BTreeMap::new() }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn load(path: &Path) -> BTreeMap<String, Value> {
+    try_load_shared(path).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct FileLock(std::fs::File);
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Drop for FileLock {
+    fn drop(&mut self) { self.0.unlock().ok(); }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn acquire_write_lock(path: &Path) -> Option<FileLock> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path_for(path))
+        .ok()?;
+    loop {
+        match file.lock() {
+            Ok(()) => return Some(FileLock(file)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn acquire_read_lock(path: &Path) -> Option<FileLock> {
+    let file = std::fs::File::open(lock_path_for(path)).ok()?;
+    loop {
+        match file.lock_shared() {
+            Ok(()) => return Some(FileLock(file)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn read_file_map(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(_) => return BTreeMap::new(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
     };
-    if let Ok(values) = serde_json::from_slice(&bytes) { return values; }
+    if let Ok(values) = serde_json::from_slice(&bytes) {
+        return Ok(Some(values));
+    }
     let mut bad = path.as_os_str().to_owned();
     bad.push(".bad");
     if std::fs::rename(path, &bad).is_err() { std::fs::write(&bad, &bytes).ok(); }
-    BTreeMap::new()
+    Ok(None)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn try_load_shared(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
+    let _lock = acquire_read_lock(path);
+    read_file_map(path)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn mutate_file(
+    path: &Path,
+    values: &mut BTreeMap<String, Value>,
+    op: Mutation<'_>,
+) -> Result<(), PrefsError> {
+    if let Mutation::Remove(key) = &op {
+        if !values.contains_key(*key) && !path.exists() {
+            return Ok(());
+        }
+    }
+    let _lock = acquire_write_lock(path);
+    let existing = match read_file_map(path) {
+        Ok(existing) => existing,
+        Err(err) => {
+            op.apply(values);
+            return Err(PrefsError::Io(err));
+        }
+    };
+    let mut merged = match existing {
+        Some(values) => values,
+        None => {
+            if matches!(&op, Mutation::Remove(_)) {
+                op.apply(values);
+                return Ok(());
+            }
+            BTreeMap::new()
+        }
+    };
+    let key = op.key();
+    let is_set = matches!(&op, Mutation::Set(..));
+    if !op.apply(&mut merged) {
+        *values = merged;
+        return Ok(());
+    }
+    let json = match serde_json::to_vec_pretty(&merged) {
+        Ok(json) => json,
+        Err(e) => {
+            apply_fallback(is_set, key, &mut merged, values);
+            return Err(PrefsError::Serialize(e.to_string()));
+        }
+    };
+    match write_atomic(path, &json) {
+        Ok(()) => {
+            *values = merged;
+            Ok(())
+        }
+        Err(err) => {
+            apply_fallback(is_set, key, &mut merged, values);
+            Err(PrefsError::Io(err))
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = acquire_write_lock(path);
+    let json =
+        serde_json::to_vec_pretty(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
+    write_atomic(path, &json).map_err(PrefsError::Io)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

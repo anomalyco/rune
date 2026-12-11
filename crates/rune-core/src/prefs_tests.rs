@@ -83,6 +83,13 @@ fn concurrent_writers_do_not_clobber_temp_files() {
     let final_prefs = Prefs::at(&path);
     assert!(final_prefs.is_persistent());
     assert!(!dir.0.join("prefs.json.bad").exists());
+    for t in 0..4u32 {
+        assert_eq!(
+            final_prefs.get::<u32>(&format!("k_{t}")),
+            Some(t * 100 + 19),
+            "concurrent writer {t}'s key should survive sibling writes",
+        );
+    }
 }
 
 #[test]
@@ -202,6 +209,145 @@ fn store_keys_follow_the_sanitized_app_id() {
     assert_eq!(store::key("com.example.notes"), "rune.prefs.com.example.notes");
     assert_eq!(store::key("../evil/id"), "rune.prefs..._evil_id");
     assert_eq!(store::key(""), "rune.prefs.app");
+}
+
+#[test]
+fn concurrent_file_handles_merge_sibling_keys_on_write() {
+    let dir = Dir::new("merge-file");
+    let path = dir.0.join("app").join(FILE);
+    Prefs::at(&path).set("old", &1u8).unwrap();
+
+    let mut a = Prefs::at(&path);
+    let mut b = Prefs::at(&path);
+    assert_eq!(a.get::<u8>("old"), Some(1));
+    assert_eq!(b.get::<u8>("old"), Some(1));
+
+    a.set("sidebar_width", &280u32).unwrap();
+    b.set("text_size", &16u32).unwrap();
+    assert_eq!(b.get::<u32>("sidebar_width"), Some(280));
+    assert_eq!(b.get::<u32>("text_size"), Some(16));
+    assert_eq!(b.get::<u8>("old"), Some(1));
+
+    a.remove("old").unwrap();
+    assert_eq!(a.get::<u32>("sidebar_width"), Some(280));
+    assert_eq!(a.get::<u32>("text_size"), Some(16));
+    assert!(!a.contains("old"));
+
+    assert!(b.reload(), "reload should report external removal");
+    assert_eq!(b.get::<u32>("sidebar_width"), Some(280));
+    assert_eq!(b.get::<u32>("text_size"), Some(16));
+    assert!(!b.contains("old"));
+    assert!(!b.reload(), "second reload with no changes reports false");
+
+    // Removing a key written only by handle B still removes it from disk.
+    b.set("ephemeral", &true).unwrap();
+    a.remove("ephemeral").unwrap();
+    let fresh = Prefs::at(&path);
+    assert_eq!(fresh.get::<u32>("sidebar_width"), Some(280));
+    assert_eq!(fresh.get::<u32>("text_size"), Some(16));
+    assert!(!fresh.contains("old"));
+    assert!(!fresh.contains("ephemeral"));
+
+    // Explicit clear removes every persisted key across handles.
+    a.clear().unwrap();
+    assert!(!a.contains("sidebar_width"));
+    assert!(!a.contains("text_size"));
+    assert!(b.reload());
+    assert!(!b.contains("sidebar_width"));
+    assert!(!b.contains("text_size"));
+    assert!(!Prefs::at(&path).contains("sidebar_width"));
+    assert!(!Prefs::at(&path).contains("text_size"));
+}
+
+#[test]
+fn concurrent_store_handles_merge_sibling_keys_on_write() {
+    let store = MemStore::default();
+    store.open("com.example.notes").set("old", &1u8).unwrap();
+
+    let mut a = store.open("com.example.notes");
+    let mut b = store.open("com.example.notes");
+    assert_eq!(a.get::<u8>("old"), Some(1));
+    assert_eq!(b.get::<u8>("old"), Some(1));
+
+    a.set("sidebar_width", &280u32).unwrap();
+    b.set("text_size", &16u32).unwrap();
+    assert_eq!(b.get::<u32>("sidebar_width"), Some(280));
+    assert_eq!(b.get::<u32>("text_size"), Some(16));
+    assert_eq!(b.get::<u8>("old"), Some(1));
+
+    a.remove("old").unwrap();
+    assert_eq!(a.get::<u32>("sidebar_width"), Some(280));
+    assert_eq!(a.get::<u32>("text_size"), Some(16));
+    assert!(!a.contains("old"));
+
+    assert!(b.reload(), "reload should report external removal");
+    assert_eq!(b.get::<u32>("sidebar_width"), Some(280));
+    assert_eq!(b.get::<u32>("text_size"), Some(16));
+    assert!(!b.contains("old"));
+    assert!(!b.reload(), "second reload with no changes reports false");
+
+    // Removing a key written only by handle B still removes it from storage.
+    b.set("ephemeral", &true).unwrap();
+    a.remove("ephemeral").unwrap();
+    let fresh = store.open("com.example.notes");
+    assert_eq!(fresh.get::<u32>("sidebar_width"), Some(280));
+    assert_eq!(fresh.get::<u32>("text_size"), Some(16));
+    assert!(!fresh.contains("old"));
+    assert!(!fresh.contains("ephemeral"));
+
+    // Explicit clear removes every persisted key across handles.
+    a.clear().unwrap();
+    assert!(!a.contains("sidebar_width"));
+    assert!(!a.contains("text_size"));
+    assert!(b.reload());
+    assert!(!b.contains("sidebar_width"));
+    assert!(!b.contains("text_size"));
+    assert!(!store.open("com.example.notes").contains("sidebar_width"));
+    assert!(!store.open("com.example.notes").contains("text_size"));
+}
+
+#[test]
+fn failed_reads_or_writes_do_not_clobber_store_or_memory_state() {
+    let unreadable = MemStore { refuse_reads: true, ..MemStore::default() };
+    let key = store::key("app");
+    unreadable.put(&key, r#"{"k":1}"#);
+    let mut prefs = unreadable.open("app");
+    assert!(matches!(prefs.set("other", &2u8), Err(PrefsError::Io(_))));
+    assert_eq!(prefs.get::<u8>("other"), Some(2));
+    assert_eq!(
+        unreadable.raw(&key).as_deref(),
+        Some(r#"{"k":1}"#),
+        "an unreadable store entry must not be overwritten on set",
+    );
+    assert!(!prefs.reload());
+    assert_eq!(prefs.get::<u8>("other"), Some(2));
+
+    let full = MemStore { refuse_writes: true, ..MemStore::default() };
+    let mut prefs = full.open("app");
+    assert!(matches!(prefs.set("a", &1u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("b", &2u8), Err(PrefsError::Io(_))));
+    assert_eq!(prefs.get::<u8>("a"), Some(1));
+    assert_eq!(prefs.get::<u8>("b"), Some(2));
+    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(!prefs.contains("a"));
+    assert!(!prefs.contains("b"));
+}
+
+#[test]
+fn noop_remove_and_clear_on_missing_file_create_nothing() {
+    let dir = Dir::new("noop-missing");
+    let path = dir.0.join("nested").join(FILE);
+    let mut prefs = Prefs::at(&path);
+    prefs.remove("absent").unwrap();
+    prefs.clear().unwrap();
+    assert!(!prefs.reload());
+    assert!(!dir.0.exists(), "no directory or lockfile should be created for no-op ops");
+
+    let mut mem = Prefs::memory();
+    mem.set("k", &1u8).unwrap();
+    assert!(!mem.reload());
+    mem.clear().unwrap();
+    assert!(!mem.contains("k"));
 }
 
 #[test]
