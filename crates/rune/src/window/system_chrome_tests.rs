@@ -264,12 +264,12 @@ fn runtime_tx_cx_and_handle_track_system_chrome_state_and_deduplicate() {
     base.set_system_chrome(fullscreen_media);
     let mut later = Tx::default();
     later.set_system_chrome(portrait_locked);
-    crate::runtime::input::action::merge(&mut base, later);
+    crate::runtime::action::merge(&mut base, later);
     assert_eq!(
         base.cold().and_then(|cold| cold.system_chrome),
         Some(portrait_locked)
     );
-    crate::runtime::input::action::merge(&mut base, Tx::default());
+    crate::runtime::action::merge(&mut base, Tx::default());
     assert_eq!(
         base.cold().and_then(|cold| cold.system_chrome),
         Some(portrait_locked)
