@@ -171,13 +171,19 @@ impl TextSystem {
         }
         let extra: &[&'static str] = if is_mono { self.mono_scripts.as_deref().unwrap_or(&[]) } else { &[] };
         let math = self.math.as_deref().unwrap_or(&[]);
+        let on_demand = self.on_demand_fallback_families();
         own.extend(
             extra
                 .iter()
                 .chain(self.symbol_families.iter())
                 .chain(math)
-                .chain(PLATFORM_FAMILY)
-                .map(|&name| FontFamilyName::Named(Cow::Borrowed(name))),
+                .map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))
+                .chain(
+                    on_demand
+                        .iter()
+                        .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
+                )
+                .chain(PLATFORM_FAMILY.iter().map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))),
         );
         own
     }

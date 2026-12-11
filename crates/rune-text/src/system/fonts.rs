@@ -159,6 +159,8 @@ impl TextSystem {
         text.script_fonts_epoch = script_fonts_epoch;
         text.family_features_epoch = family_features_epoch;
         text.lazy_pua_reg_epoch = fonts::lazy_pua::reg_epoch();
+        text.on_demand_reg_epoch = fonts::on_demand::reg_epoch();
+        text.on_demand_fallback_epoch = fonts::on_demand::fallback_epoch();
         text.follow_full_faces();
         text.load_installed(families.0);
         text.load_installed(families.1);
@@ -322,6 +324,10 @@ impl TextSystem {
             isolated: false,
             local_lazy_pua: None,
             lazy_pua_reg_epoch: 0,
+            #[cfg(test)]
+            local_on_demand: None,
+            on_demand_reg_epoch: 0,
+            on_demand_fallback_epoch: 0,
             system_fonts: None,
             measurer: None,
         }

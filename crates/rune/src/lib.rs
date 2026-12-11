@@ -396,7 +396,7 @@ pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{
     ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
     DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
-    LineHeightMode, LineLayout, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
+    LazyFont, LineHeightMode, LineLayout, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
     SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight,
 };

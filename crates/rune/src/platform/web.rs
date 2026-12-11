@@ -73,6 +73,8 @@ pub fn font_url_now(url: &str) {
     full_faces::now(url);
 }
 
+pub use full_faces::{register_lazy_font, register_lazy_font_for, register_lazy_font_with};
+
 /// Open an HTTP(S) or mail link in a new browser tab. Call from a user input handler;
 /// browser popup policy applies. The new page receives no opener or referrer. An error when
 /// no click or key press is active, as browsers block the tab then; a tab blocked otherwise
@@ -608,6 +610,14 @@ impl Browser {
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
         let late_fonts = std::mem::take(&mut pending.late_font_urls);
+        for font in std::mem::take(&mut pending.on_demand_fonts) {
+            crate::text::register_lazy_font_with(font);
+        }
+        let on_demand_proxy = self.proxy.clone();
+        full_faces::install_on_demand(!self.document, move || {
+            on_demand_proxy.send_event(Wake::App).ok();
+            on_demand_proxy.send_event(Wake::Islands).ok();
+        });
         let initial_in_canvas = std::mem::take(&mut pending.initial_in_canvas);
         let initial_overlays = std::mem::take(&mut pending.initial_overlays);
         let overlay_defaults = pending.overlay_defaults.clone();

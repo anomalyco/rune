@@ -706,7 +706,10 @@ impl FrameHost for WebFrameHost<'_> {
             }
             page_fonts::share_later(self.r.fonts);
             let proxy = self.proxy.clone();
-            full_faces::fetch(std::mem::take(&mut self.r.late_fonts), !self.r.document, move || { proxy.send_event(Wake::App).ok(); });
+            full_faces::fetch(std::mem::take(&mut self.r.late_fonts), !self.r.document, move || {
+                proxy.send_event(Wake::App).ok();
+                proxy.send_event(Wake::Islands).ok();
+            });
         }
         if self.drawn {
             self.r.app.inspect_frame();

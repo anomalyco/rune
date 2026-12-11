@@ -46,6 +46,7 @@ pub(super) struct PendingApp {
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
+    pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(super) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded`, told about each frame the page draws.
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -443,6 +444,7 @@ impl<S: 'static> TypedWebApp<S> {
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
         let late_font_urls = std::mem::take(&mut app.late_font_urls);
+        let on_demand_fonts = std::mem::take(&mut app.on_demand_fonts);
         let on_ready = app.on_ready.take();
         let on_frame_encoded = app.on_frame_encoded.take();
         let same_tab_router = app.same_tab_router.take();
@@ -482,6 +484,7 @@ impl<S: 'static> TypedWebApp<S> {
             gpu_loss_policy,
             font_urls,
             late_font_urls,
+            on_demand_fonts,
             on_ready,
             on_frame_encoded,
             same_tab_router,

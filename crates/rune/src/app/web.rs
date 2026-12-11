@@ -323,6 +323,54 @@ impl<S: 'static> App<S> {
         self.font_url(url)
     }
 
+    /// Registers a font file (TrueType, OpenType, or WOFF2) for `family` to fetch on demand
+    /// on web without downloading at startup or after the first frame.
+    ///
+    /// The first time a shaped text run references `family`, Rune starts one deduplicated
+    /// fetch, decodes the face, installs it via `add_font`, advances `font_epoch()`, and wakes
+    /// active windows so text upgrades seamlessly. Failed or corrupt fetches are logged once and
+    /// never retried. Use [`Self::font_url_on_demand_with`] to add weight, italic, or
+    /// Unicode-range predicates. On native it behaves like [`Self::font_url`].
+    pub fn font_url_on_demand(self, family: &str, url: &str) -> Self {
+        self.font_url_on_demand_with(crate::text::LazyFont::for_family(family, url))
+    }
+
+    /// Registers a fallback font file (TrueType, OpenType, or WOFF2) to fetch on demand on web
+    /// the first time a shaped run contains a code point in `ranges` that no loaded SFNT face
+    /// covers (matching CSS `unicode-range`).
+    ///
+    /// Nothing downloads at startup or after frame 1 unless a run actually needs one of those
+    /// code points. Once loaded, the face registers additively (so multi-slice Unicode-range
+    /// fonts coexist), advances `font_epoch()`, and wakes active windows so text upgrades from
+    /// browser fallback cleanly. On native it behaves like [`Self::font_url`].
+    pub fn font_url_for(self, url: &str, ranges: &[std::ops::RangeInclusive<u32>]) -> Self {
+        self.font_url_on_demand_with(crate::text::LazyFont::for_ranges(
+            url,
+            ranges.iter().cloned(),
+        ))
+    }
+
+    /// Registers a configured [`LazyFont`](crate::LazyFont) (family, URL, optional weight,
+    /// italic, and Unicode-range predicates) for on-demand fetching on web. On native it
+    /// behaves like [`Self::font_url`].
+    pub fn font_url_on_demand_with(self, font: crate::text::LazyFont) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut app = self;
+            app.on_demand_fonts.push(font);
+            app
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let url = font.url.trim();
+            if url.is_empty() {
+                self
+            } else {
+                self.font_url(url)
+            }
+        }
+    }
+
     /// On web, routes [`Tx::open_url_same_tab`] links inside a single-page app: `route` gets the
     /// absolute URL of each link on the page's own origin and returns true when it handled it
     /// (`history.pushState` and a render), or false to let the browser load it with

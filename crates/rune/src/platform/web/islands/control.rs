@@ -60,6 +60,10 @@ impl IslandManager {
                 slot.window.request_redraw();
             }
             if let Some(r) = &mut *slot.running.borrow_mut() {
+                if r.app.rt().text.families_behind() {
+                    r.frame_touch.mark_full();
+                    slot.window.request_redraw();
+                }
                 newly_queued.extend(r.app.take_queued_web_islands());
                 if slot.independent_shared {
                     r.shortcuts.drain();

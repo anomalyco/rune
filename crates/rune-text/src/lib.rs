@@ -118,6 +118,12 @@ pub use fonts::full_faces::add_static_font;
 pub use fonts::language::set_language;
 pub use fonts::lazy_pua::register_lazy_pua_fonts;
 #[doc(hidden)]
+pub use fonts::on_demand;
+pub use fonts::on_demand::LazyFont;
+pub use fonts::on_demand::register_lazy_font;
+pub use fonts::on_demand::register_lazy_font_for;
+pub use fonts::on_demand::register_lazy_font_with;
+#[doc(hidden)]
 pub use fonts::script_fonts::ScriptFallbackMap;
 pub use fonts::script_fonts::ScriptTag;
 #[doc(hidden)]
@@ -642,6 +648,13 @@ pub struct TextSystem {
     local_lazy_pua: Option<Box<fonts::lazy_pua::LazyPuaState>>,
     /// The `register_lazy_pua_fonts` epoch this text system last observed.
     lazy_pua_reg_epoch: u64,
+    /// Optional per-instance on-demand font state for isolated unit tests.
+    #[cfg(test)]
+    local_on_demand: Option<Box<fonts::on_demand::LocalOnDemand>>,
+    /// The `on_demand::reg_epoch` this text system last observed.
+    on_demand_reg_epoch: u64,
+    /// The `on_demand::fallback_epoch` this text system last observed.
+    on_demand_fallback_epoch: u64,
     /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
     system_fonts: Option<bool>,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

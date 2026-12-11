@@ -305,6 +305,7 @@ fn build_with_symbols(
     extra: &[&'static str],
     symbols: &[&'static str],
     math: &[&'static str],
+    on_demand: &[String],
 ) -> (Vec<FontFamilyName<'static>>, bool) {
     let raw = family_list(primary, system, sans);
     let raw_snapshot: Vec<FontFamilyName<'static>> = if aliases.len() > 0 {
@@ -316,7 +317,7 @@ fn build_with_symbols(
     let had_alias = !raw_snapshot.is_empty()
         && resolved.iter().zip(&raw_snapshot).any(|(a, b)| a != b);
     let mut out = Vec::with_capacity(
-        resolved.len() + extra.len() + symbols.len() + math.len() + PLATFORM_FAMILY.len(),
+        resolved.len() + extra.len() + symbols.len() + math.len() + on_demand.len() + PLATFORM_FAMILY.len(),
     );
     out.extend(resolved.into_iter().map(into_owned_family));
     out.extend(
@@ -324,8 +325,13 @@ fn build_with_symbols(
             .iter()
             .chain(symbols.iter())
             .chain(math)
-            .chain(PLATFORM_FAMILY)
-            .map(|&name| FontFamilyName::Named(Cow::Borrowed(name))),
+            .map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))
+            .chain(
+                on_demand
+                    .iter()
+                    .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
+            )
+            .chain(PLATFORM_FAMILY.iter().map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))),
     );
     (out, had_alias)
 }
@@ -358,6 +364,7 @@ impl TextSystem {
             }
             #[cfg(test)]
             { ts.family_stacks.builds += 1; }
+            let on_demand = ts.on_demand_fallback_families();
             let math = ts.math.as_deref().unwrap_or(&[]);
             let system = ts.system_mono.as_deref().unwrap_or_default();
             let (out, had_alias) = build_with_symbols(
@@ -369,6 +376,7 @@ impl TextSystem {
                 &[],
                 &ts.symbol_families,
                 math,
+                &on_demand,
             );
             if had_alias {
                 FamilyStack::Owned(out)
@@ -384,6 +392,7 @@ impl TextSystem {
             }
             #[cfg(test)]
             { ts.family_stacks.builds += 1; }
+            let on_demand = ts.on_demand_fallback_families();
             let math = ts.math.as_deref().unwrap_or(&[]);
             let system = ts.system_mono.as_deref().unwrap_or_default();
             let mono_scripts = ts.mono_scripts.as_deref().unwrap_or(&[]);
@@ -396,6 +405,7 @@ impl TextSystem {
                 mono_scripts,
                 &ts.symbol_families,
                 math,
+                &on_demand,
             );
             if had_alias {
                 FamilyStack::Owned(out)
