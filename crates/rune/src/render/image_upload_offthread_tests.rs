@@ -261,7 +261,11 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
     let _reset_mip = rune_image::take_sub_mip_builds_on_current_thread();
 
     let mut total_adopted = 0u64;
-    let mut verify_window = |rt: &mut Runtime<State>, offset: usize, label: &str| {
+    let verify_window = |renderer: &mut Renderer,
+                         rt: &mut Runtime<State>,
+                         total_adopted: &mut u64,
+                         offset: usize,
+                         label: &str| {
         rt.state.offset = offset;
         rt.invalidate();
         rt.frame(0.0);
@@ -280,7 +284,7 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
         let ui = rune_render::take_image_upload_thread_counters();
         assert_eq!(ui.textures_created, 0, "{label}: UI thread created textures");
         assert_eq!(ui.texture_writes, 0, "{label}: UI thread wrote textures");
-        total_adopted += ui.textures_adopted;
+        *total_adopted += ui.textures_adopted;
 
         let out = target.read(&gpu.device);
         for i in 0..VISIBLE {
@@ -295,7 +299,7 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
 
     // Scroll forward through all 16 distinct 512x288 tiles.
     for offset in [0usize, 4, 8, 12] {
-        verify_window(&mut rt, offset, "forward fling");
+        verify_window(&mut renderer, &mut rt, &mut total_adopted, offset, "forward fling");
     }
     // Scroll back to 0..4 while still warm in LRU -> draws on first frame with zero UI upload.
     rt.state.offset = 0;
@@ -313,8 +317,8 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
 
     // Evict GPU resident cache, scroll away and back -> re-uploads off-thread with zero UI work.
     rune_render::evict_all_resident(key);
-    verify_window(&mut rt, 8, "post-evict away");
-    verify_window(&mut rt, 0, "post-evict scroll-back");
+    verify_window(&mut renderer, &mut rt, &mut total_adopted, 8, "post-evict away");
+    verify_window(&mut renderer, &mut rt, &mut total_adopted, 0, "post-evict scroll-back");
 
     assert_eq!(rune_image::take_sub_mip_builds_on_current_thread(), 0);
     assert!(total_adopted >= TOTAL as u64, "expected >= {TOTAL} adopted textures, got {total_adopted}");
@@ -351,7 +355,7 @@ fn gpu_only_small_image_survives_shelf_growth_with_zero_rewrites_and_zero_redeco
         "decoded_bytes must drop to 0 immediately after first upload (no deferred release)"
     );
 
-    let draw_pinned = |r: &mut Renderer, imgs: &mut ImageAtlas, ta: &mut crate::text::Atlas, placed: crate::pixels::Placed| {
+    let draw_pinned = |r: &mut Renderer, _imgs: &mut ImageAtlas, ta: &mut crate::text::Atlas, placed: crate::pixels::Placed| {
         let inst = crate::render::Instance {
             rect: [0.0, 0.0, 32.0, 32.0],
             radii: [0.0; 4],

@@ -346,6 +346,7 @@ impl GpuCallbacks {
                 device,
                 &self.lost,
                 self.pipelines.clone(),
+                self.image_uploader_key,
                 Arc::clone(&self.terminal),
                 Arc::clone(&self.clean_drop),
                 Arc::clone(&self.recover),
