@@ -154,13 +154,15 @@ impl Measurement<'_> {
         {
             return Err((blocker, Some(new_scroll_idx)));
         }
-        if super::interior_shadows_deferred_reads(
+        if emit_boundary.layout_reads.interior_shadows_deferred_reads(
             nodes,
             new_scroll_idx,
             new_scroll_end,
-            &emit_boundary.deferred_layout_reads,
         ) {
-            return Err((RemountBoundaryBlocker::CrossBoundary, Some(new_scroll_idx)));
+            return Err((
+                RemountBoundaryBlocker::CrossBoundary(CrossBoundarySubreason::ShadowCheck),
+                Some(new_scroll_idx),
+            ));
         }
         if let Err(blocker) = super::overlay::validate_exterior_overlay_targets_post_emit(
             taffy,
@@ -294,15 +296,25 @@ impl Measurement<'_> {
             }
         }
 
-        if text.text_epoch() != start_text_epoch
-            || super::overlay::validate_exterior_overlay_targets_geometry(
+        let post_check = if text.text_epoch() != start_text_epoch {
+            Err(RemountBoundaryBlocker::PostCheck)
+        } else {
+            super::overlay::validate_exterior_overlay_targets_geometry(
                 taffy,
                 nodes,
                 self.tables,
                 &emit_boundary.exterior_overlay_targets,
             )
-            .is_err()
-        {
+            .and_then(|()| {
+                emit_boundary.layout_reads.check_list_projections(
+                    nodes,
+                    new_list_idx,
+                    &self.layout_reads,
+                    &self.layout_seen,
+                )
+            })
+        };
+        if let Err(blocker) = post_check {
             if self.committing {
                 self.stats.layout_solver_visits = self
                     .stats
@@ -315,7 +327,7 @@ impl Measurement<'_> {
                     .layout_text_visited_nodes
                     .saturating_add(text_visited);
             }
-            return Err((RemountBoundaryBlocker::PostCheck, Some(new_scroll_idx)));
+            return Err((blocker, Some(new_scroll_idx)));
         }
 
         self.node_index.rebuild(nodes.len());

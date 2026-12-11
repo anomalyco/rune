@@ -664,7 +664,7 @@ fn exterior_layout_reads_ime_cursor_and_paint_live_admit_while_interior_read_and
         let _ = cx.layout("ext-panel");
         let _ = cx.layout_size("absent-panel");
         if matches!(s.case, Case::InteriorLayoutRead) {
-            let _ = cx.layout_size("rows");
+            let _ = cx.layout("rows");
         }
         let list = col()
             .key("rows")
@@ -770,6 +770,13 @@ fn exterior_layout_reads_ime_cursor_and_paint_live_admit_while_interior_read_and
                 );
                 assert_eq!(rt_cand.stats.remount_blocked_cross_boundary, 0);
             } else {
+                let reasons = rt_cand.stats.remount_cross_boundary_reasons;
+                let specific = match case {
+                    Case::InteriorLayoutRead => reasons.layout_read,
+                    Case::InteriorLiveHeight => reasons.interior_hazard,
+                    Case::ExteriorReadsAndPaintLive => unreachable!(),
+                };
+                assert!(specific > 0, "{name}: {reasons:?}");
                 assert_eq!(
                     rt_cand.stats.bounded_remounts, 0,
                     "{name}: must fail closed"

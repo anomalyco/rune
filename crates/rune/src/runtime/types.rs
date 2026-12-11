@@ -111,11 +111,30 @@ impl AnimSource {
     pub const ICON_ANIM: u16 = 2048;
     pub const SHADER_CLOCK: u16 = 4096;
     pub const CARET_PULSE: u16 = 8192;
-    pub const NAMES: [&'static str; 14] =
-        ["tracks", "growth", "scroll", "reveal", "loop", "scale-settle", "video", "text-flight", "live", "virtual-fill", "text-fill", "icon-anim", "shader-clock", "caret-pulse"];
+    pub const NAMES: [&'static str; 14] = [
+        "tracks",
+        "growth",
+        "scroll",
+        "reveal",
+        "loop",
+        "scale-settle",
+        "video",
+        "text-flight",
+        "live",
+        "virtual-fill",
+        "text-fill",
+        "icon-anim",
+        "shader-clock",
+        "caret-pulse",
+    ];
 
     pub fn names(bits: u16) -> Vec<&'static str> {
-        Self::NAMES.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, n)| *n).collect()
+        Self::NAMES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bits & (1 << i) != 0)
+            .map(|(_, n)| *n)
+            .collect()
     }
 }
 
@@ -141,7 +160,10 @@ impl GlideTo {
     pub(super) fn offset(self) -> Option<f64> {
         match self {
             GlideTo::Bottom => None,
-            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to) => Some(to),
+            GlideTo::Offset(to)
+            | GlideTo::OffsetDetached(to)
+            | GlideTo::ShrunkEnd(to)
+            | GlideTo::Snap(to) => Some(to),
         }
     }
 }
@@ -204,7 +226,12 @@ pub(super) enum XMotion {
     Momentum(f32),
     /// Gliding on a spring (`ScrollState::glide_spring`) at `v` points a second to `aim`
     /// (`Tx::scroll_to` / `Tx::scroll_to_with_hand`).
-    Glide { v: f32, aim: f64, direct: bool, snap: bool },
+    Glide {
+        v: f32,
+        aim: f64,
+        direct: bool,
+        snap: bool,
+    },
     /// Easing to where a notched mouse wheel sent it (`runtime/scroll/wheel.rs`).
     Wheel(scroll_wheel::WheelEase),
 }
@@ -224,18 +251,28 @@ impl AxisScroll {
     /// How far left the content draws, in points: `offset`, or less it in a right-to-left
     /// viewport.
     pub(in crate::runtime) fn shift(&self) -> f64 {
-        match self.flow { crate::el::Flow::Ltr => self.offset, crate::el::Flow::Rtl => -self.offset }
+        match self.flow {
+            crate::el::Flow::Ltr => self.offset,
+            crate::el::Flow::Rtl => -self.offset,
+        }
     }
 
     /// `delta` points of physical movement (positive moving content right) as a change of
     /// `offset`.
     pub(crate) fn toward(&self, delta: f64) -> f64 {
-        match self.flow { crate::el::Flow::Ltr => -delta, crate::el::Flow::Rtl => delta }
+        match self.flow {
+            crate::el::Flow::Ltr => -delta,
+            crate::el::Flow::Rtl => delta,
+        }
     }
 
     /// Current target offset: in-flight glide aim or wheel-ease target, else `offset`.
     pub(in crate::runtime) fn target(&self) -> f64 {
-        let hi = if self.max.is_finite() && self.max > 0.0 { self.max } else { 0.0 };
+        let hi = if self.max.is_finite() && self.max > 0.0 {
+            self.max
+        } else {
+            0.0
+        };
         match self.motion {
             XMotion::Glide { aim, .. } => aim.clamp(0.0, hi),
             XMotion::Wheel(curve) => curve.target().clamp(0.0, hi),
@@ -245,7 +282,10 @@ impl AxisScroll {
 
     /// Its momentum (points a second), 0 unless coasting.
     pub(super) fn coast(&self) -> f32 {
-        match self.motion { XMotion::Momentum(v) => v, _ => 0.0 }
+        match self.motion {
+            XMotion::Momentum(v) => v,
+            _ => 0.0,
+        }
     }
 
     /// A glide or a wheel's ease moves it on its own.
@@ -255,7 +295,11 @@ impl AxisScroll {
 
     /// Coasting at `v` from here; at 0 a coast stops, and a glide or a wheel's ease runs on.
     pub(super) fn set_coast(&mut self, v: f32) {
-        if v != 0.0 { self.motion = XMotion::Momentum(v); } else if matches!(self.motion, XMotion::Momentum(_)) { self.motion = XMotion::Rest; }
+        if v != 0.0 {
+            self.motion = XMotion::Momentum(v);
+        } else if matches!(self.motion, XMotion::Momentum(_)) {
+            self.motion = XMotion::Rest;
+        }
     }
 }
 
@@ -297,7 +341,10 @@ impl Stack {
     #[inline]
     pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {
         g.target > g.h + 1.0 / 128.0
-            || self.pending_heights.get(id).is_some_and(|&h| h > g.h + 1.0 / 128.0)
+            || self
+                .pending_heights
+                .get(id)
+                .is_some_and(|&h| h > g.h + 1.0 / 128.0)
     }
 }
 
@@ -319,7 +366,10 @@ impl WidthHold {
 
     /// The width changed at `now`.
     pub(super) fn rewrap(now: f64) -> WidthHold {
-        WidthHold::Rewrap { until: now + Self::HOLD, shrink_from: now + Self::SHRINK }
+        WidthHold::Rewrap {
+            until: now + Self::HOLD,
+            shrink_from: now + Self::SHRINK,
+        }
     }
 
     /// Whether a height set at `at` waits for the width to settle.
@@ -340,6 +390,18 @@ pub enum TitlebarAction {
     Drag,
     /// The titlebar double-click action (zoom, minimise or nothing, per system setting).
     DoubleClick,
+}
+
+/// First cross-boundary dependency that prevented a bounded remount, by category.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrossBoundaryCounts {
+    pub layout_read: u64,
+    pub scrollport_state: u64,
+    pub exterior_hazard: u64,
+    pub interior_hazard: u64,
+    pub ancestor_hazard: u64,
+    pub overlay_portal: u64,
+    pub shadow_check: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -395,6 +457,8 @@ pub struct FrameStats {
     /// Remounts blocked from `LayoutBoundary` due to layout reads, exterior anchors/`span_y_of`,
     /// nested scrolls, active selection/IME/focus relocation, or active motion crossing the boundary.
     pub remount_blocked_cross_boundary: u64,
+    /// Breakdown of `remount_blocked_cross_boundary`; each blocked commit counts once.
+    pub remount_cross_boundary_reasons: CrossBoundaryCounts,
     /// Remounts whose speculative subtree solve was rejected before publish (e.g. synchronous
     /// mid-pass font-epoch advance or boundary box drift) and fell back to a full-root solve.
     pub remount_blocked_post_check: u64,

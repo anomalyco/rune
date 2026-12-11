@@ -123,8 +123,16 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             b.text_spec(),
         ) {
             assert_eq!(
-                (a.text_epoch(), a.elided.is_some(), a.text_cut(&cand_core.tree.tables, scale)),
-                (b.text_epoch(), b.elided.is_some(), b.text_cut(&ref_core.tree.tables, scale)),
+                (
+                    a.text_epoch(),
+                    a.elided.is_some(),
+                    a.text_cut(&cand_core.tree.tables, scale)
+                ),
+                (
+                    b.text_epoch(),
+                    b.elided.is_some(),
+                    b.text_cut(&ref_core.tree.tables, scale)
+                ),
                 "{label}: text state mismatch at {i} ({p:?})"
             );
             let (va, vb) = (la.view(), lb.view());
@@ -366,6 +374,7 @@ struct WorkspaceApp {
 }
 
 fn workspace_view(s: &WorkspaceApp, _: &mut Cx<WorkspaceApp>) -> El {
+    let _ = crate::memo::layout_with("timeline-rows", |rect| (rect[2] / 8.0) as u32);
     s.views.set(s.views.get() + 1);
     let header = row()
         .key("header")

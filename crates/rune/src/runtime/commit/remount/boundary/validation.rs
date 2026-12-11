@@ -237,7 +237,9 @@ pub(super) fn validate_boundary_style_and_spine(
             || pn.has_portal_state()
             || node_has_boundary_hazard(pn)
         {
-            return Err(RemountBoundaryBlocker::CrossBoundary);
+            return Err(RemountBoundaryBlocker::CrossBoundary(
+                CrossBoundarySubreason::AncestorHazard,
+            ));
         }
         #[cfg(not(feature = "baseline-taffy"))]
         if !taffy.has_cached_layout(pn.taffy) {
@@ -382,7 +384,9 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
             || n.is_secure()
             || (i != new_list_idx && n.growth.is_some())
         {
-            return Err(RemountBoundaryBlocker::CrossBoundary);
+            return Err(RemountBoundaryBlocker::CrossBoundary(
+                CrossBoundarySubreason::InteriorHazard,
+            ));
         }
         if n.has_portal_state() {
             return Err(RemountBoundaryBlocker::InteriorHazard);
@@ -396,7 +400,9 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
                     return Err(RemountBoundaryBlocker::InteriorHazard);
                 }
                 if has_live_size(&r.live) {
-                    return Err(RemountBoundaryBlocker::CrossBoundary);
+                    return Err(RemountBoundaryBlocker::CrossBoundary(
+                        CrossBoundarySubreason::InteriorHazard,
+                    ));
                 }
             }
         }

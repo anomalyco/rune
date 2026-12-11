@@ -15,16 +15,15 @@
 //! quarter second unless `Runtime::check_live_only(false)` is set; release builds never check).
 //! [`ScrollBarStyle`] sets the thumb's colour and width, at rest and under the pointer.
 
-
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::panic::Location;
 use std::rc::Rc;
 
-use rune::{El, col, el};
 #[cfg(test)]
 use rune::{Color, ScrollPos};
+use rune::{El, col, el};
 
 use crate::Kit;
 
@@ -38,7 +37,6 @@ mod visibility;
 use bar::*;
 pub use style::ScrollBarStyle;
 use style::*;
-
 
 /// Opts any scroll viewport ([`El::scroll`], [`El::scroll_x`], [`El::scroll_xy`]) into
 /// `rune-kit` scroll bars in one call: `viewport.scroll_bar(&k)`, `viewport.scroll_bars_xy(&k)`
@@ -194,7 +192,9 @@ fn bars_for_hover(slot: &RefCell<BarMap>, scope: &str, area_seg: &str) -> [Optio
             if !in_scope {
                 continue;
             }
-            let better = |best: Option<(&str, &Rc<Bar>)>| best.is_none_or(|(bp, _)| (path.len(), path.as_str()) < (bp.len(), bp));
+            let better = |best: Option<(&str, &Rc<Bar>)>| {
+                best.is_none_or(|(bp, _)| (path.len(), path.as_str()) < (bp.len(), bp))
+            };
             if Rc::strong_count(bar) > 1 && better(mounted) {
                 mounted = Some((path.as_str(), bar));
             }
@@ -209,6 +209,18 @@ fn bars_for_hover(slot: &RefCell<BarMap>, scope: &str, area_seg: &str) -> [Optio
         cur = prefix.rsplit_once('/').map(|(parent, _)| parent);
     }
     [None, None]
+}
+
+impl ScrollBarStyle {
+    /// Wraps a viewport whose parent determines its width and height independently of its rows.
+    /// The positioned wrapper keeps the viewport's outer placement. Both the viewport and the
+    /// overlay track are pinned out of flow. Use [`ScrollBar::scroll_bar_styled`] for content-sized viewports.
+    #[track_caller]
+    pub fn fill_viewport(self, viewport: El) -> El {
+        let site = Location::caller();
+        let (_, key, outer, viewport) = viewport.wrap_scroll_area((site.file(), site.line(), site.column()));
+        attach(self, &key, outer, viewport.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    }
 }
 
 pub(crate) fn wrap(style: ScrollBarStyle, viewport: El, site: &'static Location<'static>) -> El {
@@ -253,9 +265,7 @@ fn attach_overlay_hit(
     if delay > 0.0 {
         let hover = place(el().key("press-hover").absolute(0.0, 0.0))
             .live_opacity(
-                bar.hover_hit
-                    .smooth_with(rune::Anim { delay, ..rune::Anim::INSTANT })
-                    .rest_with(rune::Anim::INSTANT),
+                bar.hover_hit.smooth_with(rune::Anim { delay, ..rune::Anim::INSTANT }).rest_with(rune::Anim::INSTANT),
             )
             .on_drag_any(move |d, tx| on_drag(d, tx));
         host.child(hover)
@@ -264,21 +274,35 @@ fn attach_overlay_hit(
     }
 }
 
-fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, overlay: bool, track_key: &'static str, target: String, jumps: bool) -> El {
+fn build_track(
+    bar: &Rc<Bar>,
+    style: ScrollBarStyle,
+    overlay: bool,
+    track_key: &'static str,
+    target: String,
+    jumps: bool,
+) -> El {
     let (drag, follows) = (bar.clone(), target.clone());
     let on_drag: Rc<dyn Fn(&mut rune::Drag, &mut rune::Tx)> = Rc::new(move |d: &mut rune::Drag, tx: &mut rune::Tx| {
         drag.note_now(tx.clock());
         drag.drag(&target, jumps, d, tx);
     });
     let slot = el().key("thumb-slot").absolute(0.0, 0.0).live_rect(bar.slot.smooth(style.track.tint)).child(
-        el().key("thumb").absolute(0.0, 0.0).live_rect(bar.thumb.smooth(style.track.tint))
-            .radius(style.thumb_radius()).live_fill(bar.fill.smooth(style.track.tint)),
+        el().key("thumb")
+            .absolute(0.0, 0.0)
+            .live_rect(bar.thumb.smooth(style.track.tint))
+            .radius(style.thumb_radius())
+            .live_fill(bar.fill.smooth(style.track.tint)),
     );
     // A wheel over the bar is the viewport's, the track standing beside it rather than in it, on
     // either axis: a sideways wheel over a table's bar scrolls the table, and a vertical wheel
     // over it chains on up from the table to the pane that holds it.
-    let mut track = el().key(track_key).absolute(0.0, 0.0).live_rect(&bar.track)
-        .live_opacity(bar.opacity.smooth_with(style.track.enter).rest_with(style.track.leave)).a11y_hidden()
+    let mut track = el()
+        .key(track_key)
+        .absolute(0.0, 0.0)
+        .live_rect(&bar.track)
+        .live_opacity(bar.opacity.smooth_with(style.track.enter).rest_with(style.track.leave))
+        .a11y_hidden()
         .wheel_scrolls(follows);
     if style.track_fill.is_some() || style.track_hover.is_some() {
         track = track.live_fill(bar.track_fill.smooth(style.track.tint));
@@ -313,7 +337,13 @@ fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, overlay: bool, track_key: &
     let gated_overlay = overlay && !style.track.gutter;
     if style.track.thumb_only {
         let slot = if gated_overlay {
-            attach_overlay_hit(slot, bar, |e| e.live_rect(bar.slot_hit.smooth(style.track.tint)), style.reveal_hit_delay(), on_drag)
+            attach_overlay_hit(
+                slot,
+                bar,
+                |e| e.live_rect(bar.slot_hit.smooth(style.track.tint)),
+                style.reveal_hit_delay(),
+                on_drag,
+            )
         } else {
             slot.on_drag_any(move |d, tx| on_drag(d, tx))
         };
@@ -414,8 +444,6 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
 mod motion_tests;
@@ -426,8 +454,67 @@ mod pose_chrome_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]
+mod tests;
+#[cfg(test)]
 mod visibility_tests;
 #[cfg(test)]
 mod windows_tests;
 #[cfg(test)]
 mod xy_tests;
+
+#[cfg(test)]
+#[test]
+fn filled_timeline_remount_matches_root_solved_scroll_bar() {
+    fn view(reference: &bool, cx: &mut rune::Cx<bool>) -> El {
+        let _ = rune::memo::layout_with("timeline", |rect| (rect[2] / 8.0) as u32);
+        if *reference {
+            // A whole-rect subscription always requires the normal root solve.
+            let _ = cx.layout("timeline");
+        }
+        let list = col().key("timeline").w_full().growth(rune::GrowthSpec::default()).virtual_rows(
+            300,
+            28.0,
+            |_: &bool, i| format!("row-{i}").into(),
+            |_: &bool, _| el().w_full().h(28.0),
+        );
+        let vp = col()
+            .key("scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(list);
+        let style = ScrollBarStyle::native(Color::BLACK, Color::WHITE).inside();
+        let wrapped = if *reference { vp.scroll_bar_styled(style) } else { style.fill_viewport(vp) };
+        col().size(400.0, 300.0).child(el().key("header").h(36.0)).child(wrapped)
+    }
+
+    let make = |reference| rune::Runtime::new(reference, view, (400.0, 300.0), rune::Env::new(true, 1.25));
+    let geometry = |rt: &rune::Runtime<bool>| {
+        rt.elements()
+            .into_iter()
+            .map(|e| (e.path, e.rect.map(f32::to_bits), e.target.map(f32::to_bits), e.visible.map(f32::to_bits)))
+            .collect::<Vec<_>>()
+    };
+    let (mut candidate, mut reference) = (make(false), make(true));
+    let dt = 1.0 / 120.0;
+    candidate.frame(0.0);
+    reference.frame(0.0);
+    while candidate.frame(dt) | reference.frame(dt) {}
+    assert_eq!(geometry(&candidate), geometry(&reference));
+    for _ in 0..16 {
+        for rt in [&mut candidate, &mut reference] {
+            rt.wheel(190.0, 150.0, -110.0);
+            rt.frame(dt);
+        }
+        assert_eq!(geometry(&candidate), geometry(&reference));
+    }
+    assert!(reference.stats.remounts > 0);
+    assert_eq!(reference.stats.bounded_remounts, 0);
+    // The baseline layout engine has no subtree solver and rejects both before inspecting reads.
+    if reference.stats.remount_cross_boundary_reasons.layout_read > 0 {
+        assert!(candidate.stats.bounded_remounts > 0, "{:?}", candidate.stats);
+    } else {
+        assert!(reference.stats.remount_blocked_sizing_or_epoch > 0);
+    }
+}
