@@ -241,6 +241,83 @@ impl Renderer {
         }
     }
 
+    /// Whether growing glyph atlas `page` can preserve `old`'s already-uploaded texels via a
+    /// single GPU-to-GPU `copy_texture_rows` instead of resending every sparse mask or refilling
+    /// every settled Windfoil glyph. Requires this renderer's recorded `(epoch, rev)` to match the
+    /// page's pre-upload `(epoch, drained_rev)` unconditionally so a second renderer never copies
+    /// blank rows for masks drained by another renderer.
+    pub(crate) fn can_copy_grown_atlas_page(
+        &self,
+        atlas: &Atlas,
+        page: usize,
+        old: &wgpu::Texture,
+        staging_lost: bool,
+    ) -> bool {
+        let epoch = atlas.page_epoch(page);
+        let drained = atlas.page_drained_rev(page);
+        !staging_lost
+            && old.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            && self.uploads.external_atlas_rows(page) == 0
+            && atlas.page_data(page).is_none_or(<[u8]>::is_empty)
+            && !atlas.page_needs_full_resend(page)
+            && epoch != 0
+            && self.uploads.atlas_page_state(page) == (epoch, drained)
+    }
+
+    /// Snapshots each glyph atlas page's pre-upload `(epoch, drained_rev, full_resend)` before
+    /// growth, upload, and fill draining so multi-renderer sync advances `atlas_page_epochs` only
+    /// when this renderer actually received every revision up to `page_content_rev`.
+    pub(crate) fn snapshot_atlas_page_states(atlas: &Atlas) -> [(u64, u64, bool); 8] {
+        let mut pre = [(0u64, 0u64, false); 8];
+        for (page, slot) in pre.iter_mut().enumerate().take(atlas.page_count()) {
+            *slot = (
+                atlas.page_epoch(page),
+                atlas.page_drained_rev(page),
+                atlas.page_needs_full_resend(page),
+            );
+        }
+        pre
+    }
+
+    /// Advances this renderer's recorded `(epoch, rev)` per glyph atlas page once pending sparse
+    /// uploads and GPU fills have completed. Leaves a page unsynced if another renderer drained
+    /// prior revisions that this renderer never uploaded or full-resent.
+    pub(crate) fn sync_atlas_page_epochs(
+        &mut self,
+        atlas: &Atlas,
+        pre_pages: &[(u64, u64, bool); 8],
+    ) {
+        let total = 1 + self.atlas_pages.len();
+        self.uploads.atlas_page_epochs.resize(total, (0, 0));
+        for page in 0..total {
+            if atlas.page_rows(page) == 0 {
+                self.uploads.atlas_page_epochs[page] = (0, 0);
+                continue;
+            }
+            let epoch = atlas.page_epoch(page);
+            if atlas.page_needs_upload(page) || atlas.page_has_pending_fills(page) {
+                if self.uploads.atlas_page_epochs[page].0 != epoch {
+                    self.uploads.atlas_page_epochs[page] = (0, 0);
+                }
+                continue;
+            }
+            let rev = atlas.page_content_rev(page);
+            let prev = self.uploads.atlas_page_epochs[page];
+            let (pre_epoch, pre_drained, did_full_resend) =
+                pre_pages.get(page).copied().unwrap_or((0, u64::MAX, false));
+            let synced = epoch != 0
+                && epoch == pre_epoch
+                && (prev == (epoch, pre_drained)
+                    || pre_drained == 0
+                    || (did_full_resend && !atlas.has_gpu_masks_on_page(page)));
+            if synced {
+                self.uploads.atlas_page_epochs[page] = (epoch, rev);
+            } else if prev.0 != epoch {
+                self.uploads.atlas_page_epochs[page] = (0, 0);
+            }
+        }
+    }
+
     /// Non-Apple 4× hysteresis shrink of oversized glyph atlas GPU pages during `trim_unused` /
     /// `give_back`: copies live rows `0..used_rows` GPU-to-GPU via `COPY_SRC` into a smaller
     /// power-of-two page (`ATLAS_START_ROWS..=ATLAS_SIZE`), rebinds, and submits the copy so the

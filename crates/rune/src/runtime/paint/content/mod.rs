@@ -27,6 +27,10 @@ pub(in crate::runtime) struct LeafBox {
     /// Direct clockwise rotation `(angle, pivot)` in device px for a pure shape leaf that bypassed
     /// `open_turned_layer`.
     pub direct_turn: Option<(f32, [f32; 2])>,
+    /// True when this leaf sits inside a non-axis-aligned turned/affine/perspective layer
+    /// (`El::rotate`, `El::rotate_y`, `El::skew_xy`, `El::transform_matrix`, excluding upright GPU
+    /// presence-scale layers whose `axis_aligned_scale` is `true`).
+    pub rotated: bool,
     /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
     pub rigid: [f32; 2],
     /// Effective rigid shift (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.

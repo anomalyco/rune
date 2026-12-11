@@ -144,12 +144,13 @@ impl TextSystem {
         // Synthetic bold grows the outline by half Skia's stroke on every side (`synthetic_bold`).
         let bold = if face.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
         let radius = self.apple.radius(ink, ppem) * weight + bold;
+        let cg_hint = self.smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
+        if face.skew != 0 || tt_hinted || !cg_hint {
+            return (radius as f32, 0, None);
+        }
         let font = &face.font;
         let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, 0, None) };
-        let cg_hint = self.smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
-        let hint = if face.skew != 0 || tt_hinted || !cg_hint { None } else {
-            self.apple.hint(&font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius)
-        };
+        let hint = self.apple.hint(&font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius);
         let values = hint.map(|t| t.values);
         (radius as f32, values.map_or(0, |v| self.atlas.outlines.hint(v)), values)
     }
