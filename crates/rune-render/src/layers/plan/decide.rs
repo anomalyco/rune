@@ -312,18 +312,33 @@ impl Planner {
                     t.bytes
                 }
             };
-            let fits_cache_budget = |t: &super::Held| {
-                !is_cached || t.size == bucket || kept_bytes_of(t) <= max_target_bytes
-            };
+            let fits_cache_budget =
+                |t: &super::Held| !is_cached || kept_bytes_of(t) <= max_target_bytes;
             let spare_fits =
                 |t: &super::Held| size_fits(t.size, width, height, bucket) && fits_cache_budget(t);
+            // An exact-bucket blurred/shaded target cannot be shrunk by `Move::Create` (which
+            // allocates the same `bucket` and attaches the same scratch), so accept it as a
+            // fallback; when another active cache is already committed (`active_caches > 1`),
+            // decline cache retention on this layer so `active` never exceeds `budget`.
+            let exact_bucket_fallback = |t: &super::Held| {
+                is_cached && t.size == bucket && kept_bytes_of(t) > max_target_bytes
+            };
             let mut spare_missed = false;
             while let Some(source) = self.slots[index] {
                 let held = pools.held(source);
-                if size_fits(held.size, width, height, bucket) && fits_cache_budget(&held) {
+                if size_fits(held.size, width, height, bucket)
+                    && (fits_cache_budget(&held) || exact_bucket_fallback(&held))
+                {
                     if is_cached {
                         let extra = kept_bytes_of(&held).saturating_sub(reserved_cache_bytes);
-                        if extra > 0 {
+                        if extra > budget.saturating_sub(active) && active_caches > 1 {
+                            if let Disposition::Render { cache, .. } = &mut self.dispositions[index]
+                            {
+                                *cache = None;
+                            }
+                            active -= reserved_cache_bytes;
+                            active_caches -= 1;
+                        } else if extra > 0 {
                             active += extra;
                             self.trim(active, active_caches, budget, max_caches, pools);
                         }
@@ -347,7 +362,11 @@ impl Planner {
                     // end of Pass 3 so later layers can still claim their spares first.
                     let spare_cap = spare_bytes_for_bpp(bpp);
                     if held.bytes <= spare_cap {
-                        if let Some(at) = self.parked.position(pools, spare_fits) {
+                        let at = self
+                            .parked
+                            .position(pools, spare_fits)
+                            .or_else(|| self.parked.position(pools, exact_bucket_fallback));
+                        if let Some(at) = at {
                             self.slots[index] = None;
                             self.moves.push(Move::Park(index));
                             self.parked.push(source);
@@ -361,7 +380,15 @@ impl Planner {
                                 let cheld = pools.held(claimed);
                                 let extra =
                                     kept_bytes_of(&cheld).saturating_sub(reserved_cache_bytes);
-                                if extra > 0 {
+                                if extra > budget.saturating_sub(active) && active_caches > 1 {
+                                    if let Disposition::Render { cache, .. } =
+                                        &mut self.dispositions[index]
+                                    {
+                                        *cache = None;
+                                    }
+                                    active -= reserved_cache_bytes;
+                                    active_caches -= 1;
+                                } else if extra > 0 {
                                     active += extra;
                                     self.trim(active, active_caches, budget, max_caches, pools);
                                 }
@@ -384,7 +411,11 @@ impl Planner {
             }
             if self.slots[index].is_none() {
                 let spare = (!spare_missed)
-                    .then(|| self.parked.position(pools, spare_fits))
+                    .then(|| {
+                        self.parked
+                            .position(pools, spare_fits)
+                            .or_else(|| self.parked.position(pools, exact_bucket_fallback))
+                    })
                     .flatten();
                 match spare {
                     Some(at) => {
@@ -397,7 +428,15 @@ impl Planner {
                         if is_cached {
                             let cheld = pools.held(claimed);
                             let extra = kept_bytes_of(&cheld).saturating_sub(reserved_cache_bytes);
-                            if extra > 0 {
+                            if extra > budget.saturating_sub(active) && active_caches > 1 {
+                                if let Disposition::Render { cache, .. } =
+                                    &mut self.dispositions[index]
+                                {
+                                    *cache = None;
+                                }
+                                active -= reserved_cache_bytes;
+                                active_caches -= 1;
+                            } else if extra > 0 {
                                 active += extra;
                                 self.trim(active, active_caches, budget, max_caches, pools);
                             }
@@ -820,6 +859,53 @@ mod tests {
                 from: Kept::Spare(0),
             }) && planner.moves.contains(&Move::Drop(Kept::Retained(0))),
             "exact-bucket 64x64 blurred spare must charge 32 KiB scratch and trim retained: {:?}",
+            planner.moves,
+        );
+
+        // 5. Active 32 KiB cache (layer 0) + exact-bucket 64x64 HDR blurred target (layer 1,
+        //    64 KiB with blur scratch) under a 64 KiB budget: layer 1 reuses the exact-bucket
+        //    spare without recreating, and declines cache retention (`cache: None`) so active
+        //    caches stay at 32 KiB <= 64 KiB instead of committing 96 KiB > 64 KiB.
+        let two_slots = [None, None];
+        let pools_active = Pools {
+            slots: &two_slots,
+            retained: &retained,
+            spare: &exact_blurred_spare,
+            bpp: 8,
+        };
+        let two_cached = [
+            layer_with(64.0, 64.0, 1.0, 0.0, Some((8, 1))),
+            layer_with(64.0, 64.0, 1.0, 2.0, Some((9, 1))),
+        ];
+        planner.decide(&two_cached, &pools_active, 64 * 1024, true, 4096, 16384);
+        assert!(
+            matches!(
+                planner.dispositions[0],
+                Disposition::Cached {
+                    cache: Some((8, 1)),
+                    ..
+                }
+            ),
+            "active layer 0 cache stays retained: {:?}",
+            planner.dispositions,
+        );
+        assert!(
+            matches!(
+                planner.dispositions[1],
+                Disposition::Render { cache: None, .. }
+            ),
+            "layer 1 must decline cache retention rather than exceed 64 KiB active budget: {:?}",
+            planner.dispositions,
+        );
+        assert!(
+            planner.moves.contains(&Move::Set {
+                slot: 1,
+                from: Kept::Spare(0),
+            }) && !planner
+                .moves
+                .iter()
+                .any(|m| matches!(m, Move::Create { .. })),
+            "layer 1 reuses exact-bucket blurred spare without recreating: {:?}",
             planner.moves,
         );
     }
