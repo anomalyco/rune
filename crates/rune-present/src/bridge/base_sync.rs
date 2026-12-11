@@ -111,6 +111,11 @@ impl PresentBridge {
         };
         for c in &mut self.contents {
             shift_usize(&mut c.z_slot);
+            if let Some(sc) = c.scroll_chrome.as_mut()
+                && let Some(slot) = sc.base_thumb_slot.as_mut()
+            {
+                shift_u32(slot);
+            }
         }
         for (z_slot, _, _, _) in &mut self.spliced_captures {
             shift_usize(z_slot);
@@ -127,6 +132,7 @@ impl PresentBridge {
         for off in &mut self.base_mask_offsets {
             shift_u32(off);
         }
+        self.reset_pose_to_full_quiet();
         self.update_gauge();
     }
 
