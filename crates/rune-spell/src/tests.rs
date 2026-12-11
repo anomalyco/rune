@@ -301,3 +301,396 @@ fn non_checkable_inputs_short_circuit_without_worker_or_com_init() {
         );
     }
 }
+
+#[test]
+fn suggestion_wire_codec_round_trips_and_clamps() {
+    let mut buf = Vec::new();
+
+    // Empty suggestion list encodes to 0 bytes and decodes back to empty.
+    wire::encode_suggestions::<&str>(&[], &mut buf).expect("encode empty");
+    assert!(buf.is_empty());
+    assert_eq!(wire::decode_suggestions(&buf), Ok(Vec::new()));
+
+    // Mixed ASCII, apostrophe, accented Latin, and RTL UTF-8 round-trip losslessly.
+    let items = ["hello", "don't", "don\u{2019}t", "café", "مرحبا"];
+    wire::encode_suggestions(&items, &mut buf).expect("encode unicode suggestions");
+    assert_eq!(
+        wire::decode_suggestions(&buf),
+        Ok(items.iter().map(|s| (*s).to_owned()).collect())
+    );
+
+    // Clamped encoder caps count, skips oversized entries, and preserves valid neighbors.
+    let long = "x".repeat(wire::MAX_SUGGESTION_BYTES + 1);
+    let mixed = ["first", long.as_str(), "second", "third"];
+    let len = wire::encode_suggestions_clamped(&mixed, 2, &mut buf);
+    assert_eq!(len, buf.len());
+    assert_eq!(
+        wire::decode_suggestions(&buf),
+        Ok(vec!["first".to_owned(), "second".to_owned()])
+    );
+
+    // Zero limit or all-oversized entries yield 0 bytes cleanly.
+    assert_eq!(wire::encode_suggestions_clamped(&items, 0, &mut buf), 0);
+    assert!(buf.is_empty());
+    assert_eq!(
+        wire::encode_suggestions_clamped(&[long.as_str()], 5, &mut buf),
+        0
+    );
+    assert!(buf.is_empty());
+
+    // Clamped encoder never exceeds MAX_SUGGESTIONS even if caller asks for more.
+    let many: Vec<String> = (0..wire::MAX_SUGGESTIONS + 10)
+        .map(|i| format!("w{i}"))
+        .collect();
+    let clamped_len = wire::encode_suggestions_clamped(&many, usize::MAX, &mut buf);
+    assert_eq!(clamped_len, buf.len());
+    let decoded = wire::decode_suggestions(&buf).expect("decode clamped");
+    assert_eq!(decoded.len(), wire::MAX_SUGGESTIONS);
+    assert_eq!(decoded[0], "w0");
+    assert_eq!(
+        decoded[wire::MAX_SUGGESTIONS - 1],
+        format!("w{}", wire::MAX_SUGGESTIONS - 1)
+    );
+}
+
+#[test]
+fn suggestion_wire_codec_rejects_malformed_truncated_and_oversized_payloads() {
+    let mut buf = Vec::new();
+
+    // Strict encoder rejects excessive count and overlong individual suggestion.
+    let too_many = vec!["ok"; wire::MAX_SUGGESTIONS + 1];
+    assert_eq!(
+        wire::encode_suggestions(&too_many, &mut buf),
+        Err(wire::WireError::TooManySuggestions)
+    );
+    let too_long = "a".repeat(wire::MAX_SUGGESTION_BYTES + 1);
+    assert_eq!(
+        wire::encode_suggestions(&[too_long.as_str()], &mut buf),
+        Err(wire::WireError::SuggestionTooLong)
+    );
+
+    // Truncated 4-byte count header.
+    for n in 1..4 {
+        assert_eq!(
+            wire::decode_suggestions(&vec![0u8; n]),
+            Err(wire::WireError::Truncated)
+        );
+    }
+
+    // Oversized total payload rejected before parsing.
+    assert_eq!(
+        wire::decode_suggestions(&vec![0u8; wire::MAX_WIRE_BYTES + 1]),
+        Err(wire::WireError::Oversized)
+    );
+
+    // Declared count above MAX_SUGGESTIONS.
+    let bad_count = ((wire::MAX_SUGGESTIONS as u32) + 1).to_le_bytes();
+    assert_eq!(
+        wire::decode_suggestions(&bad_count),
+        Err(wire::WireError::TooManySuggestions)
+    );
+
+    // Count = 1, truncated length prefix.
+    let mut trunc_len = 1u32.to_le_bytes().to_vec();
+    trunc_len.extend_from_slice(&[0u8, 0u8]);
+    assert_eq!(
+        wire::decode_suggestions(&trunc_len),
+        Err(wire::WireError::Truncated)
+    );
+
+    // Count = 1, declared entry length above MAX_SUGGESTION_BYTES.
+    let mut bad_entry_len = 1u32.to_le_bytes().to_vec();
+    bad_entry_len.extend_from_slice(&((wire::MAX_SUGGESTION_BYTES as u32) + 1).to_le_bytes());
+    assert_eq!(
+        wire::decode_suggestions(&bad_entry_len),
+        Err(wire::WireError::SuggestionTooLong)
+    );
+
+    // Count = 1, declared entry length 5, only 3 bytes present.
+    let mut trunc_body = 1u32.to_le_bytes().to_vec();
+    trunc_body.extend_from_slice(&5u32.to_le_bytes());
+    trunc_body.extend_from_slice(b"abc");
+    assert_eq!(
+        wire::decode_suggestions(&trunc_body),
+        Err(wire::WireError::Truncated)
+    );
+
+    // Count = 1, invalid UTF-8 payload.
+    let mut bad_utf8 = 1u32.to_le_bytes().to_vec();
+    bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+    assert_eq!(
+        wire::decode_suggestions(&bad_utf8),
+        Err(wire::WireError::InvalidUtf8)
+    );
+
+    // Valid payload followed by trailing garbage byte.
+    wire::encode_suggestions(&["hello"], &mut buf).expect("encode valid");
+    buf.push(0x00);
+    assert_eq!(
+        wire::decode_suggestions(&buf),
+        Err(wire::WireError::TrailingBytes)
+    );
+}
+
+#[test]
+fn web_module_machine_transitions_and_binary_validation() {
+    use web::{
+        ALL_EXPORTS_MASK, DEFAULT_WEB_SPELL_URL, MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect,
+        ModuleEvent, ModuleMachine, ModuleState, WASM_MAGIC, is_supported_import,
+        is_valid_wasm_header, required_export_bit,
+    };
+
+    // Binary header & size bounds (8 B ..= 4 MiB).
+    assert_eq!(MAX_WASM_BYTES, 4 * 1024 * 1024);
+    assert!(is_valid_wasm_header(&WASM_MAGIC, MIN_WASM_BYTES));
+    assert!(is_valid_wasm_header(&WASM_MAGIC, MAX_WASM_BYTES));
+    assert!(!is_valid_wasm_header(&WASM_MAGIC, MIN_WASM_BYTES - 1));
+    assert!(!is_valid_wasm_header(&WASM_MAGIC, MAX_WASM_BYTES + 1));
+    assert!(!is_valid_wasm_header(b"<!do", 1024));
+    assert!(!is_valid_wasm_header(b"\0as", 1024));
+
+    // Exact exports bitmask and zero host imports.
+    let required = [
+        ("alloc", "function"),
+        ("dealloc", "function"),
+        ("out_ptr", "function"),
+        ("load_dict", "function"),
+        ("free_dict", "function"),
+        ("check_word", "function"),
+        ("suggest", "function"),
+        ("add_word", "function"),
+        ("memory", "memory"),
+    ];
+    let mut mask = 0u32;
+    for (name, kind) in required {
+        let bit = required_export_bit(name, kind);
+        assert_ne!(bit, 0, "expected export bit for ({name}, {kind})");
+        assert_eq!(mask & bit, 0, "export bits must be distinct");
+        mask |= bit;
+        // Wrong export kind must not match.
+        let wrong_kind = if kind == "memory" {
+            "function"
+        } else {
+            "memory"
+        };
+        assert_eq!(required_export_bit(name, wrong_kind), 0);
+    }
+    assert_eq!(mask, ALL_EXPORTS_MASK);
+    assert_eq!(required_export_bit("unknown", "function"), 0);
+    assert!(!is_supported_import("env", "anything", "function"));
+    assert!(!is_supported_import("wbg", "__wbg_foo", "function"));
+
+    // Explicit ModuleMachine lifecycle transitions.
+    let mut m: ModuleMachine<&'static str> = ModuleMachine::default();
+    assert_eq!(m.state(), &ModuleState::Unloaded);
+    assert_eq!(m.url(), DEFAULT_WEB_SPELL_URL);
+    assert!(m.ready_module().is_none());
+    assert!(!m.is_failed());
+
+    // Blank / unchanged SetUrl while Unloaded is a no-op; valid SetUrl updates URL silently.
+    assert_eq!(m.step(ModuleEvent::SetUrl("   ".to_owned())), None);
+    assert_eq!(m.step(ModuleEvent::SetUrl("spell.wasm".to_owned())), None);
+    assert_eq!(
+        m.step(ModuleEvent::SetUrl(" /assets/spell.wasm ".to_owned())),
+        None
+    );
+    assert_eq!(m.url(), "/assets/spell.wasm");
+
+    // Request starts fetch attempt 1; duplicate Request is idempotent.
+    assert_eq!(
+        m.step(ModuleEvent::Request),
+        Some(ModuleEffect::StartFetch {
+            attempt: 1,
+            url: "/assets/spell.wasm".to_owned(),
+        })
+    );
+    assert_eq!(m.step(ModuleEvent::Request), None);
+
+    // Changing URL mid-flight supersedes attempt 1 immediately with attempt 2.
+    assert_eq!(
+        m.step(ModuleEvent::SetUrl("/v2/spell.wasm".to_owned())),
+        Some(ModuleEffect::StartFetch {
+            attempt: 2,
+            url: "/v2/spell.wasm".to_owned(),
+        })
+    );
+    // Stale attempt 1 completions (success or failure) are ignored.
+    assert_eq!(
+        m.step(ModuleEvent::Loaded {
+            attempt: 1,
+            module: "stale",
+        }),
+        None
+    );
+    assert_eq!(m.step(ModuleEvent::LoadFailed { attempt: 1 }), None);
+    assert_eq!(m.state(), &ModuleState::Loading { attempt: 2 });
+
+    // Matching attempt 2 Loaded transitions to Ready and notifies ModuleReady.
+    assert_eq!(
+        m.step(ModuleEvent::Loaded {
+            attempt: 2,
+            module: "mod-v2",
+        }),
+        Some(ModuleEffect::ModuleReady)
+    );
+    assert_eq!(m.ready_module(), Some(&"mod-v2"));
+    assert_eq!(m.step(ModuleEvent::Request), None);
+
+    // Changing URL once Ready resets to Unloaded and emits ResetForNewUrl.
+    assert_eq!(
+        m.step(ModuleEvent::SetUrl("/v3/spell.wasm".to_owned())),
+        Some(ModuleEffect::ResetForNewUrl)
+    );
+    assert_eq!(m.state(), &ModuleState::Unloaded);
+
+    // Request -> LoadFailed transitions to Failed and emits ModuleFailed.
+    assert_eq!(
+        m.step(ModuleEvent::Request),
+        Some(ModuleEffect::StartFetch {
+            attempt: 3,
+            url: "/v3/spell.wasm".to_owned(),
+        })
+    );
+    assert_eq!(
+        m.step(ModuleEvent::LoadFailed { attempt: 3 }),
+        Some(ModuleEffect::ModuleFailed)
+    );
+    assert!(m.is_failed());
+    assert_eq!(m.step(ModuleEvent::Request), None);
+
+    // Changing URL after failure resets to Unloaded so subsequent checks retry.
+    assert_eq!(
+        m.step(ModuleEvent::SetUrl("/v4/spell.wasm".to_owned())),
+        Some(ModuleEffect::ResetForNewUrl)
+    );
+    assert!(!m.is_failed());
+    assert_eq!(m.state(), &ModuleState::Unloaded);
+
+    // Public native no-op hook accepts &str and String cleanly.
+    set_web_spell_url("/custom/spell.wasm");
+    set_web_spell_url(String::from("/custom/spell2.wasm"));
+}
+
+#[test]
+fn web_dict_store_parks_for_module_fails_cleanly_and_handles_trap_and_reset() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use rune_core::live::Wake;
+
+    let make_wake = || -> (Arc<Wake>, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        let wake = Wake::new(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+        (wake, count)
+    };
+    let notify = |waiters: Vec<std::sync::Weak<Wake>>| {
+        for w in waiters.iter().filter_map(std::sync::Weak::upgrade) {
+            w.notify();
+        }
+    };
+
+    // Case 1: Dict finishes fetching BEFORE spell.wasm -> parked in PendingModule preserving waiters.
+    let mut store = web::DictStore::<(u64, i32)>::default();
+    let (w1, c1) = make_wake();
+    let (w2, c2) = make_wake();
+    assert!(!store.is_in_flight("en-US"));
+    assert_eq!(
+        store.prepare(&s(&["en-US"]), Some(&w1)),
+        (false, s(&["en-US"]))
+    );
+    assert!(store.is_in_flight("en-US"));
+    assert!(store.park_for_module(
+        "en-US",
+        web::PendingDict {
+            aff: "SET UTF-8\n".to_owned(),
+            dic: "1\nhello\n".to_owned(),
+        }
+    ));
+    assert!(store.is_in_flight("en-US"));
+    // While parked, prepare reports not-ready, starts no duplicate fetch, and registers new waiters.
+    assert_eq!(
+        store.prepare(&s(&["en-US"]), Some(&w2)),
+        (false, Vec::<String>::new())
+    );
+    assert!(store.active_ready(&s(&["en-US"])).is_empty());
+
+    // When spell.wasm becomes ready, take_pending_for_module hands back the payload while
+    // keeping both w1 and w2 attached so finish() wakes both.
+    let pending = store.take_pending_for_module();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, "en-US");
+    assert_eq!(pending[0].1.dic, "1\nhello\n");
+    notify(store.finish("en-US", Some((1, 0))));
+    assert!(!store.is_in_flight("en-US"));
+    assert_eq!(c1.load(Ordering::Relaxed), 1);
+    assert_eq!(c2.load(Ordering::Relaxed), 1);
+    assert_eq!(store.active_ready(&s(&["en-US"])), vec![&(1, 0)]);
+
+    // Case 2: fail_matching invalidates only handles from the trapped instance generation.
+    assert_eq!(store.prepare(&s(&["de-DE"]), None), (false, s(&["de-DE"])));
+    store.finish("de-DE", Some((2, 0)));
+    store.fail_matching(|&(gen_id, _)| gen_id == 1);
+    assert!(store.active_ready(&s(&["en-US"])).is_empty());
+    assert_eq!(store.active_ready(&s(&["de-DE"])), vec![&(2, 0)]);
+
+    // Case 3: spell.wasm fails while one dict is PendingModule and another is Loading.
+    let (w_es, c_es) = make_wake();
+    let (w_fr, c_fr) = make_wake();
+    assert_eq!(
+        store.prepare(&s(&["es-ES", "fr-FR"]), Some(&w_es)),
+        (false, s(&["es-ES", "fr-FR"]))
+    );
+    assert_eq!(
+        store.prepare(&s(&["fr-FR"]), Some(&w_fr)),
+        (false, Vec::<String>::new())
+    );
+    assert!(store.park_for_module(
+        "es-ES",
+        web::PendingDict {
+            aff: "SET UTF-8\n".to_owned(),
+            dic: "1\nhola\n".to_owned(),
+        }
+    ));
+    let failed_waiters = store.fail_all_pending();
+    assert_eq!(
+        failed_waiters.len(),
+        2,
+        "w_es and w_fr should be deduplicated across slots"
+    );
+    notify(failed_waiters);
+    assert_eq!(c_es.load(Ordering::Relaxed), 1);
+    assert_eq!(c_fr.load(Ordering::Relaxed), 1);
+    // Stale completion on already-Failed slot does not overwrite or re-wake.
+    assert!(store.finish("fr-FR", Some((2, 1))).is_empty());
+    assert!(store.active_ready(&s(&["fr-FR"])).is_empty());
+
+    // Case 4: reset clears all slots and wakes any in-flight waiters.
+    let (w_it, c_it) = make_wake();
+    assert_eq!(
+        store.prepare(&s(&["it-IT"]), Some(&w_it)),
+        (false, s(&["it-IT"]))
+    );
+    notify(store.reset());
+    assert_eq!(c_it.load(Ordering::Relaxed), 1);
+    assert!(store.active_ready(&s(&["de-DE"])).is_empty());
+    assert_eq!(store.prepare(&s(&["de-DE"]), None), (false, s(&["de-DE"])));
+}
+
+#[test]
+fn hunspell_misspelled_with_matches_direct_spellbook_parity() {
+    let aff = b"SET UTF-8\nTRY esianrtolcdugmphbyfvkwz'\nSFX S Y 1\nSFX S 0 s .\n";
+    let dic = b"5\nhello\nworld\ncat/S\ndon't\nspelling\n";
+    let dict = hunspell::parse(aff, dic).expect("parse test dict");
+    let text = "Hello world, don't miss cats or teh wrld! HTTP camelCase a/b foo_bar a::b 1234";
+    let direct = hunspell::misspelled(&[&dict], text);
+    let via_predicate = hunspell::misspelled_with(text, |word| dict.check(word));
+    assert_eq!(via_predicate, direct);
+    let bad: Vec<&str> = via_predicate.iter().map(|&(a, b)| &text[a..b]).collect();
+    assert_eq!(bad, vec!["miss", "or", "teh", "wrld"]);
+}

@@ -1,8 +1,8 @@
 //! The platform's spell checker for text fields that ask for it (`El::spellcheck`): Windows'
 //! spell checking API (`ISpellChecker`), AppKit's `NSSpellChecker` on macOS, Android's
 //! `SpellCheckerSession` (`android.rs`), installed system Hunspell dictionaries on Linux
-//! (`linux.rs`, default-on `hunspell` feature), and Hunspell dictionaries a page fetches in a
-//! browser (`web.rs`, `hunspell` feature), none elsewhere.
+//! (`linux.rs`, default-on `hunspell` feature), and lazily fetched `spell.wasm` + Hunspell
+//! dictionaries in a browser (`web.rs` / `wasm_host.rs`, `hunspell` feature), none elsewhere.
 //! A field's misspelled words get a red marker under them and their suggestions in its menu.
 //!
 //! Where the platform checks one language at a time (Windows, Linux, web), an app picks the
@@ -64,8 +64,12 @@ mod platform {
     pub(super) fn name_in(_: &str, _: &str) -> Option<String> { None }
     pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+mod wasm_host;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
 mod web;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+mod wire;
 #[cfg(target_os = "android")]
 use android as platform;
 #[cfg(all(target_os = "linux", feature = "hunspell"))]
@@ -121,13 +125,33 @@ pub fn set_web_dictionaries(tags: &[&str]) {
     #[cfg(feature = "hunspell")]
     {
         platform::set_tags(tags.iter().map(|t| (*t).to_owned()).collect());
-        GENERATION.fetch_add(1, Ordering::Relaxed);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
     }
     #[cfg(not(feature = "hunspell"))]
     {
         let _ = tags;
     }
 }
+
+/// Configures the URL from which browser `wasm32-unknown-unknown` builds fetch `spell.wasm`
+/// (defaults to `"spell.wasm"`). No-op on native and non-browser targets or when the `hunspell`
+/// feature is disabled.
+///
+/// Empty, whitespace-only, or unchanged URLs are ignored. Changing the URL while a previous load
+/// is in flight supersedes the old attempt immediately; changing the URL after failure or once
+/// already ready resets the module and web dictionary state so the next spellcheck fetches cleanly
+/// from the new URL.
+pub fn set_web_spell_url(url: impl AsRef<str>) {
+    set_web_spell_url_inner(url.as_ref());
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+fn set_web_spell_url_inner(url: &str) {
+    platform::set_spell_url(url);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+fn set_web_spell_url_inner(_url: &str) {}
 
 /// Check with these dictionaries. None, or none the platform has, follows the system languages.
 pub fn set_languages(tags: &[String]) {

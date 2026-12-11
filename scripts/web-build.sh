@@ -780,6 +780,143 @@ sys.stdout.write(next(iter(dirs)))
     fi
 }
 
+# `rune-spell` executes Hunspell (`spellbook`) dictionary checks and suggestions inside a
+# lazily-fetched `spell.wasm` module on `wasm32-unknown-unknown` beside `app.js` when the
+# `hunspell` feature is enabled. Locate `rune-spell` via the build's dep-info (`src/wasm_host.rs`
+# is compiled iff `rune-spell/hunspell` is linked for `wasm32-unknown-unknown`) or via
+# `cargo metadata` for git/registry dependencies, then copy a prebuilt module (`$SPELL_WASM` or
+# `assets/spell.wasm`) or compile `tools/spell-wasm`.
+copy_spell_wasm() {
+    local dep=$1 dest=$2 run_opt=${3:-$opt} sp_dir= has_dep=0 need_meta=1 full_meta= guest_manifest= built=
+    if [[ -f $dep ]]; then
+        has_dep=1
+        sp_dir=$(awk -v pkg="$package" '
+            {
+                gsub(/\r$/, "")
+                gsub(/\\ /, "\034")
+                gsub(/\\/, "/")
+                n = split($0, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    gsub(/\034/, " ", a[i])
+                    sub(/:$/, "", a[i])
+                    if (a[i] ~ /(^|\/)rune-spell\/src\/wasm_host\.rs$/ || (pkg == "rune-spell" && a[i] == "src/wasm_host.rs")) {
+                        if (a[i] == "src/wasm_host.rs") {
+                            print "."
+                        } else {
+                            sub(/\/src\/wasm_host\.rs$/, "", a[i])
+                            print a[i]
+                        }
+                        exit
+                    }
+                }
+            }
+        ' "$dep") || return 1
+        sp_dir=${sp_dir%$'\r'}
+    fi
+    if [[ -z $sp_dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune-spell" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $sp_dir && $need_meta == 1 ]]; then
+        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+                echo "failed to locate Rune spell.wasm: cargo metadata failed" >&2
+                return 1
+            fi
+        fi
+        sp_dir=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkgs = {p["id"]: p for p in m["packages"]}
+members = set(m.get("workspace_members", []))
+root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
+if root is None:
+    root = next((p["id"] for p in m["packages"] if p["name"] == pkg_name), None)
+if root is None:
+    sys.exit(f"failed to locate Rune spell.wasm: package {pkg_name!r} not in cargo metadata")
+resolve = m.get("resolve") or {}
+nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+if root not in nodes:
+    sys.exit(f"failed to locate Rune spell.wasm: package {pkg_name!r} missing from resolve graph")
+seen, todo, sps = {root}, [root], []
+while todo:
+    cur = todo.pop()
+    node = nodes.get(cur)
+    if node is None:
+        continue
+    if pkgs[cur]["name"] == "rune-spell":
+        sps.append((pkgs[cur], node))
+    allow_dev = cur == root and kind == "example"
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds") or [{"kind": None}]
+        if not any(dk.get("kind") is None or (allow_dev and dk.get("kind") == "dev") for dk in kinds):
+            continue
+        pid = dep["pkg"]
+        if pid not in seen and pid in pkgs:
+            seen.add(pid)
+            todo.append(pid)
+found = [p for p, n in sps if "hunspell" in n.get("features", []) and not (has_dep and p.get("source") is None)]
+if not found:
+    sys.exit(0)
+dirs = set()
+for p in found:
+    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    dirs.add(parts[0] if len(parts) == 2 else ".")
+if len(dirs) != 1:
+    sys.exit("failed to locate Rune spell.wasm: multiple rune-spell packages with hunspell found")
+sys.stdout.write(next(iter(dirs)))
+' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+        sp_dir=${sp_dir%$'\r'}
+    fi
+    if [[ -n $sp_dir ]]; then
+        if [[ $sp_dir != /* && $sp_dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$sp_dir" ]]; then
+            sp_dir="$root/$sp_dir"
+        fi
+        if [[ -n ${SPELL_WASM:-} && -f "$SPELL_WASM" ]]; then
+            cp "$SPELL_WASM" "$dest/spell.wasm" || return 1
+            return 0
+        fi
+        if [[ -f "$sp_dir/assets/spell.wasm" ]]; then
+            cp "$sp_dir/assets/spell.wasm" "$dest/spell.wasm" || return 1
+            return 0
+        fi
+        guest_manifest="$sp_dir/../../tools/spell-wasm/Cargo.toml"
+        if [[ ! -f "$guest_manifest" ]]; then
+            echo "missing Rune spell guest crate: $guest_manifest (or set SPELL_WASM)" >&2
+            return 1
+        fi
+        local rune_root guest_target="$target/spell-wasm"
+        rune_root=$(cd "$sp_dir/../.." && pwd) || return 1
+        CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+        CARGO_PROFILE_RELEASE_LTO=true \
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+        CARGO_PROFILE_RELEASE_DEBUG=0 \
+        CARGO_PROFILE_RELEASE_STRIP=true \
+        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$rune_root=/rune -C link-arg=--max-memory=134217728" \
+        "$cargo" build --locked --release --target wasm32-unknown-unknown \
+            --manifest-path "$guest_manifest" \
+            --target-dir "$guest_target" || return 1
+        built="$guest_target/wasm32-unknown-unknown/release/spell_wasm.wasm"
+        if [[ ! -f "$built" ]]; then
+            echo "missing compiled Rune spell module: $built" >&2
+            return 1
+        fi
+        if $run_opt; then
+            local keep=()
+            $names && keep=(-g)
+            wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
+                "$built" -o "$dest/spell.wasm" || return 1
+        else
+            cp "$built" "$dest/spell.wasm" || return 1
+        fi
+    fi
+}
+
 build_once() {
     local start=$SECONDS
     # Build into a staging folder beside the output, then rename each file into place, so a
@@ -806,6 +943,7 @@ build_once() {
     copy_math_assets "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_highlights_wasm "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_mermaid_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_spell_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $dual_gpu; then
         build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         if [[ ! -f "$script_dir/web-loader.mjs" ]]; then
