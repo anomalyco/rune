@@ -721,8 +721,11 @@ impl RuntimeCore {
         let allow_custom = !n.has_unmasked_secret();
         let ins = self.tree.tables.node_inset(n);
         let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
-        spec.replace_content(n.input.as_ref()?.edit.display().0.into());
-        let input = spec.as_text_input(s, false);
+        let inp = n.input.as_ref()?;
+        let is_masked = inp.edit.is_masked();
+        spec.replace_content(inp.edit.display().0.into());
+        let mut input = spec.as_text_input(s, false);
+        input.masked_display = is_masked;
         if allow_custom && self.text.has_measurer() && spec.spans.is_empty() {
             let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
             let pw = crate::runtime::commit::text_layout::plain_wrap(&spec);

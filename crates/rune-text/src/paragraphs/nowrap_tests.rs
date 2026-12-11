@@ -33,6 +33,7 @@ fn nowrap_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle, by_li
         pretty: false,
         total_fit: false,
         redacted: false,
+        masked_display: false,
         by_line,
         by_paragraph: true,
         dir,

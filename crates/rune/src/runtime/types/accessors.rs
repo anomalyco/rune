@@ -331,7 +331,7 @@ impl Node {
         if let Some(inp) = self.input.as_deref() {
             !inp.edit.is_masked()
         } else {
-            !(spec.redacted && !spec.cold.secure_revealed)
+            !(spec.redacted && !spec.cold.secure_revealed && spec.cold.secure_concealed)
         }
     }
     /// Whether a press, hover or drag can go to this node itself.

@@ -742,10 +742,12 @@ fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks
     );
     let style = TextStyle::new(14.0, 400.0);
 
-    // Unmasked plaintext on a redacted TextInput must NEVER reach TextMeasurer.
-    for leaked in ["s3cr3t", "hunter2", "a.b", "hé🙂"] {
+    // Any redacted TextInput without explicit `masked_display = true` proof must NEVER reach
+    // TextMeasurer — including literal bullet/dot/ellipsis passwords like "••••".
+    for leaked in ["s3cr3t", "hunter2", "a.b", "hé🙂", "••••", "••••••••••••", "••••…", ""] {
         let mut input = crate::TextInput::plain(leaked, &[], style);
         input.redacted = true;
+        assert!(!input.masked_display);
         let out = ts.try_layout_custom(
             &input,
             TextWidth::MaxContent,
@@ -754,18 +756,19 @@ fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks
             true,
             1.0,
         );
-        assert!(out.is_none(), "redacted plaintext {leaked:?} must bypass TextMeasurer");
+        assert!(out.is_none(), "unproven redacted content {leaked:?} must bypass TextMeasurer");
     }
     assert!(
         seen.borrow().is_empty(),
-        "TextMeasurer must never be called for unmasked redacted plaintext: {:?}",
+        "TextMeasurer must never be called for redacted input without masked_display proof: {:?}",
         *seen.borrow()
     );
 
-    // Masked bullet strings on a redacted TextInput remain eligible for TextMeasurer.
+    // Explicitly masked bullet strings (masked_display = true) remain eligible for TextMeasurer.
     for masked in ["•••••••", "••••••••••••", "••••…", ""] {
         let mut input = crate::TextInput::plain(masked, &[], style);
         input.redacted = true;
+        input.masked_display = true;
         let out = ts.try_layout_custom(
             &input,
             TextWidth::MaxContent,
@@ -776,7 +779,7 @@ fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks
         );
         assert!(
             matches!(out, Some(TextLayout::Custom(_))),
-            "masked redacted string {masked:?} should remain eligible for TextMeasurer"
+            "proven masked redacted string {masked:?} should remain eligible for TextMeasurer"
         );
     }
     assert_eq!(seen.borrow().len(), 4);

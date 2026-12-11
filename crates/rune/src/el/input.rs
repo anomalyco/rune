@@ -403,6 +403,9 @@ impl El {
             self.sync_input_rich();
         } else if let Some(text) = &mut self.text {
             text.cold.secure_revealed = revealed;
+            if revealed {
+                text.cold.secure_concealed = false;
+            }
         }
         self
     }

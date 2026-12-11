@@ -576,6 +576,7 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         pretty: false,
         total_fit: false,
         redacted: false,
+        masked_display: false,
         by_line: false,
         by_paragraph: true,
         dir: TextDir::Plaintext(None),

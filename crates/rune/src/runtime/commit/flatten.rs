@@ -158,7 +158,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     let (measure, secure_measure) = {
         let text = el.text_mut(&mut s);
         if text.is_some() {
-            let mut m = prepare_text(text, input.as_deref(), scale, directed.then_some(flow));
+            let mut m = prepare_text(text, input.as_deref(), scale, directed.then_some(flow), in_secure);
             if let Some(frozen_map) = t.memo_ctx.frozen_texts
                 && let Some(live_state) = crate::runtime::selectable::freeze::apply_frozen_in_flatten(
                     frozen_map,

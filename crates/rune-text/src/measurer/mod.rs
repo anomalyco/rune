@@ -266,21 +266,17 @@ pub(super) fn non_neg_finite(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
-/// Defense-in-depth: a `redacted` input may cross [`TextMeasurer`] only when its `content`
-/// holds masked display characters (bullets and truncation ellipses), never raw secret plaintext.
-#[inline]
-fn is_masked_redacted_display(content: &str) -> bool {
-    content.chars().all(|c| matches!(c, '•' | '…' | '.'))
-}
-
 /// Whether `spec` at `align` is a plain-text leaf eligible for [`TextMeasurer`].
 ///
+/// Redacted inputs are rejected by default and may cross [`TextMeasurer`] only when Rune's own
+/// bullet-mask generator explicitly sets `spec.masked_display = true` (never inferred from
+/// characters in `spec.content`, so a literal password such as `"••••"` can never slip through).
 /// Leaves whose paragraph base direction resolves to RTL fall back to Parley because
 /// [`TextMeasureRequest`] and [`MeasuredText`] do not carry paragraph direction and
 /// [`crate::TextFlow::Custom`] always reports LTR flow.
 #[inline]
 fn is_plain_measurable(spec: &TextInput<'_>, align: Alignment) -> bool {
-    (!spec.redacted || is_masked_redacted_display(spec.content))
+    (!spec.redacted || spec.masked_display)
         && align != Alignment::Justify
         && spec.base() != parley::BaseDirection::Rtl
         && spec.spans.is_empty()

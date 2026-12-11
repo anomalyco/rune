@@ -123,7 +123,22 @@ pub(super) fn prepare_text(
     input: Option<&InputSpec>,
     scale: f32,
     flow: Option<crate::el::Flow>,
+    in_secure: bool,
 ) -> (Option<u64>, bool) {
+    if in_secure && let Some(t) = text && !t.redacted {
+        // Inherited `.secure()` container descendants keep their visual text on screen while
+        // setting `redacted = true` so layout, elision, shape keys, and raster caches stay
+        // isolated (`Keep::Secret`) and external measurers are bypassed.
+        t.redacted = true;
+        t.clear_shape();
+        if let Some(inp) = input {
+            if t.is_input_plain_content() {
+                t.replace_content(inp.edit.display().0.into());
+            }
+        } else {
+            t.cold.secure_revealed = true;
+        }
+    }
     if let Some(t) = text
         && let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow))
         // A field Ctrl+Shift set reads that way, every line of it — unless byte-order mode locks LTR.
