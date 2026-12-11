@@ -208,7 +208,7 @@ impl RuntimeCore {
                     ok = false;
                     break;
                 }
-                if old_len == 0 && (retained_active || !self.surfaces.is_empty() || !self.paint.element_shaders.is_empty() || !self.paint.layer_masks.is_empty() || !self.paint.layer_motion_blurs.is_empty() || !self.paint.layer_scroll_fade_blurs.is_empty() || !self.paint.backdrop_filters.is_empty()) {
+                if old_len == 0 && (retained_active || !self.surfaces.is_empty() || !self.paint.element_shaders.is_empty() || !self.paint.layer_masks.is_empty() || !self.paint.layer_motion_blurs.is_empty() || !self.paint.layer_scroll_fade_blurs.is_empty() || !self.paint.layer_drop_shadows.is_empty() || !self.paint.backdrop_filters.is_empty()) {
                     ok = false;
                     break;
                 }
@@ -295,6 +295,9 @@ impl RuntimeCore {
                             if ex.start as usize >= p.abs_end { ex.start = shift_u32(ex.start, delta); }
                             if ex.end as usize >= p.abs_end { ex.end = shift_u32(ex.end, delta); }
                         }
+                    }
+                    for draw in &mut self.paint.layer_drop_shadows {
+                        if draw.layer_instance as usize >= p.abs_end { draw.layer_instance = shift_u32(draw.layer_instance, delta); }
                     }
                     for draw in &mut self.paint.backdrop_filters {
                         if draw.instance as usize >= p.abs_end { draw.instance = shift_u32(draw.instance, delta); }

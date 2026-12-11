@@ -352,7 +352,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && !vc.clip_in_scroll
             && !vc.clip_fade_while_moving
             && vc.effect.is_none()
-            && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none()
+            && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.alpha_cast == 0
             && vc.web_image.is_none()
     }) && !n.scroll_edges.fade_style.has_blur();
     let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {
@@ -399,7 +399,7 @@ impl state::PaintState {
         !self.keep.off_once
             && self.keep.moved.is_empty()
             && self.paint_rank.is_none()
-            && self.element_shaders.is_empty() && self.layer_masks.is_empty() && self.layer_motion_blurs.is_empty() && self.backdrop_filters.is_empty()
+            && self.element_shaders.is_empty() && self.layer_masks.is_empty() && self.layer_motion_blurs.is_empty() && self.layer_drop_shadows.is_empty() && self.backdrop_filters.is_empty()
             && self.scale_frame.is_none()
             && !self.pixel_snap.easing()
     }

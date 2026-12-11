@@ -30,6 +30,7 @@ impl Renderer {
         if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_unstable_by_key(|m| m.layer_instance); }
         if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_motion_blurs.sort_unstable_by_key(|m| m.layer_instance); }
         if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_scroll_fade_blurs.sort_unstable_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_drop_shadows.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_drop_shadows.sort_unstable_by_key(|m| m.layer_instance); }
         if use_scoped {
             #[cfg(any(test, feature = "test-hooks"))]
             { self.layers.scoped_scans += 1; }
@@ -70,6 +71,7 @@ impl Renderer {
             // No layers to plan: what closed at the last frame's end is all this frame keeps or
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.scroll_fade_blur.release_targets();
+            self.layers.drop_shadow.release_targets();
             self.layers.trim_retained(0);
         } else {
             let mut tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
@@ -99,6 +101,7 @@ impl Renderer {
             self.upload_layer_masks(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
             self.prepare_scroll_fade_blurs(device, &staging, instances);
+            self.prepare_drop_shadows(device, &staging, instances);
             self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
             self.layers.drop_tiled_for_monolithic(spare_cap);
             self.layers.trim_combined_retained();
@@ -386,10 +389,10 @@ impl Renderer {
                     }
                 }
                 let l = &mut self.layers.plan[i];
-                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.blend_mode = BlendMode::Normal;
+                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal;
             }
         }
-        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); }
+        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); self.ensure_drop_shadow_layer_pipelines(device, add && plus_lighter); }
         (isolate, shader_waiting_isolation)
     }
 }

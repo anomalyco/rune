@@ -26,6 +26,14 @@ pub(in crate::runtime) struct RecordedHandover {
 /// Retained render-side motion state: growth stacks, streaming word reveals, matched/launch/text
 /// flights, loops and rewind capture. Ordered hot-first under `#[repr(C)]` so `flying`, `flights`,
 /// frame flags and `loops` read during the paint walk sit together and first.
+/// One shadow removed from a staying element that is still fading out on `P_SHADOWS[slot]`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime) struct RetreatingShadow {
+    pub(in crate::runtime) slot: u8,
+    pub(in crate::runtime) alpha_cast: bool,
+    pub(in crate::runtime) shadow: crate::el::Shadow,
+}
+
 #[repr(C)]
 pub(crate) struct MotionState {
     /// Elements flying from a matched one, with their scene target. They paint last.
@@ -48,7 +56,7 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) motion_needs_cause: bool,
     pub(super) loops: HashMap<NodeId, rune_motion::LoopTrack>,
     /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
-    pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<(u8, crate::el::Shadow)>>,
+    pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
     /// Shared host deadline for non-image loops, caret blinks, animated icons, and delayed starts:
     /// unscaled wake time and corresponding animation time.
     loop_wake: Option<(f64, f64)>,
@@ -291,7 +299,7 @@ impl MotionState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn retreating_shadows_of(&self, id: NodeId) -> &[(u8, crate::el::Shadow)] {
+    pub(in crate::runtime) fn retreating_shadows_of(&self, id: NodeId) -> &[RetreatingShadow] {
         if self.retreating_shadows.is_empty() {
             &[]
         } else {

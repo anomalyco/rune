@@ -50,6 +50,7 @@ impl Layers {
         self.retained.clear();
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
+        self.drop_shadow.release_targets();
         self.spare.clear();
         self.slabs.clear();
         self.hazards.clear();
@@ -96,12 +97,13 @@ impl Renderer {
         self.layers.blend_pipelines.clear();
         self.layers.affine = None;
         self.layers.mask = None;
-        self.layers.motion_blur = None; self.layers.scroll_fade_blur.pipelines = None;
+        self.layers.motion_blur = None; self.layers.scroll_fade_blur.pipelines = None; self.layers.drop_shadow.pipelines = None;
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
             self.layers.tiled.clear();
             self.layers.scroll_fade_blur.release_targets();
+            self.layers.drop_shadow.release_targets();
             self.layers.spare.clear();
             self.layers.slabs.clear();
         }
@@ -137,6 +139,7 @@ impl Renderer {
         self.layers.retained.clear();
         self.layers.tiled.clear();
         self.layers.scroll_fade_blur.clear_all();
+        self.layers.drop_shadow.clear_all();
         self.layers.spare.clear();
         self.layers.slabs.clear();
         self.layers.hazards.clear();
@@ -559,6 +562,7 @@ impl Renderer {
             stats.bytes += Self::target_bytes(&rt.target);
         }
         self.layers.scroll_fade_blur.add_layer_stats(&mut stats);
+        self.layers.drop_shadow.add_layer_stats(&mut stats);
         stats
     }
 }

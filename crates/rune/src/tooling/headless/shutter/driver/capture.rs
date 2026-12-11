@@ -165,6 +165,7 @@ pub(super) fn run_shuttered_frame(
                     ui.set_element_shaders(ort.element_shaders());
                     ui.set_layer_masks(ort.layer_masks());
                     ui.set_layer_motion_blurs(ort.layer_motion_blurs());
+                    ui.set_layer_drop_shadows(ort.layer_drop_shadows());
                     ui.set_backdrop_filters(ort.backdrop_filters());
                     ui.prepare_ui(&state.gpu.device, &state.gpu.queue, &mut ort.text.atlas, &ort.instances, (state.wp, state.hp));
                     ui.draw_over(&mut encoder, view);

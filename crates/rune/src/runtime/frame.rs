@@ -126,6 +126,10 @@ impl RuntimeCore {
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
         self.paint.layer_scroll_fade_blurs()
     }
+    #[inline]
+    pub(crate) fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] {
+        self.paint.layer_drop_shadows()
+    }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.paint.backdrop_filters()
     }

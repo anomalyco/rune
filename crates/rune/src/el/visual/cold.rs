@@ -91,6 +91,8 @@ pub struct VisualRare {
     /// Points into the dash pattern where it starts (`El::border_dash_phase`).
     pub border_dash_phase: f32,
     pub shadows: Vec<Shadow>,
+    /// Bit `k` set means `shadows[k]` is cast from this element's rendered alpha (`El::drop_shadow`).
+    pub(crate) alpha_cast: u16,
     /// Outer shadows leave this element's interior clear even with no fill (`El::shadow_outside`).
     pub(crate) shadow_outside: bool,
     pub blur_motion: Option<Box<Anim>>,
@@ -303,6 +305,12 @@ fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
 }
 
 impl VisualRare {
+    /// Whether `shadows[slot]` is cast from this element's rendered alpha (`El::drop_shadow`).
+    #[inline(always)]
+    pub(crate) fn shadow_is_alpha_cast(&self, slot: usize) -> bool {
+        slot < 16 && (self.alpha_cast & (1u16 << slot)) != 0
+    }
+
     /// Retained heap bytes owned by this `VisualRare` box (excluding the enclosing `Rc` header).
     pub(crate) fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -359,6 +367,7 @@ impl Empty for VisualRare {
         border_dash: None,
         border_dash_phase: 0.0,
         shadows: Vec::new(),
+        alpha_cast: 0,
         shadow_outside: false,
         blur_motion: None,
         clip_corners: None,

@@ -316,6 +316,7 @@ pub(crate) fn sync_effect_slices(renderer: &mut Renderer, rt: &RuntimeCore) {
         rt.layer_masks(),
         rt.layer_motion_blurs(),
         rt.layer_scroll_fade_blurs(),
+        rt.layer_drop_shadows(),
         rt.backdrop_filters(),
     );
 }

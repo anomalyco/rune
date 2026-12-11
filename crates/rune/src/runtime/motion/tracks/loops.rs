@@ -268,7 +268,8 @@ impl RuntimeCore {
                 acc = acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * blur_mul) * scale);
             }
         }
-        for &(_, sh) in retreating {
+        for rs in retreating {
+            let sh = rs.shadow;
             if include_inset || !sh.inset {
                 acc = acc.max((sh.x.abs() + sh.y.abs() + sh.spread.max(0.0) + sh.blur * blur_mul) * scale);
             }

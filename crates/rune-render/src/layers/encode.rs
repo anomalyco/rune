@@ -61,7 +61,8 @@ impl Layers {
                 let grow = shader_consts::GROW_FLAT;
                 let rx = l.motion_blur_reach[0];
                 let ry = l.motion_blur_reach[1];
-                let raw = [rect[0] - grow - rx, rect[1] - grow - ry, rect[0] + rect[2] + grow + rx, rect[1] + rect[3] + grow + ry];
+                let [dsl, dst, dsr, dsb] = l.drop_shadow_reach;
+                let raw = [rect[0] - grow - rx - dsl, rect[1] - grow - ry - dst, rect[0] + rect[2] + grow + rx + dsr, rect[1] + rect[3] + grow + ry + dsb];
                 let turned = match l.turn {
                     Some(lt) => lt.forward_bounds(raw),
                     None => raw,
@@ -243,6 +244,9 @@ impl Renderer {
             if let Some(blur) = &target.blur {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }
+            if l.drop_shadow.is_some() {
+                self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
+            }
             let seq = self.layers.encode_tracker.alloc_seq();
             target.encode_sync.on_record(seq);
             recorded_targets.push((Arc::clone(&target.encode_sync), seq));
@@ -289,7 +293,9 @@ impl Renderer {
                 } else {
                     BlendMode::from(self.layer_blend(target))
                 };
-                if let Some(mb_idx) = l.motion_blur {
+                if l.drop_shadow.is_some() {
+                    self.draw_drop_shadow_layer(pass, format, blend_mode, t, index);
+                } else if let Some(mb_idx) = l.motion_blur {
                     self.draw_motion_blur_layer(pass, format, blend_mode, t, mb_idx);
                 } else if let Some(mask_idx) = l.mask {
                     self.draw_masked_layer(pass, format, blend_mode, t, mask_idx);

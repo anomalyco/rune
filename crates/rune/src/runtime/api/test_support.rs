@@ -115,6 +115,12 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
+    pub(crate) fn retreating_shadows_empty(&self) -> bool {
+        self.core().motion.retreating_shadows.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
     pub(in crate::runtime) fn route_key_up(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let (core, mut app) = self.split_mut();
         core.route_key_up(&mut app, ev, tx)

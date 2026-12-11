@@ -701,9 +701,9 @@ impl RuntimeCore {
             if la != 1.0 { color = color.alpha(color.a * la); }
             crate::el::Shadow { color, ..sh }
         }).collect();
-        for &(slot, sh) in self.motion.retreating_shadows_of(n.id) {
-            let color = self.color(n.id, P_SHADOWS[slot as usize], sh.color);
-            if color.a > 0.0 { shadows.push(crate::el::Shadow { color, ..sh }); }
+        for &rs in self.motion.retreating_shadows_of(n.id) {
+            let color = self.color(n.id, P_SHADOWS[rs.slot as usize], rs.shadow.color);
+            if color.a > 0.0 { shadows.push(crate::el::Shadow { color, ..rs.shadow }); }
         }
         let stuck_k = self.stuck_shadow_alpha(i);
         if stuck_k > 0.0 && let Some(sticky) = &n.sticky {

@@ -195,6 +195,7 @@ impl Renderer {
         self.set_element_shaders(input.element_shaders);
         self.set_layer_masks(input.layer_masks);
         self.set_layer_motion_blurs(input.layer_motion_blurs);
+        self.set_layer_drop_shadows(input.layer_drop_shadows);
         self.set_backdrop_filters(&[]);
         if self.arm_pose_ui(
             device,

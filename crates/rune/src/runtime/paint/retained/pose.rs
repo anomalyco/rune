@@ -331,6 +331,7 @@ impl RuntimeCore {
         if !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
             || !self.paint.layer_masks.is_empty()
+            || !self.paint.layer_drop_shadows.is_empty()
             || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
             || !self.images.dirty_images().is_none()
@@ -506,6 +507,7 @@ impl RuntimeCore {
             {
                 if self.has_post_composite_overlays()
                     || !self.paint.host_dot_cycles.is_empty()
+                    || !self.paint.layer_drop_shadows.is_empty()
                     || self.paint.pixel_snap.easing()
                 {
                     self.paint.present = Some(bridge);
@@ -583,7 +585,7 @@ impl RuntimeCore {
             && let Some(frame) = bridge.sample_or_latest(now_s)
             && Some(frame.frame_id) != bridge.last_composited_frame_id()
         {
-            if !self.paint.host_dot_cycles.is_empty()
+            if (!self.paint.host_dot_cycles.is_empty() || !self.paint.layer_drop_shadows.is_empty())
                 && self.tree.built
                 && self.tree.built_matches()
             {

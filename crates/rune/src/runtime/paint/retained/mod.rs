@@ -497,6 +497,7 @@ impl RuntimeCore {
         }
         if self.paint.element_shaders.len() > cap.shader_start
             || self.paint.layer_masks.len() > cap.mask_start
+            || self.paint.layer_drop_shadows.iter().any(|ds| ds.layer_instance as usize >= inst_start)
         {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
         }
@@ -725,6 +726,7 @@ impl RuntimeCore {
                 &mut self.paint.element_shaders,
                 &mut self.paint.layer_masks,
             );
+            for ds in &mut self.paint.layer_drop_shadows { ds.layer_instance = bridge.shifts.offset_for(ds.layer_instance); }
             for bf in &mut self.paint.backdrop_filters { bf.instance = bridge.shifts.offset_for(bf.instance); }
             self.paint.keep.cycles.apply_retained_shifts(&bridge.shifts);
         }

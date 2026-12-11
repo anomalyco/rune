@@ -3,7 +3,7 @@
 use rune_present::{LayerContentKey, POSE_MAX_CHROME_QUADS, PosePlan, PoseSubmit, RetainedLayerId};
 use rune_text::Atlas;
 
-use crate::{ElementShaderDraw, Instance, LayerMaskDraw, LayerMotionBlurDraw};
+use crate::{ElementShaderDraw, Instance, LayerDropShadowDraw, LayerMaskDraw, LayerMotionBlurDraw};
 
 /// Immutable GPU layout metadata describing the currently armed `[prefix, retained, suffix]`
 /// stream resident inside `Renderer::instances`.
@@ -50,6 +50,7 @@ pub struct PoseArmInput<'a> {
     pub element_shaders: &'a [ElementShaderDraw],
     pub layer_masks: &'a [LayerMaskDraw],
     pub layer_motion_blurs: &'a [LayerMotionBlurDraw],
+    pub layer_drop_shadows: &'a [LayerDropShadowDraw],
     pub viewport: (u32, u32),
     pub plan: PosePlan,
     pub base_stream_rev: u64,

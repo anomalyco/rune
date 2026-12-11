@@ -8,8 +8,8 @@ use rune_text::{Atlas, FontSmoothing};
 
 use crate::backdrop_blur::BackdropFilterDraw;
 use crate::{
-    EffectBackdropHook, ElementShaderDraw, Instance, LayerMaskDraw, LayerMotionBlurDraw,
-    LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer,
+    EffectBackdropHook, ElementShaderDraw, Instance, LayerDropShadowDraw, LayerMaskDraw,
+    LayerMotionBlurDraw, LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer,
 };
 
 /// One `El::effect` slot inspected in a laid-out `Instance` stream.
@@ -79,6 +79,7 @@ pub struct ScaledPaintParts {
     pub layer_masks: Vec<LayerMaskDraw>,
     pub layer_motion_blurs: Vec<LayerMotionBlurDraw>,
     pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
+    pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
 }
 
@@ -131,6 +132,8 @@ pub struct ScaledPaint {
     #[doc(hidden)]
     pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
     #[doc(hidden)]
+    pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
+    #[doc(hidden)]
     pub backdrop_filters: Vec<BackdropFilterDraw>,
 }
 
@@ -153,6 +156,7 @@ impl ScaledPaint {
             layer_masks: parts.layer_masks,
             layer_motion_blurs: parts.layer_motion_blurs,
             layer_scroll_fade_blurs: parts.layer_scroll_fade_blurs,
+            layer_drop_shadows: parts.layer_drop_shadows,
             backdrop_filters: parts.backdrop_filters,
         }
     }
@@ -190,6 +194,7 @@ pub struct SubtreeCapture {
     pub layer_masks: Vec<LayerMaskDraw>,
     pub layer_motion_blurs: Vec<LayerMotionBlurDraw>,
     pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
+    pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
 }
 
@@ -219,6 +224,7 @@ impl Renderer {
         self.set_layer_masks(&scaled.layer_masks);
         self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
         self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
+        self.set_layer_drop_shadows(&scaled.layer_drop_shadows);
         self.set_backdrop_filters(&scaled.backdrop_filters);
         self.prepare(device, queue, atlas, &scaled.instances, scaled.size);
         if scaled.grayscale_text {
@@ -254,6 +260,7 @@ impl Renderer {
         let prev_masks = std::mem::take(&mut self.layers.pending_masks);
         let prev_motion_blurs = std::mem::take(&mut self.layers.pending_motion_blurs);
         let prev_scroll_fade_blurs = std::mem::take(&mut self.layers.pending_scroll_fade_blurs);
+        let prev_drop_shadows = std::mem::take(&mut self.layers.pending_drop_shadows);
         let prev_backdrop_filters = std::mem::take(&mut self.layers.pending_backdrop_filters);
         let prev_lcd = self.lcd_frame;
 
@@ -263,6 +270,7 @@ impl Renderer {
         self.set_layer_masks(&scaled.layer_masks);
         self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
         self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
+        self.set_layer_drop_shadows(&scaled.layer_drop_shadows);
         self.set_backdrop_filters(&scaled.backdrop_filters);
         self.forget_instances();
         self.upload_images(device, queue, images);
@@ -298,6 +306,7 @@ impl Renderer {
         self.layers.pending_masks = prev_masks;
         self.layers.pending_motion_blurs = prev_motion_blurs;
         self.layers.pending_scroll_fade_blurs = prev_scroll_fade_blurs;
+        self.layers.pending_drop_shadows = prev_drop_shadows;
         self.layers.pending_backdrop_filters = prev_backdrop_filters;
         self.lcd_frame = prev_lcd;
         self.forget_instances();
@@ -373,6 +382,7 @@ impl Renderer {
         let prev_masks = std::mem::take(&mut self.layers.pending_masks);
         let prev_motion_blurs = std::mem::take(&mut self.layers.pending_motion_blurs);
         let prev_scroll_fade_blurs = std::mem::take(&mut self.layers.pending_scroll_fade_blurs);
+        let prev_drop_shadows = std::mem::take(&mut self.layers.pending_drop_shadows);
         let prev_backdrop_filters = std::mem::take(&mut self.layers.pending_backdrop_filters);
         let prev_lcd = self.lcd_frame;
         let prev_sync = self.layers.sync_element_shaders;
@@ -384,6 +394,7 @@ impl Renderer {
         self.set_layer_masks(&capture.layer_masks);
         self.set_layer_motion_blurs(&capture.layer_motion_blurs);
         self.set_layer_scroll_fade_blurs(&capture.layer_scroll_fade_blurs);
+        self.set_layer_drop_shadows(&capture.layer_drop_shadows);
         self.set_backdrop_filters(&capture.backdrop_filters);
         self.forget_instances();
         self.upload_images(device, queue, images);
@@ -443,6 +454,7 @@ impl Renderer {
         self.layers.pending_masks = prev_masks;
         self.layers.pending_motion_blurs = prev_motion_blurs;
         self.layers.pending_scroll_fade_blurs = prev_scroll_fade_blurs;
+        self.layers.pending_drop_shadows = prev_drop_shadows;
         self.layers.pending_backdrop_filters = prev_backdrop_filters;
         self.lcd_frame = prev_lcd;
         self.layers.sync_element_shaders = prev_sync;

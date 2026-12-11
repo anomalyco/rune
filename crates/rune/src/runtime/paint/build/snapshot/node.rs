@@ -114,8 +114,8 @@ impl RuntimeCore {
                 }
             }
             c.a > 0.0
-        }) || (!focus_flat && self.motion.retreating_shadows_of(node_id).iter().any(|&(slot, sh)| {
-            self.color(node_id, P_SHADOWS[slot as usize], sh.color).a > 0.0
+        }) || (!focus_flat && self.motion.retreating_shadows_of(node_id).iter().any(|rs| {
+            self.color(node_id, P_SHADOWS[rs.slot as usize], rs.shadow.color).a > 0.0
         }));
         let slant = self.tree.nodes[i].vis.slant;
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {

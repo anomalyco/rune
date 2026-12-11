@@ -135,14 +135,10 @@ pub use instance::{LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, translate_homogr
 pub use instance::PaintSurfaceDraw;
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 pub use layers::isolated_surfaces;
+pub use layers::drop_shadow::{DropShadowEntry, LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS};
 pub use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS};
-pub use layers::motion_blur::{
-    LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw, MAX_MOTION_BLUR_RADIUS,
-};
-pub use layers::scroll_fade_blur::{
-    LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX,
-    ScrollFadeBlurEdge, ScrollFadeExemptRange,
-};
+pub use layers::motion_blur::{LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw, MAX_MOTION_BLUR_RADIUS};
+pub use layers::scroll_fade_blur::{LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX, ScrollFadeBlurEdge, ScrollFadeExemptRange};
 pub use layers::{LayerStats, MAX_CACHE_DIM, can_tile_cache_bounds, tiled_cache_resident};
 pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 pub use pass::blit::should_prefer_blit as should_prefer_backdrop_blit;
@@ -458,9 +454,11 @@ impl Renderer {
     #[doc(hidden)]
     pub fn set_layer_scroll_fade_blurs(&mut self, blurs: &[LayerScrollFadeBlurDraw]) {
         self.layers.pending_scroll_fade_blurs.clear();
-        self.layers
-            .pending_scroll_fade_blurs
-            .extend_from_slice(blurs);
+        self.layers.pending_scroll_fade_blurs.extend_from_slice(blurs);
+    }
+    #[doc(hidden)]
+    pub fn set_layer_drop_shadows(&mut self, shadows: &[LayerDropShadowDraw]) {
+        self.layers.pending_drop_shadows.clear(); self.layers.pending_drop_shadows.extend_from_slice(shadows);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
