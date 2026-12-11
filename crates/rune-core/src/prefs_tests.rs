@@ -131,28 +131,49 @@ struct MemStore {
     refuse_reads: bool,
     refuse_writes: bool,
     refuse_sets: bool,
+    fail_reads: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    fail_writes: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl MemStore {
     fn raw(&self, key: &str) -> Option<String> { self.entries.lock().unwrap().get(key).cloned() }
     fn put(&self, key: &str, value: &str) { self.entries.lock().unwrap().insert(key.into(), value.into()); }
+    fn set_read_failure(&self, msg: Option<&str>) {
+        *self.fail_reads.lock().unwrap() = msg.map(str::to_owned);
+    }
+    fn set_write_failure(&self, msg: Option<&str>) {
+        *self.fail_writes.lock().unwrap() = msg.map(str::to_owned);
+    }
     fn open(&self, app_id: &str) -> Prefs { Prefs::in_store(Box::new(self.clone()), app_id) }
 }
 
 impl StringStore for MemStore {
-    fn get(&self, key: &str) -> Result<Option<String>, String> {
-        if self.refuse_reads { return Err("SecurityError".into()); }
+    fn get(&self, key: &str) -> Result<Option<String>, PrefsError> {
+        if let Some(why) = self.fail_reads.lock().unwrap().as_deref() {
+            return Err(store::classify_storage_message(why));
+        }
+        if self.refuse_reads {
+            return Err(store::classify_storage_message("SecurityError"));
+        }
         Ok(self.raw(key))
     }
-    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+    fn set(&self, key: &str, value: &str) -> Result<(), PrefsError> {
+        if let Some(why) = self.fail_writes.lock().unwrap().as_deref() {
+            return Err(store::classify_storage_message(why));
+        }
         if self.refuse_writes || self.refuse_sets {
-            return Err("QuotaExceededError".into());
+            return Err(store::classify_storage_message("QuotaExceededError"));
         }
         self.put(key, value);
         Ok(())
     }
-    fn remove(&self, key: &str) -> Result<(), String> {
-        if self.refuse_writes { return Err("QuotaExceededError".into()); }
+    fn remove(&self, key: &str) -> Result<(), PrefsError> {
+        if let Some(why) = self.fail_writes.lock().unwrap().as_deref() {
+            return Err(store::classify_storage_message(why));
+        }
+        if self.refuse_writes {
+            return Err(store::classify_storage_message("QuotaExceededError"));
+        }
         self.entries.lock().unwrap().remove(key);
         Ok(())
     }
@@ -198,12 +219,14 @@ fn a_corrupt_store_entry_starts_empty_and_is_kept_as_bad() {
 fn a_store_that_refuses_keeps_values_for_this_run() {
     let unreadable = MemStore { refuse_reads: true, ..MemStore::default() };
     unreadable.put(&store::key("app"), r#"{"k":1}"#);
-    assert!(!unreadable.open("app").contains("k"), "an unreadable store starts empty");
+    let unreadable_prefs = unreadable.open("app");
+    assert!(!unreadable_prefs.contains("k"), "an unreadable store starts empty");
+    assert!(!unreadable_prefs.is_persistent(), "blocked storage reports non-persistent");
     assert_eq!(unreadable.raw(&store::key("app")).as_deref(), Some(r#"{"k":1}"#), "and leaves the entry alone");
 
     let full = MemStore { refuse_writes: true, ..MemStore::default() };
     let mut prefs = full.open("app");
-    assert!(matches!(prefs.set("k", &2u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("k", &2u8), Err(PrefsError::QuotaExceeded(_))));
     assert_eq!(prefs.get::<u8>("k"), Some(2), "the value is still set in memory");
 }
 
@@ -315,7 +338,7 @@ fn failed_reads_or_writes_do_not_clobber_store_or_memory_state() {
     let key = store::key("app");
     unreadable.put(&key, r#"{"k":1}"#);
     let mut prefs = unreadable.open("app");
-    assert!(matches!(prefs.set("other", &2u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("other", &2u8), Err(PrefsError::StorageBlocked(_))));
     assert_eq!(prefs.get::<u8>("other"), Some(2));
     assert_eq!(
         unreadable.raw(&key).as_deref(),
@@ -327,11 +350,11 @@ fn failed_reads_or_writes_do_not_clobber_store_or_memory_state() {
 
     let full = MemStore { refuse_writes: true, ..MemStore::default() };
     let mut prefs = full.open("app");
-    assert!(matches!(prefs.set("a", &1u8), Err(PrefsError::Io(_))));
-    assert!(matches!(prefs.set("b", &2u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("a", &1u8), Err(PrefsError::QuotaExceeded(_))));
+    assert!(matches!(prefs.set("b", &2u8), Err(PrefsError::QuotaExceeded(_))));
     assert_eq!(prefs.get::<u8>("a"), Some(1));
     assert_eq!(prefs.get::<u8>("b"), Some(2));
-    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.clear(), Err(PrefsError::QuotaExceeded(_))));
     assert!(!prefs.contains("a"));
     assert!(!prefs.contains("b"));
 }
@@ -435,7 +458,7 @@ fn corrupt_store_entry_is_preserved_when_bad_backup_fails() {
     );
     assert_eq!(store.raw(&format!("{key}.bad")), None);
 
-    assert!(matches!(prefs.set("k", &1u8), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.set("k", &1u8), Err(PrefsError::QuotaExceeded(_))));
     assert_eq!(prefs.get::<u8>("k"), Some(1));
     assert_eq!(
         store.raw(&key).as_deref(),
@@ -551,7 +574,7 @@ fn clear_quarantines_corrupt_store_entry_before_overwriting() {
     let locked = MemStore { refuse_sets: true, ..MemStore::default() };
     locked.put(&key, "{ corrupt");
     let mut prefs = locked.open("app");
-    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.clear(), Err(PrefsError::QuotaExceeded(_))));
     assert!(!prefs.contains("k"));
     assert_eq!(
         locked.raw(&key).as_deref(),
@@ -564,12 +587,188 @@ fn clear_quarantines_corrupt_store_entry_before_overwriting() {
     let unreadable = MemStore { refuse_reads: true, ..MemStore::default() };
     unreadable.put(&key, r#"{"k":1}"#);
     let mut prefs = unreadable.open("app");
-    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(matches!(prefs.clear(), Err(PrefsError::StorageBlocked(_))));
     assert_eq!(
         unreadable.raw(&key).as_deref(),
         Some(r#"{"k":1}"#),
         "unreadable store entry must not be overwritten on clear",
     );
+}
+
+#[test]
+fn js_storage_errors_classify_quota_blocked_and_other() {
+    use std::error::Error as _;
+
+    assert!(matches!(
+        store::classify_js_storage_error(Some("QuotaExceededError"), Some(22), "quota full"),
+        PrefsError::QuotaExceeded(ref msg) if msg == "quota full"
+    ));
+    assert!(matches!(
+        store::classify_js_storage_error(Some("NS_ERROR_DOM_QUOTA_REACHED"), Some(1014), "ff quota"),
+        PrefsError::QuotaExceeded(ref msg) if msg == "ff quota"
+    ));
+    assert!(matches!(
+        store::classify_js_storage_error(None, Some(22), "DOM Exception 22"),
+        PrefsError::QuotaExceeded(_)
+    ));
+    assert!(matches!(
+        store::classify_js_storage_error(None, Some(1014), "legacy ff"),
+        PrefsError::QuotaExceeded(_)
+    ));
+    assert!(matches!(
+        store::classify_storage_message("DOMException: QuotaExceededError: exceeded"),
+        PrefsError::QuotaExceeded(_)
+    ));
+
+    assert!(matches!(
+        store::classify_js_storage_error(Some("SecurityError"), Some(18), "operation insecure"),
+        PrefsError::StorageBlocked(ref msg) if msg == "operation insecure"
+    ));
+    assert!(matches!(
+        store::classify_js_storage_error(None, Some(18), "DOM Exception 18"),
+        PrefsError::StorageBlocked(_)
+    ));
+    for blocked in [
+        "SecurityError",
+        "no window",
+        "no localStorage",
+        "Storage is disabled in private browsing",
+        "Failed to read 'localStorage': Access is denied for this document.",
+    ] {
+        assert!(
+            matches!(store::classify_storage_message(blocked), PrefsError::StorageBlocked(_)),
+            "expected StorageBlocked for {blocked:?}",
+        );
+    }
+
+    let other = store::classify_js_storage_error(Some("TypeError"), None, "bad argument");
+    assert!(matches!(other, PrefsError::Io(_)));
+    assert!(other.source().is_some());
+
+    let quota = PrefsError::QuotaExceeded("full".into());
+    assert!(quota.to_string().contains("quota"));
+    assert!(quota.source().is_none());
+    let blocked = PrefsError::StorageBlocked("denied".into());
+    assert!(blocked.to_string().contains("blocked"));
+    assert!(blocked.source().is_none());
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn native_disk_full_io_errors_classify_as_quota_exceeded() {
+    assert!(matches!(
+        classify_io_error(io::Error::from(io::ErrorKind::StorageFull)),
+        PrefsError::QuotaExceeded(_)
+    ));
+    #[cfg(unix)]
+    assert!(matches!(
+        classify_io_error(io::Error::from_raw_os_error(libc::EDQUOT)),
+        PrefsError::QuotaExceeded(_)
+    ));
+    assert!(matches!(
+        classify_io_error(io::Error::from(io::ErrorKind::PermissionDenied)),
+        PrefsError::Io(_)
+    ));
+    assert!(matches!(classify_io_error(io::Error::other("boom")), PrefsError::Io(_)));
+}
+
+#[test]
+fn is_persistent_flips_on_blocked_storage_but_not_on_quota_failure() {
+    let store = MemStore::default();
+    let mut prefs = store.open("com.example.live");
+    assert!(prefs.is_persistent());
+    assert!(prefs.last_save_ok());
+
+    prefs.set("theme", &"dark").unwrap();
+    assert!(prefs.is_persistent());
+    assert!(prefs.last_save_ok());
+
+    // Quota exhaustion keeps is_persistent() true (freeing space lets future saves succeed)
+    // while flipping last_save_ok() to false.
+    store.set_write_failure(Some("QuotaExceededError"));
+    assert!(matches!(prefs.set("blob", &"large"), Err(PrefsError::QuotaExceeded(_))));
+    assert!(prefs.is_persistent(), "quota failure must not mark storage permanently blocked");
+    assert!(!prefs.last_save_ok());
+    assert_eq!(prefs.get::<String>("blob").as_deref(), Some("large"));
+
+    store.set_write_failure(Some("NS_ERROR_DOM_QUOTA_REACHED"));
+    assert!(matches!(prefs.set("blob2", &"large"), Err(PrefsError::QuotaExceeded(_))));
+    assert!(prefs.is_persistent());
+    assert!(!prefs.last_save_ok());
+
+    store.set_write_failure(None);
+    prefs.set("small", &1u8).unwrap();
+    assert!(prefs.is_persistent());
+    assert!(prefs.last_save_ok());
+
+    // Blocked storage dynamically flips is_persistent() to false and recovers once unblocked.
+    store.set_write_failure(Some("SecurityError"));
+    assert!(matches!(prefs.set("next", &2u8), Err(PrefsError::StorageBlocked(_))));
+    assert!(!prefs.is_persistent(), "SecurityError must flip is_persistent() to false");
+    assert!(!prefs.last_save_ok());
+    assert_eq!(prefs.get::<u8>("next"), Some(2));
+
+    store.set_write_failure(None);
+    prefs.set("next", &3u8).unwrap();
+    assert!(prefs.is_persistent(), "a subsequent successful save restores is_persistent()");
+    assert!(prefs.last_save_ok());
+
+    // Blocked reload also flips is_persistent() dynamically.
+    store.set_read_failure(Some("SecurityError"));
+    assert!(!prefs.reload());
+    assert!(!prefs.is_persistent());
+    store.set_read_failure(None);
+    assert!(!prefs.reload());
+    assert!(prefs.is_persistent());
+
+    // Unclassified I/O errors flip last_save_ok() without marking storage permanently blocked.
+    store.set_write_failure(Some("transient backend error"));
+    assert!(matches!(prefs.set("io", &4u8), Err(PrefsError::Io(_))));
+    assert!(prefs.is_persistent());
+    assert!(!prefs.last_save_ok());
+}
+
+#[test]
+fn storage_estimate_parses_valid_and_rejects_malformed_counts() {
+    let full = storage::parse_storage_estimate(Some(1_024.0), Some(10_485_760.0)).unwrap();
+    assert_eq!(full, StorageEstimate { usage: Some(1_024), quota: Some(10_485_760) });
+    assert_eq!(full.remaining(), Some(10_484_736));
+
+    let over = storage::parse_storage_estimate(Some(500.0), Some(200.0)).unwrap();
+    assert_eq!(over.remaining(), Some(0));
+
+    let usage_only = storage::parse_storage_estimate(Some(128.9), None).unwrap();
+    assert_eq!(usage_only, StorageEstimate { usage: Some(128), quota: None });
+    assert_eq!(usage_only.remaining(), None);
+
+    let quota_only = storage::parse_storage_estimate(Some(-5.0), Some(4_096.0)).unwrap();
+    assert_eq!(quota_only, StorageEstimate { usage: None, quota: Some(4_096) });
+    assert_eq!(quota_only.remaining(), None);
+
+    let zero = storage::parse_storage_estimate(Some(-0.0), Some(0.0)).unwrap();
+    assert_eq!(zero, StorageEstimate { usage: Some(0), quota: Some(0) });
+    assert_eq!(zero.remaining(), Some(0));
+
+    assert_eq!(storage::parse_storage_estimate(None, None), None);
+    assert_eq!(storage::parse_storage_estimate(Some(f64::NAN), Some(f64::INFINITY)), None);
+    assert_eq!(storage::parse_storage_estimate(Some(-1.0), Some(f64::NEG_INFINITY)), None);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn durable_storage_helpers_return_none_on_non_browser_targets() {
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("expected immediately-ready future"),
+        }
+    }
+
+    assert_eq!(poll_ready(storage_persist()), None);
+    assert_eq!(poll_ready(storage_persisted()), None);
+    assert_eq!(poll_ready(storage_estimate()), None);
 }
 
 #[test]

@@ -116,6 +116,7 @@ fn core_production_cfgs_do_not_conflate_wasm32_with_browser() {
         "src/latest.rs",
         "src/marks.rs",
         "src/prefs.rs",
+        "src/prefs/storage.rs",
         "src/prefs/store.rs",
         "src/task.rs",
         "src/task/queue.rs",
