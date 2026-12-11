@@ -54,8 +54,9 @@ impl Tx {
 
     /// In [`El::on_press`](crate::El::on_press),
     /// [`El::on_background_press`](crate::El::on_background_press),
-    /// [`El::on_double_press`](crate::El::on_double_press), and
-    /// [`El::on_middle_press`](crate::El::on_middle_press): where the pointer (mouse or touch)
+    /// [`El::on_double_press`](crate::El::on_double_press),
+    /// [`El::on_middle_press`](crate::El::on_middle_press), and
+    /// [`El::on_press_with`](crate::El::on_press_with): where the pointer (mouse or touch)
     /// activated the element, in the element's own layout points (`x`, `y`, following scroll
     /// and transforms) and in window points (`window_x`, `window_y`). `None` for keyboard
     /// activation, assistive-technology Invoke, and outside press handlers.
@@ -89,6 +90,7 @@ impl Tx {
     /// release's handlers ([`El::on_press`](crate::El::on_press),
     /// [`El::on_double_press`](crate::El::on_double_press),
     /// [`El::on_middle_press`](crate::El::on_middle_press),
+    /// [`El::on_press_with`](crate::El::on_press_with),
     /// [`El::on_secondary_press`](crate::El::on_secondary_press),
     /// [`El::on_link`](crate::El::on_link), [`El::on_link_secondary`](crate::El::on_link_secondary),
     /// and [`Phase::Up`](crate::Phase::Up)).

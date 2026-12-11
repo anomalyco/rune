@@ -112,8 +112,61 @@ pub struct Mods {
 }
 
 impl Mods {
+    /// No modifiers held.
+    pub const NONE: Self = Self {
+        shift: false,
+        cmd: false,
+        alt: false,
+        ctrl: false,
+        logo: false,
+    };
+    /// Shift modifier (`shift: true`).
+    pub const SHIFT: Self = Self { shift: true, ..Self::NONE };
+    /// Platform primary shortcut modifier (`cmd: true`: ⌘ on macOS, Ctrl elsewhere).
+    pub const CMD: Self = Self { cmd: true, ..Self::NONE };
+    /// Alt / Option modifier (`alt: true`).
+    pub const ALT: Self = Self { alt: true, ..Self::NONE };
+    /// Control modifier (`ctrl: true`).
+    pub const CTRL: Self = Self { ctrl: true, ..Self::NONE };
+    /// Super / Windows / Command logo modifier (`logo: true`).
+    pub const LOGO: Self = Self { logo: true, ..Self::NONE };
+
+    /// Combines two modifier sets (`self | other`), usable in `const` contexts.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            shift: self.shift || other.shift,
+            cmd: self.cmd || other.cmd,
+            alt: self.alt || other.alt,
+            ctrl: self.ctrl || other.ctrl,
+            logo: self.logo || other.logo,
+        }
+    }
+
+    /// Whether no modifier flags are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        !(self.shift || self.cmd || self.alt || self.ctrl || self.logo)
+    }
+
     /// Whether the platform's primary shortcut modifier is held: `cmd`.
     pub fn primary(self) -> bool { self.cmd }
+}
+
+impl std::ops::BitOr for Mods {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+
+impl std::ops::BitOrAssign for Mods {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = self.union(rhs);
+    }
 }
 
 /// Extended modifier and lock key state queried through `Tx::key_modifier_state`.

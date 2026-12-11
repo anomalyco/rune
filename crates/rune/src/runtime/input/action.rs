@@ -45,6 +45,8 @@ pub(in crate::runtime) enum Action {
     DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
     /// `El::on_middle_press`.
     MiddlePress(String, Option<PointerEvent>),
+    /// `El::on_press_with`: pointer-only modifier-chord press (path, down-time modifiers, touch tap, press point).
+    ModifiedPress(String, crate::Mods, bool, Option<PointerEvent>),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     AnyPress(String, crate::PointerButton, PointerEvent),
     /// A text's link and the button that clicked it (the primary or the middle).
@@ -340,7 +342,7 @@ fn reads_text_layout(action: &Action) -> bool {
         },
         Action::Physical(_, Some(fb), _) if fb.has_commands() => true,
         Action::EditCommands(_) => true,
-        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) => true,
+        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) => true,
         _ => false,
     }
 }

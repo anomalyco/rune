@@ -7,6 +7,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let capture_inside = if self.pointer.pressing() {
             self.pointer.press_inside()
+                && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())
         } else if self.pointer.secondary_held() {
             !self.pointer.left() && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y))
         } else {

@@ -96,6 +96,36 @@ impl El {
         self.handlers.on_middle_press = Some(handler.into_tx_handler().0);
         self
     }
+    /// Installs a pointer-only primary press handler for a non-empty modifier chord (`Alt+click`,
+    /// `Cmd+click`, `Ctrl+Shift+click`, etc.) without promoting the element's role to `"button"`,
+    /// advertising an AccessKit `Click` action, taking keyboard focus, or showing pressed paint.
+    ///
+    /// Hit-tested like [`El::on_press`]: the topmost live, enabled element wins, interactive
+    /// children that own primary presses keep their clicks, and overlying popups or modals block
+    /// presses behind them. When the modifiers held at pointer-down match `mods` (folded for the
+    /// active [`KeyPlatform`](crate::KeyPlatform): [`Mods::CMD`](crate::Mods::CMD) is ⌘ on macOS
+    /// and Ctrl elsewhere), releasing inside the element runs `handler` instead of plain
+    /// `on_press`. Plain clicks and presses with other modifiers leave `on_press` and ancestor
+    /// press handlers intact.
+    ///
+    /// Distinct chords stack on the same element; registering the same `mods` again replaces its
+    /// handler and moves it to the latest registration position (so when two chords alias on the
+    /// active platform, such as `Mods::CMD` and `Mods::CTRL` off macOS, the latest registration
+    /// always wins). An empty [`Mods::NONE`](crate::Mods::NONE) is a no-op so it never intercepts
+    /// plain clicks. Accepts any [`IntoPressHandler`].
+    #[inline]
+    pub fn on_press_with<M>(mut self, mods: crate::Mods, handler: impl IntoPressHandler<M>) -> Self {
+        if mods.is_empty() {
+            return self;
+        }
+        let f = handler.into_tx_handler().0;
+        let list = self.handlers.modified_presses.get_or_insert_with(Box::default);
+        if let Some(pos) = list.iter().position(|entry| entry.mods == mods) {
+            list.remove(pos);
+        }
+        list.push(crate::el::ModifiedPress { mods, handler: f });
+        self
+    }
 
     /// Secondary release inside the captured element (right-click or macOS control-click), at a
     /// point in window points: a context menu's anchor. [`El::on_secondary_press_local`] gives

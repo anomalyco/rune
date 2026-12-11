@@ -618,7 +618,7 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
     let crate::el::HandlersRare {
         on_a11y_action, custom_a11y_actions, on_magic_tap, on_paste, on_window_focus, on_spellcheck, on_spellcheck_languages,
         modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
-        on_middle_press, on_any_press, on_pressing_change, on_focus_change, on_focus_within_change,
+        on_middle_press, modified_presses, on_any_press, on_pressing_change, on_focus_change, on_focus_within_change,
         hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock, gestures, on_drag,
         drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis, edge_drags,
         long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag,
@@ -646,6 +646,11 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,
             (Some(xa), Some(xb)) => xa.len() == xb.len() && xa.iter().zip(xb.iter()).all(|(x, y)| x.id == y.id && x.label == y.label),
+            _ => false,
+        }
+        && match (&a.modified_presses, modified_presses) {
+            (None, None) => true,
+            (Some(ma), Some(mb)) => ma.len() == mb.len() && ma.iter().zip(mb.iter()).all(|(x, y)| x.mods == y.mods),
             _ => false,
         }
         && a.on_paste.as_ref().map(|p| p.rich) == on_paste.as_ref().map(|p| p.rich)
