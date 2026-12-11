@@ -117,6 +117,32 @@ impl Shelves {
         self.used_rows
     }
 
+    /// Sum of heights of active (`live > 0`) bands on this shelf page.
+    pub(crate) fn live_rows(&self) -> u32 {
+        self.bands.iter().filter(|b| b.live > 0).map(|b| b.h).sum()
+    }
+
+    /// Removes empty bands (`live == 0`) and slides active bands up contiguously from `y = 0`,
+    /// returning `(old_y, new_y, h)` in ascending `old_y` order for every moved band.
+    pub(crate) fn compact_bands(&mut self) -> Vec<(u32, u32, u32)> {
+        let mut shifts = Vec::new();
+        let mut next_y = 0u32;
+        self.bands.retain_mut(|band| {
+            if band.live == 0 {
+                return false;
+            }
+            let old_y = band.y;
+            if old_y != next_y {
+                shifts.push((old_y, next_y, band.h));
+                band.y = next_y;
+            }
+            next_y += band.h;
+            true
+        });
+        self.used_rows = next_y;
+        shifts
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.used_rows == 0
     }
@@ -166,7 +192,7 @@ impl Shelves {
         }
     }
 
-    fn alloc_shelf(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+    pub(crate) fn alloc_shelf(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         if w == 0 || h == 0 || w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE {
             return None;
         }
@@ -690,8 +716,80 @@ impl ImagePage {
         self.bump_content_gen();
     }
 
+    pub(crate) fn rounded_rows(rows: u32) -> u32 {
+        rows.next_power_of_two().clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE)
+    }
+
     pub(crate) fn target_rows(&self) -> u32 {
-        self.shelves.used_rows().next_power_of_two().clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE)
+        Self::rounded_rows(self.shelves.used_rows())
+    }
+
+    /// Shifts CPU pixel rows in place for vertically compacted bands `(old_y, new_y, h)` (sorted
+    /// by ascending `old_y` with `new_y < old_y`).
+    pub(crate) fn shift_cpu_bands(&mut self, shifts: &[(u32, u32, u32)]) {
+        if self.data.is_empty() || shifts.is_empty() {
+            return;
+        }
+        let row_bytes = self.width as usize * 4;
+        for &(old_y, new_y, h) in shifts {
+            let src_start = old_y as usize * row_bytes;
+            let src_end = (old_y + h) as usize * row_bytes;
+            let dst_start = new_y as usize * row_bytes;
+            if src_end <= self.data.len() && dst_start < src_start {
+                self.data.copy_within(src_start..src_end, dst_start);
+            }
+        }
+    }
+
+    /// Rebuilds `self.data` at `target_h` rows by copying each live slot from `old` to `new`.
+    pub(crate) fn repack_cpu_slots(&mut self, target_h: u32, placements: &[([u32; 4], [u32; 4])]) {
+        if self.data.is_empty() {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        let mut out = vec![0u8; stride.saturating_mul(target_h as usize)];
+        for &([ox, oy, w, h], [nx, ny, _, _]) in placements {
+            let copy_bytes = w as usize * 4;
+            for line in 0..h as usize {
+                let src = (oy as usize + line) * stride + ox as usize * 4;
+                let dst = (ny as usize + line) * stride + nx as usize * 4;
+                if src + copy_bytes <= self.data.len() && dst + copy_bytes <= out.len() {
+                    out[dst..dst + copy_bytes].copy_from_slice(&self.data[src..src + copy_bytes]);
+                }
+            }
+        }
+        self.data = out;
+    }
+
+    /// Remaps queued GPU writes on this page after vertical band compaction.
+    pub(crate) fn shift_pending_bands(&mut self, shifts: &[(u32, u32, u32)]) {
+        if self.pending.is_empty() || shifts.is_empty() {
+            return;
+        }
+        for p in &mut self.pending {
+            if let Ok(idx) = shifts.binary_search_by_key(&p.slot_y, |&(old_y, _, _)| old_y) {
+                let (old_y, new_y, _) = shifts[idx];
+                p.y = p.y.saturating_sub(old_y).saturating_add(new_y);
+                p.slot_y = new_y;
+            }
+        }
+    }
+
+    /// Remaps queued GPU writes on this page after full shelf repacking.
+    pub(crate) fn remap_pending(&mut self, placements: &[([u32; 4], [u32; 4])]) {
+        if self.pending.is_empty() || placements.is_empty() {
+            return;
+        }
+        for p in &mut self.pending {
+            if let Some(&([ox, oy, _, _], [nx, ny, _, _])) = placements.iter().find(|&&([ox, oy, ow, oh], _)| {
+                p.slot_x == ox && p.slot_y == oy && p.slot_w == ow && p.slot_h == oh
+            }) {
+                p.x = p.x.saturating_sub(ox).saturating_add(nx);
+                p.y = p.y.saturating_sub(oy).saturating_add(ny);
+                p.slot_x = nx;
+                p.slot_y = ny;
+            }
+        }
     }
 
     pub(crate) fn shrink_to_fit_rows(&mut self) {
