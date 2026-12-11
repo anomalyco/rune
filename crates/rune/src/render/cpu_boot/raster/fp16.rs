@@ -13,6 +13,29 @@ pub(in super::super) fn f16(v: f32) -> f32 {
     (v * M).trunc() / M
 }
 
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[inline(always)]
+fn has_f16c() -> bool {
+    if cfg!(target_feature = "f16c") {
+        return true;
+    }
+    static F16C: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let v = F16C.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    detect_f16c(&F16C)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[cold]
+#[inline(never)]
+fn detect_f16c(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::arch::is_x86_feature_detected!("f16c");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 /// `f16` on four values at once: F16C's conversion where the CPU has it.
 /// Disabled on Android `x86_64`, where emulators (`-qemu -cpu qemu64`) falsely advertise
 /// `F16C` via CPUID and trap with `SIGILL` on `vcvtps2ph` / `vcvtph2ps` (Ref #4059).
@@ -20,7 +43,7 @@ pub(in super::super) fn f16(v: f32) -> f32 {
 #[allow(unsafe_code)]
 pub(in super::super) fn f16x4(v: [f32; 4]) -> [f32; 4] {
     #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-    if std::arch::is_x86_feature_detected!("f16c") {
+    if has_f16c() {
         // SAFETY: the CPU has F16C (checked).
         return unsafe { f16x4_f16c(v) };
     }

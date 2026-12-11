@@ -486,7 +486,18 @@ impl PreparedTriangle {
 impl Painter<'_, '_> {
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn put_cov(&mut self, x: u32, y: u32, px: f32, py: f32, cov: f32, fill: [f32; 4], whole: (f32, f32), clip: &Clip) {
+    fn put_cov(
+        &mut self,
+        x: u32,
+        y: u32,
+        px: f32,
+        py: f32,
+        cov: f32,
+        fill: [f32; 4],
+        whole: (f32, f32),
+        row_alpha: f32,
+        clip: &Clip,
+    ) {
         if cov == 0.0 {
             return;
         }
@@ -494,7 +505,7 @@ impl Painter<'_, '_> {
         if c == [0.0; 4] {
             return;
         }
-        let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+        let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
         self.stats.shaded_px += 1;
         if a > 0.0 {
             self.put(x, y, c.map(|v| v * a));
@@ -516,12 +527,17 @@ impl Painter<'_, '_> {
                 continue;
             }
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 {
+                continue;
+            }
             let apy = py - prep.a[1];
             let whole = seg.whole;
             let ((sx, ex), (ia, ib), span_col) = prep.row_bounds(py, apy, r[0], r[2], whole, fill);
             if sx >= ex {
                 continue;
             }
+            let span_col = if row_alpha == 1.0 { span_col } else { span_col.map(|v| v * row_alpha) };
             for (va, vb) in seg.vis.iter() {
                 let (va, vb) = (va.max(sx), vb.min(ex));
                 if vb <= va {
@@ -529,12 +545,12 @@ impl Painter<'_, '_> {
                 }
                 for x in va..ia.clamp(va, vb) {
                     let px = x as f32 + 0.5;
-                    self.put_cov(x, y, px, py, prep.eval(px, apy), fill, whole, clip);
+                    self.put_cov(x, y, px, py, prep.eval(px, apy), fill, whole, row_alpha, clip);
                 }
                 self.put_span(ia.max(va), ib.min(vb), y, span_col);
                 for x in ib.clamp(va, vb)..vb {
                     let px = x as f32 + 0.5;
-                    self.put_cov(x, y, px, py, prep.eval(px, apy), fill, whole, clip);
+                    self.put_cov(x, y, px, py, prep.eval(px, apy), fill, whole, row_alpha, clip);
                 }
             }
         }
@@ -556,11 +572,16 @@ impl Painter<'_, '_> {
                 continue;
             }
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 {
+                continue;
+            }
             let whole = seg.whole;
             let ((sx, ex), (ia, ib)) = prep.row_bounds(py, r[0], r[2], whole);
             if sx >= ex {
                 continue;
             }
+            let span_col = if row_alpha == 1.0 { fill } else { fill.map(|v| v * row_alpha) };
             for (va, vb) in seg.vis.iter() {
                 let (va, vb) = (va.max(sx), vb.min(ex));
                 if vb <= va {
@@ -568,12 +589,12 @@ impl Painter<'_, '_> {
                 }
                 for x in va..ia.clamp(va, vb) {
                     let px = x as f32 + 0.5;
-                    self.put_cov(x, y, px, py, prep.eval(px, py), fill, whole, clip);
+                    self.put_cov(x, y, px, py, prep.eval(px, py), fill, whole, row_alpha, clip);
                 }
-                self.put_span(ia.max(va), ib.min(vb), y, fill);
+                self.put_span(ia.max(va), ib.min(vb), y, span_col);
                 for x in ib.clamp(va, vb)..vb {
                     let px = x as f32 + 0.5;
-                    self.put_cov(x, y, px, py, prep.eval(px, py), fill, whole, clip);
+                    self.put_cov(x, y, px, py, prep.eval(px, py), fill, whole, row_alpha, clip);
                 }
             }
         }

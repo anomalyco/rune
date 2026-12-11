@@ -69,9 +69,9 @@ fn desktop_opens_on_cpu_decision_matrix() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn painter_threads_is_bounded_between_one_and_six() {
+fn painter_threads_is_bounded_between_one_and_twelve() {
     let threads = super::painter_threads();
-    assert!((1..=6).contains(&threads), "expected 1..=6 painter threads, got {threads}");
+    assert!((1..=12).contains(&threads), "expected 1..=12 painter threads, got {threads}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

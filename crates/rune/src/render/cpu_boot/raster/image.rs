@@ -26,14 +26,19 @@ impl Painter<'_, '_> {
         {
             for (y, seg) in row_segments(&segs, r[1]..r[3]) {
                 let py = y as f32 + 0.5;
-                let (whole, (ia, ib)) = (seg.whole, seg.solid);
+                let row_alpha = seg.row_alpha(clip, py);
+                if row_alpha <= 0.0 {
+                    continue;
+                }
+                let whole = seg.whole;
+                let (ia, ib) = if row_alpha == 1.0 { seg.solid } else { (r[2], r[2]) };
                 let mut edge_row: Option<Option<ImageRow<'_>>> = None;
                 for (va, vb) in seg.vis.iter() {
                     let left_end = ia.clamp(va, vb);
                     if va < left_end {
                         let row = *edge_row.get_or_insert_with(|| prep.prepare_row(y));
                         if let Some(row) = row {
-                            self.image_edge_run(&prep, &row, clip, whole, y, py, va..left_end);
+                            self.image_edge_run(&prep, &row, clip, whole, row_alpha, y, py, va..left_end);
                         }
                     }
                     let mid_a = ia.max(va);
@@ -57,7 +62,7 @@ impl Painter<'_, '_> {
                     if right_start < vb {
                         let row = *edge_row.get_or_insert_with(|| prep.prepare_row(y));
                         if let Some(row) = row {
-                            self.image_edge_run(&prep, &row, clip, whole, y, py, right_start..vb);
+                            self.image_edge_run(&prep, &row, clip, whole, row_alpha, y, py, right_start..vb);
                         }
                     }
                 }
@@ -66,15 +71,19 @@ impl Painter<'_, '_> {
             return;
         }
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 {
+                continue;
+            }
             let Some(row) = prep.prepare_row(y) else {
                 continue;
             };
-            let py = y as f32 + 0.5;
             let (whole, (ia, ib)) = (seg.whole, seg.solid);
             for (va, vb) in seg.vis.iter() {
                 let left_end = ia.clamp(va, vb);
                 if va < left_end {
-                    self.image_edge_run(&prep, &row, clip, whole, y, py, va..left_end);
+                    self.image_edge_run(&prep, &row, clip, whole, row_alpha, y, py, va..left_end);
                 }
                 let mid_a = ia.max(va);
                 let mid_b = ib.min(vb);
@@ -84,11 +93,11 @@ impl Painter<'_, '_> {
                         continue;
                     }
                     self.stats.shaded_px += 1;
-                    self.put(x, y, c);
+                    self.put(x, y, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) });
                 }
                 let right_start = ib.clamp(va, vb);
                 if right_start < vb {
-                    self.image_edge_run(&prep, &row, clip, whole, y, py, right_start..vb);
+                    self.image_edge_run(&prep, &row, clip, whole, row_alpha, y, py, right_start..vb);
                 }
             }
         }
@@ -103,6 +112,7 @@ impl Painter<'_, '_> {
         row: &ImageRow<'_>,
         clip: &Clip,
         whole: (f32, f32),
+        row_alpha: f32,
         y: u32,
         py: f32,
         xs: std::ops::Range<u32>,
@@ -114,7 +124,7 @@ impl Painter<'_, '_> {
                 continue;
             }
             let a = if px >= whole.0 && px <= whole.1 {
-                1.0
+                row_alpha
             } else {
                 clip.alpha([px, py])
             };

@@ -134,6 +134,10 @@ impl Painter<'_, '_> {
                 continue;
             }
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 {
+                continue;
+            }
             let (whole, vis) = (seg.whole, &seg.vis);
             let row = shade::shadow_row(i, py);
             if row.is_zero_row() {
@@ -164,7 +168,8 @@ impl Painter<'_, '_> {
             let (fa, fb, flat) = match row.flat() {
                 Some((reach, cov)) => {
                     let (fa, fb) = flat_bounds(reach, cx, 0.0, whole, r[0], r[2]);
-                    (fa, fb, i.fill.map(|v| v * cov))
+                    let c = i.fill.map(|v| v * cov);
+                    (fa, fb, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) })
                 }
                 None => (r[2], r[2], [0.0; 4]),
             };
@@ -214,7 +219,7 @@ impl Painter<'_, '_> {
                     if c == [0.0; 4] {
                         continue;
                     }
-                    let a = if (whole.0..=whole.1).contains(&px) { 1.0 } else { clip.alpha([px, py]) };
+                    let a = if (whole.0..=whole.1).contains(&px) { row_alpha } else { clip.alpha([px, py]) };
                     self.stats.shaded_px += 1;
                     if a > 0.0 {
                         self.put(x, y, c.map(|v| v * a));
@@ -228,8 +233,8 @@ impl Painter<'_, '_> {
     /// A blurred `KIND_INSET` (`i.params[2] >= INSET_SHARP_SIGMA`): reuses `ShadowRow` with the
     /// spread-adjusted inner box, skips provably invisible lit interiors at depth 0, fast-fills
     /// constant-coverage spans (flat middle/interior and zero-`lit` exterior rows) where the
-    /// outer box and clip are whole, and caches per-column erf sums across straight-side rows.
-    /// Sharp insets (`params[2] < INSET_SHARP_SIGMA`) never enter this method.
+    /// outer box and clip are whole or row-constant, and caches per-column erf sums across
+    /// straight-side rows. Sharp insets (`params[2] < INSET_SHARP_SIGMA`) never enter this method.
     pub(super) fn inset_blurred(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
         let center = [i.rect[0] + half[0], i.rect[1] + half[1]];
@@ -253,19 +258,24 @@ impl Painter<'_, '_> {
                 continue;
             }
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 {
+                continue;
+            }
             let qy = py - center[1];
             let (whole, (ia, ib), vis) = (seg.whole, seg.solid, &seg.vis);
             let row = shade::inset_shadow_row(i, py);
             if row.is_zero_row() {
                 // `lit == 0.0` across the entire row, so `1 - clamp01(lit) == 1.0`:
-                // pixels inside `ia..ib` (`outer box_cov == 1` and `clip == 1`) have constant
-                // colour `i.fill`; only outer/clip edge pixels need `box_cov`.
-                let skip_fill = can_skip_flat(self.depth, i.fill);
+                // pixels inside `ia..ib` (`outer box_cov == 1` and row-constant clip) have constant
+                // colour `row_fill`; only outer/clip edge pixels need `box_cov`.
+                let row_fill = if row_alpha == 1.0 { i.fill } else { i.fill.map(|v| v * row_alpha) };
+                let skip_fill = can_skip_flat(self.depth, row_fill);
                 for (va, vb) in vis.iter() {
                     let mid_a = ia.max(va);
                     let mid_b = ib.min(vb);
                     if !skip_fill && mid_b > mid_a {
-                        self.put_span(mid_a, mid_b, y, i.fill);
+                        self.put_span(mid_a, mid_b, y, row_fill);
                     }
                     for x in (va..ia.clamp(va, vb)).chain(ib.clamp(va, vb)..vb) {
                         let px = x as f32 + 0.5;
@@ -277,7 +287,7 @@ impl Painter<'_, '_> {
                         if c == [0.0; 4] {
                             continue;
                         }
-                        let a = if (whole.0..=whole.1).contains(&px) { 1.0 } else { clip.alpha([px, py]) };
+                        let a = if (whole.0..=whole.1).contains(&px) { row_alpha } else { clip.alpha([px, py]) };
                         self.stats.shaded_px += 1;
                         if a > 0.0 {
                             self.put(x, y, c.map(|v| v * a));
@@ -290,12 +300,13 @@ impl Painter<'_, '_> {
                 key = Some(row.key());
                 sums = [f32::NAN; TILE_W as usize];
             }
-            // Constant-`lit` span inside `ia..ib` (where both `outer box_cov == 1` and `clip == 1`).
+            // Constant-`lit` span inside `ia..ib` (where `outer box_cov == 1` and clip is row-constant).
             let (sa, sb, flat) = match row.flat() {
                 Some((reach, lit_cov)) if ib > ia => {
                     let (fa, fb) = flat_bounds(reach, center[0], i.uv[0], whole, ia, ib);
                     let inv = 1.0 - lit_cov.clamp(0.0, 1.0);
-                    (fa, fb, i.fill.map(|v| v * inv))
+                    let c = i.fill.map(|v| v * inv);
+                    (fa, fb, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) })
                 }
                 _ => (r[2], r[2], [0.0; 4]),
             };
@@ -336,7 +347,7 @@ impl Painter<'_, '_> {
                     if c == [0.0; 4] {
                         continue;
                     }
-                    let a = if (whole.0..=whole.1).contains(&px) { 1.0 } else { clip.alpha([px, py]) };
+                    let a = if (whole.0..=whole.1).contains(&px) { row_alpha } else { clip.alpha([px, py]) };
                     self.stats.shaded_px += 1;
                     if a > 0.0 {
                         self.put(x, y, c.map(|v| v * a));

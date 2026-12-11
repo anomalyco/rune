@@ -75,14 +75,31 @@ pub(super) fn run_with_cache(
     let turned = turn::prerender(scene, bins, tiles, exec, wide);
     let mut local_blur = backdrop::BlurScratch::default();
     let blur = blur.unwrap_or(&mut local_blur);
+    // Scope multi-phase backdrop-blur barriers strictly to dirty tiles overlapping a blur's
+    // sampled region (`bins.quiet`); every other dirty tile paints its full `0..u32::MAX`
+    // instance range in phase 0 and is never revisited.
+    let mut blur_tiles = Vec::new();
     if !bins.blurs.is_empty() {
+        for &t in tiles {
+            if bins.quiet[t as usize] {
+                blur_tiles.push(t);
+            }
+        }
+    }
+    let active_blurs = !blur_tiles.is_empty();
+    if active_blurs {
         blur.begin_frame();
     }
-    // A backdrop blur splits the frame: what's under it is painted everywhere first.
-    let mut from = 0;
+    let phases = if active_blurs { bins.blurs.len() } else { 0 };
+    let mut from = 0u32;
     let scratch_pool = exec.scratch_pool();
-    for phase in 0..=bins.blurs.len() {
-        let until = bins.blurs.get(phase).map_or(u32::MAX, |(n, _)| *n);
+    for phase in 0..=phases {
+        let until = if active_blurs {
+            bins.blurs.get(phase).map_or(u32::MAX, |(n, _)| *n)
+        } else {
+            u32::MAX
+        };
+        let phase_tiles: &[u32] = if phase == 0 { tiles } else { &blur_tiles };
         let next = AtomicUsize::new(0);
         let done = blur.results();
         let sum_span_px = AtomicU64::new(0);
@@ -122,11 +139,11 @@ pub(super) fn run_with_cache(
                 // pixels of each row, about a page), so threads fault in pages of their own rather
                 // than all queuing on the same ones (a fresh buffer: 12,969 to 9,992 µs); a small or
                 // instance-dense frame goes one tile at a time so skewed canvases stay balanced.
-                let chunk = if tiles.len() > 512 && bins.len() <= tiles.len().saturating_mul(64) { 16 } else { 1 };
+                let chunk = if phase_tiles.len() > 512 && bins.len() <= phase_tiles.len().saturating_mul(64) { 16 } else { 1 };
                 loop {
                     let at = next.fetch_add(chunk, Ordering::Relaxed);
-                    if at >= tiles.len() { break; }
-                    for &t in &tiles[at..(at + chunk).min(tiles.len())] {
+                    if at >= phase_tiles.len() { break; }
+                    for &t in &phase_tiles[at..(at + chunk).min(phase_tiles.len())] {
                         let t = t as usize;
                         let began = crate::time::now();
                         painter.tile = painter.tile_rect(t as u32 % bins.cols, t as u32 / bins.cols);
@@ -135,15 +152,27 @@ pub(super) fn run_with_cache(
                             painter.stats.cleared += 1;
                         }
                         let list = bins.tile(t);
-                        let (a, b) = (list.partition_point(|&n| n < from), list.partition_point(|&n| n < until));
-                        painter.occluders(&list[a..b]);
-                        for &n in &list[a..b] {
-                            let b = bins.bounds[n as usize];
-                            let tile = painter.tile;
-                            let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
-                            if r[2] > r[0] && r[3] > r[1] { painter.draw(n, r); }
+                        let tile_until = if phase == 0 && (!active_blurs || !bins.quiet[t]) {
+                            u32::MAX
+                        } else {
+                            until
+                        };
+                        let a = if from == 0 { 0 } else { list.partition_point(|&n| n < from) };
+                        let b = if tile_until == u32::MAX {
+                            list.len()
+                        } else {
+                            list.partition_point(|&n| n < tile_until)
+                        };
+                        if a < b {
+                            painter.occluders(&list[a..b]);
+                            for &n in &list[a..b] {
+                                let b = bins.bounds[n as usize];
+                                let tile = painter.tile;
+                                let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
+                                if r[2] > r[0] && r[3] > r[1] { painter.draw(n, r); }
+                            }
+                            painter.depth = 0;
                         }
-                        painter.depth = 0;
                         painter.stats.slowest_tile_ns = painter.stats.slowest_tile_ns.max(super::ns(began.elapsed()));
                     }
                 }
@@ -159,17 +188,21 @@ pub(super) fn run_with_cache(
             sum_cleared.fetch_add(stats.cleared, Ordering::Relaxed);
             sum_slowest_tile_ns.fetch_max(stats.slowest_tile_ns, Ordering::Relaxed);
         };
-        exec.run_indexed(&worker);
+        if phase > 0 && phase_tiles.len() <= 8 {
+            worker(0);
+        } else {
+            exec.run_indexed(&worker);
+        }
         report.span_px += sum_span_px.into_inner();
         report.shaded_px += sum_shaded_px.into_inner();
         report.glyph_px += sum_glyph_px.into_inner();
         report.cleared += sum_cleared.into_inner();
         report.slowest_tile_ns = report.slowest_tile_ns.max(sum_slowest_tile_ns.into_inner());
-        if let Some((n, rec)) = bins.blurs.get(phase) {
+        if active_blurs && let Some((n, rec)) = bins.blurs.get(phase) {
             let px: &[u8] = &*target.pixels;
             let stride = target.stride;
             let b = bins.bounds[*n as usize];
-            let shown = tiles.iter().any(|&t| {
+            let shown = blur_tiles.iter().any(|&t| {
                 let (tx, ty) = (t % bins.cols, t / bins.cols);
                 ((tx * TILE_W) as i32) < b[2] && (((tx + 1) * TILE_W) as i32) > b[0] && ((ty * TILE_H) as i32) < b[3] && (((ty + 1) * TILE_H) as i32) > b[1]
             });
@@ -184,7 +217,7 @@ pub(super) fn run_with_cache(
         }
         from = until;
     }
-    if !bins.blurs.is_empty() {
+    if active_blurs {
         blur.end_frame();
     }
     report
@@ -358,31 +391,36 @@ impl Painter<'_, '_> {
     }
 
     /// A box kind pixel by pixel through `shade::boxes`, with `solid`'s interior in one colour per
-    /// row where the clip is whole.
+    /// row where the clip is whole or vertically faded with constant row alpha.
     fn shaded(&mut self, i: &Instance, kind: Kind, r: [u32; 4], clip: &Clip, solid: Option<Solid>) {
         let gradient_row = kind == Kind::Gradient && i.params[0] <= 0.0;
         let segs = self.segments(r, solid, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             if seg.vis.is_empty() { continue; }
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 { continue; }
             let (whole, (ia, ib)) = (seg.whole, seg.solid);
             let c = if gradient_row {
                 let t = ((py - i.rect[1]) / i.rect[3].max(1.0)).clamp(0.0, 1.0);
                 std::array::from_fn(|ch| i.fill[ch] * (1.0 - t) + i.uv[ch] * t)
             } else { i.fill };
+            let span_c = if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) };
             if kind == Kind::Radial && shade::linear_row_outside(i, py, r[0] as f32 + 0.5, r[2] as f32 - 0.5) { continue; }
             for (va, vb) in seg.vis.iter() {
-                for x in va..ia.clamp(va, vb) { self.pixel(i, kind, clip, whole, x, y); }
+                for x in va..ia.clamp(va, vb) { self.pixel(i, kind, clip, whole, row_alpha, x, y); }
                 if kind == Kind::Radial {
                     // A gradient's colour moves along the span; only its coverage is whole there.
                     for x in ia.max(va)..ib.min(vb) {
                         let c = shade::radial(i, [x as f32 + 0.5, py], true);
-                        if c != [0.0; 4] { self.put(x, y, c); }
+                        if c != [0.0; 4] {
+                            self.put(x, y, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) });
+                        }
                     }
                 } else {
-                    self.put_span(ia.max(va), ib.min(vb), y, c);
+                    self.put_span(ia.max(va), ib.min(vb), y, span_c);
                 }
-                for x in ib.clamp(va, vb)..vb { self.pixel(i, kind, clip, whole, x, y); }
+                for x in ib.clamp(va, vb)..vb { self.pixel(i, kind, clip, whole, row_alpha, x, y); }
             }
         }
         self.segs = segs;
@@ -416,6 +454,10 @@ impl Painter<'_, '_> {
                 continue;
             }
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 {
+                continue;
+            }
             let whole = seg.whole;
             let (ha, hb) = match &hole {
                 Some(h) => centres(h.span(py), r[0], r[2]),
@@ -423,10 +465,10 @@ impl Painter<'_, '_> {
             };
             for (va, vb) in seg.vis.iter() {
                 for x in va..ha.clamp(va, vb) {
-                    self.pixel(i, Kind::Dashed, clip, whole, x, y);
+                    self.pixel(i, Kind::Dashed, clip, whole, row_alpha, x, y);
                 }
                 for x in hb.clamp(va, vb)..vb {
-                    self.pixel(i, Kind::Dashed, clip, whole, x, y);
+                    self.pixel(i, Kind::Dashed, clip, whole, row_alpha, x, y);
                 }
             }
         }
@@ -434,11 +476,11 @@ impl Painter<'_, '_> {
     }
 
     #[inline]
-    fn pixel(&mut self, i: &Instance, kind: Kind, clip: &Clip, whole: (f32, f32), x: u32, y: u32) {
+    fn pixel(&mut self, i: &Instance, kind: Kind, clip: &Clip, whole: (f32, f32), row_alpha: f32, x: u32, y: u32) {
         let p = [x as f32 + 0.5, y as f32 + 0.5];
         let c = shade::boxes(i, kind, p);
         if c == [0.0; 4] { return; }
-        let a = if p[0] >= whole.0 && p[0] <= whole.1 { 1.0 } else { clip.alpha(p) };
+        let a = if p[0] >= whole.0 && p[0] <= whole.1 { row_alpha } else { clip.alpha(p) };
         self.stats.shaded_px += 1;
         if a > 0.0 { self.put(x, y, c.map(|v| v * a)); }
     }

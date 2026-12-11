@@ -346,3 +346,175 @@ fn bins_patch_tiles_matches_fresh_bins_across_adds_removes_and_edge_tiles() {
         assert_eq!(patched.tile(t), fresh.tile(t), "patched tile {t} diverged from fresh");
     }
 }
+
+#[test]
+fn clip_row_span_matches_clip_alpha_across_vertical_fade_plain_and_rounded() {
+    use super::super::shade::Clip;
+    use super::{EMPTY, clip_row_span, clip_span};
+    use crate::render::pack_fade;
+
+    let clip_rect = [16.0, 12.0, 112.0, 84.0];
+    let make = |rect: [f32; 4], fade_w: [f32; 4], rounded: bool| -> Clip {
+        let mut inst = quad([0.0, 0.0, 128.0, 96.0], RED);
+        inst.clip = rect;
+        if fade_w != [0.0; 4] {
+            inst.fade = pack_fade(fade_w, rect, rect);
+        }
+        if rounded {
+            inst.round_clip_corners([10.0; 4]);
+        }
+        Clip::of(&inst)
+    };
+
+    let cases = [
+        ("fractional_plain", make([16.25, 12.25, 111.75, 83.75], [0.0; 4], false), false),
+        ("vertical_smoothstep", make(clip_rect, [0.0, 24.0, 0.0, 24.0], false), true),
+        ("vertical_linear", make(clip_rect, [0.0, -24.0, 0.0, -24.0], false), true),
+        ("rounded_vertical_fade", make(clip_rect, [0.0, 24.0, 0.0, 24.0], true), true),
+        ("overlapping_vertical_fade", make([16.0, 20.0, 112.0, 52.0], [0.0, 24.0, 0.0, 24.0], false), true),
+    ];
+
+    for (label, clip, expect_faded_hits) in cases {
+        let mut faded_hits = 0usize;
+        for y in 0..96u32 {
+            let py = y as f32 + 0.5;
+            let (span, row_alpha) = clip_row_span(&clip, py);
+            let full = clip_span(&clip, py);
+            if full.0 > full.1 && span.0 <= span.1 && row_alpha > 0.0 && row_alpha < 1.0 {
+                faded_hits += 1;
+            }
+            if span.0 <= span.1 {
+                for x in 0..128u32 {
+                    let px = x as f32 + 0.5;
+                    if px >= span.0 && px <= span.1 {
+                        assert_eq!(
+                            row_alpha.to_bits(),
+                            clip.alpha([px, py]).to_bits(),
+                            "{label}: row_alpha mismatch at ({px}, {py})",
+                        );
+                    }
+                }
+            }
+        }
+        if expect_faded_hits {
+            assert!(faded_hits > 0, "{label}: expected non-empty faded row spans");
+        }
+    }
+
+    let inv = make([40.0, 40.0, 40.0, 60.0], [0.0, 8.0, 0.0, 8.0], false);
+    assert_eq!(clip_row_span(&inv, 45.5), (EMPTY, 0.0));
+}
+
+#[test]
+fn parallel_bins_across_many_layer_scopes_matches_single_thread() {
+    use super::super::cache::LayerCache;
+    use super::super::image_stamps::ImageStamps;
+    use super::super::raster::Spawn;
+
+    let size = (512u32, 320u32);
+    let mut insts = Vec::with_capacity(2200);
+    insts.push(quad([0.0, 0.0, 512.0, 320.0], RED));
+
+    // 32 small non-scope runs (~55 instances each = ~1,760 visible non-scope instances > PARALLEL_BIN_MIN)
+    // interleaved with Flat, Render, Hidden layers, full-tile rects, and a top-level BackdropBlur.
+    for group in 0..32u32 {
+        let gx = (group % 8) as f32 * 64.0;
+        let gy = (group / 8) as f32 * 80.0;
+        match group % 4 {
+            0 => {
+                for k in 0..55u32 {
+                    let x = gx + (k % 11) as f32 * 5.0;
+                    let y = gy + (k / 11) as f32 * 14.0;
+                    insts.push(quad([x, y, 20.0, 12.0], BLUE));
+                }
+                if group == 4 {
+                    insts.push(Instance {
+                        rect: [128.0, 96.0, 40.0, 35.0],
+                        radii: [8.0; 4],
+                        fill: [0.0, 0.0, 0.0, 0.8],
+                        border: [0.0; 4],
+                        params: [6.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+                        uv: [0.0; 4],
+                        clip: NO_CLIP,
+                        fade: [0; 4],
+                    });
+                }
+                if group == 12 {
+                    insts.push(quad([0.0, 0.0, 128.0, 64.0], RED));
+                }
+            }
+            1 => {
+                let clip = [gx, gy, gx + 64.0, gy + 80.0];
+                insts.push(Instance::begin_layer([gx, gy, 64.0, 80.0], clip, LayerSpec::default()));
+                for k in 0..55u32 {
+                    insts.push(quad([gx + (k % 8) as f32 * 7.0, gy + (k / 8) as f32 * 10.0, 16.0, 10.0], BLUE));
+                }
+                insts.push(Instance::end_layer());
+            }
+            2 => {
+                insts.push(Instance::begin_layer(
+                    [gx, gy, 64.0, 80.0],
+                    NO_CLIP,
+                    LayerSpec { opacity: 0.65, ..LayerSpec::default() },
+                ));
+                for k in 0..55u32 {
+                    insts.push(quad([gx + (k % 8) as f32 * 7.0, gy + (k / 8) as f32 * 10.0, 16.0, 10.0], RED));
+                }
+                insts.push(Instance::end_layer());
+            }
+            _ => {
+                insts.push(Instance::begin_layer(
+                    [gx, gy, 64.0, 80.0],
+                    NO_CLIP,
+                    LayerSpec { opacity: 0.0, ..LayerSpec::default() },
+                ));
+                for k in 0..20u32 {
+                    insts.push(quad([gx + k as f32, gy, 10.0, 10.0], RED));
+                }
+                insts.push(Instance::end_layer());
+                for k in 0..55u32 {
+                    insts.push(quad([gx + (k % 8) as f32 * 7.0, gy + (k / 8) as f32 * 10.0, 16.0, 10.0], BLUE));
+                }
+            }
+        }
+    }
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(&insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);
+
+    let mut single = Bins::default();
+    let mut single_scratch = BinsScratch::default();
+    let mut single_cache = LayerCache::default();
+    let mut single_stamps = ImageStamps::default();
+    single.refill_with_cache(
+        &scene,
+        &mut single_scratch,
+        Some((&mut single_cache, &mut single_stamps, &Spawn(1))),
+    );
+
+    let mut multi = Bins::default();
+    let mut multi_scratch = BinsScratch::default();
+    let mut multi_cache = LayerCache::default();
+    let mut multi_stamps = ImageStamps::default();
+    multi.refill_with_cache(
+        &scene,
+        &mut multi_scratch,
+        Some((&mut multi_cache, &mut multi_stamps, &Spawn(4))),
+    );
+
+    assert_eq!(multi.bounds, single.bounds);
+    assert_eq!(multi.within, single.within);
+    assert_eq!(multi.covered, single.covered);
+    assert_eq!(multi.quiet, single.quiet);
+    assert_eq!(multi.culled, single.culled);
+    assert_eq!(multi.blurs.len(), single.blurs.len());
+    for (a, b) in multi.blurs.iter().zip(&single.blurs) {
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1.region, b.1.region);
+    }
+    assert_eq!(multi.scope, single.scope);
+    assert_eq!(multi.layers.len(), single.layers.len());
+    for t in 0..single.tile_count() {
+        assert_eq!(multi.tile(t), single.tile(t), "parallel tile {t} diverged from single-threaded");
+    }
+}

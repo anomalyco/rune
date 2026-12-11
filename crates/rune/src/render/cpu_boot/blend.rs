@@ -128,6 +128,20 @@ pub(super) fn over_mask_row(dst: &mut [u8], mask: &[u8], fill: [f32; 4], lut: &[
     lanes::over_mask_row(dst, mask, fill, lut)
 }
 
+/// Blends an unclipped grayscale glyph mask span over an `f16`-quantized RGBA layer row `dst`,
+/// matching `Painter::put` at `depth > 0` bit-for-bit, returning the count of non-zero mask
+/// pixels touched.
+#[inline]
+pub(super) fn over_mask_layer_row(
+    dst: &mut [[f32; 4]],
+    mask: &[u8],
+    fill: [f32; 4],
+    lut: &[f32; 256],
+    additive: bool,
+) -> u64 {
+    lanes::over_mask_layer_row(dst, mask, fill, lut, additive)
+}
+
 /// Blends an unclipped LCD subpixel glyph mask span (`3` bytes per pixel) over B, G, R, A pixels
 /// `dst`, returning the count of non-zero triplets touched.
 #[inline]

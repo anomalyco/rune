@@ -134,14 +134,17 @@ impl Painter<'_, '_> {
         let segs = self.segments(r, None, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 { continue; }
             let (whole, vis) = (seg.whole, &seg.vis);
+            let fill_row = if row_alpha == 1.0 { i.fill } else { i.fill.map(|v| v * row_alpha) };
             let ty = i.uv[1] as i32 + (py - i.rect[1]).floor() as i32;
             if !lcd && !filtered {
                 // A mask at rest: one texel a pixel, a row of them per row.
                 if ty < 0 || ty >= rows { continue; }
                 let row = &mask[(ty * side) as usize..((ty + 1) * side) as usize];
                 let t0 = i.uv[0] as i32 + (r[0] as f32 + 0.5 - i.rect[0]).floor() as i32 - r[0] as i32;
-                let (wa, wb) = if self.depth == 0 { centres(whole, r[0], r[2]) } else { (r[2], r[2]) };
+                let (wa, wb) = centres(whole, r[0], r[2]);
                 for (va, vb) in vis.iter() {
                     let valid_a = (0i64 - i64::from(t0)).clamp(i64::from(va), i64::from(vb)) as u32;
                     let valid_b = (i64::from(side) - i64::from(t0)).clamp(i64::from(valid_a), i64::from(vb)) as u32;
@@ -153,7 +156,7 @@ impl Painter<'_, '_> {
                         if v == 0 { continue; }
                         count += 1;
                         let px = x as f32 + 0.5;
-                        let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+                        let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                         let cov = self.pow.tables[table].channel[v as usize];
                         self.put(x, y, i.fill.map(|f| f * cov * a));
                     }
@@ -161,12 +164,24 @@ impl Painter<'_, '_> {
                         let src_off = (i64::from(t0) + i64::from(sa)) as usize;
                         let n = (sb - sa) as usize;
                         let channel = &self.pow.tables[table].channel;
-                        count += blend::over_mask_row(
-                            self.surface.row(sa, y, sb - sa),
-                            &row[src_off..src_off + n],
-                            i.fill,
-                            channel,
-                        );
+                        if self.depth == 0 {
+                            count += blend::over_mask_row(
+                                self.surface.row(sa, y, sb - sa),
+                                &row[src_off..src_off + n],
+                                fill_row,
+                                channel,
+                            );
+                        } else {
+                            let slot_a = self.slot(sa, y);
+                            let top = &mut self.layers[self.depth - 1];
+                            count += blend::over_mask_layer_row(
+                                &mut top.px[slot_a..slot_a + n],
+                                &row[src_off..src_off + n],
+                                fill_row,
+                                channel,
+                                top.additive,
+                            );
+                        }
                     }
                     let tail_a = if sb > sa { sb } else { sa.min(valid_b) };
                     for x in tail_a..valid_b {
@@ -174,7 +189,7 @@ impl Painter<'_, '_> {
                         if v == 0 { continue; }
                         count += 1;
                         let px = x as f32 + 0.5;
-                        let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+                        let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                         let cov = self.pow.tables[table].channel[v as usize];
                         self.put(x, y, i.fill.map(|f| f * cov * a));
                     }
@@ -201,7 +216,7 @@ impl Painter<'_, '_> {
                         let sa = wa.max(full_a);
                         let sb = wb.min(full_b);
                         for x in va..sa.min(vb) {
-                            count += self.glyph_lcd_px(i, x, y, ty, py, whole, clip, by_channel, table, &load);
+                            count += self.glyph_lcd_px(i, x, y, ty, py, whole, row_alpha, clip, by_channel, table, &load);
                         }
                         if sb > sa {
                             let tx0 = (base_tx + i64::from(sa) * stride) as usize;
@@ -211,7 +226,7 @@ impl Painter<'_, '_> {
                                 count += blend::over_lcd_row(
                                     self.surface.row(sa, y, sb - sa),
                                     &row[tx0..tx0 + n * 3],
-                                    i.fill,
+                                    fill_row,
                                     &entry.channel,
                                     lcd_mean,
                                 );
@@ -219,13 +234,13 @@ impl Painter<'_, '_> {
                         }
                         let tail_a = if sb > sa { sb } else { sa.min(vb) };
                         for x in tail_a..vb {
-                            count += self.glyph_lcd_px(i, x, y, ty, py, whole, clip, by_channel, table, &load);
+                            count += self.glyph_lcd_px(i, x, y, ty, py, whole, row_alpha, clip, by_channel, table, &load);
                         }
                     }
                     continue;
                 }
                 for x in vis.iter().flat_map(|(a, b)| a..b) {
-                    count += self.glyph_lcd_px(i, x, y, ty, py, whole, clip, by_channel, table, &load);
+                    count += self.glyph_lcd_px(i, x, y, ty, py, whole, row_alpha, clip, by_channel, table, &load);
                 }
                 continue;
             }
@@ -248,7 +263,7 @@ impl Painter<'_, '_> {
                 if c <= 0.0 { continue; }
                 let cov = if e == 1.0 { c } else { c.powf(e) };
                 count += 1;
-                let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+                let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                 self.put(x, y, i.fill.map(|v| v * cov * a));
             }
         }
@@ -265,6 +280,7 @@ impl Painter<'_, '_> {
         ty: i32,
         py: f32,
         whole: (f32, f32),
+        row_alpha: f32,
         clip: &Clip,
         by_channel: bool,
         table: usize,
@@ -276,7 +292,7 @@ impl Painter<'_, '_> {
         if c3 == [0; 3] {
             return 0;
         }
-        let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+        let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
         let sum = c3[0] as usize + c3[1] as usize + c3[2] as usize;
         let (mean, kc) = {
             let entry = &self.pow.tables[table];
@@ -320,11 +336,13 @@ impl Painter<'_, '_> {
         let segs = self.segments(r, None, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 { continue; }
             let (whole, vis) = (seg.whole, &seg.vis);
             for x in vis.iter().flat_map(|(a, b)| a..b) {
                 let px = x as f32 + 0.5;
                 let local = [(px - i.radii[0]) / across / z, (i.radii[1] - py) / z];
-                let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+                let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                 if subpixel {
                     let dir = if bgr { -1.0 } else { 1.0 };
                     let third = dir * 2.0 * hw / shader_consts::OUTLINE_SUBPIXEL_STRIDE;

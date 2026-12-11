@@ -204,3 +204,72 @@ fn blur_scratch_caps_oversized_buffers_above_4mib_and_keeps_panel_blurs_warm() {
         "output slots > 4 MiB must release on end_frame()",
     );
 }
+
+#[test]
+fn blur_scoped_tile_partitioning_matches_single_thread_and_partial_updates() {
+    use super::super::{CpuPainter, Scene, Target, paint};
+    use crate::pixels::ImageAtlas;
+    use crate::render::KIND_RECT;
+    use crate::text::Atlas;
+
+    let size = (512u32, 320u32); // 8x10 = 80 tiles
+    let stride = size.0 as usize * 4;
+    let clear = [0.06, 0.08, 0.12, 1.0];
+    let rect = |r: [f32; 4], fill: [f32; 4]| Instance {
+        rect: r,
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+
+    let build_scene = |badge_color: [f32; 4], bg_color: [f32; 4], extra_blurs: bool| -> Vec<Instance> {
+        let mut out = vec![rect([0.0, 0.0, 512.0, 320.0], clear)];
+        // High-contrast striped background across the full viewport.
+        for col in 0..32u32 {
+            let fill = if col % 2 == 0 { bg_color } else { [0.16, 0.24, 0.42, 1.0] };
+            out.push(rect([col as f32 * 16.0, 0.0, 16.0, 320.0], fill));
+        }
+        // Small 40x35 floating BackdropBlur ("pill") touching only a handful of tiles.
+        out.push(blur_instance([220.0, 240.0, 40.0, 35.0], 6.0));
+        out.push(rect([220.0, 240.0, 40.0, 35.0], [0.22, 0.26, 0.34, 0.45]));
+        if extra_blurs {
+            // Second overlapping blur + third disjoint blur in top-right corner.
+            out.push(blur_instance([248.0, 248.0, 44.0, 36.0], 5.0));
+            out.push(rect([248.0, 248.0, 44.0, 36.0], [0.35, 0.18, 0.20, 0.35]));
+            out.push(blur_instance([424.0, 16.0, 64.0, 40.0], 4.0));
+            out.push(rect([424.0, 16.0, 64.0, 40.0], [0.15, 0.32, 0.28, 0.40]));
+        }
+        // Post-blur foreground overlays on non-blur tiles (top-left) and over the blur pill.
+        out.push(rect([12.0, 12.0, 96.0, 40.0], badge_color));
+        out.push(rect([230.0, 250.0, 20.0, 15.0], [0.95, 0.85, 0.20, 1.0]));
+        out
+    };
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(4);
+    let mut live_buf = vec![0u8; stride * size.1 as usize];
+
+    let frames = [
+        ([0.85, 0.20, 0.25, 1.0], [0.78, 0.32, 0.18, 1.0], false), // frame 0: full frame, single small blur
+        ([0.20, 0.85, 0.40, 1.0], [0.78, 0.32, 0.18, 1.0], false), // frame 1: dirty ONLY non-blur top-left tiles
+        ([0.20, 0.85, 0.40, 1.0], [0.22, 0.65, 0.82, 1.0], false), // frame 2: dirty blur + non-blur tiles
+        ([0.90, 0.55, 0.15, 1.0], [0.22, 0.65, 0.82, 1.0], true),  // frame 3: cascading + disjoint blurs
+        ([0.35, 0.30, 0.90, 1.0], [0.22, 0.65, 0.82, 1.0], true),  // frame 4: non-blur edit with 3 blurs live
+    ];
+
+    for (idx, &(badge, bg, extra)) in frames.iter().enumerate() {
+        let insts = build_scene(badge, bg, extra);
+        let scene = Scene::new(&insts, &atlas, &images, size, clear).srgb_blend(true);
+        painter
+            .paint(&scene, &mut Target::new(&mut live_buf, size.0, size.1))
+            .expect("live painter paint");
+
+        let mut ref_1 = vec![0u8; stride * size.1 as usize];
+        let mut ref_4 = vec![0u8; stride * size.1 as usize];
+        paint(&scene, &mut Target::new(&mut ref_1, size.0, size.1), 1).expect("1-thread ref");
+        paint(&scene, &mut Target::new(&mut ref_4, size.0, size.1), 4).expect("4-thread ref");
+        assert_eq!(ref_4, ref_1, "frame {idx}: 4-thread blur-scoped raster diverged from 1-thread");
+        assert_eq!(live_buf, ref_1, "frame {idx}: incremental CpuPainter diverged from 1-thread ref");
+    }
+}
