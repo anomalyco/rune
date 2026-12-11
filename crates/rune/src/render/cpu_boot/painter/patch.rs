@@ -24,7 +24,7 @@ const LOCALIZED_MAX_EDITS: usize = 4096;
 /// Maximum occluded tile visits scanned before bailing out so huge primitives moving behind a
 /// full-screen cover never spend unbounded time in tile loops.
 const CULLED_SCAN_MAX: usize = 8192;
-/// Minimum vertical-shift `Glyph`/`Rect` voters before a `>= MIN_SCROLL_TILES` geometry patch
+/// Minimum rigid-shift `Glyph`/`Rect` voters before a `>= MIN_SCROLL_TILES` geometry patch
 /// yields to the full path so `scroll::plan` + `move_tiles` / `ScrollBlit` can run (matching
 /// `scroll::plan`'s `count < 8` threshold).
 const MIN_SCROLL_VOTERS: usize = 8;
@@ -185,8 +185,8 @@ impl CpuPainter {
         self.changed.clear();
         self.patch_scratch.entries.clear();
         let mut has_geom_change = false;
-        let mut dy_votes = [(0i32, 0u16); 4];
-        let mut dy_decrements = 0usize;
+        let mut shift_votes = [((0i32, 0i32), 0u16); 4];
+        let mut shift_decrements = 0usize;
         let mut layer_cur = 0usize;
         let mut tc_layer_cur = 0usize;
 
@@ -257,8 +257,8 @@ impl CpuPainter {
             {
                 return None;
             }
-            if let Some(dy) = vertical_scroll_dy(new, old, h) {
-                record_dy_vote(&mut dy_votes, &mut dy_decrements, dy);
+            if let Some(delta) = scroll_shift_delta(new, old, scene.size) {
+                record_shift_vote(&mut shift_votes, &mut shift_decrements, delta);
             }
             has_geom_change = true;
             self.changed.push(n_u32);
@@ -409,17 +409,17 @@ impl CpuPainter {
             self.dirty.sort_unstable();
         }
 
-        // Yield vertical scroll frames conservatively to the full path so `scroll::plan` +
-        // `move_tiles` / `ScrollBlit` run (`best_count + dy_decrements` upper-bounds every `dy`).
-        let max_possible_dy_votes = dy_votes
+        // Yield rigid scroll/slide frames conservatively to the full path so `scroll::plan` +
+        // `move_tiles` / `ScrollBlit` run (`best_count + shift_decrements` upper-bounds every shift).
+        let max_possible_shift_votes = shift_votes
             .iter()
             .map(|&(_, c)| usize::from(c))
             .max()
             .unwrap_or(0)
-            + dy_decrements;
+            + shift_decrements;
         if has_geom_change
             && dirty_count >= MIN_SCROLL_TILES
-            && max_possible_dy_votes >= MIN_SCROLL_VOTERS
+            && max_possible_shift_votes >= MIN_SCROLL_VOTERS
         {
             return None;
         }
@@ -626,33 +626,42 @@ fn tile_range(b: [i32; 4], cols: u32, rows: u32) -> (u32, u32, u32, u32) {
     )
 }
 
-/// Whole-pixel vertical shift `dy` when `(old, new)` is a rigid vertical move of a `Glyph` or
-/// `Rect` matching `scroll::plan`'s voting criteria.
+/// Whole-pixel 2D shift `(dx, dy)` when `(old, new)` is a rigid move of a `Glyph` or `Rect`
+/// matching `scroll::plan`'s voting criteria.
 #[inline]
-fn vertical_scroll_dy(new: &Instance, old: &Instance, height: u32) -> Option<i32> {
+fn scroll_shift_delta(new: &Instance, old: &Instance, size: (u32, u32)) -> Option<(i32, i32)> {
     if !matches!(new.kind(), Some(Kind::Glyph | Kind::Rect)) || old.kind() != new.kind() {
         return None;
     }
-    if new.rect[0] != old.rect[0] || new.rect[2] != old.rect[2] || new.rect[3] != old.rect[3] {
+    if new.rect[2] != old.rect[2] || new.rect[3] != old.rect[3] {
         return None;
     }
-    let dy = new.rect[1] - old.rect[1];
-    (dy != 0.0 && dy.fract() == 0.0 && dy.abs() < height as f32).then_some(dy as i32)
+    let (dx, dy) = (new.rect[0] - old.rect[0], new.rect[1] - old.rect[1]);
+    ((dx != 0.0 || dy != 0.0)
+        && dx.fract() == 0.0
+        && dy.fract() == 0.0
+        && dx.abs() < size.0 as f32
+        && dy.abs() < size.1 as f32)
+        .then_some((dx as i32, dy as i32))
 }
 
-/// 4-slot Misra-Gries stack counter tracking per-`dy` votes plus `decrements` so
+/// 4-slot Misra-Gries stack counter tracking per-`(dx, dy)` votes plus `decrements` so
 /// `max(count) + decrements` is a sound upper bound on every shift's true vote count.
 #[inline]
-fn record_dy_vote(votes: &mut [(i32, u16); 4], decrements: &mut usize, dy: i32) {
+fn record_shift_vote(
+    votes: &mut [((i32, i32), u16); 4],
+    decrements: &mut usize,
+    delta: (i32, i32),
+) {
     for slot in votes.iter_mut() {
-        if slot.1 > 0 && slot.0 == dy {
+        if slot.1 > 0 && slot.0 == delta {
             slot.1 = slot.1.saturating_add(1);
             return;
         }
     }
     for slot in votes.iter_mut() {
         if slot.1 == 0 {
-            *slot = (dy, 1);
+            *slot = (delta, 1);
             return;
         }
     }

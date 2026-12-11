@@ -331,6 +331,7 @@ pub mod word {
     };
 
     pub const RECT: usize = word_of(offset_of!(Instance, rect));
+    pub const RECT_X: usize = RECT;
     pub const RECT_Y: usize = RECT + 1;
     pub const RADII: usize = word_of(offset_of!(Instance, radii));
     pub const FILL: Range<usize> = word_of(offset_of!(Instance, fill))..word_of(offset_of!(Instance, fill)) + 4;
@@ -339,7 +340,9 @@ pub mod word {
     pub const PARAMS_W: usize = PARAMS + 3;
     pub const UV: usize = word_of(offset_of!(Instance, uv));
     pub const CLIP: usize = word_of(offset_of!(Instance, clip));
+    pub const CLIP_X0: usize = CLIP;
     pub const CLIP_Y0: usize = CLIP + 1;
+    pub const CLIP_X1: usize = CLIP + 2;
     pub const CLIP_Y1: usize = CLIP + 3;
 }
 

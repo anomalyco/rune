@@ -21,6 +21,20 @@ pub struct Points {
 }
 
 impl Points {
+    /// Bitmask of 32-bit word indices in [`Instance`] that hold device-pixel x-coordinates
+    /// besides `rect.x` and `clip`'s x edges.
+    #[inline]
+    pub const fn x_words_mask(self) -> u32 {
+        let Self { radii_xy, radii_zw, border_xy, border_zw, uv_xy } = self;
+        let mut mask = 0u32;
+        if radii_xy { mask |= 1 << word::RADII; }
+        if radii_zw { mask |= 1 << (word::RADII + 2); }
+        if border_xy { mask |= 1 << word::BORDER.start; }
+        if border_zw { mask |= 1 << (word::BORDER.start + 2); }
+        if uv_xy { mask |= 1 << word::UV; }
+        mask
+    }
+
     /// Bitmask of 32-bit word indices in [`Instance`] that hold device-pixel y-coordinates
     /// besides `rect.y` and `clip`'s y edges.
     #[inline]
@@ -33,6 +47,13 @@ impl Points {
         if border_zw { mask |= 1 << (word::BORDER.start + 3); }
         if uv_xy { mask |= 1 << (word::UV + 1); }
         mask
+    }
+
+    /// Bitmask of 32-bit word indices in [`Instance`] that hold device-pixel x- or y-coordinates
+    /// besides `rect.xy` and `clip`.
+    #[inline]
+    pub const fn xy_words_mask(self) -> u32 {
+        self.x_words_mask() | self.y_words_mask()
     }
 }
 

@@ -698,13 +698,22 @@ pub(super) struct Solid {
 }
 
 impl Solid {
-    /// How far in from its top and bottom edges the span stops narrowing for the corners.
-    pub(super) fn bands(&self) -> (f32, f32) {
+    fn corner_reaches(&self) -> [f32; 4] {
         let [x0, y0, x1, y1] = self.edges;
         let m = ((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
-        let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
-        let r = self.radii.map(reach);
+        self.radii.map(|r| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) })
+    }
+
+    /// How far in from its top and bottom edges the span stops narrowing for the corners.
+    pub(super) fn bands(&self) -> (f32, f32) {
+        let r = self.corner_reaches();
         (r[0].max(r[1]).max(self.inset), r[3].max(r[2]).max(self.inset))
+    }
+
+    /// How far in from its left and right edges the span stops narrowing for the corners.
+    pub(super) fn h_bands(&self) -> (f32, f32) {
+        let r = self.corner_reaches();
+        (r[0].max(r[3]).max(self.inset), r[1].max(r[2]).max(self.inset))
     }
 
     /// The pixel centres `[a, b]` on the row with centre `y` that lie at least `inset` inside the

@@ -101,9 +101,9 @@ pub struct Painted {
     pub tiles: usize,
     /// The buffer's changed pixels, `[x0, y0, x1, y1)`, at most eight rectangles.
     pub rects: Vec<[u32; 4]>,
-    /// Rows of the buffer moved by `dy` (down when positive) before the dirty tiles painted:
-    /// a window can scroll its own copy by as much and copy only the rest.
-    pub scrolled: Option<([u32; 4], i32)>,
+    /// Pixels of the buffer moved by `(dx, dy)` (right/down when positive) before the dirty
+    /// tiles painted: a window can shift its own copy by as much and upload only the rest.
+    pub scrolled: Option<([u32; 4], (i32, i32))>,
     /// Hashing tiles, on the calling thread, with telling a scroll and moving its rows.
     pub hash_ns: u64,
     /// Of that, telling whether the frame scrolled (`scroll.rs`), and moving the rows.
@@ -374,27 +374,48 @@ impl CpuPainter {
         // Only a frame that changed many tiles can be a scroll; and a move is kept only when it
         // leaves fewer tiles to paint than the hashes alone do.
         let clear_changed = self.clear != scene.clear.map(f32::to_bits);
+        let atlas_reset = self.resets != scene.atlas_resets;
         let planning = crate::time::now();
-        let mut shift = if all || resized || clear_changed || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
+        let mut shift = if all || resized || clear_changed || atlas_reset || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
         let touched = |s: &scroll::Shift<'_>, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
-            tx * super::bin::TILE_W < s.rect[2] && (tx + 1) * super::bin::TILE_W > s.rect[0] && ty * super::bin::TILE_H < s.rect[3] && (ty + 1) * super::bin::TILE_H > s.rect[1]
+            tx * TILE_W < s.rect[2] && (tx + 1) * TILE_W > s.rect[0] && ty * TILE_H < s.rect[3] && (ty + 1) * TILE_H > s.rect[1]
         };
-        // A tile the move touched holds the right pixels only if it moved whole; any blur tile
-        // dirtied by the scroll rectangle also expands across overlapping blur regions.
+        // Tighten the shift region to the tile bounding box of clean changed tiles inside `s.rect`
+        // so stationary chrome outside a sliding pane stays untouched even under `NO_CLIP`; inside
+        // that box any non-clean tile (e.g. a floating overlay) is dirtied so a rectangular
+        // presenter `ScrollBlit` followed by `dirty_rects` stays pixel-exact.
+        let mut shift_box = [u32::MAX, u32::MAX, 0u32, 0u32];
         let mut shift_dirty = std::mem::take(&mut self.marked);
         if let Some(s) = &shift {
-            shift_dirty.clear();
-            shift_dirty.extend((0..self.next.len()).map(|t| if touched(s, t) { bins.quiet[t] || !s.clean[t] } else { redo[t] }));
-            propagate_blur_damage(bins, &mut shift_dirty);
-            if shift_dirty.iter().filter(|&&d| d).count() >= by_hash {
+            for t in 0..self.next.len() {
+                if touched(s, t) && redo[t] && s.clean[t] && !bins.quiet[t] {
+                    let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
+                    shift_box[0] = shift_box[0].min(tx);
+                    shift_box[1] = shift_box[1].min(ty);
+                    shift_box[2] = shift_box[2].max(tx + 1);
+                    shift_box[3] = shift_box[3].max(ty + 1);
+                }
+            }
+            if shift_box[0] >= shift_box[2] || shift_box[1] >= shift_box[3] {
                 shift = None;
+            } else {
+                let in_box = |t: usize| {
+                    let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
+                    tx >= shift_box[0] && tx < shift_box[2] && ty >= shift_box[1] && ty < shift_box[3]
+                };
+                shift_dirty.clear();
+                shift_dirty.extend((0..self.next.len()).map(|t| if in_box(t) { bins.quiet[t] || !s.clean[t] } else { redo[t] }));
+                propagate_blur_damage(bins, &mut shift_dirty);
+                if shift_dirty.iter().filter(|&&d| d).count() >= by_hash {
+                    shift = None;
+                }
             }
         }
         let moving = crate::time::now();
         if let Some(s) = &shift {
             let movers = (s.clean.iter().filter(|&&c| c).count() / TILES_PER_THREAD).min(self.pool.threads() - 1);
-            move_tiles(&Threads { pool: &self.pool, extra: movers }, target, scene.size, bins.cols, s.clean, s.dy);
+            move_tiles(&Threads { pool: &self.pool, extra: movers }, target, scene.size, bins.cols, s.clean, s.dx, s.dy);
         }
         let moved_at = crate::time::now();
         let dirty_mask = if shift.is_some() { &shift_dirty } else { &redo };
@@ -429,23 +450,23 @@ impl CpuPainter {
         let moved = shift.as_ref().and_then(|s| {
             let mut r = [u32::MAX, u32::MAX, 0u32, 0u32];
             for t in 0..tile_count {
-                if touched(s, t) && !self.marked[t] {
-                    let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
+                let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
+                if tx >= shift_box[0] && tx < shift_box[2] && ty >= shift_box[1] && ty < shift_box[3] && !self.marked[t] {
                     r[0] = r[0].min(tx * TILE_W);
                     r[1] = r[1].min(ty * TILE_H);
                     r[2] = r[2].max(((tx + 1) * TILE_W).min(scene.size.0));
                     r[3] = r[3].max(((ty + 1) * TILE_H).min(scene.size.1));
                 }
             }
-            (r[0] < r[2] && r[1] < r[3]).then_some((r, s.dy))
+            (r[0] < r[2] && r[1] < r[3]).then_some((r, (s.dx, s.dy)))
         });
         let mut final_rects = self.dirty_rects;
         if let Some((r, _)) = moved { final_rects.add_merged(r); }
         let rects = final_rects.to_vec();
         // Suppress the presenter scroll-copy plan if any backdrop blur (previous or current frame)
         // overlaps either the source or destination copy rect; `rects` still covers `moved`.
-        let scrolled = moved.filter(|&(r, dy)| {
-            scroll::blit_for(Some((r, dy)), scene.size).is_some_and(|blit| {
+        let scrolled = moved.filter(|&(r, delta)| {
+            scroll::blit_for(Some((r, delta)), scene.size).is_some_and(|blit| {
                 let prev_blurs = self.prev.as_ref().map_or(&[][..], |p| p.bins.blurs.as_slice());
                 !scroll::blur_overlaps_blit(&bins.blurs, blit) && !scroll::blur_overlaps_blit(prev_blurs, blit)
             })
@@ -457,6 +478,7 @@ impl CpuPainter {
                 prev.instances.extend_from_slice(scene.instances);
                 std::mem::swap(&mut prev.bins, &mut self.spare_bins);
                 scroll::Prev::collect_image_hashes(scene, &self.image_stamps, &mut prev.image_hashes);
+                prev.atlas_resets = scene.atlas_resets;
             }
             None => {
                 let mut image_hashes = Vec::new();
@@ -465,6 +487,7 @@ impl CpuPainter {
                     instances: scene.instances.to_vec(),
                     bins: std::mem::take(&mut self.spare_bins),
                     image_hashes,
+                    atlas_resets: scene.atlas_resets,
                 });
             }
         }
@@ -521,27 +544,96 @@ impl MoveGrid<'_> {
         self.clean[a..b].iter().any(|&c| c)
     }
 
-    /// Copies every contiguous run of clean tiles in tile-row `ty` from `src_row` to `dst_row`.
-    fn copy_spans(&self, dst_row: &mut [u8], src_row: &[u8], ty: u32) {
+    /// Copies every contiguous run of clean tiles in tile-row `ty` from `src_row` to `dst_row`,
+    /// reading `dx` pixels back horizontally (safe for any `dx` because `src_row` and `dst_row`
+    /// are disjoint scanlines).
+    fn copy_spans(&self, dst_row: &mut [u8], src_row: &[u8], ty: u32, dx: i32) {
         let row_clean = self.row_clean(ty);
         let mut tx = 0u32;
         while tx < self.cols {
-            if !row_clean[tx as usize] {
-                tx += 1;
-                continue;
-            }
+            if !row_clean[tx as usize] { tx += 1; continue; }
             let start = tx;
-            while tx < self.cols && row_clean[tx as usize] {
-                tx += 1;
-            }
-            let x0 = (start * TILE_W) as usize * 4;
-            let x1 = (tx * TILE_W).min(self.size.0) as usize * 4;
-            dst_row[x0..x1].copy_from_slice(&src_row[x0..x1]);
+            while tx < self.cols && row_clean[tx as usize] { tx += 1; }
+            let (dst_x0, dst_x1) = (start * TILE_W, (tx * TILE_W).min(self.size.0));
+            let (src_b0, src_b1) = ((dst_x0 as i32 - dx) as usize * 4, (dst_x1 as i32 - dx) as usize * 4);
+            let (dst_b0, dst_b1) = (dst_x0 as usize * 4, dst_x1 as usize * 4);
+            dst_row[dst_b0..dst_b1].copy_from_slice(&src_row[src_b0..src_b1]);
         }
+    }
+
+    /// Shifts every clean tile span in scanline `row` horizontally by `dx` in place via
+    /// `copy_within`: right-to-left when `dx > 0` and left-to-right when `dx < 0` so no span
+    /// overwrites source pixels still needed by a later span on the same row.
+    fn copy_row_horiz(&self, row: &mut [u8], ty: u32, dx: i32) {
+        let row_clean = self.row_clean(ty);
+        let shift_span = |row: &mut [u8], start: u32, end: u32| {
+            let (dst_x0, dst_x1) = (start * TILE_W, (end * TILE_W).min(self.size.0));
+            let (src_b0, src_b1) = ((dst_x0 as i32 - dx) as usize * 4, (dst_x1 as i32 - dx) as usize * 4);
+            row.copy_within(src_b0..src_b1, dst_x0 as usize * 4);
+        };
+        if dx > 0 {
+            let mut tx = self.cols;
+            while tx > 0 {
+                if !row_clean[(tx - 1) as usize] { tx -= 1; continue; }
+                let end = tx;
+                while tx > 0 && row_clean[(tx - 1) as usize] { tx -= 1; }
+                shift_span(row, tx, end);
+            }
+        } else {
+            let mut tx = 0u32;
+            while tx < self.cols {
+                if !row_clean[tx as usize] { tx += 1; continue; }
+                let start = tx;
+                while tx < self.cols && row_clean[tx as usize] { tx += 1; }
+                shift_span(row, start, tx);
+            }
+        }
+    }
+
+    /// Shifts clean tiles horizontally (`dy == 0`) across independent scanlines, parallelizing row
+    /// bands across `exec` when multiple threads are available.
+    fn move_horizontal(&self, exec: &dyn raster::Exec, pixels: &mut [u8], dx: i32) {
+        let row_bytes = self.size.0 as usize * 4;
+        let used_bytes = (self.size.1 as usize - 1) * self.stride + row_bytes;
+        let active = &mut pixels[..used_bytes];
+        if exec.threads() <= 1 {
+            let tile_rows = self.size.1.div_ceil(TILE_H);
+            for ty in 0..tile_rows {
+                if !self.row_clean(ty).iter().any(|&c| c) { continue; }
+                let (a, b) = (ty * TILE_H, ((ty + 1) * TILE_H).min(self.size.1));
+                for y in a..b {
+                    let at = y as usize * self.stride;
+                    self.copy_row_horiz(&mut active[at..at + row_bytes], ty, dx);
+                }
+            }
+            return;
+        }
+        let stride = self.stride;
+        let total = self.size.1 as usize;
+        let workers = exec.threads().max(1);
+        let band = (total / (workers * 2)).max(8).min(total.max(1));
+        let work = Mutex::new((0u32, active.chunks_mut(band * stride)));
+        exec.run(&|| loop {
+            let next = {
+                let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1.next().map(|chunk| {
+                    let y = guard.0;
+                    guard.0 += chunk.len().div_ceil(stride) as u32;
+                    (y, chunk)
+                })
+            };
+            let Some((y_start, chunk)) = next else { break };
+            for (i, dst_row) in chunk.chunks_mut(stride).enumerate() {
+                let ty = (y_start + i as u32) / TILE_H;
+                if !self.row_clean(ty).iter().any(|&c| c) { continue; }
+                self.copy_row_horiz(dst_row, ty, dx);
+            }
+        });
     }
 
     /// Copies one disjoint wave of destination rows starting at `dst_start` from `src_buf` (whose
     /// first byte is row `src_origin`) across `exec`'s threads.
+    #[allow(clippy::too_many_arguments)]
     fn copy_wave(
         &self,
         exec: &dyn raster::Exec,
@@ -549,9 +641,9 @@ impl MoveGrid<'_> {
         src_buf: &[u8],
         dst_start: u32,
         src_origin: u32,
+        dx: i32,
         dy: i32,
     ) {
-        use std::sync::Mutex;
         let stride = self.stride;
         let row_bytes = self.size.0 as usize * 4;
         let shift = dy.unsigned_abs();
@@ -576,91 +668,84 @@ impl MoveGrid<'_> {
                 let src_y = if dy > 0 { y - shift } else { y + shift };
                 let src_at = (src_y - src_origin) as usize * stride;
                 let src_row = &src_buf[src_at..src_at + row_bytes];
-                self.copy_spans(dst_row, src_row, ty);
+                self.copy_spans(dst_row, src_row, ty, dx);
             }
         });
     }
 
-    /// Copies clean tile runs row by row in-place via `copy_within`, merging adjacent clean tiles
-    /// into contiguous horizontal spans.
-    fn move_sequential(&self, pixels: &mut [u8], dy: i32) {
+    /// Copies clean tile runs row by row in-place via `copy_within` (`dy != 0`), merging adjacent
+    /// clean tiles into contiguous horizontal spans.
+    fn move_sequential(&self, pixels: &mut [u8], dx: i32, dy: i32) {
         let tile_rows = self.size.1.div_ceil(TILE_H);
         let shift = dy.unsigned_abs();
         let copy_row = |pixels: &mut [u8], ty: u32, y: u32, src_y: u32| {
             let row_clean = self.row_clean(ty);
-            let dst_row = y as usize * self.stride;
-            let src_row = src_y as usize * self.stride;
+            let (dst_row, src_row) = (y as usize * self.stride, src_y as usize * self.stride);
             let mut tx = 0u32;
             while tx < self.cols {
-                if !row_clean[tx as usize] {
-                    tx += 1;
-                    continue;
-                }
+                if !row_clean[tx as usize] { tx += 1; continue; }
                 let start = tx;
-                while tx < self.cols && row_clean[tx as usize] {
-                    tx += 1;
-                }
-                let x0 = (start * TILE_W) as usize * 4;
-                let x1 = (tx * TILE_W).min(self.size.0) as usize * 4;
-                pixels.copy_within(src_row + x0..src_row + x1, dst_row + x0);
+                while tx < self.cols && row_clean[tx as usize] { tx += 1; }
+                let (dst_x0, dst_x1) = (start * TILE_W, (tx * TILE_W).min(self.size.0));
+                let (src_b0, src_b1) = ((dst_x0 as i32 - dx) as usize * 4, (dst_x1 as i32 - dx) as usize * 4);
+                pixels.copy_within(src_row + src_b0..src_row + src_b1, dst_row + dst_x0 as usize * 4);
             }
         };
         if dy > 0 {
             for ty in (0..tile_rows).rev() {
                 if !self.row_clean(ty).iter().any(|&c| c) { continue; }
                 let (a, b) = (ty * TILE_H, ((ty + 1) * TILE_H).min(self.size.1));
-                for y in (a..b).rev() {
-                    copy_row(pixels, ty, y, y - shift);
-                }
+                for y in (a..b).rev() { copy_row(pixels, ty, y, y - shift); }
             }
         } else {
             for ty in 0..tile_rows {
                 if !self.row_clean(ty).iter().any(|&c| c) { continue; }
                 let (a, b) = (ty * TILE_H, ((ty + 1) * TILE_H).min(self.size.1));
-                for y in a..b {
-                    copy_row(pixels, ty, y, y + shift);
-                }
+                for y in a..b { copy_row(pixels, ty, y, y + shift); }
             }
         }
     }
 }
 
-/// Moves the tiles the scroll left clean `dy` rows (down when positive): each takes what was
-/// `dy` rows back. Adjacent clean tiles on a row copy together as one contiguous span. Larger
-/// shifts (`|dy| >= MIN_WAVE_ROWS`) split into disjoint `|dy|`-row waves whose source and
-/// destination slices don't overlap, running each wave across `threads`'s workers in row order
-/// that reads every row before it is written (bottom up for a move down); smaller shifts copy
-/// sequentially in place. The rest repaint, so they aren't moved.
-pub(super) fn move_tiles(threads: &dyn raster::Exec, target: &mut Target<'_>, size: (u32, u32), cols: u32, clean: &[bool], dy: i32) {
-    let shift = dy.unsigned_abs();
-    if shift == 0 || shift >= size.1 || size.0 == 0 { return; }
+/// Moves the tiles the shift left clean by `(dx, dy)` (right/down when positive): each takes what
+/// was `(dx, dy)` pixels back. Pure horizontal shifts (`dy == 0`) parallelize directly across
+/// independent scanlines with direction-safe `copy_within` spans; vertical and 2D shifts (`dy != 0`)
+/// split large vertical moves (`|dy| >= MIN_WAVE_ROWS`) into disjoint `|dy|`-row waves across
+/// `threads`'s workers in non-clobbering row order, or copy sequentially for small shifts.
+pub(super) fn move_tiles(threads: &dyn raster::Exec, target: &mut Target<'_>, size: (u32, u32), cols: u32, clean: &[bool], dx: i32, dy: i32) {
+    let (sx, sy) = (dx.unsigned_abs(), dy.unsigned_abs());
+    if (sx == 0 && sy == 0) || sx >= size.0 || sy >= size.1 || size.0 == 0 || size.1 == 0 { return; }
     let grid = MoveGrid { size, stride: target.stride, cols, clean };
-    if threads.threads() <= 1 || shift < MIN_WAVE_ROWS {
-        grid.move_sequential(target.pixels, dy);
+    if sy == 0 {
+        grid.move_horizontal(threads, target.pixels, dx);
+        return;
+    }
+    if threads.threads() <= 1 || sy < MIN_WAVE_ROWS {
+        grid.move_sequential(target.pixels, dx, dy);
         return;
     }
     if dy > 0 {
         let mut dst_end = size.1;
-        while dst_end > shift {
-            let dst_start = dst_end.saturating_sub(shift).max(shift);
+        while dst_end > sy {
+            let dst_start = dst_end.saturating_sub(sy).max(sy);
             if grid.any_clean_in_rows(dst_start, dst_end) {
                 let split = dst_start as usize * grid.stride;
                 let (src_buf, dst_rest) = target.pixels.split_at_mut(split);
                 let wave_bytes = ((dst_end - dst_start) as usize * grid.stride).min(dst_rest.len());
-                grid.copy_wave(threads, &mut dst_rest[..wave_bytes], src_buf, dst_start, 0, dy);
+                grid.copy_wave(threads, &mut dst_rest[..wave_bytes], src_buf, dst_start, 0, dx, dy);
             }
             dst_end = dst_start;
         }
     } else {
-        let limit = size.1 - shift;
+        let limit = size.1 - sy;
         let mut dst_start = 0u32;
         while dst_start < limit {
-            let dst_end = (dst_start + shift).min(limit);
+            let dst_end = (dst_start + sy).min(limit);
             if grid.any_clean_in_rows(dst_start, dst_end) {
                 let split = dst_end as usize * grid.stride;
                 let (dst_all, src_buf) = target.pixels.split_at_mut(split);
                 let dst_buf = &mut dst_all[dst_start as usize * grid.stride..];
-                grid.copy_wave(threads, dst_buf, src_buf, dst_start, dst_end, dy);
+                grid.copy_wave(threads, dst_buf, src_buf, dst_start, dst_end, dx, dy);
             }
             dst_start = dst_end;
         }
