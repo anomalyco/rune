@@ -1,6 +1,6 @@
 //! Platforms without a recorder yet: starting fails with a clear message. Fake microphones
 //! still work everywhere.
-use super::control::StoppedDevice;
+use super::control::StopOutcome;
 use super::{MicPermission, Options, Shared};
 use std::path::Path;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub(super) fn resume(session: &Session) {
     match *session {}
 }
 
-pub(super) fn stop(session: Session) -> Result<StoppedDevice, String> {
+pub(super) fn stop(_shared: &Arc<Shared>, _attempt: rune_core::machine::Attempt, session: Session) -> StopOutcome {
     match session {}
 }
 

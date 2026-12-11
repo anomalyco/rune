@@ -176,6 +176,8 @@ pub(crate) struct Shared {
     path: PathBuf,
     opts: Mutex<Options>,
     ctl: Mutex<Control>,
+    /// In-flight asynchronous stop session and completion callbacks (used on web).
+    pending_stop: Mutex<Option<shared::PendingStop>>,
     /// The published level: peak and RMS f32 bits in one word, so reads take no lock and
     /// always see a matching pair.
     level: AtomicU64,
@@ -296,6 +298,7 @@ impl Recorder {
             shared: Arc::new(Shared {
                 opts: Mutex::new(opts),
                 ctl: Mutex::new(Control::new(path.clone())),
+                pending_stop: Mutex::new(None),
                 path,
                 level: AtomicU64::new(pack(Level::SILENT)),
                 faked: AtomicBool::new(false),
@@ -393,13 +396,35 @@ impl Recorder {
         self.shared.settle();
     }
 
-    /// Stops and finalizes the file (blocking for the few milliseconds that takes), returning
-    /// it. After an interruption, returns what was saved. Stopping while `Starting` abandons
-    /// the start; stopping when not recording returns an error and changes nothing.
+    /// Stops and finalizes the file (blocking for the few milliseconds that takes on native
+    /// platforms), returning it. After an interruption, returns what was saved. Stopping while
+    /// `Starting` abandons the start; stopping when not recording returns an error and changes
+    /// nothing.
+    ///
+    /// On web (`wasm32`), browser `MediaRecorder` delivers its final audio chunk asynchronously
+    /// before firing `onstop`, so this starts finalization and returns an error indicating async
+    /// completion; use [`stop_async`](Self::stop_async) or read [`recording`](Self::recording)
+    /// once [`state`](Self::state) reaches [`RecorderState::Stopped`].
     pub fn stop(&self) -> Result<Recording, String> {
-        let result = self.shared.apply(Event::Stop).unwrap_or_else(|| Err(control::NOT_RECORDING.into()));
+        let result = self.shared.stop_sync();
         self.shared.settle();
         result
+    }
+
+    /// Stops recording and invokes `callback` with the finalized [`Recording`] (or error).
+    ///
+    /// On native platforms and headless [`FakeMicrophone`] runs, `callback` runs immediately
+    /// before this method returns. On web (`wasm32`), `callback` runs inside `MediaRecorder`'s
+    /// `onstop` handler after the final `dataavailable` chunk has been assembled into a `Blob`.
+    pub fn stop_async(&self, callback: impl FnOnce(Result<Recording, String>) + Send + 'static) {
+        self.shared.stop_async(Box::new(callback));
+        self.shared.settle();
+    }
+
+    /// The most recently finalized [`Recording`], available once [`state`](Self::state) reaches
+    /// [`RecorderState::Stopped`]. Cleared on the next [`start`](Self::start).
+    pub fn recording(&self) -> Option<Recording> {
+        lock(&self.shared.ctl).last_recording.clone()
     }
 
     /// Stops and deletes the file of a recording in progress (or interrupted), back to

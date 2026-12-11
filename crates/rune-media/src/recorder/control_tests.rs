@@ -146,4 +146,7 @@ fn stopped_device_path_override_replaces_initial_path() {
         [Effect::Silence, Effect::Reply(Ok(rec))] if rec.path == blob_path && rec.duration == 1.25
     ));
     assert_eq!(c.status(), RecorderState::Stopped);
+    assert_eq!(c.last_recording, Some(Recording { path: blob_path, duration: 1.25 }));
+    c.step(Event::Start { path: PathBuf::from("next.webm"), virtual_clock: false }, None);
+    assert_eq!(c.last_recording, None);
 }

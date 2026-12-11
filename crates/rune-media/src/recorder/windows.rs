@@ -9,7 +9,7 @@ use super::container::{
     AudioSink, OPUS_DEFAULT_PRE_SKIP, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE, WavFileWriter,
     WebmFileWriter, f32_to_i16,
 };
-use super::control::StoppedDevice;
+use super::control::StopOutcome;
 use super::pcm;
 use super::{MicPermission, Options, RecordFormat, Shared};
 use crate::audio::wasapi::ComGuard;
@@ -79,8 +79,8 @@ pub(super) fn resume(session: &Session) {
     pcm::resume(session);
 }
 
-pub(super) fn stop(session: Session) -> Result<StoppedDevice, String> {
-    pcm::stop(session)
+pub(super) fn stop(_shared: &Arc<Shared>, _attempt: Attempt, session: Session) -> StopOutcome {
+    StopOutcome::Ready(pcm::stop(session))
 }
 
 pub(super) fn finish(session: Session) {

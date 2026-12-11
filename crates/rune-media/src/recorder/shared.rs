@@ -1,7 +1,7 @@
 //! Carrying out the recorder's effects: [`Shared`] steps the state machine, runs the work that
 //! must happen with the control unlocked, and settles the app's waker.
 
-use super::control::{self, Control, Effect, Event, FakeSession, Phase, Source};
+use super::control::{self, Control, Effect, Event, FakeSession, Phase, Source, StopOutcome, StoppedDevice};
 use super::{FakeMicrophone, Level, MicPermission, Recording, Shared, backend, fake};
 use crate::lock::lock;
 use crate::video::headless_clock;
@@ -27,6 +27,18 @@ impl Control {
     fn now(&self) -> Option<f64> {
         if self.virtual_clock { headless_clock() } else { Some(super::wall_now()) }
     }
+}
+
+pub(super) type StopCallback = Box<dyn FnOnce(Result<Recording, String>) + Send>;
+
+/// Owns an in-flight asynchronous stop session (such as Web `MediaRecorder` waiting for its
+/// final `dataavailable` + `onstop`) and any `stop_async` callbacks waiting on it. Keeping the
+/// session here ensures `onstop` captures only a `Weak` reference (zero `Rc` cycle) and drops
+/// the session cleanly if the last `Recorder` handle is dropped before `onstop` fires.
+pub(super) struct PendingStop {
+    attempt: Attempt,
+    session: Option<backend::Session>,
+    callbacks: Vec<StopCallback>,
 }
 
 /// An effect that runs with the control unlocked, as it blocks, re-enters or does I/O.
@@ -106,7 +118,33 @@ impl Shared {
                 });
                 Some(Event::FakeOpened { attempt, opened })
             }
-            Unlocked::StopDevice { attempt, session } => Some(Event::Stopped { attempt, result: backend::stop(session).map(Box::new) }),
+            Unlocked::StopDevice { attempt, session } => match backend::stop(self, attempt, session) {
+                StopOutcome::Ready(result) => Some(Event::Stopped { attempt, result: result.map(Box::new) }),
+                StopOutcome::Pending(session) => {
+                    let orphan = {
+                        let c = lock(&self.ctl);
+                        if c.is_stopping(attempt) {
+                            let mut pending = lock(&self.pending_stop);
+                            match pending.as_mut() {
+                                Some(p) if p.attempt == attempt => p.session.replace(session),
+                                _ => pending
+                                    .replace(PendingStop {
+                                        attempt,
+                                        session: Some(session),
+                                        callbacks: Vec::new(),
+                                    })
+                                    .and_then(|old| old.session),
+                            }
+                        } else {
+                            Some(session)
+                        }
+                    };
+                    if let Some(session) = orphan {
+                        backend::cancel(session);
+                    }
+                    None
+                }
+            },
             Unlocked::CancelDevice(session) => {
                 backend::cancel(session);
                 None
@@ -169,6 +207,74 @@ impl Shared {
         self.live.set(level.meter());
     }
 
+    /// Stops synchronously on blocking backends, or starts async finalization on web.
+    pub(super) fn stop_sync(self: &Arc<Self>) -> Result<Recording, String> {
+        if let Some(result) = self.apply(Event::Stop) {
+            return result;
+        }
+        let c = lock(&self.ctl);
+        if matches!(c.phase, Phase::Stopping { .. }) {
+            Err(control::FINALIZING_ASYNC.into())
+        } else if let Some(rec) = &c.last_recording
+            && matches!(c.phase, Phase::Stopped)
+        {
+            Ok(rec.clone())
+        } else {
+            Err(control::NOT_RECORDING.into())
+        }
+    }
+
+    /// Stops and invokes `callback` immediately when finalization is synchronous or once the
+    /// backend reports [`stopped`](Self::stopped) asynchronously (web `MediaRecorder::onstop`).
+    pub(super) fn stop_async(self: &Arc<Self>, callback: StopCallback) {
+        if let Some(result) = self.apply(Event::Stop) {
+            callback(result);
+            return;
+        }
+        let immediate = {
+            let c = lock(&self.ctl);
+            match &c.phase {
+                Phase::Stopping { attempt, .. } => {
+                    let attempt = *attempt;
+                    let mut pending = lock(&self.pending_stop);
+                    match pending.as_mut() {
+                        Some(p) if p.attempt == attempt => p.callbacks.push(callback),
+                        _ => {
+                            *pending = Some(PendingStop {
+                                attempt,
+                                session: None,
+                                callbacks: vec![callback],
+                            });
+                        }
+                    }
+                    return;
+                }
+                Phase::Stopped => c
+                    .last_recording
+                    .clone()
+                    .ok_or_else(|| control::NOT_RECORDING.to_owned()),
+                Phase::Failed(e) => Err(e.clone()),
+                _ => Err(control::NOT_RECORDING.to_owned()),
+            }
+        };
+        callback(immediate);
+    }
+
+    #[cfg(test)]
+    pub(super) fn register_pending_callback_for_test(&self, attempt: Attempt, callback: StopCallback) {
+        let mut pending = lock(&self.pending_stop);
+        match pending.as_mut() {
+            Some(p) if p.attempt == attempt => p.callbacks.push(callback),
+            _ => {
+                *pending = Some(PendingStop {
+                    attempt,
+                    session: None,
+                    callbacks: vec![callback],
+                });
+            }
+        }
+    }
+
     /// Tells the app's waker that the state changed. Call with no locks held.
     pub(super) fn settle(&self) {
         let generation = lock(&self.ctl).generation;
@@ -222,6 +328,61 @@ impl Shared {
         self.settle();
     }
 
+    /// Reports an interruption whose backend produced a finalized path (such as a browser `blob:`
+    /// URL assembled inside `MediaRecorder::onstop` after a track ended).
+    #[cfg_attr(
+        not(any(
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn interrupted_with_path(
+        self: &Arc<Self>,
+        attempt: Attempt,
+        reason: String,
+        duration: f64,
+        path: Option<PathBuf>,
+    ) {
+        if let Some(path) = path {
+            let mut c = lock(&self.ctl);
+            if c.current_attempt() == Some(attempt) {
+                c.path = path;
+            }
+        }
+        self.interrupted(attempt, reason, duration);
+    }
+
+    /// Reports asynchronous stop finalization (used by the Web `MediaRecorder` backend once the
+    /// final `dataavailable` chunk has arrived and `onstop` built the final `Blob`).
+    #[cfg_attr(
+        not(any(
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn stopped(self: &Arc<Self>, attempt: Attempt, result: Result<StoppedDevice, String>) {
+        let reply = self.apply(Event::Stopped { attempt, result: result.map(Box::new) });
+        let pending = {
+            let mut slot = lock(&self.pending_stop);
+            if slot.as_ref().is_some_and(|p| p.attempt == attempt) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        self.settle();
+        if let Some(pending) = pending {
+            if let Some(reply) = reply {
+                for cb in pending.callbacks {
+                    cb(reply.clone());
+                }
+            }
+            drop(pending.session);
+        }
+    }
+
     /// A level from the device, published unless the recording moved on.
     #[cfg_attr(
         not(any(
@@ -242,6 +403,11 @@ impl Shared {
 /// locks (it has the only reference), so it can't deadlock wherever the last handle drops.
 impl Drop for Shared {
     fn drop(&mut self) {
+        if let Some(pending) = self.pending_stop.get_mut().unwrap_or_else(PoisonError::into_inner).take()
+            && let Some(session) = pending.session
+        {
+            backend::cancel(session);
+        }
         let c = self.ctl.get_mut().unwrap_or_else(PoisonError::into_inner);
         let now = c.now();
         let source = match std::mem::replace(&mut c.phase, Phase::Idle) {

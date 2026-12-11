@@ -60,6 +60,8 @@ pub(super) struct Control {
     pub virtual_clock: bool,
     /// The file the current attempt writes.
     pub path: PathBuf,
+    /// The most recently finalized recording, cleared on the next start.
+    pub last_recording: Option<Recording>,
 }
 
 /// Output reported by a device backend when it finishes recording.
@@ -68,6 +70,20 @@ pub(super) struct StoppedDevice {
     pub duration: f64,
     /// Optional override path (for example a browser `blob:` object URL).
     pub path: Option<PathBuf>,
+}
+
+/// Result of asking a device backend to stop.
+pub(super) enum StopOutcome {
+    /// Finalized immediately (blocking native backends and already-inactive web recorders).
+    Ready(Result<StoppedDevice, String>),
+    /// Finalizing asynchronously (web `MediaRecorder` awaiting its final `dataavailable` and
+    /// `onstop` events); holding the session in `Shared` avoids any `Rc` cycle and tears it
+    /// down cleanly if the recorder drops first.
+    #[cfg_attr(
+        not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")),
+        allow(dead_code)
+    )]
+    Pending(backend::Session),
 }
 
 impl StoppedDevice {
@@ -192,10 +208,44 @@ pub(super) fn advance(elapsed: &mut f64, anchor: &mut Option<(f64, f64)>, now: O
 }
 
 pub(super) const NOT_RECORDING: &str = "not recording";
+pub(super) const FINALIZING_ASYNC: &str =
+    "recording is finalizing asynchronously; wait for RecorderState::Stopped and read recording() or use stop_async";
 
 impl Control {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self { phase: Phase::Idle, seq: Seq::default(), generation: 0, elapsed: 0.0, virtual_clock: false, path }
+        Self {
+            phase: Phase::Idle,
+            seq: Seq::default(),
+            generation: 0,
+            elapsed: 0.0,
+            virtual_clock: false,
+            path,
+            last_recording: None,
+        }
+    }
+
+    /// The attempt currently active in this state machine, if any.
+    #[cfg_attr(
+        not(any(
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn current_attempt(&self) -> Option<Attempt> {
+        match &self.phase {
+            Phase::Asking { attempt }
+            | Phase::Opening { attempt, .. }
+            | Phase::Recording { attempt, .. }
+            | Phase::Paused { attempt, .. }
+            | Phase::Stopping { attempt, .. }
+            | Phase::Interrupted { attempt, .. } => Some(*attempt),
+            Phase::Idle | Phase::Stopped | Phase::Failed(_) => None,
+        }
+    }
+
+    pub(super) fn is_stopping(&self, attempt: Attempt) -> bool {
+        matches!(self.phase, Phase::Stopping { attempt: a, .. } if a == attempt)
     }
 
     pub(super) fn status(&self) -> RecorderState {
@@ -251,7 +301,8 @@ impl Control {
             ) => (phase, Effects::none()),
             (_, Event::Start { path, virtual_clock }) => {
                 let attempt = self.seq.next();
-                (self.elapsed, self.path, self.virtual_clock) = (0.0, path, virtual_clock);
+                (self.elapsed, self.path, self.virtual_clock, self.last_recording) =
+                    (0.0, path, virtual_clock, None);
                 (Phase::Asking { attempt }, Effects::two(Silence, Ask { attempt }))
             }
 
@@ -331,13 +382,17 @@ impl Control {
                     duration: stopped.duration,
                 });
                 let phase = match &result {
-                    Ok(_) => Phase::Stopped,
+                    Ok(rec) => {
+                        self.last_recording = Some(rec.clone());
+                        Phase::Stopped
+                    }
                     Err(e) => Phase::Failed(e.clone()),
                 };
                 (phase, Effects::two(Silence, Reply(result)))
             }
             // The device went away while it finished: what it saved is the recording.
             (Phase::Interrupted { attempt, saved, .. }, Event::Stopped { attempt: a, .. }) if a == attempt => {
+                self.last_recording = Some(saved.clone());
                 (Phase::Stopped, Effects::two(Silence, Reply(Ok(saved))))
             }
 
@@ -363,7 +418,10 @@ impl Control {
         let (attempt, source, paused) = match phase {
             Phase::Recording { attempt, source, .. } => (attempt, source, false),
             Phase::Paused { attempt, source } => (attempt, source, true),
-            Phase::Interrupted { saved, .. } => return (Phase::Stopped, Effects::one(Reply(Ok(saved)))),
+            Phase::Interrupted { saved, .. } => {
+                self.last_recording = Some(saved.clone());
+                return (Phase::Stopped, Effects::one(Reply(Ok(saved))));
+            }
             Phase::Asking { .. } => return (Phase::Idle, Effects::one(Reply(Err(STOPPED_EARLY.into())))),
             Phase::Opening { session, .. } => return (Phase::Idle, Effects::two(CancelDevice(session), Reply(Err(STOPPED_EARLY.into())))),
             Phase::Failed(e) => return (Phase::Failed(e.clone()), Effects::one(Reply(Err(e)))),
@@ -373,7 +431,10 @@ impl Control {
             Source::Fake(fake) => {
                 let result = fake.write(self.elapsed);
                 let phase = match &result {
-                    Ok(_) => Phase::Stopped,
+                    Ok(rec) => {
+                        self.last_recording = Some(rec.clone());
+                        Phase::Stopped
+                    }
                     Err(e) => Phase::Failed(e.clone()),
                 };
                 (phase, Effects::two(Silence, Reply(result)))
