@@ -277,6 +277,7 @@ pub(in crate::runtime) struct Glides {
     size: [f32; 2],
     /// A layer's or rigid glide's correction still has a visible way to go.
     easing: bool,
+    snapped_y_this_frame: bool,
     /// This paint is settling (`Tx::settle` / `settle_all`): scaled layers and rigid glides land without easing.
     settled: bool,
     /// System/app Reduce Motion is enabled: rigid glides land immediately at rest.
@@ -411,8 +412,7 @@ impl Glides {
         (self.t, self.size) = (t, size);
         std::mem::swap(&mut self.now, &mut self.prev_now);
         self.now.clear();
-        self.easing = false;
-        self.settled = false;
+        (self.easing, self.settled, self.snapped_y_this_frame) = (false, false, false);
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
@@ -431,7 +431,7 @@ impl Glides {
     #[inline]
     pub(in crate::runtime) fn reset_pass(&mut self) {
         self.now.clear();
-        self.easing = false;
+        (self.easing, self.snapped_y_this_frame) = (false, false);
     }
 
     pub(in crate::runtime) fn rest(&mut self, node_index: &crate::runtime::NodeIndex) {

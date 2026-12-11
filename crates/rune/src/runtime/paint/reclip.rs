@@ -217,8 +217,9 @@ impl super::PaintRec {
         (self.flags & super::REC_FLAG_KEPT_COPY) != 0
     }
 
+    #[cfg(test)]
     #[inline(always)]
-    pub(super) fn set_kept_copy(&mut self, kept: bool) {
+    pub(in crate::runtime::paint) fn set_kept_copy(&mut self, kept: bool) {
         if kept { self.flags |= super::REC_FLAG_KEPT_COPY; } else { self.flags &= !super::REC_FLAG_KEPT_COPY; }
     }
 
@@ -299,6 +300,62 @@ impl super::PaintRec {
         }
     }
 
+    /// Rebases this record using precomputed subtree [`RebaseDeltas`], slicing `prev_extras` once
+    /// per node and copying secondary ranges directly without a bit-loop when every secondary base
+    /// delta is zero.
+    #[inline(always)]
+    pub(super) fn rebase_with_deltas(
+        self,
+        deltas: &RebaseDeltas,
+        prev_extras: &[[u32; 2]],
+        cur_extras: &mut Vec<[u32; 2]>,
+        up: u32,
+        inh: u64,
+        kept_copy: bool,
+    ) -> Self {
+        let extra_base = if self.range_mask == 0 {
+            super::NONE
+        } else {
+            let new_base = cur_extras.len() as u32;
+            let count = self.range_mask.count_ones() as usize;
+            let src = self.extra_base as usize;
+            let src_slice = &prev_extras[src..src + count];
+            if deltas.extras_zero {
+                cur_extras.extend_from_slice(src_slice);
+            } else {
+                let mut tmp = [[0u32; 2]; 7];
+                let mut rem = self.range_mask;
+                for (slot, &pair) in tmp[..count].iter_mut().zip(src_slice) {
+                    let idx = rem.trailing_zeros() as usize;
+                    let delta = deltas.extras[idx];
+                    *slot = [pair[0].wrapping_add(delta), pair[1].wrapping_add(delta)];
+                    rem &= rem - 1;
+                }
+                cur_extras.extend_from_slice(&tmp[..count]);
+            }
+            new_base
+        };
+        let flags = if kept_copy {
+            self.flags | super::REC_FLAG_KEPT_COPY
+        } else {
+            self.flags & !super::REC_FLAG_KEPT_COPY
+        };
+        super::PaintRec {
+            up,
+            inh,
+            end: self.end.wrapping_add(deltas.node),
+            inst: [
+                self.inst[0].wrapping_add(deltas.inst),
+                self.inst[1].wrapping_add(deltas.inst),
+            ],
+            extra_base,
+            flags,
+            capture_slot: if self.capture_slot == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT },
+            ..self
+        }
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rebase(
@@ -313,31 +370,8 @@ impl super::PaintRec {
         up: u32,
         inh: u64,
     ) -> Self {
-        let sh = |a: [u32; 2], from: u32, to: usize| a.map(|v| v - from + to as u32);
-        let extra_base = if self.range_mask == 0 {
-            super::NONE
-        } else {
-            let new_base = cur_extras.len() as u32;
-            let mut src = self.extra_base as usize;
-            let mut rem = self.range_mask;
-            while rem != 0 {
-                let idx = rem.trailing_zeros() as usize;
-                cur_extras.push(sh(prev_extras[src], root_starts[idx], b[idx + 1]));
-                src += 1;
-                rem &= rem - 1;
-            }
-            new_base
-        };
-        super::PaintRec {
-            up,
-            inh,
-            end: self.end - o as u32 + i as u32,
-            inst: sh(self.inst, root_inst0, b[0]),
-            extra_base,
-            flags: self.flags & !super::REC_FLAG_KEPT_COPY,
-            capture_slot: if self.capture_slot == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT },
-            ..self
-        }
+        let deltas = RebaseDeltas::new(root_inst0, root_starts, b, o, i);
+        self.rebase_with_deltas(&deltas, prev_extras, cur_extras, up, inh, false)
     }
 
     /// Subtracts retained-capture start offsets `[hits, wheel, overlay, help, drop]` from every
@@ -371,6 +405,35 @@ impl super::PaintRec {
             r[1] = r[1].min(ends[idx]);
             slot += 1;
             rem &= rem - 1;
+        }
+    }
+}
+
+/// Precomputed wrapping index deltas for rebasing every [`super::PaintRec`] in a kept subtree.
+#[derive(Clone, Copy)]
+pub(super) struct RebaseDeltas {
+    node: u32,
+    inst: u32,
+    extras: [u32; 7],
+    extras_zero: bool,
+}
+
+impl RebaseDeltas {
+    #[inline(always)]
+    pub(super) fn new(
+        root_inst0: u32,
+        root_starts: [u32; 7],
+        b: super::KeepBases,
+        o: usize,
+        i: usize,
+    ) -> Self {
+        let extras = core::array::from_fn(|idx| (b[idx + 1] as u32).wrapping_sub(root_starts[idx]));
+        let extras_zero = extras == [0; 7];
+        Self {
+            node: (i as u32).wrapping_sub(o as u32),
+            inst: (b[0] as u32).wrapping_sub(root_inst0),
+            extras,
+            extras_zero,
         }
     }
 }

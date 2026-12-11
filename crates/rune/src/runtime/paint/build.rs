@@ -501,7 +501,7 @@ impl RuntimeCore {
                     && unscaled
                     && !is_flight
                     && n.above.is_none()
-                    && let (Some(rest_key), Some(exact_rest)) = (rest, self.scene.exact_rest(n.id))
+                    && let (Some(rest_key), Some((exact_rest, rest_y64))) = (rest, self.scene.exact_rest_with_y_f64(n.id))
                 {
                     let rf = pose::rest_size_frac(&self.scene, n, size_frac);
                     let rsz = [exact_rest.w * rf[0].unwrap_or(1.0), exact_rest.h * rf[1].unwrap_or(1.0)];
@@ -514,7 +514,6 @@ impl RuntimeCore {
                         [snap_px(x0), snap_px(x1)]
                     });
                     frac_applied = true;
-                    let rest_y64 = self.scene.exact_rest_y_f64(n.id).unwrap_or_else(|| f64::from(exact_rest.y));
                     let r_rest_paint = scroll_pose::paint_exact_rect(
                         exact_rest, rest_y64, rest_x, [pinh.dx, pinh.dy], -1.0, n.vis.origin, rf, rsz,
                         off_d_rest, pinh.rigid[1], pcold.scroll_dy_err, pcold.scroll_rigid_err,

@@ -47,6 +47,9 @@ pub(super) struct RigidTrack {
     /// still continues from `round(prev_raw) - raw` without a frame-1 jump across a half-pixel
     /// boundary.
     snapped: [bool; 2],
+    /// Frame number on which `was_snapped[1]` landed this owner at `Rest` (used so idle
+    /// descendant `.growth()` stacks snap cleanly alongside an ancestor scroll jump).
+    snapped_y_frame: Option<u32>,
 }
 
 /// Effective rigid translation (device px) on each axis: `rigid + rigid_corr` while a rigid
@@ -96,6 +99,7 @@ impl Glides {
                     tr.phase = [RigidPhase::Rest; 2];
                     tr.seen = frame;
                     tr.snapped = [false; 2];
+                    tr.snapped_y_frame = None;
                 })
                 .or_insert(RigidTrack {
                     last_raw: raw,
@@ -103,6 +107,7 @@ impl Glides {
                     phase: [RigidPhase::Rest; 2],
                     seen: frame,
                     snapped: [false; 2],
+                    snapped_y_frame: None,
                 });
             return ([0.0; 2], [false; 2]);
         }
@@ -122,7 +127,7 @@ impl Glides {
                     gliding[a] = true;
                 }
             }
-            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: [false; 2] });
+            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: [false; 2], snapped_y_frame: None });
             return (out_corr, gliding);
         };
         tr.seen = frame;
@@ -152,6 +157,10 @@ impl Glides {
                 } else {
                     tr.phase[a] = RigidPhase::Rest;
                     tr.corr[a] = rc;
+                    if a == 1 {
+                        tr.snapped_y_frame = Some(frame);
+                        self.snapped_y_this_frame = true;
+                    }
                 }
                 continue;
             }
@@ -349,6 +358,23 @@ impl Glides {
             phase: [RigidPhase::Moving { from_corr: 0.0, travel: RIGID_RELEASE_PX }; 2],
             seen: self.frame,
             snapped: [false; 2],
+            snapped_y_frame: None,
         });
+    }
+
+    /// Whether any rigid owner snapped Y to `Rest` on the current paint frame.
+    #[inline]
+    pub(in crate::runtime) fn any_snapped_y_this_frame(&self) -> bool {
+        self.snapped_y_this_frame
+    }
+
+    /// Whether rigid owner `id` snapped Y to `Rest` on the current paint frame.
+    #[inline]
+    pub(in crate::runtime) fn snapped_y_this_frame(&self, id: NodeId) -> bool {
+        self.snapped_y_this_frame
+            && self
+                .rigid_tracks
+                .get(&id)
+                .is_some_and(|tr| tr.snapped_y_frame == Some(self.frame))
     }
 }

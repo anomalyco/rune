@@ -57,25 +57,20 @@ fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> bool {
     {
         return false;
     }
-    let clips_both_default =
-        cur.clip_id == inh::CLIP_DEFAULT && prev.clip_id == inh::CLIP_DEFAULT;
-    let (cc, pc) = if clips_both_default {
-        ((NO_CLIP, NO_CLIP), (NO_CLIP, NO_CLIP))
-    } else {
+    if cur.clip_id != inh::CLIP_DEFAULT || prev.clip_id != inh::CLIP_DEFAULT {
         let cc = rt.paint.inh_clips_of(cur);
         let pc = k.prev_inh_clips_of(prev);
         if !f32_slice_bits_eq(&cc.0, &pc.0) || !f32_slice_bits_eq(&cc.1, &pc.1) {
             return false;
         }
-        (cc, pc)
-    };
+    }
     // When both handles are `0` (`InhCold::DEFAULT`), every field already matched bit-for-bit above.
+    // Otherwise `eq_sans_clip_spill` compares every non-`clip_spill` field bit-for-bit, which
+    // already implies identical `inh_keys` without rehashing either side.
     if cur.cold != 0 || prev.cold != 0 {
         let (cur_cold, prev_cold) = (rt.paint.inh_cold_of(cur), prev_inh_cold_of(k, prev));
         if !cur_cold.eq_sans_clip_spill(prev_cold)
             || (cur_cold.snap_layer != 0 && !rt.paint.pixel_snap.layer_steady(cur_cold.snap_layer))
-            || inh_keys(cur, cur_cold, cur_cold.is_default_sans_clip_spill(), cc)
-                != inh_keys(prev, prev_cold, prev_cold.is_default_sans_clip_spill(), pc)
         {
             return false;
         }

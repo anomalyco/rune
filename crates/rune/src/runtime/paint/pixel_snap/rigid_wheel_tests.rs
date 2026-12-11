@@ -1,4 +1,4 @@
-use crate::el::ScrollSpec;
+use crate::el::{GrowthSpec, ScrollSpec};
 use crate::render::KIND_RECT;
 use crate::{Color, Cx, El, Env, Runtime, WheelEvent, col, el, row, text};
 
@@ -502,4 +502,223 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
         assert_eq!(x_landed, x_after, "X axis must stay at its snapped landing while Y settles");
         assert_eq!(rt.paint_keep_mismatches(), 0);
     }
+}
+
+#[test]
+fn wheel_glide_false_growth_virtual_rows_keeps_hot_with_zero_phantom_rigid_glide() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(300.0, 300.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("vlist")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        200,
+                        24.0,
+                        |_: &(), i| format!("vr-{i}").into(),
+                        |_: &(), i| {
+                            row()
+                                .key(format!("vr-{i}"))
+                                .size(280.0, 24.0)
+                                .fill(Color::WHITE.alpha(if i % 2 == 0 { 0.35 } else { 0.45 }))
+                                .child(el().key(format!("dot-{i}")).size(8.0, 8.0).fill(Color::WHITE))
+                                .child(text(format!("Row {i}")))
+                        },
+                    ),
+            )
+    }
+
+    for copies_mode in [false, true] {
+        let mut rt = Runtime::new((), view, (300.0, 300.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_wheel_glide(false);
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(copies_mode);
+        rt.frame(0.0);
+        rt.pointer_move(150.0, 150.0);
+        for _ in 0..4 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+
+        let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+        let list_id = rt.tree.nodes.iter().find(|n| n.named("vlist")).unwrap().id;
+
+        // Frame 0..1: fractional `-400.0 / 3.0` pt notches (-133.333... px at 1x) must land
+        // immediately at `RigidPhase::Rest` on both the scroll viewport and its `.growth()` child.
+        for step in 0..2 {
+            rt.wheel_event(WheelEvent::new(0.0, -(400.0 / 3.0)).at(150.0, 150.0).notch(true));
+            let _ = rt.frame(1.0 / 60.0);
+            assert!(!rt.core().paint.pixel_snap.easing(), "copies={copies_mode} step={step}: pixel_snap must stay idle");
+            assert!(!rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "copies={copies_mode} step={step}: scroll viewport must stay at Rest");
+            assert!(!rt.core().paint.pixel_snap.has_active_rigid(list_id), "copies={copies_mode} step={step}: idle .growth() child must stay at Rest");
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+        }
+
+        // Frames 2..9: non-entering fractional notches must keep PaintKeep hot across the
+        // scrolled `.growth()` + `virtual_rows` subtree (zero phantom settle, zero inh_base churn).
+        let mut non_entering = 0usize;
+        for step in 2..10 {
+            let prev_gen = rt.core().tree.nodes_gen();
+            let notch = if step == 2 { -(10.0 / 3.0) } else { -(11.0 / 3.0) };
+            rt.wheel_event(WheelEvent::new(0.0, notch).at(150.0, 150.0).notch(true));
+            let moving = rt.frame(1.0 / 60.0);
+            assert!(!rt.core().paint.pixel_snap.easing(), "copies={copies_mode} step={step}: pixel_snap must stay idle");
+            assert!(!rt.core().paint.pixel_snap.has_active_rigid(scroll_id));
+            assert!(!rt.core().paint.pixel_snap.has_active_rigid(list_id));
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+
+            let total_nodes = rt.core().tree.nodes.len();
+            if rt.core().tree.nodes_gen() == prev_gen {
+                assert!(
+                    !moving,
+                    "copies={copies_mode} step={step}: non-entering fractional notch must land with 0 settling frames"
+                );
+                non_entering += 1;
+                let kept = rt.paint_keep_last_kept();
+                assert!(
+                    kept * 100 >= total_nodes * 75,
+                    "copies={copies_mode} step={step}: PaintKeep must stay hot on non-entering frame (kept {kept} / {total_nodes})"
+                );
+            }
+        }
+        assert!(
+            non_entering >= 6,
+            "copies={copies_mode}: expected at least 6 non-entering frames in 2..10, got {non_entering}"
+        );
+    }
+}
+
+#[test]
+fn growth_track_motion_still_settles_smoothly_while_idle_growth_ignores_ancestor_jumps() {
+    // 1. Direct `Glides::rigid_glide` contract for `.growth()` stacks:
+    //    `reflow_only = [false, !stack_moving]`, `wake_direct = stack_moving`.
+    {
+        let mut g = super::Glides::default();
+        let scroll_id = rune_motion::NodeId(801);
+        let growth_id = rune_motion::NodeId(802);
+
+        g.begin_frame(0.0, [800.0, 600.0]);
+        let _ = g.rigid_glide(scroll_id, [0.0, 0.0], [false, false], [false, false], true);
+        let _ = g.rigid_glide(growth_id, [0.0, 0.0], [false, false], [false, true], false);
+
+        // Ancestor snapped wheel jump while growth stack is idle: stays at Rest with zero easing.
+        g.snap_rigid_y(scroll_id);
+        g.begin_frame(1.0 / 60.0, [800.0, 600.0]);
+        let (_, gl_s) = g.rigid_glide(scroll_id, [0.0, -133.34375], [false, false], [false, false], true);
+        assert_eq!(gl_s, [false, false]);
+        assert!(g.any_snapped_y_this_frame() && g.snapped_y_this_frame(scroll_id));
+        let (_, gl_g) = g.rigid_glide(growth_id, [0.0, -133.34375], [false, false], [false, true], false);
+        assert_eq!(gl_g, [false, false]);
+        assert!(!g.easing(), "idle growth stack must not wake easing on ancestor scroll jump");
+        assert!(!g.has_active_rigid(growth_id));
+
+        // Genuine `GrowTrack` animation (`stack_moving = true`) moves to a half-pixel and settles
+        // smoothly once `stack_moving` returns to `false`.
+        g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
+        assert!(!g.any_snapped_y_this_frame());
+        let (_, gl_move) = g.rigid_glide(growth_id, [0.0, -150.5], [false, true], [false, false], true);
+        assert_eq!(gl_move, [false, true]);
+        assert!(g.has_active_rigid(growth_id));
+
+        g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
+        let (_, gl_settle0) = g.rigid_glide(growth_id, [0.0, -150.5], [false, false], [false, true], false);
+        assert_eq!(gl_settle0, [false, true], "finished GrowTrack must enter RIGID_SETTLE");
+        assert!(g.easing());
+
+        g.begin_frame(3.0 / 60.0 + super::RIGID_SETTLE * 0.5, [800.0, 600.0]);
+        let (c_mid, gl_mid) = g.rigid_glide(growth_id, [0.0, -150.5], [false, false], [false, true], false);
+        assert_eq!(gl_mid, [false, true]);
+        let shift_mid = super::rigid_shift_px([0.0, -150.5], c_mid, gl_mid)[1];
+        assert!(!whole(shift_mid), "GrowTrack settle must ease through fractional pixels: {shift_mid}");
+
+        // If an ancestor scroll snaps Y while the growth stack is settling, snapping the growth
+        // stack lands it immediately at Rest with zero remaining settle frames.
+        g.snap_rigid_y(growth_id);
+        g.begin_frame(3.0 / 60.0 + super::RIGID_SETTLE * 0.6, [800.0, 600.0]);
+        let (_, gl_snapped) = g.rigid_glide(growth_id, [0.0, -283.84375], [false, false], [false, true], false);
+        assert_eq!(gl_snapped, [false, false]);
+        assert!(!g.easing());
+        assert!(!g.has_active_rigid(growth_id));
+    }
+
+    // 2. End-to-end `Runtime` check: genuine `GrowTrack` climb inside a `stick_bottom: true`
+    //    scrollport still glides through fractional pixels and lands integer-snapped.
+    struct State {
+        grow_h: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut stack = col().key("stack").w_full().growth(GrowthSpec::default());
+        for i in 0..12 {
+            let row_el = if i == 7 {
+                el().key("above").w_full().h(24.0).fill(Color::WHITE.alpha(0.85))
+            } else if i == 8 {
+                el().key("growing").w_full().h(s.grow_h).fill(Color::WHITE.alpha(0.35))
+            } else {
+                el().key(format!("pad-{i}")).w_full().h(24.0)
+            };
+            stack = stack.child(row_el);
+        }
+        col()
+            .key("scroll")
+            .size(240.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(stack)
+    }
+
+    let mut rt = Runtime::new(State { grow_h: 24.0 }, view, (240.0, 200.0), Env::new(true, 1.5));
+    rt.set_system_reduced_motion(false);
+    rt.set_wheel_glide(false);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let y0 = fill_coord_by_alpha(&rt, 0.85, 1);
+    assert!(whole(y0));
+
+    // +41.0 pt @ 1.5x = +61.5 px (half-pixel target requiring smooth RIGID_SETTLE landing).
+    rt.update(|s, _| s.grow_h = 65.0);
+    let mut saw_fractional = false;
+    let mut active_frames = 0usize;
+    for _ in 0..180 {
+        let moving = rt.frame(1.0 / 120.0);
+        let y = fill_coord_by_alpha(&rt, 0.85, 1);
+        if !whole(y) {
+            saw_fractional = true;
+        }
+        if moving {
+            active_frames += 1;
+        } else {
+            break;
+        }
+    }
+    assert!(active_frames >= 5, "genuine GrowTrack climb must animate smoothly (got {active_frames})");
+    assert!(saw_fractional, "genuine GrowTrack climb must glide through fractional device pixels");
+    assert!(!rt.frame(1.0 / 120.0), "GrowTrack climb must settle cleanly to rest");
+    let landed = fill_coord_by_alpha(&rt, 0.85, 1);
+    assert!(landed < y0 - 40.0, "GrowTrack climb must move row above up: y0={y0} landed={landed}");
+    assert!(whole(landed), "GrowTrack climb must land integer-snapped: landed={landed}");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
+#[test]
+fn parent_eq_bits_distinguishes_signed_zero_and_rejects_nan() {
+    let base = super::Parent {
+        rest: super::Rest { exact: [0.0, 1.0, 10.0, 20.0], at: [0.0, 1.0, 10.0, 20.0] },
+        now: super::Rest { exact: [0.0, 1.0, 10.0, 20.0], at: [0.0, 1.0, 10.0, 20.0] },
+        left: [0.0; 4],
+    };
+    assert!(base.eq_bits(&base));
+
+    let mut neg_zero = base;
+    neg_zero.left[0] = -0.0;
+    assert!(!base.eq_bits(&neg_zero), "Parent::eq_bits must distinguish -0.0 from +0.0");
+
+    let mut with_nan = base;
+    with_nan.rest.exact[2] = f32::NAN;
+    assert!(!with_nan.eq_bits(&with_nan), "Parent::eq_bits must reject NaN");
 }
