@@ -360,3 +360,111 @@ fn works_with_custom_non_pressable_row_el() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.done);
 }
+
+#[test]
+fn swipe_row_inside_sortable_list_hands_off_vertical_mouse_drag_from_row_background() {
+    use crate::{SortableItem, SortableList, SortableState};
+
+    struct Board {
+        rows: Vec<String>,
+        swipe: SwipeState<String>,
+        sortable: SortableState,
+    }
+
+    fn board_view(s: &Board, _: &mut Cx<Board>) -> El {
+        let k = Kit::neutral(true);
+        let items = s.rows.iter().map(|id| {
+            let row_el = SwipeRow::new(format!("swipe-{id}"), id.clone(), &s.swipe, text(id).h(40.0))
+                .reduced_motion(true)
+                .leading(SwipeAction::new("pin", "Pin").on_trigger(|_: &mut Board| {}))
+                .bind(|st: &mut Board| &mut st.swipe)
+                .build(&k);
+            SortableItem::new(id, id, row_el)
+        });
+        let list = SortableList::new("sboard")
+            .gap(4.0)
+            .items(items)
+            .state(&s.sortable, |st: &mut Board| &mut st.sortable)
+            .on_move_tx(|st: &mut Board, mv, tx| {
+                let item = st.rows.remove(mv.from_index);
+                st.rows.insert(mv.to_index, item);
+                tx.instant();
+            })
+            .build(&k);
+        col().w_full().h_full().child(list)
+    }
+
+    let mut rt = Runtime::new(
+        Board {
+            rows: vec!["a".into(), "b".into(), "c".into()],
+            swipe: SwipeState::new(),
+            sortable: SortableState::new(),
+        },
+        board_view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let rect_of = |rt: &Runtime<Board>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect
+    };
+
+    // 1. Vertical mouse drag starting on SwipeRow's background hands off to SortableList.
+    let ra = rect_of(&rt, "swipe-a");
+    let rc = rect_of(&rt, "swipe-c");
+    let x = ra[0] + 40.0;
+    let y0 = ra[1] + ra[3] * 0.5;
+    let drop_y = rc[1] + rc[3] * 0.8;
+    rt.pointer_move(x, y0);
+    rt.pointer_down(x, y0);
+    rt.pointer_move(x, y0 + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sortable.dragging_id(), Some("a"));
+    rt.pointer_move(x, drop_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, drop_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.rows, vec!["b", "c", "a"]);
+    assert_eq!(rt.state.sortable.dragging_id(), None);
+    assert_eq!(rt.state.swipe.open_row(), None);
+
+    // 2. Horizontal mouse drag on SwipeRow's background yields SortableList and does not reorder.
+    let rb = rect_of(&rt, "swipe-b");
+    let bx = rb[0] + 30.0;
+    let by = rb[1] + rb[3] * 0.5;
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_move(bx + 30.0, by);
+    rt.pointer_move(bx + 30.0, by + 90.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sortable.dragging_id(), None);
+    rt.pointer_up(bx + 30.0, by + 90.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.rows, vec!["b", "c", "a"]);
+    assert_eq!(rt.state.swipe.open_row(), None);
+
+    // 3. Escape mid-vertical-mouse-drag cancels cleanly with no stuck drag state.
+    let rb2 = rect_of(&rt, "swipe-b");
+    rt.pointer_move(bx, rb2[1] + rb2[3] * 0.5);
+    rt.pointer_down(bx, rb2[1] + rb2[3] * 0.5);
+    rt.pointer_move(bx, rb2[1] + rb2[3] * 0.5 + 24.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sortable.dragging_id(), Some("b"));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.pointer_up(bx, rb2[1] + rb2[3] * 0.5 + 24.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sortable.dragging_id(), None);
+    assert_eq!(rt.state.rows, vec!["b", "c", "a"]);
+
+    // 4. Horizontal touch swipe still reveals SwipeRow actions without starting SortableList drag.
+    let rb3 = rect_of(&rt, "swipe-b");
+    let ty = rb3[1] + rb3[3] * 0.5;
+    rt.touch(1, TouchPhase::Started, 20.0, ty, 0.0);
+    rt.touch(1, TouchPhase::Moved, 80.0, ty, 0.1);
+    rt.touch(1, TouchPhase::Ended, 80.0, ty, 0.2);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sortable.dragging_id(), None);
+    assert_eq!(rt.state.swipe.open_row(), Some((&"b".to_string(), SwipeSide::Leading)));
+}
