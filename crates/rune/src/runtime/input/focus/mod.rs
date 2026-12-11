@@ -9,6 +9,8 @@ mod query;
 mod set;
 mod sync;
 
+pub(in crate::runtime) use query::is_menu_modal_node;
+
 /// Groups whose items stack vertically: only Up and Down move between them.
 const VERTICAL_ROLES: [&str; 4] = ["menu", "listbox", "list", "tree"];
 
@@ -538,28 +540,6 @@ fn collect_host_surface_nodes(nodes: &[Node], host: usize, host_nodes: &[bool]) 
     out
 }
 
-/// Whether modal node `i` is a menu modal (`role == "menu"` on itself or on a non-modal direct
-/// child of a non-dialog/non-listbox wrapper). Dialog (`"dialog"`, `"alertdialog"`) and select
-/// listbox (`"listbox"`) modals are never classified as menus even if they contain a `"menu"`
-/// child, and a separate nested modal child never reclassifies its enclosing modal.
-pub(in crate::runtime) fn is_menu_modal_node(nodes: &[Node], i: usize) -> bool {
-    let Some(node) = nodes.get(i) else { return false };
-    let role = node.role();
-    if role == "menu" {
-        return true;
-    }
-    if matches!(role, "dialog" | "alertdialog" | "listbox") {
-        return false;
-    }
-    (i.saturating_add(1)..nodes.len())
-        .take_while(|&j| nodes[j].parent().is_some_and(|p| p >= i))
-        .any(|j| {
-            nodes[j].parent() == Some(i)
-                && nodes[j].role() == "menu"
-                && !nodes[j].handlers.get().is_some_and(|h| h.modal.is_some())
-        })
-}
-
 impl ModalScope {
     pub(in crate::runtime) fn rest(&mut self) {
         for layer in &mut self.layers {
@@ -608,25 +588,7 @@ impl ModalScope {
             paint_ranks.iter().find(|&&(k, _)| k == idx).map_or(idx, |&(_, pos)| pos)
         };
         let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
-        // Per host container, the last (topmost) mounted modal wins; process hosts outermost-first
-        // (ascending DFS pre-order index) so enclosing whole-window or outer-host modals take
-        // precedence over nested or occluded hosts.
-        let resolve_by_host = |modals: &[(usize, Option<usize>)]| -> Vec<(usize, usize)> {
-            let mut by_host: Vec<(usize, usize)> = Vec::new();
-            for &(m, h) in modals {
-                let Some(h) = h else { continue };
-                if let Some(slot) = by_host.iter_mut().find(|(eh, _)| *eh == h) {
-                    if modal_beats(nodes, m, slot.1, &paint_pos, &is_exiting, &is_unmounted) {
-                        slot.1 = m;
-                    }
-                } else {
-                    by_host.push((h, m));
-                }
-            }
-            by_host.sort_unstable_by_key(|&(h, _)| h);
-            by_host
-        };
-        let by_host = resolve_by_host(&all);
+        let by_host = query::resolve_modals_by_host(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
         let mut layers = Vec::with_capacity(usize::from(window_modal.is_some()) + by_host.len());
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
             let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
@@ -664,41 +626,14 @@ impl ModalScope {
                 geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
             });
         }
-        let outer_non_menu_blocked = if all.len() >= 2 {
-            if layers.iter().any(|l| is_menu_modal_node(nodes, l.index)) {
-                let non_menu: Vec<(usize, Option<usize>)> =
-                    all.iter().copied().filter(|&(m, _)| !is_menu_modal_node(nodes, m)).collect();
-                if non_menu.is_empty() {
-                    None
-                } else {
-                    let mut nm_members = if let Some(w) = pick_top_window_modal(
-                        nodes,
-                        &non_menu,
-                        &paint_pos,
-                        &is_exiting,
-                        &is_unmounted,
-                    ) {
-                        build_own_mask(nodes, w, &is_exiting, &is_unmounted)
-                    } else {
-                        vec![true; nodes.len()]
-                    };
-                    for (h, m) in resolve_by_host(&non_menu) {
-                        if !nm_members[h] || !nm_members[m] { continue; }
-                        let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
-                        let host_nodes = build_host_mask(nodes, h, &own, &is_exiting, &is_unmounted);
-                        for (slot, &blocked) in nm_members.iter_mut().zip(host_nodes.iter()) {
-                            if blocked { *slot = false; }
-                        }
-                    }
-                    for slot in &mut nm_members { *slot = !*slot; }
-                    Some(nm_members.into_boxed_slice())
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let outer_non_menu_blocked = query::outer_non_menu_blocked(
+            nodes,
+            &all,
+            &layers,
+            &paint_pos,
+            &is_exiting,
+            &is_unmounted,
+        );
         Some(Self {
             layers,
             members: members.into_boxed_slice(),
