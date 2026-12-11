@@ -30,6 +30,8 @@ mod default_macos;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod key_equivalent;
 #[cfg(test)]
+mod fallback_tests;
+#[cfg(test)]
 mod key_equivalent_tests;
 #[cfg(test)]
 mod tests;
@@ -337,7 +339,7 @@ impl<S> MenuItem<S> {
     pub fn alternate(mut self) -> Self { self.meta.alternate = true; self }
 
     /// The item's identifier (defaults to its title unless overridden with [`Self::id`]).
-    pub fn id(&self) -> &str { &self.meta.id }
+    pub fn item_id(&self) -> &str { &self.meta.id }
     /// The item's display title (empty for separators).
     pub fn title(&self) -> &str { &self.meta.title }
     /// Where this item is placed in the menu bar ([`MenuLocation::App`] by default).

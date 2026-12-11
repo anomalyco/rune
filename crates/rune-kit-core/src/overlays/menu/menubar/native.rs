@@ -143,7 +143,7 @@ fn order_entries<'a, S>(entries: &[&'a rune::MenuItem<S>]) -> Vec<&'a rune::Menu
                 .or_else(|| {
                     ordered
                         .iter()
-                        .position(|(_, d)| !d.is_separator() && d.id() == anchor)
+                        .position(|(_, d)| !d.is_separator() && d.item_id() == anchor)
                 });
             pos.map(|i| (anchor, i + 1))
         });
@@ -223,7 +223,7 @@ fn map_entries<S: 'static>(
             continue;
         }
 
-        let clean_id = sanitize_key(item.id());
+        let clean_id = sanitize_key(item.item_id());
         let base_key = if clean_id.trim().is_empty() {
             format!("{}-item-{idx}", ctx.bar_key)
         } else {
