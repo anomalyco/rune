@@ -43,7 +43,7 @@ pub(crate) fn collection_heap_bytes(collection: &mut parley::fontique::Collectio
         let fonts = family.fonts();
         bytes += std::mem::size_of_val(fonts);
         for font in fonts {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             if let parley::fontique::SourceKind::Path(path) = &font.source().kind {
                 bytes += path.as_os_str().len() + 32;
             }

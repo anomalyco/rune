@@ -207,8 +207,8 @@ impl Sources {
     }
 
     /// Reads every `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` file under `dir`, recursively.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[inline]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn from_dir(dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
         Self::from_dir_inner(dir.as_ref())
     }
