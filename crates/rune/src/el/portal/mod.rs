@@ -405,8 +405,8 @@ impl El {
     pub fn overlay_target(mut self, target: impl Into<OverlayTarget>) -> Self {
         let target = target.into();
         if target.name().is_empty() {
-            if let Some(c) = self.cold.get_mut_if_some()
-                && let Some(p) = c.portal.as_deref_mut()
+            if let Some(r) = self.cold.rare_get_mut_if_some()
+                && let Some(p) = r.portal.as_deref_mut()
             {
                 p.overlay_target = None;
             }

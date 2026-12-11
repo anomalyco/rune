@@ -84,148 +84,114 @@ fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
 }
 
-fn handlers_heap_bytes(h: &crate::el::Handlers) -> usize {
-    let mut bytes = std::mem::size_of_val(h)
-        .saturating_add(opt_box_bytes(&h.keymap))
-        .saturating_add(opt_box_bytes(&h.drop))
-        .saturating_add(opt_box_bytes(&h.app_drag))
-        .saturating_add(opt_box_bytes(&h.app_drop));
-    let mut closures = usize::from(h.on_a11y_action.is_some())
-        + usize::from(h.on_paste.is_some())
-        + usize::from(h.on_window_focus.is_some())
-        + usize::from(h.on_spellcheck.is_some())
-        + usize::from(h.on_spellcheck_languages.is_some())
-        + usize::from(h.on_escape.is_some())
-        + usize::from(h.key_layer.is_some())
-        + usize::from(h.key_layer_up.is_some())
-        + usize::from(h.menu_bar_key.is_some())
-        + usize::from(h.on_press.is_some())
-        + usize::from(h.on_double_press.is_some())
+fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
+    let mut bytes = std::mem::size_of_val(h);
+    let mut closures = usize::from(h.on_press.is_some())
         + usize::from(h.on_secondary_press.is_some())
-        + usize::from(h.on_middle_press.is_some())
-        + usize::from(h.on_any_press.is_some())
         + usize::from(h.on_hover.is_some())
-        + usize::from(h.on_hover_change.is_some())
-        + usize::from(h.on_pressing_change.is_some())
-        + usize::from(h.on_focus_change.is_some())
-        + usize::from(h.on_focus_within_change.is_some())
-        + usize::from(h.on_pointer_move.is_some())
-        + usize::from(h.pointer_lock.is_some())
-        + usize::from(h.on_drag.is_some())
-        + usize::from(h.drag_out.is_some())
-        + usize::from(h.on_drag_start.is_some())
-        + usize::from(h.on_drag_end.is_some())
-        + usize::from(h.on_at_bottom.is_some())
-        + usize::from(h.on_scroll_snap.is_some())
-        + usize::from(h.on_growth_settled.is_some())
-        + usize::from(h.on_anim_complete.is_some())
-        + usize::from(h.on_far_from_bottom.is_some())
-        + usize::from(h.on_visible_rows.is_some())
-        + usize::from(h.on_layout.is_some())
-        + usize::from(h.on_screen_layout.is_some())
-        + usize::from(h.on_drawn_layout.is_some())
-        + usize::from(h.on_visible.is_some())
-        + usize::from(h.on_mount.is_some())
-        + usize::from(h.on_scroll_offset.is_some())
-        + usize::from(h.selection_copy.is_some())
-        + usize::from(h.selection_copy_html.is_some())
-        + usize::from(h.virtual_document_copy.is_some())
-        + usize::from(h.on_selection_change.is_some());
-    if let Some(m) = &h.modal {
-        closures += usize::from(m.dismiss.is_some());
-        if let Some(scope) = &m.scope {
-            bytes = bytes.saturating_add(scope.capacity());
-        }
-    }
-    if let Some(acts) = h.custom_a11y_actions.as_deref() {
+        + usize::from(h.on_hover_change.is_some());
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
+    if !shared_rare && let Some(r) = h.rare.get() {
         bytes = bytes
-            .saturating_add(std::mem::size_of_val(acts))
-            .saturating_add(vec_cap_bytes(acts));
-        for a in acts {
+            .saturating_add(rc_hdr)
+            .saturating_add(std::mem::size_of_val(r))
+            .saturating_add(opt_box_bytes(&r.keymap))
+            .saturating_add(opt_box_bytes(&r.drop))
+            .saturating_add(opt_box_bytes(&r.app_drag))
+            .saturating_add(opt_box_bytes(&r.app_drop));
+        closures += usize::from(r.on_a11y_action.is_some())
+            + usize::from(r.on_paste.is_some())
+            + usize::from(r.on_window_focus.is_some())
+            + usize::from(r.on_spellcheck.is_some())
+            + usize::from(r.on_spellcheck_languages.is_some())
+            + usize::from(r.on_escape.is_some())
+            + usize::from(r.key_layer.is_some())
+            + usize::from(r.key_layer_up.is_some())
+            + usize::from(r.menu_bar_key.is_some())
+            + usize::from(r.on_double_press.is_some())
+            + usize::from(r.on_middle_press.is_some())
+            + usize::from(r.on_any_press.is_some())
+            + usize::from(r.on_pressing_change.is_some())
+            + usize::from(r.on_focus_change.is_some())
+            + usize::from(r.on_focus_within_change.is_some())
+            + usize::from(r.on_pointer_move.is_some())
+            + usize::from(r.pointer_lock.is_some())
+            + usize::from(r.on_drag.is_some())
+            + usize::from(r.drag_out.is_some())
+            + usize::from(r.on_drag_start.is_some())
+            + usize::from(r.on_drag_end.is_some())
+            + usize::from(r.on_at_bottom.is_some())
+            + usize::from(r.on_scroll_snap.is_some())
+            + usize::from(r.on_growth_settled.is_some())
+            + usize::from(r.on_anim_complete.is_some())
+            + usize::from(r.on_far_from_bottom.is_some())
+            + usize::from(r.on_visible_rows.is_some())
+            + usize::from(r.on_layout.is_some())
+            + usize::from(r.on_screen_layout.is_some())
+            + usize::from(r.on_drawn_layout.is_some())
+            + usize::from(r.on_visible.is_some())
+            + usize::from(r.on_mount.is_some())
+            + usize::from(r.on_scroll_offset.is_some())
+            + usize::from(r.selection_copy.is_some())
+            + usize::from(r.selection_copy_html.is_some())
+            + usize::from(r.virtual_document_copy.is_some())
+            + usize::from(r.on_selection_change.is_some());
+        if let Some(m) = &r.modal {
+            closures += usize::from(m.dismiss.is_some());
+            if let Some(scope) = &m.scope {
+                bytes = bytes.saturating_add(scope.capacity());
+            }
+        }
+        if let Some(acts) = r.custom_a11y_actions.as_deref() {
             bytes = bytes
-                .saturating_add(a.id.capacity())
-                .saturating_add(a.label.capacity());
+                .saturating_add(std::mem::size_of_val(acts))
+                .saturating_add(vec_cap_bytes(acts));
+            for a in acts {
+                bytes = bytes
+                    .saturating_add(a.id.capacity())
+                    .saturating_add(a.label.capacity());
+            }
+            closures += acts.len();
         }
-        closures += acts.len();
-    }
-    if let Some(g) = h.gestures.as_deref() {
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(g))
-            .saturating_add(opt_box_bytes(&g.gesture_arena));
-        closures += usize::from(g.wheel.is_some())
-            + usize::from(g.magnify.is_some())
-            + usize::from(g.rotate.is_some())
-            + usize::from(g.smart_magnify.is_some())
-            + usize::from(g.button.is_some())
-            + usize::from(g.touch.is_some())
-            + if g.gesture_arena.is_some() { 2 } else { 0 };
-    }
-    if let Some(ed) = h.edge_drags.as_deref() {
-        bytes = bytes.saturating_add(std::mem::size_of_val(ed));
-        closures += ed.0.iter().filter(|e| e.is_some()).count();
-    }
-    if let Some(lp) = h.long_press.as_deref() {
-        bytes = bytes.saturating_add(std::mem::size_of_val(lp));
-        closures += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
-    }
-    if let Some(io) = h.on_intersection.as_deref() {
-        bytes = bytes.saturating_add(std::mem::size_of_val(io));
-        closures += 1;
+        if let Some(g) = r.gestures.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(g))
+                .saturating_add(opt_box_bytes(&g.gesture_arena));
+            closures += usize::from(g.wheel.is_some())
+                + usize::from(g.magnify.is_some())
+                + usize::from(g.rotate.is_some())
+                + usize::from(g.smart_magnify.is_some())
+                + usize::from(g.button.is_some())
+                + usize::from(g.touch.is_some())
+                + if g.gesture_arena.is_some() { 2 } else { 0 };
+        }
+        if let Some(ed) = r.edge_drags.as_deref() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(ed));
+            closures += ed.0.iter().filter(|e| e.is_some()).count();
+        }
+        if let Some(lp) = r.long_press.as_deref() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(lp));
+            closures += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
+        }
+        if let Some(io) = r.on_intersection.as_deref() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(io));
+            closures += 1;
+        }
     }
     bytes.saturating_add(closures.saturating_mul(CLOSURE_BOX_BYTES))
 }
 
-fn cold_heap_bytes(c: &crate::el::ElCold) -> usize {
-    let mut bytes = std::mem::size_of_val(c)
-        .saturating_add(vec_cap_bytes(&c.live))
-        .saturating_add(vec_cap_bytes(&c.help_icons))
-        .saturating_add(vec_cap_bytes(&c.data))
-        .saturating_add(opt_box_bytes(&c.looping))
-        .saturating_add(opt_box_bytes(&c.frame_motion))
-        .saturating_add(opt_box_bytes(&c.opacity_motion))
-        .saturating_add(opt_box_bytes(&c.transition))
-        .saturating_add(opt_box_bytes(&c.transition_motion))
-        .saturating_add(opt_box_bytes(&c.transition_opacity_motion))
-        .saturating_add(opt_box_bytes(&c.matched_motion))
-        .saturating_add(opt_box_bytes(&c.scroll_snap))
-        .saturating_add(opt_box_bytes(&c.sticky))
-        .saturating_add(opt_box_bytes(&c.growth))
-        .saturating_add(opt_box_bytes(&c.retained_layer));
+fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
+    let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>()
+        .saturating_add(opt_box_bytes(&c.transition));
     if let Some(f) = c.focus.get() {
         bytes = bytes.saturating_add(std::mem::size_of_val(f));
     }
     if let Some(lbl) = &c.label {
         bytes = bytes.saturating_add(lbl.len());
     }
-    if let Some(boundary) = &c.above_boundary {
-        bytes = bytes.saturating_add(boundary.capacity());
-    }
-    if let Some(ws) = c.wheel_scrolls.as_deref() {
-        bytes = bytes.saturating_add(ws.len());
-    }
-    if let Some(rs) = c.virtual_rows.as_deref() {
-        // `RowSource` owns two boxed closures (`key` + `build`).
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(rs))
-            .saturating_add(2 * CLOSURE_BOX_BYTES);
-    }
-    let cold_closures = usize::from(c.on_path.is_some())
-        + usize::from(c.virtual_row_heights.is_some())
-        + usize::from(c.virtual_row_estimates.is_some())
-        + usize::from(c.virtual_row_set_pos.is_some())
-        + usize::from(c.virtual_items.is_some());
-    bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
-    if let Some(sh) = c.virtual_sticky_headers.as_deref() {
-        bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
-    }
     if let Some(help) = &c.help {
         bytes = bytes.saturating_add(help.capacity());
-    }
-    if let Some(target) = &c.help_cut_target {
-        bytes = bytes.saturating_add(target.capacity());
-    }
-    if let Some(anchor) = &c.help_anchor {
-        bytes = bytes.saturating_add(anchor.capacity());
     }
     if let Some(inp) = c.input.as_deref() {
         bytes = bytes
@@ -233,10 +199,56 @@ fn cold_heap_bytes(c: &crate::el::ElCold) -> usize {
             .saturating_add(inp.edit.text.capacity())
             .saturating_add(inp.placeholder.capacity());
     }
-    if let Some(p) = c.portal.as_deref() {
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
+    if !shared_rare && let Some(r) = c.rare.get() {
         bytes = bytes
-            .saturating_add(std::mem::size_of_val(p))
-            .saturating_add(vec_cap_bytes(&p.portals));
+            .saturating_add(rc_hdr)
+            .saturating_add(std::mem::size_of_val(r))
+            .saturating_add(vec_cap_bytes(&r.live))
+            .saturating_add(vec_cap_bytes(&r.help_icons))
+            .saturating_add(vec_cap_bytes(&r.data))
+            .saturating_add(opt_box_bytes(&r.looping))
+            .saturating_add(opt_box_bytes(&r.frame_motion))
+            .saturating_add(opt_box_bytes(&r.opacity_motion))
+            .saturating_add(opt_box_bytes(&r.transition_motion))
+            .saturating_add(opt_box_bytes(&r.transition_opacity_motion))
+            .saturating_add(opt_box_bytes(&r.matched_motion))
+            .saturating_add(opt_box_bytes(&r.scroll_snap))
+            .saturating_add(opt_box_bytes(&r.sticky))
+            .saturating_add(opt_box_bytes(&r.growth))
+            .saturating_add(opt_box_bytes(&r.retained_layer));
+        if let Some(boundary) = &r.above_boundary {
+            bytes = bytes.saturating_add(boundary.capacity());
+        }
+        if let Some(ws) = r.wheel_scrolls.as_deref() {
+            bytes = bytes.saturating_add(ws.len());
+        }
+        if let Some(rs) = r.virtual_rows.as_deref() {
+            // `RowSource` owns two boxed closures (`key` + `build`).
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(rs))
+                .saturating_add(2 * CLOSURE_BOX_BYTES);
+        }
+        let cold_closures = usize::from(r.on_path.is_some())
+            + usize::from(r.virtual_row_heights.is_some())
+            + usize::from(r.virtual_row_estimates.is_some())
+            + usize::from(r.virtual_row_set_pos.is_some())
+            + usize::from(r.virtual_items.is_some());
+        bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
+        if let Some(sh) = r.virtual_sticky_headers.as_deref() {
+            bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
+        }
+        if let Some(target) = &r.help_cut_target {
+            bytes = bytes.saturating_add(target.capacity());
+        }
+        if let Some(anchor) = &r.help_anchor {
+            bytes = bytes.saturating_add(anchor.capacity());
+        }
+        if let Some(p) = r.portal.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(p))
+                .saturating_add(vec_cap_bytes(&p.portals));
+        }
     }
     bytes
 }
@@ -332,17 +344,26 @@ pub(super) fn seal_memo_el(
     let mut flags = SealFlags::EMPTY;
     let mut portal_bytes = 0usize;
     let mut max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
-    let cold_shared = shared_root
-        .or_else(|| el.cold.memo_ref().map(|b| &b.root))
-        .is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
+    let (cold_shared, cold_rare_shared) = {
+        let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
+        let cs = shared.is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
+        let crs = cs
+            || shared.is_some_and(|r| {
+                matches!(
+                    (el.cold.get(), r.cold.get()),
+                    (Some(c), Some(sc)) if crate::cold::Cold::ptr_eq(&c.rare, &sc.rare)
+                )
+            });
+        (cs, crs)
+    };
     let has_portal_entries = el
         .cold
         .get()
         .is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()));
     if has_portal_entries {
-        if !cold_shared {
-            if let Some(c) = el.cold.get_mut_if_some()
-                && let Some(p) = c.portal.as_deref_mut()
+        if !cold_rare_shared {
+            if let Some(r) = el.cold.rare_get_mut_if_some()
+                && let Some(p) = r.portal.as_deref_mut()
             {
                 if p.portals.capacity() > p.portals.len() {
                     p.portals.shrink_to_fit();
@@ -412,44 +433,64 @@ pub(super) fn seal_memo_el(
             bytes = bytes.saturating_add(std::mem::size_of_val(ex));
         }
         if let Some(vc) = ex.cold.get() {
-            if vc.pixels.is_some() || vc.image_menu.is_some() {
-                flags.insert_if(SealFlags::HAS_PIXELS, true);
-            }
-            if vc.has_surface() {
-                flags.insert_if(SealFlags::HAS_SURFACE, true);
+            if let Some(vr) = vc.rare.get() {
+                if vr.pixels.is_some() || vr.image_menu.is_some() {
+                    flags.insert_if(SealFlags::HAS_PIXELS, true);
+                }
+                if vc.has_surface() {
+                    flags.insert_if(SealFlags::HAS_SURFACE, true);
+                }
             }
             if !shared.is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold)) {
                 bytes = bytes.saturating_add(std::mem::size_of_val(vc));
+                if let Some(vr) = vc.rare.get()
+                    && !shared.is_some_and(|r| {
+                        r.vis.cold.get().is_some_and(|svc| crate::cold::Cold::ptr_eq(&vc.rare, &svc.rare))
+                    })
+                {
+                    bytes = bytes
+                        .saturating_add(2 * std::mem::size_of::<usize>())
+                        .saturating_add(vr.retained_bytes());
+                }
             }
         }
     }
     if let Some(h) = el.handlers.get() {
-        if h.modal.is_some() {
+        if h.rare.get().is_some_and(|r| r.modal.is_some()) {
             flags.insert_if(SealFlags::NOT_REUSABLE, true);
         }
         if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.handlers, &r.handlers)) {
-            bytes = bytes.saturating_add(handlers_heap_bytes(h));
+            let shared_rare = shared.is_some_and(|r| {
+                r.handlers.get().is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.rare, &sh.rare))
+            });
+            bytes = bytes.saturating_add(handlers_heap_bytes(h, shared_rare));
         }
     }
     if let Some(c) = el.cold.get() {
-        let indexed = c.virtual_rows.is_some();
-        let cold_reusable = (c.virtual_estimate.is_none() || indexed)
-            && c.virtual_items.is_none()
-            && c.retained.is_none()
-            && (c.growth.is_none() || indexed)
-            && c.aspect_fit <= 0.0
-            && c.above.is_none()
-            && c.portal.is_none()
-            && !c.a11y.secure
-            && c.input.as_ref().is_none_or(|i| !i.edit.is_secure());
+        let mut cold_reusable =
+            !c.a11y.secure && c.input.as_ref().is_none_or(|i| !i.edit.is_secure());
+        if let Some(r) = c.rare.get() {
+            let indexed = r.virtual_rows.is_some();
+            cold_reusable &= (r.virtual_estimate.is_none() || indexed)
+                && r.virtual_items.is_none()
+                && r.retained.is_none()
+                && (r.growth.is_none() || indexed)
+                && r.aspect_fit <= 0.0
+                && r.above.is_none()
+                && r.portal.is_none();
+            if r.on_path.is_some() {
+                flags.insert_if(SealFlags::HAS_PATH_BIND, true);
+            }
+            if r.retained.is_some() {
+                flags.insert_if(SealFlags::HAS_RETAINED, true);
+            }
+            if let Some(p) = r.portal.as_deref() {
+                flags.insert_if(SealFlags::HAS_PORTAL, !p.portals.is_empty());
+                flags.insert_if(SealFlags::HAS_OVERLAY_TARGET, p.overlay_target.is_some());
+            }
+        }
         if !cold_reusable {
             flags.insert_if(SealFlags::NOT_REUSABLE, true);
-        }
-        if c.on_path.is_some() {
-            flags.insert_if(SealFlags::HAS_PATH_BIND, true);
-        }
-        if c.retained.is_some() {
-            flags.insert_if(SealFlags::HAS_RETAINED, true);
         }
         if let Some(inp) = c.input.as_deref() {
             if inp.edit.focused {
@@ -459,13 +500,9 @@ pub(super) fn seal_memo_el(
                 flags.insert_if(SealFlags::HAS_PIXELS, true);
             }
         }
-        if let Some(p) = c.portal.as_deref() {
-            flags.insert_if(SealFlags::HAS_PORTAL, !p.portals.is_empty());
-            flags.insert_if(SealFlags::HAS_OVERLAY_TARGET, p.overlay_target.is_some());
-        }
         if !cold_shared {
             bytes = bytes
-                .saturating_add(cold_heap_bytes(c))
+                .saturating_add(cold_heap_bytes(c, cold_rare_shared))
                 .saturating_add(portal_bytes);
         }
     }

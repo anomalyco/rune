@@ -72,10 +72,65 @@ pub enum ImePurpose {
     Terminal,
 }
 
-/// Element fields most elements leave at their defaults.
+/// Common element cold fields kept inline (`<= 160 B` on 64-bit, matching `NodeCold`) so elements
+/// that only set `label`, `help`, `a11y`, `focus`, `input`, `transition`, `scroll`, `motion`, or
+/// `memo` avoid allocating the ~750 B [`ElRare`] tail. Rare fields auto-deref through `rare`.
 #[derive(Clone)]
 pub(crate) struct ElCold {
+    pub(crate) rare: Cold<ElRare>,
     pub(crate) focus: Cold<FocusSpec>,
+    /// Memo attachment preserved when `cold_mut()` materializes `ElCold` on a memo placeholder.
+    pub(crate) memo: Option<crate::memo::BuiltRc>,
+    pub(crate) input: Option<Box<InputSpec>>,
+    pub(crate) transition: Option<Box<Transition>>,
+    /// `El::level` and `El::expanded`.
+    pub(crate) a11y: A11y,
+    pub(crate) label: Option<std::borrow::Cow<'static, str>>,
+    pub(crate) help: Option<String>,
+    pub(crate) motion: Option<Spring>,
+    pub(crate) time_scale: f32,
+    pub(crate) scroll: Option<ScrollSpec>,
+    pub(crate) scroll_axes: ScrollAxes,
+    /// `El::help_when_truncated`: the tooltip shows only while the text is cut short.
+    pub(crate) help_cut: bool,
+    /// `El::help_open`: the tooltip shows whatever the pointer does.
+    pub(crate) help_open: bool,
+    /// `El::help_side`: the side the tooltip shows on; None for under the element.
+    pub(crate) help_side: Option<crate::Side>,
+    /// `El::selection_enabled`: `Some(false)` turns off selectable texts in this subtree,
+    /// `Some(true)` turns them back on under an ancestor's `false`; `None` inherits.
+    pub(crate) selection_enabled: Option<bool>,
+    /// `El::trailing_space_on_double_click`: `Some(false)` keeps a double-click's word without
+    /// trailing spaces or tabs on Windows, `Some(true)` restores the platform rule; `None` inherits.
+    pub(crate) trailing_space_on_double_click: Option<bool>,
+    /// `El::freeze_while_selected`: `Some(true)` pins selectable read-only text in this subtree
+    /// to a snapshot while armed, dragging, or holding a non-empty selection; `None` inherits.
+    pub(crate) freeze_while_selected: Option<bool>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ElCold>() <= 160);
+
+impl std::ops::Deref for ElCold {
+    type Target = ElRare;
+    #[inline(always)]
+    fn deref(&self) -> &ElRare {
+        &self.rare
+    }
+}
+
+impl std::ops::DerefMut for ElCold {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut ElRare {
+        &mut self.rare
+    }
+}
+
+/// Rarely set element fields (overlays, portals, virtualization, live bindings, scroll/help
+/// extras, native views, materials, custom data, and debug locations) allocated behind
+/// `ElCold::rare` only when populated.
+#[derive(Clone)]
+pub(crate) struct ElRare {
     pub(crate) looping: Option<Box<rune_motion::LoopSpec>>,
     pub(crate) loop_times: Option<u32>,
     pub(crate) trace_name: Option<&'static str>,
@@ -83,13 +138,11 @@ pub(crate) struct ElCold {
     pub(crate) ride_bottom: Option<f32>,
     /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
     pub(crate) role: &'static str,
-    pub(crate) label: Option<std::borrow::Cow<'static, str>>,
     pub(crate) live: Vec<crate::live::Bound>,
     pub(crate) above: Option<Anchor>,
     pub(crate) above_boundary: Option<String>,
     pub(crate) portal: Option<Box<crate::el::ElPortalCold>>,
     pub(crate) span_y_of: Option<Rc<str>>,
-    pub(crate) motion: Option<Spring>,
     pub(crate) frame_motion: Option<Box<Anim>>,
     pub(crate) opacity_motion: Option<Box<Anim>>,
     pub(crate) lead: Option<(Spring, Spring)>,
@@ -103,20 +156,15 @@ pub(crate) struct ElCold {
     pub(crate) ime_purpose: ImePurpose,
     /// `El::window_resize` edge, read when `ElFlags` holds the resize tag.
     pub(crate) window_resize: Option<crate::ResizeEdge>,
-    pub(crate) transition: Option<Box<Transition>>,
     pub(crate) transition_motion: Option<Box<(Anim, Anim)>>,
     pub(crate) transition_opacity_motion: Option<Box<(Anim, Anim)>>,
     /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
     pub(crate) enter_in_instant: bool,
     pub(crate) matched: Option<Rc<str>>,
     pub(crate) matched_motion: Option<Box<Anim>>,
-    pub(crate) scroll: Option<ScrollSpec>,
-    pub(crate) scroll_axes: ScrollAxes,
-    /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls, in place of what it
-    /// starts on.
+    /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls.
     pub(crate) wheel_scrolls: Option<Box<str>>,
-    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
-    /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
+    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard for `stick_bottom`.
     pub(crate) stick_bottom_stop: Option<(Rc<str>, f32)>,
     /// Cold CSS Scroll Snap viewport and/or child configuration (`El::scroll_snap_*`, `scroll_padding*`).
     pub(crate) scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
@@ -159,8 +207,6 @@ pub(crate) struct ElCold {
     pub(crate) retained: Option<Rc<crate::memo::retained::RetainedSpec>>,
     /// [`El::retained_layer`](crate::El::retained_layer): opt-in independently presented 2D layer.
     pub(crate) retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
-    /// Memo attachment preserved when `cold_mut()` materializes `ElCold` on a memo placeholder.
-    pub(crate) memo: Option<crate::memo::BuiltRc>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
     pub(crate) expanded_memo: Option<crate::memo::BuiltRc>,
     /// Preserved public `memo` / `region` `(path, version)` identity when `El::expand_memo` runs.
@@ -168,46 +214,24 @@ pub(crate) struct ElCold {
     /// Per-list flattened-slice reuse tag for a `virtual_rows` list inside a kept `region`.
     pub(crate) virtual_flat: VirtualFlat,
     pub(crate) glide: Option<crate::growth::FoldGlide>,
-    pub(crate) input: Option<Box<InputSpec>>,
-    pub(crate) time_scale: f32,
-    pub(crate) help: Option<String>,
     /// Per-keycap icons for `El::help_keys`, indexed by keycap order across rows.
     pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
-    /// `El::help_when_truncated`: the tooltip shows only while the text is cut short.
-    pub(crate) help_cut: bool,
     /// Relative descendant key path whose visible text node gates `help_cut` (`None` = self).
     pub(crate) help_cut_target: Option<String>,
-    /// Byte offset inside `help` of trailing rows that remain visible when `help_cut` is untruncated (`0` = none).
+    /// Byte offset inside `help` of trailing rows kept visible when untruncated (`0` = none).
     pub(crate) help_cut_rest: usize,
-    /// `El::help_side`: the side the tooltip shows on; None for under the element.
-    pub(crate) help_side: Option<crate::Side>,
-    /// `El::help_delay`: seconds before the tooltip shows; None for `HelpLook::delay` / `Runtime::help_delay`.
+    /// `El::help_delay`: seconds before the tooltip shows; None for default.
     pub(crate) help_delay: Option<f64>,
-    /// `El::help_anchor`: key or key path of the element the tooltip places against; None for this element.
+    /// `El::help_anchor`: key or key path of the element the tooltip places against.
     pub(crate) help_anchor: Option<String>,
-    /// `El::help_open`: the tooltip shows whatever the pointer does.
-    pub(crate) help_open: bool,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     pub(crate) native_view: Option<crate::NativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
     pub(crate) aspect_fit: f32,
     /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.
     pub(crate) list_disc: Option<[f32; 3]>,
-    /// `El::level` and `El::expanded`.
-    pub(crate) a11y: A11y,
     /// `El::data`: one value per type.
     pub(crate) data: Vec<crate::el::data::ElData>,
-    /// `El::selection_enabled`: `Some(false)` turns off the selectable texts in this subtree,
-    /// `Some(true)` turns them back on under an ancestor's `false`; `None` inherits.
-    pub(crate) selection_enabled: Option<bool>,
-    /// `El::trailing_space_on_double_click`: `Some(false)` keeps a double-click's word without
-    /// trailing spaces or tabs on Windows, `Some(true)` restores the platform rule under an
-    /// ancestor's `false`; `None` inherits.
-    pub(crate) trailing_space_on_double_click: Option<bool>,
-    /// `El::freeze_while_selected`: `Some(true)` pins selectable read-only text in this subtree
-    /// to a snapshot while armed, dragging, or holding a non-empty selection; `Some(false)` opts
-    /// a descendant back out; `None` inherits.
-    pub(crate) freeze_while_selected: Option<bool>,
     #[cfg(debug_assertions)]
     pub(crate) scroll_source: Option<&'static std::panic::Location<'static>>,
     #[cfg(debug_assertions)]
@@ -220,85 +244,52 @@ pub(crate) struct ElCold {
 
 impl Empty for ElCold {
     const EMPTY: &'static Self = &ElCold {
+        rare: Cold::NONE,
         focus: Cold::NONE,
-        looping: None,
-        loop_times: None,
-        trace_name: None,
-        trace_namespace: None,
-        ride_bottom: None,
-        role: "group",
-        label: None,
-        live: Vec::new(),
-        above: None,
-        above_boundary: None,
-        portal: None,
-        span_y_of: None,
-        motion: None,
-        frame_motion: None,
-        opacity_motion: None,
-        lead: None,
-        animated_changes: false,
-        instant_entrances: false,
-        option_as_alt: OptionAsAlt::None,
-        ime_purpose: ImePurpose::Normal,
-        window_resize: None,
+        memo: None,
+        input: None,
         transition: None,
-        transition_motion: None,
-        transition_opacity_motion: None,
-        enter_in_instant: false,
-        matched: None,
-        matched_motion: None,
+        a11y: A11y::EMPTY,
+        label: None,
+        help: None,
+        motion: None,
+        time_scale: 1.0,
         scroll: None,
         scroll_axes: ScrollAxes::Y,
-        wheel_scrolls: None,
-        stick_bottom_stop: None,
-        scroll_snap: None,
-        on_path: None,
-        sticky: None,
-        scroll_edges: ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
-        growth: None,
-        virtual_estimate: None,
-        virtual_axis: None,
-        virtual_grid: None,
-        virtual_rows: None,
-        virtual_rows_version: None,
-        virtual_rows_append_only: false,
-        virtual_selection_skip_eager: false,
-        virtual_overscan: None,
-        virtual_row_heights: None,
-        virtual_row_heights_version: None,
-        virtual_row_estimates: None,
-        virtual_row_estimates_version: None,
-        virtual_row_set_pos: None,
-        virtual_sticky_headers: None,
-        virtual_items: None,
-        retained: None,
-        retained_layer: None,
-        memo: None,
-        expanded_memo: None,
-        memo_identity: None,
-        virtual_flat: VirtualFlat::None,
-        glide: None,
-        input: None,
-        time_scale: 1.0,
-        help: None,
-        help_icons: Vec::new(),
         help_cut: false,
-        help_cut_target: None,
-        help_cut_rest: 0,
-        help_side: None,
-        help_delay: None,
-        help_anchor: None,
         help_open: false,
-        material: None,
-        native_view: None,
-        aspect_fit: 0.0,
-        list_disc: None,
-        a11y: A11y::EMPTY,
-        data: Vec::new(),
+        help_side: None,
         selection_enabled: None,
         trailing_space_on_double_click: None,
         freeze_while_selected: None,
+    };
+}
+
+impl Empty for ElRare {
+    const EMPTY: &'static Self = &ElRare {
+        looping: None, loop_times: None, trace_name: None, trace_namespace: None,
+        ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
+        portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
+        animated_changes: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
+        ime_purpose: ImePurpose::Normal, window_resize: None, transition_motion: None,
+        transition_opacity_motion: None, enter_in_instant: false, matched: None,
+        matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,
+        on_path: None, sticky: None,
+        scroll_edges: ScrollEdges {
+            fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0,
+            anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false,
+            drag_auto_scroll: None,
+        },
+        growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
+        virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,
+        virtual_selection_skip_eager: false, virtual_overscan: None, virtual_row_heights: None,
+        virtual_row_heights_version: None, virtual_row_estimates: None,
+        virtual_row_estimates_version: None, virtual_row_set_pos: None,
+        virtual_sticky_headers: None, virtual_items: None, retained: None, retained_layer: None,
+        expanded_memo: None, memo_identity: None, virtual_flat: VirtualFlat::None, glide: None,
+        help_icons: Vec::new(), help_cut_target: None, help_cut_rest: 0, help_delay: None,
+        help_anchor: None, material: None, native_view: None, aspect_fit: 0.0, list_disc: None,
+        data: Vec::new(),
         #[cfg(debug_assertions)]
         scroll_source: None,
         #[cfg(debug_assertions)]
@@ -444,6 +435,17 @@ impl ElColdSlot {
     pub(crate) fn get_mut_if_some(&mut self) -> Option<&mut ElCold> {
         self.get()?;
         Some(self.get_mut())
+    }
+
+    #[inline(always)]
+    pub(crate) fn rare_get(&self) -> Option<&ElRare> {
+        self.get().and_then(|c| c.rare.get())
+    }
+
+    #[inline]
+    pub(crate) fn rare_get_mut_if_some(&mut self) -> Option<&mut ElRare> {
+        self.rare_get()?;
+        self.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
     }
 
     pub(crate) fn into_owned(self) -> ElCold {

@@ -85,7 +85,7 @@ macro_rules! el_cold_setters {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $($a: $T),*) -> Self {
             let v = $val;
-            if v != $default || !self.vis.cold.is_empty() { self.vis.cold_mut().$field = v; }
+            if v != $default || self.vis.cold.$field != $default { self.vis.cold_mut().$field = v; }
             self
         }
     };
@@ -93,7 +93,7 @@ macro_rules! el_cold_setters {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $($a: $T),*) -> Self {
             let v = $val;
-            if v.is_some() || !self.vis.cold.is_empty() { self.vis.cold_mut().$field = v; }
+            if v.is_some() || self.vis.cold.$field.is_some() { self.vis.cold_mut().$field = v; }
             self
         }
     };
@@ -379,7 +379,7 @@ impl El {
         } else {
             0.0
         };
-        if ratio > 0.0 || !self.cold.is_empty() {
+        if ratio > 0.0 || self.cold.aspect_fit != 0.0 {
             self.cold_mut().aspect_fit = ratio;
         }
         self

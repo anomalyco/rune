@@ -249,7 +249,7 @@ impl El {
         let s = blur.sigma;
         let matrix = (s > 0.0 && blur.matrix.is_finite() && !blur.matrix.is_identity())
             .then(|| blur.matrix.canonicalize());
-        if s != 0.0 || matrix.is_some() || !self.vis.cold.is_empty() {
+        if s != 0.0 || matrix.is_some() || self.vis.cold.rare_get().is_some() {
             let cold = self.vis.cold_mut();
             cold.backdrop_blur = s;
             match (cold.backdrop_color_matrix.as_deref_mut(), matrix) {

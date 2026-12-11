@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
-use crate::el::VisualCold;
+use crate::el::{VisualCold, VisualRare};
 
 /// Border, hover and press colours and per-corner radii: interactive boxes set them, most
 /// boxes don't, so they wait inside [`VisualExtra`].
@@ -81,6 +81,20 @@ impl VisualColdSlot {
         self.0
             .get_mut_if_some()
             .and_then(|e| e.cold.get_mut_if_some())
+    }
+
+    /// Borrowed access to an already-allocated [`VisualRare`], returning `None` without allocating.
+    #[inline(always)]
+    pub(crate) fn rare_get(&self) -> Option<&VisualRare> {
+        self.get().and_then(|c| c.rare.get())
+    }
+
+    /// Mutable access to an already-allocated [`VisualRare`], returning `None` without allocating
+    /// or cloning a shared `VisualExtra` / `VisualCold` when `VisualRare` is absent.
+    #[inline(always)]
+    pub(crate) fn rare_get_mut_if_some(&mut self) -> Option<&mut VisualRare> {
+        self.rare_get()?;
+        self.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
     }
 
     #[inline(always)]

@@ -59,23 +59,28 @@ impl Scene {
     /// call allocates and moves nothing.
     pub fn shrink_to_live(&mut self) {
         let live = self.index.len();
-        let node_floor = (live.saturating_mul(2)).max(64);
+        let node_floor = if self.nodes.len() > live {
+            live.saturating_add(live / 2).max(64)
+        } else {
+            live.saturating_mul(2).max(64)
+        };
+        let index_floor = live.saturating_mul(2).max(64);
 
         // 1. Always safe even during active loops: trim overshot transient and side buffers
         //    without ever erasing unread `out`/`paint_changed` entries.
+        let out_floor = live.clamp(16, IDLE_OUT_CAP);
         if !self.store.is_animating_any() {
-            let idle_out_cap = live.clamp(16, IDLE_OUT_CAP);
-            let out_target = self.out.len().max(idle_out_cap);
+            let out_target = self.out.len().max(out_floor);
             if self.out.capacity() > out_target {
                 self.out.shrink_to(out_target);
             }
-            let paint_target = self.paint_changed.len().max(idle_out_cap);
+            let paint_target = self.paint_changed.len().max(out_floor);
             if self.paint_changed.capacity() > paint_target {
                 self.paint_changed.shrink_to(paint_target);
             }
         } else {
-            shrink_vec(&mut self.out, live.max(16));
-            shrink_vec(&mut self.paint_changed, live.max(16));
+            shrink_vec(&mut self.out, out_floor);
+            shrink_vec(&mut self.paint_changed, out_floor);
         }
         shrink_vec(&mut self.late, 16);
         shrink_vec(&mut self.exiting, 16);
@@ -94,7 +99,7 @@ impl Scene {
         let nodes_sparse = self.nodes.capacity() > node_floor
             || self.rests.capacity() > node_floor
             || self.free.capacity() > 64
-            || self.index.capacity() > node_floor
+            || self.index.capacity() > index_floor
             || self.order.capacity() > node_floor
             || self.order_pos.capacity() > node_floor
             || self.dirty_slots.capacity() > node_floor;
@@ -131,11 +136,16 @@ impl Scene {
             self.rests = new_rests;
             self.index = new_index;
             self.free = Vec::new();
+            let dense_floor = live.max(16);
             if self.order_dirty {
                 self.order.clear();
-                shrink_vec(&mut self.order, live.max(16));
+                if self.order.capacity() > node_floor {
+                    self.order.shrink_to(dense_floor);
+                }
                 self.order_pos.clear();
-                shrink_vec(&mut self.order_pos, live.max(16));
+                if self.order_pos.capacity() > node_floor {
+                    self.order_pos.shrink_to(dense_floor);
+                }
             } else {
                 // Keep `order` and `order_pos` valid after active compaction so immediate readers
                 // such as `Scene::sampling_error` observe every surviving node.
@@ -144,9 +154,13 @@ impl Scene {
                     *slot = mapped;
                     mapped != NONE
                 });
-                shrink_vec(&mut self.order, live.max(16));
+                if self.order.capacity() > node_floor {
+                    self.order.shrink_to(self.order.len().max(dense_floor));
+                }
                 self.order_pos.clear();
-                shrink_vec(&mut self.order_pos, live.max(16));
+                if self.order_pos.capacity() > node_floor {
+                    self.order_pos.shrink_to(dense_floor);
+                }
                 self.order_pos.resize(self.nodes.len(), NONE);
                 for (pos, &slot) in self.order.iter().enumerate() {
                     self.order_pos[slot as usize] = pos as u32;
@@ -157,7 +171,9 @@ impl Scene {
                 *slot = mapped;
                 mapped != NONE
             });
-            shrink_vec(&mut self.dirty_slots, live.max(16));
+            if self.dirty_slots.capacity() > node_floor {
+                self.dirty_slots.shrink_to(self.dirty_slots.len().max(dense_floor));
+            }
             self.to_remove.retain_mut(|slot| {
                 let mapped = map_slot(*slot);
                 *slot = mapped;

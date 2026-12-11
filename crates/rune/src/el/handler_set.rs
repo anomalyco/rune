@@ -1,6 +1,12 @@
 //! Event, gesture, layout-watch and pointer-feedback handlers shared by `El` and `Node` behind
 //! `Cold<Handlers>`, so elements without callbacks pay one pointer.
-use crate::cold::Empty;
+//!
+//! Hot interactive callbacks and pointer-feedback fields stay inline inside `Handlers` (`<= 128 B`
+//! on 64-bit), while rarely set drag/wheel/key/focus/drop/observer handlers live behind
+//! `Handlers::rare: Cold<HandlersRare>` with zero-allocation auto-deref reads.
+use std::ops::{Deref, DerefMut};
+
+use crate::cold::{Cold, Empty};
 use crate::el::{
     A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
     LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
@@ -16,7 +22,7 @@ pub(crate) struct CustomA11yAction {
 }
 
 /// Normalized configuration and callback for [`crate::El::on_intersection`], stored behind
-/// `Option<Box<_>>` inside `Cold<Handlers>` so elements without one pay one pointer.
+/// `Option<Box<_>>` inside `Cold<HandlersRare>` so elements without one pay one pointer.
 #[derive(Clone)]
 pub(crate) struct IntersectionObserver {
     pub root: Option<std::rc::Rc<str>>,
@@ -50,12 +56,50 @@ pub(crate) enum FarFromBottomBasis {
     Fixed,
 }
 
+/// Hot interactive handlers kept inline (`<= 128 B` on 64-bit) so buttons and clickable rows never
+/// allocate the ~700 B [`HandlersRare`] tail. Rare fields auto-deref through `rare`.
 #[derive(Clone)]
 pub(crate) struct Handlers {
+    pub(crate) rare: Cold<HandlersRare>,
+    pub on_press: Option<PressFn>,
+    pub on_secondary_press: Option<PointerFn>,
+    pub on_hover: Option<PressFn>,
+    pub on_hover_change: Option<WindowFocusFn>,
+    pub press_scale: Option<f32>,
+    pub press_offset: Option<[f32; 2]>,
+    pub cursor: Option<Cursor>,
+    /// `El::no_disabled_cursor`: keep the enclosing cursor on a disabled control.
+    pub no_disabled_cursor: bool,
+    /// `El::press_on_down`.
+    pub press_on_down: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Handlers>() <= 128);
+
+impl Deref for Handlers {
+    type Target = HandlersRare;
+    #[inline(always)]
+    fn deref(&self) -> &HandlersRare {
+        &self.rare
+    }
+}
+
+impl DerefMut for Handlers {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut HandlersRare {
+        &mut self.rare
+    }
+}
+
+/// Rarely set drag, wheel, keyboard-layer, focus, drop, scroll, layout-observer, and clipboard
+/// handlers allocated behind `Handlers::rare` only when populated.
+#[derive(Clone)]
+pub(crate) struct HandlersRare {
     pub on_a11y_action: Option<A11yActionFn>,
     /// `El::a11y_action`: custom accessibility actions (VoiceOver's Actions rotor, AT-SPI
     /// Action interface, web mirror action buttons), boxed so elements without them pay one
-    /// pointer inside `Cold<Handlers>`.
+    /// pointer inside `Cold<HandlersRare>`.
     #[allow(clippy::box_collection, reason = "boxed so an element without custom actions pays one pointer, not a Vec's three")]
     pub custom_a11y_actions: Option<Box<Vec<CustomA11yAction>>>,
     pub on_paste: Option<PasteFn>,
@@ -73,15 +117,11 @@ pub(crate) struct Handlers {
     pub key_layer_up: Option<InputKeyFn>,
     /// `El::on_menu_bar_key`: lone-Alt tap, plain `F10`, and `Alt+<char>` mnemonic activator.
     pub menu_bar_key: Option<InputKeyFn>,
-    pub on_press: Option<PressFn>,
     pub on_double_press: Option<PressFn>,
-    pub on_secondary_press: Option<PointerFn>,
     /// `El::on_middle_press`.
     pub on_middle_press: Option<PressFn>,
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     pub on_any_press: Option<AnyPressFn>,
-    pub on_hover: Option<PressFn>,
-    pub on_hover_change: Option<WindowFocusFn>,
     /// `El::on_pressing_change`: passive press-ownership observer (`true` on press begin,
     /// `false` on release, cancellation, loss of ownership, or unmount).
     pub on_pressing_change: Option<WindowFocusFn>,
@@ -117,8 +157,6 @@ pub(crate) struct Handlers {
     pub long_press: Option<Box<LongPressSpec>>,
     /// `El::key_context*` / `El::on_action*` (boxed so elements without keymap data pay 8 bytes).
     pub keymap: Option<Box<crate::el::handlers::keymap::KeymapElSpec>>,
-    /// `El::press_on_down`.
-    pub press_on_down: bool,
     /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
     pub control_click_presses: bool,
     pub on_drag_start: Option<PressFn>,
@@ -155,11 +193,6 @@ pub(crate) struct Handlers {
     pub selection_copy_html: Option<SelectionCopy>,
     pub virtual_document_copy: Option<VirtualDocumentCopy>,
     pub on_selection_change: Option<SelectionChangeFn>,
-    pub cursor: Option<Cursor>,
-    /// `El::no_disabled_cursor`: keep the enclosing cursor on a disabled control.
-    pub no_disabled_cursor: bool,
-    pub press_scale: Option<f32>,
-    pub press_offset: Option<[f32; 2]>,
     /// `El::local_only`: `Some(true)` keeps handlers and edits on this element (and descendants
     /// without an explicit override) local to the active shared window / web island.
     pub local_only: Option<bool>,
@@ -208,7 +241,7 @@ impl EdgeDrags {
 }
 
 /// First-class long-press configuration and callbacks (`El::on_long_press`,
-/// `El::on_long_press_drag`, `El::long_press_delay`), boxed inside `Cold<Handlers>`.
+/// `El::on_long_press_drag`, `El::long_press_delay`), boxed inside `Cold<HandlersRare>`.
 #[derive(Clone, Default)]
 pub(crate) struct LongPressSpec {
     pub on_press: Option<PointerFn>,
@@ -247,43 +280,64 @@ impl LongPressSpec {
 impl Handlers {
     #[inline]
     pub(crate) fn has_long_press(&self) -> bool {
-        self.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+        self.rare
+            .get()
+            .is_some_and(|r| r.long_press.as_deref().is_some_and(LongPressSpec::has_handler))
     }
 
     #[inline]
     pub(crate) fn has_primary(&self) -> bool {
         self.on_press.is_some()
-            || self.on_double_press.is_some()
             || self.on_hover.is_some()
-            || self.on_drag.is_some()
-            || self.drag_out.is_some()
-            || self.app_drag.is_some()
-            || self.pointer_lock.is_some()
-            || self.has_long_press()
+            || self.rare.get().is_some_and(|r| {
+                r.on_double_press.is_some()
+                    || r.on_drag.is_some()
+                    || r.drag_out.is_some()
+                    || r.app_drag.is_some()
+                    || r.pointer_lock.is_some()
+                    || r.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+            })
     }
 
     #[inline]
     pub(crate) fn takes_hit(&self) -> bool {
-        self.on_pointer_move.is_some()
-            || self.pointer_lock.is_some()
-            || self.on_press.is_some()
-            || self.on_double_press.is_some()
+        self.on_press.is_some()
             || self.on_secondary_press.is_some()
-            || self.on_middle_press.is_some()
             || self.on_hover.is_some()
             || self.on_hover_change.is_some()
-            || self.on_drag.is_some()
-            || self.drag_out.is_some()
-            || self.app_drag.is_some()
-            || self.has_long_press()
-            || self.modal.is_some()
-            || self.control_click_presses
-            || self.gestures.as_ref().is_some_and(|g| g.takes_gestures())
+            || self.rare.get().is_some_and(|r| {
+                r.on_pointer_move.is_some()
+                    || r.pointer_lock.is_some()
+                    || r.on_double_press.is_some()
+                    || r.on_middle_press.is_some()
+                    || r.on_drag.is_some()
+                    || r.drag_out.is_some()
+                    || r.app_drag.is_some()
+                    || r.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+                    || r.modal.is_some()
+                    || r.control_click_presses
+                    || r.gestures.as_ref().is_some_and(|g| g.takes_gestures())
+            })
     }
 }
 
 impl Empty for Handlers {
     const EMPTY: &'static Self = &Handlers {
+        rare: Cold::NONE,
+        on_press: None,
+        on_secondary_press: None,
+        on_hover: None,
+        on_hover_change: None,
+        press_scale: None,
+        press_offset: None,
+        cursor: None,
+        no_disabled_cursor: false,
+        press_on_down: false,
+    };
+}
+
+impl Empty for HandlersRare {
+    const EMPTY: &'static Self = &HandlersRare {
         on_a11y_action: None,
         custom_a11y_actions: None,
         on_paste: None,
@@ -295,13 +349,9 @@ impl Empty for Handlers {
         key_layer: None,
         key_layer_up: None,
         menu_bar_key: None,
-        on_press: None,
         on_double_press: None,
-        on_secondary_press: None,
         on_middle_press: None,
         on_any_press: None,
-        on_hover: None,
-        on_hover_change: None,
         on_pressing_change: None,
         on_focus_change: None,
         on_focus_within_change: None,
@@ -321,7 +371,6 @@ impl Empty for Handlers {
         edge_drags: None,
         long_press: None,
         keymap: None,
-        press_on_down: false,
         control_click_presses: false,
         on_drag_start: None,
         on_drag_end: None,
@@ -348,12 +397,16 @@ impl Empty for Handlers {
         selection_copy_html: None,
         virtual_document_copy: None,
         on_selection_change: None,
-        cursor: None,
-        no_disabled_cursor: false,
-        press_scale: None,
-        press_offset: None,
         local_only: None,
         #[cfg(debug_assertions)]
-        sites: HandlerSites { hover: None, hover_change: None, pointer_move: None, pointer_lock: None, layout: None, drawn_layout: None, visible_rows: None },
+        sites: HandlerSites {
+            hover: None,
+            hover_change: None,
+            pointer_move: None,
+            pointer_lock: None,
+            layout: None,
+            drawn_layout: None,
+            visible_rows: None,
+        },
     };
 }

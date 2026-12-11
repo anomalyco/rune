@@ -126,7 +126,7 @@ impl El {
     /// # let _ = crisp;
     /// ```
     pub fn image_filter(mut self, filter: crate::ImageFilter) -> Self {
-        if filter != crate::ImageFilter::Linear || !self.vis.cold.is_empty() {
+        if filter != crate::ImageFilter::Linear || self.vis.cold.image_filter != crate::ImageFilter::Linear {
             self.vis.cold_mut().image_filter = filter;
         }
         self

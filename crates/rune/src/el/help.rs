@@ -292,12 +292,14 @@ impl El {
     pub fn set_help(&mut self, text: impl Into<String>) -> &mut Self {
         let text = text.into();
         if !text.is_empty() || !self.cold.is_empty() {
+            if let Some(rare) = self.cold.rare_get_mut_if_some() {
+                rare.help_icons.clear();
+                rare.help_cut_target = None;
+                rare.help_cut_rest = 0;
+            }
             let cold = self.cold_mut();
             cold.help = (!text.is_empty()).then_some(text);
-            cold.help_icons.clear();
             cold.help_cut = false;
-            cold.help_cut_target = None;
-            cold.help_cut_rest = 0;
         }
         self
     }
@@ -403,7 +405,7 @@ impl El {
                     }
                 }
                 if let Some(icon) = k.icon {
-                    cold.help_icons.push((idx, icon));
+                    cold.rare.help_icons.push((idx, icon));
                 }
                 idx += 1;
             }
@@ -454,7 +456,7 @@ impl El {
     /// macOS tooltip path continues to use this element's own rect for its hover region.
     pub fn help_anchor(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
-        if !key.is_empty() || !self.cold.is_empty() {
+        if !key.is_empty() || self.cold.help_anchor.is_some() {
             self.cold_mut().help_anchor = (!key.is_empty()).then_some(key);
         }
         self

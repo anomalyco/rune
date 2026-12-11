@@ -430,7 +430,7 @@ impl MemoCache {
             if v.capacity() > cap { v.shrink_to(cap); }
         }
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
-            let cap = (m.len().saturating_mul(2)).max(floor);
+            let cap = m.len().saturating_add(m.len() / 4).max(floor);
             if m.capacity() > cap { m.shrink_to(cap); }
         }
         shrink_map(&mut self.entries, 64);
