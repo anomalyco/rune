@@ -36,6 +36,15 @@ fn put_from_plan_carries_scroll_copy_and_conservative_present_rects_unless_owed(
 
     let empty = Put::from_plan(UploadPlan { blit: None, uploads: &[], present_rects: &[] }, false);
     assert!(empty.is_empty());
+
+    // Horizontal ScrollBlit (e.g. sidebar slide) flows cleanly through Put::Scroll too.
+    let h_blit = ScrollBlit { src_x: 32, src_y: 0, dst_x: 48, dst_y: 0, width: 192, height: 128 };
+    let h_uploads = [[0, 0, 48, 128]];
+    let h_present = [[0, 0, 240, 128]];
+    assert!(h_blit.is_valid_for((320, 128)));
+    let h_put = Put::from_plan(UploadPlan { blit: Some(h_blit), uploads: &h_uploads, present_rects: &h_present }, false);
+    assert_eq!(h_put.scroll_copy(), Some((h_blit, h_uploads.as_slice())));
+    assert_eq!(h_put.present_rects(), Some(h_present.as_slice()));
 }
 
 #[cfg(target_os = "linux")]

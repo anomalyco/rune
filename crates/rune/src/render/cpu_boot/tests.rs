@@ -427,41 +427,50 @@ fn move_tiles_matches_reference_across_shifts_strides_and_threads() {
     for (stride, extra_tail) in [(row_bytes, 0usize), (row_bytes + 48, 0usize), (row_bytes + 48, (row_bytes + 48) * 3 + 12)] {
         let buf_len = stride * (size.1 as usize - 1) + row_bytes + extra_tail;
         let initial: Vec<u8> = (0..buf_len).map(|i| ((i.wrapping_mul(131) ^ (i >> 5)) & 0xff) as u8).collect();
-        for dy in [-130i32, -64, -33, -12, -1, 1, 12, 33, 64, 130] {
+        let shifts = [
+            // Pure vertical shifts (single-row, sub-wave, multi-wave).
+            (0i32, -130i32), (0, -64), (0, -33), (0, -12), (0, -1),
+            (0, 1), (0, 12), (0, 33), (0, 64), (0, 130),
+            // Pure horizontal shifts (including |dx| > TILE_W to exercise multi-span overlap order).
+            (-140, 0), (-70, 0), (-33, 0), (-16, 0), (-1, 0),
+            (1, 0), (16, 0), (33, 0), (70, 0), (140, 0),
+            // Diagonal 2D shifts (both small sequential and large multi-wave).
+            (-24, -18), (24, -72), (-70, 72), (16, 20),
+        ];
+        for (dx, dy) in shifts {
             let mut clean = vec![false; (cols * tile_rows) as usize];
             for ty in 0..tile_rows {
-                let y0 = ty * TILE_H;
-                let y1 = ((ty + 1) * TILE_H).min(size.1);
-                let in_bounds = y0 as i32 - dy >= 0 && y1 as i32 - dy <= size.1 as i32;
-                if !in_bounds { continue; }
+                let (y0, y1) = (ty * TILE_H, ((ty + 1) * TILE_H).min(size.1));
+                if y0 as i32 - dy < 0 || y1 as i32 - dy > size.1 as i32 { continue; }
                 for tx in 0..cols {
-                    // Mix gaps (static sidebar at tx=0, dirty tile at tx=2 on odd rows) with contiguous runs.
-                    if tx > 0 && !(tx == 2 && ty % 2 == 1) {
+                    let (x0, x1) = (tx * TILE_W, ((tx + 1) * TILE_W).min(size.0));
+                    if x0 as i32 - dx < 0 || x1 as i32 - dx > size.0 as i32 { continue; }
+                    // Mix gaps (dirty tile at tx=2 on odd rows) with contiguous runs.
+                    if !(tx == 2 && ty % 2 == 1) && !(dx == 0 && tx == 0) {
                         clean[(ty * cols + tx) as usize] = true;
                     }
                 }
             }
             let mut expected = initial.clone();
             for ty in 0..tile_rows {
-                let y0 = ty * TILE_H;
-                let y1 = ((ty + 1) * TILE_H).min(size.1);
+                let (y0, y1) = (ty * TILE_H, ((ty + 1) * TILE_H).min(size.1));
                 for tx in 0..cols {
                     if !clean[(ty * cols + tx) as usize] { continue; }
-                    let x0 = (tx * TILE_W) as usize * 4;
-                    let x1 = ((tx + 1) * TILE_W).min(size.0) as usize * 4;
+                    let (dx0, dx1) = (tx * TILE_W, ((tx + 1) * TILE_W).min(size.0));
+                    let (sx0, sx1) = ((dx0 as i32 - dx) as usize * 4, (dx1 as i32 - dx) as usize * 4);
+                    let (bx0, bx1) = (dx0 as usize * 4, dx1 as usize * 4);
                     for y in y0..y1 {
-                        let src_y = (y as i32 - dy) as usize;
-                        let dst_y = y as usize;
-                        expected[dst_y * stride + x0..dst_y * stride + x1]
-                            .copy_from_slice(&initial[src_y * stride + x0..src_y * stride + x1]);
+                        let (src_y, dst_y) = ((y as i32 - dy) as usize, y as usize);
+                        expected[dst_y * stride + bx0..dst_y * stride + bx1]
+                            .copy_from_slice(&initial[src_y * stride + sx0..src_y * stride + sx1]);
                     }
                 }
             }
             for threads in [1usize, 4] {
                 let mut actual = initial.clone();
                 let mut target = Target::with_stride(&mut actual, size.0, size.1, stride);
-                super::painter::move_tiles(&super::raster::Spawn(threads), &mut target, size, cols, &clean, dy);
-                assert_eq!(actual, expected, "mismatch for stride={stride} tail={extra_tail} dy={dy} threads={threads}");
+                super::painter::move_tiles(&super::raster::Spawn(threads), &mut target, size, cols, &clean, dx, dy);
+                assert_eq!(actual, expected, "mismatch for stride={stride} tail={extra_tail} dx={dx} dy={dy} threads={threads}");
             }
         }
     }
@@ -577,7 +586,7 @@ fn scroll_upload_plan_reuses_shifted_pixels_and_matches_full_repaint() {
     let p2 = painter.paint(&Scene::new(&f2, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
     let rects_px_down = rect_area(&p2.rects);
     let plan2 = painter.upload_plan(&p2, size);
-    assert!(p2.scrolled.is_some_and(|(_, dy)| dy == -42), "expected dy=-42 scroll, got {:?}", p2.scrolled);
+    assert!(p2.scrolled.is_some_and(|(_, d)| d == (0, -42)), "expected (0, -42) scroll, got {:?}", p2.scrolled);
     assert!(plan2.blit.is_some(), "scroll down must produce a self-blit plan");
     let uploaded_down = apply_upload_plan(&mut surface, &cpu_buf, size, &plan2);
     assert_eq!(surface, full_repaint(&f2, size, clear), "scroll down must match full repaint byte for byte");
@@ -591,7 +600,7 @@ fn scroll_upload_plan_reuses_shifted_pixels_and_matches_full_repaint() {
     let p3 = painter.paint(&Scene::new(&f3, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
     let rects_px_up = rect_area(&p3.rects);
     let plan3 = painter.upload_plan(&p3, size);
-    assert!(p3.scrolled.is_some_and(|(_, dy)| dy == 57), "expected dy=+57 scroll, got {:?}", p3.scrolled);
+    assert!(p3.scrolled.is_some_and(|(_, d)| d == (0, 57)), "expected (0, +57) scroll, got {:?}", p3.scrolled);
     assert!(plan3.blit.is_some(), "scroll up must produce a self-blit plan");
     let uploaded_up = apply_upload_plan(&mut surface, &cpu_buf, size, &plan3);
     assert_eq!(surface, full_repaint(&f3, size, clear), "scroll up must match full repaint byte for byte");
