@@ -277,6 +277,11 @@ pub(super) fn stroke_cache_stats() -> (usize, usize) {
 /// Expands a styled or translucent stroke in origin-relative device pixels onto non-overlapping
 /// `KIND_TRIANGLE` instances, preserving uniform stroke width under `view_box` scaling and
 /// matching `KIND_SEGMENT` hairline coverage below 1 device px.
+///
+/// Output vertices preserve the exact `f32` overlap-free triangulation produced by
+/// `expand_stroke_into` rather than post-snapping to the 1/64 px grid, so `push_shape` marks
+/// emitted expanded strokes non-shiftable for `PaintKeep` scroll-shift reuse; scroll frames
+/// re-place cached `STROKE_CACHE` vertices directly at the new `origin` with bit-exact geometry.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_expanded_stroke(
     out: &mut Vec<Instance>,

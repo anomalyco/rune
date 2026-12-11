@@ -1,7 +1,11 @@
 use std::hash::Hasher;
 
 use super::*;
-use crate::{Color, Cx, El, Env, LineCap, Runtime, ScrollSpec, Shadow, Shape, canvas, col, el};
+use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+use crate::{
+    Color, Cx, El, Env, LineCap, LineJoin, Runtime, ScrollSpec, Shadow, Shape, ShapeGradient,
+    StrokeStyle, canvas, col, el,
+};
 
 fn assert_instances_byte_identical<S: 'static>(copied: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
     let a = bytemuck::cast_slice::<Instance, u8>(&copied.instances);
@@ -204,5 +208,189 @@ fn hairline_and_shape_siblings_match_fresh_byte_for_byte_across_non_dyadic_scale
         let scroll_y = rune_motion::snap::grid(120.0, scale);
         let rt = check_scroll(0.0, view, (400.0, 700.0), scale, 0.0, scroll_y, &format!("hairline/shape scale={scale}"));
         assert!(rt.paint.keep.last_kept >= 3, "scale={scale}: hairline and shape subtrees should shift-copy");
+    }
+}
+
+fn cpu_render_frame<S: 'static>(rt: &Runtime<S>, vp: (f32, f32), scale: f32) -> Vec<u8> {
+    let (dw, dh) = ((vp.0 * scale).round() as u32, (vp.1 * scale).round() as u32);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (dw, dh), rt.clear_color());
+    assert_eq!(scene.needs_gpu(), None, "scrolled shape scene must be CPU-paintable");
+    let mut buf = vec![0u8; (dw * dh * 4) as usize];
+    let mut painter = CpuPainter::new(1);
+    painter.paint(&scene, &mut Target::new(&mut buf, dw, dh)).expect("CPU paint succeeds");
+    buf
+}
+
+#[test]
+fn expanded_translucent_stroke_scroll_matches_fresh_instances_and_cpu_raster_across_reversals() {
+    let view = |_: &(), _: &mut Cx<()>| {
+        // Multi-segment diagonal/curved translucent polyline so `push_expanded_stroke` emits
+        // `KIND_TRIANGLE` join/miter geometry with non-dyadic fractional local coordinates.
+        let pts: Vec<[f32; 2]> = (0..=14)
+            .map(|i| {
+                let t = i as f32;
+                [12.0 + t * 14.5, 48.0 + (t * 0.73).sin() * 29.0 + (t * 0.31).cos() * 7.5]
+            })
+            .collect();
+        let style = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Miter);
+        let stroke = Shape::new().stroke_styled(
+            pts,
+            false,
+            4.5,
+            style,
+            Color { r: 0.95, g: 0.45, b: 0.2, a: 0.5 },
+        );
+        let fill = Shape::new().fill(vec![[2.0, 2.0], [26.0, 10.0], [8.0, 26.0]], Color::WHITE);
+        col()
+            .key("scroll")
+            .size(320.0, 260.0)
+            .fill(Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 })
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                el().size(320.0, 1400.0)
+                    .child(canvas(stroke).key("stroke").size(240.0, 100.0).absolute(20.0, 512.0))
+                    .child(
+                        el().key("sibling")
+                            .size(96.0, 28.0)
+                            .absolute(24.0, 560.0)
+                            .fill(Color { r: 0.25, g: 0.55, b: 0.85, a: 1.0 }),
+                    )
+                    .child(canvas(fill).key("fill-sibling").size(32.0, 32.0).absolute(140.0, 560.0)),
+            )
+    };
+
+    let vp = (320.0, 260.0);
+    // Repeated forward and reverse integer scroll offsets crossing power-of-two coordinate binades.
+    let offsets = [360.0f32, 440.0, 500.0, 420.0, 480.0, 390.0, 460.0, 380.0, 490.0, 370.0];
+
+    for scale in [1.0f32, 1.25, 4.0 / 3.0, 1.5, 5.0 / 3.0, 2.0] {
+        let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
+        for r in &mut rts {
+            r.frame(0.0);
+        }
+        let [mut strict, mut copy, mut fresh] = rts;
+        strict.set_paint_keep_strict(true);
+        copy.paint.keep.force_copy = true;
+
+        for (step, &raw_y) in offsets.iter().enumerate() {
+            let y = rune_motion::snap::grid(raw_y, scale);
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("scroll", 0.0, y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+
+            let label = format!("expanded stroke scale={scale} step={step} y={y}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
+            assert_eq!(
+                copy.instances.iter().filter(|q| q.params[1] == KIND_SEGMENT).count(),
+                0,
+                "{label}: translucent multi-segment stroke must expand to KIND_TRIANGLE, not KIND_SEGMENT",
+            );
+            assert!(
+                copy.instances.iter().filter(|q| q.params[1] == KIND_TRIANGLE).count() >= 6,
+                "{label}: expected expanded stroke KIND_TRIANGLE instances",
+            );
+            if step > 0 {
+                assert!(
+                    copy.paint.keep.last_kept >= 2,
+                    "{label}: clean sibling box and filled shape must still shift-copy",
+                );
+            }
+            assert_instances_byte_identical(&copy, &fresh, &label);
+            let copy_px = cpu_render_frame(&copy, vp, scale);
+            let fresh_px = cpu_render_frame(&fresh, vp, scale);
+            assert_eq!(copy_px, fresh_px, "{label}: CPU raster output diverged from fresh paint");
+        }
+
+        // Stationary frame (no scroll): the stroke node itself still exact-copies via PaintKeep.
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: stationary strict mismatch");
+        assert!(copy.paint.keep.last_kept >= 3, "scale={scale}: stationary frame should exact-copy stroke leaf");
+        assert_instances_byte_identical(&copy, &fresh, &format!("stationary scale={scale}"));
+    }
+}
+
+#[test]
+fn styled_square_dashed_view_box_and_gradient_shapes_match_fresh_across_scrolls() {
+    let view = |_: &(), _: &mut Cx<()>| {
+        let dashed_style = StrokeStyle::new()
+            .with_cap(LineCap::Square)
+            .with_join(LineJoin::Bevel)
+            .with_dash_array([6.0, 3.0]);
+        let dashed = Shape::new()
+            .view_box(100.0, 60.0)
+            .stroke_styled(
+                vec![[6.0, 8.0], [42.0, 50.0], [74.0, 14.0], [94.0, 44.0]],
+                false,
+                3.5,
+                dashed_style,
+                Color { r: 0.3, g: 0.85, b: 0.65, a: 0.7 },
+            );
+        let grad = Shape::new().fill_gradient(
+            vec![[6.0, 6.0], [94.0, 14.0], [82.0, 54.0], [14.0, 48.0]],
+            ShapeGradient::linear(
+                [6.0, 6.0],
+                [90.0, 52.0],
+                [
+                    (0.0, Color { r: 0.9, g: 0.25, b: 0.4, a: 0.8 }),
+                    (1.0, Color { r: 0.2, g: 0.55, b: 0.95, a: 0.5 }),
+                ],
+            ),
+        );
+        col()
+            .key("scroll")
+            .size(300.0, 240.0)
+            .fill(Color::BLACK)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                el().size(300.0, 1200.0)
+                    .child(canvas(dashed).key("dashed").size(120.0, 72.0).absolute(16.0, 500.0))
+                    .child(canvas(grad).key("grad").size(100.0, 60.0).absolute(156.0, 510.0)),
+            )
+    };
+
+    let vp = (300.0, 240.0);
+    let offsets = [360.0f32, 470.0, 410.0, 490.0, 380.0];
+
+    for scale in [1.0f32, 4.0 / 3.0] {
+        let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
+        for r in &mut rts {
+            r.frame(0.0);
+        }
+        let [mut strict, mut copy, mut fresh] = rts;
+        strict.set_paint_keep_strict(true);
+        copy.paint.keep.force_copy = true;
+
+        for (step, &raw_y) in offsets.iter().enumerate() {
+            let y = rune_motion::snap::grid(raw_y, scale);
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("scroll", 0.0, y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+
+            let label = format!("styled/gradient scale={scale} step={step} y={y}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+            assert_instances_byte_identical(&copy, &fresh, &label);
+            assert_eq!(
+                cpu_render_frame(&copy, vp, scale),
+                cpu_render_frame(&fresh, vp, scale),
+                "{label}: CPU raster diverged",
+            );
+        }
     }
 }
