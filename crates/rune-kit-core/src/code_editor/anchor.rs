@@ -107,7 +107,8 @@ pub struct VisualRow {
     pub byte_end: usize,
     /// Top coordinate in points relative to the top of the code text element.
     pub y: f32,
-    /// Height of this visual row in points (`style.line_px()`).
+    /// Height of this visual row in points (measured from Parley line bounds when available,
+    /// falling back to `style.line_px()`).
     pub height: f32,
 }
 
@@ -167,18 +168,25 @@ impl<'a> CodeLayoutOptions<'a> {
 /// rendered layout coordinates (`VisualRow` / `y` in points), computed with Parley's line breaker
 /// over the fold-projected text.
 #[derive(Clone, Debug, PartialEq)]
+struct LayoutRows {
+    style: TextStyle,
+    display: Box<str>,
+    line_starts: Box<[usize]>,
+    line_ends: Box<[usize]>,
+    visible_lines: Box<[VisibleLineMetrics]>,
+    visual_rows: Box<[VisualRow]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct CodeLayoutSnapshot {
     first_line: usize,
     pad_y: f32,
     line_height: f32,
     wrap_width: Option<f32>,
     wrap_anywhere: bool,
-    line_starts: Box<[usize]>,
-    line_ends: Box<[usize]>,
     folds: FoldMap,
     byte_map: FoldByteMap,
-    visible_lines: Box<[VisibleLineMetrics]>,
-    visual_rows: Box<[VisualRow]>,
+    rows: Box<LayoutRows>,
     total_height: f32,
 }
 
@@ -307,6 +315,26 @@ impl CodeLayoutHandle {
         let y = self.scroll_y_for_anchor(anchor)?;
         tx.scroll_to_y(scroll_key, y);
         Some(y)
+    }
+
+    /// Text-local `[x, y]` coordinates in points for authored UTF-8 `byte`.
+    pub fn position_for_byte(&self, byte: usize) -> Option<[f32; 2]> {
+        self.0.borrow().snapshot.as_ref().map(|s| s.position_for_byte(byte))
+    }
+
+    /// Text-local `[x, y]` coordinates in points for 0-based `(line, col)`.
+    pub fn position_for_line_col(&self, line: usize, col: usize) -> Option<[f32; 2]> {
+        self.0.borrow().snapshot.as_ref().map(|s| s.position_for_line_col(line, col))
+    }
+
+    /// Text-local `x` coordinate in points for authored UTF-8 `byte`.
+    pub fn x_for_byte(&self, byte: usize) -> Option<f32> {
+        self.0.borrow().snapshot.as_ref().map(|s| s.x_for_byte(byte))
+    }
+
+    /// Text-local `x` coordinate in points for 0-based `(line, col)`.
+    pub fn x_for_line_col(&self, line: usize, col: usize) -> Option<f32> {
+        self.0.borrow().snapshot.as_ref().map(|s| s.x_for_line_col(line, col))
     }
 
     /// Text-local `y` coordinate in points for authored UTF-8 `byte`.

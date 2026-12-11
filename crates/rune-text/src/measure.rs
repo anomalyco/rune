@@ -27,7 +27,8 @@ pub use middle::{MiddleFit, MiddleTruncate, fit_middle};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use widths::line_starts;
 pub use widths::{
-    advance, content_widths, content_widths_styled, content_widths_with, measure, measure_inline, measure_inline_with,
+    MeasuredLineMetrics, advance, content_widths, content_widths_styled, content_widths_with, measure,
+    measure_byte_x_with, measure_inline, measure_inline_with, measure_line_metrics, measure_line_metrics_with,
     measure_lines, measure_lines_with, measure_styled, measure_with,
 };
 use rune_core::tok::TextStyle;
