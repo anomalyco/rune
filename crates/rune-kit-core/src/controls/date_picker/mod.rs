@@ -12,8 +12,8 @@ use rune_headless::CalendarNavAction;
 pub use self::field::DateField;
 use crate::{DateValue, Kit, State, Weekday, glyphs};
 pub use rune_headless::{
-    CalendarDay, CalendarMonth, DateFieldState, DateLabels, DatePickerEffect, DatePickerEvent, DatePickerPhase,
-    DatePickerState, DatePopoverPhase, MonthGrid,
+    CalendarDay, CalendarMonth, CalendarRangeState, DateFieldState, DateLabels, DatePickerEffect, DatePickerEvent,
+    DatePickerPhase, DatePickerState, DatePopoverPhase, DateRange, DateSelectionMode, MonthGrid, RangeRole,
 };
 
 const CELL_W: f32 = 32.0;
@@ -113,7 +113,17 @@ impl DatePicker {
         fn on_select<S: 'static>(f: impl Fn(&mut S, DateValue) + 'static);
         /// [`Self::on_select`] with access to [`Tx`].
         fn on_select_tx<S: 'static>(f: impl Fn(&mut S, DateValue, &mut Tx) + 'static);
-        /// Called when the user presses `Escape` while a calendar cell has focus.
+        /// Called when the user commits a normalized [`DateRange`] via two picks in range mode.
+        fn on_select_range<S: 'static>(f: impl Fn(&mut S, DateRange) + 'static);
+        /// [`Self::on_select_range`] with access to [`Tx`].
+        fn on_select_range_tx<S: 'static>(f: impl Fn(&mut S, DateRange, &mut Tx) + 'static);
+        /// Called when the first pick in range mode anchors the start date (staying open for the
+        /// second pick).
+        fn on_range_anchor<S: 'static>(f: impl Fn(&mut S, DateValue) + 'static);
+        /// [`Self::on_range_anchor`] with access to [`Tx`].
+        fn on_range_anchor_tx<S: 'static>(f: impl Fn(&mut S, DateValue, &mut Tx) + 'static);
+        /// Called when the user presses `Escape` while a calendar cell has focus (and no range
+        /// anchor is currently pending).
         fn on_escape<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static);
     }
 
@@ -185,9 +195,58 @@ impl DatePicker {
             })
             .render_day(move |d| {
                 let c = &kit_day.c;
-                let mut cell =
-                    row().size(kit_day.text_size(CELL_W), kit_day.text_size(CELL_H)).center().radius(kit_day.radius.sm);
-                let (fg, font) = if d.selected && !d.day_disabled {
+                let r = kit_day.radius.sm;
+                let mut cell = row().size(kit_day.text_size(CELL_W), kit_day.text_size(CELL_H)).center();
+                cell = match d.range_role {
+                    RangeRole::Start => cell.corners([r, 0.0, 0.0, r]),
+                    RangeRole::Middle => cell.corners([0.0, 0.0, 0.0, 0.0]),
+                    RangeRole::End => cell.corners([0.0, r, r, 0.0]),
+                    RangeRole::Single | RangeRole::None => cell.radius(r),
+                };
+                let (fg, font) = if d.day_disabled {
+                    if d.range_role == RangeRole::Middle {
+                        let alpha = if d.range_preview { 0.05 } else { 0.08 };
+                        cell = cell.fill(kit_day.alpha(c.bg_contrast, alpha));
+                    }
+                    cell = cell.opacity(0.45);
+                    (c.text_faint, kit_day.ty.ui_compact)
+                } else if d.range_role.is_endpoint() {
+                    if !d.range_preview || d.selected {
+                        cell = cell.fill(c.bg_contrast);
+                        if !d.widget_disabled {
+                            cell = cell
+                                .hover(kit_day.on(c.contrast_hover, c.bg_contrast))
+                                .press(kit_day.on(c.contrast_pressed, c.bg_contrast));
+                        }
+                        (c.text_contrast, kit_day.ty.ui_medium)
+                    } else {
+                        cell = cell
+                            .fill(kit_day.alpha(c.bg_contrast, 0.24))
+                            .border(1.0, c.border_focus);
+                        if !d.widget_disabled {
+                            cell = cell.hover(c.hover).press(c.pressed);
+                        }
+                        (c.text_strong, kit_day.ty.ui_medium)
+                    }
+                } else if d.range_role == RangeRole::Middle {
+                    let alpha = if d.range_preview { 0.08 } else { 0.14 };
+                    cell = cell.fill(kit_day.alpha(c.bg_contrast, alpha));
+                    if d.today {
+                        cell = cell.border(1.0, c.border_focus);
+                    }
+                    if !d.widget_disabled {
+                        cell = cell.hover(c.hover).press(c.pressed);
+                    }
+                    let fg = if d.today {
+                        c.text_strong
+                    } else if !d.day.in_month {
+                        c.text_faint
+                    } else {
+                        c.text_base
+                    };
+                    let font = if d.today { kit_day.ty.ui_medium } else { kit_day.ty.ui_compact };
+                    (fg, font)
+                } else if d.selected {
                     cell = cell.fill(c.bg_contrast);
                     if !d.widget_disabled {
                         cell = cell
@@ -195,9 +254,6 @@ impl DatePicker {
                             .press(kit_day.on(c.contrast_pressed, c.bg_contrast));
                     }
                     (c.text_contrast, kit_day.ty.ui_medium)
-                } else if d.day_disabled {
-                    cell = cell.opacity(0.45);
-                    (c.text_faint, kit_day.ty.ui_compact)
                 } else if d.today {
                     cell = cell.border(1.0, c.border_focus);
                     if !d.widget_disabled {

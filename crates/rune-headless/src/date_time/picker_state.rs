@@ -8,6 +8,7 @@ use super::calendar::{
     end_of_week, start_of_week,
 };
 use super::machine::next_field_id;
+use super::range::{CalendarRangeState, DateRange, DateSelectionMode};
 use super::value::{DateValue, Weekday, clamp_year};
 
 /// Focus phase of a [`DatePickerState`].
@@ -43,6 +44,10 @@ pub enum DatePickerEvent {
     CellFocused(DateValue),
     /// Focus left a day cell.
     CellBlurred(DateValue),
+    /// Pointer entered a day cell (updates live range preview in [`DateSelectionMode::Range`]).
+    CellHovered(DateValue),
+    /// Pointer left a day cell (clears live hover preview if matching).
+    CellUnhovered(DateValue),
     /// Move focused date by signed `days` (Left `-1`, Right `+1`, Up `-7`, Down `+7`).
     MoveDays(i32),
     /// Shift the calendar by signed `delta` months (`focus_cell` moves focus to the target day).
@@ -55,7 +60,7 @@ pub enum DatePickerEvent {
     EndOfWeek,
     /// Attempt to select `date` (via click, `Enter`, or `Space`).
     Select(DateValue),
-    /// Dismiss request (`Escape`).
+    /// Dismiss request (`Escape`), or cancel an in-progress range anchor in range mode.
     Escape,
 }
 
@@ -64,19 +69,28 @@ pub enum DatePickerEvent {
 pub enum DatePickerEffect {
     /// Move keyboard focus to the grid cell for this date.
     FocusDate(DateValue),
-    /// The user selected a valid, enabled date.
+    /// The user selected a valid, enabled date (single-date mode).
     Selected(DateValue),
+    /// The user's first pick in range mode anchored `start` (picker stays open for the second pick).
+    RangeAnchor(DateValue),
+    /// The user's second pick in range mode committed a normalized [`DateRange`].
+    RangeSelected(DateRange),
+    /// `Escape` cancelled an in-progress range anchor (picker stays open).
+    RangeCancelled,
     /// The user pressed Escape to dismiss the picker.
     Dismiss,
 }
 
-/// State for a standalone [`DatePicker`](super::DatePicker) month calendar.
+/// State for a standalone [`DatePicker`](super::DatePicker) month calendar (supporting both
+/// single-date and inclusive two-pick range selection).
 #[derive(Clone, Debug)]
 pub struct DatePickerState {
     pub(crate) id: u64,
     view: CalendarMonth,
     selected: Option<DateValue>,
     phase: DatePickerPhase,
+    selection_mode: DateSelectionMode,
+    range: CalendarRangeState,
 }
 
 impl Default for DatePickerState {
@@ -86,15 +100,16 @@ impl Default for DatePickerState {
 }
 
 impl DatePickerState {
-    /// Creates a picker initialized with `selected`. When `Some(d)`, the displayed month and
-    /// roving focus start on `d`; when `None`, they start on `2026-01-01` (use
+    /// Creates a single-date picker initialized with `selected`. When `Some(d)`, the displayed
+    /// month and roving focus start on `d`; when `None`, they start on `2026-01-01` (use
     /// [`Self::for_month`] or [`Self::with_focus`] to open on a specific month/day).
     pub fn new(selected: Option<DateValue>) -> DatePickerState {
         let anchor = selected.unwrap_or(DEFAULT_ANCHOR_DATE);
         DatePickerState::with_focus(selected, anchor)
     }
 
-    /// Creates an unselected picker displaying `year`/`month` (clamped to valid civil bounds).
+    /// Creates an unselected single-date picker displaying `year`/`month` (clamped to valid civil
+    /// bounds).
     pub fn for_month(year: i32, month: u8) -> DatePickerState {
         let y = clamp_year(year);
         let m = month.clamp(1, 12);
@@ -102,13 +117,46 @@ impl DatePickerState {
         DatePickerState::with_focus(None, anchor)
     }
 
-    /// Creates a picker with `selected` and roving focus starting at `focused`.
+    /// Creates a single-date picker with `selected` and roving focus starting at `focused`.
     pub fn with_focus(selected: Option<DateValue>, focused: DateValue) -> DatePickerState {
         DatePickerState {
             id: next_field_id(),
             view: CalendarMonth::from_date(focused),
             selected,
             phase: DatePickerPhase::Idle { focused },
+            selection_mode: DateSelectionMode::Single,
+            range: CalendarRangeState::default(),
+        }
+    }
+
+    /// Creates a range-selection picker initialized with `selected` (normalized so `start <= end`).
+    /// When `Some(r)`, the displayed month and roving focus start on `r.start`; when `None`, they
+    /// start on `2026-01-01` (use [`Self::for_month_range`] or [`Self::with_range_focus`] to open
+    /// on a specific month/day).
+    pub fn new_range(selected: Option<DateRange>) -> DatePickerState {
+        let normalized = selected.map(DateRange::normalized);
+        let anchor = normalized.map_or(DEFAULT_ANCHOR_DATE, |r| r.start);
+        DatePickerState::with_range_focus(normalized, anchor)
+    }
+
+    /// Creates an unselected range-selection picker displaying `year`/`month` (clamped to valid
+    /// civil bounds).
+    pub fn for_month_range(year: i32, month: u8) -> DatePickerState {
+        let y = clamp_year(year);
+        let m = month.clamp(1, 12);
+        let anchor = DateValue::new(y, m, 1).unwrap_or(DEFAULT_ANCHOR_DATE);
+        DatePickerState::with_range_focus(None, anchor)
+    }
+
+    /// Creates a range-selection picker with `selected` (normalized) and roving focus at `focused`.
+    pub fn with_range_focus(selected: Option<DateRange>, focused: DateValue) -> DatePickerState {
+        DatePickerState {
+            id: next_field_id(),
+            view: CalendarMonth::from_date(focused),
+            selected: None,
+            phase: DatePickerPhase::Idle { focused },
+            selection_mode: DateSelectionMode::Range,
+            range: CalendarRangeState::new(selected),
         }
     }
 
@@ -117,9 +165,57 @@ impl DatePickerState {
         self.id
     }
 
-    /// The currently selected date, if any.
+    /// Active selection mode (`Single` or `Range`).
+    pub fn selection_mode(&self) -> DateSelectionMode {
+        self.selection_mode
+    }
+
+    /// Whether this picker is in two-pick range selection mode.
+    pub fn is_range_mode(&self) -> bool {
+        self.selection_mode == DateSelectionMode::Range
+    }
+
+    /// Switches between single-date and range selection mode, clearing any pending range anchor
+    /// or hover preview when switching to [`DateSelectionMode::Single`].
+    pub fn set_selection_mode(&mut self, mode: DateSelectionMode) {
+        self.selection_mode = mode;
+        if mode == DateSelectionMode::Single {
+            self.range.clear_anchor();
+            self.range.clear_preview();
+        }
+    }
+
+    /// The currently selected single date, if any.
     pub fn selected(&self) -> Option<DateValue> {
         self.selected
+    }
+
+    /// Reference to the underlying [`CalendarRangeState`] (committed range, pending anchor, and
+    /// live preview state).
+    pub fn range_state(&self) -> &CalendarRangeState {
+        &self.range
+    }
+
+    /// The last committed inclusive [`DateRange`], if any.
+    pub fn selected_range(&self) -> Option<DateRange> {
+        self.range.selected()
+    }
+
+    /// First-pick anchor date while awaiting the second pick in range mode, if any.
+    pub fn range_anchor(&self) -> Option<DateValue> {
+        self.range.anchor()
+    }
+
+    /// Live candidate [`DateRange`] previewed between the first-pick anchor and the currently
+    /// hovered/focused day, or `None` when not in the middle of a range pick.
+    pub fn preview_range(&self) -> Option<DateRange> {
+        self.range.preview_range()
+    }
+
+    /// Active [`DateRange`] highlighted by the calendar: [`Self::preview_range`] while picking,
+    /// otherwise [`Self::selected_range`].
+    pub fn active_range(&self) -> Option<DateRange> {
+        self.range.active_range()
     }
 
     /// The currently displayed calendar month.
@@ -152,7 +248,7 @@ impl DatePickerState {
         self.phase.is_focused()
     }
 
-    /// Programmatically sets the selected date, syncing the displayed month and focused day
+    /// Programmatically sets the selected single date, syncing the displayed month and focused day
     /// when `Some(d)`.
     pub fn set_selected(&mut self, date: Option<DateValue>) {
         self.selected = date;
@@ -160,6 +256,22 @@ impl DatePickerState {
             self.view = CalendarMonth::from_date(d);
             self.set_focused_date(d);
         }
+    }
+
+    /// Programmatically sets the committed [`DateRange`] (normalized so `start <= end`), clearing
+    /// any pending anchor and syncing the displayed month and focused day to `start` when `Some`.
+    pub fn set_selected_range(&mut self, range: Option<DateRange>) {
+        let normalized = range.map(DateRange::normalized);
+        self.range.set_selected(normalized);
+        if let Some(r) = normalized {
+            self.view = CalendarMonth::from_date(r.start);
+            self.set_focused_date(r.start);
+        }
+    }
+
+    /// Cancels any in-progress range anchor (keeping any previously committed range intact).
+    pub fn clear_range_anchor(&mut self) {
+        self.range.clear_anchor();
     }
 
     /// Navigates the displayed calendar to `year`/`month` (clamped), keeping the focused day of
@@ -188,6 +300,13 @@ impl DatePickerState {
         };
     }
 
+    fn update_keyboard_preview(&mut self, target: DateValue, constraints: &DateConstraints) {
+        if self.selection_mode == DateSelectionMode::Range && self.range.is_selecting() {
+            let valid = (!constraints.is_disabled(target)).then_some(target);
+            self.range.set_preview_focus(valid);
+        }
+    }
+
     /// Advances the calendar state machine on `event` under optional `min`/`max` bounds.
     pub fn step(
         &mut self,
@@ -210,11 +329,28 @@ impl DatePickerState {
             DatePickerEvent::CellFocused(date) => {
                 self.view = CalendarMonth::from_date(date);
                 self.phase = DatePickerPhase::Focused { focused: date };
+                self.update_keyboard_preview(date, constraints);
                 Effects::none()
             }
             DatePickerEvent::CellBlurred(date) => {
                 if self.phase == (DatePickerPhase::Focused { focused: date }) {
                     self.phase = DatePickerPhase::Idle { focused: date };
+                }
+                Effects::none()
+            }
+            DatePickerEvent::CellHovered(date) => {
+                if self.selection_mode == DateSelectionMode::Range {
+                    if constraints.is_disabled(date) {
+                        self.range.set_hovered(None);
+                    } else {
+                        self.range.set_hovered(Some(date));
+                    }
+                }
+                Effects::none()
+            }
+            DatePickerEvent::CellUnhovered(date) => {
+                if self.selection_mode == DateSelectionMode::Range {
+                    self.range.clear_hovered(date);
                 }
                 Effects::none()
             }
@@ -226,6 +362,7 @@ impl DatePickerState {
                 let target = constraints.clamp(raw);
                 self.view = CalendarMonth::from_date(target);
                 self.phase = DatePickerPhase::Focused { focused: target };
+                self.update_keyboard_preview(target, constraints);
                 Effects::one(DatePickerEffect::FocusDate(target))
             }
             DatePickerEvent::MoveMonths { delta, focus_cell } => {
@@ -244,9 +381,13 @@ impl DatePickerState {
                 self.view = CalendarMonth::from_date(target);
                 if focus_cell {
                     self.phase = DatePickerPhase::Focused { focused: target };
+                    self.update_keyboard_preview(target, constraints);
                     Effects::one(DatePickerEffect::FocusDate(target))
                 } else {
                     self.set_focused_date(target);
+                    if self.selection_mode == DateSelectionMode::Range {
+                        self.range.set_hovered(None);
+                    }
                     Effects::none()
                 }
             }
@@ -266,9 +407,13 @@ impl DatePickerState {
                 self.view = CalendarMonth::from_date(target);
                 if focus_cell {
                     self.phase = DatePickerPhase::Focused { focused: target };
+                    self.update_keyboard_preview(target, constraints);
                     Effects::one(DatePickerEffect::FocusDate(target))
                 } else {
                     self.set_focused_date(target);
+                    if self.selection_mode == DateSelectionMode::Range {
+                        self.range.set_hovered(None);
+                    }
                     Effects::none()
                 }
             }
@@ -276,24 +421,45 @@ impl DatePickerState {
                 let target = constraints.clamp(start_of_week(self.focused(), first_day_of_week));
                 self.view = CalendarMonth::from_date(target);
                 self.phase = DatePickerPhase::Focused { focused: target };
+                self.update_keyboard_preview(target, constraints);
                 Effects::one(DatePickerEffect::FocusDate(target))
             }
             DatePickerEvent::EndOfWeek => {
                 let target = constraints.clamp(end_of_week(self.focused(), first_day_of_week));
                 self.view = CalendarMonth::from_date(target);
                 self.phase = DatePickerPhase::Focused { focused: target };
+                self.update_keyboard_preview(target, constraints);
                 Effects::one(DatePickerEffect::FocusDate(target))
             }
             DatePickerEvent::Select(date) => {
                 if constraints.is_disabled(date) {
                     return Effects::none();
                 }
-                self.selected = Some(date);
                 self.view = CalendarMonth::from_date(date);
                 self.phase = DatePickerPhase::Focused { focused: date };
-                Effects::one(DatePickerEffect::Selected(date))
+                match self.selection_mode {
+                    DateSelectionMode::Single => {
+                        self.selected = Some(date);
+                        Effects::one(DatePickerEffect::Selected(date))
+                    }
+                    DateSelectionMode::Range => {
+                        if self.range.anchor().is_some_and(|a| constraints.is_disabled(a)) {
+                            self.range.clear_anchor();
+                        }
+                        match self.range.pick(date) {
+                            None => Effects::one(DatePickerEffect::RangeAnchor(date)),
+                            Some(range) => Effects::one(DatePickerEffect::RangeSelected(range)),
+                        }
+                    }
+                }
             }
-            DatePickerEvent::Escape => Effects::one(DatePickerEffect::Dismiss),
+            DatePickerEvent::Escape => {
+                if self.selection_mode == DateSelectionMode::Range && self.range.cancel_anchor() {
+                    Effects::one(DatePickerEffect::RangeCancelled)
+                } else {
+                    Effects::one(DatePickerEffect::Dismiss)
+                }
+            }
         }
     }
 }
