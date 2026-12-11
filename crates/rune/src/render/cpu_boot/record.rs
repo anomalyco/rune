@@ -182,7 +182,7 @@ impl Recording {
             instances: &self.instances,
             glyph_pages: self.glyph_pages.iter().map(|p| std::borrow::Cow::Borrowed(p.as_slice())).collect(),
             outlines: None,
-            images: self.images.iter().map(|(width, data)| Image { width: *width, data: std::borrow::Cow::Borrowed(data), dirty: None }).collect(),
+            images: self.images.iter().map(|(width, data)| Image::untracked(*width, std::borrow::Cow::Borrowed(data))).collect(),
             size: self.size,
             clear: self.clear,
             lcd: self.lcd,

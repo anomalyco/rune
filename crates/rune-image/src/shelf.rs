@@ -8,9 +8,28 @@
 //!   trailing empty bands pop, shrinking `used_rows` so bottom rows can be reclaimed at rest or
 //!   under memory pressure without moving any live slot.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rune_core::machine::Effects;
 
 use crate::pixels::{IMAGE_ATLAS_SIZE, IMAGE_PAGE_START_ROWS};
+
+/// Process-wide allocator for unique non-zero [`ImagePage`] identities (`0` means wrapped/untracked).
+static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_page_id() -> u64 {
+    let mut cur = NEXT_PAGE_ID.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur.wrapping_add(1);
+        match NEXT_PAGE_ID.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return cur,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Explicit hysteresis state machine governing active shelf-page shrinking during `trim_unused`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -371,7 +390,9 @@ pub struct ImagePage {
     pub width: u32,
     pub height: u32,
     /// Optional CPU-side RGBA8 shadow buffer (empty in GPU-backed mode once uploaded).
-    pub data: Vec<u8>,
+    /// Private so callers cannot mutate texels without advancing `content_gen`; use
+    /// [`Self::data`] for read-only access or [`Self::data_mut`] for mutable access.
+    data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
     pub(crate) shelves: Shelves,
@@ -400,6 +421,11 @@ pub struct ImagePage {
     pub(crate) shrink_state: ShelfShrinkState,
     /// `ImageAtlas` slots on this page, kept exact by `Slots` on every insert and removal.
     pub(crate) live_slots: usize,
+    /// Unique monotonic identity of this page allocation (`0` when wrapped/untracked).
+    page_id: u64,
+    /// Monotonic content epoch bumped on every write, refresh, resize, shrink, reset, or eviction
+    /// of this page (never cleared by GPU upload; `0` when wrapped/untracked).
+    content_gen: u64,
 }
 
 impl ImagePage {
@@ -413,10 +439,57 @@ impl ImagePage {
         (pw as usize).saturating_mul(ph as usize).saturating_mul(4)
     }
 
-    /// Whether this page currently holds a live allocation (distinct from `data.is_empty()`, which
+    /// Read-only view of the CPU-side RGBA8 shadow buffer (empty in GPU-backed mode once uploaded).
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Mutable access to the CPU-side RGBA8 shadow buffer.
+    /// Automatically advances [`Self::content_gen`] so CPU observers cannot keep stale digests
+    /// after in-place texel edits.
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut Vec<u8> {
+        self.bump_content_gen();
+        &mut self.data
+    }
+
+    /// Allocated capacity in bytes of the CPU-side RGBA8 shadow buffer.
+    #[inline]
+    pub fn data_capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Whether this page currently holds a live allocation (distinct from `data().is_empty()`, which
     /// is also true in GPU-backed mode once the CPU shadow buffer is released).
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Unique monotonic identity of this page allocation (`0` when wrapped/untracked).
+    #[inline]
+    pub fn page_id(&self) -> u64 {
+        self.page_id
+    }
+
+    /// Monotonic content epoch bumped on every write, refresh, resize, shrink, reset, or eviction
+    /// of this page (never cleared by GPU upload; `0` when wrapped/untracked).
+    #[inline]
+    pub fn content_gen(&self) -> u64 {
+        self.content_gen
+    }
+
+    /// Advances `content_gen` monotonically; if `u64` ever wraps to `0`, latches `page_id = 0` so
+    /// CPU observers conservatively forget cached digests and rehash exact texels.
+    #[inline]
+    pub fn bump_content_gen(&mut self) {
+        if self.content_gen == 0 {
+            return;
+        }
+        self.content_gen = self.content_gen.wrapping_add(1);
+        if self.content_gen == 0 {
+            self.page_id = 0;
+        }
     }
 
     /// Logical RGBA8 footprint of this page's texture in bytes, or 0 when inactive.
@@ -481,6 +554,7 @@ impl ImagePage {
     /// rectangles upload directly from `Pixels`.
     pub(crate) fn new(w: u32, h: u32, retain_cpu: bool) -> Self {
         let (width, height) = Self::initial_size(w, h);
+        let page_id = next_page_id();
         Self {
             width,
             height,
@@ -497,11 +571,14 @@ impl ImagePage {
             touched: false,
             shrink_state: ShelfShrinkState::Active,
             live_slots: 0,
+            page_id,
+            content_gen: u64::from(page_id != 0),
         }
     }
 
     pub(crate) fn drop_cpu_data(&mut self) {
         self.data = Vec::new();
+        self.bump_content_gen();
     }
 
     pub(crate) fn mark_dirty_rows(&mut self, y0: u32, y1: u32) {
@@ -552,6 +629,7 @@ impl ImagePage {
         }
         self.record_dirty_rect([slot_x + rx, slot_y + ry, rw, rh], slot);
         self.mark_dirty_rows(slot_y + ry, slot_y + ry + rh);
+        self.bump_content_gen();
     }
 
     pub(crate) fn queue_pending(&mut self, write: PendingWrite) {
@@ -573,12 +651,14 @@ impl ImagePage {
             });
         }
         self.pending.push(write);
+        self.bump_content_gen();
     }
 
     pub(crate) fn free_rect(&mut self, x: u32, y: u32, w: u32) {
         if self.active {
             self.shelves.free(self.is_shelf(), x, y, w);
             self.pending.retain(|p| !p.same_slot(x, y, w));
+            self.bump_content_gen();
         }
     }
 
@@ -592,6 +672,7 @@ impl ImagePage {
         self.shelves.reset();
         self.pending.clear();
         let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+        self.bump_content_gen();
     }
 
     pub(crate) fn empty(&mut self) {
@@ -606,6 +687,7 @@ impl ImagePage {
         self.dirty_overflow = false;
         let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         self.data = Vec::new();
+        self.bump_content_gen();
     }
 
     pub(crate) fn target_rows(&self) -> u32 {
@@ -627,6 +709,7 @@ impl ImagePage {
             self.dirty_rects.clear();
             self.dirty_overflow = false;
             let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+            self.bump_content_gen();
         }
     }
 
@@ -674,9 +757,43 @@ impl ImagePage {
             self.dirty_rects.clear();
             self.dirty_overflow = false;
             let _ = self.shrink_state.step(ShelfShrinkEvent::Dense);
+            self.bump_content_gen();
         } else if self.shelves.used_rows() > self.height / 2 {
             let _ = self.shrink_state.step(ShelfShrinkEvent::Dense);
         }
         Some(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImagePage;
+
+    #[test]
+    fn content_gen_monotonic_and_wrap_latches_untracked() {
+        let mut page = ImagePage::new(16, 16, true);
+        let id = page.page_id();
+        assert_ne!(id, 0);
+        assert_eq!(page.content_gen(), 1);
+        page.bump_content_gen();
+        assert_eq!(page.content_gen(), 2);
+        page.content_gen = u64::MAX;
+        page.bump_content_gen();
+        assert_eq!(page.content_gen(), 0);
+        assert_eq!(page.page_id(), 0);
+        page.bump_content_gen();
+        assert_eq!(page.content_gen(), 0);
+        assert_eq!(page.page_id(), 0);
+    }
+
+    #[test]
+    fn data_mut_auto_bumps_content_gen_and_read_does_not() {
+        let mut page = ImagePage::new(8, 8, true);
+        let gen0 = page.content_gen();
+        assert!(!page.data().is_empty());
+        assert_eq!(page.content_gen(), gen0);
+        page.data_mut()[0] = 42;
+        assert_eq!(page.content_gen(), gen0 + 1);
+        assert_eq!(page.data()[0], 42);
     }
 }

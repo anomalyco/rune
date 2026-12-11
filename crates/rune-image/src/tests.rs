@@ -313,7 +313,7 @@ fn rgba_into_builds_mips_off_thread_and_atlas_selects_downscaled_level() {
     for y in 0..64usize {
         for x in 0..64usize {
             let i = (placed.rect[1] as usize + y) * stride + (placed.rect[0] as usize + x) * 4;
-            assert_eq!(&page.data[i..i + 4], &[188, 188, 188, 255], "downscaled checkerboard mip is uniform linear-light grey");
+            assert_eq!(&page.data()[i..i + 4], &[188, 188, 188, 255], "downscaled checkerboard mip is uniform linear-light grey");
         }
     }
 
@@ -403,7 +403,7 @@ fn rgba_into_is_latest_wins_against_set_replace_and_newer_rgba_into() {
     let placed = atlas.place(&px2, [16.0, 16.0]).unwrap();
     let page = &atlas.pages[placed.page];
     let i = (placed.rect[1] as usize * page.width as usize + placed.rect[0] as usize) * 4;
-    assert_eq!(&page.data[i..i + 4], &[0, 0, 255, 255]);
+    assert_eq!(&page.data()[i..i + 4], &[0, 0, 255, 255]);
 
     // 3. Dropping the target Pixels before its queued rgba_into finishes wakes nothing and skips cleanly.
     let dropped = Pixels::new();

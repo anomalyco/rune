@@ -49,7 +49,7 @@ fn image_quad_colors<S>(rt: &Runtime<S>) -> Vec<[u8; 4]> {
             let x = i.uv[0] as u32;
             let y = i.uv[1] as u32;
             let off = ((y * page.width + x) * 4) as usize;
-            [page.data[off], page.data[off + 1], page.data[off + 2], page.data[off + 3]]
+            [page.data()[off], page.data()[off + 1], page.data()[off + 2], page.data()[off + 3]]
         })
         .collect()
 }

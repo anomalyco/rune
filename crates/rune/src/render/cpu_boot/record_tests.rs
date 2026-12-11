@@ -64,9 +64,9 @@ fn round_trip_preserves_valid_playback_and_inactive_image_gaps() {
         outlines: None,
         images: [
             // Inactive emptied ImageAtlas page retains its width with empty pixel data.
-            Image { width: 1024, data: Cow::Borrowed(&[]), dirty: None },
-            Image { width: 0, data: Cow::Borrowed(&[]), dirty: None },
-            Image { width: 2, data: Cow::Borrowed(&px), dirty: None },
+            Image::untracked(1024, Cow::Borrowed(&[])),
+            Image::untracked(0, Cow::Borrowed(&[])),
+            Image::untracked(2, Cow::Borrowed(&px)),
         ]
         .into_iter()
         .collect(),
@@ -341,7 +341,7 @@ fn encode_handles_extreme_image_width_without_overflow_and_decode_rejects_it() {
         instances: &[],
         glyph_pages: std::iter::empty().collect(),
         outlines: None,
-        images: [Image { width: u32::MAX, data: Cow::Borrowed(&[]), dirty: None }]
+        images: [Image::untracked(u32::MAX, Cow::Borrowed(&[]))]
             .into_iter()
             .collect(),
         size: (8, 8),

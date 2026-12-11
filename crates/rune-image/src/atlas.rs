@@ -375,7 +375,7 @@ impl ImageAtlas {
             let partial = dirty_rects.filter(|_| level == 0 && shown == 0 && prev_gen != 0);
             let page = &mut self.pages[slot.page];
             let slot_rect = [slot.x, slot.y, slot.w, slot.h];
-            if !page.data.is_empty() {
+            if !page.data().is_empty() {
                 let bytes: &[u8] = match source {
                     MipSource::Chain(chain) => &chain.get(level)?.pixels,
                     MipSource::Slice(mips) => &mips[level].pixels,

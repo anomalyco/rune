@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, cut, interior};
+use super::image_stamps::ImageStamps;
 use super::shade::{Clip, has_sides, is_slanted};
 use crate::render::instance::shader_consts;
 use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
@@ -59,7 +60,7 @@ fn movable(kind: Option<Kind>) -> bool {
 
 /// The shift that explains this frame, if one does: the whole-pixel `dy` most of the moved
 /// instances agree on, inside the clip they share.
-pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, exec: &dyn super::raster::Exec) -> Option<Shift> {
+pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageStamps, exec: &dyn super::raster::Exec) -> Option<Shift> {
     let old = &prev.instances;
     let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect));
     // The old voters by key, sorted: those with one key are a run.
@@ -112,14 +113,14 @@ pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, exec: &dyn super
         for tx in 0..bins.cols {
             let t = (ty * bins.cols + tx) as usize;
             let r = [tx * TILE_W, ty * TILE_H, ((tx + 1) * TILE_W).min(scene.size.0), ((ty + 1) * TILE_H).min(scene.size.1)];
-            if !bins.quiet[t] && tile_moved(prev, scene, bins, t, r, dy) { clean[t].store(true, Ordering::Relaxed); }
+            if !bins.quiet[t] && tile_moved(prev, scene, bins, stamps, t, r, dy) { clean[t].store(true, Ordering::Relaxed); }
         }
     });
     Some(Shift { rect, dy, clean: clean.into_iter().map(AtomicBool::into_inner).collect() })
 }
 
 /// Whether tile `t` (pixels `r`) draws what the old frame drew `dy` rows back.
-fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4], dy: i32) -> bool {
+fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageStamps, t: usize, r: [u32; 4], dy: i32) -> bool {
     let back = [r[0] as i32, r[1] as i32 - dy, r[2] as i32, r[3] as i32 - dy];
     if back[1] < 0 || back[3] > scene.size.1 as i32 { return false; }
     let ob = &prev.bins;
@@ -148,7 +149,7 @@ fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4]
     let matches = |n: u32, m: u32| {
         let new_r = cut(bins.bounds[n as usize], tile);
         let old_r = cut(prev.bins.bounds[m as usize], back);
-        new_r == [old_r[0], old_r[1] + dy, old_r[2], old_r[3] + dy] && same(scene, bins, prev, n, m, dy, both)
+        new_r == [old_r[0], old_r[1] + dy, old_r[2], old_r[3] + dy] && same(scene, bins, prev, stamps, n, m, dy, both)
     };
     let mut news = bins.tile(t).iter().copied();
     // When tile `t` starts with an opaque box covering all of `r`, `Bins` culled everything
@@ -165,11 +166,12 @@ fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4]
 
 /// Whether new instance `n` draws over the tile what old instance `m` drew `dy` rows back:
 /// moved with the content, or one colour over `both` (the tile and its old place together).
-fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, n: u32, m: u32, dy: i32, both: [f32; 4]) -> bool {
+fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, stamps: &ImageStamps, n: u32, m: u32, dy: i32, both: [f32; 4]) -> bool {
     let (a, b) = (&scene.instances[n as usize], &prev.instances[m as usize]);
     let (wa, wb) = (words(a), words(b));
     let kind = a.kind();
     if !movable(kind) { return false; }
+    if kind == Some(Kind::Image) && stamps.page_changed(scene, a) { return false; }
     let marker = matches!(kind, Some(Kind::Layer | Kind::LayerEnd));
     // A turned or cached layer's end composites an offscreen buffer whose source coordinates do
     // not live in the `LayerEnd` marker bytes.

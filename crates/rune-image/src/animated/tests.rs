@@ -766,7 +766,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
     let read_top_left = |atlas: &ImageAtlas, placed: crate::pixels::Placed| -> [u8; 4] {
         let page = &atlas.pages[placed.page];
         let off = ((placed.rect[1] * page.width + placed.rect[0]) * 4) as usize;
-        page.data[off..off + 4].try_into().unwrap()
+        page.data()[off..off + 4].try_into().unwrap()
     };
 
     // t = 0.0 -> frame 0 (red), prefetches frame 1.
