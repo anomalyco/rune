@@ -87,6 +87,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(input::jni::native_methods());
         methods.extend(a11y::native_methods());
         methods.extend(selection_jni::native_methods());
+        methods.extend(super::insets::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
