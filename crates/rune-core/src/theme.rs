@@ -108,9 +108,16 @@ pub fn srgb_equivalent(c: Color, bg: Color) -> Color {
     Color { a, ..c }
 }
 
+/// Builds a theme error message off the parse success path.
+#[cold]
+#[inline(never)]
+fn theme_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 impl Theme {
     pub fn from_json(src: &str, dark: bool) -> Result<Theme, String> {
-        Theme::from_value(&serde_json::from_str(src).map_err(|e| format!("theme: {e}"))?, dark)
+        Theme::from_value(&serde_json::from_str(src).map_err(|e| theme_err(format_args!("theme: {e}")))?, dark)
     }
 
     /// [`Theme::from_json`] from the document already parsed, for a caller that reads more of it
@@ -123,8 +130,8 @@ impl Theme {
             if let Some(c) = hex(val) {
                 return Ok(c);
             }
-            let p = palette.and_then(|p| p.get(val)).and_then(Value::as_str).ok_or_else(|| format!("theme: unknown colour {val:?}"))?;
-            hex(p).ok_or_else(|| format!("theme: bad hex {p:?} for {val:?}"))
+            let p = palette.and_then(|p| p.get(val)).and_then(Value::as_str).ok_or_else(|| theme_err(format_args!("theme: unknown colour {val:?}")))?;
+            hex(p).ok_or_else(|| theme_err(format_args!("theme: bad hex {p:?} for {val:?}")))
         };
         let mut colors = HashMap::with_capacity_and_hasher(
             tokens.len() + palette.map_or(0, serde_json::Map::len),
