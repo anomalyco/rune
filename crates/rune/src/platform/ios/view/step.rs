@@ -28,7 +28,8 @@ use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
 use super::{
-    ViewCell, ViewInner, cell_ptr, context_menu, lifecycle, pointer, retain_live_view, selection, share, uiview,
+    ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, lifecycle, pointer, retain_live_view,
+    selection, share, uiview,
 };
 
 pub(super) enum ActiveModalPicker {
@@ -215,6 +216,7 @@ unsafe fn step_view_inner(
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
     let mut pending_selection_ui = selection::PendingSelectionUi::default();
     let mut pending_pointer = pointer::PendingPointerUi::default();
+    let mut pending_drag_drop_teardown = false;
     let mut pending = PendingModal::default();
     cell.pump.dispatch_handled(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
@@ -234,6 +236,7 @@ unsafe fn step_view_inner(
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
                 &mut pending_pointer,
+                &mut pending_drag_drop_teardown,
                 &mut pending_notifications,
             )
         };
@@ -247,6 +250,7 @@ unsafe fn step_view_inner(
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
                 &mut pending_pointer,
+                &mut pending_drag_drop_teardown,
             )
         };
         if let Some(p) = pick.pick
@@ -274,6 +278,13 @@ unsafe fn step_view_inner(
         // `UIContextMenuInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
         unsafe {
             context_menu::teardown(&cell.context_menu_host, view);
+        }
+    }
+    if pending_drag_drop_teardown {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UIDragInteraction` / `UIDropInteraction` teardown cannot double-borrow `ViewCell`.
+        unsafe {
+            drag_drop::teardown(&cell.drag_drop_host, view);
         }
     }
     if !pending_selection_ui.is_empty() {
@@ -321,6 +332,7 @@ unsafe fn run_event(
     text_effects: &mut Vec<SessionEffect>,
     selection_ui: &mut selection::PendingSelectionUi,
     pending_pointer: &mut pointer::PendingPointerUi,
+    pending_drag_drop_teardown: &mut bool,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) -> PendingModal {
     let mut pending = PendingModal::default();
@@ -329,6 +341,7 @@ unsafe fn run_event(
         if matches!(ev, Event::Backgrounded) {
             #[cfg(feature = "accessibility")]
             inner.a11y.reset_throttle();
+            inner.app.drop_hover_leave();
             selection::cancel_all(inner, selection_ui, false);
         }
         if matches!(ev, Event::Destroy) {
@@ -386,6 +399,7 @@ unsafe fn run_event(
                     inner.app.resize(viewport, scale);
                 }
                 Effect::DetachSurface => {
+                    inner.app.drop_hover_leave();
                     selection::cancel_all(inner, selection_ui, false);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {
@@ -576,6 +590,7 @@ unsafe fn run_event(
                 Effect::Shutdown => {
                     slot.mark_destroying();
                     pending_pointer.teardown = true;
+                    *pending_drag_drop_teardown = true;
                     selection::cancel_all(inner, selection_ui, true);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {

@@ -194,7 +194,7 @@ impl PromisedFile {
     /// Fulfills this promise into `dest` at most once. Concurrent callers wait for the first
     /// execution to finish and reuse its outcome; if already written to a different path, copies
     /// from the previously written file rather than re-invoking the writer.
-    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub fn fulfill_to(&self, dest: &Path) -> io::Result<()> {
         let (write, on_error) = {
             let mut guard = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,7 +260,7 @@ pub fn unique_promise_names(promises: &[PromisedFile]) -> Vec<String> {
 /// Creates a fresh private staging directory under `temp_dir()/rune-drag-promises/` for one drop,
 /// sweeping stale directories from previous runs (best-effort) on first use.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, target_os = "ios", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn create_staging_dir() -> io::Result<PathBuf> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -291,7 +291,7 @@ pub fn create_staging_dir() -> io::Result<PathBuf> {
 
 /// Removes subdirectories inside `root` whose modification time is older than `now - max_age`.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, target_os = "ios", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn sweep_stale_staging_dirs_in(
     root: &Path,
     now: std::time::SystemTime,
