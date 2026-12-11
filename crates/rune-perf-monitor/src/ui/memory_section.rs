@@ -47,8 +47,8 @@ fn build_composition_bar_shape(
     let peak = theme.stage_peak();
     let surf2 = theme.surface_2();
     let hatch = theme.hatch_stroke();
-    match heap_frac {
-        Some(frac) if frac.is_finite() => {
+    match heap_frac.filter(|f| f.is_finite()) {
+        Some(frac) => {
             let f = frac.clamp(0.0, 1.0);
             if f <= 0.01 {
                 return push_hatch_rect(Shape::new(), [0.0, 0.0, w, h], 1.5, surf2, hatch, 4.2);
