@@ -49,6 +49,8 @@ pub(crate) enum Event {
         curve: crate::KeyboardCurve,
     },
     DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
+    /// `Network.framework` `nw_path_monitor` reported a path reachability transition.
+    NetworkStatusChanged(crate::NetworkStatus),
     /// `traitCollectionDidChange:` reported a resolved light/dark style.
     TraitDarkChanged(bool),
     /// `tintColorDidChange` or `traitCollectionDidChange:` resolved light/dark UIKit tint color.
@@ -130,6 +132,7 @@ pub(crate) enum Effect {
         curve: crate::KeyboardCurve,
     },
     SetDisplayFeatures(Vec<crate::DisplayFeature>),
+    SetNetworkStatus(crate::NetworkStatus),
     SetVisible(bool),
     SetActive(bool),
     TrimMemory {

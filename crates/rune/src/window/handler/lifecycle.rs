@@ -93,6 +93,7 @@ impl Windows {
             this.power_watch.sync(&this.hosts, &this.proxy);
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
+            this.network_watch.sync(&this.hosts, &this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -186,6 +187,12 @@ impl Windows {
                 }
             }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
+            if !event_loop.exiting() {
+                this.network_watch.sync(&this.hosts, &this.proxy);
+                if let Some(status) = this.network_watch.latest() {
+                    this.network_status(event_loop, status);
+                }
+            }
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
                 this.retired_gpus.poll_due(now);
             }
@@ -312,6 +319,7 @@ impl Windows {
         self.power_watch.shutdown();
         self.clipboard_watch.shutdown();
         self.memory_pressure.shutdown();
+        self.network_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,

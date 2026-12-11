@@ -42,6 +42,7 @@ pub(crate) struct StackEnv {
     pub(crate) increased_contrast: bool,
     pub(crate) text_scale: f32,
     pub(crate) languages: Option<Rc<[String]>>,
+    pub(crate) network_status: Option<crate::NetworkStatus>,
 }
 
 impl Default for StackEnv {
@@ -61,6 +62,7 @@ impl Default for StackEnv {
             increased_contrast: false,
             text_scale: crate::platform::text_scale::DEFAULT,
             languages: None,
+            network_status: None,
         }
     }
 }

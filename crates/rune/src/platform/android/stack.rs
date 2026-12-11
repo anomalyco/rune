@@ -183,6 +183,11 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    pub(crate) fn set_network_status(&mut self, status: crate::NetworkStatus) {
+        self.env.network_status = Some(status.sanitized());
+        self.sync_top_env();
+    }
+
     pub(crate) fn set_host_visible(&mut self, visible: bool) {
         if self.host_visible == visible {
             return;

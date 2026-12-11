@@ -42,6 +42,11 @@ mod tests {
             manifest.contains(r#"android:theme="@android:style/Theme.DeviceDefault.NoActionBar""#),
             "android-gallery manifest must set a NoActionBar theme so no system title bar covers Rune",
         );
+        let perm = r#"<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />"#;
+        assert!(
+            manifest.contains(perm),
+            "android-gallery manifest must declare ACCESS_NETWORK_STATE for network status",
+        );
 
         let mut rt = kit_gallery::build_app().headless_runtime((390.0, 844.0), Env::new(true, 3.0));
         rt.set_safe_area([48.0, 0.0, 34.0, 0.0]);

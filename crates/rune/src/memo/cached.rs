@@ -579,6 +579,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
             Read::EdrHeadroom(..) => "edr_headroom".into(),
             Read::ShaderStatus(_, hash, _) => format!("shader_status {hash:#x}"),
+            Read::NetworkStatus(..) => "network_status".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }

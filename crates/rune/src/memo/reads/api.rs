@@ -44,6 +44,11 @@ pub(crate) fn read_shader_status(
     record(|| Read::ShaderStatus(cell.clone(), hash, status));
 }
 
+/// Records a `Cx::network_status` read for the memo building, if any.
+pub(crate) fn read_network_status(cell: &Rc<Cell<crate::NetworkStatus>>, value: crate::NetworkStatus) {
+    record(|| Read::NetworkStatus(Rc::clone(cell), value));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(key.to_owned(), rect));

@@ -27,6 +27,7 @@ mod input;
 mod islands;
 mod lifecycle;
 mod location;
+mod network;
 mod page;
 mod page_fonts;
 mod panic_hook;
@@ -397,6 +398,7 @@ struct Running {
     size: (u32, u32),
     cursor: crate::cursor::os::OsCursor,
     lifecycle: lifecycle::Guard,
+    _network: network::Guard,
     #[cfg(debug_assertions)]
     _dev_state: Option<dev_state::Guard>,
     _font_watch: page_fonts::FontWatch,
@@ -766,7 +768,12 @@ impl Browser {
         let nv_proxy = self.proxy.clone();
         native_views.set_wake(Rc::new(move || { nv_proxy.send_event(Wake::App).ok(); }));
         if keep_awake { input::sync_keep_awake(&input.handle, true); }
+        _ = app.set_network_status(network::current_status());
         let lifecycle = lifecycle::Guard::install(confirm_leave, Rc::downgrade(&self.running));
+        let net_window = window.clone();
+        let _network = network::Guard::install(Rc::downgrade(&self.running), move || {
+            net_window.request_redraw();
+        });
         #[cfg(debug_assertions)]
         let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));
         let font_proxy = self.proxy.clone();
@@ -787,7 +794,7 @@ impl Browser {
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
-            late_fonts, fonts: page_fonts, cursor, lifecycle, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts, prewarm_shaders });
+            late_fonts, fonts: page_fonts, cursor, lifecycle, _network, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts, prewarm_shaders });
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {

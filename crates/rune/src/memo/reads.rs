@@ -16,8 +16,9 @@ mod dep_scratch;
 
 pub(crate) use api::{
     read_anchor_placement, read_caret, read_edr_headroom, read_field_selection,
-    read_keyboard_resizes_viewport, read_layout, read_layout_with, read_popup_open, read_selection,
-    read_shader_status, read_unoccluded_viewport_size, read_visible_viewport, read_window_size,
+    read_keyboard_resizes_viewport, read_layout, read_layout_with, read_network_status,
+    read_popup_open, read_selection, read_shader_status, read_unoccluded_viewport_size,
+    read_visible_viewport, read_window_size,
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -54,6 +55,8 @@ pub(super) enum Read {
     /// A `Cx::shader_status` / `Cx::is_shader_ready` read: its live shared store, shader hash,
     /// and the status it returned.
     ShaderStatus(crate::runtime::ShaderStatusCell, u64, crate::ShaderStatus),
+    /// A `Cx::network_status` read: its live shared cell and the sanitized status it returned.
+    NetworkStatus(Rc<Cell<crate::NetworkStatus>>, crate::NetworkStatus),
 }
 
 impl PartialEq for Read {
@@ -71,6 +74,7 @@ impl PartialEq for Read {
             (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
+            (Read::NetworkStatus(a, x), Read::NetworkStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -100,6 +104,7 @@ impl Seen {
             Read::PopupOpen(flag, open) => flag.get() == *open,
             Read::EdrHeadroom(cell, value) => cell.get() == *value,
             Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
+            Read::NetworkStatus(cell, value) => cell.get() == *value,
         }
     }
 }
@@ -130,6 +135,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::PopupOpen(..) => {}
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
+            Read::NetworkStatus(..) => replayed.network_status = true,
         }
     }
 }
@@ -179,6 +185,7 @@ pub(crate) struct Replayed {
     pub(crate) window_size: bool,
     pub(crate) edr_headroom: bool,
     pub(crate) shader_statuses: Vec<u64>,
+    pub(crate) network_status: bool,
     pub(crate) retained_seen: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }
@@ -304,7 +311,8 @@ impl Reads {
                 | Read::KeyboardResizesViewport(_)
                 | Read::PopupOpen(..)
                 | Read::EdrHeadroom(..)
-                | Read::ShaderStatus(..) => {}
+                | Read::ShaderStatus(..)
+                | Read::NetworkStatus(..) => {}
             }
         }
     }

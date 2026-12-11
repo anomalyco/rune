@@ -117,6 +117,7 @@ pub(crate) struct State {
     pub(crate) prefs: SystemPrefs,
     pub(crate) keyboard_inset_animating: bool,
     pub(crate) display_features: Vec<crate::DisplayFeature>,
+    pub(crate) network_status: Option<crate::NetworkStatus>,
     pub(crate) touches: TouchTracker,
     pub(crate) hovering: bool,
     pub(crate) key_repeat: RepeatState,
@@ -143,6 +144,7 @@ impl Default for State {
             prefs: SystemPrefs::default(),
             keyboard_inset_animating: false,
             display_features: Vec::new(),
+            network_status: None,
             touches: TouchTracker::default(),
             hovering: false,
             key_repeat: RepeatState::default(),
@@ -218,6 +220,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                         }
                         state.keyboard_inset_animating = false;
                         state.prefs.push_env(&mut effects);
+                        if let Some(status) = state.network_status {
+                            effects.push(Effect::SetNetworkStatus(status));
+                        }
                         if state.foreground && !state.visible {
                             state.visible = true;
                             effects.push(Effect::SetVisible(true));
@@ -356,6 +361,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if raw != state.display_features {
                 state.display_features.clone_from(&raw);
                 effects.push(Effect::SetDisplayFeatures(raw));
+                if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
+            }
+        }
+        Event::NetworkStatusChanged(raw) => {
+            let clean = raw.sanitized();
+            if state.network_status != Some(clean) {
+                state.network_status = Some(clean);
+                effects.push(Effect::SetNetworkStatus(clean));
                 if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
             }
         }

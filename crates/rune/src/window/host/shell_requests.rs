@@ -4,6 +4,7 @@
 use winit::event_loop::ActiveEventLoop;
 
 use super::Host;
+use crate::window::driver_bridge::DriverBridge;
 use crate::window::state::{Rest, RestEvent};
 use crate::window::surface::Redraw;
 
@@ -229,6 +230,18 @@ impl Host {
         let before = self.rest;
         self.rest_step(event);
         self.flush_rest_if_ran(event_loop, before)
+    }
+
+    /// Handles a desktop OS network reachability update inside the window's turn scope.
+    pub(in crate::window) fn network_status_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        if !self.app.set_network_status(status) {
+            return;
+        }
+        self.drain(event_loop, false);
+        self.publish();
     }
 
     /// Handles a desktop OS memory-pressure warning inside the window's turn scope: trims Rune's

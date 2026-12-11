@@ -1,0 +1,126 @@
+//! Browser network reachability guard (`navigator.onLine`, `online`/`offline` window events, and
+//! optional Network Information API `navigator.connection` `change` listener via `js_sys::Reflect`).
+
+use std::{cell::RefCell, rc::Weak};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+
+use crate::NetworkStatus;
+use crate::platform::network::classify_web_status;
+
+/// Reads the browser's current `navigator.onLine` and optional `navigator.connection` properties
+/// via `js_sys::Reflect` and maps them into a canonical [`NetworkStatus`].
+pub(super) fn current_status() -> NetworkStatus {
+    let Some(window) = web_sys::window() else {
+        return NetworkStatus::UNKNOWN;
+    };
+    let Ok(nav) = js_sys::Reflect::get(&window, &"navigator".into()) else {
+        return NetworkStatus::UNKNOWN;
+    };
+    if nav.is_undefined() || nav.is_null() {
+        return NetworkStatus::UNKNOWN;
+    }
+    let online = js_sys::Reflect::get(&nav, &"onLine".into())
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let connection = js_sys::Reflect::get(&nav, &"connection".into())
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_null());
+
+    let connection_type = connection.as_ref().and_then(|conn| {
+        js_sys::Reflect::get(conn, &"type".into())
+            .ok()
+            .and_then(|v| v.as_string())
+    });
+    let save_data = connection
+        .as_ref()
+        .and_then(|conn| {
+            js_sys::Reflect::get(conn, &"saveData".into())
+                .ok()
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
+
+    classify_web_status(online, connection_type.as_deref(), save_data)
+}
+
+fn call_event_listener(target: &JsValue, method: &str, event: &str, handler: &JsValue) {
+    let Ok(func_val) = js_sys::Reflect::get(target, &method.into()) else {
+        return;
+    };
+    let Ok(func) = func_val.dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    if func.call2(target, &event.into(), handler).is_err() {
+        // Ignore restricted/unsupported browser targets.
+    }
+}
+
+/// Owns the browser `online`, `offline`, and optional `navigator.connection` `change` listeners
+/// for one running web app or island. Dropping detaches all listeners cleanly.
+pub(super) struct Guard {
+    window: Option<JsValue>,
+    connection: Option<JsValue>,
+    listener: Closure<dyn FnMut()>,
+}
+
+impl Guard {
+    pub(super) fn install(
+        running: Weak<RefCell<Option<super::Running>>>,
+        wake: impl Fn() + 'static,
+    ) -> Self {
+        let listener = Closure::<dyn FnMut()>::new(move || {
+            let status = current_status();
+            let Some(cell) = running.upgrade() else {
+                return;
+            };
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return;
+            };
+            let Some(r) = guard.as_mut() else {
+                return;
+            };
+            if r.app.set_network_status(status) && r.app.rt().stale() {
+                r.frame_touch.mark_full();
+                drop(guard);
+                wake();
+            }
+        });
+
+        let window = web_sys::window().map(JsValue::from);
+        let connection = window.as_ref().and_then(|win| {
+            let nav = js_sys::Reflect::get(win, &"navigator".into()).ok()?;
+            let conn = js_sys::Reflect::get(&nav, &"connection".into()).ok()?;
+            (!conn.is_undefined() && !conn.is_null()).then_some(conn)
+        });
+
+        let handler = listener.as_ref();
+        if let Some(win) = &window {
+            call_event_listener(win, "addEventListener", "online", handler);
+            call_event_listener(win, "addEventListener", "offline", handler);
+        }
+        if let Some(conn) = &connection {
+            call_event_listener(conn, "addEventListener", "change", handler);
+        }
+
+        Self {
+            window,
+            connection,
+            listener,
+        }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let handler = self.listener.as_ref();
+        if let Some(win) = &self.window {
+            call_event_listener(win, "removeEventListener", "online", handler);
+            call_event_listener(win, "removeEventListener", "offline", handler);
+        }
+        if let Some(conn) = &self.connection {
+            call_event_listener(conn, "removeEventListener", "change", handler);
+        }
+    }
+}

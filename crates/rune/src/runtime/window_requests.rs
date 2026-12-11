@@ -189,6 +189,12 @@ pub(crate) struct HostState {
     pub(crate) shader_statuses: cx::shader_status::ShaderStatusCell,
     /// Shader content hashes queried by the last committed view (or any reused `memo` / `region`).
     pub(crate) shader_status_reads: Vec<u64>,
+    /// Host network reachability snapshot (`Cx::network_status`, `Runtime::network_status`).
+    pub(crate) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
+    pub(crate) network_status_read: bool,
+    /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
+    pub(crate) has_on_network_change: bool,
     /// Shared `PopupMenuRequest::is_open` flag for the currently open fallback pop-up menu.
     pub(in crate::runtime) popup_fallback_request_open: Option<Rc<std::cell::Cell<bool>>>,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
@@ -376,6 +382,9 @@ impl HostState {
             edr_headroom_read: false,
             shader_statuses: Default::default(),
             shader_status_reads: Vec::new(),
+            network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
+            network_status_read: false,
+            has_on_network_change: false,
             popup_fallback_request_open: None,
             #[cfg(test)]
             force_popup_menu_fallback: false,

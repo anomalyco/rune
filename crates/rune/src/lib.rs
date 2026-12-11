@@ -312,13 +312,15 @@ pub use rune_core::{
     DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo, DotLottieArchive,
     DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl,
     LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep,
-    LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, ResolvedPaint,
+    LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, NetworkKind,
+    NetworkStatus, ResolvedPaint,
     Selector, SelectorInvalidator, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey,
     Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp,
     VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape,
     VectorSink, VectorStep, VectorStroke, back_gesture, blend_mode, clear_diagnostic_hook, color, color_matrix,
     diagnostic, dirs, env, gradient, growth, is_dotlottie_bytes, latest, live, machine, marks,
-    on_diagnostic, prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked,
+    network, on_diagnostic, prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok,
+    tracked,
     vector,
 };
 pub use rune_edit as edit;

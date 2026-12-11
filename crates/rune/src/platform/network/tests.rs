@@ -1,0 +1,394 @@
+//! Unit tests for cross-platform network classification, transition deduplication, atomic status
+//! packing, and platform payload decoders.
+
+use crate::{NetworkKind, NetworkStatus};
+
+use super::{
+    ANDROID_KIND_CELLULAR, ANDROID_KIND_OFFLINE, ANDROID_KIND_OTHER, ANDROID_KIND_UNKNOWN,
+    ANDROID_KIND_WIFI, ANDROID_KIND_WIRED, LinuxIfaceInfo, NW_PATH_STATUS_SATISFIED, NetworkGate,
+    WIN_CONNECTIVITY_LEVEL_CONSTRAINED, WIN_CONNECTIVITY_LEVEL_NONE, WIN_COST_FIXED,
+    WIN_COST_VARIABLE, WIN_IF_TYPE_ETHERNET_CSMACD, WIN_IF_TYPE_IEEE80211,
+    WIN_IF_TYPE_SOFTWARE_LOOPBACK, WIN_IF_TYPE_WWANPP, WinConnectivityHint, classify_apple_path,
+    classify_linux_iface_kind, classify_linux_snapshot, classify_web_status,
+    classify_windows_probe, decode_android_status, pack_status, parse_proc_net_ipv6_route,
+    parse_proc_net_route, unpack_status,
+};
+
+#[test]
+fn atomic_pack_roundtrips_all_canonical_states() {
+    assert_eq!(unpack_status(pack_status(None)), None);
+    let cases = [
+        NetworkStatus::UNKNOWN,
+        NetworkStatus::OFFLINE,
+        NetworkStatus::online_with(NetworkKind::Wifi),
+        NetworkStatus::online_with(NetworkKind::Wired),
+        NetworkStatus::online_with(NetworkKind::Other),
+        NetworkStatus::new(true, true, false, NetworkKind::Cellular),
+        NetworkStatus::new(true, false, true, NetworkKind::Wifi),
+        NetworkStatus::new(true, true, true, NetworkKind::Cellular),
+    ];
+    for status in cases {
+        let bits = pack_status(Some(status));
+        assert_ne!(bits, 0);
+        assert_eq!(unpack_status(bits), Some(status));
+    }
+}
+
+#[test]
+fn network_gate_deduplicates_identical_and_non_canonical_updates() {
+    let mut gate = NetworkGate::new();
+    let wifi = NetworkStatus::online_with(NetworkKind::Wifi);
+    assert_eq!(gate.observe(wifi), Some(wifi));
+    assert_eq!(gate.observe(wifi), None);
+
+    assert_eq!(gate.observe(NetworkStatus::OFFLINE), Some(NetworkStatus::OFFLINE));
+    let mut dirty_offline = NetworkStatus::new(false, true, true, NetworkKind::Cellular);
+    assert_eq!(dirty_offline, NetworkStatus::OFFLINE);
+    dirty_offline.expensive = true;
+    dirty_offline.constrained = true;
+    dirty_offline.kind = NetworkKind::Cellular;
+    assert_eq!(
+        gate.observe(dirty_offline),
+        None,
+        "non-canonical offline state must sanitize and deduplicate"
+    );
+
+    let cell = NetworkStatus::new(true, true, true, NetworkKind::Cellular);
+    assert_eq!(gate.observe(cell), Some(cell));
+    assert_eq!(gate.observe(cell), None);
+}
+
+#[test]
+fn apple_path_classifier_maps_status_flags_and_transport_priority() {
+    // Unsatisfied / invalid / satisfiable -> OFFLINE.
+    assert_eq!(
+        classify_apple_path(0, true, true, true, false, false, false),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        classify_apple_path(2, false, false, true, false, false, false),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        classify_apple_path(3, false, false, false, true, false, false),
+        NetworkStatus::OFFLINE
+    );
+
+    // Satisfied wired takes precedence over VPN/other.
+    assert_eq!(
+        classify_apple_path(NW_PATH_STATUS_SATISFIED, false, false, false, false, true, true),
+        NetworkStatus::online_with(NetworkKind::Wired)
+    );
+    // Satisfied Wi-Fi with Low Data Mode -> constrained Wifi.
+    assert_eq!(
+        classify_apple_path(NW_PATH_STATUS_SATISFIED, false, true, true, false, false, true),
+        NetworkStatus::new(true, false, true, NetworkKind::Wifi)
+    );
+    // Satisfied cellular -> expensive Cellular.
+    assert_eq!(
+        classify_apple_path(NW_PATH_STATUS_SATISFIED, true, false, false, true, false, false),
+        NetworkStatus::new(true, true, false, NetworkKind::Cellular)
+    );
+    // Satisfied other-only -> Other.
+    assert_eq!(
+        classify_apple_path(NW_PATH_STATUS_SATISFIED, false, false, false, false, false, true),
+        NetworkStatus::online_with(NetworkKind::Other)
+    );
+    // Satisfied with no reported interface flag -> Unknown.
+    assert_eq!(
+        classify_apple_path(NW_PATH_STATUS_SATISFIED, false, false, false, false, false, false),
+        NetworkStatus::UNKNOWN
+    );
+}
+
+#[test]
+fn windows_probe_classifier_handles_routes_interfaces_and_cost_hints() {
+    assert_eq!(
+        classify_windows_probe(false, WIN_IF_TYPE_IEEE80211, true, true, None),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        classify_windows_probe(true, WIN_IF_TYPE_SOFTWARE_LOOPBACK, true, true, None),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        classify_windows_probe(true, WIN_IF_TYPE_ETHERNET_CSMACD, false, true, None),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        classify_windows_probe(true, WIN_IF_TYPE_ETHERNET_CSMACD, true, false, None),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        classify_windows_probe(true, WIN_IF_TYPE_ETHERNET_CSMACD, true, true, None),
+        NetworkStatus::online_with(NetworkKind::Wired)
+    );
+    assert_eq!(
+        classify_windows_probe(true, WIN_IF_TYPE_WWANPP, true, true, None),
+        NetworkStatus::new(true, true, false, NetworkKind::Cellular)
+    );
+
+    // Windows connectivity hint overrides to OFFLINE when level == None.
+    assert_eq!(
+        classify_windows_probe(
+            true,
+            WIN_IF_TYPE_IEEE80211,
+            true,
+            true,
+            Some(WinConnectivityHint {
+                level: WIN_CONNECTIVITY_LEVEL_NONE,
+                ..WinConnectivityHint::default()
+            })
+        ),
+        NetworkStatus::OFFLINE
+    );
+
+    // Fixed/Variable metered Wi-Fi with over_data_limit sets expensive + constrained.
+    assert_eq!(
+        classify_windows_probe(
+            true,
+            WIN_IF_TYPE_IEEE80211,
+            true,
+            true,
+            Some(WinConnectivityHint {
+                level: 3,
+                cost: WIN_COST_FIXED,
+                approaching_data_limit: false,
+                over_data_limit: true,
+                roaming: false,
+            })
+        ),
+        NetworkStatus::new(true, true, true, NetworkKind::Wifi)
+    );
+
+    // Constrained internet access (captive portal) sets constrained.
+    assert_eq!(
+        classify_windows_probe(
+            true,
+            WIN_IF_TYPE_IEEE80211,
+            true,
+            true,
+            Some(WinConnectivityHint {
+                level: WIN_CONNECTIVITY_LEVEL_CONSTRAINED,
+                cost: WIN_COST_VARIABLE,
+                approaching_data_limit: false,
+                over_data_limit: false,
+                roaming: false,
+            })
+        ),
+        NetworkStatus::new(true, true, true, NetworkKind::Wifi)
+    );
+}
+
+#[test]
+fn linux_route_and_sysfs_classifier_picks_lowest_metric_usable_iface() {
+    let routes_v4 = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
+enp3s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+enp3s0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+    assert_eq!(parse_proc_net_route(routes_v4), vec!["enp3s0", "wlan0"]);
+
+    let ifaces = vec![
+        LinuxIfaceInfo {
+            name: "lo".into(),
+            operstate: "unknown".into(),
+            carrier: Some(true),
+            arp_type: Some(772),
+            has_wireless: false,
+            devtype: None,
+            has_device: false,
+        },
+        LinuxIfaceInfo {
+            name: "enp3s0".into(),
+            operstate: "up".into(),
+            carrier: Some(true),
+            arp_type: Some(1),
+            has_wireless: false,
+            devtype: None,
+            has_device: true,
+        },
+        LinuxIfaceInfo {
+            name: "wlan0".into(),
+            operstate: "up".into(),
+            carrier: Some(true),
+            arp_type: Some(1),
+            has_wireless: true,
+            devtype: Some("wlan".into()),
+            has_device: true,
+        },
+    ];
+    assert_eq!(classify_linux_iface_kind(&ifaces[0]), NetworkKind::Offline);
+    assert_eq!(classify_linux_iface_kind(&ifaces[1]), NetworkKind::Wired);
+    assert_eq!(classify_linux_iface_kind(&ifaces[2]), NetworkKind::Wifi);
+
+    assert_eq!(
+        classify_linux_snapshot(routes_v4, "", &ifaces),
+        NetworkStatus::online_with(NetworkKind::Wired)
+    );
+
+    // If wired is down, falls through to next default route (wlan0).
+    let mut eth_down = ifaces.clone();
+    eth_down[1].operstate = "down".into();
+    assert_eq!(
+        classify_linux_snapshot(routes_v4, "", &eth_down),
+        NetworkStatus::online_with(NetworkKind::Wifi)
+    );
+
+    // IPv6-only cellular default route.
+    let routes_v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 wwan0\n";
+    assert_eq!(parse_proc_net_ipv6_route(routes_v6), vec!["wwan0"]);
+    let wwan_ifaces = vec![LinuxIfaceInfo {
+        name: "wwan0".into(),
+        operstate: "up".into(),
+        carrier: Some(true),
+        arp_type: Some(65534),
+        has_wireless: false,
+        devtype: Some("wwan".into()),
+        has_device: true,
+    }];
+    assert_eq!(
+        classify_linux_snapshot("", routes_v6, &wwan_ifaces),
+        NetworkStatus::new(true, true, false, NetworkKind::Cellular)
+    );
+
+    // No default routes and only loopback -> OFFLINE.
+    let only_lo = vec![ifaces[0].clone()];
+    assert_eq!(classify_linux_snapshot("", "", &only_lo), NetworkStatus::OFFLINE);
+}
+
+#[test]
+fn android_and_web_decoders_map_all_transports_and_flags() {
+    assert_eq!(
+        decode_android_status(false, true, true, ANDROID_KIND_WIFI),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        decode_android_status(true, false, false, ANDROID_KIND_WIFI),
+        NetworkStatus::online_with(NetworkKind::Wifi)
+    );
+    assert_eq!(
+        decode_android_status(true, true, true, ANDROID_KIND_CELLULAR),
+        NetworkStatus::new(true, true, true, NetworkKind::Cellular)
+    );
+    assert_eq!(
+        decode_android_status(true, false, false, ANDROID_KIND_WIRED),
+        NetworkStatus::online_with(NetworkKind::Wired)
+    );
+    assert_eq!(
+        decode_android_status(true, false, false, ANDROID_KIND_OTHER),
+        NetworkStatus::online_with(NetworkKind::Other)
+    );
+    assert_eq!(
+        decode_android_status(true, false, false, ANDROID_KIND_OFFLINE),
+        NetworkStatus::UNKNOWN
+    );
+    assert_eq!(
+        decode_android_status(true, false, false, ANDROID_KIND_UNKNOWN),
+        NetworkStatus::UNKNOWN
+    );
+
+    assert_eq!(
+        classify_web_status(false, Some("wifi"), true),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        classify_web_status(true, Some("none"), false),
+        NetworkStatus::OFFLINE
+    );
+    assert_eq!(
+        classify_web_status(true, Some("wifi"), false),
+        NetworkStatus::online_with(NetworkKind::Wifi)
+    );
+    assert_eq!(
+        classify_web_status(true, Some("cellular"), true),
+        NetworkStatus::new(true, true, true, NetworkKind::Cellular)
+    );
+    assert_eq!(
+        classify_web_status(true, Some("ethernet"), false),
+        NetworkStatus::online_with(NetworkKind::Wired)
+    );
+    assert_eq!(
+        classify_web_status(true, Some("bluetooth"), false),
+        NetworkStatus::online_with(NetworkKind::Other)
+    );
+    assert_eq!(
+        classify_web_status(true, None, true),
+        NetworkStatus::new(true, false, true, NetworkKind::Unknown)
+    );
+}
+#[test]
+fn ios_machine_deduplicates_and_replays_network_status_on_attach() {
+    use crate::platform::ios::machine::{Effect, Event, State, step};
+
+    let mut state = State::default();
+    let offline = NetworkStatus::OFFLINE;
+
+    // Before surface attach, records status and emits SetNetworkStatus without starting link.
+    let fx: Vec<_> = step(&mut state, Event::NetworkStatusChanged(offline)).into_iter().collect();
+    assert_eq!(fx, vec![Effect::SetNetworkStatus(offline)]);
+    // Duplicate transition is suppressed.
+    assert!(step(&mut state, Event::NetworkStatusChanged(offline)).is_empty());
+
+    // Attaching the surface replays the latest stored network status.
+    let attached: Vec<_> = step(
+        &mut state,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    )
+    .into_iter()
+    .collect();
+    assert!(attached.contains(&Effect::SetNetworkStatus(offline)));
+
+    // Transition while attached emits SetNetworkStatus and starts/keeps display link running.
+    let wifi = NetworkStatus::online_with(NetworkKind::Wifi);
+    let next: Vec<_> = step(&mut state, Event::NetworkStatusChanged(wifi)).into_iter().collect();
+    assert!(next.contains(&Effect::SetNetworkStatus(wifi)));
+    assert!(step(&mut state, Event::NetworkStatusChanged(wifi)).is_empty());
+}
+
+#[test]
+fn android_machine_deduplicates_and_replays_network_status_on_surface_created() {
+    use crate::platform::android::machine::{Effect, Event, State, step};
+
+    let mut state = State::default();
+    let cell = NetworkStatus::new(true, true, false, NetworkKind::Cellular);
+
+    let fx: Vec<_> = step(&mut state, Event::NetworkStatusChanged(cell)).into_iter().collect();
+    assert_eq!(fx, vec![Effect::SetNetworkStatus(cell)]);
+    assert!(step(&mut state, Event::NetworkStatusChanged(cell)).is_empty());
+
+    let created: Vec<_> = step(
+        &mut state,
+        Event::SurfaceCreated {
+            width_px: 1080,
+            height_px: 2400,
+            scale: 3.0,
+            dark: true,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert!(created.contains(&Effect::SetNetworkStatus(cell)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn network_watch_shutdown_is_idempotent_and_clears_cached_status() {
+    let mut watch = super::NetworkWatch::default();
+    assert_eq!(watch.latest(), None);
+    watch.latest.store(
+        pack_status(Some(NetworkStatus::online_with(NetworkKind::Wifi))),
+        std::sync::atomic::Ordering::Release,
+    );
+    assert_eq!(watch.latest(), Some(NetworkStatus::online_with(NetworkKind::Wifi)));
+    watch.shutdown();
+    assert_eq!(watch.latest(), None);
+    watch.shutdown();
+    assert_eq!(watch.latest(), None);
+}

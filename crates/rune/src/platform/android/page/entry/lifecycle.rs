@@ -233,6 +233,11 @@ impl<S: 'static> TypedPage<S> {
         if self.compositor.is_some() {
             core.track_marks = true;
         }
+        if let Some(status) = env.network_status {
+            rt.with_driver(&mut |core, app| {
+                _ = core.set_network_status(app, status);
+            });
+        }
         #[cfg(target_os = "android")]
         {
             self.clock = Some(FrameClock::new(now));
@@ -265,6 +270,11 @@ impl<S: 'static> TypedPage<S> {
             core.set_system_text_scale(env.text_scale);
             if let Some(langs) = env.languages.as_deref() {
                 core.sync_os_languages_with(|| langs.to_vec());
+            }
+            if let Some(status) = env.network_status {
+                rt.with_driver(&mut |core, app| {
+                    _ = core.set_network_status(app, status);
+                });
             }
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));

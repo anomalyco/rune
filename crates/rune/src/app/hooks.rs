@@ -143,6 +143,35 @@ impl<S: 'static> App<S> {
         /// state synchronously on web `pagehide` even when the tab was already backgrounded, use
         /// [`Self::on_quit`].
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => runtime.on_visibility;
+        /// Runs on the UI thread whenever the host's network reachability or active path properties
+        /// change (online/offline transitions, transport kind changes such as Wi-Fi <-> Cellular,
+        /// or metered/constrained flag changes).
+        ///
+        /// - **macOS & iOS:** `Network.framework` `nw_path_monitor` on a serial dispatch queue.
+        /// - **Windows:** IP Helper `NotifyRouteChange2` / `NotifyIpInterfaceChange` with
+        ///   `GetBestInterfaceEx` / `GetIfEntry2` and `GetNetworkConnectivityHint` when available.
+        /// - **Linux:** non-blocking `AF_NETLINK` (`NETLINK_ROUTE`) listener probing `/proc/net/route`,
+        ///   `/proc/net/ipv6_route`, and `/sys/class/net/*`.
+        /// - **Android:** `ConnectivityManager.registerDefaultNetworkCallback` (`NetworkCapabilities`).
+        /// - **Web:** `navigator.onLine`, `online`/`offline` window events, and `navigator.connection`.
+        ///
+        /// Fires strictly on real sanitized [`crate::NetworkStatus`] transitions; identical
+        /// consecutive OS notifications are deduplicated. Views can also read the latest snapshot
+        /// reactively with [`Cx::network_status`](crate::Cx::network_status), and headless tests
+        /// drive transitions deterministically via
+        /// [`Runtime::set_network_status`](crate::Runtime::set_network_status).
+        ///
+        /// ```
+        /// use rune::{App, AppSpec, NetworkStatus, el};
+        ///
+        /// #[derive(Default)]
+        /// struct State { last: NetworkStatus }
+        /// let spec = AppSpec::new("Net", (480.0, 320.0), State::default, |_, _| el());
+        /// let _app = App::new(spec).on_network_change(|s, status, _| {
+        ///     s.last = status;
+        /// });
+        /// ```
+        on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => runtime.on_network_change;
         /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
         /// is low on macOS, Linux, or Windows), or it was hidden, minimised or covered whole (and on
         /// macOS, Linux, Windows, iOS, and Android when the OS reports memory pressure, on iOS when

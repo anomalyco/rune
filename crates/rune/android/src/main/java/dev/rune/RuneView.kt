@@ -15,6 +15,9 @@ import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -131,6 +134,7 @@ open class RuneView @JvmOverloads constructor(
     private var componentCallbacks: ComponentCallbacks2? = null
     private var crossWindowBlurListener: Consumer<Boolean>? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var contrastChangeListener: Any? = null
     private val activeImeAnimations: MutableSet<Any> =
         Collections.newSetFromMap(IdentityHashMap())
@@ -318,6 +322,7 @@ open class RuneView @JvmOverloads constructor(
         }
         registerCrossWindowBlurListener()
         registerAccessibilityObservers()
+        registerNetworkCallback()
         registerComponentCallbacks()
         syncSystemAppearance()
         syncSystemAccessibility()
@@ -330,6 +335,7 @@ open class RuneView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         cancelActiveImeAnimations()
         unregisterComponentCallbacks()
+        unregisterNetworkCallback()
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
@@ -1026,6 +1032,75 @@ open class RuneView @JvmOverloads constructor(
             uiContrast != null,
             uiContrast ?: 0.0f,
         )
+    }
+
+    private fun registerNetworkCallback() {
+        if (detached || destroyed || networkCallback != null) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        syncNetworkStatus(cm)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                postNetworkStatus(cm)
+            }
+
+            override fun onLost(network: Network) {
+                postNetworkStatus(cm)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                postNetworkStatus(cm, capabilities)
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: Throwable) {
+            // Ignore apps without ACCESS_NETWORK_STATE or restricted environments.
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        try {
+            cm.unregisterNetworkCallback(callback)
+        } catch (_: Throwable) {
+            // Ignore already-unregistered callbacks during teardown.
+        }
+    }
+
+    private fun postNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+        mainHandler.post {
+            if (!detached && !destroyed) {
+                syncNetworkStatus(cm, capabilitiesOverride)
+            }
+        }
+    }
+
+    private fun syncNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+        if (detached || destroyed) return
+        try {
+            val caps = capabilitiesOverride ?: cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            if (!online) {
+                nativeNetworkStatus(false, false, false, NETWORK_KIND_OFFLINE)
+                return
+            }
+            val expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val constrained = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+            val kind = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NETWORK_KIND_WIRED
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NETWORK_KIND_WIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NETWORK_KIND_CELLULAR
+                else -> NETWORK_KIND_OTHER
+            }
+            nativeNetworkStatus(true, expensive, constrained, kind)
+        } catch (_: Throwable) {
+            // Ignore missing ACCESS_NETWORK_STATE permission.
+        }
     }
 
     private fun registerAccessibilityObservers() {
@@ -2383,6 +2458,7 @@ open class RuneView @JvmOverloads constructor(
         if (Build.VERSION.SDK_INT >= 30) {
             setWindowInsetsAnimationCallback(null)
         }
+        unregisterNetworkCallback()
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
@@ -2599,6 +2675,7 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeSelectionHandleRelease()
     private external fun nativeSelectionCaretTap()
     private external fun nativeSelectionToolbarAction(action: Int)
+    private external fun nativeNetworkStatus(online: Boolean, expensive: Boolean, constrained: Boolean, kind: Int)
 
     companion object {
         /** Maximum saved-state payload written to an Android [Bundle] (`256 KiB`). */
@@ -2764,5 +2841,10 @@ open class RuneView @JvmOverloads constructor(
         private const val USER_PRESENCE_FAILED = 5
         /** Upper bound on stream URIs accepted from a single share intent (matches Rust `MAX_SHARED_FILES`). */
         private const val MAX_SHARED_FILES: Int = 256
+        private const val NETWORK_KIND_OFFLINE = 1
+        private const val NETWORK_KIND_WIFI = 2
+        private const val NETWORK_KIND_CELLULAR = 3
+        private const val NETWORK_KIND_WIRED = 4
+        private const val NETWORK_KIND_OTHER = 5
     }
 }
