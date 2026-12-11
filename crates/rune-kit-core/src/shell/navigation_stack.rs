@@ -257,6 +257,16 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 if reduced { front = front.transition(Transition::none()); }
                 layers.push(front.live_offset(&slot.top_offset));
             }
+            NavigationPhase::Pushing { .. }
+            | NavigationPhase::Popping { .. }
+            | NavigationPhase::CancellingSwipe { .. }
+                if reduced =>
+            {
+                let front = self
+                    .build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone())
+                    .transition(Transition::none());
+                layers.push(front.live_offset(&slot.top_offset));
+            }
             NavigationPhase::Pushing { from, .. } => {
                 let under = self.build_page_layer(k, self.render_or_empty(from), LayerKind::Underlay, false, rtl, None)
                     .inert().a11y_hidden().live_offset(slot.underlay_offset.smooth_with(slide_anim));
@@ -267,9 +277,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                     self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone()),
                     &k.elevation.floating,
                 );
-                if reduced {
-                    front = front.transition(Transition::none());
-                } else if measured_w > 0.0 {
+                if measured_w > 0.0 {
                     front = front
                         .transition(Transition::asymmetric(Transition::offset(dir_sign * measured_w, 0.0), Transition::identity()))
                         .transition_motion(slide_anim, slide_anim);
@@ -277,8 +285,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 layers.push(front.live_offset(slot.top_offset.smooth_with(slide_anim)));
             }
             NavigationPhase::Popping { removed, .. } => {
-                let mut dest = self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone());
-                if reduced { dest = dest.transition(Transition::none()); }
+                let dest = self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone());
                 layers.push(dest.live_offset(slot.underlay_offset.smooth_with(slide_anim)));
                 layers.push(build_scrim(&self.key, k, &slot, slide_anim));
                 let departing = crate::shadows(
@@ -430,9 +437,17 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 slot.last_attempt.set(None);
                 if !slot.drag_active.get() { slot.snap_rest(); }
             }
+            NavigationPhase::Pushing { .. }
+            | NavigationPhase::Popping { .. }
+            | NavigationPhase::CancellingSwipe { .. }
+                if reduced =>
+            {
+                slot.last_attempt.set(None);
+                slot.snap_rest();
+            }
             NavigationPhase::Pushing { attempt, .. } if slot.last_attempt.get() != Some(*attempt) => {
                 slot.last_attempt.set(Some(*attempt));
-                if reduced || measured_w <= 0.0 {
+                if measured_w <= 0.0 {
                     slot.snap_rest();
                 } else {
                     let rest = page_offsets(0.0, measured_w, cfg, rtl);
@@ -443,7 +458,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             }
             NavigationPhase::Popping { velocity, attempt, .. } if slot.last_attempt.get() != Some(*attempt) => {
                 slot.last_attempt.set(Some(*attempt));
-                if reduced || measured_w <= 0.0 {
+                if measured_w <= 0.0 {
                     slot.snap_rest();
                 } else {
                     set_x_offset(&slot.top_offset, dir_sign * measured_w, dir_sign * *velocity);
@@ -460,7 +475,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             }
             NavigationPhase::CancellingSwipe { velocity, attempt, .. } if slot.last_attempt.get() != Some(*attempt) => {
                 slot.last_attempt.set(Some(*attempt));
-                if reduced || measured_w <= 0.0 {
+                if measured_w <= 0.0 {
                     slot.snap_rest();
                 } else {
                     let rest = page_offsets(0.0, measured_w, cfg, rtl);

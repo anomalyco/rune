@@ -1,6 +1,9 @@
 use rune::{Cx, El, Env, Runtime, Tx, col, el, text};
 
-use super::{NavigationPage, NavigationSizing, NavigationStack, NavigationStackState};
+use super::tests::{App, Page, settle, view};
+use super::{
+    NavigationPage, NavigationPhase, NavigationSizing, NavigationStack, NavigationStackState,
+};
 use crate::{Button, Kit};
 
 #[test]
@@ -227,16 +230,81 @@ fn fit_content_reduced_motion_updates_height_in_one_commit() {
             "system={system_reduced} stack={stack_reduced}: push lands in 1 commit: expected {h_tall}, got {}",
             after_push[3]
         );
+        assert!(
+            rt.presented("rm-nav-underlay-page-short").is_none(),
+            "system={system_reduced} stack={stack_reduced}: reduced-motion push must not mount underlay"
+        );
+        assert!(
+            rt.presented("rm-nav-scrim").is_none(),
+            "system={system_reduced} stack={stack_reduced}: reduced-motion push must not mount scrim"
+        );
 
         rt.update(|s, tx| {
             drop(s.nav.pop_at(tx.clock()));
         });
         rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.nav.phase(), NavigationPhase::Popping { .. }));
         let (after_pop, _) = rt.presented("rm-nav").expect("rm-nav after pop");
         assert!(
             (after_pop[3] - h_short).abs() < 0.5,
             "system={system_reduced} stack={stack_reduced}: pop lands in 1 commit: expected {h_short}, got {}",
             after_pop[3]
+        );
+        assert!(
+            rt.presented("rm-nav-page-short").is_some(),
+            "system={system_reduced} stack={stack_reduced}: destination page must be mounted"
+        );
+        assert!(
+            rt.presented("rm-nav-departing-page-tall").is_none(),
+            "system={system_reduced} stack={stack_reduced}: departing page must not mount over destination during reduced-motion pop"
+        );
+        assert!(
+            rt.presented("rm-nav-scrim").is_none(),
+            "system={system_reduced} stack={stack_reduced}: scrim must not mount during reduced-motion pop"
+        );
+    }
+}
+
+#[test]
+fn reduced_motion_app_driven_pop_omits_departing_overlay_and_scrim() {
+    for (system_reduced, reduced_override) in [(true, false), (false, true)] {
+        let mut app = App::new(Page::Home);
+        app.reduced_override = reduced_override;
+        let mut rt = Runtime::new(app, view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(system_reduced);
+        settle(&mut rt);
+
+        rt.update(|s, tx| {
+            drop(s.nav.push_at(Page::Detail(7), tx.clock()));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.nav.phase(), NavigationPhase::Pushing { .. }));
+        assert!(rt.presented("nav-page-detail-7").is_some());
+        assert!(rt.presented("nav-underlay-page-home").is_none());
+        assert!(rt.presented("nav-scrim").is_none());
+
+        rt.update(|s, tx| {
+            drop(s.nav.pop_at(tx.clock()));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.nav.phase(), NavigationPhase::Popping { .. }));
+        let (nav_rect, _) = rt.presented("nav").expect("nav root");
+        let (dest_rect, _) = rt.presented("nav-page-home").expect("destination page visible");
+        assert!(
+            (dest_rect[0] - nav_rect[0]).abs() < 0.5,
+            "system={system_reduced} override={reduced_override}: destination page at zero offset: {dest_rect:?}"
+        );
+        assert!(
+            rt.presented("nav-departing-page-detail-7").is_none(),
+            "system={system_reduced} override={reduced_override}: departing page must not mount over destination"
+        );
+        assert!(
+            rt.presented("nav-scrim").is_none(),
+            "system={system_reduced} override={reduced_override}: scrim must not mount during reduced-motion pop"
+        );
+        assert!(
+            rt.presented("nav-page-detail-7").is_none(),
+            "system={system_reduced} override={reduced_override}: previous active page unmounts immediately"
         );
     }
 }

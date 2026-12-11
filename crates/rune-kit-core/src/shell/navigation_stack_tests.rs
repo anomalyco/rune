@@ -8,23 +8,23 @@ use super::{
 use crate::{Button, Kit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Page {
+pub(super) enum Page {
     Home,
     Detail(u32),
     Settings,
 }
 
-struct App {
-    nav: NavigationStackState<Page>,
+pub(super) struct App {
+    pub(super) nav: NavigationStackState<Page>,
     popped: Vec<Page>,
     direction: Direction,
     trailing_taps: usize,
-    reduced_override: bool,
+    pub(super) reduced_override: bool,
     hide_bar: bool,
 }
 
 impl App {
-    fn new(root: Page) -> Self {
+    pub(super) fn new(root: Page) -> Self {
         Self {
             nav: NavigationStackState::new(root),
             popped: Vec::new(),
@@ -36,7 +36,7 @@ impl App {
     }
 }
 
-fn view(s: &App, cx: &mut Cx<App>) -> El {
+pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = Kit::neutral(true);
     let mut stack = NavigationStack::new("nav", &s.nav)
         .with_cx(cx)
@@ -82,7 +82,7 @@ fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn settle(rt: &mut Runtime<App>) {
+pub(super) fn settle(rt: &mut Runtime<App>) {
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
@@ -314,6 +314,10 @@ fn rtl_right_edge_swipe_and_reduced_motion_settle_immediately() {
     rt.touch(1, TouchPhase::Moved, 300.0, 300.0, 0.2);
     rt.frame(0.2);
     assert!(rt.state.nav.is_swiping());
+    assert!(
+        rt.presented("nav-underlay-page-home").is_some(),
+        "interactive edge swipe keeps underlay mounted while dragging under reduced motion"
+    );
     rt.touch(1, TouchPhase::Moved, 180.0, 300.0, 0.4);
     rt.frame(0.2);
     rt.touch(1, TouchPhase::Ended, 180.0, 300.0, 0.5);
