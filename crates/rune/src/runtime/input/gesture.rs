@@ -644,6 +644,7 @@ impl RuntimeCore {
         let mut held = capture::Held::new(path.to_string(), d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(false));
         held.click_slop = self.tree.nodes[i].handlers.click_slop;
         self.pointer.hold_press(held);
+        self.begin_pressing_observer();
         if prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }

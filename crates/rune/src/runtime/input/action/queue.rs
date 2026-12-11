@@ -101,6 +101,9 @@ impl RuntimeCore {
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
             | Action::A11y(p, _) => self.path_local_only(p),
+            Action::PressingChange(p, _, id) => {
+                self.path_local_only(self.pointer.pressing_path_for(*id).unwrap_or(p))
+            }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
             _ => false,
@@ -183,6 +186,7 @@ impl Action {
             | Action::PointerLockMotion(..)
             | Action::Hover(_)
             | Action::HoverChange(..)
+            | Action::PressingChange(..)
             | Action::Press(..)
             | Action::DoublePress(..)
             | Action::MiddlePress(..)
@@ -335,6 +339,15 @@ impl ActionQueue {
         self.items.split_off(at)
     }
 
+    /// Updates pending `Action::PressingChange` entries whose held press shifted paths during a commit.
+    pub(in crate::runtime) fn rebind_pressing_change(&mut self, id: u64, next: &str) {
+        for q in &mut self.items {
+            if let Action::PressingChange(path, _, qid) = &mut q.action && *qid == id {
+                *path = next.to_owned();
+            }
+        }
+    }
+
     /// Records a same-frame middle-button release on the latest pending `Gesture::Button` so
     /// deferred autoscroll fallback sees the release point if every `on_button` handler declines.
     pub(in crate::runtime) fn note_middle_button_up(&mut self, x: f32, y: f32) {
@@ -402,6 +415,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::PointerLockMotion(..) => "pointer_lock",
         Action::Hover(_) => "on_hover",
         Action::HoverChange(..) => "on_hover_change",
+        Action::PressingChange(..) => "on_pressing_change",
         Action::SelectionChange(..) => "on_selection_change",
         Action::Press(..) => "on_press",
         Action::DoublePress(..) => "on_double_press",
@@ -454,6 +468,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::ScreenLayout(path, _)
         | Action::Hover(path)
         | Action::HoverChange(path, _)
+        | Action::PressingChange(path, ..)
         | Action::SelectionChange(path, _)
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
@@ -530,6 +545,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::PointerLockMotion(..)
         | Action::Hover(_)
         | Action::HoverChange(..)
+        | Action::PressingChange(..)
         | Action::SelectionChange(..)
         | Action::Press(..)
         | Action::DoublePress(..)

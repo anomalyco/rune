@@ -415,6 +415,7 @@ impl RuntimeCore {
         held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
+        self.begin_pressing_observer();
     }
 
     /// Focuses text field `ji` with its caret at (x, y), as a single click does, but holds no

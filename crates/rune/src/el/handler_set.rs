@@ -82,6 +82,9 @@ pub(crate) struct Handlers {
     pub on_any_press: Option<AnyPressFn>,
     pub on_hover: Option<PressFn>,
     pub on_hover_change: Option<WindowFocusFn>,
+    /// `El::on_pressing_change`: passive press-ownership observer (`true` on press begin,
+    /// `false` on release, cancellation, loss of ownership, or unmount).
+    pub on_pressing_change: Option<WindowFocusFn>,
     /// `El::on_focus_change`: this element gained (`true`) or lost (`false`) focus.
     pub on_focus_change: Option<WindowFocusFn>,
     /// `El::on_focus_within_change`: focus entered (`true`) or left (`false`) this element or a descendant.
@@ -299,6 +302,7 @@ impl Empty for Handlers {
         on_any_press: None,
         on_hover: None,
         on_hover_change: None,
+        on_pressing_change: None,
         on_focus_change: None,
         on_focus_within_change: None,
         hover_delay: [0.0; 2],

@@ -425,7 +425,7 @@ impl RuntimeCore {
         if delta != 0.0 {
             if !view.horizontal { self.cancel_glide_reveal_for(id); }
             self.note_continuous_scroll_snap(id, view.horizontal);
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            self.scroll_cancels_press(id);
             if self.edit.handle_drag.is_host() {
                 self.edit.selectable.edge_scroll_rev = self.edit.selectable.edge_scroll_rev.wrapping_add(1);
                 if view.horizontal {

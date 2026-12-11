@@ -501,7 +501,7 @@ impl RuntimeCore {
             self.wheel_input_begins();
             if moved {
                 log_event!(self, "wheel-x-notch {dx:.1}");
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
             return;
         }
@@ -531,7 +531,7 @@ impl RuntimeCore {
             });
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            self.scroll_cancels_press(id);
         }
         if self.paint.has_active_retained_layers() {
             let _ = self.route_wheel_to_retained_pose(
@@ -575,7 +575,7 @@ impl RuntimeCore {
             }
             log_event!(self, "fling-x {vx:.0}");
             if vx != 0.0 {
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
         }
     }

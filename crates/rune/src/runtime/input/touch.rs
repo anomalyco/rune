@@ -262,6 +262,7 @@ impl RuntimeCore {
                         if let Some(held) = self.pointer.press.held_mut() {
                             held.hit = held.hit.step(capture::HitEvent::Cancel);
                         }
+                        self.sync_pressing_observer(false);
                     }
                 }
                 TouchEffect::PanMove { scroll, along } => self.touch_scroll_move(scroll, along),
@@ -506,6 +507,7 @@ impl RuntimeCore {
         let target = self.primary_target(x, y);
         if target.and_then(|t| self.textbox_input(t)).is_some() {
             if let Some(held) = self.pointer.press.held_mut() { held.hit = held.hit.step(capture::HitEvent::Cancel); }
+            self.sync_pressing_observer(false);
             return;
         }
         if !target.is_some_and(|t| self.press_keeps_selection(t))

@@ -238,7 +238,7 @@ impl RuntimeCore {
         if any_hand {
             self.scroll_input_begins();
             for id in hand_moved {
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
         }
     }

@@ -161,7 +161,7 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
     let crate::el::Handlers {
         on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
         on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
-        on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change,
+        on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_pressing_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
@@ -196,6 +196,7 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
         && a.on_any_press.is_some() == on_any_press.is_some()
         && a.on_hover.is_some() == on_hover.is_some()
         && a.on_hover_change.is_some() == on_hover_change.is_some()
+        && a.on_pressing_change.is_some() == on_pressing_change.is_some()
         && a.on_focus_change.is_some() == on_focus_change.is_some()
         && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
         && a.hover_delay == *hover_delay

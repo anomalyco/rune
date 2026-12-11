@@ -394,10 +394,10 @@ impl RuntimeCore {
                 if st.x.offset != before {
                     st.note_source(crate::ScrollSource::Direct);
                     moved_x = true;
-                    self.pointer.scroll_cancels_press(&self.tree, id);
                 }
             }
             if moved_x {
+                self.scroll_cancels_press(id);
                 self.note_continuous_scroll_snap(id, true);
             }
         }
@@ -412,10 +412,10 @@ impl RuntimeCore {
                 if st.offset != before {
                     st.note_source(crate::ScrollSource::Direct);
                     moved_y = true;
-                    self.pointer.scroll_cancels_press(&self.tree, id);
                 }
             }
             if moved_y {
+                self.scroll_cancels_press(id);
                 self.cancel_glide_reveal_for(id);
                 self.note_continuous_scroll_snap(id, false);
             }
