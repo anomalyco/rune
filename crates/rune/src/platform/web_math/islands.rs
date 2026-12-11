@@ -84,6 +84,7 @@ pub(crate) struct SharedIslandRuntime<S: 'static> {
     seen_version: u64,
     poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    on_quit: Option<fn(&mut S, &mut Tx)>,
     hooks: RuntimeHooks<S>,
     shared: Option<Arc<Shared<S>>>,
     defaults: SharedIslandDefaults,
@@ -110,6 +111,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             seen_version,
             poll,
             on_key,
+            on_quit: None,
             hooks,
             shared: Some(shared),
             defaults,
@@ -157,6 +159,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             seen_version,
             poll: None,
             on_key: island.on_key,
+            on_quit: None,
             hooks,
             shared: None,
             defaults,
@@ -269,6 +272,48 @@ impl<S: 'static> SharedIslandRuntime<S> {
         }
         self.seen_version = cur;
         self.core.invalidate();
+        true
+    }
+
+    pub(crate) fn with_on_quit(mut self, on_quit: Option<fn(&mut S, &mut Tx)>) -> Self {
+        self.on_quit = on_quit;
+        self
+    }
+
+    /// Runs the primary app's [`App::on_quit`](crate::App::on_quit) hook synchronously under a
+    /// scoped quitting state so `rune::quitting()` is true during the callback and clears on
+    /// return (safe if the page is later restored from bfcache).
+    pub(crate) fn run_on_quit(&mut self) -> bool {
+        let Some(f) = self.on_quit else { return false };
+        let mut mutated = false;
+        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
+            let mut state = self.state.state.borrow_mut();
+            let mut app = AppRefMut {
+                state: &mut *state,
+                poll: self.poll,
+                on_key: self.on_key,
+                hooks: &mut self.hooks,
+                state_mutated: Some(&mut mutated),
+            };
+            let (mut one, stall) = self.core.begin_update(&app);
+            if self.core.panic_recovery_enabled() {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
+                    Ok(()) => { self.core.finish_update(&mut app, stall, one, true, false); }
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named("an `on_quit` hook");
+                        self.core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                        mutated = true;
+                    }
+                }
+            } else {
+                f(app.state, &mut one);
+                self.core.finish_update(&mut app, stall, one, true, false);
+            }
+        });
+        if mutated {
+            self.seen_version = self.state.bump();
+        }
         true
     }
 

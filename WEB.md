@@ -137,6 +137,11 @@ let handle = app.handle();           // keep it with the route
 App::new(spec).canvas_id("route-canvas").full_viewport().try_run()?; // after handle.quit()
 ```
 
+### Page lifecycle and unsaved edits
+
+- **Synchronous flush on `pagehide` (`App::on_quit`):** Register `App::on_quit(|state, tx| ...)` to persist drafts synchronously (for example `localStorage` or `navigator.sendBeacon`) when the browser fires `pagehide` (tab close, reload, navigation away, or entering the back/forward cache) or when the app quits programmatically (`Tx::quit` / `AppHandle::quit`). Rune guards against double-firing across a single hide or quit cycle (including `pagehide` + legacy `unload` fallback) and automatically re-arms the hook if the page returns from bfcache (`pageshow` with `persisted === true`). Unlike `App::on_visibility(false)` (which deduplicates when the tab was already backgrounded), `App::on_quit` still runs when a hidden tab is closed.
+- **Opt-in leave-site confirmation (`Tx::set_confirm_leave` / `App::confirm_leave`):** Call `tx.set_confirm_leave(true)` (or seed with `App::confirm_leave(true)`) only while the app holds unsaved edits, and clear it with `tx.set_confirm_leave(false)` once saved. Rune attaches the browser's `beforeunload` listener (`event.preventDefault(); event.returnValue = ""`) strictly while at least one live app or island has `confirm_leave == true`, and detaches it immediately when clean or unmounted so clean tabs preserve full browser bfcache eligibility.
+
 ### Multiple islands on one page
 
 A single Rune app can also draw into several `<canvas>` elements on the same DOM page, sharing

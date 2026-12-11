@@ -127,9 +127,11 @@ impl<S: 'static> App<S> {
         on_modifiers(f: fn(&mut S, crate::Mods, &mut Tx)) => runtime.on_mods;
         /// Hears the window go off screen (minimised, hidden, or covered whole by other windows
         /// where the system says so) and come back, with whether it shows now, as a web page's
-        /// `visibilitychange` hears `document.hidden` change: for work that should wait while no
-        /// one can see it, such as a notification's timer. Called once per change after the first
-        /// frame; a poll reads the same with [`Tx::window_visible`].
+        /// `visibilitychange`, `pagehide`, and `freeze` report hiding: for work that should wait
+        /// while no one can see it, such as a notification's timer. Called once per change after
+        /// the first frame; a poll reads the same with [`Tx::window_visible`]. To flush unsaved
+        /// state synchronously on web `pagehide` even when the tab was already backgrounded, use
+        /// [`Self::on_quit`].
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => runtime.on_visibility;
         /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
         /// is low), or it was hidden, minimised or covered whole (and on iOS when the app enters the
@@ -257,8 +259,16 @@ impl<S: 'static> App<S> {
         /// on [`crate::quitting`] holds, so an `on_close` that follows (macOS, the end of a Windows
         /// session, or another window closing for the quit) can tell the app ending from its window
         /// closing alone. A Windows shutdown another app refuses clears it, and a later quit runs
-        /// this again. What it asks of its `Tx` beyond state is moot once the loop ends. Native
-        /// windows only.
+        /// this again. What it asks of its `Tx` beyond state is moot once the loop ends.
+        ///
+        /// On web (`wasm32`), runs synchronously when the browser fires `pagehide` (tab close,
+        /// reload, navigation away, or entering the back/forward cache) and on programmatic quit
+        /// (`Tx::quit` / `AppHandle::quit`), guarded against double-firing across a single hide or
+        /// quit cycle and re-armed if the page is restored from bfcache (`pageshow` with
+        /// `persisted == true`). Use it to persist drafts synchronously (for example `localStorage`
+        /// or `navigator.sendBeacon`); pair with [`Tx::set_confirm_leave`](crate::Tx::set_confirm_leave)
+        /// or [`Self::confirm_leave`](Self::confirm_leave) to opt in to the browser's "Leave site?"
+        /// prompt while unsaved state exists.
         on_quit(f: fn(&mut S, &mut Tx)) => on_quit;
         /// macOS: runs on the main thread when the app is reopened while it runs: its Dock icon
         /// clicked, or opened again from Finder, Spotlight or `open`, also in an accessory app.

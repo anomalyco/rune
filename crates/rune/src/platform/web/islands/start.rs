@@ -219,6 +219,7 @@ impl IslandManager {
             let dev_state_key = pending.dev_state_key.take();
             let fit_height = pending.fit_height;
             let keep_awake = pending.keep_awake;
+            let confirm_leave = pending.confirm_leave;
             let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
@@ -312,6 +313,7 @@ impl IslandManager {
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);
             }
+            let lifecycle = super::super::lifecycle::Guard::install(confirm_leave, Rc::downgrade(&slot.running));
             #[cfg(debug_assertions)]
             let _dev_state = dev_state_key.map(|key| super::super::dev_state::install(key, Rc::downgrade(&slot.running)));
             let (font_running, font_window) = (Rc::downgrade(&slot.running), slot.window.clone());
@@ -329,6 +331,7 @@ impl IslandManager {
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
+                lifecycle,
                 #[cfg(debug_assertions)]
                 _dev_state,
                 _font_watch, _menus: menus, shortcuts, input,

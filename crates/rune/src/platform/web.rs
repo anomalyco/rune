@@ -25,6 +25,7 @@ mod handover;
 pub(crate) mod health;
 mod input;
 mod islands;
+mod lifecycle;
 mod page;
 mod page_fonts;
 mod pipelines;
@@ -337,6 +338,7 @@ struct Running {
     /// The canvas's size in physical pixels: the CPU paints at it, the GPU's surface is it.
     size: (u32, u32),
     cursor: crate::cursor::os::OsCursor,
+    lifecycle: lifecycle::Guard,
     #[cfg(debug_assertions)]
     _dev_state: Option<dev_state::Guard>,
     _font_watch: page_fonts::FontWatch,
@@ -350,9 +352,33 @@ struct Running {
 }
 
 impl Running {
-    /// Ends the app: listeners off the page, then the GPU device, which the WebGPU backend
-    /// doesn't destroy on drop.
+    fn on_page_hide(&mut self) {
+        if self.lifecycle.should_flush_page_hide() {
+            self.run_quit_flush();
+        }
+    }
+
+    fn on_page_show(&mut self, persisted: bool) {
+        self.lifecycle.on_page_show(persisted);
+    }
+
+    fn flush_on_quit(&mut self) {
+        if self.lifecycle.should_flush_programmatic_quit() {
+            self.run_quit_flush();
+        }
+    }
+
+    fn run_quit_flush(&mut self) {
+        self.app.run_on_quit();
+        if let Some(&confirm) = self.app.rt_mut().host.confirm_leave.take_change() {
+            self.lifecycle.set_confirm_leave(confirm);
+        }
+    }
+
+    /// Ends the app: runs `App::on_quit` if not yet flushed, removes listeners off the page,
+    /// then destroys the GPU device, which the WebGPU backend doesn't destroy on drop.
     fn close(mut self) {
+        self.flush_on_quit();
         self.shutdown_retained_present();
         self.in_canvas.shutdown();
         self.shared.set_visible(false);
@@ -492,6 +518,7 @@ impl Browser {
         let dev_state_key = pending.dev_state_key.take();
         let fit_height = pending.fit_height;
         let keep_awake = pending.keep_awake;
+        let confirm_leave = pending.confirm_leave;
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
@@ -624,6 +651,7 @@ impl Browser {
         let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
             input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation, click_through_empty: self.click_through_empty, preserve_host_focus: self.preserve_host_focus });
         if keep_awake { input::sync_keep_awake(&input.handle, true); }
+        let lifecycle = lifecycle::Guard::install(confirm_leave, Rc::downgrade(&self.running));
         #[cfg(debug_assertions)]
         let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));
         let font_proxy = self.proxy.clone();
@@ -643,7 +671,7 @@ impl Browser {
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture, in_canvas,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
-            late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _font_watch, _menus: menus, shortcuts });
+            late_fonts, fonts: page_fonts, cursor, lifecycle, #[cfg(debug_assertions)] _dev_state, _font_watch, _menus: menus, shortcuts });
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {

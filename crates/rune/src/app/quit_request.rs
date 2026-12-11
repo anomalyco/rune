@@ -97,7 +97,10 @@ impl<S: 'static> App<S> {
     /// requests (the close button, Alt+F4) use [`App::on_close_request`]; Windows session
     /// shutdown (`WM_QUERYENDSESSION` / `ShutdownBlockReasonCreate`), Linux portal inhibition
     /// (`org.freedesktop.portal.Inhibit`), and the web's `beforeunload` are not interactive
-    /// quit-dialog hooks. Headless scripts deliver it with `{"quit_request": true}` or
+    /// quit-dialog hooks. On web, opt in to the browser's "Leave site?" prompt while dirty with
+    /// [`Tx::set_confirm_leave`](crate::Tx::set_confirm_leave) or
+    /// [`App::confirm_leave`](crate::App::confirm_leave), and flush synchronously on `pagehide`
+    /// with [`App::on_quit`](crate::App::on_quit). Headless scripts deliver it with `{"quit_request": true}` or
     /// `{"quit_request": "user" | "session_end" | "unknown"}`.
     ///
     /// ```no_run

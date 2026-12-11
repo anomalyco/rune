@@ -278,6 +278,8 @@ tx_cold_fields! {
             represented_file: Option<Option<std::path::PathBuf>>,
             /// `Tx::set_document_edited`.
             document_edited: Option<bool>,
+            /// `Tx::set_confirm_leave`: opts in or out of the web `beforeunload` dirty guard.
+            confirm_leave: Option<bool>,
             font_families: Option<(String, String)>,
             /// `Tx::set_emoji_family`: `Some(Some(name))` sets, `Some(None)` clears to system fallback.
             emoji_family: Option<Option<String>>,
