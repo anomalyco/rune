@@ -51,6 +51,7 @@ impl RuntimeCore {
         let weak = nv.downgrade();
         let continuous = n.vis_flags.continuous_corners();
         let inert = n.inert();
+        let ignores_invert_colors = n.ignores_invert_colors();
         let paint_alpha = n.vis.paint_alpha;
         let opacity = (effective_opacity * self.tree.effective_layer_opacity(i) * paint_alpha)
             .clamp(0.0, 1.0);
@@ -92,6 +93,7 @@ impl RuntimeCore {
             continuous,
             opacity,
             inert,
+            ignores_invert_colors,
             occluders: Vec::new(),
             weak,
         });

@@ -133,7 +133,26 @@ impl RuntimeCore {
                 else { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
                 self.paint.keep.cycles.drop_slot_for(i);
             }
-            let eff_color_matrix = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+            let smart_invert_exempt = if self.host.system_invert_colors {
+                self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
+            } else {
+                false
+            };
+            let eff_color_matrix = {
+                let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+                if smart_invert_exempt != pcold.smart_invert_exempt {
+                    let inv = crate::color_matrix::ColorMatrix::invert(1.0);
+                    match resolved {
+                        Some(m) => {
+                            let combined = m.then(inv);
+                            (!combined.is_identity()).then_some(combined)
+                        }
+                        None => Some(inv),
+                    }
+                } else {
+                    resolved
+                }
+            };
             if let Some(matrix) = eff_color_matrix {
                 if self.paint.is_snapshot() { self.snapshot_apply_color_matrix(i, matrix); }
                 else { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
@@ -329,6 +348,7 @@ impl RuntimeCore {
             next_cold.blur = blur;
             next_cold.brightness = eff_brightness;
             next_cold.color_matrix = eff_color_matrix;
+            next_cold.smart_invert_exempt = smart_invert_exempt;
             next_cold.cover = cover_offset;
             next_cold.pressed = pressed;
             next_cold.press_to = press_to;

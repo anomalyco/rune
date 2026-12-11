@@ -365,6 +365,10 @@ pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(contrast.is_some()));
     rt.set_system_text_scale(crate::platform::text_scale::current());
     rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+    rt.set_bold_text(crate::platform::preferences::bold_text());
+    rt.set_button_shapes(crate::platform::preferences::button_shapes());
+    rt.set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
+    rt.set_invert_colors(crate::platform::preferences::invert_colors());
     rt.set_full_keyboard_access(crate::platform::preferences::full_keyboard_access());
     #[cfg(target_os = "windows")]
     {

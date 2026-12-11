@@ -234,6 +234,9 @@ pub struct VisualRare {
     /// Cold 5×4 sRGB colour-matrix filter for this element and its subtree (`El::color_matrix`,
     /// `grayscale`, `saturate`, `contrast`, `sepia`, `invert`, `hue_rotate`).
     pub(crate) color_matrix: Option<Box<crate::color_matrix::ColorMatrix>>,
+    /// Explicit Smart Invert exemption (`El::ignores_invert_colors`); `None` exempts untinted
+    /// raster images, video/native surfaces, and hosted native views automatically.
+    pub(crate) ignores_invert_colors: Option<bool>,
     /// `El::blend_mode`: hardware-expressible composite blend mode (`Normal` adds zero layer cost).
     pub(crate) blend_mode: crate::blend_mode::BlendMode,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
@@ -443,6 +446,7 @@ impl Empty for VisualRare {
         group_radius: None,
         brightness_motion: None,
         color_matrix: None,
+        ignores_invert_colors: None,
         blend_mode: crate::blend_mode::BlendMode::Normal,
         paint_contain: None,
         motion_snaps: false,

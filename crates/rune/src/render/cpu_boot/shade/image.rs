@@ -197,6 +197,7 @@ pub(in crate::render::cpu_boot) fn image(
     };
     let pm = (flags & shader_consts::IMAGE_FLAG_PREMULTIPLIED) != 0;
     let tinted = (flags & shader_consts::IMAGE_FLAG_TINT) != 0;
+    let invert = (flags & shader_consts::IMAGE_FLAG_INVERT) != 0;
     let pixel_centred = p[0].is_finite()
         && p[1].is_finite()
         && (p[0] - 0.5) == (p[0] - 0.5).floor()
@@ -295,6 +296,11 @@ pub(in crate::render::cpu_boot) fn image(
         }
     } else {
         [0.0; 4]
+    };
+    let c = if invert && !tinted {
+        [(c[3] - c[0]).max(0.0), (c[3] - c[1]).max(0.0), (c[3] - c[2]).max(0.0), c[3]]
+    } else {
+        c
     };
     let cov = clamp01(0.5 - d);
     if tinted {

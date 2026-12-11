@@ -196,7 +196,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, backdrop_color_matrix, hover_motion, hover_motion_default, hover_within, press_motion,
         group_color, group_fill, group_border, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
         origin, rotate_motion, rotate_y_motion, rotate_x_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, exit_delay, motion_intent, instant_motion, flight_crop, flight_in_place,
-        hold_landing, row_face, press_color, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, rotate_x, perspective, slant, affine, transform_3d, mask, motion_blur, mark, paint_order, screen_units, screen_box,
+        hold_landing, row_face, press_color, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, ignores_invert_colors, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, rotate_x, perspective, slant, affine, transform_3d, mask, motion_blur, mark, paint_order, screen_units, screen_box,
     } = b;
     ({
         #[cfg(feature = "media")]
@@ -254,7 +254,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && f32_eq(a.brightness, *brightness) && opt_f32_eq(a.hover_brightness, *hover_brightness) && opt_f32_eq(a.press_brightness, *press_brightness)
         && opt_f32_eq(a.hover_scale, *hover_scale) && opt_f32_eq(a.group_scale, *group_scale)
         && opt_f32_eq(a.hover_radius, *hover_radius) && opt_f32_eq(a.group_radius, *group_radius)
-        && opt_box_eq(&a.brightness_motion, brightness_motion) && opt_box_eq(&a.color_matrix, color_matrix) && a.blend_mode == *blend_mode
+        && opt_box_eq(&a.brightness_motion, brightness_motion) && opt_box_eq(&a.color_matrix, color_matrix) && a.ignores_invert_colors == *ignores_invert_colors && a.blend_mode == *blend_mode
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.hairline == *hairline && a.no_offset_snap == *no_offset_snap && a.growth_card == *growth_card
         && a.offset == *offset && f32_eq(a.paint_alpha, *paint_alpha) && f32_eq(a.layer_opacity, *layer_opacity) && f32_eq(a.blur, *blur)
         && f32_eq(a.rotate, *rotate) && f32_eq(a.rotate_y, *rotate_y) && f32_eq(a.rotate_x, *rotate_x) && f32_eq(a.perspective, *perspective) && f32_eq(a.slant, *slant)

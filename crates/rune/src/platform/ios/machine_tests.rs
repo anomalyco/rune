@@ -34,6 +34,10 @@ fn attach_starts_display_link_and_idle_frame_stops_it_for_zero_cpu_rest() {
             Effect::SetReduceMotion(false),
             Effect::SetIncreasedContrast(false),
             Effect::SetReducedTransparency(false),
+            Effect::SetBoldText(false),
+            Effect::SetButtonShapes(false),
+            Effect::SetDifferentiateWithoutColor(false),
+            Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(0.0),
@@ -202,7 +206,9 @@ fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_aft
     assert!(collect(&mut s, Event::TintChanged(purple)).is_empty());
     assert!(collect(&mut s, Event::ReduceMotionChanged(true)).is_empty());
     assert!(collect(&mut s, Event::IncreasedContrastChanged(true)).is_empty());
-    assert!(collect(&mut s, Event::ReducedTransparencyChanged(true)).is_empty());
+    for ev in [Event::ReducedTransparencyChanged(true), Event::BoldTextChanged(true), Event::ButtonShapesChanged(true), Event::DifferentiateWithoutColorChanged(true), Event::InvertColorsChanged(true)] {
+        assert!(collect(&mut s, ev).is_empty());
+    }
     assert!(collect(&mut s, Event::TextScaleChanged(1.5)).is_empty());
 
     let fx = collect(
@@ -217,7 +223,9 @@ fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_aft
     assert!(fx.contains(&Effect::SetAccent(purple)));
     assert!(fx.contains(&Effect::SetReduceMotion(true)));
     assert!(fx.contains(&Effect::SetIncreasedContrast(true)));
-    assert!(fx.contains(&Effect::SetReducedTransparency(true)));
+    for eff in [Effect::SetReducedTransparency(true), Effect::SetBoldText(true), Effect::SetButtonShapes(true), Effect::SetDifferentiateWithoutColor(true), Effect::SetInvertColors(true)] {
+        assert!(fx.contains(&eff));
+    }
     assert!(fx.contains(&Effect::SetTextScale(1.5)));
 
     let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
@@ -227,7 +235,9 @@ fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_aft
     assert!(collect(&mut s, Event::TintChanged(purple)).is_empty());
     assert!(collect(&mut s, Event::ReduceMotionChanged(true)).is_empty());
     assert!(collect(&mut s, Event::IncreasedContrastChanged(true)).is_empty());
-    assert!(collect(&mut s, Event::ReducedTransparencyChanged(true)).is_empty());
+    for ev in [Event::ReducedTransparencyChanged(true), Event::BoldTextChanged(true), Event::ButtonShapesChanged(true), Event::DifferentiateWithoutColorChanged(true), Event::InvertColorsChanged(true)] {
+        assert!(collect(&mut s, ev).is_empty());
+    }
     assert!(collect(&mut s, Event::TextScaleChanged(1.5)).is_empty());
 
     // Changing any preference updates and wakes the display link.
@@ -248,6 +258,11 @@ fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_aft
         vec![Effect::SetReducedTransparency(false), Effect::StartDisplayLink]
     );
     let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    for (ev, eff) in [(Event::BoldTextChanged(false), Effect::SetBoldText(false)), (Event::ButtonShapesChanged(false), Effect::SetButtonShapes(false)), (Event::DifferentiateWithoutColorChanged(false), Effect::SetDifferentiateWithoutColor(false)), (Event::InvertColorsChanged(false), Effect::SetInvertColors(false))] {
+        assert_eq!(collect(&mut s, ev), vec![eff, Effect::StartDisplayLink]);
+        assert!(collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }).contains(&Effect::StopDisplayLink));
+    }
 
     assert_eq!(
         collect(&mut s, Event::TextScaleChanged(2.0)),
@@ -371,6 +386,10 @@ fn zero_bounds_on_attach_defers_surface_until_layout_subviews() {
             Effect::SetReduceMotion(false),
             Effect::SetIncreasedContrast(false),
             Effect::SetReducedTransparency(false),
+            Effect::SetBoldText(false),
+            Effect::SetButtonShapes(false),
+            Effect::SetDifferentiateWithoutColor(false),
+            Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(0.0),
@@ -692,6 +711,10 @@ fn window_reattach_replays_every_environment_preference_including_keyboard_inset
             Effect::SetReduceMotion(false),
             Effect::SetIncreasedContrast(false),
             Effect::SetReducedTransparency(false),
+            Effect::SetBoldText(false),
+            Effect::SetButtonShapes(false),
+            Effect::SetDifferentiateWithoutColor(false),
+            Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(301.0),

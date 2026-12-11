@@ -226,6 +226,20 @@ impl Node {
     #[inline(always)] pub(in crate::runtime) const fn freeze_while_selected(&self) -> bool { self.flags.has(NodeFlags::FREEZE_WHILE_SELECTED) }
     #[inline(always)] pub(in crate::runtime) const fn in_secure(&self) -> bool { self.flags.has(NodeFlags::IN_SECURE) }
 
+    /// Whether this node is exempt from system Smart Invert ([`Cx::invert_colors`](crate::Cx::invert_colors)):
+    /// an explicit [`El::ignores_invert_colors`](crate::El::ignores_invert_colors) wins, else
+    /// `true` for untinted raster images, video/native surfaces, and hosted native views.
+    #[inline]
+    pub(crate) fn ignores_invert_colors(&self) -> bool {
+        if let Some(explicit) = self.vis.cold.get().and_then(|c| c.ignores_invert_colors) {
+            return explicit;
+        }
+        self.native_view.is_some()
+            || self.vis.cold.get().is_some_and(|c| {
+                (c.pixels.is_some() && c.pixels_tint.is_none()) || c.has_surface()
+            })
+    }
+
     /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
     /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
     /// identity, parent index, geometry and track flags that `apply` and retry restoration read.

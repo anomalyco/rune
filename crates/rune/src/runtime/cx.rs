@@ -1,6 +1,7 @@
 //! View environment (`Env`), background wake handle (`Waker`) and view context (`Cx`).
 use super::*;
 
+mod a11y_visual;
 mod clock;
 pub(super) mod display_features;
 pub(super) mod edr_headroom;
@@ -114,6 +115,10 @@ pub(crate) struct CxCore {
     pub(super) system_increased_contrast: bool,
     pub(super) system_text_scale: f32,
     pub(super) system_reduced_transparency: bool,
+    pub(super) system_bold_text: bool,
+    pub(super) system_button_shapes: bool,
+    pub(super) system_differentiate_without_color: bool,
+    pub(super) system_invert_colors: bool,
     pub(super) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
     pub(super) system_languages: Option<Rc<[String]>>,
     pub(super) system_hour_cycle: Option<crate::HourCycle>,

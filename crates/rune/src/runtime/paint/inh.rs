@@ -176,6 +176,8 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) brightness: f32,
     /// Composed 5×4 sRGB colour-matrix filter for this subtree (`None` = identity).
     pub(in crate::runtime) color_matrix: Option<crate::color_matrix::ColorMatrix>,
+    /// Whether this subtree is currently pre-inverted for Smart Invert exemption.
+    pub(in crate::runtime) smart_invert_exempt: bool,
     /// The part of `dx`/`dy` from flights' covers above.
     pub(in crate::runtime) cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -262,6 +264,7 @@ impl InhCold {
         blur: 0.0,
         brightness: 1.0,
         color_matrix: None,
+        smart_invert_exempt: false,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
@@ -627,6 +630,7 @@ pub(in crate::runtime) fn inh_keys(
             Some(cm) => { h.write_u8(1); std::hash::Hash::hash(&cm, &mut h); }
             None => h.write_u8(0),
         }
+        h.write_u8(u8::from(c.smart_invert_exempt));
         hash_f32s(&mut h, &[c.still.0]);
         hash_f32s(&mut h, &c.still.1);
         hash_f32s(&mut h, &c.still.2);

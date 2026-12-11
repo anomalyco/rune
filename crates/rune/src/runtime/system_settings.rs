@@ -121,6 +121,10 @@ impl window_requests::HostState {
     host_settings! { @set_gen
         set_primary_pointer(cx::PrimaryPointer) => primary_pointer;
         set_render_tier(Option<crate::RenderTier>) => render_tier;
+        set_bold_text(bool) => system_bold_text;
+        set_button_shapes(bool) => system_button_shapes;
+        set_differentiate_without_color(bool) => system_differentiate_without_color;
+        set_invert_colors(bool) => system_invert_colors;
     }
 
     host_settings! { @set_scroll
@@ -400,6 +404,14 @@ impl RuntimeCore {
         pub(crate) fn system_contrast -> Option<crate::SystemContrast> => system_contrast;
         /// What [`Cx::system_increased_contrast`] currently reports.
         pub(crate) fn system_increased_contrast -> bool => system_increased_contrast;
+        /// What [`Cx::bold_text`] currently reports.
+        pub(crate) fn bold_text -> bool => system_bold_text;
+        /// What [`Cx::button_shapes`] currently reports.
+        pub(crate) fn button_shapes -> bool => system_button_shapes;
+        /// What [`Cx::differentiate_without_color`] currently reports.
+        pub(crate) fn differentiate_without_color -> bool => system_differentiate_without_color;
+        /// What [`Cx::invert_colors`] currently reports.
+        pub(crate) fn invert_colors -> bool => system_invert_colors;
         /// The last stored [`crate::WindowManagerState`].
         #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
         pub(crate) fn window_manager_state -> crate::WindowManagerState => wm_state;
@@ -525,6 +537,14 @@ impl RuntimeCore {
         pub fn set_system_reduced_transparency(reduced: bool);
         /// Returns whether the stored reduced-motion preference changed.
         pub fn set_system_reduced_motion(reduced: bool);
+        /// Sets what [`Cx::bold_text`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_bold_text(enabled: bool);
+        /// Sets what [`Cx::button_shapes`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_button_shapes(enabled: bool);
+        /// Sets what [`Cx::differentiate_without_color`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_differentiate_without_color(enabled: bool);
+        /// Sets what [`Cx::invert_colors`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_invert_colors(enabled: bool);
         /// What [`Cx::system_text_scale`] reports. Native and web hosts set it from the OS or
         /// browser's text-size preference and update it when that setting changes; a change re-runs
         /// the view and its memos. Non-finite or non-positive values fall back to `1.0`; positive

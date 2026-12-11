@@ -97,7 +97,7 @@ fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
     (pinh.opacity, pinh.paint_opacity, pinh.hit_opacity, pinh.clip_id, pinh.turn) = (1.0, 1.0, 1.0, inh::CLIP_DEFAULT, 0);
     pinh.set_in_cache(false); pinh.set_skip_paint(false); pinh.set_anchor_hidden(false);
     (pcold.first_fade, pcold.fade, pcold.fade_origin, pcold.paint_fade, pcold.paint_fade_origin) = (1.0, [0.0; 4], NO_CLIP, [0.0; 4], NO_CLIP);
-    (pcold.rounded, pcold.outer, pcold.blur, pcold.brightness, pcold.color_matrix, pcold.snap_parent, pcold.clip_spill) = (None, None, 0.0, 1.0, None, None, None);
+    (pcold.rounded, pcold.outer, pcold.blur, pcold.brightness, pcold.color_matrix, pcold.smart_invert_exempt, pcold.snap_parent, pcold.clip_spill) = (None, None, 0.0, 1.0, None, false, None, None);
     (pinh, pcold)
 }
 

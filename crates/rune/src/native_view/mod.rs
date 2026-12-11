@@ -361,6 +361,10 @@ pub struct NativeViewDraw {
     /// Inside an [`El::inert`](crate::El::inert) subtree: container stays visible, hit-testing is
     /// disabled, and Tab skips it.
     pub inert: bool,
+    /// Whether this hosted native view is exempted from system Smart Invert
+    /// (`UIView.accessibilityIgnoresInvertColors` on iOS; `true` by default unless opted out via
+    /// `El::ignores_invert_colors(false)`).
+    pub ignores_invert_colors: bool,
     /// Visible Rune surfaces painted strictly above this hosted view that intersect its visible
     /// bounds (anchored popovers, popup menu fallbacks, `El::help` tooltips, toasts, drag
     /// previews, and higher `paint_order` overlays), in back-to-front paint order and physical
@@ -420,6 +424,7 @@ impl NativeViewDraw {
             continuous: self.continuous,
             opacity: self.opacity,
             inert: self.inert,
+            ignores_invert_colors: self.ignores_invert_colors,
             occluders: self.occluders.clone(),
         }
     }
@@ -443,6 +448,7 @@ impl PartialEq for NativeViewDraw {
             && self.continuous == other.continuous
             && self.opacity == other.opacity
             && self.inert == other.inert
+            && self.ignores_invert_colors == other.ignores_invert_colors
             && self.occluders == other.occluders
     }
 }
@@ -458,6 +464,7 @@ impl fmt::Debug for NativeViewDraw {
             .field("continuous", &self.continuous)
             .field("opacity", &self.opacity)
             .field("inert", &self.inert)
+            .field("ignores_invert_colors", &self.ignores_invert_colors)
             .field("occluders", &self.occluders)
             .finish()
     }
@@ -476,6 +483,7 @@ pub(crate) struct NativeViewStamp {
     pub(crate) continuous: bool,
     pub(crate) opacity: f32,
     pub(crate) inert: bool,
+    pub(crate) ignores_invert_colors: bool,
     pub(crate) occluders: Vec<Occluder>,
 }
 
@@ -575,6 +583,8 @@ pub(crate) struct AppliedState {
     pub(crate) continuous: bool,
     pub(crate) alpha: f64,
     pub(crate) hit_enabled: bool,
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) ignores_invert_colors: bool,
     pub(crate) cutouts: Vec<ClipCutout>,
 }
 
@@ -593,6 +603,7 @@ impl AppliedState {
             continuous: draw.continuous,
             alpha: f64::from(draw.opacity.clamp(0.0, 1.0)),
             hit_enabled: !draw.inert,
+            ignores_invert_colors: draw.ignores_invert_colors,
             cutouts,
         }
     }

@@ -57,6 +57,14 @@ impl<S: 'static> Runtime<S> {
         pub fn in_window_popup_menus() -> bool;
         pub fn system_increased_contrast() -> bool;
         pub fn system_reduced_transparency() -> bool;
+        /// Host Bold Text accessibility preference ([`Cx::bold_text`]; `false` by default).
+        pub fn bold_text() -> bool;
+        /// Host Button Shapes accessibility preference ([`Cx::button_shapes`]; `false` by default).
+        pub fn button_shapes() -> bool;
+        /// Host Differentiate Without Color accessibility preference ([`Cx::differentiate_without_color`]; `false` by default).
+        pub fn differentiate_without_color() -> bool;
+        /// Host Invert Colors / Smart Invert preference ([`Cx::invert_colors`]; `false` by default).
+        pub fn invert_colors() -> bool;
         /// The host reduced-motion preference set via [`Self::set_system_reduced_motion`] (`false` by
         /// default). Contrast with [`Self::reduced_motion`], which returns the effective committed
         /// value after any per-commit [`Cx::reduced_motion`](crate::Cx::reduced_motion) override.
@@ -381,6 +389,14 @@ impl<S: 'static> Runtime<S> {
         pub fn set_system_contrast(contrast: Option<crate::SystemContrast>);
         pub fn set_system_increased_contrast(on: bool);
         pub fn set_system_reduced_transparency(reduced: bool);
+        /// Sets what [`Cx::bold_text`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_bold_text(enabled: bool);
+        /// Sets what [`Cx::button_shapes`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_button_shapes(enabled: bool);
+        /// Sets what [`Cx::differentiate_without_color`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_differentiate_without_color(enabled: bool);
+        /// Sets what [`Cx::invert_colors`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_invert_colors(enabled: bool);
         /// Sets the host reduced-motion preference, marking the view dirty when it changes.
         ///
         /// [`Self::system_reduced_motion`] updates immediately; [`Self::reduced_motion`] and the

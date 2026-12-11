@@ -588,6 +588,7 @@ impl RuntimeCore {
                 self.paint.node_image = held.map_or(paint_keep::NodeImage::Unkeepable, paint_keep::NodeImage::Held);
                 let image_filter = n.vis.image_filter;
                 let pixels_tint = n.vis.pixels_tint;
+                let ignores_invert = n.ignores_invert_colors();
                 if let Some(at) = next {
                     self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
                 }
@@ -603,7 +604,12 @@ impl RuntimeCore {
                         flags |= crate::render::shader_consts::IMAGE_FLAG_TINT;
                         premul(tint, o, srgb)
                     }
-                    None => [0.0, 0.0, 0.0, o],
+                    None => {
+                        if self.host.system_invert_colors && ignores_invert {
+                            flags |= crate::render::shader_consts::IMAGE_FLAG_INVERT;
+                        }
+                        [0.0, 0.0, 0.0, o]
+                    }
                 };
                 self.instances.push(Instance {
                     rect,

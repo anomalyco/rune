@@ -669,7 +669,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
             }
         } else {
-            // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020.
+            // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020, 64=invert.
             let flags = u32(max(i.params.z, 0.0) + 0.5);
             let premultiplied = (flags & 1u) != 0u;
             let tinted = (flags & 2u) != 0u;
@@ -677,6 +677,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let display_p3 = (flags & 8u) != 0u;
             let linear = (flags & 16u) != 0u;
             let bt2020 = (flags & 32u) != 0u;
+            let invert = (flags & 64u) != 0u;
             let gamut = select(select(0u, 1u, display_p3), 2u, bt2020);
             let srgb_blend = g.flags.x > 0.5;
             let hw_bilinear = tinted || (premultiplied && !srgb_blend);
@@ -730,6 +731,20 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             }
             if (gamut != 0u && !tinted && !srgb_blend) {
                 c = vec4<f32>(select(p3_to_srgb_linear(c.rgb), bt2020_to_srgb_linear(c.rgb), gamut == 2u), c.a);
+            }
+            if (invert && !tinted) {
+                if (srgb_blend) {
+                    c = vec4<f32>(max(vec3<f32>(c.a) - c.rgb, vec3<f32>(0.0)), c.a);
+                } else if (c.a > 0.0) {
+                    let straight = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0));
+                    let inv_srgb = vec3<f32>(1.0) - srgb_encode(straight);
+                    let inv_lin = select(
+                        pow((inv_srgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+                        inv_srgb / 12.92,
+                        inv_srgb <= vec3<f32>(0.04045),
+                    );
+                    c = vec4<f32>(inv_lin * c.a, c.a);
+                }
             }
             let cov = clamp(0.5 - d, 0.0, 1.0);
             if (tinted) {
