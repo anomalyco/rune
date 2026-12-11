@@ -21,8 +21,8 @@ use super::super::display_link::WakeSlot;
 use super::{
     dispatch_a11y_activate, dispatch_a11y_custom_action, dispatch_a11y_decrement,
     dispatch_a11y_element_focused, dispatch_a11y_element_lost_focus, dispatch_a11y_escape,
-    dispatch_a11y_increment, dispatch_a11y_magic_tap, dispatch_a11y_scroll, new_mutable_array,
-    uikit_traits,
+    dispatch_a11y_increment, dispatch_a11y_magic_tap, dispatch_a11y_scroll,
+    mark_magic_tap_declined_by_element, new_mutable_array, uikit_traits,
 };
 
 macro_rules! set_opt_str {
@@ -301,7 +301,8 @@ extern "C" fn elem_perform_escape(this: *mut AnyObject, _cmd: Sel) -> Bool {
 }
 
 extern "C" fn elem_perform_magic_tap(this: *mut AnyObject, _cmd: Sel) -> Bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut declined_view: Option<Retained<AnyObject>> = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if this.is_null() {
             return Bool::NO;
         }
@@ -319,11 +320,31 @@ extern "C" fn elem_perform_magic_tap(this: *mut AnyObject, _cmd: Sel) -> Bool {
         let Some(view) = view else {
             return Bool::NO;
         };
+        let view = declined_view.insert(view);
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-        let ok = unsafe { dispatch_a11y_magic_tap(&view, Some(node_id)) };
+        let ok = unsafe { dispatch_a11y_magic_tap(view, Some(node_id)) };
+        declined_view = None;
         if ok { Bool::YES } else { Bool::NO }
-    }))
-    .unwrap_or(Bool::NO)
+    }));
+    match result {
+        Ok(handled) => handled,
+        Err(_panic) => {
+            if let Some(view) = declined_view {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread;
+                    // route a caught element panic through the same decline deduplication path
+                    // as a normal `false` return so UIKit's responder-chain fallback to
+                    // `RuneView` does not re-invoke the handler.
+                    unsafe { mark_magic_tap_declined_by_element(&view) };
+                }))
+                .is_err()
+                {
+                    eprintln!("rune: failed to mark declined iOS magic tap after element panic");
+                }
+            }
+            Bool::NO
+        }
+    }
 }
 
 extern "C" fn elem_did_become_focused(this: *mut AnyObject, _cmd: Sel) {

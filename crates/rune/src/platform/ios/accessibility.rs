@@ -601,32 +601,15 @@ unsafe fn dispatch_a11y_escape(view: &Retained<AnyObject>) -> bool {
     had_modal || sent
 }
 
-unsafe fn dispatch_a11y_magic_tap(
-    view: &Retained<AnyObject>,
-    target: Option<NodeId>,
-) -> bool {
+unsafe fn mark_magic_tap_declined_by_element(view: &Retained<AnyObject>) {
     let view_ptr = Retained::as_ptr(view).cast_mut();
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let (handled, clear_slot) = unsafe {
+    let clear_slot = unsafe {
         with_inner_mut(view_ptr, |_, slot, inner| {
-            if target.is_none()
-                && std::mem::take(&mut inner.a11y.magic_tap_declined_by_element)
-            {
-                return (false, None);
-            }
-            let effective_target = target.or(inner.a11y.voiceover_focus);
-            let handled = inner.app.perform_magic_tap(effective_target);
-            let clear_slot = if target.is_some() && !handled {
-                inner.a11y.magic_tap_declined_by_element = true;
-                Some(Arc::clone(slot))
-            } else {
-                inner.a11y.magic_tap_declined_by_element = false;
-                None
-            };
-            (handled, clear_slot)
+            inner.a11y.magic_tap_declined_by_element = true;
+            Arc::clone(slot)
         })
-    }
-    .unwrap_or((false, None));
+    };
     if let Some(slot) = clear_slot {
         main_queue::on_main(move || {
             if let Some(live) = slot.upgrade() {
@@ -639,6 +622,31 @@ unsafe fn dispatch_a11y_magic_tap(
                 };
             }
         });
+    }
+}
+
+unsafe fn dispatch_a11y_magic_tap(
+    view: &Retained<AnyObject>,
+    target: Option<NodeId>,
+) -> bool {
+    let view_ptr = Retained::as_ptr(view).cast_mut();
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let handled = unsafe {
+        with_inner_mut(view_ptr, |_, _, inner| {
+            if target.is_none()
+                && std::mem::take(&mut inner.a11y.magic_tap_declined_by_element)
+            {
+                return false;
+            }
+            inner.a11y.magic_tap_declined_by_element = false;
+            let effective_target = target.or(inner.a11y.voiceover_focus);
+            inner.app.perform_magic_tap(effective_target)
+        })
+    }
+    .unwrap_or(false);
+    if target.is_some() && !handled {
+        // SAFETY: `ViewCell` borrow has ended; `view` is a strongly retained live `RuneView`.
+        unsafe { mark_magic_tap_declined_by_element(view) };
     }
     if handled {
         // SAFETY: `ViewCell` borrow has ended; wake `RuneView` to commit the Magic Tap turn.
