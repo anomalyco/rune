@@ -416,6 +416,7 @@ pub(crate) mod win32_state {
 
     impl ComplexLang {
         pub(crate) const COUNT: usize = 5;
+        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         pub(crate) const ALL: [Self; Self::COUNT] = [
             Self::Th,
             Self::Lo,
