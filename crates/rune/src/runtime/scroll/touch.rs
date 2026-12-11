@@ -324,7 +324,9 @@ impl RuntimeCore {
                     st.moved();
                     if moved {
                         st.note_source(crate::ScrollSource::Direct);
-                        if track_hand { st.hand_moved(now); }
+                    }
+                    if moved && track_hand {
+                        self.note_hand_scroll_step(id, now);
                     }
                     if !horizontal { self.cancel_glide_reveal_for(id); }
                     self.scroll_cancels_press(id);
@@ -372,7 +374,7 @@ impl RuntimeCore {
                 TouchEffect::Coast { id, horizontal, overflow, dt } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
-                    let moving = {
+                    let (moving, hand_stepped) = {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                         if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
                         let mut v = if horizontal { st.x.coast() } else { st.coast() };
@@ -398,9 +400,11 @@ impl RuntimeCore {
                         let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max;
                         let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0 || before != edge, source });
                         if horizontal { st.x.set_coast(v); } else if v != 0.0 { st.mode = st.mode.to_momentum(v); } else { st.halt(); }
-                        if moved && track_hand { st.hand_moved(now); }
-                        moving
+                        (moving, moved && track_hand && dt > 0.0)
                     };
+                    if hand_stepped {
+                        self.note_hand_scroll_frame(id, now);
+                    }
                     self.step_touch(TouchEvent::Settled { moving });
                     active = Some(moving);
                 }

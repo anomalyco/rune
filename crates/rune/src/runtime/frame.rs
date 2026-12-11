@@ -678,6 +678,7 @@ impl RuntimeCore {
             let now = self.clock;
             self.host.haptics.push_at(end_of_frame.haptics, now);
         }
+        self.pointer.hover_hold_frame_ends();
         self.animating
     }
 

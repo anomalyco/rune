@@ -197,9 +197,11 @@ impl RuntimeCore {
         let moved = st.offset != before;
         if moved {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
-            if track_hand { st.hand_moved(now); }
         }
         st.land(stick);
+        if moved && track_hand {
+            self.note_hand_scroll_step(id, now);
+        }
         self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         log_event!(self, "wheel {dy:.1}");
         let new_offset = self
@@ -341,11 +343,13 @@ impl RuntimeCore {
         if moved {
             st.mode = st.mode.to_wheel(curve);
             st.moved();
-            if track_hand { st.hand_moved(now); }
         } else if easing {
             // Sent back to where it is (a flick back before the next frame): it stays put, as
             // Chromium's does, rather than finishing the ease the notch before started.
             st.land(stick);
+        }
+        if moved && track_hand {
+            self.note_hand_scroll_step(id, now);
         }
         self.wheel_input_begins();
         if moved {
@@ -376,7 +380,7 @@ impl RuntimeCore {
         }
         if velocity != 0.0 && self.tracks_hand_scroll_hover() {
             let now = self.now_clock();
-            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.hand_moved(now); }
+            self.note_hand_scroll_step(id, now);
         }
         log_event!(self, "fling {velocity:.0}");
         if velocity != 0.0 { self.scroll_cancels_press(id); }

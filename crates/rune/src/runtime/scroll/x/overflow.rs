@@ -4,6 +4,7 @@ use super::*;
 
 impl requests::ScrollTables {
     /// Steps viewport `id`'s horizontal limit and momentum once `overflow` is known.
+    /// Returns `(moving, hand_stepped)`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::scroll) fn step_x_state(
         &mut self,
@@ -15,9 +16,9 @@ impl requests::ScrollTables {
         land_wheel: bool,
         now: f64,
         track_hand: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let Some(st) = self.scrolls.get_mut(&id) else {
-            return false;
+            return (false, false);
         };
         st.x.max = overflow.max(0.0);
         let (was_wheel, before) = (matches!(st.x.motion, XMotion::Wheel(_)), st.x.offset);
@@ -46,10 +47,9 @@ impl requests::ScrollTables {
             st.x.offset = clamped;
             st.note_source(crate::ScrollSource::Programmatic);
         }
-        if hand && dt > 0.0 && ((st.x.offset - before).abs() > 1e-6 || (was_wheel && moving)) {
-            st.hand_moved(now);
-        }
-        moving
+        let hand_stepped =
+            hand && dt > 0.0 && ((st.x.offset - before).abs() > 1e-6 || (was_wheel && moving));
+        (moving, hand_stepped)
     }
 }
 
@@ -135,9 +135,13 @@ impl RuntimeCore {
         let scale = f64::from(self.env.scale * self.zoom());
         let land_wheel = !self.wheel_glides();
         let track_hand = self.tracks_hand_scroll_hover();
-        self.scroll.step_x_state(
+        let (moving, hand_stepped) = self.scroll.step_x_state(
             id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand,
-        )
+        );
+        if hand_stepped {
+            self.note_hand_scroll_frame(id, self.clock);
+        }
+        moving
     }
 
     /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
