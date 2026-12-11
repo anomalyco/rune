@@ -261,6 +261,7 @@ pub use overlays::select::Select;
 pub use overlays::select::SelectAppearance;
 pub use overlays::select::SelectEvent;
 pub use overlays::select::SelectOption;
+pub use overlays::select::SelectOptionState;
 pub use overlays::select::SelectPhase;
 pub use overlays::select::SelectState;
 pub use overlays::sheet::Sheet;

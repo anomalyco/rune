@@ -13,7 +13,7 @@
 use rune::{El, Icon, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_motion::{Effect, Spring, SpringPair, tokens};
 
-pub use rune_headless::{SelectEvent, SelectOption, SelectPhase, SelectState};
+pub use rune_headless::{SelectEvent, SelectOption, SelectOptionState, SelectPhase, SelectState};
 #[cfg(test)]
 use rune_headless::step_select_option as step_option;
 
@@ -100,6 +100,8 @@ pub enum SelectAppearance {
     Field,
 }
 
+type OptionLeadingFn = Box<dyn Fn(SelectOptionState<'_>) -> Option<El>>;
+
 /// `Select::new("fruit", &FRUITS).current(s.fruit.as_deref()).open(..).on_choose(|s, v, _| ..)`.
 ///
 /// Use [`Select::options`] with [`SelectOption`] when labels can repeat or values have stable IDs.
@@ -111,6 +113,7 @@ pub struct Select {
     icon: Option<&'static Icon>,
     leading: Option<El>,
     trailing: Option<El>,
+    option_leading: Option<OptionLeadingFn>,
     invalid: bool,
     state: State,
     appearance: SelectAppearance,
@@ -128,7 +131,7 @@ impl Select {
                 .match_current_by_id(keyed_options)
                 .emit_active_descendant(false),
             width: 280.0, fill: false, menu_width: MenuWidth::default(),
-            icon: None, leading: None, trailing: None, invalid: false,
+            icon: None, leading: None, trailing: None, option_leading: None, invalid: false,
             state: State::Rest, appearance: SelectAppearance::Inline,
             size: None, surface: PopupSurface::default(),
         }
@@ -324,6 +327,40 @@ impl Select {
         [call_s(S)] on_choose(f: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static) => headless;
     }
 
+    /// Lazy per-option leading visual (such as a colour swatch, status dot, or icon) rendered
+    /// before each option's label inside the open listbox, vertically centred and hidden from
+    /// assistive technology so the option's accessible name remains its plain label.
+    ///
+    /// Invoked only while the listbox is open and enabled; returning `None` omits the leading slot
+    /// for that option without adding extra spacing. Calling this method again replaces any
+    /// previous callback.
+    ///
+    /// ```
+    /// # use rune::el;
+    /// # use rune_kit_core::{Kit, Select, SelectOption};
+    /// # let kit = Kit::neutral(true);
+    /// # let accent = kit.c.bg_accent;
+    /// # let mut layer = Vec::new();
+    /// let themes = [
+    ///     SelectOption::new("system", "System"),
+    ///     SelectOption::new("ocean", "Ocean"),
+    /// ];
+    /// let _trigger = Select::options("theme", &themes)
+    ///     .current(Some("ocean"))
+    ///     .open(true)
+    ///     .option_leading(move |opt| {
+    ///         (opt.id == "ocean").then(|| el().size(10.0, 10.0).radius(5.0).fill(accent))
+    ///     })
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn option_leading(
+        mut self,
+        render: impl Fn(SelectOptionState<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        self.option_leading = Some(Box::new(render));
+        self
+    }
+
     /// The field alone, for an app that opens its own menu or picker on press (`on_toggle`):
     /// `open` still turns the chevron and highlights the field, but no listbox is built.
     pub fn trigger(mut self, k: &Kit) -> El {
@@ -354,6 +391,7 @@ impl Select {
         let ind_side = k.text_size(16.0);
         let check_side = k.text_size(14.0);
         let overlay_motion = k.motion.overlay;
+        let option_leading = self.option_leading;
 
         // About six and three-quarter rows tall at most, so a longer list shows its next row's
         // label fading under the edge and reads as one that scrolls (hex#840); consecutive
@@ -395,7 +433,11 @@ impl Select {
                     .gap(8.0)
                     .center_y()
                     .radius(row_m.radius)
-                    .mt(if after_item { 2.0 } else { 0.0 })
+                    .mt(if after_item { 2.0 } else { 0.0 });
+                if let Some(leading) = option_leading.as_ref().and_then(|render| render(opt)) {
+                    item = item.child(row().key("leading").center_y().a11y_hidden().child(leading));
+                }
+                item = item
                     // Keep the label's intrinsic width (no `grow(1.0)`, whose zero flex-basis
                     // would leave the listbox at its 160 pt minimum) while still shrinking and
                     // truncating when capped; the spacer keeps the check at the trailing edge.
@@ -557,3 +599,7 @@ mod state_tests;
 #[cfg(test)]
 #[path = "select_size_tests.rs"]
 mod size_tests;
+
+#[cfg(test)]
+#[path = "select_option_leading_tests.rs"]
+mod option_leading_tests;
