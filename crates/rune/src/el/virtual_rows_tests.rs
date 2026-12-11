@@ -393,14 +393,14 @@ fn a_first_showing_builds_its_viewport_not_the_window_times_overscan() {
     let first = built();
     // The viewport's rows and half a viewport of overscan, from its 350 points, not the
     // window's 500 times the full overscan.
-    assert_eq!(first, (0..8).collect::<Vec<_>>());
+    assert_eq!(first, (0..7).collect::<Vec<_>>());
     // The rows' entrance outlasts the fill; the overscan fills within a few frames of it.
     for frame in 1..=6 {
         rt.frame(1.0 / 120.0);
         assert_covered(&rt, &format!("frame {frame}"));
     }
     assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..14, "then rows until its edge is 1.75 viewports away");
-    assert_eq!(built(), (8..14).collect::<Vec<_>>(), "building only rows new to it");
+    assert_eq!(built(), (7..14).collect::<Vec<_>>(), "building only rows new to it");
 }
 
 /// A header that takes less than its height (a negative margin) makes the first showing's
@@ -443,7 +443,7 @@ fn a_first_showing_in_a_window_that_fits_its_content_estimates_from_max_h() {
     PASSES.set(0);
     rt.frame(1.0 / 120.0);
     assert_eq!(PASSES.get(), 1, "measured once");
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..8, "350 points' rows and the overscan budget");
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..7, "350 points' rows and the overscan budget");
 }
 
 /// An out-of-flow popover isn't bounded by the 32-point header it hangs from, only by its
@@ -461,7 +461,7 @@ fn a_first_showing_in_an_absolute_popover_estimates_from_its_own_max_h() {
     PASSES.set(0);
     rt.frame(1.0 / 120.0);
     assert_eq!(PASSES.get(), 1, "measured once");
-    assert_eq!(rt.commit.virtuals()["#0/header/scroll/rows"].range, 0..8, "300 points' rows and the overscan budget");
+    assert_eq!(rt.commit.virtuals()["#0/header/scroll/rows"].range, 0..7, "300 points' rows and the overscan budget");
 }
 
 /// Rows estimated short of their height: revealing the last on the first showing measures

@@ -75,6 +75,7 @@ impl Measurement<'_> {
         Some(Measured {
             kind: CommitKind::Relayout,
             layout,
+            owns_layout: true,
             nodes,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,

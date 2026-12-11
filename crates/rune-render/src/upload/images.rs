@@ -209,6 +209,8 @@ impl Renderer {
         self.reset_compact_glyphs_to_inactive();
         self.image_batches.clear();
         self.effects.clear();
+        self.uploads.batched = false;
+        self.uploads.first_layer = None;
         let shrunk = self.shrink_instance_buffer_if_oversized(0);
         let had_slots = !self.images.is_empty()
             || !self.uploads.block_images.textures.is_empty()

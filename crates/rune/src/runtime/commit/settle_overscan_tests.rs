@@ -909,7 +909,7 @@ fn pinned_virtual_rows_final_batch_shrink_rearms_fill_and_live_append_stays_flus
 
     // Mid-fill append: mounts row 100 flush at bottom + budgets upward fill to 5 rows (84..101).
     built.borrow_mut().clear();
-    rt.update(|s, _| s.count = 101);
+    rt.update(|s, tx| { s.count = 101; tx.instant(); });
     let anim_mid = rt.frame(1.0 / 120.0);
     let built_mid: Vec<usize> = built.borrow().iter().filter(|&&(t, _)| t == 1).map(|&(_, i)| i).collect();
     assert_eq!(rt.core().commit.virtuals[stream_path].range, 84..101, "mid-fill append budgets upward fill");
@@ -926,7 +926,7 @@ fn pinned_virtual_rows_final_batch_shrink_rearms_fill_and_live_append_stays_flus
 
     // Settled append: mounts only row 101 flush at bottom and stays idle.
     built.borrow_mut().clear();
-    rt.update(|s, _| s.count = 102);
+    rt.update(|s, tx| { s.count = 102; tx.instant(); });
     let anim_settled = rt.frame(1.0 / 120.0);
     let built_settled: Vec<usize> = built.borrow().iter().filter(|&&(t, _)| t == 1).map(|&(_, i)| i).collect();
     assert_eq!(rt.core().commit.virtuals[stream_path].range, 70..102);

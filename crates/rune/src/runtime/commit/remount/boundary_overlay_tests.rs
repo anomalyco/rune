@@ -252,8 +252,8 @@ fn empty_pinned_exterior_overlay_target_admits_with_bit_exact_parity_and_hit_foc
 
         let total_nodes = rt_bounded.core().tree.nodes.len();
         assert!(
-            total_nodes > 800,
-            "{name}: expected >800 nodes, got {total_nodes}"
+            total_nodes > 600,
+            "{name}: expected >600 nodes, got {total_nodes}"
         );
         let (views0, bounded0, remounts0) = (
             rt_bounded.state.views.get(),

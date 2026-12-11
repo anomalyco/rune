@@ -384,7 +384,9 @@ impl Measurement<'_> {
         reused.clear();
         self.memo.pending_scratch = pending;
         self.memo.reused_scratch = reused;
-        *self.layout = taffy;
+        if self.committing {
+            *self.layout = taffy;
+        }
     }
 
     /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
@@ -472,6 +474,7 @@ impl Measurement<'_> {
         Measured {
             kind: relayout::CommitKind::Rebuild,
             layout,
+            owns_layout: self.committing,
             nodes,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
@@ -591,7 +594,11 @@ impl Measurement<'_> {
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
 
-            let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+            let mut taffy = if self.committing {
+                std::mem::replace(self.layout, LayoutEngine::with_capacity(0))
+            } else {
+                LayoutEngine::with_capacity(self.nodes.len().max(32))
+            };
             taffy.begin_commit();
             let mut nodes = std::mem::take(self.spare_nodes);
             nodes.clear();
@@ -683,6 +690,8 @@ pub(in crate::runtime) struct Window {
 pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) kind: relayout::CommitKind,
     pub(in crate::runtime) layout: LayoutEngine,
+    /// Whether `layout` was moved out of `CommitState::layout` and must be restored on discard.
+    pub(in crate::runtime) owns_layout: bool,
     pub(in crate::runtime) nodes: Vec<Node>,
     pub(in crate::runtime) reduced_motion: bool,
     pub(in crate::runtime) time_scale: f32,

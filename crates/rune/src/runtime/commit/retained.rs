@@ -522,6 +522,7 @@ impl Measurement<'_> {
         SpliceOutcome::Measured(Measured {
             kind: relayout::CommitKind::Retained,
             layout,
+            owns_layout: true,
             nodes,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,

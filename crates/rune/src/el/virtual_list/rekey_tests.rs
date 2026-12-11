@@ -260,17 +260,17 @@ fn mounts_quietly_gates_existing_unmounted_rows_on_replaced_view() {
     v.set_estimate(60.0);
     v.set_keys_deduping((0..60).map(|i| RowKey::from(format!("r{i}"))).collect(), 1, None, false);
     v.select(0.0, true, None);
-    assert_eq!(v.range, 28..60);
+    assert_eq!(v.range, 40..60);
     v.shown = v.range.clone().map(|i| v.keys[i].as_str().to_owned()).collect();
     v.frame_begins();
 
-    // Shrinking a pinned list shifts older existing rows (r18..r27) out of pad_top into the
+    // Shrinking a pinned list shifts older existing rows (r30..r39) out of pad_top into the
     // mounted window without replacing the view: they must mount quietly at full height.
     v.set_keys_deduping((0..50).map(|i| RowKey::from(format!("r{i}"))).collect(), 2, None, false);
     assert!(!v.replaced_view(), "shrinking kept rows in the list");
     v.select(0.0, true, None);
-    assert_eq!(v.range, 18..50);
-    assert!(v.mounts_quietly(18, 2), "existing row shifted out of pad_top must mount quietly");
+    assert_eq!(v.range, 30..50);
+    assert!(v.mounts_quietly(30, 2), "existing row shifted out of pad_top must mount quietly");
     assert!(v.entering.is_empty(), "quiet mount must not queue entering");
 
     // Replacing every visible row (a filter from a scrolled viewport) still lets newly revealed

@@ -4,7 +4,7 @@
 
 use super::virtual_pose_tests::{
     ACCENT, BAND_A, BAND_B, CodeBandsState, SCROLLER_BG, SCROLLER_BORDER, WIN_BG, band_height,
-    code_bands_view, scroll_y_of,
+    code_bands_view, scroll_y_of, settle_initial,
 };
 use crate::present::PosePlan;
 use crate::render::pose::StagedPoseOp;
@@ -144,6 +144,7 @@ fn render_plain_reference_at(
     scale: f32,
     band_count: usize,
     target_offset_y: f64,
+    outline_support: crate::text::outline::Support,
 ) -> Vec<u8> {
     let (vp_w, vp_h) = (260.0f32, 220.0f32);
     let (px_w, px_h) = ((vp_w * scale).round() as u32, (vp_h * scale).round() as u32);
@@ -153,7 +154,8 @@ fn render_plain_reference_at(
         (vp_w, vp_h),
         Env::new(true, scale),
     );
-    let _ = ref_rt.frame(0.0);
+    ref_rt.core_mut().text.atlas.outlines.set_support(outline_support);
+    settle_initial(&mut ref_rt);
     if target_offset_y > 0.0 {
         let mut cur = 0.0f64;
         while (target_offset_y - cur).abs() > 1e-4 {
@@ -210,14 +212,16 @@ fn virtual_rows_pose_scroll_multi_band_refills_reversal_and_deep_scene_origin_ma
             Env::new(true, scale),
         );
         rt.set_paint_keep_strict(true);
-        let _ = rt.frame(0.0);
-
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.core_mut().text.atlas, &[], (px_w, px_h));
+        let outline_support = rt.core().text.atlas.outlines.support();
+        settle_initial(&mut rt);
+
         let target = Offscreen::new(&gpu.device, px_w, px_h);
         let _ = stage_arm_and_draw(&gpu, &mut renderer, &target, &mut rt);
         let arm0_px = target.read(&gpu.device);
         assert_eq!(
-            diff_rgba(&arm0_px, &render_plain_reference_at(&gpu, scale, 300, 0.0)),
+            diff_rgba(&arm0_px, &render_plain_reference_at(&gpu, scale, 300, 0.0, outline_support)),
             (0, 0),
             "scale={scale}: initial armed virtual_rows frame must match plain full render"
         );
@@ -288,7 +292,7 @@ fn virtual_rows_pose_scroll_multi_band_refills_reversal_and_deep_scene_origin_ma
             };
 
             let live_y = scroll_y_of(&rt, "code-scroller");
-            let ref_px = render_plain_reference_at(&gpu, scale, 300, live_y);
+            let ref_px = render_plain_reference_at(&gpu, scale, 300, live_y, outline_support);
             let (diff_px, max_ch) = diff_rgba(&px, &ref_px);
             assert_eq!(
                 diff_px, 0,
@@ -367,9 +371,14 @@ fn virtual_rows_pose_scroll_multi_band_refills_reversal_and_deep_scene_origin_ma
     plain_deep.wheel_event(
         WheelEvent::new(0.0, -(delta_from_settled as f32))
             .at(100.0, 100.0)
+            .phase(GesturePhase::Ended)
             .precise(true),
     );
-    let _ = plain_deep.frame(1.0 / 120.0);
+    for _ in 0..8 {
+        if !plain_deep.frame(1.0 / 120.0) {
+            break;
+        }
+    }
     let mut ref_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let ref_target = Offscreen::new(&gpu.device, 260, 220);
     ref_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &ref_target, &mut plain_deep);

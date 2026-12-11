@@ -65,6 +65,15 @@ pub(super) fn scroll_y_of<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     rt.core().scroll.scrolls[&id].offset
 }
 
+pub(super) fn settle_initial<S: 'static>(rt: &mut Runtime<S>) {
+    let _ = rt.frame(0.0);
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+}
+
 fn arm_bridge_direct<S: 'static>(rt: &mut Runtime<S>, target_px: [u32; 2]) {
     let bridge = rt
         .core_mut()
@@ -164,7 +173,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
         Env::new(true, 1.0),
     );
     rt.set_paint_keep_strict(true);
-    let _ = rt.frame(0.0);
+    settle_initial(&mut rt);
 
     let c0 = rt
         .present_layer_content(RetainedLayerId(1))
@@ -197,7 +206,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
     let mut expected_y = 0.0f64;
     for step in 0..3 {
         rt.wheel_event(
-            WheelEvent::new(0.0, -10.0)
+            WheelEvent::new(0.0, -7.0)
                 .at(100.0, 100.0)
                 .phase(if step == 0 {
                     GesturePhase::Began
@@ -206,7 +215,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
                 })
                 .precise(true),
         );
-        expected_y += 10.0;
+        expected_y += 7.0;
         assert!((scroll_y_of(&rt, "code-scroller") - expected_y).abs() < 1e-5);
         assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
         let plan = rt
@@ -308,7 +317,7 @@ fn large_jump_defers_rearm_across_multi_frame_budgeted_fill_until_settled() {
         (260.0, 220.0),
         Env::new(true, 1.0),
     );
-    let _ = rt.frame(0.0);
+    settle_initial(&mut rt);
     arm_bridge_direct(&mut rt, [260, 220]);
 
     rt.wheel_event(
@@ -431,7 +440,7 @@ fn visible_rows_observer_admits_intra_band_pose_and_falls_back_on_band_crossing(
         (240.0, 190.0),
         Env::new(true, 1.0),
     );
-    let _ = rt.frame(0.0);
+    settle_initial(&mut rt);
     assert_eq!(rt.state.visible_reports.last(), Some(&(0..2)));
     let reports0 = rt.state.visible_reports.len();
 
@@ -519,7 +528,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_multi.frame(0.0);
+    settle_initial(&mut rt_multi);
     assert_blocks_arm(&rt_multi, RetainedLayerId(10), "multiple sibling lists");
 
     // 2. Nested `virtual_rows` list inside an outer `virtual_rows` row.
@@ -565,7 +574,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_nested.frame(0.0);
+    settle_initial(&mut rt_nested);
     assert_blocks_arm(&rt_nested, RetainedLayerId(11), "nested virtual_rows");
 
     // 3. Two-axis `scroll_xy()` viewport + `virtual_grid` + horizontal `virtual_cols`.
@@ -596,7 +605,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_2d.frame(0.0);
+    settle_initial(&mut rt_2d);
     assert_blocks_arm(&rt_2d, RetainedLayerId(12), "2D scroll_xy viewport");
 
     let mut rt_grid = Runtime::new(
@@ -622,7 +631,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_grid.frame(0.0);
+    settle_initial(&mut rt_grid);
     assert_blocks_arm(&rt_grid, RetainedLayerId(13), "2D virtual_grid");
 
     let mut rt_horiz = Runtime::new(
@@ -648,7 +657,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_horiz.frame(0.0);
+    settle_initial(&mut rt_horiz);
     assert_blocks_arm(&rt_horiz, RetainedLayerId(14), "horizontal virtual_cols");
 
     // 4. Eager `.virtualize(...)` (non-indexed) & pinned-tail (`stick_bottom: true`).
@@ -677,7 +686,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_eager.frame(0.0);
+    settle_initial(&mut rt_eager);
     assert_blocks_arm(&rt_eager, RetainedLayerId(15), "eager virtualize");
 
     let mut rt_pinned = Runtime::new(
@@ -750,7 +759,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_rebased.frame(0.0);
+    settle_initial(&mut rt_rebased);
     assert_blocks_arm(
         &rt_rebased,
         RetainedLayerId(17),
@@ -765,8 +774,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         FocusListState {
             edit: TextEdit::new("edit row"),
         },
-        |s: &FocusListState, _: &mut Cx<FocusListState>| {
-            let edit = s.edit.clone();
+        |_: &FocusListState, _: &mut Cx<FocusListState>| {
             let list = col()
                 .key("flist")
                 .w_full()
@@ -775,11 +783,12 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
                     40,
                     32.0,
                     |_: &FocusListState, i| format!("f{i}").into(),
-                    move |_: &FocusListState, i| {
+                    |s: &FocusListState, i| {
                         if i == 1 {
-                            text_input(&edit, TextStyle::new(13.0, 400.0))
+                            text_input(&s.edit, TextStyle::new(13.0, 400.0))
                                 .key("row-inp")
                                 .size(170.0, 32.0)
+                                .on_edit(|s: &mut FocusListState| &mut s.edit)
                         } else {
                             el().size(180.0, 32.0).fill(BAND_A)
                         }
@@ -800,11 +809,15 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_focus.frame(0.0);
+    settle_initial(&mut rt_focus);
     rt_focus.pointer_move(40.0, 50.0);
     rt_focus.pointer_down(40.0, 50.0);
     rt_focus.pointer_up(40.0, 50.0);
     let _ = rt_focus.frame(0.0);
+    assert!(
+        rt_focus.core().kbd.focus.path().is_some(),
+        "clicking row-inp must focus the text input inside the virtual row"
+    );
     let c_focus = rt_focus.present_layer_content(RetainedLayerId(18)).unwrap();
     assert!(
         c_focus.virtual_window.is_none() && c_focus.painted_coverage.has_pose_blocking_descendants,
@@ -817,7 +830,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 220.0),
         Env::new(true, 1.0),
     );
-    let _ = rt_mut.frame(0.0);
+    settle_initial(&mut rt_mut);
     arm_bridge_direct(&mut rt_mut, [260, 220]);
     rt_mut.wheel_event(WheelEvent::new(0.0, -10.0).at(100.0, 100.0).precise(true));
     assert_eq!(rt_mut.core().can_pose_only_frame(), Ok(()));
