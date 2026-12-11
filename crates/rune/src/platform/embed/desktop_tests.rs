@@ -476,3 +476,135 @@ fn detached_embed_lifecycle_is_idempotent_and_skips_acquire() {
     assert!(!second.drew);
     assert_eq!(host.acquires, 1);
 }
+#[test]
+fn from_window_handle_app_rejects_mismatched_handles_without_running_init() {
+    let init_ran = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&init_ran);
+    let spec = AppSpec::new("bad-desktop-embed", (200.0, 120.0), || (), |_: &(), _| el());
+    let app = crate::App::new_with(spec, move || {
+        flag.store(true, Ordering::SeqCst);
+    })
+    .recover_panics(true);
+
+    let bad_display = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
+    let bad_window = RawWindowHandle::AppKit(AppKitWindowHandle::new(dummy_ptr(0x1000)));
+    // SAFETY: mismatched non-desktop handles are rejected before `wgpu` surface creation.
+    let res = unsafe {
+        LayerHost::from_window_handle_app_with_options(
+            bad_display,
+            bad_window,
+            app,
+            (200.0, 120.0),
+            1.0,
+            true,
+            Arc::new(|| {}),
+            super::LayerHostOptions::default().transparent(true),
+        )
+    };
+    assert!(matches!(res, Err(super::EmbedError::Surface(_))));
+    assert!(!init_ran.load(Ordering::SeqCst), "invalid window handles must fail before App::init");
+}
+
+#[test]
+fn embed_frame_path_survives_view_panic_and_delivers_report_with_context_and_location() {
+    use std::cell::Cell;
+
+    struct EmbedPanicState {
+        broken: bool,
+        panic_line: Cell<u32>,
+        reports: Vec<(crate::PanicPhase, String, Option<String>, Option<String>)>,
+    }
+
+    fn view(s: &EmbedPanicState, _: &mut Cx<EmbedPanicState>) -> El {
+        if s.broken {
+            s.panic_line.set(line!() + 1);
+            panic!("desktop embed view boom");
+        }
+        el().key("desktop-embed-ok").size(120.0, 80.0)
+    }
+
+    struct MockEmbedHost<S: 'static> {
+        clock: FrameClock,
+        health: EmbedSurfaceHealth,
+        rt: Runtime<S>,
+    }
+
+    impl<S: 'static> EmbedSurface for MockEmbedHost<S> {
+        type Drawable = ();
+        type Prepared = ();
+        fn suspended(&self) -> bool { false }
+        fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.health }
+        fn renderer_srgb_blend(&self) -> bool { true }
+        fn rt_srgb_blend(&self) -> bool { true }
+        fn reblend(&mut self) -> bool { true }
+        fn acquire(&mut self) -> Acquire<()> { Acquire::Ready(()) }
+        fn prepare(&mut self, _: ()) {}
+        fn compositor_animating(&self) -> bool { false }
+        fn render(&mut self, _: &mut (), _: f64, _: f64) -> bool { false }
+        fn submit_and_present(&mut self, _: ()) -> Instant { crate::time::now() }
+        fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore) {
+            (&mut self.clock, self.rt.core_mut())
+        }
+        fn with_driver<R>(&mut self, f: impl FnOnce(&mut FrameClock, &mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
+            let (rt, mut app) = self.rt.split_mut();
+            f(&mut self.clock, rt, &mut app)
+        }
+    }
+
+    let spec = AppSpec::new(
+        "desktop-embed-panic",
+        (120.0, 80.0),
+        || EmbedPanicState {
+            broken: true,
+            panic_line: Cell::new(0),
+            reports: Vec::new(),
+        },
+        view,
+    );
+    let mut rt = crate::App::new(spec)
+        .capture_panic_location(true)
+        .on_panic(|s: &mut EmbedPanicState, report, _tx| {
+            s.reports.push((
+                report.phase(),
+                report.message().to_owned(),
+                report.context().map(str::to_owned),
+                report.location().map(str::to_owned),
+            ));
+        })
+        .headless_runtime((120.0, 80.0), Env::default());
+    let now = crate::time::now();
+    rt.wall_start = Some(now);
+    rt.set_window_key(Some("embed-desktop"));
+
+    let mut host = MockEmbedHost {
+        clock: FrameClock::new(now),
+        health: EmbedSurfaceHealth::default(),
+        rt,
+    };
+
+    let first = run_embed_frame(&mut host);
+    assert!(first.drew, "embedded frame pass must survive view panic and present fallback");
+    assert_eq!(host.rt.state.reports.len(), 1);
+    let (phase, msg, ctx, loc) = &host.rt.state.reports[0];
+    assert_eq!(*phase, crate::PanicPhase::View);
+    assert_eq!(msg, "desktop embed view boom");
+    assert_eq!(ctx.as_deref(), Some("window=embed-desktop"));
+    let loc = loc.as_deref().expect("opt-in location must be present");
+    assert!(
+        loc.contains("desktop_tests.rs:") && loc.contains(&format!(":{}:", host.rt.state.panic_line.get())),
+        "unexpected desktop embed panic location {loc:?}"
+    );
+
+    // Recover and confirm healthy embed frame resumes.
+    host.rt.state.broken = false;
+    host.rt.recover_panic();
+    let second = run_embed_frame(&mut host);
+    assert!(second.drew);
+    assert!(host.rt.panic_report().is_none());
+
+    // Public pacing re-export is reachable from `rune::embed::pacing` on desktop too.
+    let mut pacer = crate::embed::pacing::Pacer::new();
+    assert_eq!(pacer.state(), crate::embed::pacing::State::Paused);
+    let _ = pacer.step(crate::embed::pacing::Event::Invalidate);
+    assert_eq!(pacer.state(), crate::embed::pacing::State::Invalidated);
+}

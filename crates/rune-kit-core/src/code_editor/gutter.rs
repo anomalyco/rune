@@ -26,7 +26,7 @@ use crate::Kit;
 use crate::budget::Budget;
 
 /// Horizontal padding inside the line-number gutter (left and right of the digits).
-pub(super) const GUTTER_PAD_X: f32 = 10.0;
+pub(super) const GUTTER_PAD_X: f32 = crate::GUTTER_PAD_X;
 
 /// Maximum cached wrap-width entries per runtime.
 const MAX_WRAP_WIDTHS: usize = 64;
@@ -97,10 +97,7 @@ pub(crate) fn gutter_caches_slot() -> Rc<RefCell<GutterCaches>> {
 /// Computes the outer gutter width in points for a `digits`-wide digit lane in `style`
 /// (clamped to at least 1 digit) without formatting or allocating line-number text.
 pub fn gutter_width_for_digits(digits: usize, style: TextStyle) -> f32 {
-    const EIGHTS: &str = "88888888888888888888";
-    let probe = &EIGHTS[..digits.clamp(1, EIGHTS.len())];
-    let digits_w = rune::text::measure(probe, &[], style, None).0;
-    (digits_w + 2.0 * GUTTER_PAD_X).ceil()
+    crate::gutter_width_for_digits(digits, style)
 }
 
 /// Computes the outer gutter width in points for up to `line_count` lines in `style` (minimum two

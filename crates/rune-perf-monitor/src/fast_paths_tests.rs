@@ -446,6 +446,100 @@ fn baseline_on_first_sample_ordinary_and_cpu_intervals_and_older_consumer_compat
 }
 
 #[test]
+fn cross_boundary_reasons_export_interval_deltas_and_detect_a_subcounter_reset() {
+    let base = rune::time::now();
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+    let sample = |mon: &mut WindowMonitor, seq, total, reasons| {
+        let snapshot = RemountFastPathSnapshot::new(
+            1,
+            0,
+            RemountBlockerCounts {
+                cross_boundary: total,
+                cross_boundary_reasons: reasons,
+                ..Default::default()
+            },
+        );
+        feed_frame(mon, t(base, seq * 1_000), 1, seq, 1.0, snapshot, None);
+    };
+    sample(
+        &mut mon,
+        1,
+        10,
+        CrossBoundaryCounts {
+            layout_read: 10,
+            ..Default::default()
+        },
+    );
+    let cumulative = CrossBoundaryCounts {
+        layout_read: 11,
+        scrollport_state: 2,
+        exterior_hazard: 3,
+        interior_hazard: 4,
+        ancestor_hazard: 5,
+        overlay_portal: 6,
+        shadow_check: 7,
+    };
+    sample(&mut mon, 2, 38, cumulative);
+    let exp = mon.capture_export_at(t(base, 2_000), ExportMeta::default(), None, "active");
+    let json = parse_json(&exp.to_json_string());
+    let remount = json.get("fastPaths").get("remount");
+    let reasons = remount.get("crossBoundaryReasons");
+    let expected = [
+        ("layoutRead", 1.0),
+        ("scrollportState", 2.0),
+        ("exteriorHazard", 3.0),
+        ("interiorHazard", 4.0),
+        ("ancestorHazard", 5.0),
+        ("overlayPortal", 6.0),
+        ("shadowCheck", 7.0),
+    ];
+    assert_eq!(reasons.as_obj().len(), expected.len());
+    for (key, delta) in expected {
+        assert_eq!(reasons.get(key).as_f64(), delta, "{key}");
+    }
+    let sum = reasons.as_obj().values().map(Json::as_f64).sum::<f64>();
+    assert_eq!(remount.get("blockers").get("crossBoundary").as_f64(), sum);
+    assert_eq!(remount.get("blocked").as_f64(), sum);
+
+    // The total increases, but a decrease in one reason starts a fresh interval.
+    let reset = CrossBoundaryCounts {
+        layout_read: 13,
+        shadow_check: 6,
+        ..cumulative
+    };
+    sample(&mut mon, 3, 39, reset);
+    let report = mon.snapshot(t(base, 3_000)).fast_paths().unwrap().remount;
+    assert_eq!(report.interval_resets, 1);
+    assert_eq!(report.blockers.cross_boundary, 0);
+    assert_eq!(
+        report.blockers.cross_boundary_reasons,
+        CrossBoundaryCounts::default()
+    );
+
+    sample(
+        &mut mon,
+        4,
+        40,
+        CrossBoundaryCounts {
+            shadow_check: 7,
+            ..reset
+        },
+    );
+    let report = mon.snapshot(t(base, 4_000)).fast_paths().unwrap().remount;
+    assert_eq!(report.interval_resets, 1);
+    assert_eq!(report.blockers.cross_boundary, 1);
+    assert_eq!(
+        report.blockers.cross_boundary_reasons,
+        CrossBoundaryCounts {
+            shadow_check: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 fn explicit_freeze_trigger_freeze_clear_and_no_live_fallback_when_frozen_missing() {
     let base = rune::time::now();
     let cfg = MonitorConfig {

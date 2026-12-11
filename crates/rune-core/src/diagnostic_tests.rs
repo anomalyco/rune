@@ -61,6 +61,7 @@ fn code_severity_and_subsystem_as_str_are_stable_and_unique() {
         (DiagnosticCode::SurfaceUnavailable, Some(DiagnosticSubsystem::Surface)),
         (DiagnosticCode::SurfaceSpinDetected, Some(DiagnosticSubsystem::Surface)),
         (DiagnosticCode::SurfaceMaterialFallback, Some(DiagnosticSubsystem::Surface)),
+        (DiagnosticCode::DisplayLinkWatchdogTripped, Some(DiagnosticSubsystem::Surface)),
         (DiagnosticCode::ShaderPipelineFallback, Some(DiagnosticSubsystem::Shader)),
         (DiagnosticCode::ShaderElementFailed, Some(DiagnosticSubsystem::Shader)),
         (DiagnosticCode::ShaderTextFallback, Some(DiagnosticSubsystem::Shader)),

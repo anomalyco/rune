@@ -21,7 +21,7 @@ mod verify;
 pub(super) use verify::check_shifted;
 pub(super) use replay::{copy_kept_visible, copy_shifted, remap_kept_inh_cold_one};
 #[cfg(test)]
-use super::reclip::near_rect;
+use super::reclip::{near_coord, near_rect};
 
 pub(super) const ANY_SEEN: u16 = 1 << 0;
 pub(super) const SHIFT_VIS: u16 = 1 << 1;
@@ -168,7 +168,7 @@ pub(in crate::runtime) fn inh_key_from_base(
 }
 
 /// Populates `ShiftRec` for node `i` after it painted itself.
-pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unquantized_tri: bool) {
+pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shape_flags: crate::runtime::paint::shape::ShapeEmitFlags) {
     let s = rt.env.scale;
     let n = &rt.tree.nodes[i];
     let cull = [
@@ -202,7 +202,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unqu
         && (info.r[3] - info.r[1]).fract() == 0.0
         && info.r.iter().all(|&v| pixel_snap::quantize_px(v) == v);
     let mut shift_vis = common_ok
-        && !unquantized_tri
+        && !shape_flags.unquantized_tri
         && info.can_snap
         && !info.gliding
         && (!info.isolate || info.visible)
@@ -242,6 +242,10 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unqu
     let mut self_layer = false;
     let mut has_atlas_glyph = false;
     let mut has_outline_glyph = false;
+    // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
+    // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
+    // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
+    let unboxed_shape = shape_flags.unshiftable;
     let start = rt.paint.keep.recs[i].inst[0] as usize;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
@@ -261,11 +265,6 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unqu
     let has_text_fade = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
     let inner_clip = n.vis.clip.is_some() || n.scroll.is_some() || has_round || n.elided.is_some()
         || has_text_fade || n.text().is_some_and(|t| t.truncate) || n.input.as_ref().is_some_and(|i| i.single_line);
-    // Unboxed shapes snap from `f32` `rect_pt` via `grid(v, s)` rather than `r_paint_exact`;
-    // record unconditionally so frame-1 exact offsets still block frame-2 fractional shifts.
-    let unboxed_shape = n.vis.cold.get().is_some_and(|vc| {
-        vc.shape.as_ref().is_some_and(|sh| sh.view_box.is_none()) || vc.shape_builder.is_some()
-    });
     let has_press_oy = n.handlers.get().is_some_and(|h| h.press_offset.is_some())
         && rt.scene.get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0) != 0.0;
     let sub_half_px_box = info.visible
@@ -777,3 +776,6 @@ mod relax_tests;
 #[cfg(test)]
 #[path = "shift_virtual_tests.rs"]
 mod virtual_tests;
+#[cfg(test)]
+#[path = "shift/shape_tests.rs"]
+mod shape_tests;

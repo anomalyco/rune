@@ -36,6 +36,9 @@ jobs:
           cargo check -p rune-kit-core -p rune-theme-opencode
           cargo check -p rune-kit-core --no-default-features --tests
           cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
+          for feat in ansi-log chart code-editor media-viewer node-graph number-pad sortable swipe-row timeline wheel-picker zoom-pan; do
+            cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
+          done
           cargo check -p rune-kit --no-default-features --tests
       - name: Check rune-perf-monitor ui feature
         run: |
@@ -79,7 +82,7 @@ jobs:
         with:
           shared-key: windows-check
           cache-on-failure: true
-      - run: cargo check -p rune -p rune-headless -p rune-kit
+      - run: cargo check -p rune -p rune-headless -p rune-kit -p rune-notify
       - name: Check lean rune-kit-core (studio off) and no-default-features facade
         run: |
           cargo check -p rune-kit-core -p rune-theme-opencode

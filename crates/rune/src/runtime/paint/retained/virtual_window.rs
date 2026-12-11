@@ -319,7 +319,7 @@ impl RuntimeCore {
         };
         let list_path = self.tree.nodes[list_idx].path.as_str();
         if (self.commit.virtual_fill.is_active() && self.virtual_window_changed())
-            || v.has_deferred_pinned_fill()
+            || v.has_deferred_overscan_fill()
             || v.has_stale_extents()
             || v.is_restored_pending()
             || self.has_unsettled_entering_rows(list_path, v)

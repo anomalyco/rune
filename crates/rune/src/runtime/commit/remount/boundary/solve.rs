@@ -154,13 +154,15 @@ impl Measurement<'_> {
         {
             return Err((blocker, Some(new_scroll_idx)));
         }
-        if super::interior_shadows_deferred_reads(
+        if emit_boundary.layout_reads.interior_shadows_deferred_reads(
             nodes,
             new_scroll_idx,
             new_scroll_end,
-            &emit_boundary.deferred_layout_reads,
         ) {
-            return Err((RemountBoundaryBlocker::CrossBoundary, Some(new_scroll_idx)));
+            return Err((
+                RemountBoundaryBlocker::CrossBoundary(CrossBoundarySubreason::ShadowCheck),
+                Some(new_scroll_idx),
+            ));
         }
         if let Err(blocker) = super::overlay::validate_exterior_overlay_targets_post_emit(
             taffy,
@@ -237,12 +239,7 @@ impl Measurement<'_> {
         if text.text_epoch() != start_text_epoch
             || !box_layout_bit_exact(old_scroll_bl, new_scroll_bl)
         {
-            if self.committing {
-                self.stats.layout_solver_visits = self
-                    .stats
-                    .layout_solver_visits
-                    .saturating_add(relayout::taffy_visits(taffy));
-            }
+            self.record_remount_layout_work(taffy, 0, 0);
             return Err((RemountBoundaryBlocker::PostCheck, Some(new_scroll_idx)));
         }
 
@@ -260,6 +257,16 @@ impl Measurement<'_> {
         }
         place_interior_subtree(taffy, nodes, self.tables, new_scroll_idx, new_scroll_end);
         let placed_count = new_scroll_end.saturating_sub(new_scroll_idx + 1);
+
+        if let Err(blocker) = emit_boundary.layout_reads.check_list_projections(
+            nodes,
+            new_list_idx,
+            &self.layout_reads,
+            &self.layout_seen,
+        ) {
+            self.record_remount_layout_work(taffy, placed_count, 0);
+            return Err((blocker, Some(new_scroll_idx)));
+        }
 
         let mut any_kept = emit_boundary.any_kept_exterior_text;
         let mut text_visited = 0usize;
@@ -294,29 +301,17 @@ impl Measurement<'_> {
             }
         }
 
-        if text.text_epoch() != start_text_epoch
-            || super::overlay::validate_exterior_overlay_targets_geometry(
-                taffy,
-                nodes,
-                self.tables,
-                &emit_boundary.exterior_overlay_targets,
-            )
-            .is_err()
-        {
-            if self.committing {
-                self.stats.layout_solver_visits = self
-                    .stats
-                    .layout_solver_visits
-                    .saturating_add(relayout::taffy_visits(taffy));
-                self.stats.layout_placed_nodes =
-                    self.stats.layout_placed_nodes.saturating_add(placed_count);
-                self.stats.layout_text_visited_nodes = self
-                    .stats
-                    .layout_text_visited_nodes
-                    .saturating_add(text_visited);
-            }
+        self.record_remount_layout_work(taffy, placed_count, text_visited);
+        if text.text_epoch() != start_text_epoch {
             return Err((RemountBoundaryBlocker::PostCheck, Some(new_scroll_idx)));
         }
+        super::overlay::validate_exterior_overlay_targets_geometry(
+            taffy,
+            nodes,
+            self.tables,
+            &emit_boundary.exterior_overlay_targets,
+        )
+        .map_err(|blocker| (blocker, Some(new_scroll_idx)))?;
 
         self.node_index.rebuild(nodes.len());
         for (i, n) in nodes.iter_mut().enumerate() {
@@ -336,6 +331,17 @@ impl Measurement<'_> {
         self.stats.layout_nodes = nodes.len();
         if self.committing {
             self.stats.layout_total_nodes = nodes.len();
+        }
+        Ok(new_scroll_idx)
+    }
+
+    fn record_remount_layout_work(
+        &mut self,
+        taffy: &LayoutEngine,
+        placed_count: usize,
+        text_visited: usize,
+    ) {
+        if self.committing {
             self.stats.layout_solver_visits = self
                 .stats
                 .layout_solver_visits
@@ -347,7 +353,6 @@ impl Measurement<'_> {
                 .layout_text_visited_nodes
                 .saturating_add(text_visited);
         }
-        Ok(new_scroll_idx)
     }
 
     #[allow(clippy::too_many_arguments)]

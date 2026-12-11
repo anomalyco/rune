@@ -207,8 +207,8 @@ pub(super) fn try_push_rect_gradient(
             [dx / span, dy / span, 0.0, 0.0]
         }
         GradientKind::Radial { center, radius, rotation } if rotation.abs() <= 1e-6 => {
-            let cx = (origin[0] + center[0] * k[0]) - x0;
-            let cy = (origin[1] + center[1] * k[1]) - y0;
+            let cx = (origin[0] - x0) + center[0] * k[0];
+            let cy = (origin[1] - y0) + center[1] * k[1];
             let rx = (radius[0] * k[0]).max(1e-3);
             let ry = (radius[1] * k[1]).max(1e-3);
             [cx, cy, rx, ry]

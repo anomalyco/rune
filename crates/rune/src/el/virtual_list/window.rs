@@ -167,7 +167,10 @@ impl VirtualList {
         if rows == 0 { return false; }
         let cur = self.mounted_row_range();
         if pinned {
-            return cur.end != rows || (self.viewport > 0.0 && self.has_deferred_pinned_fill());
+            return cur.end != rows || (self.viewport > 0.0 && self.has_deferred_overscan_fill());
+        }
+        if self.viewport > 0.0 && self.has_deferred_overscan_fill() {
+            return true;
         }
         let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
         let edge = vp * f64::from(self.edge_vp());

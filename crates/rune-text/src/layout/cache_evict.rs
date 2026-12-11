@@ -3,6 +3,8 @@
 //! reset state machine.
 
 use super::Cache;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use super::Entry;
 
 /// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
 /// multi-MiB scratch vectors behind.
@@ -45,21 +47,42 @@ impl LayoutCxScratch {
                 LayoutCxScratchEffect::None
             }
             (_, LayoutCxScratchEvent::OversizedShape) => {
-                *self = Self::Oversized { touched_this_commit: true, quiet_commits: 0 };
+                *self = Self::Oversized {
+                    touched_this_commit: true,
+                    quiet_commits: 0,
+                };
                 LayoutCxScratchEffect::None
             }
             (Self::Normal, LayoutCxScratchEvent::EndCommit) => LayoutCxScratchEffect::None,
-            (Self::Oversized { touched_this_commit: true, .. }, LayoutCxScratchEvent::EndCommit) => {
-                *self = Self::Oversized { touched_this_commit: false, quiet_commits: 0 };
+            (
+                Self::Oversized {
+                    touched_this_commit: true,
+                    ..
+                },
+                LayoutCxScratchEvent::EndCommit,
+            ) => {
+                *self = Self::Oversized {
+                    touched_this_commit: false,
+                    quiet_commits: 0,
+                };
                 LayoutCxScratchEffect::None
             }
-            (Self::Oversized { touched_this_commit: false, quiet_commits }, LayoutCxScratchEvent::EndCommit) => {
+            (
+                Self::Oversized {
+                    touched_this_commit: false,
+                    quiet_commits,
+                },
+                LayoutCxScratchEvent::EndCommit,
+            ) => {
                 let next = quiet_commits.saturating_add(1);
                 if next >= LAYOUT_CX_QUIET_COMMITS {
                     *self = Self::Normal;
                     LayoutCxScratchEffect::ResetLayoutCx
                 } else {
-                    *self = Self::Oversized { touched_this_commit: false, quiet_commits: next };
+                    *self = Self::Oversized {
+                        touched_this_commit: false,
+                        quiet_commits: next,
+                    };
                     LayoutCxScratchEffect::None
                 }
             }
@@ -67,19 +90,40 @@ impl LayoutCxScratch {
     }
 }
 
-/// Heap bytes of `layouts` kept after the commits that used them, so a dense inactive tab
-/// stays warm on back-and-forth return without hoarding many inactive tabs while active.
-/// 384 KiB (`672 KiB` combined across all four active stale caches) caps multi-tab spikes
-/// between active trims; live entries used in the current and previous commits (or still held
-/// by mounted nodes via `touch_kept_layouts`) are never evicted regardless of budget, and
+/// Heap bytes of `layouts` kept after the commits that used them, so recently visited dense tabs
+/// stay warm on back-and-forth return without hoarding unbounded inactive tabs while active.
+/// Native desktop budgets 4 MiB (`5 MiB` combined across all four active stale caches); `wasm32`,
+/// `ios`, and `android` keep a tighter 384 KiB (`672 KiB` combined) ceiling for mobile/Safari
+/// memory headroom. Live entries used in the current and previous commits (or still held by
+/// mounted nodes via `touch_kept_layouts`) are never evicted regardless of budget, and
 /// `TextSystem::rest` still evicts every stale entry to 0 on idle.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const STALE_BYTES: usize = 4 << 20;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_BYTES: usize = 384 << 10;
+
 /// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const STALE_PARAGRAPH_BYTES: usize = 512 << 10;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_PARAGRAPH_BYTES: usize = 96 << 10;
+
 /// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const STALE_ELISION_BYTES: usize = 256 << 10;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_ELISION_BYTES: usize = 96 << 10;
+
 /// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const STALE_RUN_BYTES: usize = 256 << 10;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_RUN_BYTES: usize = 96 << 10;
+
+/// Maximum commit-generation age for unreferenced stale entries retained across native desktop
+/// `TextSystem::trim_unused()` sweeps.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(super) const TRIM_MAX_AGE_COMMITS: u32 = 128;
 
 /// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
 /// least recently used first. A view's layouts all share the commit it was last shown in, so
@@ -90,7 +134,11 @@ pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
         return;
     }
     let stale = |used: u32| g.wrapping_sub(used) >= 2;
-    let total: usize = cache.values().filter(|e| stale(e.used)).map(|e| e.cost as usize).sum();
+    let total: usize = cache
+        .values()
+        .filter(|e| stale(e.used))
+        .map(|e| e.cost as usize)
+        .sum();
     if total <= budget {
         return;
     }
@@ -100,20 +148,94 @@ pub(super) fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
         .map(|e| (g.wrapping_sub(e.used), e.cost as usize))
         .collect();
     ages.sort_unstable_by_key(|a| a.0);
-    let (mut younger, mut kept, mut cutoff) = (0, 0, u32::MAX);
+    let (mut younger, mut kept, mut cutoff) = (0usize, 0usize, u32::MAX);
     for (i, &(age, cost)) in ages.iter().enumerate() {
         if i > 0 && ages[i - 1].0 != age {
             younger = kept;
         }
-        kept += cost;
+        kept = kept.saturating_add(cost);
         if kept > budget {
             cutoff = age;
             break;
         }
     }
-    let mut room = budget - younger;
+    let mut room = budget.saturating_sub(younger);
     cache.retain(|_, e| {
         let (age, cost) = (g.wrapping_sub(e.used), e.cost as usize);
-        age < cutoff || age == cutoff && cost <= room && { room -= cost; true }
+        age < cutoff
+            || age == cutoff && cost <= room && {
+                room -= cost;
+                true
+            }
+    });
+}
+
+/// Retains entries matching `keep_always(e)` (last-commit or mounted held `Rc` entries) plus the
+/// most recently used remaining entries whose commit age `g.wrapping_sub(e.used)` is `< max_age`,
+/// up to `budget` total stale bytes. Skips temporary allocations when non-pinned entries already
+/// satisfy `(budget, max_age)`, keeping repeated `trim_unused()` calls allocation-free.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(super) fn evict_stale_to<T>(
+    cache: &mut Cache<T>,
+    g: u32,
+    budget: usize,
+    max_age: u32,
+    mut keep_always: impl FnMut(&Entry<T>) -> bool,
+) {
+    let mut has_over_age = false;
+    let mut stale_bytes: usize = 0;
+    for e in cache.values() {
+        if keep_always(e) {
+            continue;
+        }
+        let age = g.wrapping_sub(e.used);
+        if age >= max_age {
+            has_over_age = true;
+        } else {
+            stale_bytes = stale_bytes.saturating_add(e.cost as usize);
+        }
+    }
+    if !has_over_age && stale_bytes <= budget {
+        return;
+    }
+    if stale_bytes <= budget {
+        cache.retain(|_, e| keep_always(e) || g.wrapping_sub(e.used) < max_age);
+        return;
+    }
+    let mut ages: Vec<(u32, usize)> = cache
+        .values()
+        .filter(|&e| !keep_always(e))
+        .filter_map(|e| {
+            let age = g.wrapping_sub(e.used);
+            (age < max_age).then_some((age, e.cost as usize))
+        })
+        .collect();
+    ages.sort_unstable_by_key(|a| a.0);
+    let (mut younger, mut kept, mut cutoff) = (0usize, 0usize, u32::MAX);
+    for (i, &(age, cost)) in ages.iter().enumerate() {
+        if i > 0 && ages[i - 1].0 != age {
+            younger = kept;
+        }
+        kept = kept.saturating_add(cost);
+        if kept > budget {
+            cutoff = age;
+            break;
+        }
+    }
+    let mut room = budget.saturating_sub(younger);
+    cache.retain(|_, e| {
+        if keep_always(e) {
+            return true;
+        }
+        let age = g.wrapping_sub(e.used);
+        if age >= max_age {
+            return false;
+        }
+        let cost = e.cost as usize;
+        age < cutoff
+            || age == cutoff && cost <= room && {
+                room -= cost;
+                true
+            }
     });
 }

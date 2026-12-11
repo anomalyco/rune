@@ -589,7 +589,7 @@ fn caret_blink_opt_out_reaches_all_kit_text_fields() {
 
 #[test]
 fn caret_style_reaches_all_kit_text_fields() {
-    #[cfg(feature = "studio")]
+    #[cfg(feature = "code-editor")]
     use crate::CodeEditor;
     use crate::{NumberField, NumberFieldState, TextArea, TextField, TextInput};
     use std::time::Duration;
@@ -603,7 +603,7 @@ fn caret_style_reaches_all_kit_text_fields() {
         ta: TextEdit,
         tf: TextEdit,
         nf: NumberFieldState,
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         ce: TextEdit,
     }
 
@@ -612,7 +612,7 @@ fn caret_style_reaches_all_kit_text_fields() {
         ta: TextEdit::new("two"),
         tf: TextEdit::new("three"),
         nf: NumberFieldState::new(Some(42.0)),
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         ce: TextEdit::new("let x = 1;"),
     };
     state.ti.focused = true;
@@ -659,7 +659,7 @@ fn caret_style_reaches_all_kit_text_fields() {
                         .build(&k)
                         .key("nf"),
                 );
-            #[cfg(feature = "studio")]
+            #[cfg(feature = "code-editor")]
             let root = root.child(
                 CodeEditor::new(&s.ce)
                     .caret_color(ACCENT)
@@ -683,7 +683,7 @@ fn caret_style_reaches_all_kit_text_fields() {
         "tf/wrapper/input".to_owned(),
         "nf/value/input".to_owned(),
     ];
-    #[cfg(feature = "studio")]
+    #[cfg(feature = "code-editor")]
     let paths = {
         let mut paths = paths;
         let ce_path = rt
@@ -723,7 +723,7 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
         ta: Option<TextEdit>,
         tf: Option<TextEdit>,
         fb: Option<TextEdit>,
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         ce: Option<TextEdit>,
         snap: TextEdit,
         steps: usize,
@@ -757,7 +757,7 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
                     .build(&k)
                     .key("fb"),
             );
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         let root = root.child(
             crate::CodeEditor::new(s.ce.as_ref().unwrap_or(&s.snap))
                 .on_edit_opt(|s: &mut State| s.ce.as_mut())
@@ -775,7 +775,7 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
             ta: Some(TextEdit::new("a")),
             tf: Some(TextEdit::new("b")),
             fb: Some(TextEdit::new("q")),
-            #[cfg(feature = "studio")]
+            #[cfg(feature = "code-editor")]
             ce: Some(TextEdit::new("fn main() {}")),
             snap: TextEdit::new("snap"),
             steps: 0,
@@ -793,7 +793,7 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
     rt.state.ta = None;
     rt.state.tf = None;
     rt.state.fb = None;
-    #[cfg(feature = "studio")]
+    #[cfg(feature = "code-editor")]
     {
         rt.state.ce = None;
     }

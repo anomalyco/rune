@@ -21,12 +21,18 @@ impl Renderer {
         }
     }
 
-    fn hazard_render_mode(&self, size: (u32, u32), dst_copy_src: bool) -> FrameRenderMode {
+    fn hazard_render_mode(
+        &self,
+        size: (u32, u32),
+        dst_copy_src: bool,
+        allow_layer_redraw: bool,
+    ) -> FrameRenderMode {
         FrameRenderMode {
             viewport_matches: self.layers.viewport == size,
             dst_copy_src,
             srgb_blend: self.srgb_blend,
             fade_stops: [f32_bits(self.fade_stops[0]), f32_bits(self.fade_stops[1])],
+            allow_layer_redraw,
         }
     }
 
@@ -149,7 +155,7 @@ impl Renderer {
         self.non_spatial_in_place(slots)?;
         let mut d = lock(&self.damage);
         let mut curr_blurs = std::mem::take(&mut d.hazard_scratch.blurs);
-        let mode = self.hazard_render_mode(size, true);
+        let mode = self.hazard_render_mode(size, true, true);
         let hint = BlurPrefix { first_changed, allow_seed_halo: false };
         let prev = d.retained.as_current().map(|k| &k.hazards);
         let prev_pyramid = prev.map(|p| (p.pyramid_epoch, p.pyramid_dirty_from));
@@ -204,7 +210,7 @@ impl Renderer {
             count += 2;
         }
         let mut scratch = std::mem::take(&mut d.hazard_scratch);
-        let mode = self.hazard_render_mode(dst_size, dst_copy_src);
+        let mode = self.hazard_render_mode(dst_size, dst_copy_src, d.scroll_blit.is_none());
         let mut verified_prefix = false;
         let prev_pyramid = d.retained.as_current().map(|k| (k.hazards.pyramid_epoch, k.hazards.pyramid_dirty_from));
         let res = self.collect_blur_hazards(dst_size, prev_pyramid, &mut scratch.blurs).and_then(|()| {
@@ -246,19 +252,25 @@ impl Renderer {
                 } else {
                     k.hazards.prefix.clear();
                 }
-            } else if let ArmedPrefixState::Changed { common, .. } = scratch.state {
-                std::mem::swap(&mut k.hazards.blurs, &mut scratch.blurs);
-                k.hazards.pyramid_dirty_from = k.hazards.pyramid_dirty_from.min(common);
-                if verified_prefix {
-                    std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
-                    k.hazards.prefix.truncate(keep_len);
-                } else {
+            } else {
+                if k.hazards.layers != self.layers.hazards.entries {
+                    k.hazards.layers.clear();
+                    k.hazards.layers.extend_from_slice(&self.layers.hazards.entries);
+                }
+                if let ArmedPrefixState::Changed { common, .. } = scratch.state {
+                    std::mem::swap(&mut k.hazards.blurs, &mut scratch.blurs);
+                    k.hazards.pyramid_dirty_from = k.hazards.pyramid_dirty_from.min(common);
+                    if verified_prefix {
+                        std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
+                        k.hazards.prefix.truncate(keep_len);
+                    } else {
+                        k.hazards.prefix.clear();
+                        k.hazards.pyramid_epoch = None;
+                    }
+                } else if !verified_prefix {
                     k.hazards.prefix.clear();
                     k.hazards.pyramid_epoch = None;
                 }
-            } else if !verified_prefix {
-                k.hazards.prefix.clear();
-                k.hazards.pyramid_epoch = None;
             }
         }
         scratch.blurs.clear();

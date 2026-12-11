@@ -1,5 +1,4 @@
-//! Zero-allocation paint-pass skip for completely unchanged resting timer frames
-//! (`Gate::QuietTimer` / [`crate::el::PassiveShapeMode::Hold`]).
+//! Reuse an unchanged paint pass on quiet timer or ordinary draw frames.
 //!
 //! When an idle window wakes solely for a background poll timer (e.g. `tab_hibernate.poll`) that
 //! neither mutates app state nor lands a commit, animation, scroll, focus, pointer, selection,
@@ -40,7 +39,13 @@ pub(in crate::runtime) struct IdlePaintStamp {
 impl IdlePaintStamp {
     #[inline]
     fn matches_ignoring_active_shapes(self, other: Self) -> bool {
-        Self { active_shape_hash: 0, ..self } == Self { active_shape_hash: 0, ..other }
+        Self {
+            active_shape_hash: 0,
+            ..self
+        } == Self {
+            active_shape_hash: 0,
+            ..other
+        }
     }
 }
 
@@ -82,7 +87,10 @@ impl RuntimeCore {
             && !self.motion.loops_active()
             && !self.motion.has_fading_reveals(&self.scene)
             && loop_wake_ok
-            && !self.motion.launches().placeholder_fading(self.t, self.reduced_motion)
+            && !self
+                .motion
+                .launches()
+                .placeholder_fading(self.t, self.reduced_motion)
             && !self.scene.store().running()
             && self.scene.exiting().is_empty()
             && !self.text_fill_due()
@@ -149,7 +157,12 @@ impl RuntimeCore {
         )
             .hash(&mut h);
         let (page_win_top, page_win_h) = self.page_window();
-        for v in [self.root_y_offset(), self.page_scroll_y(), page_win_top, page_win_h] {
+        for v in [
+            self.root_y_offset(),
+            self.page_scroll_y(),
+            page_win_top,
+            page_win_h,
+        ] {
             h.write_u32(v.to_bits());
         }
         for c in self.clear_color() {
@@ -168,7 +181,9 @@ impl RuntimeCore {
             .hash(&mut h);
         if let Some(ring) = self.commit.defaults.focus_ring {
             let c = ring.color;
-            [ring.width, ring.offset, c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
+            [ring.width, ring.offset, c.r, c.g, c.b, c.a]
+                .map(f32::to_bits)
+                .hash(&mut h);
         }
         self.commit.defaults.marks.hash(&mut h);
         self.pointer.left().hash(&mut h);
@@ -317,54 +332,62 @@ impl RuntimeCore {
             return false;
         }
         let all_images_current = self.images.all_shown_current();
-        let dirty_active_shape = self.has_dirty_active_shape();
+        let mode = self.paint.passive_shape_mode;
+        let dirty_shape = self.has_dirty_shape_for_mode();
         let idle_quiet = self.paint.fast.frame_quiet
             && all_images_current
-            && ((self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
-                && !dirty_active_shape)
-                || (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live
-                    && self.pointer.moved_for_frame
-                    && !self.has_dirty_shape_for_mode()));
-        let pixels_in_place = !all_images_current
-            && self.paint.fast.frame_pixels_candidate
-            && !self.has_dirty_shape_for_mode();
-        let active_shape_only = dirty_active_shape
-            && all_images_current
+            && matches!(
+                mode,
+                crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
+            )
+            && !dirty_shape;
+        let pixels_in_place =
+            !all_images_current && self.paint.fast.frame_pixels_candidate && !dirty_shape;
+        let passive_only = mode == crate::el::PassiveShapeMode::Live
+            && dirty_shape
+            && self.paint.fast.frame_quiet
+            && !self.has_dirty_active_shape();
+        let active_only = dirty_shape
             && self.paint.fast.frame_active_shape_candidate
+            && (mode == crate::el::PassiveShapeMode::Hold
+                || (mode == crate::el::PassiveShapeMode::Live && !self.has_dirty_passive_shape()));
+        let shape_only = (active_only || passive_only)
+            && all_images_current
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready()
             && !self.frame.live_size_springs
             && self.frame.live_size_patches.is_empty()
-            && self.frame.live_text_reflows.is_empty()
-            && matches!(
-                self.paint.passive_shape_mode,
-                crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold
-            )
-            && (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
-                || !self.has_dirty_passive_shape());
-        if !idle_quiet && !pixels_in_place && !active_shape_only {
+            && self.frame.live_text_reflows.is_empty();
+        if !idle_quiet && !pixels_in_place && !shape_only {
             return false;
         }
         let cur = self.compute_idle_paint_stamp();
-        if active_shape_only {
-            if !cur.matches_ignoring_active_shapes(prev) {
-                return false;
-            }
-            if !self.try_splice_active_shapes() {
+        if shape_only {
+            let spliced = if passive_only {
+                cur == prev && self.try_splice_passive_frame()
+            } else {
+                cur.matches_ignoring_active_shapes(prev) && self.try_splice_active_shapes()
+            };
+            if !spliced {
                 return false;
             }
             if let Some(after) = self.text.mask_cache_frame(false) {
                 self.schedule_wakes([after]);
             }
             self.motion.set_anim_sources(0);
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            self.motion.record_rewind_unchanged(
+                self.clock,
+                self.viewport,
+                &self.tree.nodes,
+                &self.paint,
+            );
             let mut next_stamp = cur;
             next_stamp.active_shape_hash = self.active_shape_hash(true);
             self.paint.fast.idle_stamp = Some(next_stamp);
             #[cfg(test)]
             {
-                self.paint.fast.active_shape_splices += 1;
+                self.paint.fast.active_shape_splices += u64::from(active_only);
             }
             return true;
         }
@@ -386,7 +409,12 @@ impl RuntimeCore {
             self.paint.fast.upload_prefix.hold_build_frame = None;
             self.paint.record_idle_skip_hits(self.tree.nodes.len());
             self.motion.set_anim_sources(0);
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            self.motion.record_rewind_unchanged(
+                self.clock,
+                self.viewport,
+                &self.tree.nodes,
+                &self.paint,
+            );
             #[cfg(test)]
             {
                 self.paint.fast.pixels_build_skips += 1;
@@ -399,7 +427,12 @@ impl RuntimeCore {
         self.paint.fast.upload_prefix.hold_build_frame = None;
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         self.motion.set_anim_sources(0);
-        self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+        self.motion.record_rewind_unchanged(
+            self.clock,
+            self.viewport,
+            &self.tree.nodes,
+            &self.paint,
+        );
         #[cfg(test)]
         {
             self.paint.fast.idle_build_skips += 1;
@@ -408,7 +441,11 @@ impl RuntimeCore {
     }
 
     /// Updates the cached [`IdlePaintStamp`] after a full [`RuntimeCore::build`] completes.
-    pub(in crate::runtime) fn record_idle_paint_stamp(&mut self, animating: bool, build_anim: bool) {
+    pub(in crate::runtime) fn record_idle_paint_stamp(
+        &mut self,
+        animating: bool,
+        build_anim: bool,
+    ) {
         self.paint.fast.idle_stamp = if !self.paint.is_snapshot()
             && !animating
             && !build_anim
@@ -435,11 +472,14 @@ impl RuntimeCore {
 }
 
 #[cfg(test)]
-#[path = "idle_paint_tests.rs"]
-mod tests;
+#[path = "idle_paint_draw_tests.rs"]
+mod draw_tests;
+#[cfg(test)]
+#[path = "idle_paint_hover_tests.rs"]
+mod hover_tests;
 #[cfg(test)]
 #[path = "pixels_fast_tests.rs"]
 mod pixels_fast_tests;
 #[cfg(test)]
-#[path = "idle_paint_hover_tests.rs"]
-mod hover_tests;
+#[path = "idle_paint_tests.rs"]
+mod tests;

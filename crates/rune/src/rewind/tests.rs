@@ -12,17 +12,40 @@ struct S {
 }
 
 fn view(s: &S, _: &mut Cx<S>) -> El {
-    let app = el().size(400.0, 300.0)
-        .child(el().key("title").absolute(10.0, s.y).size(100.0, 20.0).fill(crate::Color::WHITE))
-        .child(el().key("still").absolute(200.0, 200.0).size(40.0, 40.0).fill(crate::Color::WHITE));
+    let app = el()
+        .size(400.0, 300.0)
+        .child(
+            el().key("title")
+                .absolute(10.0, s.y)
+                .size(100.0, 20.0)
+                .fill(crate::Color::WHITE),
+        )
+        .child(
+            el().key("still")
+                .absolute(200.0, 200.0)
+                .size(40.0, 40.0)
+                .fill(crate::Color::WHITE),
+        );
     el().size(400.0, 300.0)
         .child(app.time_scale(if s.scrub.is_open() { 0.0 } else { 1.0 }))
-        .child(el().absolute(s.inset, s.inset).size(400.0 - s.inset, 300.0 - s.inset)
-            .child(s.scrub.view(|s: &mut S| &mut s.scrub, |s: &mut S, sent: Sent, _: &mut Tx| s.sent.push(sent))))
+        .child(
+            el().absolute(s.inset, s.inset)
+                .size(400.0 - s.inset, 300.0 - s.inset)
+                .child(s.scrub.view(
+                    |s: &mut S| &mut s.scrub,
+                    |s: &mut S, sent: Sent, _: &mut Tx| s.sent.push(sent),
+                )),
+        )
 }
 
 fn app(rewind: Rewind) -> Runtime<S> {
-    let state = S { y: 0.0, rewind, scrub: Scrub::default(), sent: Vec::new(), inset: 0.0 };
+    let state = S {
+        y: 0.0,
+        rewind,
+        scrub: Scrub::default(),
+        sent: Vec::new(),
+        inset: 0.0,
+    };
     let mut rt = Runtime::new(state, view, (400.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt
@@ -35,15 +58,26 @@ fn record(rt: &mut Runtime<S>) {
 
 /// Moves the title to `y` at once.
 fn jump(rt: &mut Runtime<S>, y: f32) {
-    rt.update(|s, tx| { s.y = y; tx.instant(); });
+    rt.update(|s, tx| {
+        s.y = y;
+        tx.instant();
+    });
 }
 
 fn frames(rt: &mut Runtime<S>, n: usize) {
-    for _ in 0..n { rt.frame(1.0 / 60.0); }
+    for _ in 0..n {
+        rt.frame(1.0 / 60.0);
+    }
 }
 
 fn press(key: Key, shift: bool) -> KeyEvent {
-    KeyEvent { key, mods: Mods { shift, ..Mods::default() } }
+    KeyEvent {
+        key,
+        mods: Mods {
+            shift,
+            ..Mods::default()
+        },
+    }
 }
 
 #[test]
@@ -53,14 +87,28 @@ fn nothing_records_or_allocates_until_a_recorder_is_attached() {
     assert!(rt.rewind().is_none());
     assert_eq!(rt.state.rewind.frames(), 0);
     let before = crate::tooling::test_alloc::allocs();
-    for _ in 0..100 { rt.record_rewind(); }
-    assert_eq!(crate::tooling::test_alloc::allocs(), before, "an unattached recorder costs a branch");
+    for _ in 0..100 {
+        rt.record_rewind();
+    }
+    assert_eq!(
+        crate::tooling::test_alloc::allocs(),
+        before,
+        "an unattached recorder costs a branch"
+    );
 }
 
 #[test]
 fn a_poll_can_attach_the_recorder() {
     let mut rt = app(Rewind::new());
-    rt.poll = Some(|s, _, tx| { if s.y == 0.0 { s.y = 1.0; tx.record_rewind(Some(&s.rewind)); true } else { false } });
+    rt.poll = Some(|s, _, tx| {
+        if s.y == 0.0 {
+            s.y = 1.0;
+            tx.record_rewind(Some(&s.rewind));
+            true
+        } else {
+            false
+        }
+    });
     frames(&mut rt, 3);
     assert!(rt.rewind().is_some());
     assert!(rt.state.rewind.frames() > 0);
@@ -91,7 +139,11 @@ fn the_ring_keeps_only_its_window_and_rebuilds_old_frames() {
     let clip = rt.state.rewind.freeze();
     let first = clip.frame(0);
     assert_eq!(first.len(), 2, "{first:?}");
-    let title = first.iter().find(|(id, _)| clip.name(*id) == "title").unwrap().1;
+    let title = first
+        .iter()
+        .find(|(id, _)| clip.name(*id) == "title")
+        .unwrap()
+        .1;
     assert_eq!(title.rect, [10.0, 40.0, 100.0, 20.0]);
 }
 
@@ -100,8 +152,15 @@ fn the_ring_stays_within_its_byte_budget() {
     let budget = 4096;
     let mut rt = app(Rewind::new().max_bytes(budget));
     record(&mut rt);
-    for k in 0..400 { jump(&mut rt, (k % 50) as f32); rt.frame(1.0 / 60.0); }
-    assert!(rt.state.rewind.bytes() <= budget, "{} bytes", rt.state.rewind.bytes());
+    for k in 0..400 {
+        jump(&mut rt, (k % 50) as f32);
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.rewind.bytes() <= budget,
+        "{} bytes",
+        rt.state.rewind.bytes()
+    );
     assert!(rt.state.rewind.frames() > 10);
 }
 
@@ -144,7 +203,10 @@ fn a_one_frame_blip_out_and_back_is_a_jump() {
 fn smooth_motion_is_not_a_jump() {
     let mut rt = app(Rewind::new());
     record(&mut rt);
-    for k in 1..=30 { jump(&mut rt, k as f32 * 3.0); rt.frame(1.0 / 60.0); }
+    for k in 1..=30 {
+        jump(&mut rt, k as f32 * 3.0);
+        rt.frame(1.0 / 60.0);
+    }
     let clip = rt.state.rewind.freeze();
     assert!((0..clip.len()).all(|k| !clip.has_jump(k)));
     assert!((0..clip.len()).filter(|&k| clip.activity(k) > 0.0).count() >= 29);
@@ -166,16 +228,24 @@ fn freezing_pauses_recording_and_the_keys_step_select_and_resume() {
     // It opens on the last frame anything moved in: the jump.
     let k = scrub.frame();
     assert!(clip.has_jump(k));
-    assert!(matches!(scrub.key(&press(Key::Left, false)), Keyed::Handled));
+    assert!(matches!(
+        scrub.key(&press(Key::Left, false)),
+        Keyed::Handled
+    ));
     assert_eq!(scrub.frame(), k - 1);
     scrub.key(&press(Key::Right, true));
     scrub.key(&press(Key::Right, true));
     assert_eq!(scrub.selection(), k - 1..k + 2);
-    let Keyed::Send(sent) = scrub.key(&press(Key::Enter, false)) else { panic!("Return sends") };
+    let Keyed::Send(sent) = scrub.key(&press(Key::Enter, false)) else {
+        panic!("Return sends")
+    };
     assert_eq!(sent.frames(), k - 1..k + 2);
     frames(&mut rt, 5);
     assert_eq!(rewind.frames(), held, "nothing records while frozen");
-    assert!(matches!(rt.state.scrub.key(&press(Key::Escape, false)), Keyed::Closed));
+    assert!(matches!(
+        rt.state.scrub.key(&press(Key::Escape, false)),
+        Keyed::Closed
+    ));
     assert!(!rt.state.scrub.is_open() && !rewind.is_paused());
     frames(&mut rt, 5);
     assert_eq!(rewind.frames(), held + 5);
@@ -188,37 +258,91 @@ fn the_scrubber_draws_the_moved_element_and_sends_from_its_button() {
     frames(&mut rt, 5);
     jump(&mut rt, 30.0);
     frames(&mut rt, 5);
-    rt.update(|s, _| { let r = s.rewind.clone(); s.scrub.open(&r); s.scrub.set_note("title jumps"); });
+    rt.update(|s, _| {
+        let r = s.rewind.clone();
+        s.scrub.open(&r);
+        s.scrub.set_note("title jumps");
+    });
     rt.frame(1.0 / 60.0);
     let els = rt.elements();
-    let find = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect;
-    let id = rt.state.scrub.clip().unwrap().changes(rt.state.scrub.frame())[0].id;
+    let find = |key: &str| {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no {key}"))
+            .rect
+    };
+    let id = rt
+        .state
+        .scrub
+        .clip()
+        .unwrap()
+        .changes(rt.state.scrub.frame())[0]
+        .id;
     assert_eq!(find(&format!("rewind-box-{id}")), [10.0, 30.0, 100.0, 20.0]);
     assert_eq!(find(&format!("rewind-was-{id}")), [10.0, 0.0, 100.0, 20.0]);
-    assert!(els.iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("rewind-bin-"))), "the track lights up");
+    assert!(
+        els.iter().any(|e| e
+            .key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("rewind-bin-"))),
+        "the track lights up"
+    );
     let (x, y) = rt.find("rewind-send").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.sent.len(), 1, "send at {x},{y}: {:?}", rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("rewind-"))).map(|e| (e.key.clone(), e.rect)).collect::<Vec<_>>());
+    assert_eq!(
+        rt.state.sent.len(),
+        1,
+        "send at {x},{y}: {:?}",
+        rt.elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("rewind-")))
+            .map(|e| (e.key.clone(), e.rect))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(rt.state.sent[0].note(), "title jumps");
 }
 
 #[test]
 fn a_scrubber_on_an_inset_stage_still_outlines_where_the_window_drew() {
     let mut rt = app(Rewind::new());
-    rt.update(|s, tx| { s.inset = 50.0; tx.instant(); });
+    rt.update(|s, tx| {
+        s.inset = 50.0;
+        tx.instant();
+    });
     record(&mut rt);
     frames(&mut rt, 5);
     jump(&mut rt, 30.0);
     frames(&mut rt, 5);
-    rt.update(|s, _| { let r = s.rewind.clone(); s.scrub.open(&r); });
+    rt.update(|s, _| {
+        let r = s.rewind.clone();
+        s.scrub.open(&r);
+    });
     frames(&mut rt, 2);
-    let id = rt.state.scrub.clip().unwrap().changes(rt.state.scrub.frame())[0].id;
-    let rect = rt.elements().iter().find(|e| e.key.as_deref() == Some(&format!("rewind-box-{id}"))).unwrap().rect;
+    let id = rt
+        .state
+        .scrub
+        .clip()
+        .unwrap()
+        .changes(rt.state.scrub.frame())[0]
+        .id;
+    let rect = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some(&format!("rewind-box-{id}")))
+        .unwrap()
+        .rect;
     assert_eq!(rect, [10.0, 30.0, 100.0, 20.0]);
-    let bar = rt.elements().iter().find(|e| e.key.as_deref() == Some("rewind-bar")).map(|e| e.rect);
-    assert!(bar.is_none_or(|b| b[0] >= 50.0), "the bar stays on the stage: {bar:?}");
+    let bar = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("rewind-bar"))
+        .map(|e| e.rect);
+    assert!(
+        bar.is_none_or(|b| b[0] >= 50.0),
+        "the bar stays on the stage: {bar:?}"
+    );
 }
 
 #[test]
@@ -231,20 +355,31 @@ fn a_bundle_holds_a_trace_a_contact_sheet_and_a_summary() {
     let clip = rt.state.rewind.freeze();
     let dir = std::env::temp_dir().join(format!("rune-rewind-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
-    let bundle = clip.write_bundle(&dir, 0..clip.len(), "the title hops").unwrap();
+    let bundle = clip
+        .write_bundle(&dir, 0..clip.len(), "the title hops")
+        .unwrap();
     let trace = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap();
     let mut lines = trace.lines();
     assert!(lines.next().unwrap().contains(r#""type":"header""#));
     let first = lines.next().unwrap();
-    assert!(first.contains(r#""nm":"title""#) && first.contains(r#""nm":"still""#), "{first}");
+    assert!(
+        first.contains(r#""nm":"title""#) && first.contains(r#""nm":"still""#),
+        "{first}"
+    );
     assert_eq!(trace.lines().count(), clip.len() + 1);
-    assert!(trace.contains(",10,7.5,100,20,1,0,0]"), "the jump frame: {trace}");
+    assert!(
+        trace.contains(",10,7.5,100,20,1,0,0]"),
+        "the jump frame: {trace}"
+    );
     let png = std::fs::read(dir.join("contact.png")).unwrap();
     assert_eq!(&png[1..4], b"PNG");
     let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
     assert_eq!(summary, bundle.summary());
     assert!(summary.contains("> the title hops"));
-    assert!(summary.contains("## Jumps") && summary.contains("title ↓7.5 pt"), "{summary}");
+    assert!(
+        summary.contains("## Jumps") && summary.contains("title ↓7.5 pt"),
+        "{summary}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -295,9 +430,15 @@ fn tape_scrubs_interned_name_when_node_transitions_to_secure() {
     // Frame 2: nodes 1, 2, and 3 transition to secure (unchanged q emits no delta words).
     let bytes_before = t.bytes();
     t.begin(1.0 / 60.0, (400.0, 300.0));
-    t.sample_tagged(1, q, true, Some("password_input"), || panic!("must not evaluate dynamic_name"));
-    t.sample_tagged(2, q, true, None, || panic!("must not evaluate dynamic_name"));
-    t.sample_tagged(3, q, true, Some(""), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(1, q, true, Some("password_input"), || {
+        panic!("must not evaluate dynamic_name")
+    });
+    t.sample_tagged(2, q, true, None, || {
+        panic!("must not evaluate dynamic_name")
+    });
+    t.sample_tagged(3, q, true, Some(""), || {
+        panic!("must not evaluate dynamic_name")
+    });
     t.sample_tagged(4, q, false, Some("stays_public"), || unreachable!());
 
     let expected_dropped = "password_input".len() + "secret-dynamic-key".len();
@@ -319,22 +460,30 @@ fn tape_scrubs_interned_name_when_node_transitions_to_secure() {
     // Frame 3: staying secure does not double-count omitted_dynamic_names or underflow name_bytes.
     let bytes_f3 = t.bytes();
     t.begin(2.0 / 60.0, (400.0, 300.0));
-    t.sample_tagged(1, q, true, Some("password_input"), || panic!("must not evaluate dynamic_name"));
-    t.sample_tagged(2, q, true, None, || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(1, q, true, Some("password_input"), || {
+        panic!("must not evaluate dynamic_name")
+    });
+    t.sample_tagged(2, q, true, None, || {
+        panic!("must not evaluate dynamic_name")
+    });
     assert_eq!(t.bytes(), bytes_f3);
     assert_eq!(t.omitted_dynamic_names, 2);
     t.end();
 
     // Frame 4: transitioning back to non-secure keeps the interned slot anonymous.
     t.begin(3.0 / 60.0, (400.0, 300.0));
-    t.sample_tagged(1, q, false, Some("password_input"), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(1, q, false, Some("password_input"), || {
+        panic!("must not evaluate dynamic_name")
+    });
     assert_eq!(t.names[0], "");
     assert!(!t.static_names[0]);
     assert_eq!(t.omitted_dynamic_names, 2);
     // Same-frame transition from non-secure to secure still scrubs despite duplicate serial.
     t.sample_tagged(5, q, false, Some("same_frame_secret"), || unreachable!());
     assert_eq!(t.names[4], "same_frame_secret");
-    t.sample_tagged(5, q, true, Some("same_frame_secret"), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(5, q, true, Some("same_frame_secret"), || {
+        panic!("must not evaluate dynamic_name")
+    });
     assert_eq!(t.names[4], "");
     assert!(!t.static_names[4]);
     assert_eq!(t.omitted_dynamic_names, 3);
@@ -357,13 +506,17 @@ fn tape_secure_transition_does_not_double_count_privacy_safe_anonymous_node() {
     t.privacy_safe = true;
 
     t.begin(0.0, (200.0, 200.0));
-    t.sample_tagged(10, q, false, None, || panic!("privacy_safe must not call dynamic_name"));
+    t.sample_tagged(10, q, false, None, || {
+        panic!("privacy_safe must not call dynamic_name")
+    });
     t.end();
     assert_eq!(t.names[0], "");
     assert_eq!(t.omitted_dynamic_names, 1);
 
     t.begin(1.0 / 60.0, (200.0, 200.0));
-    t.sample_tagged(10, q, true, None, || panic!("secure must not call dynamic_name"));
+    t.sample_tagged(10, q, true, None, || {
+        panic!("secure must not call dynamic_name")
+    });
     t.end();
     assert_eq!(t.names[0], "");
     assert!(!t.static_names[0]);
@@ -388,13 +541,13 @@ fn runtime_rewind_scrubs_name_when_element_toggles_secure() {
             traced = traced.secure();
             keyed = keyed.secure();
         }
-        crate::col()
-            .size(300.0, 200.0)
-            .child(traced)
-            .child(keyed)
+        crate::col().size(300.0, 200.0).child(traced).child(keyed)
     }
 
-    let state = ToggleState { secure: false, rewind: Rewind::new() };
+    let state = ToggleState {
+        secure: false,
+        rewind: Rewind::new(),
+    };
     let mut rt = Runtime::new(state, toggle_view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
@@ -586,4 +739,156 @@ fn steady_full_ring_bounds_segmented_chunks_without_power_of_two_jumps() {
             );
         }
     }
+}
+
+#[test]
+fn tape_name_from_str_and_sample_tagged_str_intern_single_alloc_and_scrub() {
+    let empty = tape::TapeName::from_str("");
+    assert_eq!(empty.as_str(), "");
+    assert_eq!(empty.heap_bytes(), 0);
+
+    let exact = tape::TapeName::from_str("row-key");
+    assert_eq!(exact.as_str(), "row-key");
+    assert_eq!(exact.heap_bytes(), "row-key".len());
+
+    let q = tape::quantize([4.0, 8.0, 64.0, 20.0], 1.0);
+    let mut t = tape::Tape::new(60.0, 1 << 20);
+    t.begin(0.0, (320.0, 200.0));
+    t.sample_tagged_str(1, q, false, Some("static_badge"), || {
+        panic!("static_name must not evaluate dynamic_name")
+    });
+    t.sample_tagged_str(2, q, false, None, || "borrowed-dyn-key");
+    t.sample_tagged_str(3, q, false, None, || "");
+    t.sample_tagged_str(4, q, true, Some("secret_static"), || {
+        panic!("secure must not evaluate dynamic_name")
+    });
+    t.end_for(1);
+
+    assert_eq!(t.names[0], "static_badge");
+    assert_eq!(t.names[0].heap_bytes(), 0);
+    assert!(t.static_names[0]);
+    assert_eq!(t.names[1], "borrowed-dyn-key");
+    assert_eq!(t.names[1].heap_bytes(), "borrowed-dyn-key".len());
+    assert!(!t.static_names[1]);
+    assert_eq!(t.names[2], "");
+    assert_eq!(t.names[2].heap_bytes(), 0);
+    assert_eq!(t.names[3], "");
+    assert_eq!(t.name_heap_bytes(), "borrowed-dyn-key".len());
+
+    // Already-interned nodes skip `dynamic_name` on subsequent frames and scrub on `secure = true`.
+    t.begin(1.0 / 60.0, (320.0, 200.0));
+    t.sample_tagged_str(2, q, false, None, || {
+        panic!("already-interned node must not re-evaluate dynamic_name")
+    });
+    t.sample_tagged_str(2, q, true, None, || {
+        panic!("secure transition must not evaluate dynamic_name")
+    });
+    t.end_for(1);
+
+    assert_eq!(t.names[1], "");
+    assert_eq!(t.name_heap_bytes(), 0);
+}
+
+#[test]
+fn runtime_rewind_redacts_nested_secure_subtree_and_scrubs_ancestor_toggle() {
+    struct SubtreeState {
+        vault_secure: bool,
+        show_inner: bool,
+        rewind: Rewind,
+    }
+
+    fn subtree_view(s: &SubtreeState, _: &mut Cx<SubtreeState>) -> El {
+        let mut vault = crate::col().key("vault-root").size(200.0, 120.0);
+        if s.vault_secure {
+            vault = vault.secure();
+        }
+        if s.show_inner {
+            vault = vault.child(
+                el().size(180.0, 80.0)
+                    .child(
+                        el().key("vault-dynamic-leaf")
+                            .size(120.0, 24.0)
+                            .fill(crate::Color::WHITE),
+                    )
+                    .child(
+                        el().trace_name("vault_static_leaf")
+                            .size(120.0, 24.0)
+                            .fill(crate::Color::WHITE),
+                    ),
+            );
+        }
+        crate::col()
+            .size(320.0, 240.0)
+            .child(
+                el().key("public-sibling")
+                    .trace_name("public_trace")
+                    .size(120.0, 24.0)
+                    .fill(crate::Color::WHITE),
+            )
+            .child(vault)
+    }
+
+    // 1. Mount initially secure: nested descendants under `.secure()` ancestor never leak names.
+    let mut born_secure = Runtime::new(
+        SubtreeState {
+            vault_secure: true,
+            show_inner: true,
+            rewind: Rewind::new(),
+        },
+        subtree_view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    born_secure.frame(0.0);
+    born_secure.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    born_secure.frame(1.0 / 60.0);
+    let born_clip = born_secure.state.rewind.snapshot_clip();
+    assert!(born_clip.names.iter().any(|n| n == "public_trace"));
+    assert!(
+        born_clip.names.iter().all(|n| {
+            !n.contains("vault-root")
+                && !n.contains("vault-dynamic-leaf")
+                && !n.contains("vault_static_leaf")
+        }),
+        "descendants of .secure() ancestor must be recorded anonymously: {:?}",
+        born_clip.names
+    );
+
+    // 2. Mount initially non-secure (`!has_secure_nodes`), intern names, then toggle ancestor
+    //    `.secure()` while hiding inner children so unseen/unmounted interned descendants scrub too.
+    let mut toggled = Runtime::new(
+        SubtreeState {
+            vault_secure: false,
+            show_inner: true,
+            rewind: Rewind::new(),
+        },
+        subtree_view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    toggled.frame(0.0);
+    toggled.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    toggled.frame(1.0 / 60.0);
+    let before = toggled.state.rewind.snapshot_clip();
+    assert!(before.names.iter().any(|n| n == "vault-dynamic-leaf"));
+    assert!(before.names.iter().any(|n| n == "vault_static_leaf"));
+
+    // First toggle ancestor `.secure()` while children are still present (one unseen via 0 opacity/clip
+    // or visible): all descendants in the `.secure()` subtree must scrub their interned names.
+    toggled.update(|s, tx| {
+        s.vault_secure = true;
+        tx.instant();
+    });
+    toggled.frame(1.0 / 60.0);
+    let after = toggled.state.rewind.freeze();
+    assert!(after.names.iter().any(|n| n == "public_trace"));
+    assert!(
+        after.names.iter().all(|n| {
+            !n.contains("vault-root")
+                && !n.contains("vault-dynamic-leaf")
+                && !n.contains("vault_static_leaf")
+        }),
+        "toggling ancestor to .secure() must scrub all descendant names: {:?}",
+        after.names
+    );
 }

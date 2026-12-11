@@ -7,10 +7,11 @@ use std::ptr::NonNull;
 
 use crate::platform::embed_frame::EmbedSurfaceEvent;
 use crate::render::Renderer;
-use crate::runtime::RuntimeCore;
+use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
+use crate::tooling::{AppSpec, runtime_for_configured};
 
-use super::{AttachedSurface, LayerHostCore};
+use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
 pub(crate) unsafe fn create_android_surface(
     instance: &wgpu::Instance,
@@ -35,33 +36,49 @@ pub(crate) unsafe fn create_android_surface(
 }
 
 impl LayerHostCore {
-    pub(super) unsafe fn from_native_window(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn from_native_window_with(
         native_window: *mut c_void,
         viewport: (f32, f32),
         scale: f32,
-    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
+        wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
+        wide_color_depth: crate::WideColorDepth,
+        transparent: bool,
+    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
+        let mut last_embed_err: Option<EmbedError> = None;
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let acquired = unsafe {
             crate::platform::android::prewarm::gpu_and_surface_configured(
                 native_window,
-                false,
+                transparent,
                 |gpu, surface| {
-                    Self::configure_embed_surface(
+                    match Self::configure_embed_surface(
                         gpu,
                         surface,
                         viewport,
                         scale,
                         true,
-                        false,
-                        crate::WideColorBlend::Linear,
-                        crate::WideColorDepth::Float16,
-                        false,
+                        wide_color,
+                        wide_color_blend,
+                        wide_color_depth,
+                        transparent,
                         "embedded native surface has no supported wgpu surface configuration",
-                    )
-                    .map_err(String::from)
+                    ) {
+                        Ok(configured) => {
+                            last_embed_err = None;
+                            Ok(configured)
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            last_embed_err = Some(err);
+                            Err(msg)
+                        }
+                    }
                 },
             )
-        }?;
+        }
+        .map_err(|msg| last_embed_err.unwrap_or(EmbedError::Surface(msg)))?;
         let (config, vp, srgb_blend) = acquired.configured;
         Self::finish_from_configured(
             acquired.gpu,
@@ -69,12 +86,11 @@ impl LayerHostCore {
             config,
             vp,
             srgb_blend,
-            false,
-            crate::WideColorBlend::Linear,
-            crate::WideColorDepth::Float16,
-            false,
+            wide_color,
+            wide_color_blend,
+            wide_color_depth,
+            transparent,
         )
-        .map_err(String::from)
     }
 
     pub(super) unsafe fn attach_native_window(
@@ -99,7 +115,7 @@ impl LayerHostCore {
                 &self.gpu,
                 self.has_presented,
                 native_window,
-                false,
+                transparent,
                 |gpu, surface| {
                     Self::configure_embed_surface(
                         gpu,
@@ -145,5 +161,204 @@ impl LayerHostCore {
         self.suspended = vp.suspended;
         rt.set_viewport(vp.logical, vp.scale);
         Ok(acquired.replaced_gpu)
+    }
+}
+
+impl<S: 'static> LayerHost<S> {
+    /// Attaches a new Rune runtime and GPU surface to an Android `ANativeWindow *`.
+    ///
+    /// # Safety
+    /// `native_window` must be a valid `ANativeWindow` pointer that outlives the attached
+    /// surface (call [`Self::detach_surface`] before `ANativeWindow_release` or returning from
+    /// `SurfaceHolder.Callback.surfaceDestroyed`).
+    pub unsafe fn from_native_window(
+        native_window: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+    ) -> Result<Self, String> {
+        // SAFETY: caller upholds `from_native_window`'s safety contract.
+        unsafe { Self::from_native_window_configured(native_window, spec, state, viewport, scale, dark, wake, None) }
+    }
+
+    /// Attaches a configured [`App`](crate::App) and GPU surface to an Android `ANativeWindow *`,
+    /// forwarding runtime settings and hooks (`recover_panics`, `recover_panics_with`, `on_panic`,
+    /// `capture_panic_location`, `srgb_blend`, input/visibility hooks, etc.), wide-color settings,
+    /// transparency (`App::transparent`), color scheme, and any attached [`Compositor`](crate::compose::Compositor).
+    ///
+    /// Window-shell lifecycle hooks (`on_window`, `on_ready`, `on_close`, `on_quit`, etc.) stay
+    /// host-owned and are not invoked by `LayerHost`. Use [`App::new_with`](crate::App::new_with)
+    /// when passing prebuilt state.
+    ///
+    /// # Safety
+    /// `native_window` must be a valid `ANativeWindow` pointer that outlives the attached
+    /// surface (call [`Self::detach_surface`] before `ANativeWindow_release` or returning from
+    /// `SurfaceHolder.Callback.surfaceDestroyed`).
+    pub unsafe fn from_native_window_app(
+        native_window: *mut c_void,
+        app: crate::App<S>,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+    ) -> Result<Self, EmbedError> {
+        // SAFETY: caller upholds `from_native_window_app`'s safety contract.
+        unsafe {
+            Self::from_native_window_app_with_options(
+                native_window,
+                app,
+                viewport,
+                scale,
+                dark,
+                wake,
+                LayerHostOptions::default(),
+            )
+        }
+    }
+
+    /// Like [`Self::from_native_window_app`], also applying [`LayerHostOptions`] (transparency is
+    /// enabled if either `options.transparent(true)` or `app.transparent(true)` was requested).
+    ///
+    /// # Safety
+    /// `native_window` must be a valid `ANativeWindow` pointer that outlives the attached
+    /// surface (call [`Self::detach_surface`] before `ANativeWindow_release` or returning from
+    /// `SurfaceHolder.Callback.surfaceDestroyed`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_native_window_app_with_options(
+        native_window: *mut c_void,
+        mut app: crate::App<S>,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        options: LayerHostOptions,
+    ) -> Result<Self, EmbedError> {
+        let transparent = options.is_transparent() || app.window_options.transparent;
+        let wide_color = app.wide_color;
+        let wide_color_blend = app.wide_color_blend;
+        let wide_color_depth = app.wide_color_depth;
+        let color_scheme = app.color_scheme;
+        let compositor = app.compositor.take();
+        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` until detached.
+        let (core, size, scale, now) = unsafe {
+            LayerHostCore::from_native_window_with(
+                native_window,
+                viewport,
+                scale,
+                wide_color,
+                wide_color_blend,
+                wide_color_depth,
+                transparent,
+            )
+        }?;
+        let (spec, state, _shared, runtime_config) = app.into_parts(None);
+        let eff_dark = color_scheme.effective_dark(crate::ColorScheme::System, dark);
+        let mut host = Self::finish_android_host(
+            core,
+            &spec,
+            *state,
+            size,
+            scale,
+            eff_dark,
+            wake,
+            Some(runtime_config),
+            wide_color_depth,
+            now,
+        );
+        host.rt.core_mut().host.set_color_scheme(color_scheme);
+        if let Some(compositor) = compositor {
+            host = host.with_boxed_compositor(compositor);
+        }
+        Ok(host)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn from_native_window_configured(
+        native_window: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        config: Option<crate::app::RuntimeConfig<S>>,
+    ) -> Result<Self, String> {
+        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` until detached.
+        let (core, size, scale, now) = unsafe {
+            LayerHostCore::from_native_window_with(
+                native_window,
+                viewport,
+                scale,
+                false,
+                crate::WideColorBlend::Linear,
+                crate::WideColorDepth::Float16,
+                false,
+            )
+        }
+        .map_err(String::from)?;
+        Ok(Self::finish_android_host(
+            core,
+            spec,
+            state,
+            size,
+            scale,
+            dark,
+            wake,
+            config,
+            crate::WideColorDepth::Float16,
+            now,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_android_host(
+        mut core: LayerHostCore,
+        spec: &AppSpec<S>,
+        state: S,
+        size: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        config: Option<crate::app::RuntimeConfig<S>>,
+        wide_color_depth: crate::WideColorDepth,
+        now: Instant,
+    ) -> Self {
+        let host_wake = wake.clone();
+        let mut rt = *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, config);
+        rt.set_touch_controls(true);
+        rt.core_mut().host.open_urls_natively = true;
+        rt.core_mut().host.text_menus = true;
+        rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+        rt.set_system_accent(crate::system_accent());
+        rt.set_wide_color_depth(wide_color_depth);
+        core.configure_runtime(rt.core_mut(), now);
+        let mut frame_capture = crate::frame::capture::CaptureClient::default();
+        frame_capture.connect(host_wake.clone());
+        Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt }
+    }
+
+    /// Reattaches a fresh Android `ANativeWindow *` after [`Self::detach_surface`], keeping
+    /// the existing [`Runtime`](crate::Runtime) and app state intact.
+    ///
+    /// # Safety
+    /// `native_window` must be a valid `ANativeWindow` pointer that outlives the attached
+    /// surface until the next [`Self::detach_surface`] or drop.
+    pub unsafe fn attach_native_window(
+        &mut self,
+        native_window: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(), String> {
+        // SAFETY: caller upholds `attach_native_window`'s safety contract.
+        let gpu_replaced = unsafe {
+            self.core.attach_native_window(self.rt.core_mut(), native_window, viewport, scale)
+        }?;
+        if gpu_replaced && let Some(c) = self.compositor.as_mut() {
+            c.release_gpu();
+        }
+        Ok(())
     }
 }

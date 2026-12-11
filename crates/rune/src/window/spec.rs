@@ -465,6 +465,9 @@ impl<S: 'static> WindowSpec<S> {
         /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,
         /// like [`App::recover_panics`].
         recover_panics(enabled: bool);
+        /// Opts into capturing `file:line:col` locations into [`crate::PanicReport::location`],
+        /// like [`App::capture_panic_location`].
+        capture_panic_location(enabled: bool);
         /// Opts this window into panic recovery with a custom fallback view, like
         /// [`App::recover_panics_with`].
         recover_panics_with(fallback: impl Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El + 'static);

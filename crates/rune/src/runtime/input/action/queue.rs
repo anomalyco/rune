@@ -497,7 +497,6 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
     })
 }
 
-#[cfg(debug_assertions)]
 pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
     match action {
         Action::PointerMove(path, _)

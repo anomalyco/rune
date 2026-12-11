@@ -35,6 +35,8 @@ mod virtual_pose_tests;
 mod virtual_window;
 
 pub(in crate::runtime::paint) use fallback::BakedRetainedFallback;
+#[cfg(test)]
+pub(in crate::runtime::paint) use fallback::repack_fade_for_clip;
 use fallback::apply_composite_shifts;
 
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
@@ -45,6 +47,8 @@ pub(in crate::runtime::paint) struct RetainedOpenArgs {
     pub(in crate::runtime::paint) r_exact: [f32; 4],
     pub(in crate::runtime::paint) clip_px: [f32; 4],
     pub(in crate::runtime::paint) fade: [f32; 4],
+    pub(in crate::runtime::paint) fade_origin: [f32; 4],
+    pub(in crate::runtime::paint) parent_rigid: [f32; 2],
     pub(in crate::runtime::paint) has_rounded_clip: bool,
     pub(in crate::runtime::paint) is_turned: bool,
     pub(in crate::runtime::paint) in_cache: bool,
@@ -289,7 +293,7 @@ impl RuntimeCore {
             args.r_exact[3] / s,
         );
         let vp_px = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
-        let outer_clip_px = [
+        let mut outer_clip_px = [
             args.clip_px[0].max(vp_px[0]),
             args.clip_px[1].max(vp_px[1]),
             args.clip_px[2].min(vp_px[2]),
@@ -343,16 +347,29 @@ impl RuntimeCore {
             && identity_box_pose;
 
         if !fixed_viewport_box {
-            *clip = NO_CLIP;
-            *pinh_clip = NO_CLIP;
-            if !*visible
-                && args.r_exact[2] >= cull_rect_px[0]
-                && args.r_exact[0] <= cull_rect_px[2]
-                && args.r_exact[3] >= cull_rect_px[1]
-                && args.r_exact[1] <= cull_rect_px[3]
-            {
-                *visible = true;
-                self.paint.seen.set(i, true);
+            if let Some(baked) = baked {
+                if spec.scroll.is_some() {
+                    let snap_edge = |v: f32| if baked.gliding { v } else { v.round() };
+                    outer_clip_px = [
+                        outer_clip_px[0].max(snap_edge(args.r_exact[0])),
+                        outer_clip_px[1].max(snap_edge(args.r_exact[1])),
+                        outer_clip_px[2].min(snap_edge(args.r_exact[2])),
+                        outer_clip_px[3].min(snap_edge(args.r_exact[3])),
+                    ];
+                }
+                *clip = outer_clip_px;
+            } else {
+                *clip = NO_CLIP;
+                *pinh_clip = NO_CLIP;
+                if !*visible
+                    && args.r_exact[2] >= cull_rect_px[0]
+                    && args.r_exact[0] <= cull_rect_px[2]
+                    && args.r_exact[3] >= cull_rect_px[1]
+                    && args.r_exact[1] <= cull_rect_px[3]
+                {
+                    *visible = true;
+                    self.paint.seen.set(i, true);
+                }
             }
             self.paint.keep.cycles.begin_retained_capture();
         }
@@ -368,6 +385,11 @@ impl RuntimeCore {
         let mask_start = self.paint.layer_masks.len();
         let material_start = self.paint.materials.len();
 
+        self.paint.fast.retained_unshiftable_shape = false;
+        self.paint.fast.retained_unquantized_tri = false;
+        self.paint.fast.retained_parent_rigid = args.parent_rigid;
+        self.paint.fast.retained_outer_fade = args.fade;
+        self.paint.fast.retained_outer_fade_origin = args.fade_origin;
         let prefer_threaded = early_fallback.is_none() && spec.prefer_threaded;
         let bridge = self.ensure_present_bridge(prefer_threaded);
         bridge.open_fallback_baked = baked.map(|b| (i, b.gliding, b.scroll_delta, b.moving));

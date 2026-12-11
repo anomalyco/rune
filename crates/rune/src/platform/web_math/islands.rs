@@ -240,6 +240,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             };
             let (mut one, stall) = self.core.begin_update(&app);
             if self.core.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
                     Ok(changed) => { self.core.finish_update(&mut app, stall, one, changed, false); }
                     Err(payload) => {
@@ -317,6 +318,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             };
             let (mut one, stall) = self.core.begin_update(&app);
             if self.core.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
                     Ok(()) => { self.core.finish_update(&mut app, stall, one, true, false); }
                     Err(payload) => {

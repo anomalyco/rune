@@ -30,6 +30,9 @@ fn instant_update<S>(rt: &mut Runtime<S>, f: impl FnOnce(&mut S)) {
 
 #[test]
 fn recent_virtuals_trim_unused_keeps_fresh_evicts_aged_and_shrinks_empty_slack() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(MemoCache::COLD_MAX_AGE_SECS, 60.0);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     assert_eq!(MemoCache::COLD_MAX_AGE_SECS, 15.0);
 
     let mut recent = RecentVirtuals::default();
@@ -126,16 +129,16 @@ fn recent_virtuals_trim_unused_handles_nonfinite_backward_clock_and_pending_entr
     assert_eq!(recent.parked_at_s("exited"), Some(30.0));
     assert_eq!(recent.total_keys(), 24);
 
-    recent.trim_unused(44.999);
+    recent.trim_unused(30.0 + MemoCache::COLD_MAX_AGE_SECS - 0.001);
     assert!(
         recent.contains_key("exited"),
-        "still within 15 s after first sweep stamp"
+        "still within COLD_MAX_AGE_SECS after first sweep stamp"
     );
 
-    recent.trim_unused(45.0);
+    recent.trim_unused(30.0 + MemoCache::COLD_MAX_AGE_SECS);
     assert!(
         !recent.contains_key("exited"),
-        "expires 15 s after first sweep stamp"
+        "expires at COLD_MAX_AGE_SECS after first sweep stamp"
     );
     assert_eq!(recent.total_keys(), 0);
     assert_eq!(recent.capacity(), 0);
@@ -157,8 +160,8 @@ fn recent_virtuals_trim_unused_shrinks_deque_slack_partially_and_when_empty() {
     assert!(peak_cap >= RECENT_VIRTUALS_CAP);
     assert_eq!(recent.total_keys(), RECENT_VIRTUALS_CAP * 10);
 
-    // At 15.0 s: oldest 14 tabs expire, newest 2 stay warm, deque slack shrinks below peak.
-    recent.trim_unused(15.0);
+    // At COLD_MAX_AGE_SECS: oldest 14 tabs expire, newest 2 stay warm, deque slack shrinks below peak.
+    recent.trim_unused(MemoCache::COLD_MAX_AGE_SECS);
     assert_eq!(recent.len(), 2);
     assert_eq!(recent.total_keys(), 20);
     assert!(recent.contains_key("tab-14"));
@@ -169,8 +172,8 @@ fn recent_virtuals_trim_unused_shrinks_deque_slack_partially_and_when_empty() {
         recent.capacity()
     );
 
-    // At 25.0 s: final 2 tabs expire and capacity drops to 0.
-    recent.trim_unused(25.0);
+    // At 10.0 + COLD_MAX_AGE_SECS: final 2 tabs expire and capacity drops to 0.
+    recent.trim_unused(10.0 + MemoCache::COLD_MAX_AGE_SECS);
     assert_eq!(recent.len(), 0);
     assert_eq!(recent.total_keys(), 0);
     assert_eq!(recent.capacity(), 0);
@@ -311,8 +314,11 @@ fn runtime_trim_unused_expires_aged_parked_virtuals_preserves_mounted_and_update
     for _ in 0..8 {
         rt.frame(1.0 / 60.0);
     }
-    // Sustained loop-only frames until t = 28.999 (14.999 s since 14.0): still kept warm.
-    rt.frame.test_clock_mut().unwrap().seek(28.999);
+    // Sustained loop-only frames until just below COLD_MAX_AGE_SECS since 14.0: still kept warm.
+    rt.frame
+        .test_clock_mut()
+        .unwrap()
+        .seek(14.0 + MemoCache::COLD_MAX_AGE_SECS - 0.001);
     assert!(rt.frame(1.0 / 60.0), "spinner keeps window animating");
     rt.core_mut().trim_unused();
     assert!(
@@ -339,8 +345,11 @@ fn runtime_trim_unused_expires_aged_parked_virtuals_preserves_mounted_and_update
     );
     let commits_before = rt.stats.commits;
 
-    // At t = 29.0 (15.0 s since 14.0): aged parked tab A expires while mounted tab B stays intact.
-    rt.frame.test_clock_mut().unwrap().seek(29.0);
+    // At 14.0 + COLD_MAX_AGE_SECS: aged parked tab A expires while mounted tab B stays intact.
+    rt.frame
+        .test_clock_mut()
+        .unwrap()
+        .seek(14.0 + MemoCache::COLD_MAX_AGE_SECS);
     rt.core_mut().trim_unused();
     assert!(
         !rt.core().commit.dirty,

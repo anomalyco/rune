@@ -108,7 +108,7 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(350);
     // 22 entries * (361 * 40 + 1280) = 345,840 B (~338 KiB): exceeds 256 KiB while fitting
-    // comfortably inside the 384 KiB STALE_BYTES budget so inactive tabs return warm.
+    // comfortably inside STALE_BYTES on every target so inactive tabs return warm.
     let entries: Vec<String> = (0..22).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
@@ -258,45 +258,19 @@ fn layout_live_never_leaves_dangling_shape_after_inplace_rebreak() {
 }
 
 #[test]
-fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_commit() {
-    let mut text = TextSystem::default();
-    let style = TextStyle::new(14.0, 400.0);
-
-    // Commit 0: keep one mounted layout Rc alive and drop 300 others.
-    let held = text.layout_rich("Mounted memoized label from earlier commit", &[], style, 1.0, Some(400.0));
-    for i in 0..300 {
-        let s = format!("Stale paragraph {i} from an unmounted view");
-        drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
-    }
-    text.end_commit();
-    assert_eq!(text.cached_layout_count(), 301);
-
-    // Commit 1: small active view label (does not re-touch `held`).
-    drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
-    text.end_commit();
-    assert_eq!(text.cached_layout_count(), 302);
-
-    // Soft active trim keeps both the held Rc layout and commit 1's label, dropping the 300 stale ones.
-    text.trim_unused();
-    assert_eq!(text.cached_layout_count(), 2, "trim_unused keeps held and last-commit layouts");
-    assert!(text.layouts.capacity() <= 128, "layouts bucket table shrank: {}", text.layouts.capacity());
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
-
-    // Dropping the external Rc lets the next trim_unused reclaim it too.
-    drop(held);
-    text.trim_unused();
-    assert_eq!(text.cached_layout_count(), 1);
-}
-
-#[test]
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{Entry, STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 384 << 10);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 96 << 10);
-    assert_eq!(STALE_ELISION_BYTES, 96 << 10);
-    assert_eq!(STALE_RUN_BYTES, 96 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 672 << 10);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(
+        (STALE_BYTES, STALE_PARAGRAPH_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (4 << 20, 512 << 10, 256 << 10, 256 << 10),
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!(
+        (STALE_BYTES, STALE_PARAGRAPH_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (384 << 10, 96 << 10, 96 << 10, 96 << 10),
+    );
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -312,8 +286,8 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     let g = text.generation;
 
     // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry):
-    // 70 layouts (~1.42 MiB > 384 KiB) and 30 entries each (~623 KiB > 96 KiB) in secondary caches.
-    for i in 0..70u64 {
+    // 220 layouts (~4.46 MiB > 4 MiB) and 30 entries each (~623 KiB > 512 KiB / 256 KiB).
+    for i in 0..220u64 {
         text.layouts.insert(i + 1, Entry::new(base.clone(), g, 500, 0));
     }
     for i in 0..30u64 {

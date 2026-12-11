@@ -4,7 +4,6 @@ mod dispatch;
 mod host_callbacks;
 mod queue;
 
-#[cfg(debug_assertions)]
 pub(in crate::runtime) use queue::action_path;
 pub(crate) use queue::merge;
 pub(in crate::runtime) use queue::{ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler, nodes_local_only, order_drag_ends};
@@ -294,6 +293,8 @@ impl RuntimeCore {
         let live_label = live_only_handler(&action);
         let element_local = self.action_local_only(&action);
         let is_physical = matches!(action, Action::Physical(..));
+        let panic_el = self.panic_recovery_enabled().then(|| action_path(&action).map(str::to_owned)).flatten();
+        let _panic_loc = panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
         let caught = if self.panic_recovery_enabled() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_action_inner(app, action, &mut one)
@@ -309,7 +310,7 @@ impl RuntimeCore {
             Ok(ran) => ran,
             Err(payload) => {
                 drop(one);
-                self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                self.handle_caught_panic_in(app, panic_recovery::PanicPhase::Handler, panic_el.as_deref(), payload);
                 return ActionResult { ran: true, shared: true, retained_only: false };
             }
         };

@@ -5,15 +5,15 @@
 
 #![forbid(unsafe_code)]
 
+mod name;
 pub(crate) mod ring;
 
 use std::collections::VecDeque;
 use std::mem::size_of;
 
-use zeroize::Zeroize;
-
 use crate::runtime::HashMap;
 
+pub(crate) use self::name::{RecEvent, RecState, TapeName};
 pub(crate) use self::ring::{DeltaRing, FrameClock, Mark};
 
 /// An element's presented state, quantized: x, y, w, h in hundredths of a point and opacity in
@@ -39,126 +39,8 @@ fn next_compact_at(live: usize) -> usize {
     live.saturating_add(live / 2).max(COMPACT_AT)
 }
 
-/// Interned element name on a [`Tape`] or [`Clip`](super::Clip).
-///
-/// Static `El::trace_name` labels and empty/redacted slots borrow `&'static str` with zero heap
-/// allocation; dynamic keys and paths freeze into an exact-fit `Box<str>` with zero `String`
-/// capacity-doubling slack.
-#[derive(Clone, Debug, Eq)]
-pub(crate) enum TapeName {
-    Static(&'static str),
-    Dyn(Box<str>),
-}
-
-const _: () = assert!(size_of::<TapeName>() <= size_of::<String>());
-
-impl TapeName {
-    pub(crate) const EMPTY: Self = Self::Static("");
-
-    #[inline]
-    pub(crate) fn from_dyn(mut s: String) -> Self {
-        if s.is_empty() {
-            if s.capacity() > 0 {
-                s.zeroize();
-            }
-            Self::EMPTY
-        } else if s.capacity() != s.len() {
-            let boxed: Box<str> = Box::from(s.as_str());
-            s.zeroize();
-            Self::Dyn(boxed)
-        } else {
-            Self::Dyn(s.into_boxed_str())
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_str(&self) -> &str {
-        match self {
-            Self::Static(s) => s,
-            Self::Dyn(b) => b,
-        }
-    }
-
-    /// Exact Rust-heap bytes owned by this name (`0` for static/empty, `len` for dynamic `Box<str>`).
-    #[inline]
-    pub(crate) fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Static(_) => 0,
-            Self::Dyn(b) => b.len(),
-        }
-    }
-
-    /// Volatile-zeroizes any dynamic heap buffer and resets this slot to [`Self::EMPTY`].
-    #[inline]
-    fn zeroize_and_clear(&mut self) {
-        if let Self::Dyn(boxed) = std::mem::replace(self, Self::EMPTY) {
-            let mut s = String::from(boxed);
-            s.zeroize();
-        }
-    }
-}
-
-impl std::ops::Deref for TapeName {
-    type Target = str;
-    #[inline(always)]
-    fn deref(&self) -> &str { self.as_str() }
-}
-impl AsRef<str> for TapeName {
-    #[inline(always)]
-    fn as_ref(&self) -> &str { self.as_str() }
-}
-impl PartialEq for TapeName {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
-}
-impl PartialEq<str> for TapeName {
-    #[inline]
-    fn eq(&self, other: &str) -> bool { self.as_str() == other }
-}
-impl PartialEq<&str> for TapeName {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
-}
-
 /// Rust-heap capacity held by live [`Rewind`](super::Rewind) tapes.
 pub(crate) static REWIND_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.rewind");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecState {
-    NeedsSync,
-    Synced { writer_id: u64, viewport_bits: (u32, u32) },
-    Paused,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecEvent {
-    Freeze,
-    Resume,
-    MarkNeedsSync,
-    EndFullFrame { writer_id: u64, viewport_bits: (u32, u32) },
-}
-
-impl RecState {
-    #[inline]
-    pub(crate) fn step(&mut self, event: RecEvent) {
-        *self = match (*self, event) {
-            (_, RecEvent::Freeze) => RecState::Paused,
-            (RecState::Paused, RecEvent::Resume) => RecState::NeedsSync,
-            (state, RecEvent::Resume) => state,
-            (RecState::Paused, RecEvent::MarkNeedsSync) => RecState::Paused,
-            (_, RecEvent::MarkNeedsSync) => RecState::NeedsSync,
-            (RecState::Paused, RecEvent::EndFullFrame { .. }) => RecState::Paused,
-            (_, RecEvent::EndFullFrame { writer_id, viewport_bits }) => {
-                RecState::Synced { writer_id, viewport_bits }
-            }
-        };
-    }
-
-    #[inline]
-    pub(crate) fn is_paused(self) -> bool {
-        matches!(self, RecState::Paused)
-    }
-}
 
 #[inline]
 fn viewport_bits(viewport: (f32, f32)) -> (u32, u32) {
@@ -262,12 +144,31 @@ pub(crate) struct Tape {
 impl Tape {
     pub(crate) fn new(window: f64, max_bytes: usize) -> Tape {
         Tape {
-            window, max_bytes, rec: RecState::NeedsSync, privacy_safe: false, viewport: (0.0, 0.0),
-            ids: HashMap::default(), node_ids: Vec::new(), names: Vec::new(), static_names: Vec::new(),
-            name_bytes: 0, name_heap_bytes: 0, evicted_frames: 0, omitted_dynamic_names: 0,
-            last: Vec::new(), seen: Vec::new(), present: Vec::new(), next_present: Vec::new(),
-            serial: 0, open: None, clock: FrameClock::default(), frames: VecDeque::new(),
-            ring: DeltaRing::new(), base: Vec::new(), live_base_count: 0, compact_at: COMPACT_AT,
+            window,
+            max_bytes,
+            rec: RecState::NeedsSync,
+            privacy_safe: false,
+            viewport: (0.0, 0.0),
+            ids: HashMap::default(),
+            node_ids: Vec::new(),
+            names: Vec::new(),
+            static_names: Vec::new(),
+            name_bytes: 0,
+            name_heap_bytes: 0,
+            evicted_frames: 0,
+            omitted_dynamic_names: 0,
+            last: Vec::new(),
+            seen: Vec::new(),
+            present: Vec::new(),
+            next_present: Vec::new(),
+            serial: 0,
+            open: None,
+            clock: FrameClock::default(),
+            frames: VecDeque::new(),
+            ring: DeltaRing::new(),
+            base: Vec::new(),
+            live_base_count: 0,
+            compact_at: COMPACT_AT,
             #[cfg(any(test, not(target_arch = "wasm32")))]
             evicted_nonempty_frames: 0,
             #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -306,6 +207,7 @@ impl Tape {
     /// from dynamic runtime keys/paths. When `privacy_safe` is enabled (or `secure` is true),
     /// `dynamic_name` is never invoked or stored. If an already-interned node transitions to
     /// `secure`, its stored name is cleared and zeroized in place.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn sample_tagged(
         &mut self,
@@ -315,28 +217,71 @@ impl Tape {
         static_name: Option<&'static str>,
         dynamic_name: impl FnOnce() -> String,
     ) {
-        let id = match self.ids.get(&node) {
-            Some(&id) => {
-                if secure {
-                    self.scrub_name(id);
-                }
-                id
-            }
-            None => {
+        self.sample_tagged_with(node, q, secure, static_name, || {
+            TapeName::from_dyn(dynamic_name())
+        });
+    }
+
+    /// Borrowed `&str` counterpart to [`Self::sample_tagged`], interning dynamic keys/paths into
+    /// an exact-fit `Box<str>` in one allocation without an intermediate `String`.
+    #[inline]
+    pub(crate) fn sample_tagged_str<'a>(
+        &mut self,
+        node: u64,
+        q: Q,
+        secure: bool,
+        static_name: Option<&'static str>,
+        dynamic_name: impl FnOnce() -> &'a str,
+    ) {
+        self.sample_tagged_with(node, q, secure, static_name, || {
+            TapeName::from_str(dynamic_name())
+        });
+    }
+
+    #[inline]
+    fn sample_tagged_with(
+        &mut self,
+        node: u64,
+        q: Q,
+        secure: bool,
+        static_name: Option<&'static str>,
+        make_dyn: impl FnOnce() -> TapeName,
+    ) {
+        let (id, existed) = match self.ids.entry(node) {
+            std::collections::hash_map::Entry::Occupied(entry) => (*entry.get(), true),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 // Always keep secure nodes anonymous (neither dynamic keys nor static trace names).
-                if secure {
+                let (name, is_static) = if secure {
                     self.omitted_dynamic_names = self.omitted_dynamic_names.saturating_add(1);
-                    self.intern(node, TapeName::EMPTY, false)
+                    (TapeName::EMPTY, false)
                 } else if let Some(s) = static_name {
-                    self.intern(node, TapeName::Static(s), true)
+                    (TapeName::Static(s), true)
                 } else if self.privacy_safe {
                     self.omitted_dynamic_names = self.omitted_dynamic_names.saturating_add(1);
-                    self.intern(node, TapeName::EMPTY, false)
+                    (TapeName::EMPTY, false)
                 } else {
-                    self.intern(node, TapeName::from_dyn(dynamic_name()), false)
-                }
+                    (make_dyn(), false)
+                };
+                assert!(
+                    self.names.len() <= MAX_ID as usize,
+                    "rewind tape exceeded 27-bit element ID limit ({MAX_ID})"
+                );
+                let id = self.names.len() as u32;
+                self.name_bytes = self.name_bytes.saturating_add(name.len() as u64);
+                self.name_heap_bytes = self.name_heap_bytes.saturating_add(name.heap_bytes());
+                self.node_ids.push(node);
+                self.names.push(name);
+                self.static_names.push(is_static);
+                entry.insert(id);
+                self.last.push([i32::MIN; FIELDS]);
+                self.seen.push(0);
+                self.base.push(None);
+                (id, false)
             }
         };
+        if existed && secure {
+            self.scrub_name(id);
+        }
         self.record_sample(id, q);
     }
 
@@ -366,24 +311,6 @@ impl Tape {
         } else {
             *slot = TapeName::EMPTY;
         }
-    }
-
-    fn intern(&mut self, node: u64, name: TapeName, is_static: bool) -> u32 {
-        assert!(
-            self.names.len() <= MAX_ID as usize,
-            "rewind tape exceeded 27-bit element ID limit ({MAX_ID})"
-        );
-        let id = self.names.len() as u32;
-        self.name_bytes = self.name_bytes.saturating_add(name.len() as u64);
-        self.name_heap_bytes = self.name_heap_bytes.saturating_add(name.heap_bytes());
-        self.node_ids.push(node);
-        self.names.push(name);
-        self.static_names.push(is_static);
-        self.ids.insert(node, id);
-        self.last.push([i32::MIN; FIELDS]);
-        self.seen.push(0);
-        self.base.push(None);
-        id
     }
 
     fn record_sample(&mut self, id: u32, q: Q) {
@@ -443,16 +370,22 @@ impl Tape {
     pub(crate) fn can_record_unchanged(&self, writer_id: u64, viewport: (f32, f32)) -> bool {
         match self.rec {
             RecState::Paused => true,
-            RecState::Synced { writer_id: w, viewport_bits: v } => {
-                w == writer_id && v == viewport_bits(viewport) && !self.frames.is_empty()
-            }
+            RecState::Synced {
+                writer_id: w,
+                viewport_bits: v,
+            } => w == writer_id && v == viewport_bits(viewport) && !self.frames.is_empty(),
             RecState::NeedsSync => false,
         }
     }
 
     /// Records a frame whose keyed/trace-named elements are bit-identical to the previous frame
     /// in O(1) time without modifying `serial`, `seen`, `present`, or `last`.
-    pub(crate) fn record_unchanged(&mut self, writer_id: u64, t: f64, viewport: (f32, f32)) -> bool {
+    pub(crate) fn record_unchanged(
+        &mut self,
+        writer_id: u64,
+        t: f64,
+        viewport: (f32, f32),
+    ) -> bool {
         if self.rec.is_paused() {
             return true;
         }
@@ -693,13 +626,19 @@ impl Tape {
     }
 
     fn evict_front_frame(&mut self) {
-        let Some(mark) = self.frames.pop_front() else { return };
+        let Some(mark) = self.frames.pop_front() else {
+            return;
+        };
         self.evicted_frames = self.evicted_frames.saturating_add(1);
         #[cfg(any(test, not(target_arch = "wasm32")))]
         if mark.byte_len > 0 {
             self.evicted_nonempty_frames = self.evicted_nonempty_frames.saturating_add(1);
         }
-        self.ring.drain_frame_into_base(mark.byte_len as usize, &mut self.base, &mut self.live_base_count);
+        self.ring.drain_frame_into_base(
+            mark.byte_len as usize,
+            &mut self.base,
+            &mut self.live_base_count,
+        );
         self.clock.on_pop_front(self.frames.front_mut());
     }
 
@@ -708,7 +647,9 @@ impl Tape {
             let front_t = self.clock.base_t;
             let expired = now.is_finite()
                 && (!front_t.is_finite() || front_t > now + 1e-5 || now - front_t > self.window);
-            if !expired && self.bytes() <= self.max_bytes { break; }
+            if !expired && self.bytes() <= self.max_bytes {
+                break;
+            }
             self.evict_front_frame();
         }
     }
@@ -737,7 +678,9 @@ impl Tape {
         let ids_bytes = if id_buckets == 0 {
             0
         } else {
-            id_buckets.saturating_mul(size_of::<(u64, u32)>() + 1).saturating_add(16)
+            id_buckets
+                .saturating_mul(size_of::<(u64, u32)>() + 1)
+                .saturating_add(16)
         };
         self.ring
             .heap_bytes()
@@ -764,16 +707,24 @@ impl Tape {
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn gauge_bytes(&self) -> usize { self.lease.bytes() }
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
     #[cfg(test)]
     #[inline]
-    pub(crate) fn name_heap_bytes(&self) -> usize { self.name_heap_bytes }
+    pub(crate) fn name_heap_bytes(&self) -> usize {
+        self.name_heap_bytes
+    }
     #[cfg(test)]
     #[inline]
-    pub(crate) fn live_base_count(&self) -> usize { self.live_base_count }
+    pub(crate) fn live_base_count(&self) -> usize {
+        self.live_base_count
+    }
     #[cfg(test)]
     #[inline]
-    pub(crate) fn compact_at(&self) -> usize { self.compact_at }
+    pub(crate) fn compact_at(&self) -> usize {
+        self.compact_at
+    }
 
     /// Decodes a frozen [`Clip`](super::Clip) frame's expanded absolute words into
     /// `(id, mask, values)` entries.

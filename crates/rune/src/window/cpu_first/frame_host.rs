@@ -12,7 +12,9 @@ use crate::frame::capture::CaptureClient;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo};
 use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
-use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Painted, Scene, ScrollBlit, Target, UploadPlan};
+use crate::render::cpu_boot::{
+    CpuPainter, NeedsGpu, Painted, Scene, ScrollBlit, Target, UploadPlan,
+};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::DriverBridge;
@@ -92,11 +94,26 @@ pub(in crate::window) struct CpuPresentPlan {
 }
 
 impl CpuPresentPlan {
-    fn from_painted(painter: &CpuPainter, painted: Painted, size: (u32, u32), stride: usize) -> Self {
+    fn from_painted(
+        painter: &CpuPainter,
+        painted: Painted,
+        size: (u32, u32),
+        stride: usize,
+    ) -> Self {
         let plan = painter.upload_plan_for(&painted, size, stride);
         let blit = plan.blit;
-        let uploads = if blit.is_some() { plan.uploads.to_vec() } else { Vec::new() };
-        Self { blit, uploads, present_rects: painted.rects, size, stride }
+        let uploads = if blit.is_some() {
+            plan.uploads.to_vec()
+        } else {
+            Vec::new()
+        };
+        Self {
+            blit,
+            uploads,
+            present_rects: painted.rects,
+            size,
+            stride,
+        }
     }
 
     /// Borrowed [`UploadPlan`] re-validated against the presenter's current `(size, stride)`.
@@ -154,11 +171,18 @@ pub(in crate::window) trait CpuFrameBackend {
         _host: &mut Host,
         _state: &mut CpuFrameState,
         _info: &mut StepInfo,
-    ) {}
+    ) {
+    }
     fn after_sync_platform(&mut self, _host: &mut Host, _info: &StepInfo) {}
     fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedFrame>;
     fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedFrame) -> bool;
     fn on_presented_win(&mut self, _win: &mut Win, _state: &CpuFrameState) {}
+    fn unchanged(&self) -> bool {
+        false
+    }
+    fn after_presented_ready(&self, _state: &CpuFrameState) -> bool {
+        true
+    }
     fn painter_of(win: &mut Win) -> Option<&mut CpuPainter>;
     fn after_submit(&mut self, _host: &mut Host, _info: &StepInfo) {}
     fn settle_flags(&self, host: &Host, state: &CpuFrameState, info: &StepInfo) -> (bool, bool);
@@ -220,11 +244,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         l.backoff_step(BackoffEvent::Lapsed);
         l.backoff_step(BackoffEvent::Presented);
         if self.host.frame_reports.wanted() {
-            let mon = l.window.current_monitor();
-            let hz = mon
-                .and_then(|m| m.refresh_rate_millihertz())
-                .map(|m| m as f64 / 1000.0);
-            self.host.frame_reports.set_refresh(hz);
+            self.host.frame_reports.set_refresh(l.cached_display_hz());
         }
     }
 
@@ -308,11 +328,13 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
 
     fn submit_and_present(&mut self, prepared: PreparedFrame, info: &StepInfo) -> Instant {
         self.encoded = self.host.frame_reports.stamp();
-        crate::window::frame_presented();
+        if !self.backend.unchanged() {
+            crate::window::frame_presented();
+        }
         if let Some(plan) = prepared.as_ref() {
             let rt = self.host.app.rt_mut();
             rt.record_presented_damage_u32(&plan.present_rects);
-            if B::RECORD_AFTER_PRESENTED {
+            if B::RECORD_AFTER_PRESENTED && self.backend.after_presented_ready(&self.state) {
                 let ids = rt.take_after_presented();
                 self.host
                     .record_window_presented(ids, Some(WaitKind::NextTurn { ready: false }));
@@ -350,46 +372,53 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
 
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
-        if B::METER_WHEN_HIDDEN || !self.state.hidden {
+        let unchanged = self.backend.unchanged();
+        if !unchanged && (B::METER_WHEN_HIDDEN || !self.state.hidden) {
             self.host.meter.presented();
         }
-        if !self.state.hidden {
+        if !unchanged && !self.state.hidden {
             self.host.note_desktop_frame_presented(now, submitted);
         }
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.state.frame_scope.end();
-        let counts = settle_cache_counts(self.state.ran_loop_step, self.host.app.rt());
-        self.host.frame_reports.set_cache_counts(counts);
-        crate::window::host::draw::emit_fast_paths_if_observed(
-            &self.host.frame_reports,
-            self.encoded,
-            self.host.app.rt(),
-            None,
-        );
-        let hidden = B::REPORT_HIDDEN && self.state.hidden;
-        self.host.frame_reports.drawn_with_present(
-            self.encoded,
-            self.encoded,
-            None,
-            now,
-            info.update_ms,
-            hidden,
-        );
-        self.host.app.inspect_frame();
+        if unchanged {
+            self.host.frame_reports.unchanged(None);
+        } else {
+            let counts = settle_cache_counts(self.state.ran_loop_step, self.host.app.rt());
+            self.host.frame_reports.set_cache_counts(counts);
+            crate::window::host::draw::emit_fast_paths_if_observed(
+                &self.host.frame_reports,
+                self.encoded,
+                self.host.app.rt(),
+                None,
+            );
+            let hidden = B::REPORT_HIDDEN && self.state.hidden;
+            self.host.frame_reports.drawn_with_present(
+                self.encoded,
+                self.encoded,
+                None,
+                now,
+                info.update_ms,
+                hidden,
+            );
+            self.host.app.inspect_frame();
+        }
         let (animating, rests) = self.backend.settle_flags(self.host, &self.state, info);
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
         let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
         let rt = self.host.app.rt();
-        self.host.idle = Presented::settle_core(
+        self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             rt,
             &l.config,
+            crate::window::surface::PresentedSurface::default(),
             animating,
             next_tick,
             rests,
             false,
+            cfg!(target_os = "macos"),
         );
         note_cpu_frame_rest(
             &mut self.host.rest,
@@ -487,14 +516,20 @@ pub(in crate::window) fn paint_cpu_buffer(
     let (w, h) = opts.size;
     let painted = {
         let (inst, atlas, imgs) = (&rt.instances, &rt.text.atlas, &rt.images);
-        let scene = Scene::new(inst, atlas, imgs, opts.size, rt.clear_color_for([w as f32, h as f32]))
-            .lcd(!rt.transparent && atlas.lcd)
-            .srgb_blend(rt.srgb_blend())
-            .fade_stops(rt.fade_stops())
-            .backdrop_filters(rt.backdrop_filters())
-            .native_surfaces(!rt.surfaces.is_empty())
-            .compositor(opts.has_comp)
-            .font_smoothing(rt.font_smoothing());
+        let scene = Scene::new(
+            inst,
+            atlas,
+            imgs,
+            opts.size,
+            rt.clear_color_for([w as f32, h as f32]),
+        )
+        .lcd(!rt.transparent && atlas.lcd)
+        .srgb_blend(rt.srgb_blend())
+        .fade_stops(rt.fade_stops())
+        .backdrop_filters(rt.backdrop_filters())
+        .native_surfaces(!rt.surfaces.is_empty())
+        .compositor(opts.has_comp)
+        .font_smoothing(rt.font_smoothing());
         let first = {
             let _encode = StageGuard::enter(FrameStage::Encode);
             painter.paint(&scene, &mut Target::with_stride(bytes, w, h, stride))
@@ -527,7 +562,10 @@ pub(in crate::window) fn paint_cpu_buffer(
         }
     };
     let (plan, degraded) = match painted {
-        Ok((p, deg)) => (CpuPresentPlan::from_painted(painter, p, opts.size, stride), deg),
+        Ok((p, deg)) => (
+            CpuPresentPlan::from_painted(painter, p, opts.size, stride),
+            deg,
+        ),
         Err((why, cause_idx)) => return CpuPaintOutcome::NeedsGpu { why, cause_idx },
     };
     if opts.sync_resident_caches {
@@ -571,7 +609,10 @@ pub(in crate::window) fn paint_cpu_frames(
     opts: CpuPaintOpts,
     allow_degraded: impl FnOnce(NeedsGpu) -> bool,
     post_paint: impl FnOnce(&mut [u8], usize, &[[u32; 4]]),
-) -> Result<(CpuPresentPlan, bool, Option<(NeedsGpu, Option<usize>)>), Option<(NeedsGpu, Option<usize>)>> {
+) -> Result<
+    (CpuPresentPlan, bool, Option<(NeedsGpu, Option<usize>)>),
+    Option<(NeedsGpu, Option<usize>)>,
+> {
     fill_cpu_masks(painter, rt);
     let canvas = frames.begin(opts.size).ok_or(None)?;
     if !canvas.kept {
@@ -589,7 +630,11 @@ pub(in crate::window) fn paint_cpu_frames(
         post_paint,
     ) {
         CpuPaintOutcome::Exact(plan) => Ok((plan, kept, None)),
-        CpuPaintOutcome::Degraded { plan, why, cause_idx } => Ok((plan, kept, Some((why, cause_idx)))),
+        CpuPaintOutcome::Degraded {
+            plan,
+            why,
+            cause_idx,
+        } => Ok((plan, kept, Some((why, cause_idx)))),
         CpuPaintOutcome::NeedsGpu { why, cause_idx } => Err(Some((why, cause_idx))),
     }
 }
@@ -633,128 +678,10 @@ pub(in crate::window) const fn initial_cpu_render_tier(
     }
 }
 
-/// Parameters for [`install_cpu_win`].
-pub(in crate::window) struct CpuWinInit {
-    pub(in crate::window) size: (u32, u32),
-    pub(in crate::window) scale: f32,
-    pub(in crate::window) usage: wgpu::TextureUsages,
-    pub(in crate::window) has_alpha: bool,
-    pub(in crate::window) visible: bool,
-    pub(in crate::window) settle_reveal: bool,
-    pub(in crate::window) launcher: bool,
-    pub(in crate::window) render_tier: Option<crate::RenderTier>,
-}
-
-/// Initializes runtime/host CPU-first state and installs `host.win` for a newly opened window.
-pub(in crate::window) fn install_cpu_win(
-    host: &mut Host,
-    window: Arc<Window>,
-    a11y: Option<crate::a11y::Adapter>,
-    native: Native,
-    init: CpuWinInit,
-) {
-    {
-        let rt = host.app.rt_mut();
-        let dark = crate::platform::preferences::window_dark(&window, host.args.theme.as_deref());
-        rt.set_system_dark(dark);
-        let (w, h) = (
-            init.size.0 as f32 / init.scale,
-            init.size.1 as f32 / init.scale,
-        );
-        rt.set_viewport((w, h), init.scale);
-        rt.set_renderer_kind(crate::RendererKind::Cpu);
-        rt.set_render_tier(init.render_tier);
-        clear_stale_resident_caches(rt);
-        if init.settle_reveal {
-            rt.settle_reveal();
-        }
-    }
-    host.shown = true;
-    if init.visible {
-        host.life.show();
-    }
-    host.idle = true;
-    host.app.set_live_visible(init.visible);
-    *crate::sync::lock_unpoisoned(&host.native_handle.native.window) = Arc::downgrade(&window);
-    #[cfg(target_os = "linux")]
-    if let Some(app_id) = host.app_id.as_deref() {
-        crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
-    }
-    let nh = &host.native_handle.native;
-    nh.number.store(
-        native_window_number(&window).unwrap_or(0),
-        Ordering::Release,
-    );
-    nh.concealed.store(false, Ordering::Release);
-    let alpha_mode = if init.has_alpha {
-        wgpu::CompositeAlphaMode::PreMultiplied
-    } else {
-        wgpu::CompositeAlphaMode::Opaque
-    };
-    let config = wgpu::SurfaceConfiguration {
-        usage: init.usage,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        width: init.size.0,
-        height: init.size.1,
-        present_mode: wgpu::PresentMode::AutoVsync,
-        desired_maximum_frame_latency: FRAME_LATENCY,
-        alpha_mode,
-        view_formats: vec![],
-        color_space: Default::default(),
-    };
-    let mut first_frame = FirstFrame::opened(crate::time::now());
-    if init.launcher {
-        first_frame.prepare(crate::time::now());
-    }
-    host.win = Some(Win {
-        a11y,
-        native,
-        first_frame,
-        surface: None,
-        config,
-        surface_ok: true,
-        swap_generation: 0,
-        surface_retries: SurfaceRetries::default(),
-        window,
-        backoff: Backoff::default(),
-        hidden_pace: HiddenPace::default(),
-        cursor: crate::cursor::os::OsCursor::new(),
-        pointer_grab: Default::default(),
-        alpha: None,
-        corners: None,
-        timer_frame: TimerFrame::default(),
-        loop_frame: LoopFrame::default(),
-        damage: Default::default(),
-        presented: None,
-        #[cfg(target_os = "windows")]
-        covered_draw: CoveredDraw::Current,
-        redraw: std::cell::Cell::new(Redraw::Idle),
-        display_hz: std::cell::Cell::default(),
-    });
-}
-
-/// Syncs inner size, viewport, screen origin, and initial focus/frame-cap after `announce_created`
-/// on Windows and Linux CPU-first windows.
+mod setup;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub(in crate::window) fn sync_cpu_win_after_create(host: &mut Host, notify_focus: bool) {
-    if let Some(w) = host.win.as_mut() {
-        let size = w.window.inner_size();
-        let scale = w.window.scale_factor() as f32;
-        let rt = host.app.rt_mut();
-        if size.width > 0 && size.height > 0 {
-            w.resize_surface(None, size, &mut host.meter);
-            let (cw, ch) = (w.config.width as f32, w.config.height as f32);
-            rt.set_viewport((cw / scale, ch / scale), scale);
-        }
-        sync_screen_origin_core(rt, &w.window);
-        let focused = w.window.has_focus();
-        host.pacing_config.focused = focused;
-        w.set_frame_cap(host.pacing_config.frame_cap());
-        if notify_focus && focused {
-            host.app.window_focus(true);
-        }
-    }
-}
+pub(in crate::window) use setup::sync_cpu_win_after_create;
+pub(in crate::window) use setup::{CpuWinInit, install_cpu_win};
 
 static FIRST_CPU: AtomicBool = AtomicBool::new(false);
 static FIRST_LAYOUT: AtomicBool = AtomicBool::new(false);

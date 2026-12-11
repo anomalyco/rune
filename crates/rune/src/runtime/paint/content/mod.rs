@@ -128,7 +128,7 @@ impl RuntimeCore {
             None
         } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();
-            self.paint_positioned_text(i, &b, text_color, sel_ranges, mark_ranges);
+            self.paint_positioned_text(i, &b, text_color, link_fx.as_ref(), sel_ranges, mark_ranges);
             Some(text_start)
         } else if self.tree.nodes[i].text().is_some() && self.tree.nodes[i].text_layout().is_some() {
             let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };

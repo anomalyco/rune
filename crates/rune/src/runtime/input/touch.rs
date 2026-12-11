@@ -106,6 +106,13 @@ impl Touch {
 
     #[inline]
     pub(super) fn state(&self) -> TouchState { self.state }
+
+    /// Live window-point position of a single active finger still in `Mode::Pending`
+    /// (within `TOUCH_SLOP`, before entering a pan, drag, edge swipe, long-press menu, or cancel).
+    #[inline]
+    pub(in crate::runtime) fn pending_pos(&self) -> Option<(f32, f32)> {
+        self.state.single().and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some(f.pos))
+    }
 }
 
 impl capture::PointerState {
@@ -122,6 +129,11 @@ impl capture::PointerState {
     /// Next wake deadline on the runtime clock for an armed touch hold, or `None` when idle.
     #[inline]
     pub(in crate::runtime) fn touch_hold_deadline(&self) -> Option<f64> { self.touch.hold_deadline() }
+
+    /// Live window-point position of a single pending touch finger, or `None` once it pans, drags,
+    /// triggers long-press, cancels, or lifts.
+    #[inline]
+    pub(in crate::runtime) fn touch_pending_pos(&self) -> Option<(f32, f32)> { self.touch.pending_pos() }
 }
 
 impl RuntimeCore {

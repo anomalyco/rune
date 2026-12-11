@@ -60,7 +60,8 @@ impl HeadlessRun {
     pub fn script(&self) -> Option<&Path> { self.script.as_deref() }
 
     /// The script's events in time order, expanded as Rune feeds them: a `tap` is a move, a
-    /// down and an up; `type` is one key per character at its `every` interval.
+    /// down, and an up; `type` is one character key per `every` interval delivered to the
+    /// currently focused element (focus the target first with `tap` or `focus_key`).
     pub fn events(&self) -> &[TimedEvent] { &self.events }
 
     /// The script's `mark` events, in time order: (name, seconds).
@@ -108,7 +109,13 @@ pub struct TimedEvent {
 pub enum ScriptEvent {
     /// `{"type": "mark", "name": …}`: a named point in time with no input effect.
     Mark(String),
-    /// A logical key; `repeat` is a held key's auto-repeat.
+    /// A logical key delivered to the currently focused element; `repeat` is a held key's
+    /// auto-repeat.
+    ///
+    /// Produced by `{"type": "key", ...}` (use `"cmd": true` for cross-platform primary
+    /// shortcuts — Command on macOS/iOS, Control on Linux/Windows — and `"ctrl": true` only for
+    /// physical Control) and by `{"type": "type", "text": ...}` (which types into the currently
+    /// focused element and ignores any `"key"` target; focus first with `"tap"` or `"focus_key"`).
     Key { key: KeyEvent, repeat: bool },
     /// `{"type": "key-up"}`: a logical key's release.
     KeyUp(KeyEvent),

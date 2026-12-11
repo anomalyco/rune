@@ -218,6 +218,19 @@ clauses and reconversion), Wayland (`zwp_text_input_v3`), Android (`InputConnect
 `selectable(true)` text, and `positioned_text(&PositionedText)` for glyph-less selectable and
 accessible text layers over externally rendered pages (such as PDF bitmaps).
 
+`text_input(&state.body, style)` is multi-line by default, but multi-line layout does not imply
+newline insertion on Return: plain Return follows the submit or `default_button` path (while
+Shift+Return and Option+Return insert `\n`). Document and code editors should opt in with
+`.return_inserts_newline(true)` so plain Return inserts a newline and `⌘Return` / `Ctrl+Return`
+submits:
+
+```rust
+text_input(&state.body, type_::BODY)
+    .min_h(160.0)
+    .return_inserts_newline(true)
+    .on_edit(|s: &mut State| &mut s.body)
+```
+
 ### Key routing
 
 OS keys (after global shortcuts and native menu key equivalents) route to the first step that
@@ -359,6 +372,43 @@ $S --window KEY --list-windows                 # select a secondary window or ov
 - **Playground (`App::playground`):** register component stories via `rune-register` and launch
   with `--playground` to browse stories across themes, scales, and reduced motion, or snapshot
   them headlessly by story ID.
+
+### Headless input scripts
+
+`--script FILE.json` replays a JSON array (or `{"events": [...]}`) of timestamped steps against
+the virtual clock.
+
+- **Focus before `type`:** A `"type"` step sends character key events to whichever element
+  currently has focus. Unlike pointer steps (`"tap"`, `"click"`, `"drag"`, `"wheel"`, `"scroll"`),
+  `"type"` does not focus or target an element named by a `"key"` field — a `"key"` field on
+  `"type"` is ignored as a typing target. Focus the editor first with `"tap"` or `"focus_key"`:
+
+  ```json
+  [
+    {"t": 0.10, "type": "tap", "key": "body-editor"},
+    {"t": 0.25, "type": "type", "text": "hello", "every": 0.02}
+  ]
+  ```
+
+  Use `{"t": 0.10, "focus_key": "body-editor"}` to move focus directly without a pointer click.
+
+- **Modifier flags (`cmd` versus `ctrl`):** `"key"`, `"key-up"`, and `"wheel"` steps accept
+  boolean modifier flags mapped through `mods_from_script`:
+
+  | Flag | Meaning | Use for |
+  | --- | --- | --- |
+  | `"cmd": true` | Cross-platform primary shortcut modifier (`Mods::cmd`, paired with `logo` / Command on macOS and iOS, and with `ctrl` / Control on Linux and Windows; dispatches `Key::Command` for single-byte ASCII `"name"` values) | Portable application shortcuts such as Save (`⌘S` / `Ctrl+S`) |
+  | `"ctrl": true` | Physical Control key only (`Mods::ctrl`; leaves `Mods::cmd` false — still matches `mod+...` via `Chord::matches` on Linux/Windows, but not `Mods::cmd` / `Key::Command` checks or `mod+...` on macOS/iOS) | Shortcuts that intentionally distinguish physical Control from the primary modifier (such as `Ctrl+Tab`) |
+  | `"shift": true` | Shift (`Mods::shift`) | Shifted chords and selection |
+  | `"alt": true` | Alt / Option (`Mods::alt`) | Alternate chords |
+  | `"logo": true` | Physical Super / Windows / Command key (`Mods::logo`; leaves `Mods::cmd` false) | Explicit Super / Win / Command bindings |
+
+  On Linux and Windows, use `"cmd": true` — not `"ctrl": true` — to exercise primary shortcuts
+  like Ctrl+S on the application command path:
+
+  ```json
+  {"t": 0.50, "type": "key", "name": "s", "cmd": true}
+  ```
 
 ### Recording clips
 

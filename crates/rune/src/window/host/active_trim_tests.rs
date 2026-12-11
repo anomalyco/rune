@@ -240,6 +240,12 @@ fn fires_periodically_during_continuous_activity_without_on_rest_and_stops_clean
         );
         assert_eq!(s.seen_clocks.len(), 3);
     });
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(
+        win.rt().text.cached_layout_count() >= 64,
+        "desktop RuntimeCore::trim_unused keeps recent stale layouts warm within STALE_BYTES",
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert!(
         win.rt().text.cached_layout_count() < 64,
         "RuntimeCore::trim_unused released stale text layouts before/with on_active_trim"
@@ -507,6 +513,9 @@ fn supports_replace_explicit_clear_dirty_return_and_panic_recovery() {
     }
     assert!(!trim_unused_app(&mut win_cleared));
     assert!(!win_cleared.rt().needs_commit());
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(win_cleared.rt().text.cached_layout_count() >= 64);
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert!(win_cleared.rt().text.cached_layout_count() < 64);
     win_cleared
         .rt

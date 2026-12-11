@@ -42,7 +42,6 @@ pub mod virtual_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 
-#[doc(hidden)]
 pub mod pacing;
 #[doc(hidden)]
 pub mod timing;
@@ -151,10 +150,12 @@ pub use threaded::ThreadedPacing;
 #[cfg(not(target_arch = "wasm32"))]
 pub use threaded::ThreadedPresenter;
 pub use timing::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
-pub use timing::fast_paths::{
-    FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
-    UploadRejectCounts,
-};
+pub use timing::fast_paths::CrossBoundaryCounts;
+pub use timing::fast_paths::FrameFastPaths;
+pub use timing::fast_paths::RemountBlockerCounts;
+pub use timing::fast_paths::RemountFastPathSnapshot;
+pub use timing::fast_paths::UploadFastPathSnapshot;
+pub use timing::fast_paths::UploadRejectCounts;
 pub use timing::gpu::{
     CompletedGpuTime, DamageFastPathSnapshot, DamageWholeReasons, FrameGpuStats, GpuMeta,
     damage_area_pct,

@@ -129,7 +129,7 @@ pub(super) struct NestedSnapshot {
     layout_origin: f64,
     tail_omitted: f64,
     pinned_header: Option<usize>,
-    pinned_fill: crate::el::virtual_list::PinnedFill,
+    overscan_fill: crate::el::virtual_list::OverscanFill,
     anchor: Option<(String, f64)>,
     anchor_offset: Option<f64>,
 }
@@ -144,7 +144,7 @@ impl NestedSnapshot {
         v.layout_origin = self.layout_origin;
         v.tail_omitted = self.tail_omitted;
         v.pinned_header = self.pinned_header;
-        v.set_pinned_fill(self.pinned_fill);
+        v.set_overscan_fill(self.overscan_fill);
         v.anchor = self.anchor;
         v.anchor_offset = self.anchor_offset;
     }
@@ -285,7 +285,7 @@ pub(super) fn verify_nested_lists(
             layout_origin: v.layout_origin,
             tail_omitted: v.tail_omitted,
             pinned_header: v.pinned_header,
-            pinned_fill: v.pinned_fill(),
+            overscan_fill: v.overscan_fill(),
             anchor: v.anchor.take(),
             anchor_offset: v.anchor_offset,
         };
@@ -347,7 +347,7 @@ fn precheck_nested(
     if !v.indexed
         || v.mounted.is_none()
         || v.is_restored_pending()
-        || v.has_deferred_pinned_fill()
+        || v.has_deferred_overscan_fill()
         || v.reveal_selected.is_some()
         || v.set_pos.is_some()
         || v.eager_set_items.is_some()

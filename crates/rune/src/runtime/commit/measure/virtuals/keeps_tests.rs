@@ -967,18 +967,18 @@ fn nested_independent_pinned_virtual_rows_keeps_deferred_fill_across_outer_keep_
     assert!(rt.frame(1.0 / 120.0), "nested pinned list schedules incremental fill");
     let inner_path = find_virtual_ending(&rt, "/inner-1");
     assert_eq!(rt.commit.virtuals[&inner_path].range, 89..100);
-    assert!(rt.commit.virtuals[&inner_path].has_deferred_pinned_fill());
+    assert!(rt.commit.virtuals[&inner_path].has_deferred_overscan_fill());
 
-    // Non-committing content_height probe must not consume nested PinnedFill::Deferred.
+    // Non-committing content_height probe must not consume nested OverscanFill::Deferred.
     assert!(rt.content_height() > 0.0);
-    assert!(rt.commit.virtuals[&inner_path].has_deferred_pinned_fill());
+    assert!(rt.commit.virtuals[&inner_path].has_deferred_overscan_fill());
 
     // Unrelated commit exercises keeps_windows -> precheck_nested / verify_nested_lists:
     // outer must not swallow the nested list's deferred fill, and inner advances by 0.5 vp (5 rows).
     rt.update(|s, _| *s.counter += 1);
     let anim_mid = rt.frame(1.0 / 120.0);
     assert_eq!(rt.commit.virtuals[&inner_path].range, 84..100, "nested pinned list advances incrementally across keep check");
-    assert!(rt.commit.virtuals[&inner_path].has_deferred_pinned_fill());
+    assert!(rt.commit.virtuals[&inner_path].has_deferred_overscan_fill());
     assert!(anim_mid, "nested pinned fill continues after unrelated commit");
 
     // Drive remaining frames to settle at the full 32-row floor (68..100).
@@ -986,7 +986,7 @@ fn nested_independent_pinned_virtual_rows_keeps_deferred_fill_across_outer_keep_
         if !rt.frame(1.0 / 120.0) { break; }
     }
     assert_eq!(rt.commit.virtuals[&inner_path].range, 68..100);
-    assert!(!rt.commit.virtuals[&inner_path].has_deferred_pinned_fill());
+    assert!(!rt.commit.virtuals[&inner_path].has_deferred_overscan_fill());
     assert_eq!(rt.commit.virtuals[&inner_path].unfilled(0.0, true), 0);
 
     // Once settled, unrelated commits keep both outer and nested pinned lists with 0 rebuilds.

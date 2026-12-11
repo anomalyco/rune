@@ -163,7 +163,105 @@ pub(crate) fn web_mouse_wheel_input(
     web_mouse_wheel_input_with_cancel(delta, phase, false, scale, mods, is_mac, points)
 }
 
+/// Raw browser `WheelEvent` metadata captured before winit maps `DOM_DELTA_PIXEL` into
+/// `MouseScrollDelta::PixelDelta` and discards legacy `wheelDeltaX`/`wheelDeltaY` tick units.
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) struct WebWheelMeta {
+    /// `WheelEvent.deltaMode` (`0` = `DOM_DELTA_PIXEL`, `1` = `DOM_DELTA_LINE`, `2` = `DOM_DELTA_PAGE`).
+    pub delta_mode: u8,
+    /// Raw `WheelEvent.deltaX` in CSS pixels (or lines/pages per `delta_mode`).
+    pub delta_x: f32,
+    /// Raw `WheelEvent.deltaY` in CSS pixels (or lines/pages per `delta_mode`).
+    pub delta_y: f32,
+    /// Raw `WheelEvent.wheelDeltaX` when exposed by the browser.
+    pub wheel_delta_x: Option<f32>,
+    /// Raw `WheelEvent.wheelDeltaY` when exposed by the browser.
+    pub wheel_delta_y: Option<f32>,
+}
+
+/// Decodes the 5-lane `[deltaMode, deltaX, deltaY, wheelDeltaX, wheelDeltaY]` buffer written by
+/// `bridge.js`'s `takeWheelMeta` into a [`WebWheelMeta`].
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn decode_web_wheel_meta(buf: &[f64; 5]) -> Option<WebWheelMeta> {
+    let [mode, dx, dy, wdx, wdy] = *buf;
+    if !(0.0..=f64::from(u8::MAX)).contains(&mode) || !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some(WebWheelMeta {
+        delta_mode: mode as u8,
+        delta_x: dx as f32,
+        delta_y: dy as f32,
+        wheel_delta_x: wdx.is_finite().then_some(wdx as f32),
+        wheel_delta_y: wdy.is_finite().then_some(wdy as f32),
+    })
+}
+
+/// Classifies whether a browser `MouseScrollDelta::PixelDelta` came from a discrete notched mouse
+/// wheel (as Chromium and WebKit/Safari emit with `deltaMode === 0`) rather than a continuous
+/// touchpad/trackpad or free-spinning wheel.
+///
+/// Requires single-axis motion (`delta_x == 0.0` XOR `delta_y == 0.0`) with legacy
+/// `wheelDeltaX`/`wheelDeltaY` present on that axis as a non-zero multiple of `120` (excluding
+/// Blink/WebKit's continuous `wheelDelta ≈ -3 * delta` trackpad formula).
+///
+/// Returns `Some(ticks)` in Rune's vertical tick sign convention (positive = wheel up / content
+/// down, matching `LineDelta`; `0.0` for horizontal-only notches) when discrete, or `None` to
+/// keep the event pixel-precise.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn web_pixel_delta_notch_ticks(
+    delta: MouseScrollDelta,
+    mods: crate::Mods,
+    meta: Option<WebWheelMeta>,
+) -> Option<f32> {
+    let MouseScrollDelta::PixelDelta(_) = delta else {
+        return None;
+    };
+    if is_pinch_wheel_mods(mods) {
+        return None;
+    }
+    let meta = meta?;
+    if meta.delta_mode != 0 || !meta.delta_x.is_finite() || !meta.delta_y.is_finite() {
+        return None;
+    }
+    // Require strictly single-axis CSS pixel delta so dual-axis diagonal events such as
+    // `(100, 100)` / `(-120, -120)` or sub-pixel diagonals never classify as a mouse notch.
+    if (meta.delta_x == 0.0) == (meta.delta_y == 0.0) {
+        return None;
+    }
+    // Require legacy `wheelDeltaX`/`wheelDeltaY` to be present (Chromium & WebKit/Safari expose
+    // them on `DOM_DELTA_PIXEL`; Firefox uses `DOM_DELTA_LINE`).
+    let (wdx, wdy) = match (meta.wheel_delta_x, meta.wheel_delta_y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => (x, y),
+        (Some(x), None) if x.is_finite() && meta.delta_y == 0.0 => (x, 0.0),
+        (None, Some(y)) if y.is_finite() && meta.delta_x == 0.0 => (0.0, y),
+        _ => return None,
+    };
+    // Require single-axis `wheelDelta` aligned with the active CSS delta axis.
+    if (wdx == 0.0) == (wdy == 0.0) {
+        return None;
+    }
+    if (meta.delta_x != 0.0 && wdx == 0.0) || (meta.delta_y != 0.0 && wdy == 0.0) {
+        return None;
+    }
+    let (d, wd) = if meta.delta_y != 0.0 {
+        (meta.delta_y, wdy)
+    } else {
+        (meta.delta_x, wdx)
+    };
+    let a = wd.abs();
+    if a < 119.99 || (a - (a / 120.0).round() * 120.0).abs() >= 0.01 {
+        return None;
+    }
+    // Reject Blink/WebKit's continuous trackpad formula (`wheelDelta ≈ -3 * delta`, e.g. a
+    // fast 40 px swipe producing `wheelDeltaY = -120`).
+    if (wd + 3.0 * d).abs() <= 0.55 {
+        return None;
+    }
+    Some(clean_zero(wdy / 120.0))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn web_mouse_wheel_input_with_cancel(
     delta: MouseScrollDelta,
     phase: crate::GesturePhase,
@@ -173,8 +271,23 @@ pub(crate) fn web_mouse_wheel_input_with_cancel(
     is_mac: bool,
     points: f32,
 ) -> WheelInput {
+    web_mouse_wheel_input_with_meta(delta, phase, cancelled, scale, mods, is_mac, points, None)
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn web_mouse_wheel_input_with_meta(
+    delta: MouseScrollDelta,
+    phase: crate::GesturePhase,
+    cancelled: bool,
+    scale: f32,
+    mods: crate::Mods,
+    is_mac: bool,
+    points: f32,
+    meta: Option<WebWheelMeta>,
+) -> WheelInput {
     let shift = !is_mac && mods.shift && !mods.ctrl;
-    wheel_input_from_delta(
+    let mut input = wheel_input_from_delta(
         delta,
         phase,
         cancelled,
@@ -189,7 +302,13 @@ pub(crate) fn web_mouse_wheel_input_with_cancel(
             is_win_or_linux: !is_mac,
             pinch: false,
         },
-    )
+    );
+    if let Some(ticks) = web_pixel_delta_notch_ticks(delta, mods, meta) {
+        input.precise = false;
+        input.notch = true;
+        input.ticks = Some(ticks);
+    }
+    input
 }
 
 /// Whether a browser `gesturestart` (Safari/WebKit pinch or rotation) at view point `point`
@@ -458,3 +577,7 @@ pub(crate) fn smart_magnify(rt: &mut RuntimeCore) -> bool {
     rt.smart_magnify(x, y);
     true
 }
+
+#[cfg(test)]
+#[path = "wheel_web_tests.rs"]
+mod web_tests;

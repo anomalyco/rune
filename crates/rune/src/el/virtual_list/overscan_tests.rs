@@ -302,21 +302,21 @@ fn pinned_fill_advances_at_least_one_row_per_frame_even_when_rows_exceed_budget(
     let empty = HashSet::default();
     v.select_with(0.0, true, SelectBudget::PinnedFirst(&empty), true);
     assert_eq!(v.range, 97..100);
-    assert!(v.has_deferred_pinned_fill());
+    assert!(v.has_deferred_overscan_fill());
     assert!(v.needs_window(0.0, true));
     assert_eq!(v.unfilled(0.0, true), 2);
     v.commit_mounted();
 
-    // A non-committing probe must not clear PinnedFill::Deferred.
+    // A non-committing probe must not clear OverscanFill::Deferred.
     v.select_with(0.0, true, SelectBudget::None, false);
-    assert!(v.has_deferred_pinned_fill());
+    assert!(v.has_deferred_overscan_fill());
 
     // Frame 2 (PinnedFill): 400 pt row > 300 pt budget, still advances strictly by 1 row (96..100).
     let shown = std::mem::take(&mut v.shown);
     v.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
     v.shown = shown;
     assert_eq!(v.range, 96..100);
-    assert!(v.has_deferred_pinned_fill());
+    assert!(v.has_deferred_overscan_fill());
     assert!(v.needs_window(0.0, true));
     assert_eq!(v.unfilled(0.0, true), 1);
     v.commit_mounted();
@@ -326,7 +326,7 @@ fn pinned_fill_advances_at_least_one_row_per_frame_even_when_rows_exceed_budget(
     v.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
     v.shown = shown;
     assert_eq!(v.range, 95..100);
-    assert!(!v.has_deferred_pinned_fill());
+    assert!(!v.has_deferred_overscan_fill());
     assert!(!v.needs_window(0.0, true));
     assert_eq!(v.unfilled(0.0, true), 0);
 }
@@ -345,14 +345,14 @@ fn pinned_fill_prospective_budget_stops_before_giant_row_and_tiny_viewport_uses_
     let empty = HashSet::default();
     v.select_with(0.0, true, SelectBudget::PinnedFirst(&empty), true);
     assert_eq!(v.range, 96..100);
-    assert!(v.has_deferred_pinned_fill());
+    assert!(v.has_deferred_overscan_fill());
     v.commit_mounted();
 
     let shown = std::mem::take(&mut v.shown);
     v.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
     v.shown = shown;
     assert_eq!(v.range, 95..100, "280 pt row followed by 1500 pt row must stop before the 1500 pt row");
-    assert!(v.has_deferred_pinned_fill());
+    assert!(v.has_deferred_overscan_fill());
     v.commit_mounted();
 
     let shown = std::mem::take(&mut v.shown);
@@ -360,7 +360,7 @@ fn pinned_fill_prospective_budget_stops_before_giant_row_and_tiny_viewport_uses_
     v.shown = shown;
     assert_eq!(v.range, 94..100, "giant row still mounts solo on the next frame");
     v.commit_mounted();
-    assert!(!v.has_deferred_pinned_fill());
+    assert!(!v.has_deferred_overscan_fill());
     assert_eq!(v.unfilled(0.0, true), 0);
 
     // 2) Tiny viewport (40 pt) with 20 pt rows keeps the 32-row floor (68..100 = 640 pt) and
@@ -374,7 +374,7 @@ fn pinned_fill_prospective_budget_stops_before_giant_row_and_tiny_viewport_uses_
     tiny.commit_mounted();
 
     let mut frames = 0usize;
-    while tiny.has_deferred_pinned_fill() {
+    while tiny.has_deferred_overscan_fill() {
         let shown = std::mem::take(&mut tiny.shown);
         tiny.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
         tiny.shown = shown;
@@ -401,19 +401,19 @@ fn pinned_fill_rearms_when_final_batch_measures_shorter_than_estimate() {
     v.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
     v.shown = shown;
     assert_eq!(v.range, 90..100);
-    assert!(!v.has_deferred_pinned_fill(), "before layout, 90..100 fills the estimated window");
+    assert!(!v.has_deferred_overscan_fill(), "before layout, 90..100 fills the estimated window");
 
     // Layout measures row 90 shorter (80 pt instead of 110 pt): 90..100 is now 1070 pt, so row 89
     // (1070 + 110 = 1180 <= 1200 pt) now fits under pinned_window_start.
     v.set_height("r90", 80.0);
     assert_eq!(v.unfilled(0.0, true), 1);
-    assert!(v.has_deferred_pinned_fill(), "Verifying state detects newly unfilled row immediately");
+    assert!(v.has_deferred_overscan_fill(), "Verifying state detects newly unfilled row immediately");
     assert!(v.needs_window(0.0, true));
 
-    // commit_mounted() re-arms PinnedFill::Deferred so the next frame mounts row 89.
+    // commit_mounted() re-arms OverscanFill::Deferred so the next frame mounts row 89.
     v.commit_mounted();
-    assert_eq!(v.pinned_fill(), PinnedFill::Deferred);
-    assert!(v.has_deferred_pinned_fill());
+    assert_eq!(v.overscan_fill(), OverscanFill::Deferred);
+    assert!(v.has_deferred_overscan_fill());
     assert!(v.needs_window(0.0, true));
 
     let shown = std::mem::take(&mut v.shown);
@@ -422,8 +422,8 @@ fn pinned_fill_rearms_when_final_batch_measures_shorter_than_estimate() {
     assert_eq!(v.range, 89..100);
     v.set_height("r89", 110.0);
     v.commit_mounted();
-    assert_eq!(v.pinned_fill(), PinnedFill::Settled);
-    assert!(!v.has_deferred_pinned_fill());
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+    assert!(!v.has_deferred_overscan_fill());
     assert!(!v.needs_window(0.0, true));
     assert_eq!(v.unfilled(0.0, true), 0);
 }
@@ -499,4 +499,55 @@ fn scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered() {
         }
         assert!(!list.needs_window(jump_off, false), "row_h={row_h} settled cleanly in {frames} frames");
     }
+}
+
+#[test]
+fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
+    let empty = HashSet::default();
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, false, true, true, false, true, false, &empty),
+        SelectBudget::UnpinnedFirst(_),
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, true, true, true, false, true, false, &empty),
+        SelectBudget::None,
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, false, true, true, false, false, false, &empty),
+        SelectBudget::None,
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, false, true, true, false, false, true, &empty),
+        SelectBudget::Scroll(_),
+    ));
+
+    // 100 rows * 30 pt = 3000 pt, viewport 300 pt, overscan 0.5 vp with edge 0.0 (proving
+    // OverscanFill::Deferred still wakes Frame 1 even when edge == 0.0).
+    let mut v = VirtualList { viewport: 300.0, indexed: true, ..Default::default() };
+    v.set_estimate(30.0);
+    v.set_overscan(Some((0.5, 0.0)));
+    v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
+    let offset = 1200.0;
+
+    // Frame 0 (UnpinnedFirst): mounts 10 visible rows (40..50) + 1 guard row per side (39..51),
+    // arming OverscanFill::Deferred.
+    v.select_with(offset, false, SelectBudget::UnpinnedFirst(&empty), true);
+    v.commit_mounted();
+    assert_eq!(v.range, 39..51, "Frame 0 mounts visible + 1 guard row above and below");
+    assert_eq!(v.overscan_fill(), OverscanFill::Deferred);
+    assert!(v.has_deferred_overscan_fill());
+    assert!(!v.viewport_uncovered(offset, false), "100% of visible viewport covered on Frame 0");
+    assert!(v.needs_window(offset, false), "deferred overscan wakes virtual_fill even with edge == 0.0");
+    assert_eq!(v.unfilled(offset, false), 8, "4 rows above + 4 rows below remain unfilled");
+
+    // Frame 1 (Scroll via Remount): hydrates ±0.5 vp overscan -> 35..55 and settles cleanly.
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(offset, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    v.commit_mounted();
+    assert_eq!(v.range, 35..55, "Frame 1 hydrates full ±0.5 vp overscan");
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+    assert!(!v.has_deferred_overscan_fill());
+    assert!(!v.needs_window(offset, false), "list settles idle after Frame 1");
+    assert_eq!(v.unfilled(offset, false), 0);
 }

@@ -333,6 +333,7 @@ impl<S: 'static> SharedRuntime<S> {
     fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
         let invoke = |state: &mut S| if enter { scope.enter(state, key) } else { scope.leave(state, key) };
         if self.core.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core.panic_location_capture_enabled());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(&mut self.shared.borrow_mut())));
             if let Err(payload) = res {
                 let mut payload = Some(payload);
@@ -410,6 +411,7 @@ impl<S: 'static> SharedRuntime<S> {
             };
             let (mut one, stall) = core.begin_update(&app);
             if core.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
                     Ok(changed) => core.finish_update(&mut app, stall, one, changed, ordered),
                     Err(payload) => {
@@ -513,6 +515,7 @@ pub(crate) fn shared_window_parts<S: 'static>(
     core.set_max_native_materials(defaults.max_native_materials);
     core.set_reveal_fps(defaults.reveal_fps);
     core.commit.panic.set_enabled(defaults.recover_panics);
+    core.commit.panic.set_capture_location(defaults.capture_panic_location);
 
     let mut hooks = RuntimeHooks::new(spec.view);
     hooks.on_key_capture = spec.on_key_capture;

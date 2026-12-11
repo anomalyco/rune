@@ -4,6 +4,8 @@ const MAX_TOUCH_TIMESTAMPS = 64;
 const TOUCH_RING_MASK = MAX_TOUCH_TIMESTAMPS - 1;
 // 10 W3C Pointer Events Level 3 telemetry lanes + raw pointerId + timeStamp.
 const TOUCH_SAMPLE_STRIDE = 12;
+const MAX_WHEEL_META = 64;
+const WHEEL_META_DELTA_EPS = 0.05;
 // Matches `KeyPlatform::from_browser_platform` (`crates/rune-edit/src/keys.rs`): prefers
 // `navigator.userAgentData.platform` (skipping empty or case-insensitive "unknown"), falling back
 // to `navigator.platform`.
@@ -481,9 +483,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         fullScreen: false,
-        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
+        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
-        forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
+        forwarding: false, forwardedWheelSource: null, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
         visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, resettingScroll: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false,
@@ -1580,10 +1582,21 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             meta: event.metaKey,
         });
     };
+    // Capture raw `DOM_DELTA_PIXEL` `WheelEvent` metadata (`deltaMode`, `deltaX`, `deltaY`,
+    // `wheelDeltaX`, `wheelDeltaY`) synchronously in a bounded FIFO queue before winit's
+    // bubble-phase canvas listener runs or queues the wheel while its runner is busy.
+    // Entries start unreached and are evicted if bubble never runs (e.g. capture-phase
+    // `stopImmediatePropagation()` before winit saw the event).
+    listen(canvas, 'wheel', event => {
+        const source = h.forwardedWheelSource;
+        h.forwardedWheelSource = null;
+        recordWheelMeta(h, source ?? event, event);
+    }, { capture: true, passive: true });
     if (!fitHeight) {
         // Ctrl+wheel (a touchpad's pinch) is the browser's zoom unless Rune pinched something with
         // it: Rune hears the wheel first (winit's listener is older) and says so (`syncWheel`).
         listen(canvas, 'wheel', event => {
+            markWheelMetaReached(h, event);
             forwardPageWheel(event);
             const used = h.wheelUsed;
             h.wheelUsed = false;
@@ -1627,7 +1640,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }, { passive: true });
         }
     } else {
-        listen(canvas, 'wheel', forwardPageWheel, { passive: true });
+        listen(canvas, 'wheel', event => {
+            markWheelMetaReached(h, event);
+            forwardPageWheel(event);
+        }, { passive: true });
     }
     if (!page && !embedded) {
         // Printing prints what's on screen (the canvas, and the mirror's text over it, which the
@@ -2928,6 +2944,63 @@ export function syncWheel(h, used) {
     h.wheelUsed = used;
 }
 
+// Consumes the oldest queued `DOM_DELTA_PIXEL` `WheelEvent` metadata whose logical pixel delta
+// `(-deltaX, -deltaY)` matches `(expectedDeltaX, expectedDeltaY)` within `0.05` px, discarding
+// any older unmatched/stale entries ahead of the match. Writes
+// `[deltaMode, deltaX, deltaY, wheelDeltaX, wheelDeltaY]` into `out` (`NaN` for absent legacy
+// `wheelDelta*` fields) and returns `true` on match, or writes `NaN`s and returns `false`.
+export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
+    const clearOut = () => {
+        if (out && out.length >= 5) {
+            out[0] = Number.NaN;
+            out[1] = Number.NaN;
+            out[2] = Number.NaN;
+            out[3] = Number.NaN;
+            out[4] = Number.NaN;
+        }
+    };
+    const queue = h?.wheelMetaQueue;
+    if (!queue || queue.length === 0 || !Number.isFinite(expectedDeltaX) || !Number.isFinite(expectedDeltaY)) {
+        clearOut();
+        return false;
+    }
+    let matchIdx = -1;
+    for (let i = 0; i < queue.length; i++) {
+        const entry = queue[i];
+        if (!entry.reached && entry.event?.eventPhase === 0) {
+            entry.reached = true;
+            clearWheelMetaEntry(entry);
+            queue.splice(i, 1);
+            i--;
+            continue;
+        }
+        if (entry.mode === 0
+            && Math.abs(-entry.dx - expectedDeltaX) <= WHEEL_META_DELTA_EPS
+            && Math.abs(-entry.dy - expectedDeltaY) <= WHEEL_META_DELTA_EPS) {
+            matchIdx = i;
+            break;
+        }
+    }
+    if (matchIdx < 0) {
+        clearOut();
+        return false;
+    }
+    const meta = queue[matchIdx];
+    for (let i = 0; i <= matchIdx; i++) {
+        queue[i].reached = true;
+        clearWheelMetaEntry(queue[i]);
+    }
+    queue.splice(0, matchIdx + 1);
+    if (out && out.length >= 5) {
+        out[0] = meta.mode;
+        out[1] = meta.dx;
+        out[2] = meta.dy;
+        out[3] = meta.wdx;
+        out[4] = meta.wdy;
+    }
+    return true;
+}
+
 // Whether a Rune `on_magnify` or `on_rotate` handler claimed the Safari `gesturestart` it just heard.
 export function syncGesture(h, used) {
     h.gestureUsed = !!used;
@@ -3062,6 +3135,86 @@ function placeField(field, [x, y, w, height], shiftY = 0) {
     Object.assign(field.style, { left: `${x}px`, top: `${y - shiftY}px`, width: `${w}px`, height: `${height}px`, pointerEvents: 'none' });
 }
 
+function clearWheelMetaEntry(entry) {
+    if (!entry) return;
+    if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = 0;
+    }
+    entry.event = null;
+}
+
+function removeWheelMetaEntry(h, entry) {
+    clearWheelMetaEntry(entry);
+    const queue = h?.wheelMetaQueue;
+    if (!queue) return;
+    const idx = queue.indexOf(entry);
+    if (idx >= 0) queue.splice(idx, 1);
+}
+
+function markWheelMetaReached(h, event) {
+    const queue = h?.wheelMetaQueue;
+    if (!queue || queue.length === 0) return;
+    for (let i = queue.length - 1; i >= 0; i--) {
+        const entry = queue[i];
+        if (entry.event === event) {
+            entry.reached = true;
+            clearWheelMetaEntry(entry);
+            return;
+        }
+    }
+}
+
+function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
+    if (!sourceEvent) return null;
+    const mode = typeof sourceEvent.deltaMode === 'number' && Number.isFinite(sourceEvent.deltaMode) && sourceEvent.deltaMode >= 0
+        ? Math.trunc(sourceEvent.deltaMode)
+        : 0;
+    if (mode !== 0) return null;
+    const dx = typeof sourceEvent.deltaX === 'number' && Number.isFinite(sourceEvent.deltaX) ? sourceEvent.deltaX : 0;
+    const dy = typeof sourceEvent.deltaY === 'number' && Number.isFinite(sourceEvent.deltaY) ? sourceEvent.deltaY : 0;
+    const wdx = typeof sourceEvent.wheelDeltaX === 'number' && Number.isFinite(sourceEvent.wheelDeltaX) ? sourceEvent.wheelDeltaX : Number.NaN;
+    const wdy = typeof sourceEvent.wheelDeltaY === 'number' && Number.isFinite(sourceEvent.wheelDeltaY) ? sourceEvent.wheelDeltaY : Number.NaN;
+    const queue = h.wheelMetaQueue;
+    // Evict any earlier entries from finished wheel dispatches that never reached bubble phase
+    // (e.g. stopped via `stopImmediatePropagation()` before winit's bubble listener).
+    for (let i = queue.length - 1; i >= 0; i--) {
+        const prev = queue[i];
+        if (!prev.reached && !(prev.event?.eventPhase > 0)) {
+            prev.reached = true;
+            clearWheelMetaEntry(prev);
+            queue.splice(i, 1);
+        }
+    }
+    if (queue.length >= MAX_WHEEL_META) {
+        const dropped = queue.shift();
+        if (dropped) {
+            dropped.reached = true;
+            clearWheelMetaEntry(dropped);
+        }
+    }
+    const entry = { mode, dx, dy, wdx, wdy, reached: false, event: dispatchEvent, timer: 0 };
+    queue.push(entry);
+    queueMicrotask(() => {
+        if (entry.reached) {
+            entry.event = null;
+            return;
+        }
+        // Real browsers run a per-listener microtask checkpoint between capture and bubble on
+        // trusted DOM events while `event.eventPhase > 0`; defer eviction until after dispatch.
+        if (entry.event?.eventPhase > 0) {
+            entry.timer = setTimeout(() => {
+                entry.timer = 0;
+                if (!entry.reached) removeWheelMetaEntry(h, entry);
+                else entry.event = null;
+            }, 0);
+            return;
+        }
+        removeWheelMetaEntry(h, entry);
+    });
+    return entry;
+}
+
 function forwardWheelToCanvas(h, event) {
     const init = {
         deltaX: event.deltaX ?? 0,
@@ -3082,10 +3235,17 @@ function forwardWheelToCanvas(h, event) {
     const forwarded = typeof WheelEvent === 'function'
         ? new WheelEvent('wheel', init)
         : Object.assign({ type: 'wheel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+    // Stash the original event so the canvas capture listener records its legacy
+    // `wheelDeltaX` / `wheelDeltaY` (which `new WheelEvent(...)` omits) and runs the same
+    // capture -> bubble reachability lifecycle as direct canvas wheels.
     h.forwarding = true;
+    h.forwardedWheelSource = event;
     let notCancelled;
     try { notCancelled = h.canvas.dispatchEvent(forwarded); }
-    finally { h.forwarding = false; }
+    finally {
+        h.forwardedWheelSource = null;
+        h.forwarding = false;
+    }
     if (notCancelled === false || forwarded.defaultPrevented) event.preventDefault();
 }
 
@@ -5611,6 +5771,12 @@ export function destroy(h) {
     h.touchLen = 0;
     h.pointerMoveTelemetry.length = 0;
     h.lastPointerTelemetry = null;
+    for (const entry of h.wheelMetaQueue) {
+        entry.reached = true;
+        clearWheelMetaEntry(entry);
+    }
+    h.wheelMetaQueue.length = 0;
+    h.forwardedWheelSource = null;
     h.activeTouchId = null;
     cancelA11y(h);
     for (const remove of h.listeners) remove();

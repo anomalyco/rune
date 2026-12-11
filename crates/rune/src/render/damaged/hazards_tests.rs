@@ -27,7 +27,7 @@ fn blur_inst(rect: [f32; 4], sigma: f32) -> Instance {
 }
 
 fn mode_ok() -> FrameRenderMode {
-    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2] }
+    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2], allow_layer_redraw: true }
 }
 
 fn sample_blur(bounds: [i32; 4], sigma: f32) -> BlurHazard {
@@ -72,6 +72,8 @@ fn sample_layer(local_bounds: [i32; 4], screen_bounds: [i32; 4], blur: f32, turn
         free: turn.is_some(),
         fade: [0; 4],
         hole_bits: [0; 4],
+        effect_sig: (0, 0),
+        partial_mode: LayerPartialMode::DisjointOnly,
         content: LayerContentSig::Rendered { len: 3, hash: (0x1111, 0x2222) },
     }
 }
@@ -530,15 +532,16 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     assert_eq!(d_t3, Err("layer"));
     assert_eq!(px_t3, render_fresh(&gpu, atlas, &t3, clear, size));
 
-    // 3. Active El::shader layer always aborts even when dirty rect is disjoint (#4369).
+    // 3. Static El::shader layer stays partial for disjoint dirty rects (#6475) while global
+    //    `Layers::in_place` / `redraws_in_place` remain conservative and non-covering edits abort (#4369).
     const TINT_WGSL: &str = "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }";
     let mut shader_marker = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
     shader_marker.params[3] = LAYER_SHADER_PARAM;
-    let shader_scene = vec![
+    let shader_scene = |child: [f32; 4], swatch: [f32; 4]| vec![
         shader_marker,
-        rect_inst([16.0, 16.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0]),
+        rect_inst([16.0, 16.0, 32.0, 32.0], child),
         Instance::end_layer(),
-        rect_inst([240.0, 80.0, 24.0, 24.0], [0.0, 1.0, 0.0, 1.0]),
+        rect_inst([240.0, 80.0, 24.0, 24.0], swatch),
     ];
     let draw_desc = ElementShaderDraw::new(
         0,
@@ -551,10 +554,25 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
         0,
     );
     renderer.set_element_shaders(&[draw_desc]);
-    let (_, d_shader) = render_armed_scene(&gpu, &mut renderer, atlas, &shader_scene, Some(&[[238, 78, 28, 28]]), clear, size);
+    let sh1 = shader_scene([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+    let (_, d_seed) = render_armed_scene(&gpu, &mut renderer, atlas, &sh1, Some(&[[238, 78, 28, 28]]), clear, size);
     assert!(!renderer.layers.in_place());
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
-    assert_eq!(d_shader, Err("layer"));
+    assert_eq!(d_seed, Ok(KeptDraw::Whole));
+    let sh2 = shader_scene([1.0, 0.0, 0.0, 1.0], [0.2, 0.4, 1.0, 1.0]);
+    let (px_sh2, d_sh2) = render_armed_scene(&gpu, &mut renderer, atlas, &sh2, Some(&[[238, 78, 28, 28]]), clear, size);
+    assert_eq!(d_sh2, Ok(KeptDraw::Partial));
+    assert_eq!(px_sh2, {
+        let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        fresh.set_element_shaders(&[ElementShaderDraw::new(
+            0, crate::ShaderSpec::new(TINT_WGSL), [32.0, 32.0], [16.0, 16.0, 32.0, 32.0], 1.0, 0.0, [[0.0; 4]; 16], 0,
+        )]);
+        render_armed_scene(&gpu, &mut fresh, atlas, &sh2, None, clear, size).0
+    });
+    // Child edit inside shader with non-covering dirty rect still aborts (#4369).
+    let sh3 = shader_scene([0.0, 1.0, 1.0, 1.0], [0.2, 0.4, 1.0, 1.0]);
+    let (_, d_sh3) = render_armed_scene(&gpu, &mut renderer, atlas, &sh3, Some(&[[16, 16, 12, 12]]), clear, size);
+    assert_eq!(d_sh3, Err("layer"));
     renderer.set_element_shaders(&[]);
 }
 

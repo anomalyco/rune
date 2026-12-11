@@ -32,9 +32,20 @@ math = ["markdown", "rune-kit-core/math"]
 serde = ["rune-kit-core/serde"]
 # Phase timings for the headless benches (`markdown_resize`).
 frame-profile = ["rune-kit-core/frame-profile"]
-# Studio components are always enabled on `rune-kit`; exposed as a pass-through alias for explicit
+# Studio components are always enabled on `rune-kit`; exposed as pass-through aliases for explicit
 # feature lists.
 studio = ["rune-kit-core/studio"]
+ansi-log = ["rune-kit-core/ansi-log"]
+chart = ["rune-kit-core/chart"]
+code-editor = ["rune-kit-core/code-editor"]
+media-viewer = ["rune-kit-core/media-viewer"]
+node-graph = ["rune-kit-core/node-graph"]
+number-pad = ["rune-kit-core/number-pad"]
+sortable = ["rune-kit-core/sortable"]
+swipe-row = ["rune-kit-core/swipe-row"]
+timeline = ["rune-kit-core/timeline"]
+wheel-picker = ["rune-kit-core/wheel-picker"]
+zoom-pan = ["rune-kit-core/zoom-pan"]
 
 [[example]]
 name = "scroll_x"

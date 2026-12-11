@@ -242,7 +242,7 @@ impl Highlighter {
         self.f.is_none()
     }
 
-    #[cfg(feature = "studio")]
+    #[cfg(feature = "code-editor")]
     pub(crate) const fn id(&self) -> u64 {
         self.id
     }

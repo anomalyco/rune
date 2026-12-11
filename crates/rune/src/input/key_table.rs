@@ -164,8 +164,15 @@ pub(crate) const fn web_mods(shift: bool, ctrl: bool, alt: bool, logo: bool) -> 
     Mods { shift, cmd: logo || ctrl, alt, ctrl, logo }
 }
 
-/// Builds `Mods` for a headless script step: `"cmd"` sets the platform's primary key alongside
-/// `cmd`, so `"cmd": true` matches Super on macOS and Ctrl elsewhere.
+/// Builds `Mods` for a headless script step (`"key"`, `"key-up"`, `"wheel"`).
+///
+/// - `cmd: true` sets the cross-platform primary shortcut modifier (`Mods::cmd`) alongside `logo`
+///   (Command) on macOS/iOS and alongside `ctrl` (Control) on Linux and Windows. Use `"cmd": true`
+///   in scripts for portable application shortcuts such as Command+S / Ctrl+S.
+/// - `ctrl: true` sets physical Control (`Mods::ctrl`) without setting `Mods::cmd`: on Linux
+///   and Windows it still matches `mod+...` via `Chord::matches`, but handlers checking `Mods::cmd`
+///   (or `Key::Command`) will not see `cmd` set and `ctrl: true` will not match `mod+...` on
+///   macOS/iOS. Use `ctrl: true` only for bindings that explicitly require physical Control.
 pub(crate) const fn mods_from_script(shift: bool, ctrl: bool, alt: bool, logo: bool, cmd: bool) -> Mods {
     let mac = cfg!(any(target_os = "macos", target_os = "ios"));
     Mods { shift, cmd, alt, ctrl: ctrl || (cmd && !mac), logo: logo || (cmd && mac) }
