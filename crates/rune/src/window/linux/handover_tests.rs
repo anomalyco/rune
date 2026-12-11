@@ -149,6 +149,8 @@ fn only_a_window_that_switched_goes_back() {
 fn only_an_automatic_auto_hand_over_leaves_a_software_gpu_alone() {
     assert!(defers_software(CpuFirst::Auto, Policy::Automatic));
     assert!(!defers_software(CpuFirst::Auto, Policy::Pinned));
+    assert!(!defers_software(CpuFirst::Gpu, Policy::Automatic));
+    assert!(!defers_software(CpuFirst::Gpu, Policy::Pinned));
     assert!(!defers_software(CpuFirst::Only, Policy::Automatic));
     assert!(!defers_software(CpuFirst::Off, Policy::Automatic));
 }
@@ -244,8 +246,13 @@ fn opaque_second_window_ignores_pooled_software_gpu_under_auto_automatic() {
         assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
     }
 
+    // CpuFirst::Gpu opens on CPU when pool is empty, and reuses even a live software pool GPU.
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(DiscreteGpu)));
+
     // Transparent windows, own GPU, CpuFirst::Off, and CpuFirst::Only remain unchanged.
-    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only, CpuFirst::Off] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             for pool in [None, Some(Cpu), Some(DiscreteGpu)] {
                 assert!(!mode.opens_on_cpu_with_pool(policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
@@ -427,13 +434,53 @@ fn cosmetic_needs_gpu_keeps_software_deferred_and_only_on_cpu_while_hardware_and
         assert_eq!(step_pick(&mut hard_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::SwitchToGpu]);
     }
 
-    // 4. Policy::Pinned (WGPU_ADAPTER_NAME) and CpuFirst::Off preserve immediate escalation.
+    // 4. Policy::Pinned (WGPU_ADAPTER_NAME), CpuFirst::Gpu, and CpuFirst::Off escalate allowing software.
     assert_eq!(
         CpuFirst::Auto.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
         NeedsGpuEscalation::EscalateAllowSoftware,
     );
     assert_eq!(
+        CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
+        NeedsGpuEscalation::EscalateAllowSoftware,
+    );
+    assert_eq!(
         CpuFirst::Off.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
         NeedsGpuEscalation::EscalateAllowSoftware,
+    );
+}
+
+#[test]
+fn cpu_first_gpu_opens_on_cpu_hands_over_to_software_gpu_and_survives_gpu_failure() {
+    use crate::render::cpu_boot::NeedsGpu;
+    use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
+
+    // Opens opaque window on CPU first (unlike CpuFirst::Off) and owes background GPU handover.
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(CpuFirst::Gpu.gpu_owed(true));
+    assert!(!CpuFirst::Gpu.gpu_owed(false));
+
+    // Idle handover with software adapter (lavapipe/llvmpipe): runs warm_frame then SwitchToGpu.
+    let defer = defers_software(CpuFirst::Gpu, Policy::Automatic);
+    assert!(!defer, "CpuFirst::Gpu must never defer software adapters");
+    let mut pick = PickState::Pending { defer_software: defer };
+    assert_eq!(
+        step_pick(&mut pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RunWarmFrame],
+    );
+    assert_eq!(
+        step_pick(&mut pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::SwitchToGpu],
+    );
+
+    // If GPU initialization fails permanently, stays alive gracefully on CpuPainter.
+    let (cpu, sent) = Cpu::fake(false);
+    let mut mode = SurfaceMode::Cpu { cpu, job: GpuJob::Failed };
+    assert!(mode.cpu_draws());
+    assert!(cpu_frame(&mut mode, Event::Redraw));
+    assert_eq!(sent.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Failed, true, NeedsGpu::LayerBlur),
+        NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
     );
 }

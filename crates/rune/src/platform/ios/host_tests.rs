@@ -110,18 +110,25 @@ fn ios_auto_prewarm_gate_respects_cpu_only_env_override_and_custom_gpu() {
 
     let cases = [
         (CpuFirst::Auto, None, false, true),
+        (CpuFirst::Gpu, None, false, true),
         (CpuFirst::Off, None, false, true),
         (CpuFirst::Only, None, false, false),
         (CpuFirst::Auto, Some("only"), false, false),
+        (CpuFirst::Gpu, Some("only"), false, false),
         (CpuFirst::Off, Some("ONLY"), false, false),
         (CpuFirst::Only, Some("auto"), false, true),
+        (CpuFirst::Only, Some("gpu"), false, true),
+        (CpuFirst::Only, Some("prefer-gpu"), false, true),
         (CpuFirst::Only, Some("off"), false, true),
         (CpuFirst::Only, Some("0"), false, true),
         (CpuFirst::Only, Some("bogus"), false, false),
         (CpuFirst::Auto, Some("bogus"), false, true),
+        (CpuFirst::Gpu, Some("bogus"), false, true),
         (CpuFirst::Auto, None, true, false),
+        (CpuFirst::Gpu, None, true, false),
         (CpuFirst::Off, Some("0"), true, false),
         (CpuFirst::Only, Some("auto"), true, false),
+        (CpuFirst::Only, Some("gpu"), true, false),
     ];
     for (mode, env, has_gpu, expected) in cases {
         assert_eq!(

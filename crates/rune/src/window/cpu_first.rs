@@ -15,6 +15,7 @@
 /// - `"0"` or `"off"` selects [`CpuFirst::Off`].
 /// - `"only"` selects [`CpuFirst::Only`].
 /// - `"auto"` selects [`CpuFirst::Auto`].
+/// - `"gpu"` or `"prefer-gpu"` selects [`CpuFirst::Gpu`].
 /// - Unset, empty, or unrecognized values leave the builder value in effect.
 ///
 /// # Platform notes
@@ -31,6 +32,9 @@
 ///   compositor `Effect`, `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`),
 ///   WARP builds off the UI thread without waiting for an idle frame, while mid-session degradable
 ///   elements paint live instead of freezing the window and frame 1 stays cloaked until drawn.
+///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` for instant first paint,
+///   then always hand over to the GPU once ready in the background—including WARP—and reuse a live
+///   pooled software GPU, staying gracefully on `CpuPainter` if no GPU device can be created at all.
 ///   Hardware GPU machines, transparent windows, overlays, pinned `WGPU_ADAPTER_NAME` adapters, and
 ///   [`CpuFirst::Off`] are unchanged.
 /// - **Linux**: applies to visible opaque windows that do not already hold a GPU device. Under
@@ -41,9 +45,13 @@
 ///   (`wgpu::DeviceType::Cpu`: lavapipe, llvmpipe) the window stays on `CpuPainter` for plain and
 ///   cosmetic-only frames instead of handing over to it; a frame that requires hard GPU content
 ///   hands over to it while mid-session degradable frames paint live instead of freezing.
+///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` and start background GPU
+///   handover on idle, but never defer software adapters (`lavapipe`/`llvmpipe`), handing over once
+///   ready and staying gracefully on `CpuPainter` if no GPU device can be created at all.
 ///   Transparent windows open on the GPU whenever a GPU surface can be made; under
-///   [`CpuFirst::Auto`] or [`CpuFirst::Only`] with automatic adapter selection (`WGPU_ADAPTER_NAME`
-///   unset), if pre-swapchain GPU startup fails (for example, no Vulkan driver is installed), a
+///   [`CpuFirst::Auto`], [`CpuFirst::Gpu`], or [`CpuFirst::Only`] with automatic adapter selection
+///   (`WGPU_ADAPTER_NAME` unset), if pre-swapchain GPU startup fails (for example, no Vulkan driver
+///   is installed), a
 ///   visible transparent window falls back to `CpuPainter` with alpha buffers (`wl_shm` ARGB8888
 ///   on Wayland; a 32-bit ARGB TrueColor visual on X11, or a 24-bit opaque window with the theme
 ///   background if the X server has no 32-bit visual) and stays on the CPU without retrying
@@ -53,11 +61,13 @@
 /// - **Web (`wasm32`)**: applies to full-window apps (`App::web_document` and inline
 ///   `App::canvas_id` pages always start on the GPU). Under [`CpuFirst::Auto`], software/fallback
 ///   WebGPU and WebGL2 adapters (`DeviceType::Cpu` / `isFallbackAdapter`, SwiftShader, `llvmpipe`)
-///   are rejected before creating a device so the page stays on the 2D CPU canvas (opt into
-///   software GPU rendering with [`CpuFirst::Off`] or `globalThis.RUNE_CPU_FIRST = "0"`). Under
-///   [`CpuFirst::Only`], the page stays on the 2D CPU canvas and never requests WebGPU or WebGL2.
-/// - **macOS**: Macs with a Metal device keep their current GPU path under [`CpuFirst::Auto`].
-///   When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
+///   are rejected before creating a device so the page stays on the 2D CPU canvas. Under
+///   [`CpuFirst::Gpu`], the page still starts on the 2D CPU canvas for instant first paint, then
+///   hands over to WebGPU/WebGL2 once ready—accepting software/fallback adapters—and stays on the
+///   2D CPU canvas if no GPU backend is available. Under [`CpuFirst::Only`], the page stays on the
+///   2D CPU canvas and never requests WebGPU or WebGL2.
+/// - **macOS**: Macs with a Metal device keep their current GPU path under [`CpuFirst::Auto`] and
+///   [`CpuFirst::Gpu`]. When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
 ///   and `WGPU_ADAPTER_NAME` is unset, or whenever [`CpuFirst::Only`] / `RUNE_CPU_FIRST=only` is
 ///   configured, windows open on `CpuPainter` (presenting BGRA frames through a `CALayer`
 ///   `CGImage` sublayer at the backing scale, with native `El::system_material` backdrop views on
@@ -108,6 +118,15 @@ pub enum CpuFirst {
     /// `WGPU_ADAPTER_NAME`.
     #[default]
     Auto,
+    /// Open opaque windows on the CPU renderer while no GPU exists yet, then always hand over to
+    /// the GPU in the background once it is ready—including software/fallback GPU adapters (Windows
+    /// WARP, Linux Mesa lavapipe/llvmpipe, and browser software WebGPU/WebGL2).
+    ///
+    /// Unlike [`CpuFirst::Off`], startup never blocks on synchronous GPU initialization and stays
+    /// alive gracefully on `CpuPainter` (or the web 2D canvas) if no GPU device can be created at
+    /// all. Unlike [`CpuFirst::Auto`], software-only adapters are never deferred at idle and a live
+    /// software GPU in the shared pool is reused by subsequent opaque windows.
+    Gpu,
     /// Open opaque windows on the CPU renderer and do not start background GPU handover on idle.
     ///
     /// On Windows and Linux, a frame that hits a GPU-only feature still triggers GPU handover so
@@ -131,6 +150,8 @@ impl CpuFirst {
             Some(Self::Only)
         } else if trimmed.eq_ignore_ascii_case("auto") {
             Some(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("gpu") || trimmed.eq_ignore_ascii_case("prefer-gpu") {
+            Some(Self::Gpu)
         } else {
             None
         }
@@ -151,7 +172,7 @@ impl CpuFirst {
     /// Whether a desktop window opens on the CPU renderer given its transparency, whether this
     /// host already owns a GPU, and whether another window in the event loop holds a live GPU.
     ///
-    /// - `Auto`: opaque, no own GPU, and no live shared GPU (unchanged default).
+    /// - `Auto` / `Gpu`: opaque, no own GPU, and no live shared GPU.
     /// - `Only`: opaque and no own GPU, even if another window already holds a live GPU.
     /// - `Off`: never opens on the CPU.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
@@ -160,7 +181,7 @@ impl CpuFirst {
             return false;
         }
         match self {
-            Self::Auto => !live_pool_gpu,
+            Self::Auto | Self::Gpu => !live_pool_gpu,
             Self::Only => true,
             Self::Off => false,
         }
@@ -172,7 +193,8 @@ impl CpuFirst {
     /// Under `CpuFirst::Auto` + `Policy::Automatic`, a live software GPU (`DeviceType::Cpu`: WARP
     /// on Windows, lavapipe/llvmpipe on Linux) held in `gpu_pool` (created by a transparent
     /// window, overlay, or earlier `NeedsGpu` window) does not pull a second opaque window onto
-    /// the software GPU. Hardware pool GPUs, pinned adapters, transparent windows,
+    /// the software GPU. Under `CpuFirst::Gpu`, a live pooled software GPU is reused since the
+    /// caller wants GPU rendering. Hardware pool GPUs, pinned adapters, transparent windows,
     /// `CpuFirst::Off`, and `CpuFirst::Only` follow [`Self::opens_on_cpu`].
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
@@ -204,8 +226,9 @@ impl CpuFirst {
     /// - Returns `false` for opaque or hidden windows, under `CpuFirst::Off` (explicit GPU-only
     ///   opt-out), under `Policy::Pinned` (`WGPU_ADAPTER_NAME` explicitly requested a GPU), or
     ///   after a swapchain has been configured / on transient device errors.
-    /// - Returns `true` only under `CpuFirst::Auto` or `CpuFirst::Only` with `Policy::Automatic`
-    ///   on pre-swapchain failures (`SurfaceCreate`, `DeviceCreate`, `SurfaceUnsupported`).
+    /// - Returns `true` only under `CpuFirst::Auto`, `CpuFirst::Gpu`, or `CpuFirst::Only` with
+    ///   `Policy::Automatic` on pre-swapchain failures (`SurfaceCreate`, `DeviceCreate`,
+    ///   `SurfaceUnsupported`).
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) const fn transparent_gpu_fallback(
@@ -247,8 +270,9 @@ impl CpuFirst {
     ///   `SoftwareDeferred` without escalating to WARP or `lavapipe`.
     /// - Hard content blockers (`NativeSurface`, `LayerMask`, `ElementShader`, `Effect`,
     ///   `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`), pinned adapters
-    ///   (`Policy::Pinned`), and [`CpuFirst::Off`] still escalate (`EscalateAllowSoftware`) while
-    ///   painting degradable mid-session frames live so the window does not freeze.
+    ///   (`Policy::Pinned`), [`CpuFirst::Gpu`], and [`CpuFirst::Off`] still escalate
+    ///   (`EscalateAllowSoftware`) while painting degradable mid-session frames live so the window
+    ///   does not freeze.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
     pub(crate) const fn needs_gpu_policy(
@@ -341,9 +365,9 @@ impl CpuFirst {
     /// - Already owns a GPU (or an explicit `initial_gpu` was passed): `false`.
     /// - `CpuFirst::Off`: `false` (explicit GPU-only opt-out).
     /// - `CpuFirst::Only`: `true` (even on a Mac with a Metal device).
-    /// - `CpuFirst::Auto`: `true` only when no Metal device exists (`!has_metal_device`) and
-    ///   adapter selection is `Policy::Automatic` (`WGPU_ADAPTER_NAME` unset). Macs with a Metal
-    ///   device keep their GPU path unchanged.
+    /// - `CpuFirst::Auto` / `CpuFirst::Gpu`: `true` only when no Metal device exists
+    ///   (`!has_metal_device`) and adapter selection is `Policy::Automatic` (`WGPU_ADAPTER_NAME`
+    ///   unset). Macs with a Metal device keep their GPU path unchanged.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) const fn macos_opens_on_cpu(
@@ -356,7 +380,7 @@ impl CpuFirst {
             return false;
         }
         match self {
-            Self::Auto => !has_metal_device && matches!(policy, crate::gpu::fallback::Policy::Automatic),
+            Self::Auto | Self::Gpu => !has_metal_device && matches!(policy, crate::gpu::fallback::Policy::Automatic),
             Self::Only => true,
             Self::Off => false,
         }
@@ -377,7 +401,7 @@ impl CpuFirst {
             return false;
         }
         match self {
-            Self::Auto => {
+            Self::Auto | Self::Gpu => {
                 matches!(policy, crate::gpu::fallback::Policy::Automatic) && !has_metal_device()
             }
             Self::Only => true,
@@ -395,8 +419,9 @@ impl CpuFirst {
     /// Whether `App::run` / `run_windows` on Android and iOS should automatically start
     /// `embed::prewarm()` before the native surface arrives.
     ///
-    /// Returns `true` under `CpuFirst::Auto` (the default) and `CpuFirst::Off` when the app did
-    /// not supply its own GPU (`App::with_gpu`), and `false` under `CpuFirst::Only` (or
+    /// Returns `true` under `CpuFirst::Auto` (the default), `CpuFirst::Gpu`, and `CpuFirst::Off`
+    /// when the app did not supply its own GPU (`App::with_gpu`), and `false` under
+    /// `CpuFirst::Only` (or
     /// `RUNE_CPU_FIRST=only`) or when `has_gpu` is `true` so speculative GPU work is skipped.
     #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
     pub(crate) const fn mobile_auto_prewarm(self, has_gpu: bool) -> bool {
@@ -414,6 +439,7 @@ impl CpuFirst {
         }
         match self {
             Self::Auto => WebStart::CpuFirst,
+            Self::Gpu => WebStart::CpuFirstGpu,
             Self::Only => WebStart::CpuOnly,
             Self::Off => WebStart::GpuFirst,
         }
@@ -516,14 +542,25 @@ impl NeedsGpuLogGate {
 }
 
 /// How a web page's frames start: on the CPU until WebGPU/WebGL2 takes over (a full-window app
-/// under `CpuFirst::Auto`), on the CPU only (`CpuFirst::Only`), or on the GPU from the first
-/// frame (`CpuFirst::Off`, or a document/inline canvas).
+/// under `CpuFirst::Auto`, rejecting software adapters, or `CpuFirst::Gpu`, accepting software
+/// adapters), on the CPU only (`CpuFirst::Only`), or on the GPU from the first frame
+/// (`CpuFirst::Off`, or a document/inline canvas).
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebStart {
     GpuFirst,
     CpuFirst,
+    CpuFirstGpu,
     CpuOnly,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl WebStart {
+    /// Whether this page opens on the 2D CPU canvas and hands over to WebGPU/WebGL2 once ready
+    /// (`CpuFirst::Auto` or `CpuFirst::Gpu`).
+    pub(crate) const fn is_cpu_first(self) -> bool {
+        matches!(self, Self::CpuFirst | Self::CpuFirstGpu)
+    }
 }
 
 /// Threads the CPU renderer paints on: the UI thread and up to five workers that park between

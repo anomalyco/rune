@@ -95,16 +95,18 @@ fn handover_drift_and_pending_gpu_gating_respect_degraded_and_blocked_frames() {
 
     use super::super::draw_mode::CpuReason;
 
-    // Normal CPU-first waits for frame 1 to present before taking GPU.
+    // Normal CPU-first (Auto and Gpu) waits for frame 1 to present before taking GPU.
     let boot = WebDrawMode::Cpu(CpuReason::PendingGpu);
-    assert!(!can_take_pending_gpu(false, false, WebStart::CpuFirst, boot, false));
-    assert!(can_take_pending_gpu(true, false, WebStart::CpuFirst, boot, false));
-    // Non-degradable NeedsGpu on frame 1 unblocks GPU takeover so the page does not deadlock blank.
-    assert!(can_take_pending_gpu(false, true, WebStart::CpuFirst, boot, false));
-    // Non-PendingGpu CPU pages never take initial GPU unless WebGL2 is restoring.
-    let lost = WebDrawMode::Cpu(CpuReason::WebGlLost);
-    assert!(!can_take_pending_gpu(true, true, WebStart::CpuFirst, lost, false));
-    assert!(can_take_pending_gpu(true, false, WebStart::CpuFirst, lost, true));
+    for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu] {
+        assert!(!can_take_pending_gpu(false, false, start, boot, false));
+        assert!(can_take_pending_gpu(true, false, start, boot, false));
+        // Non-degradable NeedsGpu on frame 1 unblocks GPU takeover so the page does not deadlock blank.
+        assert!(can_take_pending_gpu(false, true, start, boot, false));
+        // Non-PendingGpu CPU pages never take initial GPU unless WebGL2 is restoring.
+        let lost = WebDrawMode::Cpu(CpuReason::WebGlLost);
+        assert!(!can_take_pending_gpu(true, true, start, lost, false));
+        assert!(can_take_pending_gpu(true, false, start, lost, true));
+    }
 }
 
 #[test]
@@ -132,10 +134,10 @@ fn pending_gpu_gating_must_not_change_across_all_neighbouring_flags() {
     // - Draw states outside Cpu | ContextLost never take GPU even while webgl_restoring.
     for presented in [false, true] {
         for cpu_blocked_on_gpu in [false, true] {
-            for start in [WebStart::CpuFirst, WebStart::CpuOnly, WebStart::GpuFirst] {
+            for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu, WebStart::CpuOnly, WebStart::GpuFirst] {
                 for mode in all_modes {
                     for webgl_restoring in [false, true] {
-                        let is_cpu_first = start == WebStart::CpuFirst;
+                        let is_cpu_first = start.is_cpu_first();
                         let cpu_not_failed = mode == WebDrawMode::Cpu(CpuReason::PendingGpu);
                         let is_cpu_or_context_lost =
                             matches!(mode, WebDrawMode::Cpu(_) | WebDrawMode::ContextLost);

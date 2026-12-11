@@ -272,7 +272,7 @@ impl Browser {
             if !can_take { return; }
             let Some(made) = self.pending.borrow_mut().take() else { return };
             let restoring = std::mem::take(&mut self.webgl_restoring);
-            if !restoring && self.start == Start::CpuFirst {
+            if !restoring && self.start.is_cpu_first() {
                 let (seq, startup) = &mut self.gpu_startup;
                 let _ = startup.step(seq, web_math::GpuStartupEvent::WebGpuSucceeded);
             }
@@ -560,7 +560,7 @@ impl Browser {
 
     /// A scheduled CPU-first GPU startup timer fired.
     pub(super) fn gpu_startup_due(&mut self, attempt: crate::machine::Attempt) {
-        if self.start != Start::CpuFirst { return; }
+        if !self.start.is_cpu_first() { return; }
         let effects = {
             let (seq, startup) = &mut self.gpu_startup;
             startup.step(seq, web_math::GpuStartupEvent::CheckDue { attempt, now: Instant::now() })
@@ -570,7 +570,7 @@ impl Browser {
 
     /// The CPU-first WebGPU probe failed; defer WebGL2 fallback until quiet, or stay on CPU.
     pub(super) fn webgpu_probe_failed(&mut self) {
-        if self.start != Start::CpuFirst { return; }
+        if !self.start.is_cpu_first() { return; }
         let effects = {
             let (seq, startup) = &mut self.gpu_startup;
             startup.step(seq, web_math::GpuStartupEvent::WebGpuFailed { now: Instant::now() })

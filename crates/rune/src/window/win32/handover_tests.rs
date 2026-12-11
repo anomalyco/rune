@@ -279,16 +279,30 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
         assert!(c_cos.committed);
     }
 
-    // 4. Pinned adapter (WGPU_ADAPTER_NAME) and CpuFirst::Off: immediate handover even on WARP.
+    // 4. Pinned adapter (WGPU_ADAPTER_NAME), CpuFirst::Gpu, and CpuFirst::Off:
+    // hand over even on WARP (and CpuFirst::Gpu still opens on CPU first and survives GPU failure).
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(CpuFirst::Gpu.gpu_owed(true));
+    assert_eq!(
+        CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, true, NeedsGpu::LayerBlur),
+        NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
+    );
     for env in [AdapterEnv::SoftwareOnly, AdapterEnv::HeadlessWarp0x1414, AdapterEnv::NonD3d12Fallback] {
         let (c_pin, s_pin, _) = simulate_handover(env, CpuFirst::Auto, Policy::Pinned, None);
         assert_eq!(s_pin, "handed", "pinned {env:?}");
         assert!(c_pin.committed);
 
+        let (c_gpu, s_gpu, _) = simulate_handover(env, CpuFirst::Gpu, Policy::Automatic, None);
+        assert_eq!(s_gpu, "handed", "gpu {env:?}");
+        assert!(c_gpu.committed);
+
         let (c_off, s_off, _) = simulate_handover(env, CpuFirst::Off, Policy::Automatic, None);
         assert_eq!(s_off, "handed", "off {env:?}");
         assert!(c_off.committed);
     }
+    let (c_gpu_hw, s_gpu_hw, _) = simulate_handover(AdapterEnv::Hardware(wgpu::DeviceType::DiscreteGpu), CpuFirst::Gpu, Policy::Automatic, None);
+    assert_eq!(s_gpu_hw, "handed");
+    assert!(c_gpu_hw.committed);
 
     // 5. CpuFirst::Only: stays on CPU with 0 GPU work for plain and cosmetic frames (frame 1 and
     // mid-session), and still hands over for hard content (NativeSurface, LayerMask, ElementShader).
@@ -558,8 +572,12 @@ fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
         assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
     }
 
+    // CpuFirst::Gpu opens on CPU when pool is empty, and reuses even a live WARP pool GPU.
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+
     // Transparent windows and overlays always open on GPU regardless of mode/policy/pool.
-    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only, CpuFirst::Off] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             for pool in [None, Some(Cpu), Some(DiscreteGpu)] {
                 assert!(!mode.opens_on_cpu_with_pool(policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");

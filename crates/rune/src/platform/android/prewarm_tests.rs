@@ -339,18 +339,25 @@ fn android_auto_prewarm_gate_respects_cpu_only_env_and_custom_gpu() {
 
     let cases = [
         (CpuFirst::Auto, None, false, true),
+        (CpuFirst::Gpu, None, false, true),
         (CpuFirst::Off, None, false, true),
         (CpuFirst::Only, None, false, false),
         (CpuFirst::Auto, Some("only"), false, false),
+        (CpuFirst::Gpu, Some("only"), false, false),
         (CpuFirst::Off, Some("ONLY"), false, false),
         (CpuFirst::Only, Some("auto"), false, true),
+        (CpuFirst::Only, Some("gpu"), false, true),
+        (CpuFirst::Only, Some("prefer-gpu"), false, true),
         (CpuFirst::Only, Some("off"), false, true),
         (CpuFirst::Only, Some("0"), false, true),
         (CpuFirst::Only, Some("unrecognized"), false, false),
         (CpuFirst::Auto, Some("unrecognized"), false, true),
+        (CpuFirst::Gpu, Some("unrecognized"), false, true),
         (CpuFirst::Auto, None, true, false),
+        (CpuFirst::Gpu, None, true, false),
         (CpuFirst::Off, Some("0"), true, false),
         (CpuFirst::Only, Some("auto"), true, false),
+        (CpuFirst::Only, Some("gpu"), true, false),
     ];
     for (mode, env, has_gpu, expected) in cases {
         assert_eq!(
@@ -385,6 +392,7 @@ fn android_auto_prewarm_specs_gate_handles_empty_cpu_only_mixed_and_env_override
 
     assert!(!should_auto_prewarm_specs(&[], None), "empty specs must skip prewarm");
     assert!(should_auto_prewarm_specs(&[win("main", CpuFirst::Auto)], None));
+    assert!(should_auto_prewarm_specs(&[win("main", CpuFirst::Gpu)], None));
     assert!(should_auto_prewarm_specs(&[win("main", CpuFirst::Off)], None));
     assert!(!should_auto_prewarm_specs(&[win("main", CpuFirst::Only)], None));
     assert!(!should_auto_prewarm_specs(
@@ -402,6 +410,14 @@ fn android_auto_prewarm_specs_gate_handles_empty_cpu_only_mixed_and_env_override
     assert!(should_auto_prewarm_specs(
         &[win("a", CpuFirst::Only)],
         Some("0"),
+    ));
+    assert!(should_auto_prewarm_specs(
+        &[win("a", CpuFirst::Only)],
+        Some("gpu"),
+    ));
+    assert!(!should_auto_prewarm_specs(
+        &[win("a", CpuFirst::Gpu)],
+        Some("only"),
     ));
 
     let from_app_only: AnyWindowSpec =

@@ -110,6 +110,7 @@ pub(crate) enum CpuLastFrame {
 }
 
 /// Pure idle-handover policy for Windows `CpuFirst` modes and adapter fallback policies.
+/// `CpuFirst::Gpu` starts background handover immediately with `defer_software: false`.
 pub(crate) fn idle_handover_action(
     mode: CpuFirst,
     policy: Policy,

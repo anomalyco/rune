@@ -319,10 +319,11 @@ fn parse_memory_policy(raw: &str) -> Option<rune::GpuMemoryPolicy> {
     }
 }
 
-/// Parses `LAUNCH_FLOOR_CPU_FIRST`: `auto`, `only`, or `off` (`0`).
+/// Parses `LAUNCH_FLOOR_CPU_FIRST`: `auto`, `gpu` (`prefer-gpu`), `only`, or `off` (`0`).
 fn parse_cpu_first(raw: &str) -> Option<rune::CpuFirst> {
     match raw.trim() {
         "auto" => Some(rune::CpuFirst::Auto),
+        "gpu" | "prefer-gpu" => Some(rune::CpuFirst::Gpu),
         "only" => Some(rune::CpuFirst::Only),
         "off" | "0" => Some(rune::CpuFirst::Off),
         _ => None,
@@ -353,6 +354,8 @@ mod tests {
     #[test]
     fn parses_launch_floor_cpu_first_values() {
         assert_eq!(parse_cpu_first("auto"), Some(CpuFirst::Auto));
+        assert_eq!(parse_cpu_first("gpu"), Some(CpuFirst::Gpu));
+        assert_eq!(parse_cpu_first("prefer-gpu"), Some(CpuFirst::Gpu));
         assert_eq!(parse_cpu_first("only"), Some(CpuFirst::Only));
         assert_eq!(parse_cpu_first("off"), Some(CpuFirst::Off));
         assert_eq!(parse_cpu_first("0"), Some(CpuFirst::Off));

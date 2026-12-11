@@ -306,6 +306,18 @@ fn launch_config_for_windows_honors_cpu_first_and_env_override() {
         Policy::Automatic,
         || false,
     ));
+    let gpu_cfg = LaunchConfig::for_windows(crate::RunOptions::default(), CpuFirst::Gpu);
+    assert_eq!(gpu_cfg.cpu_first, CpuFirst::Gpu);
+    assert!(!super::super::macos::should_skip_prewarm_lazy(
+        gpu_cfg.cpu_first.resolve(None),
+        Policy::Automatic,
+        || true,
+    ));
+    assert!(super::super::macos::should_skip_prewarm_lazy(
+        only_cfg.cpu_first.resolve(Some("gpu")),
+        Policy::Automatic,
+        || false,
+    ));
 
     #[cfg(target_os = "macos")]
     if crate::env::var("RUNE_CPU_FIRST").is_none() {
