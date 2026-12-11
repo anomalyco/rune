@@ -50,7 +50,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         let env = env_ptr.cast::<JNIEnv>();
 
         let mut methods = vec![
-            jni_method(c"nativeInit", c"()V", native_init as *const () as *mut c_void),
+            jni_method(c"nativeInit", c"(Ljava/lang/String;)V", native_init as *const () as *mut c_void),
             jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)V", native_surface_created as *const () as *mut c_void),
             jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
@@ -239,7 +239,11 @@ pub(crate) fn deliver_key_up(env: *mut JNIEnv, mapped: MappedKey) -> bool {
     consumed
 }
 
-unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
+unsafe extern "system" fn native_init(
+    env: *mut JNIEnv,
+    this: jobject,
+    language_tags: jstring,
+) {
     jni_guard((), || {
         // Shut down any previous (or abandoned parked) host outside the `HOST` borrow and before
         // `build_view_bridge` installs the new view's `LINK_VIEW` target.
@@ -252,9 +256,16 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
             eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
             return;
         };
+        // Apply this view's fresh merged locales before `PENDING_SPECS` / `APP_ENTRY` run so
+        // replacement `RuneView` startups see their own locales instead of the previous host's.
+        // SAFETY: `env` and `language_tags` (possibly null) are valid JNI handles from `RuneView`.
+        let raw_locales = unsafe { bridge::from_jstring(env, language_tags) }.unwrap_or_default();
+        let langs = crate::platform::languages::set_android_languages_from_tags(&raw_locales);
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
             let mut host = Host::new(bridge);
+            host.state.languages = Some(langs.clone());
+            host.stack.set_languages(langs);
             PENDING_SPECS.with(|pending| {
                 let specs = pending.borrow_mut().take();
                 if let Some(specs) = specs {

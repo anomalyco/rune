@@ -28,13 +28,14 @@ where
     out
 }
 
-/// Pushes `raw` as a trimmed tag unless it is empty or `out` already lists it.
+/// Pushes `raw` as a trimmed tag unless it is empty or `out` already lists it (compared ASCII
+/// case-insensitively, preserving the first spelling encountered).
 ///
 /// For sources that hand tags out one at a time (an `NSArray` or a JS array) rather than as an
 /// iterator a caller can collect.
 pub fn push_tag(out: &mut Vec<String>, raw: &str) {
     let tag = raw.trim();
-    if tag.is_empty() || out.iter().any(|existing| existing == tag) {
+    if tag.is_empty() || out.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
         return;
     }
     out.push(tag.to_owned());
@@ -81,18 +82,22 @@ fn posix_languages_dyn(var: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
             if !out.iter().any(|existing| eq_underscore_as_dash(existing, head)) {
                 out.push(head.replace('_', "-"));
             }
-        } else if !out.iter().any(|existing| existing == head) {
+        } else if !out.iter().any(|existing| existing.eq_ignore_ascii_case(head)) {
             out.push(head.to_owned());
         }
     }
     out
 }
 
-/// Whether `existing` equals `head` with every `_` in `head` read as `-`: the same answer as
-/// `existing == head.replace('_', "-")`, since both are one ASCII byte, without the allocation.
+/// Whether `existing` equals `head` ASCII case-insensitively with every `_` in `head` read as
+/// `-`: the same answer as `existing.eq_ignore_ascii_case(&head.replace('_', "-"))`, since both
+/// are one ASCII byte, without the allocation.
 fn eq_underscore_as_dash(existing: &str, head: &str) -> bool {
     existing.len() == head.len()
-        && existing.bytes().zip(head.bytes()).all(|(e, h)| e == if h == b'_' { b'-' } else { h })
+        && existing.bytes().zip(head.bytes()).all(|(e, h)| {
+            let h = if h == b'_' { b'-' } else { h };
+            e.eq_ignore_ascii_case(&h)
+        })
 }
 
 /// Parses a comma-separated BCP 47 tag list (as returned by Android's

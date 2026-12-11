@@ -751,6 +751,8 @@ fn kotlin_host_retains_runtime_on_config_change_and_destroys_on_real_exit() {
             && view_src.contains("Build.VERSION.SDK_INT < 33")
             && view_src.contains("config.locales.toLanguageTags()")
             && view_src.contains("mergeLocaleTags(applicationLocaleTags(context), config.locales.toLanguageTags())")
+            && view_src.contains("tag.lowercase(Locale.ROOT)")
+            && view_src.contains("nativeInit(initialLocales)")
             && view_src.contains("scheduleParkedHostWatchdog(token)")
             && view_src.contains("cancelParkedHostWatchdog("),
         "RuneActivity and RuneView must sync API 33+ LocaleManager + Configuration.locales and clean up abandoned parked hosts",
@@ -764,7 +766,7 @@ fn kotlin_host_retains_runtime_on_config_change_and_destroys_on_real_exit() {
     );
     let view_destroy_start = view_src.find("fun onDestroy()").expect("RuneView.onDestroy");
     let view_destroy_end = view_src[view_destroy_start..]
-        .find("private external fun nativeInit()")
+        .find("private external fun nativeInit(languageTags: String)")
         .expect("RuneView.onDestroy end");
     let view_destroy_slice = &view_src[view_destroy_start..view_destroy_start + view_destroy_end];
     assert!(

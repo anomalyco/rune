@@ -38,6 +38,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import java.io.IOException
+import java.util.Locale
 import java.util.function.Consumer
 
 /**
@@ -185,15 +186,15 @@ open class RuneView @JvmOverloads constructor(
         setOnApplyWindowInsetsListener { _, insets ->
             dispatchInsets(insets)
         }
-        syncLocales()
+        val initialLocales = localeTags()
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
             cancelParkedHostWatchdog(retainedHostToken)
+            nativeSetLocales(initialLocales)
         } else {
             clearParkedHostWatchdog()
             parkedHostToken = 0L
-            nativeInit()
+            nativeInit(initialLocales)
         }
-        syncLocales()
         syncTouchControls()
         syncLongPressTimeout()
         syncSystemAppearance()
@@ -1468,7 +1469,7 @@ open class RuneView @JvmOverloads constructor(
         nativeDestroy()
     }
 
-    private external fun nativeInit()
+    private external fun nativeInit(languageTags: String)
     private external fun nativeSurfaceCreated(
         surface: Surface,
         width: Int,
@@ -1635,17 +1636,18 @@ open class RuneView @JvmOverloads constructor(
         }
 
         internal fun mergeLocaleTags(appTags: String?, systemTags: String?): String {
-            val seen = LinkedHashSet<String>()
+            val seenKeys = HashSet<String>()
+            val ordered = ArrayList<String>()
             for (raw in arrayOf(appTags, systemTags)) {
                 if (raw.isNullOrEmpty()) continue
                 for (part in raw.split(',')) {
                     val tag = part.trim()
-                    if (tag.isNotEmpty()) {
-                        seen.add(tag)
+                    if (tag.isNotEmpty() && seenKeys.add(tag.lowercase(Locale.ROOT))) {
+                        ordered.add(tag)
                     }
                 }
             }
-            return seen.joinToString(",")
+            return ordered.joinToString(",")
         }
 
         private fun applicationLocaleTags(context: Context): String {

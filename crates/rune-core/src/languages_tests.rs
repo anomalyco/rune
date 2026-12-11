@@ -83,6 +83,41 @@ fn bcp47_tag_list_parsing_and_per_app_merging_deduplicate_in_order() {
 }
 
 #[test]
+fn bcp47_deduplication_is_ascii_case_insensitive_and_preserves_first_spelling() {
+    assert_eq!(
+        normalize(["en-US", "en-us", "DE-de", "de-DE", "zh-Hans-CN", "zh-hans-cn"]),
+        vec!["en-US", "DE-de", "zh-Hans-CN"],
+    );
+
+    let mut out = vec!["en-US".to_owned()];
+    push_tag(&mut out, "en-us");
+    push_tag(&mut out, "EN-US");
+    push_tag(&mut out, "fr-CA");
+    push_tag(&mut out, "FR-ca");
+    assert_eq!(out, vec!["en-US", "fr-CA"]);
+
+    assert_eq!(
+        parse_bcp47_tag_list("en-US, en-us, de-DE, DE-de"),
+        vec!["en-US", "de-DE"],
+    );
+    assert_eq!(
+        merge_bcp47_tag_lists("en-US, fr-CA", "en-us, de-DE, FR-ca"),
+        vec!["en-US", "fr-CA", "de-DE"],
+    );
+    assert_eq!(
+        merge_bcp47_tag_lists("en-us", "en-US, ja-JP"),
+        vec!["en-us", "ja-JP"],
+    );
+
+    let vars = |name: &str| match name {
+        "LANGUAGE" => Some("en_US:en_us:de-DE".to_owned()),
+        "LANG" => Some("DE_de.UTF-8".to_owned()),
+        _ => None,
+    };
+    assert_eq!(posix_languages(vars), vec!["en-US", "de-DE"]);
+}
+
+#[test]
 fn android_language_store_tracks_initial_merged_and_live_updates() {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
