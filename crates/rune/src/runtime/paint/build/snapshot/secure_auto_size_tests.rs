@@ -75,9 +75,9 @@ fn auto_sized_revealed_secure_field_hides_secret_length_in_snapshot_geometry() {
     assert_eq!(SHORT_SECRET.chars().count(), 3);
     assert_eq!(LONG_SECRET.chars().count(), 19);
 
-    const BG: Color = Color::rgba(0.15, 0.16, 0.2, 1.0);
-    const BORDER: Color = Color::rgba(0.45, 0.5, 0.6, 1.0);
-    const OUTLINE: Color = Color::rgba(0.3, 0.6, 0.9, 1.0);
+    const BG: Color = Color { r: 0.15, g: 0.16, b: 0.2, a: 1.0 };
+    const BORDER: Color = Color { r: 0.45, g: 0.5, b: 0.6, a: 1.0 };
+    const OUTLINE: Color = Color { r: 0.3, g: 0.6, b: 0.9, a: 1.0 };
 
     struct State {
         field: TextEdit,
@@ -184,8 +184,8 @@ fn auto_sized_centered_multiline_and_label_revealed_secure_nodes_match_snapshot_
     const LONG_SECRET: &str = "nineteen-char-pass!";
     const MULTI_LONG: &str = "line-one\nline-two\nline-3!";
 
-    const BG: Color = Color::rgba(0.18, 0.2, 0.24, 1.0);
-    const BORDER: Color = Color::rgba(0.5, 0.55, 0.65, 1.0);
+    const BG: Color = Color { r: 0.18, g: 0.2, b: 0.24, a: 1.0 };
+    const BORDER: Color = Color { r: 0.5, g: 0.55, b: 0.65, a: 1.0 };
 
     struct State {
         field: TextEdit,
@@ -295,10 +295,10 @@ fn auto_sized_revealed_secure_field_in_flex_row_hides_secret_length_from_followi
     assert_eq!(SHORT_SECRET.chars().count(), 3);
     assert_eq!(LONG_SECRET.chars().count(), 19);
 
-    const BG: Color = Color::rgba(0.15, 0.16, 0.2, 1.0);
-    const BORDER: Color = Color::rgba(0.45, 0.5, 0.6, 1.0);
-    const BADGE_BG: Color = Color::rgba(0.22, 0.45, 0.72, 1.0);
-    const WRAP_BG: Color = Color::rgba(0.2, 0.24, 0.28, 1.0);
+    const BG: Color = Color { r: 0.15, g: 0.16, b: 0.2, a: 1.0 };
+    const BORDER: Color = Color { r: 0.45, g: 0.5, b: 0.6, a: 1.0 };
+    const BADGE_BG: Color = Color { r: 0.22, g: 0.45, b: 0.72, a: 1.0 };
+    const WRAP_BG: Color = Color { r: 0.2, g: 0.24, b: 0.28, a: 1.0 };
 
     struct State {
         field: TextEdit,
@@ -450,11 +450,11 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     const SHORT_SECRET: &str = "iii";
     const MULTI_LONG: &str = "line-one\nline-two\nline-3!";
 
-    const STACK_BG: Color = Color::rgba(0.1, 0.12, 0.15, 1.0);
-    const ROW_BG: Color = Color::rgba(0.16, 0.19, 0.24, 1.0);
-    const FIELD_BG: Color = Color::rgba(0.2, 0.22, 0.28, 1.0);
-    const BORDER: Color = Color::rgba(0.45, 0.5, 0.6, 1.0);
-    const BADGE_BG: Color = Color::rgba(0.22, 0.45, 0.72, 1.0);
+    const STACK_BG: Color = Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 };
+    const ROW_BG: Color = Color { r: 0.16, g: 0.19, b: 0.24, a: 1.0 };
+    const FIELD_BG: Color = Color { r: 0.2, g: 0.22, b: 0.28, a: 1.0 };
+    const BORDER: Color = Color { r: 0.45, g: 0.5, b: 0.6, a: 1.0 };
+    const BADGE_BG: Color = Color { r: 0.22, g: 0.45, b: 0.72, a: 1.0 };
 
     struct State {
         multi: TextEdit,
