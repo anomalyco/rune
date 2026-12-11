@@ -183,3 +183,26 @@ fn keyboard_submenu_navigation_stays_open_while_pointer_rests_on_sibling() {
     assert!(!rt.state.export_open);
     assert_eq!(focused(&rt).as_deref(), Some("export"));
 }
+
+/// A submenu row's highlight lands at once when the pointer arrives and stays lit, on every
+/// frame, as its submenu opens: the open row's fill must not restart from transparent and fade
+/// back in under a pointer that never left it.
+#[test]
+fn submenu_row_highlight_holds_steady_as_its_submenu_opens() {
+    let mut rt = mount();
+    let lit = |rt: &Runtime<HoverState>| {
+        let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("export") && !e.exiting).expect("export row");
+        row.effective_fill.map_or(0.0, |c| c.a)
+    };
+    let (x, y) = center(&rt, "export");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    let on = lit(&rt);
+    assert!(on > 0.0, "the row lights as the pointer arrives");
+    for frame in 0..40 {
+        rt.frame(1.0 / 60.0);
+        let a = lit(&rt);
+        assert!((a - on).abs() < 1e-3, "frame {frame}: the row's highlight went from {on} to {a} (submenu open: {})", rt.state.export_open);
+    }
+    assert!(rt.state.export_open, "resting on the row opens its submenu");
+}
