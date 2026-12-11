@@ -5,9 +5,7 @@
 //! tables, stale-generation token rejection, and live enabled/checked validation state are pure
 //! Rust so they compile and test on every host platform without an iOS SDK or simulator.
 
-use std::sync::Arc;
-#[cfg(target_os = "ios")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::{Description, EntryKind, Location};
 #[cfg(target_os = "ios")]
@@ -79,49 +77,86 @@ pub(crate) fn system_menu_identifier(name: &str) -> Option<&'static str> {
 
 // ── Shortcut -> UIKit `UIKeyCommand` translation ────────────────────────────────────────────
 
-/// UIKit `UIKeyCommand` input string and `UIKeyModifierFlags` bitmask for a Rune [`Shortcut`].
+/// Named special keys exported by UIKit as `UIKeyInput*` `NSString * const` symbols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiKeyInputSpecial {
+    Escape,
+    UpArrow,
+    DownArrow,
+    LeftArrow,
+    RightArrow,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Delete,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+}
+
+/// Key input for UIKit's `+[UIKeyCommand commandWithTitle:image:action:input:modifierFlags:propertyList:]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UiKeyInput {
+    /// Literal character or control string (`"b"`, `"\r"`, `"\t"`, `"\u{8}"`, `" "`, ...).
+    Literal(String),
+    /// Named key resolved on iOS to UIKit's real exported `UIKeyInput*` `NSString * const`.
+    Special(UiKeyInputSpecial),
+}
+
+/// UIKit `UIKeyCommand` input and `UIKeyModifierFlags` bitmask for a Rune [`Shortcut`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UiKeyEquivalent {
     /// Input passed to `+[UIKeyCommand commandWithTitle:image:action:input:modifierFlags:propertyList:]`.
-    pub input: String,
+    pub input: UiKeyInput,
     /// Modifier mask (`UIKeyModifierFlags`).
     pub modifier_flags: isize,
 }
 
 impl UiKeyEquivalent {
-    /// Translates `shortcut` into a UIKit `UIKeyCommand` input string and `UIKeyModifierFlags`
-    /// bitmask, or `None` for keys UIKit cannot represent as a `UIKeyCommand` (`Insert`,
-    /// `PrintScreen`, `F13..=F24`).
+    /// Translates `shortcut` into a UIKit `UIKeyCommand` input and `UIKeyModifierFlags` bitmask,
+    /// or `None` for keys UIKit cannot represent as a `UIKeyCommand` (`Insert`, `PrintScreen`,
+    /// `F13..=F24`).
     pub(crate) fn from_shortcut(shortcut: &Shortcut) -> Option<Self> {
         use PhysicalKeyCode::*;
+        use UiKeyInputSpecial as S;
         let input = match shortcut.physical_key() {
-            Escape => "UIKeyInputEscape".to_owned(),
-            ArrowUp => "UIKeyInputUpArrow".to_owned(),
-            ArrowDown => "UIKeyInputDownArrow".to_owned(),
-            ArrowLeft => "UIKeyInputLeftArrow".to_owned(),
-            ArrowRight => "UIKeyInputRightArrow".to_owned(),
-            PageUp => "UIKeyInputPageUp".to_owned(),
-            PageDown => "UIKeyInputPageDown".to_owned(),
-            Home => "UIKeyInputHome".to_owned(),
-            End => "UIKeyInputEnd".to_owned(),
-            Delete => "UIKeyInputDelete".to_owned(),
-            F1 => "UIKeyInputF1".to_owned(),
-            F2 => "UIKeyInputF2".to_owned(),
-            F3 => "UIKeyInputF3".to_owned(),
-            F4 => "UIKeyInputF4".to_owned(),
-            F5 => "UIKeyInputF5".to_owned(),
-            F6 => "UIKeyInputF6".to_owned(),
-            F7 => "UIKeyInputF7".to_owned(),
-            F8 => "UIKeyInputF8".to_owned(),
-            F9 => "UIKeyInputF9".to_owned(),
-            F10 => "UIKeyInputF10".to_owned(),
-            F11 => "UIKeyInputF11".to_owned(),
-            F12 => "UIKeyInputF12".to_owned(),
-            Enter => "\r".to_owned(),
-            Tab => "\t".to_owned(),
-            Backspace => "\u{8}".to_owned(),
-            Space => " ".to_owned(),
-            key => crate::shortcuts::us_char(key)?.to_lowercase().to_string(),
+            Escape => UiKeyInput::Special(S::Escape),
+            ArrowUp => UiKeyInput::Special(S::UpArrow),
+            ArrowDown => UiKeyInput::Special(S::DownArrow),
+            ArrowLeft => UiKeyInput::Special(S::LeftArrow),
+            ArrowRight => UiKeyInput::Special(S::RightArrow),
+            PageUp => UiKeyInput::Special(S::PageUp),
+            PageDown => UiKeyInput::Special(S::PageDown),
+            Home => UiKeyInput::Special(S::Home),
+            End => UiKeyInput::Special(S::End),
+            Delete => UiKeyInput::Special(S::Delete),
+            F1 => UiKeyInput::Special(S::F1),
+            F2 => UiKeyInput::Special(S::F2),
+            F3 => UiKeyInput::Special(S::F3),
+            F4 => UiKeyInput::Special(S::F4),
+            F5 => UiKeyInput::Special(S::F5),
+            F6 => UiKeyInput::Special(S::F6),
+            F7 => UiKeyInput::Special(S::F7),
+            F8 => UiKeyInput::Special(S::F8),
+            F9 => UiKeyInput::Special(S::F9),
+            F10 => UiKeyInput::Special(S::F10),
+            F11 => UiKeyInput::Special(S::F11),
+            F12 => UiKeyInput::Special(S::F12),
+            Enter => UiKeyInput::Literal("\r".to_owned()),
+            Tab => UiKeyInput::Literal("\t".to_owned()),
+            Backspace => UiKeyInput::Literal("\u{8}".to_owned()),
+            Space => UiKeyInput::Literal(" ".to_owned()),
+            key => UiKeyInput::Literal(crate::shortcuts::us_char(key)?.to_lowercase().to_string()),
         };
         let mods = shortcut.modifiers();
         let mut modifier_flags: isize = 0;
@@ -478,19 +513,25 @@ impl MenuStore {
         }
     }
 
-    /// Synchronizes `guard_id`'s validated menu snapshot into the store.
+    /// Returns `true` when `guard_id` is permitted to publish into this store.
+    pub(crate) fn accepts_guard(&self, guard_id: u64) -> bool {
+        self.owner == 0 || self.owner == guard_id
+    }
+
+    /// Commits a pre-built menu `plan` (or `None` to clear an empty snapshot) for `guard_id`.
+    /// Callers build `plan` outside any mutex guarding `MenuStore` so user label callbacks never
+    /// run while the store is locked.
     /// Returns `true` when `UIMenuSystem.mainSystem.setNeedsRebuild()` should be triggered.
-    pub(crate) fn sync(
+    pub(crate) fn sync_plan(
         &mut self,
         guard_id: u64,
-        descriptions: &[Description],
-        label_menu: &dyn Fn(&str) -> String,
+        plan: Option<MenuPlan>,
         sink: Sink,
     ) -> bool {
-        if self.owner != 0 && self.owner != guard_id {
+        if !self.accepts_guard(guard_id) {
             return false;
         }
-        if descriptions.is_empty() {
+        let Some(plan) = plan else {
             if self.owner == guard_id || !self.plan.is_empty() {
                 self.bump_generation();
                 self.owner = 0;
@@ -499,8 +540,7 @@ impl MenuStore {
                 return true;
             }
             return false;
-        }
-        let plan = plan_menu_dyn(descriptions, label_menu);
+        };
         self.bump_generation();
         self.owner = guard_id;
         self.plan = plan;
@@ -586,6 +626,23 @@ impl MenuStore {
     }
 }
 
+/// Synchronizes `guard_id`'s validated menu snapshot into a mutex-protected [`MenuStore`],
+/// building the [`MenuPlan`] (and invoking `label_menu`) BEFORE locking `store` for commit so
+/// reentrant UIKit validation or menu queries can never deadlock.
+pub(crate) fn sync_store(
+    store: &Mutex<MenuStore>,
+    guard_id: u64,
+    descriptions: &[Description],
+    label_menu: &dyn Fn(&str) -> String,
+    sink: Sink,
+) -> bool {
+    if !crate::sync::lock_unpoisoned(store).accepts_guard(guard_id) {
+        return false;
+    }
+    let plan = (!descriptions.is_empty()).then(|| plan_menu_dyn(descriptions, label_menu));
+    crate::sync::lock_unpoisoned(store).sync_plan(guard_id, plan, sink)
+}
+
 #[cfg(target_os = "ios")]
 static ACTIVE: Mutex<MenuStore> = Mutex::new(MenuStore {
     generation: 0,
@@ -606,12 +663,7 @@ pub(super) fn sync_guard(
     sink: Sink,
 ) -> Result<(), MenuError> {
     let label_menu = |name: &str| crate::labels::label(crate::Label::Menu(name));
-    let changed = crate::sync::lock_unpoisoned(&ACTIVE).sync(
-        guard_id,
-        descriptions,
-        &label_menu,
-        sink,
-    );
+    let changed = sync_store(&ACTIVE, guard_id, descriptions, &label_menu, sink);
     if changed {
         uikit::request_rebuild();
     }
@@ -651,6 +703,9 @@ pub(super) fn resolve_token(token: CommandToken) -> Option<(Sink, String)> {
     crate::sync::lock_unpoisoned(&ACTIVE).resolve_dispatch(token)
 }
 
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod key_input;
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit;

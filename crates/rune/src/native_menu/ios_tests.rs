@@ -7,8 +7,8 @@ use super::{
     UI_KEY_MODIFIER_COMMAND, UI_KEY_MODIFIER_CONTROL, UI_KEY_MODIFIER_SHIFT,
     UI_MENU_ELEMENT_ATTRIBUTES_DISABLED, UI_MENU_ELEMENT_STATE_OFF, UI_MENU_ELEMENT_STATE_ON,
     UI_MENU_ID_EDIT, UI_MENU_ID_FILE, UI_MENU_ID_FORMAT, UI_MENU_ID_HELP, UI_MENU_ID_VIEW,
-    UI_MENU_ID_WINDOW, UI_MENU_OPTIONS_DISPLAY_INLINE, UiKeyEquivalent, ValidationState, plan_menu,
-    system_menu_identifier,
+    UI_MENU_ID_WINDOW, UI_MENU_OPTIONS_DISPLAY_INLINE, UiKeyEquivalent, UiKeyInput,
+    UiKeyInputSpecial, ValidationState, plan_menu, sync_store, system_menu_identifier,
 };
 use crate::native_menu::Description;
 
@@ -38,21 +38,21 @@ fn shortcut_maps_to_uikit_inputs_and_modifier_flags() {
     assert_eq!(
         map("mod+b"),
         Some(UiKeyEquivalent {
-            input: "b".into(),
+            input: UiKeyInput::Literal("b".into()),
             modifier_flags: UI_KEY_MODIFIER_COMMAND,
         })
     );
     assert_eq!(
         map("cmd+shift+z"),
         Some(UiKeyEquivalent {
-            input: "z".into(),
+            input: UiKeyInput::Literal("z".into()),
             modifier_flags: UI_KEY_MODIFIER_SHIFT | UI_KEY_MODIFIER_COMMAND,
         })
     );
     assert_eq!(
         map("ctrl+alt+shift+cmd+k"),
         Some(UiKeyEquivalent {
-            input: "k".into(),
+            input: UiKeyInput::Literal("k".into()),
             modifier_flags: UI_KEY_MODIFIER_CONTROL
                 | UI_KEY_MODIFIER_ALTERNATE
                 | UI_KEY_MODIFIER_SHIFT
@@ -62,21 +62,21 @@ fn shortcut_maps_to_uikit_inputs_and_modifier_flags() {
     assert_eq!(
         map("cmd+shift+="),
         Some(UiKeyEquivalent {
-            input: "=".into(),
+            input: UiKeyInput::Literal("=".into()),
             modifier_flags: UI_KEY_MODIFIER_SHIFT | UI_KEY_MODIFIER_COMMAND,
         })
     );
     assert_eq!(
         map("cmd+1"),
         Some(UiKeyEquivalent {
-            input: "1".into(),
+            input: UiKeyInput::Literal("1".into()),
             modifier_flags: UI_KEY_MODIFIER_COMMAND,
         })
     );
     assert_eq!(
         map("cmd+/"),
         Some(UiKeyEquivalent {
-            input: "/".into(),
+            input: UiKeyInput::Literal("/".into()),
             modifier_flags: UI_KEY_MODIFIER_COMMAND,
         })
     );
@@ -85,51 +85,65 @@ fn shortcut_maps_to_uikit_inputs_and_modifier_flags() {
     assert_eq!(
         map("cmd+enter"),
         Some(UiKeyEquivalent {
-            input: "\r".into(),
+            input: UiKeyInput::Literal("\r".into()),
             modifier_flags: UI_KEY_MODIFIER_COMMAND,
         })
     );
     assert_eq!(
         map("ctrl+tab"),
         Some(UiKeyEquivalent {
-            input: "\t".into(),
+            input: UiKeyInput::Literal("\t".into()),
             modifier_flags: UI_KEY_MODIFIER_CONTROL,
         })
     );
     assert_eq!(
         map("cmd+backspace"),
         Some(UiKeyEquivalent {
-            input: "\u{8}".into(),
+            input: UiKeyInput::Literal("\u{8}".into()),
             modifier_flags: UI_KEY_MODIFIER_COMMAND,
         })
     );
     assert_eq!(
         map("cmd+space"),
         Some(UiKeyEquivalent {
-            input: " ".into(),
+            input: UiKeyInput::Literal(" ".into()),
             modifier_flags: UI_KEY_MODIFIER_COMMAND,
         })
     );
 
-    // UIKit `UIKeyInput*` sentinels for named keys and F1..F12.
-    for (accel, expected_input, expected_flags) in [
-        ("cmd+escape", "UIKeyInputEscape", UI_KEY_MODIFIER_COMMAND),
-        ("cmd+up", "UIKeyInputUpArrow", UI_KEY_MODIFIER_COMMAND),
-        ("cmd+down", "UIKeyInputDownArrow", UI_KEY_MODIFIER_COMMAND),
-        ("alt+cmd+left", "UIKeyInputLeftArrow", UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_COMMAND),
-        ("cmd+right", "UIKeyInputRightArrow", UI_KEY_MODIFIER_COMMAND),
-        ("cmd+pageup", "UIKeyInputPageUp", UI_KEY_MODIFIER_COMMAND),
-        ("cmd+pagedown", "UIKeyInputPageDown", UI_KEY_MODIFIER_COMMAND),
-        ("cmd+home", "UIKeyInputHome", UI_KEY_MODIFIER_COMMAND),
-        ("cmd+end", "UIKeyInputEnd", UI_KEY_MODIFIER_COMMAND),
-        ("cmd+delete", "UIKeyInputDelete", UI_KEY_MODIFIER_COMMAND),
-        ("f1", "UIKeyInputF1", 0),
-        ("shift+f12", "UIKeyInputF12", UI_KEY_MODIFIER_SHIFT),
+    // UIKit `UIKeyInput*` special keys for navigation, delete, and F1..F12.
+    for (accel, expected_special, expected_flags) in [
+        ("cmd+escape", UiKeyInputSpecial::Escape, UI_KEY_MODIFIER_COMMAND),
+        ("cmd+up", UiKeyInputSpecial::UpArrow, UI_KEY_MODIFIER_COMMAND),
+        ("cmd+down", UiKeyInputSpecial::DownArrow, UI_KEY_MODIFIER_COMMAND),
+        (
+            "alt+cmd+left",
+            UiKeyInputSpecial::LeftArrow,
+            UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_COMMAND,
+        ),
+        ("cmd+right", UiKeyInputSpecial::RightArrow, UI_KEY_MODIFIER_COMMAND),
+        ("cmd+pageup", UiKeyInputSpecial::PageUp, UI_KEY_MODIFIER_COMMAND),
+        ("cmd+pagedown", UiKeyInputSpecial::PageDown, UI_KEY_MODIFIER_COMMAND),
+        ("cmd+home", UiKeyInputSpecial::Home, UI_KEY_MODIFIER_COMMAND),
+        ("cmd+end", UiKeyInputSpecial::End, UI_KEY_MODIFIER_COMMAND),
+        ("cmd+delete", UiKeyInputSpecial::Delete, UI_KEY_MODIFIER_COMMAND),
+        ("f1", UiKeyInputSpecial::F1, 0),
+        ("f2", UiKeyInputSpecial::F2, 0),
+        ("f3", UiKeyInputSpecial::F3, 0),
+        ("f4", UiKeyInputSpecial::F4, 0),
+        ("f5", UiKeyInputSpecial::F5, 0),
+        ("f6", UiKeyInputSpecial::F6, 0),
+        ("f7", UiKeyInputSpecial::F7, 0),
+        ("f8", UiKeyInputSpecial::F8, 0),
+        ("f9", UiKeyInputSpecial::F9, 0),
+        ("f10", UiKeyInputSpecial::F10, 0),
+        ("f11", UiKeyInputSpecial::F11, 0),
+        ("shift+f12", UiKeyInputSpecial::F12, UI_KEY_MODIFIER_SHIFT),
     ] {
         assert_eq!(
             map(accel),
             Some(UiKeyEquivalent {
-                input: expected_input.into(),
+                input: UiKeyInput::Special(expected_special),
                 modifier_flags: expected_flags,
             }),
             "{accel}"
@@ -246,7 +260,9 @@ fn menu_tree_plans_locations_order_anchors_separators_submenus_and_priority() {
         top_names,
         ["File", "Edit", "Format", "View", "Session", "Tools", "Window", "Help"]
     );
+    assert_eq!(plan.tops[0].title, "File");
     assert_eq!(plan.tops[0].system_identifier, Some(UI_MENU_ID_FILE));
+    assert_eq!(plan.tops[4].title, "Session");
     assert_eq!(plan.tops[4].system_identifier, None);
 
     // View menu: anchor chaining placed After 1 & After 2 right after Sidebar, before separator.
@@ -360,7 +376,7 @@ fn token_roundtrip_action_lookup_and_stale_generation_rejection() {
     assert_eq!(table.lookup_action(99), None);
 
     // MenuStore lifecycle: generation bump, active dispatch, stale-generation rejection, ownership.
-    let mut store = MenuStore::default();
+    let store = Mutex::new(MenuStore::default());
     let label_menu = |name: &str| name.to_owned();
     let (sink1, hits1) = recording_sink();
     let v1 = split_items(vec![
@@ -370,65 +386,87 @@ fn token_roundtrip_action_lookup_and_stale_generation_rejection() {
             .menu("File")
             .enabled(false),
     ]);
-    assert!(store.sync(1, &v1, &label_menu, sink1.clone()));
-    let gen1 = store.generation();
+    assert!(sync_store(&store, 1, &v1, &label_menu, sink1.clone()));
+    let gen1 = store.lock().unwrap().generation();
     assert!(gen1 > 0);
-    assert!(store.snapshot().is_some());
+    assert!(store.lock().unwrap().snapshot().is_some());
 
     let save_v1 = CommandToken { generation: gen1, command_id: 0 };
     let export_v1 = CommandToken { generation: gen1, command_id: 1 };
-    assert!(store.can_perform(None));
-    assert!(store.can_perform(Some(save_v1)));
-    // Known disabled current-gen command still routes to `validateCommand:` so UIKit shows it disabled.
-    assert!(store.can_perform(Some(export_v1)));
-    assert!(!store.can_perform(Some(CommandToken { generation: gen1, command_id: 99 })));
+    {
+        let guard = store.lock().unwrap();
+        assert!(guard.can_perform(None));
+        assert!(guard.can_perform(Some(save_v1)));
+        // Known disabled current-gen command still routes to `validateCommand:` so UIKit shows it disabled.
+        assert!(guard.can_perform(Some(export_v1)));
+        assert!(!guard.can_perform(Some(CommandToken { generation: gen1, command_id: 99 })));
 
-    let (resolved_sink, resolved_id) = store.resolve_dispatch(save_v1).expect("enabled item resolves");
-    resolved_sink(&resolved_id);
-    assert_eq!(*hits1.lock().unwrap(), ["save"]);
-    assert!(store.resolve_dispatch(export_v1).is_none(), "disabled item must not dispatch");
+        let (resolved_sink, resolved_id) =
+            guard.resolve_dispatch(save_v1).expect("enabled item resolves");
+        resolved_sink(&resolved_id);
+        assert_eq!(*hits1.lock().unwrap(), ["save"]);
+        assert!(guard.resolve_dispatch(export_v1).is_none(), "disabled item must not dispatch");
+    }
 
     // Second guard cannot overwrite active owner without claim.
     let (sink2, hits2) = recording_sink();
     let v2 = split_items(vec![MenuItem::new("Other", |_, _| {}).id("other").menu("File")]);
-    assert!(!store.sync(2, &v2, &label_menu, sink2.clone()));
-    assert_eq!(store.generation(), gen1);
-    assert!(!store.clear_owner(2), "non-owner clear must be a no-op");
+    assert!(!sync_store(&store, 2, &v2, &label_menu, sink2.clone()));
+    assert_eq!(store.lock().unwrap().generation(), gen1);
+    assert!(!store.lock().unwrap().clear_owner(2), "non-owner clear must be a no-op");
 
-    // Replacing menu tree bumps generation and rejects every token from generation 1.
+    // Replacing menu tree invokes `label_menu` BEFORE locking `store`, so reentrant UIKit
+    // validation queries inside the callback never deadlock.
     let v1_next = split_items(vec![
         MenuItem::new("Save As", |_, _| {}).id("save-as").menu("File"),
     ]);
-    assert!(store.sync(1, &v1_next, &label_menu, sink1));
-    let gen2 = store.generation();
+    let reentrant_label = |name: &str| {
+        let guard = store.lock().unwrap();
+        assert!(guard.can_perform(Some(save_v1)));
+        assert_eq!(guard.validate(save_v1), ValidationState { enabled: true, checked: false });
+        assert!(guard.snapshot().is_some());
+        format!("Localized {name}")
+    };
+    assert!(sync_store(&store, 1, &v1_next, &reentrant_label, sink1));
+    let gen2 = store.lock().unwrap().generation();
     assert_ne!(gen2, gen1);
-    assert!(store.resolve_dispatch(save_v1).is_none(), "stale token must be rejected");
-    assert!(!store.can_perform(Some(save_v1)));
-    assert_eq!(store.validate(save_v1), ValidationState::STALE);
+    {
+        let guard = store.lock().unwrap();
+        let (_, snap) = guard.snapshot().unwrap();
+        assert_eq!(snap.tops[0].title, "Localized File");
+        assert!(guard.resolve_dispatch(save_v1).is_none(), "stale token must be rejected");
+        assert!(!guard.can_perform(Some(save_v1)));
+        assert_eq!(guard.validate(save_v1), ValidationState::STALE);
 
-    let save_as_v2 = CommandToken { generation: gen2, command_id: 0 };
-    let (resolved_sink, resolved_id) = store.resolve_dispatch(save_as_v2).unwrap();
-    resolved_sink(&resolved_id);
-    assert_eq!(*hits1.lock().unwrap(), ["save", "save-as"]);
+        let save_as_v2 = CommandToken { generation: gen2, command_id: 0 };
+        let (resolved_sink, resolved_id) = guard.resolve_dispatch(save_as_v2).unwrap();
+        resolved_sink(&resolved_id);
+        assert_eq!(*hits1.lock().unwrap(), ["save", "save-as"]);
+    }
 
     // Claiming for guard 2 transfers ownership and invalidates guard 1's tokens.
-    assert!(!store.release_for_claim(1));
-    assert!(store.release_for_claim(2));
-    assert!(store.resolve_dispatch(save_as_v2).is_none());
-    assert!(store.sync(2, &v2, &label_menu, sink2));
-    let gen3 = store.generation();
+    let save_as_v2 = CommandToken { generation: gen2, command_id: 0 };
+    assert!(!store.lock().unwrap().release_for_claim(1));
+    assert!(store.lock().unwrap().release_for_claim(2));
+    assert!(store.lock().unwrap().resolve_dispatch(save_as_v2).is_none());
+    assert!(sync_store(&store, 2, &v2, &label_menu, sink2));
+    let gen3 = store.lock().unwrap().generation();
     let other_v3 = CommandToken { generation: gen3, command_id: 0 };
-    let (resolved_sink, resolved_id) = store.resolve_dispatch(other_v3).unwrap();
-    resolved_sink(&resolved_id);
-    assert_eq!(*hits2.lock().unwrap(), ["other"]);
+    {
+        let guard = store.lock().unwrap();
+        let (resolved_sink, resolved_id) = guard.resolve_dispatch(other_v3).unwrap();
+        resolved_sink(&resolved_id);
+        assert_eq!(*hits2.lock().unwrap(), ["other"]);
+    }
 
     // Clearing owner empties snapshot and rejects prior tokens.
-    assert!(store.clear_owner(2));
-    assert!(store.snapshot().is_none());
-    assert!(!store.can_perform(None));
-    assert!(!store.can_perform(Some(other_v3)));
-    assert!(store.resolve_dispatch(other_v3).is_none());
-    assert_eq!(store.validate(other_v3), ValidationState::STALE);
+    assert!(store.lock().unwrap().clear_owner(2));
+    let guard = store.lock().unwrap();
+    assert!(guard.snapshot().is_none());
+    assert!(!guard.can_perform(None));
+    assert!(!guard.can_perform(Some(other_v3)));
+    assert!(guard.resolve_dispatch(other_v3).is_none());
+    assert_eq!(guard.validate(other_v3), ValidationState::STALE);
 }
 
 #[test]
@@ -460,7 +498,7 @@ fn validation_state_encodes_live_enabled_checked_and_preserves_other_uikit_attri
 
     // Live updates in `MenuStore` reflect toggled enabled/checked state on the new generation
     // while marking the previous generation stale (disabled + unchecked).
-    let mut store = MenuStore::default();
+    let store = Mutex::new(MenuStore::default());
     let label_menu = |name: &str| name.to_owned();
     let (sink, _hits) = recording_sink();
 
@@ -471,9 +509,12 @@ fn validation_state_encodes_live_enabled_checked_and_preserves_other_uikit_attri
             .enabled(true)
             .checked(false),
     ]);
-    assert!(store.sync(1, &initial, &label_menu, sink.clone()));
-    let tok_v1 = CommandToken { generation: store.generation(), command_id: 0 };
-    assert_eq!(store.validate(tok_v1), ValidationState { enabled: true, checked: false });
+    assert!(sync_store(&store, 1, &initial, &label_menu, sink.clone()));
+    let tok_v1 = CommandToken { generation: store.lock().unwrap().generation(), command_id: 0 };
+    assert_eq!(
+        store.lock().unwrap().validate(tok_v1),
+        ValidationState { enabled: true, checked: false }
+    );
 
     let updated = split_items(vec![
         MenuItem::new("Wrap Lines", |_, _| {})
@@ -482,10 +523,11 @@ fn validation_state_encodes_live_enabled_checked_and_preserves_other_uikit_attri
             .enabled(false)
             .checked(true),
     ]);
-    assert!(store.sync(1, &updated, &label_menu, sink));
-    let tok_v2 = CommandToken { generation: store.generation(), command_id: 0 };
-    assert_eq!(store.validate(tok_v1), ValidationState::STALE);
-    assert_eq!(store.validate(tok_v2), ValidationState { enabled: false, checked: true });
-    assert_eq!(store.validate(tok_v2).uikit_attributes(), UI_MENU_ELEMENT_ATTRIBUTES_DISABLED);
-    assert_eq!(store.validate(tok_v2).uikit_state(), UI_MENU_ELEMENT_STATE_ON);
+    assert!(sync_store(&store, 1, &updated, &label_menu, sink));
+    let guard = store.lock().unwrap();
+    let tok_v2 = CommandToken { generation: guard.generation(), command_id: 0 };
+    assert_eq!(guard.validate(tok_v1), ValidationState::STALE);
+    assert_eq!(guard.validate(tok_v2), ValidationState { enabled: false, checked: true });
+    assert_eq!(guard.validate(tok_v2).uikit_attributes(), UI_MENU_ELEMENT_ATTRIBUTES_DISABLED);
+    assert_eq!(guard.validate(tok_v2).uikit_state(), UI_MENU_ELEMENT_STATE_ON);
 }

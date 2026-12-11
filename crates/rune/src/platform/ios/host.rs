@@ -7,6 +7,70 @@ use std::sync::Mutex;
 /// Objective-C subclass registration shared by Rune's UIKit classes (declared here so the classes
 /// registered from `view` and `text` reach one helper inside `platform::ios`).
 #[cfg(target_os = "ios")]
+#[path = "objc.rs"]
+pub(super) mod objc;
+
+/// `UIWindowSceneSessionRoleApplication` string value identifying a primary app window scene.
+pub(super) const APP_WINDOW_SCENE_ROLE: &str = "UIWindowSceneSessionRoleApplication";
+
+/// Action `RuneIosAppDelegate::application:didFinishLaunchingWithOptions:` takes for `PENDING_APP`
+/// based on whether the app's `Info.plist` declares `UIApplicationSceneManifest`.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AppLaunchStep<A> {
+    /// `UIApplicationSceneManifest` is present: UIKit invokes `didFinishLaunchingWithOptions:`
+    /// before `scene:willConnectToSession:options:`, so leave `PENDING_APP` intact and let
+    /// `RuneIosSceneDelegate` create the scene-backed `UIWindow`, harvest `connectionOptions`, and
+    /// settle `open_url::incoming`.
+    DeferToScene,
+    /// Legacy non-scene launch: attach `app` (if present) to a legacy `UIWindow` and settle
+    /// `open_url::incoming`.
+    LegacyWindow(Option<A>),
+}
+
+/// Resolves whether `did_finish_launching` should consume `slot` or defer to `RuneIosSceneDelegate`.
+pub(super) fn take_for_app_launch<A>(
+    slot: &Mutex<Option<A>>,
+    has_scene_manifest: bool,
+) -> AppLaunchStep<A> {
+    if has_scene_manifest {
+        return AppLaunchStep::DeferToScene;
+    }
+    AppLaunchStep::LegacyWindow(crate::sync::lock_unpoisoned(slot).take())
+}
+
+/// Consumes `slot` for `scene:willConnectToSession:options:` only when connecting a `UIWindowScene`
+/// to a delegate that does not already hold a `UIWindow`.
+pub(super) fn take_for_scene_connect<A>(
+    slot: &Mutex<Option<A>>,
+    is_window_scene: bool,
+    already_has_window: bool,
+) -> Option<A> {
+    if !is_window_scene || already_has_window {
+        return None;
+    }
+    crate::sync::lock_unpoisoned(slot).take()
+}
+
+/// Returns `true` when `application:configurationForConnectingSceneSession:options:` should attach
+/// `RuneIosSceneDelegate` as the default delegate class for a scene configuration (primary
+/// application window scene with no delegate class already set by `Info.plist`).
+pub(super) fn should_assign_default_scene_delegate(
+    has_delegate_class: bool,
+    role: Option<&str>,
+) -> bool {
+    !has_delegate_class && role == Some(APP_WINDOW_SCENE_ROLE)
+}
+
+/// Whether iOS `App::run` should start `embed::prewarm()` before launching `UIApplicationMain`.
+pub(super) fn should_auto_prewarm(
+    cpu_first: crate::CpuFirst,
+    env_cpu_first: Option<&str>,
+    has_gpu: bool,
+) -> bool {
+    cpu_first.resolve(env_cpu_first).mobile_auto_prewarm(has_gpu)
+}
+
+#[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod native {
     mod scene;
@@ -519,11 +583,17 @@ mod native {
         {
             eprintln!("rune: iOS app delegate dealloc callback panicked");
         }
-        // SAFETY: forward teardown to `UIResponder`'s `dealloc` on the main thread.
-        unsafe {
-            if let Some(superclass) = AnyClass::get(c"UIResponder") {
-                let _: () = msg_send![super(&*this, superclass), dealloc];
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: forward teardown to `UIResponder`'s `dealloc` on the main thread.
+            unsafe {
+                if let Some(superclass) = AnyClass::get(c"UIResponder") {
+                    let _: () = msg_send![super(&*this, superclass), dealloc];
+                }
             }
+        }))
+        .is_err()
+        {
+            eprintln!("rune: iOS app delegate super dealloc panicked");
         }
     }
 

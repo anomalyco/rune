@@ -17,7 +17,7 @@ use objc2_foundation::NSString;
 use super::{
     CommandToken, EntryPlan, TopMenuPlan, UI_MENU_ID_ABOUT, UI_MENU_ID_APPLICATION,
     UI_MENU_ID_EDIT, UI_MENU_ID_FILE, UI_MENU_ID_HELP, UI_MENU_ID_ROOT, UI_MENU_ID_WINDOW,
-    UI_MENU_OPTIONS_DISPLAY_INLINE, can_perform_token, resolve_token, snapshot_active,
+    UI_MENU_OPTIONS_DISPLAY_INLINE, can_perform_token, key_input, resolve_token, snapshot_active,
     validate_token,
 };
 
@@ -213,7 +213,7 @@ unsafe fn build_entry(
             let (cmd, is_key_cmd) = if let (Some(key_eq), Some(key_cls)) =
                 (key.as_ref(), classes.key_cmd.filter(|_| classes.has_key_cmd_factory))
             {
-                let ns_input = NSString::from_str(&key_eq.input);
+                let ns_input = key_input::resolve(&key_eq.input);
                 // SAFETY: `UIKeyCommand` class and factory selector verified in `UiClasses::load`.
                 let created: Option<Retained<AnyObject>> = unsafe {
                     msg_send![
@@ -221,7 +221,7 @@ unsafe fn build_entry(
                         commandWithTitle: &*ns_title,
                         image: ptr::null::<AnyObject>(),
                         action: sel!(runeMenuCommand:),
-                        input: &*ns_input,
+                        input: ns_input.as_ns_string(),
                         modifierFlags: key_eq.modifier_flags,
                         propertyList: &*ns_token
                     ]
