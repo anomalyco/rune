@@ -209,3 +209,40 @@ test('hasNavigatorGpu respects globalThis.__runeForceWebGL override even when na
         else delete globalThis.navigator;
     }
 });
+
+test('watchGpu notifies globalThis.__runeWebGpuReady and tolerates throwing hooks', async () => {
+    const origReady = globalThis.__runeWebGpuReady;
+    try {
+        let readyCalls = 0;
+        globalThis.__runeWebGpuReady = () => { readyCalls += 1; };
+
+        const listeners = [];
+        let resolveLost;
+        const device = {
+            addEventListener(type, fn) { if (type === 'uncapturederror') listeners.push(fn); },
+            lost: new Promise((resolve) => { resolveLost = resolve; }),
+        };
+        watchGpu(device, () => {}, () => {});
+        assert.equal(readyCalls, 1);
+        assert.equal(listeners.length, 1);
+
+        // A throwing loader hook must not break error/loss listener installation.
+        globalThis.__runeWebGpuReady = () => { throw new Error('hook failed'); };
+        const lostCalls = [];
+        let resolveLost2;
+        const device2 = {
+            addEventListener() {},
+            lost: new Promise((resolve) => { resolveLost2 = resolve; }),
+        };
+        assert.doesNotThrow(() => {
+            watchGpu(device2, () => {}, (reason, msg) => lostCalls.push([reason, msg]));
+        });
+        resolveLost({ reason: 'destroyed', message: '' });
+        resolveLost2({ reason: 'unknown', message: 'reset' });
+        await device2.lost;
+        assert.deepEqual(lostCalls, [['unknown', 'reset']]);
+    } finally {
+        if (origReady === undefined) delete globalThis.__runeWebGpuReady;
+        else globalThis.__runeWebGpuReady = origReady;
+    }
+});

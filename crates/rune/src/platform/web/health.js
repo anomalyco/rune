@@ -90,7 +90,8 @@ export function canvasHiddenOrDetached(canvas) {
 
 // Calls `onError(kind, message)` for each uncaptured error and keeps it out of the browser's own
 // log (`onError` logs what's worth logging), and `onLost(reason, message)` once if the device is
-// lost for any reason but being destroyed.
+// lost for any reason but being destroyed. Also notifies any dual-GPU loader hook
+// (`globalThis.__runeWebGpuReady`) that a live WebGPU device has been acquired and attached.
 export function watchGpu(device, onError, onLost, terminal) {
     device.addEventListener('uncapturederror', (event) => {
         event.preventDefault();
@@ -99,6 +100,13 @@ export function watchGpu(device, onError, onLost, terminal) {
     device.lost.then((info) => {
         if (terminal || info.reason !== 'destroyed') onLost(info.reason ?? 'unknown', info.message ?? '');
     });
+    try {
+        if (typeof globalThis.__runeWebGpuReady === 'function') {
+            globalThis.__runeWebGpuReady();
+        }
+    } catch {
+        // Ignore loader hook errors so GPU health watching always installs.
+    }
 }
 
 // Clears any single-slot JS `device.onuncapturederror` handler installed by an embedded renderer

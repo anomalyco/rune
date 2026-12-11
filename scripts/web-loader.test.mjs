@@ -4,6 +4,7 @@ import {
     FALLBACK_ATTEMPTED_KEY,
     FALLBACK_STORAGE_KEY,
     FORCE_WEBGL_GLOBAL,
+    WEBGPU_READY_GLOBAL,
     attachInitFallbackReload,
     bootRune,
     selectGpuVariant,
@@ -374,7 +375,7 @@ test('bootRune sets __runeForceWebGL before loading WebGL2 and clears it before 
     ]);
 });
 
-test('fallback sessionStorage markers clear on ?renderer=webgpu and on clean WebGPU init so a tab can recover', async () => {
+test('fallback sessionStorage markers clear only on ?renderer=webgpu or confirmed WebGPU device ready', async () => {
     const webgpuNav = { gpu: { async requestAdapter() { return {}; } } };
 
     // 1. Explicit ?renderer=webgpu clears both fallback markers immediately.
@@ -382,55 +383,101 @@ test('fallback sessionStorage markers clear on ?renderer=webgpu and on clean Web
         [FALLBACK_STORAGE_KEY]: '1',
         [FALLBACK_ATTEMPTED_KEY]: '1',
     });
-    const forcedGpu = await selectGpuVariant({
+    const overrideGlobal = { [WEBGPU_READY_GLOBAL]: () => {} };
+    const forcedBoot = await bootRune({
         navigator: webgpuNav,
         search: '?renderer=webgpu',
         storage: overrideStorage,
+        eventTarget: makeEventTarget(),
+        global: overrideGlobal,
+        importModule: async () => ({ default: async () => {} }),
     });
-    assert.equal(forcedGpu.variant, 'webgpu');
-    assert.equal(forcedGpu.reason, 'query-override');
+    assert.equal(forcedBoot.variant, 'webgpu');
+    assert.equal(forcedBoot.reason, 'query-override');
     assert.equal(overrideStorage.getItem(FALLBACK_STORAGE_KEY), null);
     assert.equal(overrideStorage.getItem(FALLBACK_ATTEMPTED_KEY), null);
+    assert.equal(WEBGPU_READY_GLOBAL in overrideGlobal, false);
 
-    // 2. Clean WebGPU init clears a prior FALLBACK_ATTEMPTED_KEY so future recovery works.
+    // 2. Bare Wasm module init resolving must NOT clear FALLBACK_ATTEMPTED_KEY before WebGPU device
+    // creation succeeds, so an async device-creation failure cannot re-arm a reload loop.
+    const pendingStorage = makeMemoryStorage({
+        [FALLBACK_ATTEMPTED_KEY]: '1',
+    });
+    const pendingTarget = makeEventTarget();
+    const pendingGlobal = {};
+    let pendingReloads = 0;
+    const pendingBoot = await bootRune({
+        navigator: webgpuNav,
+        search: '',
+        storage: pendingStorage,
+        eventTarget: pendingTarget,
+        location: { reload() { pendingReloads += 1; } },
+        global: pendingGlobal,
+        importModule: async () => ({ default: async () => {} }),
+    });
+    assert.equal(pendingBoot.variant, 'webgpu');
+    assert.equal(pendingStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1', 'bare Wasm init must preserve FALLBACK_ATTEMPTED_KEY');
+    assert.equal(typeof pendingGlobal[WEBGPU_READY_GLOBAL], 'function');
+
+    // Async WebGPU device failure after init() resolves sees FALLBACK_ATTEMPTED_KEY='1' and does NOT loop.
+    const failedAsync = pendingTarget.dispatch('runegpufallback', { stage: 'init', reason: 'async requestDevice failed' });
+    assert.equal(failedAsync.prevented, false);
+    assert.equal(pendingReloads, 0);
+    assert.equal(pendingStorage.getItem(FALLBACK_STORAGE_KEY), null);
+    assert.equal(pendingStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
+
+    // 3. Once Rune confirms a live WebGPU device via __runeWebGpuReady, fallback markers clear so
+    // future recovery in the same tab works again.
     const recoveredStorage = makeMemoryStorage({
         [FALLBACK_ATTEMPTED_KEY]: '1',
     });
-    const target = makeEventTarget();
-    let reloads = 0;
+    const recoveredTarget = makeEventTarget();
+    const recoveredGlobal = {};
+    let recoveredReloads = 0;
+    let readyConfirmed = 0;
     const bootRes = await bootRune({
         navigator: webgpuNav,
         search: '',
         storage: recoveredStorage,
-        eventTarget: target,
-        location: { reload() { reloads += 1; } },
-        global: {},
+        eventTarget: recoveredTarget,
+        location: { reload() { recoveredReloads += 1; } },
+        global: recoveredGlobal,
+        onWebGpuReady: () => { readyConfirmed += 1; },
         importModule: async () => ({ default: async () => {} }),
     });
     assert.equal(bootRes.variant, 'webgpu');
+    assert.equal(recoveredStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1', 'marker stays set until WebGPU ready hook fires');
+    assert.equal(readyConfirmed, 0);
+
+    recoveredGlobal[WEBGPU_READY_GLOBAL]();
+    assert.equal(readyConfirmed, 1);
     assert.equal(recoveredStorage.getItem(FALLBACK_STORAGE_KEY), null);
     assert.equal(recoveredStorage.getItem(FALLBACK_ATTEMPTED_KEY), null);
+    assert.equal(WEBGPU_READY_GLOBAL in recoveredGlobal, false);
 
-    // After recovery cleared the marker, a later init fallback can still reload once into WebGL2.
-    const lateFallback = target.dispatch('runegpufallback', { stage: 'init', reason: 'later failure' });
+    // After confirmed WebGPU device ready cleared the marker, a later init fallback can reload once.
+    const lateFallback = recoveredTarget.dispatch('runegpufallback', { stage: 'init', reason: 'later failure' });
     assert.equal(lateFallback.prevented, true);
-    assert.equal(reloads, 1);
+    assert.equal(recoveredReloads, 1);
     assert.equal(recoveredStorage.getItem(FALLBACK_STORAGE_KEY), '1');
     assert.equal(recoveredStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
 
-    // 3. A synchronous runegpufallback during WebGPU init must NOT be wiped by bootRune.
+    // 4. A runegpufallback before __runeWebGpuReady preserves markers and detaches the ready hook.
     const syncStorage = makeMemoryStorage();
     const syncTarget = makeEventTarget();
+    const syncGlobal = {};
     let syncReloads = 0;
+    let capturedReady = null;
     await bootRune({
         navigator: webgpuNav,
         search: '',
         storage: syncStorage,
         eventTarget: syncTarget,
         location: { reload() { syncReloads += 1; } },
-        global: {},
+        global: syncGlobal,
         importModule: async () => ({
             default: async () => {
+                capturedReady = syncGlobal[WEBGPU_READY_GLOBAL];
                 syncTarget.dispatch('runegpufallback', { stage: 'init', reason: 'sync software adapter' });
             },
         }),
@@ -438,4 +485,30 @@ test('fallback sessionStorage markers clear on ?renderer=webgpu and on clean Web
     assert.equal(syncReloads, 1);
     assert.equal(syncStorage.getItem(FALLBACK_STORAGE_KEY), '1');
     assert.equal(syncStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
+    assert.equal(WEBGPU_READY_GLOBAL in syncGlobal, false);
+    // Even a stray call to a previously captured hook after fallback must not wipe the markers.
+    capturedReady?.();
+    assert.equal(syncStorage.getItem(FALLBACK_STORAGE_KEY), '1');
+    assert.equal(syncStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
+
+    // 5. Failing over from auto-selected WebGPU to WebGL2 detaches __runeWebGpuReady and preserves markers.
+    const failoverStorage = makeMemoryStorage({ [FALLBACK_ATTEMPTED_KEY]: '1' });
+    const failoverGlobal = {};
+    const failoverRes = await bootRune({
+        navigator: webgpuNav,
+        search: '',
+        storage: failoverStorage,
+        eventTarget: makeEventTarget(),
+        global: failoverGlobal,
+        importModule: async (specifier) => {
+            if (specifier === './app.js') {
+                return { default: async () => { throw new Error('webgpu wasm init failed'); } };
+            }
+            return { default: async () => {} };
+        },
+    });
+    assert.equal(failoverRes.variant, 'webgl');
+    assert.equal(failoverRes.reason, 'webgpu-init-error');
+    assert.equal(WEBGPU_READY_GLOBAL in failoverGlobal, false);
+    assert.equal(failoverStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
 });

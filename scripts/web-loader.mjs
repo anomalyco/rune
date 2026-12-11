@@ -6,6 +6,7 @@
 export const FALLBACK_STORAGE_KEY = 'rune:gpu-fallback-webgl';
 export const FALLBACK_ATTEMPTED_KEY = 'rune:gpu-fallback-webgl-attempted';
 export const FORCE_WEBGL_GLOBAL = '__runeForceWebGL';
+export const WEBGPU_READY_GLOBAL = '__runeWebGpuReady';
 
 function safeSessionStorage(storage) {
     if (storage !== undefined) return storage;
@@ -14,6 +15,11 @@ function safeSessionStorage(storage) {
     } catch {
         return null;
     }
+}
+
+function resolveGlobal(options) {
+    const target = options.global !== undefined ? options.global : globalThis;
+    return target && typeof target === 'object' ? target : null;
 }
 
 function clearFallbackMarkers(storage) {
@@ -27,13 +33,44 @@ function clearFallbackMarkers(storage) {
 }
 
 function applyRendererHint(variant, options) {
-    const target = options.global !== undefined ? options.global : globalThis;
-    if (!target || typeof target !== 'object') return;
+    const target = resolveGlobal(options);
+    if (!target) return;
     try {
         if (variant === 'webgl') {
             target[FORCE_WEBGL_GLOBAL] = true;
         } else if (FORCE_WEBGL_GLOBAL in target) {
             delete target[FORCE_WEBGL_GLOBAL];
+        }
+    } catch {
+        // Ignore non-writable or frozen global objects.
+    }
+}
+
+function installWebGpuReadyHook(options, onReady) {
+    const target = resolveGlobal(options);
+    if (!target) return () => {};
+    try {
+        target[WEBGPU_READY_GLOBAL] = onReady;
+    } catch {
+        return () => {};
+    }
+    return () => {
+        try {
+            if (target[WEBGPU_READY_GLOBAL] === onReady) {
+                delete target[WEBGPU_READY_GLOBAL];
+            }
+        } catch {
+            // Ignore non-writable or frozen global objects.
+        }
+    };
+}
+
+function clearWebGpuReadyGlobal(options) {
+    const target = resolveGlobal(options);
+    if (!target) return;
+    try {
+        if (WEBGPU_READY_GLOBAL in target) {
+            delete target[WEBGPU_READY_GLOBAL];
         }
     } catch {
         // Ignore non-writable or frozen global objects.
@@ -174,25 +211,40 @@ export async function bootRune(options = {}) {
         && options.fallbackOnError !== false;
 
     let detachFallback = null;
+    let detachReadyHook = null;
     let fallbackTriggered = false;
     if (allowFallback) {
         detachFallback = attachInitFallbackReload({
             ...options,
             onFallback: (event) => {
                 fallbackTriggered = true;
+                detachReadyHook?.();
                 options.onFallback?.(event);
             },
         });
     }
 
+    // Clear fallback markers only once Rune confirms a live WebGPU device is ready (via
+    // health.js's watchGpu hook), never on bare Wasm module init, so an async WebGPU device
+    // failure after init() resolves cannot re-arm a reload loop.
+    if (selection.variant === 'webgpu' && selection.reason !== 'query-override') {
+        const onReady = () => {
+            if (fallbackTriggered) return;
+            clearFallbackMarkers(storage);
+            detachReadyHook?.();
+            options.onWebGpuReady?.();
+        };
+        detachReadyHook = installWebGpuReadyHook(options, onReady);
+    } else {
+        clearWebGpuReadyGlobal(options);
+    }
+
     try {
         const paths = await loadVariant(selection.variant, options);
-        if (selection.variant === 'webgpu' && !fallbackTriggered) {
-            clearFallbackMarkers(storage);
-        }
         return { ...selection, paths };
     } catch (primaryError) {
         detachFallback?.();
+        detachReadyHook?.();
         if (!allowFallback) {
             throw primaryError;
         }
