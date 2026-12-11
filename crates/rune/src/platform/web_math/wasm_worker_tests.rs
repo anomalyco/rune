@@ -1,4 +1,5 @@
 use super::*;
+use crate::machine::Attempt;
 
 fn collect_fx<J: Clone>(
     machine: &mut WorkerMachine<J>,
