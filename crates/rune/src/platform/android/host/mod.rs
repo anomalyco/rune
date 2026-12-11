@@ -206,15 +206,18 @@ impl Host {
         if want == self.exclude_from_capture {
             return None;
         }
+        let (obj, method) = {
+            let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+            let view = guard.as_ref()?;
+            if view.set_exclude_from_capture.is_null() {
+                return None;
+            }
+            // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+            let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+            (obj, view.set_exclude_from_capture)
+        };
         self.exclude_from_capture = want;
-        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-        let view = guard.as_ref()?;
-        if view.set_exclude_from_capture.is_null() {
-            return None;
-        }
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
-        unsafe { bridge::LocalRef::promote(env, view.obj) }
-            .map(|obj| (obj, view.set_exclude_from_capture, want))
+        Some((obj, method, want))
     }
 
     fn release_native_window(&mut self) {
