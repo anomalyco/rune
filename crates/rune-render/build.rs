@@ -23,12 +23,14 @@ const OUTLINE_BRANCH: &str = "        if i.radii.w > 0.0 {\n            cov = ou
 /// Primitive fragments with dedicated precompiled DX12 bytecode in `variant::DXBC_PINNED` order:
 /// `(kind, classic_outline_free, filename_tag)`. Cross-checked against `rune_paint::Kind` and
 /// `variant::DXBC_PINNED` in `src/variant.rs` and `src/dxbc.rs`.
-const DXBC_PINNED_SPECS: [(u8, bool, &str); 5] = [
+const DXBC_PINNED_SPECS: [(u8, bool, &str); 7] = [
     (0, false, "k0"),
     (1, false, "k1"),
     (2, false, "k2"),
     (6, false, "k6"),
     (2, true, "k2-atlas"),
+    (7, true, "k7"),
+    (8, true, "k8"),
 ];
 
 fn main() {

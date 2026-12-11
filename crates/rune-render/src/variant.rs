@@ -23,12 +23,14 @@ use rune_core::machine::Effects;
 const _: () = {
     assert!(shader_consts::PINNED_KIND < 0.0);
     assert!(!shader_consts::OUTLINE_SUBPIXEL);
-    // Keep `crates/rune/build.rs`'s `DXBC_PINNED_KINDS` table locked to `Kind` discriminants.
+    // Keep `crates/rune-render/build.rs`'s `DXBC_PINNED_SPECS` table locked to `Kind` discriminants.
     assert!(
         Kind::Rect.as_u8() == 0
             && Kind::Shadow.as_u8() == 1
             && Kind::Glyph.as_u8() == 2
             && Kind::Triangle.as_u8() == 6
+            && Kind::Image.as_u8() == 7
+            && Kind::Layer.as_u8() == 8
     );
 };
 
@@ -98,21 +100,25 @@ pub struct DxbcPinnedSpec {
 
 /// Internal DX12 pinned fragment table in `uber.fs-*.dxbc` / `dxbc_pinned_hash.rs` order.
 #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-hooks"))), allow(dead_code))]
-pub const DXBC_PINNED: [DxbcPinnedSpec; 5] = [
+pub const DXBC_PINNED: [DxbcPinnedSpec; 7] = [
     DxbcPinnedSpec { slot: PINNED_SLOT_RECT, kind: Kind::Rect.as_u32(), classic: false, tag: "k0" },
     DxbcPinnedSpec { slot: PINNED_SLOT_SHADOW, kind: Kind::Shadow.as_u32(), classic: false, tag: "k1" },
     DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH, kind: Kind::Glyph.as_u32(), classic: false, tag: "k2" },
     DxbcPinnedSpec { slot: PINNED_SLOT_TRIANGLE, kind: Kind::Triangle.as_u32(), classic: false, tag: "k6" },
     DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH_ATLAS, kind: Kind::Glyph.as_u32(), classic: true, tag: "k2-atlas" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_IMAGE, kind: Kind::Image.as_u32(), classic: true, tag: "k7" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_LAYER, kind: Kind::Layer.as_u32(), classic: true, tag: "k8" },
 ];
 
 /// Primitive kinds compiled by `examples/regen_dxbc.rs`, in `DXBC_PINNED` order.
-pub const DXBC_PINNED_KINDS: [u32; 5] = [
+pub const DXBC_PINNED_KINDS: [u32; 7] = [
     DXBC_PINNED[0].kind,
     DXBC_PINNED[1].kind,
     DXBC_PINNED[2].kind,
     DXBC_PINNED[3].kind,
     DXBC_PINNED[4].kind,
+    DXBC_PINNED[5].kind,
+    DXBC_PINNED[6].kind,
 ];
 
 const _: () = {
@@ -120,9 +126,7 @@ const _: () = {
     while i < DXBC_PINNED.len() {
         let slot = DXBC_PINNED[i].slot;
         assert!(slot < PINNED_SLOTS);
-        assert!(slot != PINNED_SLOT_IMAGE);
         assert!(slot != PINNED_SLOT_IMAGE_FAST);
-        assert!(slot != PINNED_SLOT_LAYER);
         let mut j = i + 1;
         while j < DXBC_PINNED.len() {
             assert!(DXBC_PINNED[j].slot != slot);
@@ -132,6 +136,8 @@ const _: () = {
         i += 1;
     }
     assert!(PINNED_SLOT_TRIANGLE != Kind::Triangle.as_u32() as usize);
+    assert!(PINNED_SLOT_IMAGE != Kind::Image.as_u32() as usize);
+    assert!(PINNED_SLOT_LAYER != Kind::Layer.as_u32() as usize);
 };
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).

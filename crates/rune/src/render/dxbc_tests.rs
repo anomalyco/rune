@@ -300,65 +300,74 @@ fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
     };
 
     // Public 3-kind table stays intact; internal DXBC table adds Triangle on slot 7 (not kind 6)
-    // and outline-free Classic GlyphAtlas on slot 5 (kind 2, classic = true).
+    // and outline-free Classic GlyphAtlas (slot 5), Image (slot 3), and Layer (slot 6).
     assert_eq!(crate::render::PINNED_KINDS, [0, 1, 2]);
-    assert_eq!(crate::render::DXBC_PINNED_KINDS, &[0, 1, 2, 6, 2]);
-    assert_eq!(DXBC_PINNED.len(), 5);
+    assert_eq!(crate::render::DXBC_PINNED_KINDS, &[0, 1, 2, 6, 2, 7, 8]);
+    assert_eq!(DXBC_PINNED.len(), 7);
     assert_eq!(super::pinned_spec_index(PINNED_SLOT_RECT), Some(0));
     assert_eq!(super::pinned_spec_index(PINNED_SLOT_SHADOW), Some(1));
     assert_eq!(super::pinned_spec_index(PINNED_SLOT_GLYPH), Some(2));
     assert_eq!(super::pinned_spec_index(PINNED_SLOT_TRIANGLE), Some(3));
     assert_eq!(super::pinned_spec_index(PINNED_SLOT_GLYPH_ATLAS), Some(4));
+    assert_eq!(super::pinned_spec_index(PINNED_SLOT_IMAGE), Some(5));
+    assert_eq!(super::pinned_spec_index(PINNED_SLOT_LAYER), Some(6));
     assert_eq!(DXBC_PINNED[3].kind, crate::render::Kind::Triangle.as_u32());
     assert_ne!(PINNED_SLOT_TRIANGLE, crate::render::Kind::Triangle.as_u32() as usize);
     assert_eq!(DXBC_PINNED[4].kind, crate::render::Kind::Glyph.as_u32());
     assert!(DXBC_PINNED[4].classic);
     assert!(!DXBC_PINNED[2].classic);
+    assert_eq!(DXBC_PINNED[5].kind, crate::render::Kind::Image.as_u32());
+    assert!(DXBC_PINNED[5].classic);
+    assert_eq!(DXBC_PINNED[5].tag, "k7");
+    assert_eq!(DXBC_PINNED[6].kind, crate::render::Kind::Layer.as_u32());
+    assert!(DXBC_PINNED[6].classic);
+    assert_eq!(DXBC_PINNED[6].tag, "k8");
+    assert_ne!(PINNED_SLOT_LAYER, crate::render::Kind::Layer.as_u32() as usize);
 
-    // Vulkan-only and layer slots (including slot 6 = Layer vs kind 6 = Triangle) must never
-    // resolve to a DXBC pinned fragment.
-    for non_dxbc_slot in [
-        PINNED_SLOT_IMAGE,
-        PINNED_SLOT_IMAGE_FAST,
-        PINNED_SLOT_LAYER,
-        PINNED_SLOTS,
-    ] {
+    // Vulkan-only `ImageFast` and out-of-range indices must never resolve to a DXBC pinned fragment.
+    for non_dxbc_slot in [PINNED_SLOT_IMAGE_FAST, PINNED_SLOTS] {
         assert_eq!(super::pinned_spec_index(non_dxbc_slot), None, "slot {non_dxbc_slot} must not map to DXBC");
     }
 
     if let Some(gpu) = crate::render::Gpu::test_headless() {
-        assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_LAYER, |_| ()).is_none());
-        assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_IMAGE, |_| ()).is_none());
         assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_IMAGE_FAST, |_| ()).is_none());
+        for (at, slot) in [(5, PINNED_SLOT_IMAGE), (6, PINNED_SLOT_LAYER)] {
+            let loaded = super::uber_pinned_slot(&gpu.device, slot, |_| ()).is_some();
+            assert_eq!(loaded, !super::FRAGMENT_PINNED[at].is_empty());
+        }
     }
 }
 
 #[test]
 fn pinned_fresh_at_rejects_cold_missing_or_stale_hashes() {
-    let wgsl = ["w0", "w1", "w2", "w6", "w2_atlas"];
-    let fs = ["f0", "f1", "f2", "f6", "f2_atlas"];
+    let wgsl = ["w0", "w1", "w2", "w6", "w2_atlas", "w7", "w8"];
+    let fs = ["f0", "f1", "f2", "f6", "f2_atlas", "f7", "f8"];
     let vs = "vs";
 
-    for at in 0..5 {
+    for at in 0..7 {
         assert!(super::pinned_fresh_at(at, &wgsl, &fs, vs, &wgsl, &fs, vs));
     }
-    // Cold / pre-regen recorded list with 4 entries leaves slot 4 (k2-atlas) stale while 0..4 stay fresh.
-    for at in 0..4 {
-        assert!(super::pinned_fresh_at(at, &wgsl, &fs, vs, &wgsl[..4], &fs[..4], vs));
+    // Cold / pre-regen recorded list with 5 entries leaves slots 5..7 (k7, k8) stale while 0..5 stay fresh.
+    for at in 0..5 {
+        assert!(super::pinned_fresh_at(at, &wgsl, &fs, vs, &wgsl[..5], &fs[..5], vs));
     }
-    assert!(!super::pinned_fresh_at(4, &wgsl, &fs, vs, &wgsl[..4], &fs[..4], vs));
+    assert!(!super::pinned_fresh_at(5, &wgsl, &fs, vs, &wgsl[..5], &fs[..5], vs));
+    assert!(!super::pinned_fresh_at(6, &wgsl, &fs, vs, &wgsl[..5], &fs[..5], vs));
 
-    // Missing file produces an empty FS hash and must fail closed even if recorded matches empty.
-    let missing_fs = ["f0", "f1", "f2", "f6", ""];
-    assert!(!super::pinned_fresh_at(4, &wgsl, &missing_fs, vs, &wgsl, &missing_fs, vs));
+    // Missing files produce empty FS hashes and must fail closed even if recorded matches empty.
+    let missing_fs = ["f0", "f1", "f2", "f6", "f2_atlas", "", ""];
+    assert!(!super::pinned_fresh_at(5, &wgsl, &missing_fs, vs, &wgsl, &missing_fs, vs));
+    assert!(!super::pinned_fresh_at(6, &wgsl, &missing_fs, vs, &wgsl, &missing_fs, vs));
 
     // Mismatched WGSL or FS hash invalidates only the affected slot; mismatched VS invalidates all slots.
-    let stale_wgsl = ["w0", "w1", "w2", "w6", "w2_atlas_old"];
-    let stale_fs = ["f0", "f1", "f2", "f6", "f2_atlas_old"];
+    let stale_wgsl = ["w0", "w1", "w2", "w6", "w2_atlas", "w7_old", "w8_old"];
+    let stale_fs = ["f0", "f1", "f2", "f6", "f2_atlas", "f7_old", "f8_old"];
     assert!(super::pinned_fresh_at(0, &wgsl, &fs, vs, &stale_wgsl, &fs, vs));
-    assert!(!super::pinned_fresh_at(4, &wgsl, &fs, vs, &stale_wgsl, &fs, vs));
-    assert!(!super::pinned_fresh_at(4, &wgsl, &fs, vs, &wgsl, &stale_fs, vs));
-    for at in 0..5 {
+    assert!(!super::pinned_fresh_at(5, &wgsl, &fs, vs, &stale_wgsl, &fs, vs));
+    assert!(!super::pinned_fresh_at(6, &wgsl, &fs, vs, &stale_wgsl, &fs, vs));
+    assert!(!super::pinned_fresh_at(5, &wgsl, &fs, vs, &wgsl, &stale_fs, vs));
+    assert!(!super::pinned_fresh_at(6, &wgsl, &fs, vs, &wgsl, &stale_fs, vs));
+    for at in 0..7 {
         assert!(!super::pinned_fresh_at(at, &wgsl, &fs, vs, &wgsl, &fs, "vs_old"));
     }
 }

@@ -1,6 +1,6 @@
 //! Rewrites the precompiled DX12 uber shader (`uber.vs.dxbc`, `uber.fs.dxbc`, the subpixel
 //! variant's `uber.vs-dual.dxbc` and `uber.fs-dual.dxbc`, the fragments pinned to one kind each
-//! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`, `-k2-atlas`), and `src/uber/dxbc_hash.rs`), the
+//! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`, `-k2-atlas`, `-k7`, `-k8`), and `src/uber/dxbc_hash.rs`), the
 //! compact gray-glyph pass (`glyph_compact.{vs,fs}.dxbc`), and the straight-alpha/blur passes in
 //! `src/uber/pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, `glyph_compact.wgsl`, the uber layout or wgpu
 //! changes, without building Rune's unit tests: `cargo run -p rune --example regen_dxbc` on
@@ -26,7 +26,7 @@ fn main() {
     // The subpixel variant (render/variant.rs `dual_wgsl`): FXC takes about a minute for it.
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
     // The frame pass's pipelines pinned to one kind each (render/variant.rs `DXBC_PINNED`),
-    // including the outline-free Classic atlas-glyph fragment (`k2-atlas`).
+    // including outline-free Classic atlas-glyph (`k2-atlas`), image (`k7`), and layer (`k8`).
     let pinned_logged: Vec<(_, usize)> = rune::render::DXBC_PINNED.iter().map(|&spec| {
         let at = HLSL.lock().unwrap().len();
         if spec.classic {
