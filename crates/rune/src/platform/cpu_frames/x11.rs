@@ -37,6 +37,55 @@ pub(super) const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 /// Shrink a heap fallback buffer only when it is both above 4 MiB and more than 4x the new size.
 const HEAP_MIN_SHRINK_BYTES: usize = 4 * 1024 * 1024;
+/// Warm capacity ceiling retained for socket sub-width strip scratch across frames (256 KiB).
+pub(super) const STRIP_RETAIN_BYTES: usize = 256 * 1024;
+/// Consecutive quiet socket frames before shrinking an oversized strip buffer back to
+/// [`STRIP_RETAIN_BYTES`] (prevents alloc/free thrash during drags or resizes).
+pub(super) const STRIP_SHRINK_QUIET_FRAMES: u8 = 8;
+
+/// Reusable tightly-packed row buffer for non-full-width socket `PutImage` strips with hysteresis
+/// shrink so transient multi-MiB spikes release back to [`STRIP_RETAIN_BYTES`].
+#[derive(Default)]
+pub(super) struct StripScratch {
+    buf: Vec<u8>,
+    quiet_frames: u8,
+}
+
+impl StripScratch {
+    pub(super) fn buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+
+    /// Records `peak_used` bytes packed during one `present_socket` frame and shrinks oversized
+    /// capacity back to [`STRIP_RETAIN_BYTES`] after [`STRIP_SHRINK_QUIET_FRAMES`] consecutive
+    /// frames at or below that ceiling.
+    pub(super) fn end_frame(&mut self, peak_used: usize) {
+        if self.buf.capacity() <= STRIP_RETAIN_BYTES || peak_used > STRIP_RETAIN_BYTES {
+            self.quiet_frames = 0;
+            return;
+        }
+        self.quiet_frames = self.quiet_frames.saturating_add(1);
+        if self.quiet_frames >= STRIP_SHRINK_QUIET_FRAMES {
+            self.buf.clear();
+            self.buf.shrink_to(STRIP_RETAIN_BYTES);
+            self.quiet_frames = 0;
+        }
+    }
+
+    /// Releases any oversized scratch immediately (for example on `forget()`).
+    pub(super) fn trim(&mut self) {
+        self.quiet_frames = 0;
+        if self.buf.capacity() > STRIP_RETAIN_BYTES {
+            self.buf.clear();
+            self.buf.shrink_to(STRIP_RETAIN_BYTES);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+}
 
 /// Pixel depth and alpha support matched for an X11 window's visual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +194,7 @@ pub(crate) struct Frames {
     /// Reusable `PutImage` strip list for socket uploads.
     strips_buf: Vec<upload::UploadStrip>,
     /// Reusable tightly-packed row buffer for non-full-width socket `PutImage` strips.
-    strip_buf: Vec<u8>,
+    strip_buf: StripScratch,
 }
 
 /// The bytes a frame of `size` takes (B, G, R, X a pixel), or `None` when the product overflows
@@ -236,7 +285,7 @@ impl Frames {
             most,
             plan_buf: Vec::new(),
             strips_buf: Vec::new(),
-            strip_buf: Vec::new(),
+            strip_buf: StripScratch::default(),
         })
     }
 
@@ -493,15 +542,24 @@ impl Frames {
 
     fn present_socket(&mut self, put: Put<'_>) -> bool {
         let buffer = self.backing.as_slice();
-        for &rect in &self.plan_buf {
+        let mut peak_strip_bytes = 0usize;
+        let mut ok = true;
+        'rects: for &rect in &self.plan_buf {
             if !upload::split_rect_strips(rect, self.most, &mut self.strips_buf) {
-                return false;
+                ok = false;
+                break;
             }
             for &strip in &self.strips_buf {
-                let Some(image) = upload::pack_strip(buffer, self.size, strip, &mut self.strip_buf)
+                let Some(image) =
+                    upload::pack_strip(buffer, self.size, strip, self.strip_buf.buf_mut())
                 else {
-                    return false;
+                    ok = false;
+                    break 'rects;
                 };
+                // Only sub-width strips pack into `strip_buf`; full-width strips borrow `buffer`.
+                if strip.rect[0] != 0 || strip.rect[2] != self.size.0 {
+                    peak_strip_bytes = peak_strip_bytes.max(image.len());
+                }
                 if self
                     .conn
                     .put_image(
@@ -518,9 +576,14 @@ impl Frames {
                     )
                     .is_err()
                 {
-                    return false;
+                    ok = false;
+                    break 'rects;
                 }
             }
+        }
+        self.strip_buf.end_frame(peak_strip_bytes);
+        if !ok {
+            return false;
         }
         if matches!(put, Put::All) {
             self.exposed = false;
@@ -550,6 +613,7 @@ impl Frames {
             }
         }
         if self.plan_buf.is_empty() {
+            self.strip_buf.end_frame(0);
             return false;
         }
 
@@ -595,6 +659,7 @@ impl Frames {
 
     pub(super) fn forget(&mut self) {
         self.painted = false;
+        self.strip_buf.trim();
     }
 
     pub(super) fn last(&self) -> Option<(Vec<u8>, (u32, u32))> {

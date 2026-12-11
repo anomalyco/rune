@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use super::wayland::{Fill, Slots};
+use super::wayland::{Fill, MISSED, Slots, StaleRects};
 use super::{Put, ScrollPut, bounds};
 use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
 
@@ -70,10 +70,16 @@ fn held_buffer_is_never_painted_and_the_next_takes_what_it_missed() {
     slots.committed(1, Put::Rects(&[A]));
     // It let go of the first, which lacks only what the second frame changed.
     slots.released(0);
-    assert_eq!(slots.pick(), Some((0, Fill::Rects { from: 1, rects: vec![A] })));
+    assert_eq!(
+        slots.pick(),
+        Some((0, Fill::Rects { from: 1, rects: StaleRects::from_slice(&[A]) })),
+    );
     slots.committed(0, Put::Rects(&[B]));
     slots.released(1);
-    assert_eq!(slots.pick(), Some((1, Fill::Rects { from: 0, rects: vec![B] })));
+    assert_eq!(
+        slots.pick(),
+        Some((1, Fill::Rects { from: 0, rects: StaleRects::from_slice(&[B]) })),
+    );
 }
 
 #[test]
@@ -85,11 +91,17 @@ fn buffer_that_sat_out_two_frames_takes_both_frames_changes() {
     }
     // Slot 1 was newest when slot 2 changed `A` again.
     slots.released(1);
-    assert_eq!(slots.pick(), Some((1, Fill::Rects { from: 2, rects: vec![A] })));
+    assert_eq!(
+        slots.pick(),
+        Some((1, Fill::Rects { from: 2, rects: StaleRects::from_slice(&[A]) })),
+    );
     slots.committed(1, Put::Rects(&[B]));
     // Slot 0 missed the second and third frames' `A` and the fourth's `B`.
     slots.released(0);
-    assert_eq!(slots.pick(), Some((0, Fill::Rects { from: 1, rects: vec![A, A, B] })));
+    assert_eq!(
+        slots.pick(),
+        Some((0, Fill::Rects { from: 1, rects: StaleRects::from_slice(&[A, A, B]) })),
+    );
 }
 
 #[test]
@@ -161,7 +173,59 @@ fn wayland_slots_track_conservative_present_rects_for_scroll_put() {
         Put::Scroll(ScrollPut { blit, uploads: &[strip], present_rects: &[moved_full] }),
     );
     slots.released(first);
-    assert_eq!(slots.pick(), Some((first, Fill::Rects { from: second, rects: vec![moved_full] })));
+    assert_eq!(
+        slots.pick(),
+        Some((first, Fill::Rects { from: second, rects: StaleRects::from_slice(&[moved_full]) })),
+    );
+}
+
+#[test]
+fn wayland_stale_rects_stay_inline_up_to_cap_and_fall_back_to_all_past_cap() {
+    assert_eq!(MISSED, 32);
+
+    // Exactly MISSED (32) accumulated rectangles stay inline in Fill::Rects in commit order.
+    let mut exact = Slots::default();
+    let (first, _) = exact.pick().unwrap();
+    exact.committed(first, Put::All);
+    let (second, _) = exact.pick().unwrap();
+    exact.committed(second, Put::All);
+    exact.released(first);
+    assert_eq!(exact.pick(), Some((first, Fill::All { from: second })));
+
+    let mut expected = Vec::with_capacity(MISSED);
+    for i in 0..MISSED {
+        let rect = [i as u32 * 8, 0, (i as u32 + 1) * 8, 16];
+        expected.push(rect);
+        exact.committed(first, Put::Rects(&[rect]));
+        if i + 1 < MISSED {
+            exact.released(first);
+            assert_eq!(exact.pick(), Some((first, Fill::Kept)));
+        }
+    }
+    exact.released(second);
+    assert_eq!(
+        exact.pick(),
+        Some((second, Fill::Rects { from: first, rects: StaleRects::from_slice(&expected) })),
+    );
+
+    // One rectangle past MISSED (33 total) promotes the stale slot to Fill::All.
+    let mut overflow = Slots::default();
+    let (s0, _) = overflow.pick().unwrap();
+    overflow.committed(s0, Put::All);
+    let (s1, _) = overflow.pick().unwrap();
+    overflow.committed(s1, Put::All);
+    overflow.released(s0);
+    assert_eq!(overflow.pick(), Some((s0, Fill::All { from: s1 })));
+    for i in 0..=MISSED {
+        let rect = [i as u32 * 8, 0, (i as u32 + 1) * 8, 16];
+        overflow.committed(s0, Put::Rects(&[rect]));
+        if i < MISSED {
+            overflow.released(s0);
+            assert_eq!(overflow.pick(), Some((s0, Fill::Kept)));
+        }
+    }
+    overflow.released(s1);
+    assert_eq!(overflow.pick(), Some((s1, Fill::All { from: s0 })));
 }
 
 #[test]
@@ -294,6 +358,64 @@ fn x11_frame_buffer_length_is_checked_and_capped() {
     assert_eq!(frame_len((u32::from(u16::MAX), u32::from(u16::MAX))), None);
     assert_eq!(frame_len((u32::MAX, u32::MAX)), None);
     assert_eq!(frame_len((u32::MAX, 1)), None);
+}
+
+#[cfg(x11)]
+#[test]
+fn x11_strip_scratch_reuses_allocation_and_shrinks_oversized_spikes_after_quiet_frames() {
+    use super::super::x11::{STRIP_RETAIN_BYTES, STRIP_SHRINK_QUIET_FRAMES, StripScratch};
+
+    let mut scratch = StripScratch::default();
+
+    // Steady partial-width frames within STRIP_RETAIN_BYTES reuse the exact same allocation.
+    let steady = 32 * 1024;
+    scratch.buf_mut().resize(steady, 1);
+    let steady_ptr = scratch.buf_mut().as_ptr();
+    let steady_cap = scratch.capacity();
+    for _ in 0..16 {
+        scratch.buf_mut().clear();
+        scratch.buf_mut().resize(steady, 2);
+        assert_eq!(scratch.buf_mut().as_ptr(), steady_ptr);
+        scratch.end_frame(steady);
+        assert_eq!(scratch.capacity(), steady_cap);
+    }
+
+    // A transient 1 MiB spike stays allocated across fewer than STRIP_SHRINK_QUIET_FRAMES quiet
+    // frames so resize drags do not thrash, and resets when another large strip arrives.
+    let spike = STRIP_RETAIN_BYTES * 4;
+    scratch.buf_mut().clear();
+    scratch.buf_mut().resize(spike, 3);
+    assert!(scratch.capacity() >= spike);
+    scratch.end_frame(spike);
+    assert!(scratch.capacity() >= spike);
+
+    for _ in 0..(STRIP_SHRINK_QUIET_FRAMES - 1) {
+        scratch.end_frame(steady);
+        assert!(scratch.capacity() >= spike);
+    }
+    // Another spike resets the quiet counter.
+    scratch.end_frame(spike);
+    for _ in 0..(STRIP_SHRINK_QUIET_FRAMES - 1) {
+        scratch.end_frame(steady);
+        assert!(scratch.capacity() >= spike);
+    }
+    // Reaching STRIP_SHRINK_QUIET_FRAMES consecutive quiet frames shrinks back to the warm cap.
+    scratch.end_frame(steady);
+    assert!(scratch.capacity() <= STRIP_RETAIN_BYTES);
+
+    // Consecutive no-damage frames (end_frame(0)) also shrink an oversized spike cleanly.
+    scratch.buf_mut().resize(spike, 5);
+    assert!(scratch.capacity() >= spike);
+    for _ in 0..STRIP_SHRINK_QUIET_FRAMES {
+        scratch.end_frame(0);
+    }
+    assert!(scratch.capacity() <= STRIP_RETAIN_BYTES);
+
+    // Explicit trim releases an oversized buffer immediately.
+    scratch.buf_mut().resize(spike, 4);
+    assert!(scratch.capacity() >= spike);
+    scratch.trim();
+    assert!(scratch.capacity() <= STRIP_RETAIN_BYTES);
 }
 
 }
