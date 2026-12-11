@@ -410,6 +410,23 @@ impl StickyFrameTable {
         StickyFrameIter { table: self, pos: 0 }
     }
 
+    #[inline]
+    pub(in crate::runtime) fn frames_len(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_overflow(&self) -> bool {
+        !self.overflow.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn truncate_frames(&mut self, len: usize) {
+        if self.overflow.is_empty() && self.frames.len() > len {
+            self.frames.truncate(len);
+        }
+    }
+
     #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn distinct_bands(&self) -> usize {
@@ -556,9 +573,9 @@ impl StickyFrameTable {
         self.ancestors.shrink_tight(floor);
     }
 
-    /// Clears all entries and shrinks capacities down to `node_floor`.
-    pub(in crate::runtime) fn shrink_clear(&mut self, node_floor: usize) {
-        paint_keep::shrink_tight_clear(&mut self.frames, 16);
+    /// Clears all entries and shrinks capacities down to `node_floor` / `frames_floor`.
+    pub(in crate::runtime) fn shrink_clear(&mut self, node_floor: usize, frames_floor: usize) {
+        paint_keep::shrink_tight_clear(&mut self.frames, frames_floor);
         paint_keep::shrink_tight_clear(&mut self.idx, node_floor);
         paint_keep::shrink_tight_clear(&mut self.overflow, 0);
         self.ancestors.shrink_tight_clear(node_floor);

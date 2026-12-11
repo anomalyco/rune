@@ -30,7 +30,7 @@ pub(super) fn changed_axes(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], n
 }
 
 /// True when node `i` may have its inherited paint clip overridden by an enclosing sticky band,
-/// so `k.inh[parent]` does not faithfully capture its previous `pinh.paint_clip`.
+/// so `k.inh[parent]` does not faithfully capture its previous paint clip.
 #[inline(always)]
 pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
     rt.tree.has_sticky

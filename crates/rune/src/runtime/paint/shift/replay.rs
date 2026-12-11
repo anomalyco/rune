@@ -5,6 +5,9 @@ use crate::runtime::paint::retained::keep::copy_prev_slices;
 
 #[inline(always)]
 fn intern_inh_cold(nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, idx: usize, val: InhCold) -> u32 {
+    if val == InhCold::DEFAULT {
+        return 0;
+    }
     let parent_cold = nodes[idx].parent().map_or(0, |p| inh_scratch[p].cold);
     if parent_cold != 0 && inh_cold.get(parent_cold as usize - 1) == Some(&val) {
         parent_cold

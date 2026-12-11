@@ -271,7 +271,8 @@ impl RuntimeCore {
         if idle_rest {
             paint::shape::clear_stroke_cache();
         }
-        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest, &self.tree);
+        let live_sticky_frames = self.scroll.sticky_frame.frames_len();
+        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();

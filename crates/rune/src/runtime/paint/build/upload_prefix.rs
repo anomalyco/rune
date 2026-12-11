@@ -80,7 +80,7 @@ fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> bool {
     }
     let cur_cold = rt.paint.inh_cold_of(cur);
     let prev_cold = prev_inh_cold_of(k, prev);
-    if cur_cold != prev_cold {
+    if !cur_cold.eq_sans_clip_spill(prev_cold) {
         return false;
     }
     if cur_cold.snap_layer != 0 && !rt.paint.pixel_snap.layer_steady(cur_cold.snap_layer) {
@@ -88,7 +88,9 @@ fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> bool {
     }
     // Also compare bit-hashed `inh_keys` so signed-zero (`-0.0` vs `+0.0`) float fields in
     // `InhCold` match bit-for-bit.
-    if inh_keys(cur, cur_cold, cur.cold == 0, cur_clips) != inh_keys(prev, prev_cold, prev.cold == 0, prev_clips) {
+    if inh_keys(cur, cur_cold, cur_cold.is_default_sans_clip_spill(), cur_clips)
+        != inh_keys(prev, prev_cold, prev_cold.is_default_sans_clip_spill(), prev_clips)
+    {
         return false;
     }
     if rt.tree.has_sticky {

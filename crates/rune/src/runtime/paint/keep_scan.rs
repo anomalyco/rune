@@ -101,9 +101,9 @@ pub(super) fn cached_inh_keys(
     pcold_buf: Option<&InhCold>,
 ) -> (u64, u64) {
     let (pcold, from_table, is_default) = match pcold_buf {
-        Some(c) => (c, false, *c == InhCold::DEFAULT),
+        Some(c) => (c, false, c.is_default_sans_clip_spill()),
         None => match p.cold.checked_sub(1).and_then(|k| inh_cold.get(k as usize)) {
-            Some(c) => (c, true, false),
+            Some(c) => (c, true, c.is_default_sans_clip_spill()),
             None => (&InhCold::DEFAULT, true, true),
         },
     };

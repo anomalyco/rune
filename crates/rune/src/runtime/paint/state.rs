@@ -314,16 +314,27 @@ impl PaintState {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn rest(
         &mut self,
         live_nodes: usize,
         live_inst: usize,
         live_hits: (usize, usize),
         live_marks: usize,
+        live_sticky_frames: usize,
         idle_rest: bool,
         tree: &types::TreeState,
     ) {
-        paint_keep::rest_paint_state(self, live_nodes, live_inst, live_hits, live_marks, idle_rest, tree);
+        paint_keep::rest_paint_state(
+            self,
+            live_nodes,
+            live_inst,
+            live_hits,
+            live_marks,
+            live_sticky_frames,
+            idle_rest,
+            tree,
+        );
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
     }
 

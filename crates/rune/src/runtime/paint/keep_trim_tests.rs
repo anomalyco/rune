@@ -182,7 +182,7 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     );
 
     // (a) Periodic active trim (`idle_rest = false`) after 16,000 -> 500 spike: BOTH live buffers
-    // and cleared previous-frame twins shrink tightly to 1.5x live (~750), never staying at 16,000.
+    // and cleared previous-frame twins shrink tightly to 1.125x quantized (~576), never 16,000.
     k.rest(500, 500, (500, 500), 500, false);
 
     assert_eq!(k.recs.len(), 500, "active trim preserves live recs");
@@ -642,6 +642,17 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
 
 #[test]
 fn twin_hysteresis_1_125x_avoids_doubling_on_streamed_growth_and_shrinks_symmetrically() {
+    // 0. Small floors (8/16/32) are preserved without rounding up to 64, and reserve_twin_headroom
+    //    always provides slack past low_water (including 49..=57 and 113..=114).
+    assert_eq!(headroom_1_125(2, 8), 8);
+    assert_eq!(headroom_1_125(5, 16), 16);
+    assert_eq!(headroom_1_125(12, 32), 32);
+    for len in [50usize, 57, 113, 114] {
+        let mut v: Vec<u32> = Vec::new();
+        reserve_twin_headroom(&mut v, len, 64);
+        assert!(v.capacity() > len + 16, "len={len} must reserve genuine slack, got {}", v.capacity());
+    }
+
     // 1. +1 streamed growth across ping-pong twins stays near 1.125x and never doubles to 2x.
     let mut a: Vec<u32> = Vec::new();
     let mut b: Vec<u32> = Vec::new();

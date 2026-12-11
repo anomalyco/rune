@@ -116,7 +116,7 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
     rt.core_mut().tree.has_above = false;
     rt.core_mut().tree.has_raise = false;
     check_case(&mut rt, "empty");
-    assert_eq!(rt.core().paint.order_first, vec![0]);
+    assert_eq!(rt.core().paint.order_first, vec![u32::MAX]);
     assert!(rt.core().paint.order_next.is_empty());
     assert!(rt.core().paint.layer_paint_order().is_empty());
 }
@@ -399,6 +399,14 @@ fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     let mut h_spill = Inh { clip_id: spill_cid, cold: spill_cold_idx, ..Inh::default() };
     assert_eq!(paint.inh_clips_of(&h_spill), (spill_c, spill_pc));
 
+    // Crossing the 65,534 spill boundary with identical resolved clips must preserve inh_keys
+    // and InhCold equality (clip_spill is excluded from default/hash checks).
+    assert!(spill_cold.is_default_sans_clip_spill());
+    assert!(spill_cold.eq_sans_clip_spill(&InhCold::DEFAULT));
+    let k_inline = inh::inh_keys(&Inh::default(), &InhCold::DEFAULT, true, (spill_c, spill_pc));
+    let k_spilled = inh::inh_keys(&h_spill, &spill_cold, false, (spill_c, spill_pc));
+    assert_eq!(k_inline, k_spilled, "clip_spill must not perturb inh_keys across spill boundary");
+
     // Resetting an overflowed Inh back to NO_CLIP clears the spill cleanly.
     paint.set_inh_clips(&mut h_spill, inh::CLIP_DEFAULT, NO_CLIP, NO_CLIP);
     assert_eq!(h_spill.clip_id, inh::CLIP_DEFAULT);
@@ -523,4 +531,55 @@ fn u32_paint_order_scratch_uses_four_byte_indices() {
     assert_eq!(elem_size(&paint.order_lifted), 4);
     assert_eq!(elem_size(&paint.order_base_rank), 4);
     assert_eq!(elem_size(&paint.order_above), 4);
+}
+
+#[test]
+fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
+    use crate::{Color, ScrollSpec, row, text};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut content = col().key("content").w_full().gap(4.0).padding(6.0);
+        for i in 0..80usize {
+            content = content.child(
+                row()
+                    .key(format!("card-{i}"))
+                    .size(200.0, 28.0)
+                    .fill(Color { r: 0.15, g: 0.18, b: 0.24, a: 1.0 })
+                    .clip_rounded(4.0)
+                    .child(text(format!("Item {i}")).color(Color::WHITE)),
+            );
+        }
+        col()
+            .key("scroller")
+            .size(240.0, 220.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(content)
+    }
+
+    let mut rt = Runtime::new((), view, (260.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let base_clips = rt.core().paint.inh_clips.len();
+    let base_cold = rt.core().paint.inh_cold.len();
+
+    // Drive 100 smooth scroll ticks (via continuous wheel impulses) and ensure inh_clips and
+    // inh_cold stay bounded rather than accumulating O(steps * inner_clips) entries.
+    let mut max_clips = base_clips;
+    let mut max_cold = base_cold;
+    for step in 0..100u32 {
+        if step % 10 == 0 {
+            rt.wheel(120.0, 120.0, -40.0);
+        }
+        rt.frame(1.0 / 60.0);
+        max_clips = max_clips.max(rt.core().paint.inh_clips.len());
+        max_cold = max_cold.max(rt.core().paint.inh_cold.len());
+    }
+    assert!(
+        max_clips <= base_clips * 2 + 64,
+        "inh_clips must stay bounded across 100 smooth scroll steps (base={base_clips}, max={max_clips})"
+    );
+    assert!(
+        max_cold <= base_cold * 2 + 64,
+        "inh_cold must stay bounded across 100 smooth scroll steps (base={base_cold}, max={max_cold})"
+    );
 }

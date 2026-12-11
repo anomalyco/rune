@@ -233,8 +233,9 @@ impl RuntimeCore {
             return;
         };
         self.paint.keep.cycles.begin_retained_capture();
-        if open_child_clip && let Some(inh) = self.paint.inh_scratch.get_mut(node_index) {
-            inh.clip_id = crate::runtime::paint::inh::CLIP_DEFAULT;
+        if open_child_clip && let Some(mut inh) = self.paint.inh_scratch.get(node_index).copied() {
+            self.paint.set_inh_clips(&mut inh, crate::runtime::paint::inh::CLIP_DEFAULT, NO_CLIP, NO_CLIP);
+            self.paint.inh_scratch[node_index] = inh;
         }
     }
 

@@ -13,7 +13,11 @@ pub(in crate::runtime) fn headroom_1_125(len: usize, floor: usize) -> usize {
         return floor;
     }
     let raw = len.saturating_add(len >> 3);
-    (raw.saturating_add(63) & !63).max(floor)
+    if raw <= floor {
+        floor
+    } else {
+        (raw.saturating_add(63) & !63).max(floor)
+    }
 }
 
 /// Shrinks `v` to `headroom_1_125(v.len(), floor)` (`1.125×` quantized) when oversized, eliminating
@@ -65,12 +69,26 @@ impl PaintKeep {
     /// steady/streaming scenes avoid `RawVec` 2× doubling and 30 s sawtooth reallocations while
     /// post-spike scenes reclaim immediately; on idle `rest` (`idle_rest = true`), live buffers
     /// shrink to exact `1.0×` / floor and cleared twins drop to tight `64` / `32` / `0` floors.
+    #[cfg(test)]
     pub(in crate::runtime) fn rest(
         &mut self,
         live_nodes: usize,
         live_inst: usize,
         live_hits: (usize, usize),
         live_marks: usize,
+        idle_rest: bool,
+    ) {
+        let side = (self.inh_clips.len(), self.inh_cold.len(), self.sticky_frame.frames_len());
+        self.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, side, idle_rest);
+    }
+
+    pub(in crate::runtime) fn rest_with_side_tables(
+        &mut self,
+        live_nodes: usize,
+        live_inst: usize,
+        live_hits: (usize, usize),
+        live_marks: usize,
+        live_side: (usize, usize, usize),
         idle_rest: bool,
     ) {
         let twin_target = |len: usize, floor: usize| {
@@ -86,6 +104,9 @@ impl PaintKeep {
         let inst_floor = twin_target(live_inst, 64);
         let hits_floor = twin_target(live_hits.0, 64);
         let wheel_floor = twin_target(live_hits.1, 32);
+        let clips_floor = twin_target(live_side.0, 32);
+        let cold_floor = twin_target(live_side.1, 32);
+        let sticky_frames_floor = twin_target(live_side.2, 16);
         shrink_live_vec(&mut self.recs, 64, idle_rest);
         shrink_live_vec(&mut self.rec_extras, 64, idle_rest);
         shrink_live_vec(&mut self.shift, 64, idle_rest);
@@ -113,9 +134,9 @@ impl PaintKeep {
         shrink_tight_clear(&mut self.drawn, node_floor);
         shrink_tight_clear(&mut self.drawn_scale, node_floor);
         shrink_tight_clear(&mut self.inh, node_floor);
-        shrink_tight_clear(&mut self.inh_clips, 32);
-        shrink_tight_clear(&mut self.inh_cold, 32);
-        self.sticky_frame.shrink_clear(if idle_rest { 32 } else { node_floor });
+        shrink_tight_clear(&mut self.inh_clips, clips_floor);
+        shrink_tight_clear(&mut self.inh_cold, cold_floor);
+        self.sticky_frame.shrink_clear(if idle_rest { 32 } else { node_floor }, sticky_frames_floor);
         self.seen.shrink_tight_clear(node_floor);
         shrink_tight_clear(&mut self.scan_flags, node_floor);
         for v in [&mut self.old, &mut self.end] {
@@ -161,6 +182,7 @@ impl PaintKeep {
             + vb(&self.open) + vb(&self.open_starts)
             + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
             + self.retained.retained_bytes()
+            + self.cycles.retained_bytes()
             + dbg
     }
 
@@ -328,12 +350,14 @@ impl PaintState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::runtime::paint) fn rest_paint_state(
     ps: &mut PaintState,
     live_nodes: usize,
     live_inst: usize,
     live_hits: (usize, usize),
     live_marks: usize,
+    live_sticky_frames: usize,
     idle_rest: bool,
     tree: &crate::runtime::types::TreeState,
 ) {
@@ -432,5 +456,6 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     }
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
-    ps.keep.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest);
+    let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames);
+    ps.keep.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, live_side, idle_rest);
 }

@@ -14,8 +14,8 @@ pub(in crate::runtime) const DEFAULT_GROUP_RECT: [f32; 4] =
 
 /// `Inh::clip_id` sentinel for default `(NO_CLIP, NO_CLIP)`.
 pub(in crate::runtime) const CLIP_DEFAULT: u16 = 0;
-/// `Inh::clip_id` sentinel when `>= 65,535` distinct clip pairs occur in one frame and the pair
-/// spills into `InhCold::clip_spill`.
+/// `Inh::clip_id` sentinel when `> 65,534` distinct clip pairs occur in one frame (beyond the
+/// `1..=65,534` inline slots) and the pair spills into `InhCold::clip_spill`.
 pub(in crate::runtime) const CLIP_OVERFLOW: u16 = u16::MAX;
 
 const F_HELD_MOVING: u8 = 1 << 0;
@@ -332,6 +332,32 @@ impl InhCold {
         self.clear_scroll_snap();
         self.snap_parent = None;
     }
+
+    /// True when every field except `clip_spill` matches `InhCold::DEFAULT` (resolved clips are
+    /// hashed and compared explicitly so crossing the 65,534 clip spill boundary stays invariant).
+    #[inline]
+    pub(in crate::runtime) fn is_default_sans_clip_spill(&self) -> bool {
+        if self.clip_spill.is_none() {
+            *self == Self::DEFAULT
+        } else {
+            let mut copy = *self;
+            copy.clip_spill = None;
+            copy == Self::DEFAULT
+        }
+    }
+
+    /// Compares two `InhCold` entries ignoring `clip_spill` (resolved clips are compared explicitly).
+    #[inline]
+    pub(in crate::runtime) fn eq_sans_clip_spill(&self, other: &Self) -> bool {
+        if self.clip_spill.is_none() && other.clip_spill.is_none() {
+            *self == *other
+        } else {
+            let (mut a, mut b) = (*self, *other);
+            a.clip_spill = None;
+            b.clip_spill = None;
+            a == b
+        }
+    }
 }
 
 impl Default for InhCold {
@@ -518,7 +544,7 @@ pub(in crate::runtime) fn inh_keys(
     h.write_u32(p.turn);
     h.write_u8(p.scale_motion as u8);
     h.write_u8(p.flags);
-    if is_default_cold {
+    if is_default_cold || c.is_default_sans_clip_spill() {
         h.write_u8(0);
     } else {
         h.write_u8(1);
@@ -615,7 +641,7 @@ pub(in crate::runtime) fn inh_key(
 ) -> u64 {
     let clips = resolve_inh_clips(p, clips_table, cold_table);
     match p.cold.checked_sub(1).and_then(|k| cold_table.get(k as usize)) {
-        Some(c) => inh_keys(p, c, false, clips).0,
+        Some(c) => inh_keys(p, c, c.is_default_sans_clip_spill(), clips).0,
         None => inh_keys(p, &InhCold::DEFAULT, true, clips).0,
     }
 }
