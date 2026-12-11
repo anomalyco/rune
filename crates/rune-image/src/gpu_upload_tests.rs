@@ -1,8 +1,9 @@
 //! Unit tests for GPU-free off-UI-thread image upload coordination (`Image::warm()`,
 //! `Image::is_resident()`, standalone threshold placement, and off-UI-thread sub-mip generation).
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
 use crate::gpu_upload::{
@@ -12,6 +13,31 @@ use crate::gpu_upload::{
 use crate::pixels::{Backing, ImageAtlas, Pixels};
 use crate::{ImageCache, ImageLimits, take_sub_mip_builds_on_current_thread};
 
+/// Serializes tests that register a [`MockUploader`] in the process-global GPU uploader registry
+/// so broadcast `Image::warm()` calls from one parallel test never enqueue into another test's
+/// mock uploader.
+static UPLOADER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct MockUploaderGuard {
+    uploader: Arc<MockUploader>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Deref for MockUploaderGuard {
+    type Target = MockUploader;
+
+    fn deref(&self) -> &Self::Target {
+        &self.uploader
+    }
+}
+
+impl Drop for MockUploaderGuard {
+    fn drop(&mut self) {
+        self.uploader.alive.store(false, Ordering::Release);
+        unregister_gpu_uploader(self.uploader.device_key);
+    }
+}
+
 struct MockUploader {
     device_key: u64,
     alive: Arc<AtomicBool>,
@@ -20,7 +46,8 @@ struct MockUploader {
 }
 
 impl MockUploader {
-    fn new(device_key: u64) -> (Arc<Self>, mpsc::Receiver<()>) {
+    fn new(device_key: u64) -> (MockUploaderGuard, mpsc::Receiver<()>) {
+        let lock = UPLOADER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = mpsc::channel();
         let u = Arc::new(Self {
             device_key,
@@ -30,7 +57,7 @@ impl MockUploader {
         });
         let weak = Arc::downgrade(&u) as std::sync::Weak<dyn GpuImageUploader>;
         register_gpu_uploader(weak);
-        (u, rx)
+        (MockUploaderGuard { uploader: u, _lock: lock }, rx)
     }
 
     fn take_payloads(&self) -> Vec<GpuUploadPayload> {
@@ -96,6 +123,8 @@ fn warm_and_is_resident_lifecycle_pending_resident_evict_and_device_loss() {
     img.warm();
     rx.recv_timeout(Duration::from_secs(2))
         .expect("warm should enqueue payload");
+    // Repeat warm() while the upload is already in flight must be deduplicated.
+    img.warm();
     assert!(
         !img.is_resident_on(DEV_KEY),
         "must not report resident before worker publishes"
@@ -210,6 +239,8 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
     assert!(atlas.place(img.pixels(), [300.0, 200.0]).is_none());
     rx.recv_timeout(Duration::from_secs(2))
         .expect("place() must enqueue off-thread GPU upload");
+    // Repeat place() while the upload is already in flight must not enqueue a duplicate job.
+    assert!(atlas.place(img.pixels(), [300.0, 200.0]).is_none());
 
     let payloads = uploader.take_payloads();
     assert_eq!(payloads.len(), 1);

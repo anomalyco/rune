@@ -496,7 +496,8 @@ fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
     img.warm();
     assert!(
         wait_until(Duration::from_secs(5), || {
-            img.is_resident_on(key)
+            img.is_resident()
+                && img.is_resident_on(key)
                 && img.decoded_bytes() == 0
                 && wakes.load(Ordering::Acquire) > wakes_after_decode
         }),

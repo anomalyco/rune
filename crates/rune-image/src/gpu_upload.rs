@@ -225,13 +225,23 @@ impl GpuResidentSlot {
         !in_flight_devices.into_iter().any(has_live_uploader)
     }
 
-    /// Whether an upload for `(device_key, generation)` is already queued or running.
-    pub(crate) fn is_in_flight(&self, device_key: u64, generation: u64) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .in_flight
-            .iter()
-            .any(|&(k, g)| k == device_key && g == generation)
+    /// Whether `(device_key, generation)` is already resident (live) or queued/uploading.
+    pub(crate) fn is_resident_or_in_flight(&self, device_key: u64, generation: u64) -> bool {
+        let (active, dead) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let dead = Self::prune_dead(&mut inner, &self.resident_device);
+            let active = inner
+                .entries
+                .iter()
+                .any(|e| e.device_key == device_key && e.generation == generation)
+                || inner
+                    .in_flight
+                    .iter()
+                    .any(|&(k, g)| k == device_key && g == generation);
+            (active, dead)
+        };
+        drop(dead);
+        active
     }
 
     /// Marks `(device_key, generation)` in flight if not already resident or uploading.
@@ -521,7 +531,7 @@ pub(crate) fn dispatch_gpu_upload(state: &Arc<State>, target_device: Option<u64>
     let mut pending_uploaders = Vec::new();
     for uploader in uploaders {
         let key = uploader.device_key();
-        if state.gpu.is_resident_on(key) || state.gpu.is_in_flight(key, generation) {
+        if state.gpu.is_resident_or_in_flight(key, generation) {
             any_active = true;
         } else {
             pending_uploaders.push(uploader);
@@ -550,10 +560,6 @@ pub(crate) fn dispatch_gpu_upload(state: &Arc<State>, target_device: Option<u64>
     };
     for uploader in pending_uploaders {
         let key = uploader.device_key();
-        if state.gpu.is_resident_on(key) {
-            any_active = true;
-            continue;
-        }
         if !state.gpu.try_begin_upload(key, generation) {
             any_active = true;
             continue;
