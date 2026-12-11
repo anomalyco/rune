@@ -1,5 +1,6 @@
 use super::damage::{
-    BlitPlan, CLIP_AREA_DEN, CLIP_AREA_NUM, MAX_CLIP_RECTS, PixelRect, plan_all, plan_damage,
+    BlitPlan, CLIP_AREA_DEN, CLIP_AREA_NUM, LARGE_SKIP_CLIP_AREA_DEN, LARGE_SKIP_CLIP_AREA_NUM,
+    LARGE_SKIP_MIN_PIXELS, MAX_CLIP_RECTS, PixelRect, plan_all, plan_damage,
 };
 use super::{cpu_dib_capacity, exceeds_dib_limit, layered, validated_dib_spec};
 
@@ -264,8 +265,9 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
         panic!("expected Clipped plan for opposite-corner rects, got {plan:?}");
     };
 
+    let mut clip_rgns = super::ClipRgnCache::default();
     // SAFETY: `dst` and `src` hold live DIB memory DCs and `bounds`/`rects` fit inside `w x h`.
-    let outcome = unsafe { super::try_clipped_blit(dst.dc(), src.dc(), bounds, plan.rects()) };
+    let outcome = unsafe { super::try_clipped_blit(dst.dc(), src.dc(), bounds, plan.rects(), &mut clip_rgns) };
     assert_eq!(outcome, super::ClipOutcome::Blitted, "clipped single BitBlt must succeed on memory DCs");
 
     // SAFETY: `GdiFlush` flushes batched GDI writes before reading DIB section memory.
@@ -273,7 +275,7 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
         GdiFlush();
     }
 
-    // Verify the destination DC has no leftover application clip region after RestoreDC.
+    // Verify the destination DC has no leftover application clip region after SelectClipRgn(null).
     // SAFETY: `CreateRectRgn` yields a probe `HRGN` for `GetClipRgn`, freed immediately after.
     let has_clip = unsafe {
         let probe = CreateRectRgn(0, 0, 1, 1);
@@ -282,7 +284,7 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
         DeleteObject(probe);
         res
     };
-    assert_eq!(has_clip, 0, "RestoreDC must clear the temporary clip region");
+    assert_eq!(has_clip, 0, "SelectClipRgn(dst, null) must clear the temporary clip region");
 
     // Verify every pixel: inside r0 or r1 must equal src_px, everywhere else (including inside
     // the union bounding box) must remain untouched dst_px.
@@ -309,9 +311,10 @@ fn gdi_try_clipped_blit_distinguishes_clip_setup_fallback_from_bitblt_failure() 
     let dst = super::Dib::new(w, h).expect("dst DIB");
     let bounds = PixelRect { x0: 0, y0: 0, x1: w, y1: h };
 
+    let mut clip_rgns = super::ClipRgnCache::default();
     // Empty clip rect slice fails region construction before BitBlt is called -> Fallback.
     // SAFETY: `dst` and `src` are live DIB memory DCs and `bounds` lies inside `w x h`.
-    let setup_fail = unsafe { super::try_clipped_blit(dst.dc(), src.dc(), bounds, &[]) };
+    let setup_fail = unsafe { super::try_clipped_blit(dst.dc(), src.dc(), bounds, &[], &mut clip_rgns) };
     assert_eq!(setup_fail, super::ClipOutcome::Fallback);
 
     // Valid clip region on `dst` with an invalid null `src` DC lets clip setup succeed and causes
@@ -322,10 +325,12 @@ fn gdi_try_clipped_blit_distinguishes_clip_setup_fallback_from_bitblt_failure() 
     ];
     // SAFETY: `dst` is a valid memory DC; passing a null `src` DC to GDI `BitBlt` with `SRCCOPY`
     // is rejected cleanly by GDI handle validation with return value 0.
-    let blit_fail = unsafe { super::try_clipped_blit(dst.dc(), std::ptr::null_mut(), bounds, &rects) };
+    let blit_fail = unsafe {
+        super::try_clipped_blit(dst.dc(), std::ptr::null_mut(), bounds, &rects, &mut clip_rgns)
+    };
     assert_eq!(blit_fail, super::ClipOutcome::Failed);
 
-    // Verify `RestoreDC` still cleared the temporary clip region after `BitBlt` failure.
+    // Verify `ClipGuard` (`SelectClipRgn(dst, null)`) still cleared the clip region after `BitBlt` failure.
     // SAFETY: `CreateRectRgn` yields a probe `HRGN` for `GetClipRgn`, freed immediately after.
     let has_clip = unsafe {
         let probe = CreateRectRgn(0, 0, 1, 1);
@@ -334,5 +339,451 @@ fn gdi_try_clipped_blit_distinguishes_clip_setup_fallback_from_bitblt_failure() 
         DeleteObject(probe);
         res
     };
-    assert_eq!(has_clip, 0, "RestoreDC must clear the clip region even when BitBlt fails");
+    assert_eq!(has_clip, 0, "SelectClipRgn(dst, null) must clear the clip region even when BitBlt fails");
+}
+
+#[test]
+fn damage_raises_clip_threshold_to_eighty_five_percent_when_skipping_at_least_256_kib() {
+    assert_eq!(
+        (LARGE_SKIP_CLIP_AREA_NUM, LARGE_SKIP_CLIP_AREA_DEN, LARGE_SKIP_MIN_PIXELS),
+        (17, 20, 65_536)
+    );
+
+    // Realistic 1920x1280 L-shaped scroll + top-left status update (~80.9% coverage, skips
+    // 468,480 px ≈ 1.79 MiB >= 256 KiB): stays Clipped instead of blitting 9.75 MB.
+    let scroll_and_badge =
+        plan_damage(&[[0, 0, 300, 64], [300, 64, 1920, 1280]], (1920, 1280));
+    assert!(matches!(scroll_and_badge, BlitPlan::Clipped { len: 2, .. }));
+    assert_eq!(scroll_and_badge.covered_area(), 300 * 64 + 1620 * 1216);
+
+    // Exact 85% boundary on a 1000x1000 bounding box (skips 150,000 px >= 65,536):
+    // 850,000 / 1,000,000 falls back to Bounds; 849,000 / 1,000,000 stays Clipped.
+    let at_85 = plan_damage(&[[0, 0, 500, 1000], [650, 0, 1000, 1000]], (1200, 1200));
+    assert_eq!(at_85, BlitPlan::Bounds(PixelRect { x0: 0, y0: 0, x1: 1000, y1: 1000 }));
+
+    let below_85 = plan_damage(&[[0, 0, 499, 1000], [650, 0, 1000, 1000]], (1200, 1200));
+    assert!(matches!(below_85, BlitPlan::Clipped { len: 2, .. }));
+    assert_eq!(below_85.covered_area(), 849_000);
+
+    // Exact 256 KiB (65,536 px) skipped-pixel threshold at ~66.7% coverage (between 60% and 85%):
+    // 65,535 clean pixels skipped stays on the 60% cutoff (-> Bounds), while 65,536 unlocks 85%
+    // (-> Clipped).
+    let shy_of_256k = plan_damage(&[[0, 0, 1, 1], [65_536, 0, 196_608, 1]], (200_000, 4));
+    assert_eq!(shy_of_256k, BlitPlan::Bounds(PixelRect { x0: 0, y0: 0, x1: 196_608, y1: 1 }));
+
+    let at_256k = plan_damage(&[[0, 0, 1, 1], [65_537, 0, 196_609, 1]], (200_000, 4));
+    assert!(matches!(at_256k, BlitPlan::Clipped { len: 2, .. }));
+    assert_eq!(at_256k.covered_area(), 131_073);
+}
+
+#[test]
+fn present_state_machine_enforces_single_in_flight_and_incremental_sync_rules() {
+    use super::sync::{FrontSync, PresentEffect, PresentEvent, PresentState, step_present};
+
+    let mut state = PresentState::default();
+    assert_eq!(state, PresentState::Idle { synced: None });
+
+    let f1 = FrontSync { generation: 1, size: (1280, 800), stride: 2560 * 4 };
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Submit { target: f1 }).into_iter().collect();
+    assert_eq!(fx, vec![PresentEffect::SyncFull, PresentEffect::DispatchWorker]);
+    assert_eq!(state, PresentState::Presenting { in_flight: f1 });
+
+    // Completion transitions Presenting -> Idle while remembering synced generation.
+    assert!(step_present(&mut state, PresentEvent::Completed { failed: false }).is_empty());
+    assert_eq!(state, PresentState::Idle { synced: Some(f1) });
+
+    // Next consecutive generation at matching (size, stride) uses incremental UploadPlan sync.
+    let f2 = FrontSync { generation: 2, ..f1 };
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Submit { target: f2 }).into_iter().collect();
+    assert_eq!(fx, vec![PresentEffect::SyncIncremental, PresentEffect::DispatchWorker]);
+    assert_eq!(state, PresentState::Presenting { in_flight: f2 });
+
+    // Submitting while previous BitBlt is still in flight waits first, then syncs incrementally.
+    let f3 = FrontSync { generation: 3, ..f1 };
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Submit { target: f3 }).into_iter().collect();
+    assert_eq!(
+        fx,
+        vec![PresentEffect::WaitWorker, PresentEffect::SyncIncremental, PresentEffect::DispatchWorker]
+    );
+    assert_eq!(state, PresentState::Presenting { in_flight: f3 });
+
+    // Re-presenting identical (generation, size, stride) waits and skips RAM sync.
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Submit { target: f3 }).into_iter().collect();
+    assert_eq!(fx, vec![PresentEffect::WaitWorker, PresentEffect::DispatchWorker]);
+
+    // Resize, stride change, or skipped generation forces a full client sync.
+    let resized = FrontSync { generation: 4, size: (1440, 900), stride: f1.stride };
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Submit { target: resized }).into_iter().collect();
+    assert_eq!(fx, vec![PresentEffect::WaitWorker, PresentEffect::SyncFull, PresentEffect::DispatchWorker]);
+
+    // Failed completion invalidates front sync so recovery always performs SyncFull.
+    assert!(step_present(&mut state, PresentEvent::Completed { failed: true }).is_empty());
+    assert_eq!(state, PresentState::Idle { synced: None });
+    assert!(step_present(&mut state, PresentEvent::Completed { failed: false }).is_empty());
+
+    let f5 = FrontSync { generation: 5, ..resized };
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Submit { target: f5 }).into_iter().collect();
+    assert_eq!(fx, vec![PresentEffect::SyncFull, PresentEffect::DispatchWorker]);
+
+    // Drain preserves synced snapshot when invalidate_front is false, and clears it when true.
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Drain { invalidate_front: false })
+        .into_iter()
+        .collect();
+    assert_eq!(fx, vec![PresentEffect::WaitWorker]);
+    assert_eq!(state, PresentState::Idle { synced: Some(f5) });
+
+    // Non-consecutive generation (skipped intermediate sync-fallback frame) forces SyncFull.
+    let f7 = FrontSync { generation: 7, ..resized };
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Submit { target: f7 }).into_iter().collect();
+    assert_eq!(fx, vec![PresentEffect::SyncFull, PresentEffect::DispatchWorker]);
+
+    let fx: Vec<_> = step_present(&mut state, PresentEvent::Drain { invalidate_front: true })
+        .into_iter()
+        .collect();
+    assert_eq!(fx, vec![PresentEffect::WaitWorker]);
+    assert_eq!(state, PresentState::Idle { synced: None });
+    assert!(step_present(&mut state, PresentEvent::Drain { invalidate_front: true }).is_empty());
+}
+
+fn fill_pattern(buf: &mut [u8], stride: usize, size: (u32, u32), seed: u32) {
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let off = y as usize * stride + x as usize * 4;
+            let v = x.wrapping_mul(37).wrapping_add(y.wrapping_mul(131)).wrapping_add(seed);
+            buf[off..off + 4].copy_from_slice(&[
+                (v & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                ((v >> 16) & 0xFF) as u8,
+                0xFF,
+            ]);
+        }
+    }
+}
+
+fn assert_active_eq_and_slack_preserved(
+    front: &[u8],
+    back: &[u8],
+    stride: usize,
+    size: (u32, u32),
+    total_rows: u32,
+    slack_sentinel: u8,
+) {
+    let row_bytes = size.0 as usize * 4;
+    for y in 0..size.1 as usize {
+        let off = y * stride;
+        assert_eq!(
+            &front[off..off + row_bytes],
+            &back[off..off + row_bytes],
+            "active row {y} diverged between front and back"
+        );
+        assert!(
+            front[off + row_bytes..off + stride].iter().all(|&b| b == slack_sentinel),
+            "slack columns on row {y} must remain untouched"
+        );
+    }
+    for y in size.1 as usize..total_rows as usize {
+        let off = y * stride;
+        assert!(
+            front[off..off + stride].iter().all(|&b| b == slack_sentinel),
+            "slack row {y} must remain untouched"
+        );
+    }
+}
+
+#[test]
+fn upload_plan_sync_front_matches_full_copy_byte_for_byte_across_scroll_directions_and_stride() {
+    use super::sync::{sync_front_full, sync_front_incremental};
+    use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
+
+    let (dib_w, dib_h) = (192u32, 128u32);
+    let stride = dib_w as usize * 4;
+    let size = (128u32, 96u32);
+    let slack = 0xA5u8;
+
+    let mut back = vec![0x5Au8; stride * dib_h as usize];
+    let mut front = vec![slack; stride * dib_h as usize];
+    fill_pattern(&mut back, stride, size, 1);
+    assert!(sync_front_full(&mut front, &back, stride, size));
+    assert_active_eq_and_slack_preserved(&front, &back, stride, size, dib_h, slack);
+
+    // Helper: apply an exact reference blit + dirty upload strips onto `back`, then verify
+    // `sync_front_incremental` produces byte-identical pixels on `front`.
+    let mut check_case = |blit: ScrollBlit, uploads: &[[u32; 4]], seed: u32| {
+        let prev_back = back.clone();
+        let row_bytes = blit.width as usize * 4;
+        for row in 0..blit.height as usize {
+            let src = (blit.src_y as usize + row) * stride + blit.src_x as usize * 4;
+            let dst = (blit.dst_y as usize + row) * stride + blit.dst_x as usize * 4;
+            back[dst..dst + row_bytes].copy_from_slice(&prev_back[src..src + row_bytes]);
+        }
+        for &[x0, y0, x1, y1] in uploads {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let off = y as usize * stride + x as usize * 4;
+                    let v = x.wrapping_mul(19).wrapping_add(y.wrapping_mul(73)).wrapping_add(seed);
+                    back[off..off + 4].copy_from_slice(&[
+                        (v & 0xFF) as u8,
+                        ((v >> 8) & 0xFF) as u8,
+                        ((v >> 16) & 0xFF) as u8,
+                        0xFF,
+                    ]);
+                }
+            }
+        }
+        let plan = UploadPlan { blit: Some(blit), uploads, present_rects: uploads };
+        assert!(sync_front_incremental(&mut front, &back, stride, size, &plan));
+        assert_active_eq_and_slack_preserved(&front, &back, stride, size, dib_h, slack);
+    };
+
+    // 1. Vertical scroll up (dst_y < src_y).
+    check_case(
+        ScrollBlit { src_x: 8, src_y: 24, dst_x: 8, dst_y: 8, width: 112, height: 72 },
+        &[[8, 80, 120, 96]],
+        10,
+    );
+    // 2. Vertical scroll down (dst_y > src_y).
+    check_case(
+        ScrollBlit { src_x: 8, src_y: 8, dst_x: 8, dst_y: 24, width: 112, height: 72 },
+        &[[8, 8, 120, 24]],
+        20,
+    );
+    // 3. Pure horizontal scroll left (overlapping intra-row copy_within).
+    check_case(
+        ScrollBlit { src_x: 24, src_y: 8, dst_x: 8, dst_y: 8, width: 96, height: 80 },
+        &[[104, 8, 120, 88]],
+        30,
+    );
+    // 4. Pure horizontal scroll right (overlapping intra-row copy_within).
+    check_case(
+        ScrollBlit { src_x: 8, src_y: 8, dst_x: 24, dst_y: 8, width: 96, height: 80 },
+        &[[8, 8, 24, 88]],
+        40,
+    );
+    // 5. 2D diagonal scroll up-left and down-right.
+    check_case(
+        ScrollBlit { src_x: 20, src_y: 20, dst_x: 8, dst_y: 8, width: 96, height: 68 },
+        &[[104, 8, 116, 76], [8, 76, 116, 88]],
+        50,
+    );
+    check_case(
+        ScrollBlit { src_x: 8, src_y: 8, dst_x: 20, dst_y: 20, width: 96, height: 68 },
+        &[[8, 8, 116, 20], [8, 20, 20, 88]],
+        60,
+    );
+
+    // 6. Full-width contiguous stride (stride == size.0 * 4) vertical scroll up and down.
+    let tight_size = (64u32, 64u32);
+    let tight_stride = tight_size.0 as usize * 4;
+    let mut tight_back = vec![0u8; tight_stride * tight_size.1 as usize];
+    let mut tight_front = vec![0u8; tight_stride * tight_size.1 as usize];
+    fill_pattern(&mut tight_back, tight_stride, tight_size, 99);
+    assert!(sync_front_full(&mut tight_front, &tight_back, tight_stride, tight_size));
+    assert_eq!(tight_front, tight_back);
+
+    let blit_up = ScrollBlit { src_x: 0, src_y: 16, dst_x: 0, dst_y: 0, width: 64, height: 48 };
+    tight_back.copy_within(16 * tight_stride..64 * tight_stride, 0);
+    for y in 48..64 {
+        for x in 0..64 {
+            let off = y * tight_stride + x * 4;
+            tight_back[off..off + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+        }
+    }
+    let up_uploads = [[0, 48, 64, 64]];
+    assert!(sync_front_incremental(
+        &mut tight_front,
+        &tight_back,
+        tight_stride,
+        tight_size,
+        &UploadPlan { blit: Some(blit_up), uploads: &up_uploads, present_rects: &up_uploads },
+    ));
+    assert_eq!(tight_front, tight_back);
+
+    // Invalid ScrollBlit falls back safely to full sync; undersized buffers return false.
+    let bad_blit = ScrollBlit { src_x: 0, src_y: 0, dst_x: 0, dst_y: 0, width: 64, height: 64 };
+    fill_pattern(&mut tight_back, tight_stride, tight_size, 777);
+    assert!(sync_front_incremental(
+        &mut tight_front,
+        &tight_back,
+        tight_stride,
+        tight_size,
+        &UploadPlan { blit: Some(bad_blit), uploads: &[], present_rects: &[] },
+    ));
+    assert_eq!(tight_front, tight_back);
+    assert!(!sync_front_full(&mut tight_front[..16], &tight_back, tight_stride, tight_size));
+}
+
+#[test]
+fn upload_plan_sync_front_matches_real_cpu_painter_multi_frame_scroll() {
+    use super::sync::{sync_front_full, sync_front_incremental};
+    use crate::pixels::ImageAtlas;
+    use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+    use crate::render::{Instance, KIND_RECT, NO_CLIP};
+    use crate::text::Atlas;
+
+    let box_inst = |rect: [f32; 4], fill: [f32; 4], clip: [f32; 4]| Instance {
+        rect,
+        radii: [0.0; 4],
+        fill,
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip,
+        fade: [0; 4],
+    };
+
+    let size = (384u32, 320u32);
+    let stride = 416usize * 4;
+    let clip = [0.0, 32.0, 384.0, 320.0];
+    let clear = [0.07, 0.08, 0.10, 1.0];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    let build_scene = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = vec![
+            box_inst([0.0, 0.0, 384.0, 320.0], clear, NO_CLIP),
+            box_inst([0.0, 0.0, 384.0, 32.0], [0.11, 0.13, 0.17, 1.0], NO_CLIP),
+            box_inst([12.0, 8.0, 88.0, 16.0], [0.24, 0.56, 0.88, 1.0], NO_CLIP),
+        ];
+        for row in 0..48u32 {
+            let y = 38.0 + row as f32 * 36.0 - scroll_y;
+            let fill = [
+                0.16 + ((row * 29) % 60) as f32 / 100.0,
+                0.20 + ((row * 43) % 55) as f32 / 100.0,
+                0.24 + ((row * 61) % 55) as f32 / 100.0,
+                1.0,
+            ];
+            out.push(box_inst([8.0, y, 368.0, 28.0], fill, clip));
+            let accent = [1.0 - fill[0], 0.35 + (row % 5) as f32 * 0.12, fill[1], 1.0];
+            out.push(box_inst([18.0, y + 6.0, 44.0 + (row % 7) as f32 * 18.0, 12.0], accent, clip));
+        }
+        out
+    };
+
+    let mut painter = CpuPainter::new(2);
+    let mut back = vec![0u8; stride * size.1 as usize];
+    let mut front = vec![0xCCu8; stride * size.1 as usize];
+
+    let mut scroll_y = 256.0f32;
+    let first = build_scene(scroll_y);
+    let p0 = painter
+        .paint(
+            &Scene::new(&first, &atlas, &images, size, clear).srgb_blend(true),
+            &mut Target::with_stride(&mut back, size.0, size.1, stride),
+        )
+        .expect("initial paint");
+    assert!(painter.upload_plan_for(&p0, size, stride).blit.is_none());
+    assert!(sync_front_full(&mut front, &back, stride, size));
+    assert_active_eq_and_slack_preserved(&front, &back, stride, size, size.1, 0xCC);
+
+    let mut saw_scroll_blit = false;
+    for step in 0..8u32 {
+        scroll_y += if step < 4 { 16.0 } else { -16.0 };
+        let insts = build_scene(scroll_y);
+        let painted = painter
+            .paint(
+                &Scene::new(&insts, &atlas, &images, size, clear).srgb_blend(true),
+                &mut Target::with_stride(&mut back, size.0, size.1, stride),
+            )
+            .expect("scroll paint");
+        let plan = painter.upload_plan_for(&painted, size, stride);
+        saw_scroll_blit |= plan.blit.is_some();
+        assert!(sync_front_incremental(&mut front, &back, stride, size, &plan));
+        assert_active_eq_and_slack_preserved(&front, &back, stride, size, size.1, 0xCC);
+    }
+    assert!(saw_scroll_blit, "expected at least one validated ScrollBlit across scroll steps");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn gdi_clip_rgn_cache_reuses_persistent_handles_across_frames() {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
+
+    let (w, h) = (128u32, 64u32);
+    let mut src = super::Dib::new(w, h).expect("src DIB");
+    let mut dst = super::Dib::new(w, h).expect("dst DIB");
+    let mut cache = super::ClipRgnCache::default();
+    assert_eq!(cache.handles(), (std::ptr::null_mut(), std::ptr::null_mut()));
+
+    let frames: &[([[u32; 4]; 2], [u8; 4])] = &[
+        ([[0, 0, 16, 16], [112, 48, 128, 64]], [0x11, 0x22, 0x33, 0xFF]),
+        ([[16, 0, 32, 16], [96, 32, 112, 48]], [0x44, 0x55, 0x66, 0xFF]),
+        ([[0, 48, 16, 64], [112, 0, 128, 16]], [0x77, 0x88, 0x99, 0xFF]),
+    ];
+    let bg = [0xEEu8, 0xDD, 0xCC, 0xFF];
+    let mut first_handles = None;
+
+    for (rects, color) in frames {
+        for chunk in src.bytes().chunks_exact_mut(4) {
+            chunk.copy_from_slice(color);
+        }
+        for chunk in dst.bytes().chunks_exact_mut(4) {
+            chunk.copy_from_slice(&bg);
+        }
+        let plan = plan_damage(rects, (w, h));
+        let BlitPlan::Clipped { bounds, .. } = plan else {
+            panic!("expected Clipped plan, got {plan:?}");
+        };
+        // SAFETY: `dst` and `src` hold live DIB memory DCs and `bounds`/`rects` fit inside `w x h`.
+        let outcome =
+            unsafe { super::try_clipped_blit(dst.dc(), src.dc(), bounds, plan.rects(), &mut cache) };
+        assert_eq!(outcome, super::ClipOutcome::Blitted);
+        let handles = cache.handles();
+        assert!(!handles.0.is_null() && !handles.1.is_null());
+        if let Some(prev) = first_handles {
+            assert_eq!(handles, prev, "ClipRgnCache must reuse its two persistent HRGNs across frames");
+        } else {
+            first_handles = Some(handles);
+        }
+
+        // SAFETY: flushes GDI before inspecting DIB bytes and destination clip state.
+        let has_clip = unsafe {
+            GdiFlush();
+            let probe = CreateRectRgn(0, 0, 1, 1);
+            assert!(!probe.is_null());
+            let res = GetClipRgn(dst.dc(), probe);
+            DeleteObject(probe);
+            res
+        };
+        assert_eq!(has_clip, 0, "SelectClipRgn(dst, null) must leave zero clip region on dst");
+
+        let stride = dst.stride();
+        let bytes = dst.bytes();
+        let in_rect = |x: u32, y: u32, r: [u32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y as usize * stride + x as usize * 4;
+                let inside = in_rect(x, y, rects[0]) || in_rect(x, y, rects[1]);
+                let want = if inside { color } else { &bg };
+                assert_eq!(&bytes[off..off + 4], want, "pixel mismatch at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn gdi_detached_front_dib_lazily_binds_dc_and_copies_pixels() {
+    use windows_sys::Win32::Graphics::Gdi::GdiFlush;
+
+    let (w, h) = (64u32, 32u32);
+    let mut front = super::Dib::new_detached(w, h).expect("detached front DIB");
+    assert!(front.dc().is_null(), "detached front DIB must not create a memory DC on UI thread");
+    let px = [0x12u8, 0x34, 0x56, 0xFF];
+    for chunk in front.bytes().chunks_exact_mut(4) {
+        chunk.copy_from_slice(&px);
+    }
+    let dc = front.ensure_dc().expect("lazy ensure_dc must succeed");
+    assert!(!dc.is_null());
+    assert_eq!(front.dc(), dc);
+
+    let dst = super::Dib::new(w, h).expect("dst DIB");
+    let bounds = PixelRect { x0: 0, y0: 0, x1: w, y1: h };
+    // SAFETY: `dst.dc()` and `dc` are live memory DCs and `bounds` fits inside `w x h`.
+    assert_ne!(unsafe { super::blit_rect(dst.dc(), dc, bounds) }, 0);
+    // SAFETY: flushes GDI before reading `dst`'s mapped DIB pixels.
+    unsafe {
+        GdiFlush();
+    }
+    assert_eq!(dst.bytes_ref(), front.bytes_ref());
+    front.detach_dc();
+    assert!(front.dc().is_null(), "detach_dc must release the worker-owned memory DC cleanly");
 }

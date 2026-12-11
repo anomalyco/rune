@@ -19,7 +19,7 @@ use super::handover::{
     Win32NeedsGpuDecision, warm_instances, win32_needs_gpu_decision,
 };
 use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
-use crate::platform::win32::dib::{Blit, Dib, Prefault, PresentOutcome, cpu_dib_capacity, exceeds_dib_limit};
+use crate::platform::win32::dib::{AsyncPresenter, Blit, Dib, Prefault, PresentOutcome, cpu_dib_capacity, exceeds_dib_limit};
 use crate::platform::win32::paint_wake::{
     BlitDecision, FullBlitReasons, acknowledge_os_expose, decide_cpu_blit,
 };
@@ -41,13 +41,15 @@ use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_si
 /// knows what the buffer last held.
 pub(in crate::window) struct Cpu {
     buffer: Buffer,
+    /// Off-thread double-DIB GDI presenter (`front` DIB + `PresentWorker`).
+    pub(super) presenter: AsyncPresenter,
     pub(super) painter: CpuPainter,
     /// What the window has of the buffer.
     pub(super) shown: Shown,
     /// `scale_factor() as f32` bits at the last copied frame, so DPI changes always blit whole.
     shown_scale_bits: u32,
     /// Whether the DIB backing was missing, newly created, or replaced since the last full blit.
-    backing_lost: bool,
+    pub(super) backing_lost: bool,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
     show: Option<bool>,
     /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
@@ -207,7 +209,8 @@ fn ready<'a>(buffer: &'a mut Buffer, painter: &mut CpuPainter, size: (u32, u32))
 }
 
 impl Cpu {
-    pub(super) fn into_dib(self) -> Option<Dib> {
+    pub(super) fn into_dib(mut self) -> Option<Dib> {
+        self.presenter.shutdown_free_later();
         match self.buffer {
             Buffer::Ready(dib) => Some(dib),
             Buffer::Touching(prefault, _) => prefault.take(),
@@ -239,11 +242,12 @@ pub(super) fn note_copy_last_rest(
 /// The last frame copied to the window, whole, again (`draw_cpu`). Runs when `owed` is `true` for
 /// [`Shown::Copied`], or unconditionally while a retry is pending ([`Shown::PendingFull`]).
 fn copy_last(cpu: &mut Cpu, window: &Window, owed: bool) -> PresentOutcome {
-    let Buffer::Ready(dib) = &cpu.buffer else { return PresentOutcome::Empty };
+    let Buffer::Ready(dib) = &mut cpu.buffer else { return PresentOutcome::Empty };
+    let presenter = &mut cpu.presenter;
     let mut copied_hwnd = None;
     let (next, outcome) = cpu.shown.advance_last(owed, |size| {
         let Some(hwnd) = crate::platform::win32::hwnd(window) else { return PresentOutcome::Failed };
-        let out = dib.present(hwnd, size, Blit::All);
+        let out = presenter.present_sync(dib, hwnd, size, Blit::All);
         if out == PresentOutcome::Blitted { copied_hwnd = Some(hwnd); }
         out
     });
@@ -256,11 +260,12 @@ fn copy_last(cpu: &mut Cpu, window: &Window, owed: bool) -> PresentOutcome {
 /// (nothing composes the window before its cloak lifts).
 fn copy_first(cpu: &mut Cpu, window: &Window, size: (u32, u32)) -> FirstCopy {
     if !matches!(cpu.shown, Shown::Waiting) { return FirstCopy::Skipped; }
-    let Buffer::Ready(dib) = &cpu.buffer else { return FirstCopy::Failed };
+    let Buffer::Ready(dib) = &mut cpu.buffer else { return FirstCopy::Failed };
+    let presenter = &mut cpu.presenter;
     let mut copied_hwnd = None;
     let (next, outcome) = cpu.shown.advance_first(size, || {
         let Some(hwnd) = crate::platform::win32::hwnd(window) else { return PresentOutcome::Failed };
-        let out = dib.present(hwnd, size, Blit::All);
+        let out = presenter.present_sync(dib, hwnd, size, Blit::All);
         if out == PresentOutcome::Blitted { copied_hwnd = Some(hwnd); }
         out
     });
@@ -380,8 +385,9 @@ impl Host {
         let native = {
             let mode = SurfaceMode::Cpu {
                 cpu: Cpu {
-                    buffer, painter, shown: Shown::Nothing, shown_scale_bits: scale.to_bits(), backing_lost: false,
-                    show: Some(focus), last_frame: CpuLastFrame::None, needs_gpu_log: NeedsGpuLogGate::default(),
+                    buffer, presenter: AsyncPresenter::with_wake({ let h = self.native_handle.clone(); Arc::new(move || h.send(WakeEvent::App)) }), painter, shown: Shown::Nothing,
+                    shown_scale_bits: scale.to_bits(), backing_lost: false, show: Some(focus),
+                    last_frame: CpuLastFrame::None, needs_gpu_log: NeedsGpuLogGate::default(),
                 },
                 job: GpuJob::Waiting { tries: 0, retry_at: None },
             };
@@ -550,9 +556,9 @@ impl CpuFrameBackend for Win32CpuFrame {
         let gpu_failed = gpu_state == CpuGpuState::Failed;
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return RenderPrep::Abort };
         fill_cpu_masks(&mut cpu.painter, rt);
-        let Cpu { buffer, painter, backing_lost, .. } = &mut *cpu;
+        let Cpu { buffer, painter, backing_lost, presenter, .. } = &mut *cpu;
         let (dib, replaced) = ready(buffer, painter, (width, height));
-        if replaced || dib.is_none() { *backing_lost = true; }
+        if replaced || dib.is_none() { *backing_lost = true; presenter.reset_front_free_later(); }
         let Some(dib) = dib else {
             if exceeds_dib_limit((width, height)) {
                 cpu.last_frame = CpuLastFrame::Held;
@@ -596,10 +602,12 @@ impl CpuFrameBackend for Win32CpuFrame {
         match outcome {
             CpuPaintOutcome::Exact(plan) => {
                 cpu.last_frame = CpuLastFrame::Exact;
+                cpu.presenter.note_back_painted(!plan.present_rects.is_empty() || plan.blit.is_some());
                 RenderPrep::Ready(Some(plan))
             }
             CpuPaintOutcome::Degraded { plan, why, cause_idx } => {
                 cpu.last_frame = CpuLastFrame::Degraded;
+                cpu.presenter.note_back_painted(!plan.present_rects.is_empty() || plan.blit.is_some());
                 let d = decision.unwrap_or_else(|| {
                     win32_needs_gpu_decision(mode, policy, gpu_state, first_frame_ready, why, crate::gpu::pick::dxgi_has_hardware_adapter)
                 });
@@ -654,8 +662,9 @@ impl CpuFrameBackend for Win32CpuFrame {
                     }
                     return RenderPrep::Abort;
                 }
-                // The CPU held its previous frame for this handover turn, so do not leave
-                // handover paused waiting for CPU input draws: let gpu_draws_same_frame run now.
+                // The CPU held its previous frame for this handover turn, so drain any in-flight
+                // async GDI present before `gpu_draws_same_frame` / handover commit runs.
+                cpu.presenter.shutdown_free_later();
                 unpause_handover(host.win.as_mut());
                 RenderPrep::Ready(None)
             }
@@ -668,20 +677,22 @@ impl CpuFrameBackend for Win32CpuFrame {
         let (width, height) = (l.config.width, l.config.height);
         let scale_bits = (l.window.scale_factor() as f32).to_bits();
         let minimized = l.minimized();
+        let allow_async = !state.resizing && !host.app.rt().has_pending_after_presented() && matches!(l.native.mode, SurfaceMode::Cpu { .. });
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return false };
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
+        if cpu.presenter.collect_completed() { cpu.backing_lost = true; }
         let mut present_failed = false;
         let mut sent = false;
-        if let Buffer::Ready(dib) = &cpu.buffer {
+        if let Buffer::Ready(dib) = &mut cpu.buffer {
             let upload = plan.upload_plan((width, height), dib.stride());
+            let presenter = &mut cpu.presenter;
             let mut full_copied_hwnd = None;
             let (next, outcome) = cpu.shown.advance_render(
                 (width, height), state.owed, cpu.shown_scale_bits != scale_bits, cpu.backing_lost, upload.present_rects,
                 |blit| {
                     let Some(hwnd) = crate::platform::win32::hwnd(&l.window) else { return PresentOutcome::Failed };
-                    let is_all = matches!(blit, Blit::All);
-                    let out = dib.present(hwnd, (width, height), blit);
-                    if out == PresentOutcome::Blitted && is_all { full_copied_hwnd = Some(hwnd); }
+                    let (out, full_blitted) = presenter.present_frame(dib, hwnd, (width, height), blit, &upload, allow_async);
+                    if full_blitted { full_copied_hwnd = Some(hwnd); }
                     out
                 },
             );

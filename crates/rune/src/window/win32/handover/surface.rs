@@ -90,6 +90,33 @@ impl SurfaceMode {
     /// Whether the CPU renderer draws this window's frames now.
     pub(in crate::window) fn cpu_draws(&self) -> bool { matches!(self, SurfaceMode::Cpu { .. } | SurfaceMode::HandingOver { .. }) }
 
+    /// Drains, detaches the worker-owned memory DC, and joins any active Win32 CPU present worker
+    /// strictly before `DestroyWindow` or fast-exit window teardown.
+    pub(in crate::window) fn shutdown_cpu_presenter(&mut self) {
+        match self {
+            SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } => {
+                cpu.presenter.shutdown_free_later();
+            }
+            SurfaceMode::Gpu | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => {}
+        }
+    }
+
+    /// Consumes any pending off-thread Win32 CPU `BitBlt` failure wake and latches `backing_lost`
+    /// so the next draw recovers with a full synchronous `Blit::All`.
+    pub(in crate::window) fn take_cpu_present_failed_wake(&mut self) -> bool {
+        match self {
+            SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } => {
+                if cpu.presenter.take_failed_wake() {
+                    cpu.backing_lost = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            SurfaceMode::Gpu | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => false,
+        }
+    }
+
     /// Mutable access to the active CPU painter for rest/trim layer-cache reclamation (skipped
     /// during `HandingOver`, when the GPU renderer owns `resident_caches`).
     pub(in crate::window) fn cpu_painter_mut(&mut self) -> Option<&mut crate::render::cpu_boot::CpuPainter> {

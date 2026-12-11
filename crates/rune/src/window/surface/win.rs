@@ -194,10 +194,11 @@ impl Drop for Win {
 #[cfg(target_os = "windows")]
 impl Drop for Win {
     fn drop(&mut self) {
-        // Detach hosted native view HWNDs back to their parking window while `window` is still
-        // live, then release the accessibility adapter, swap-chain waits/tracking, video layers,
-        // and GPU surfaces before `native` (which owns the DirectComposition `Handover`) and
-        // `window` (`HWND`) drop.
+        // Drain and join any off-thread CPU GDI present worker, detach hosted native view HWNDs
+        // back to their parking window while `window` is still live, then release the
+        // accessibility adapter, swap-chain waits/tracking, video layers, and GPU surfaces before
+        // `native` (which owns the DirectComposition `Handover`) and `window` (`HWND`) drop.
+        self.shutdown_cpu_presenter();
         self.native.native_views.detach_all();
         self.a11y.take();
         self.native.slot.reset();
@@ -228,6 +229,21 @@ pub(in crate::window) const fn user_attention_for_flash(
 }
 
 impl Win {
+    /// Drains, detaches the worker-owned memory DC, and joins any active Win32 CPU present worker
+    /// strictly before `DestroyWindow` (fast-close `destroy_window_now`, fast-exit
+    /// `destroy_own_windows`, and `Win::drop`).
+    #[cfg(target_os = "windows")]
+    pub(crate) fn shutdown_cpu_presenter(&mut self) {
+        self.native.mode.shutdown_cpu_presenter();
+    }
+
+    /// Consumes any pending off-thread Win32 CPU `BitBlt` failure wake so `WakeEvent::App`
+    /// schedules a full synchronous recovery redraw even if `WM_PAINT` swallowed `InvalidateRect`.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn take_cpu_present_failed_wake(&mut self) -> bool {
+        self.native.mode.take_cpu_present_failed_wake()
+    }
+
     /// Clears this window's cached monitor refresh rate so the next `display_hz` query re-samples
     /// the OS (called on move, resize, scale-factor change, and `WM_DISPLAYCHANGE`).
     pub(in crate::window) fn invalidate_display_hz(&self) {

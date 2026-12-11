@@ -99,6 +99,7 @@ impl Host {
                     let native = &mut w.native;
                     native.materials.teardown(native.mode.handover_mut());
                 }
+                w.shutdown_cpu_presenter();
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.native_views.detach_all();

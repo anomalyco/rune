@@ -326,6 +326,14 @@ impl Windows {
         );
         #[cfg(not(target_arch = "wasm32"))]
         if step == app_events::ExitStep::FastExit && let Some(last) = fast_hook {
+            #[cfg(target_os = "windows")]
+            for host in self.hosts.iter_mut().flatten() {
+                if let Some(window_host) = host.as_inspect_host()
+                    && let Some(w) = window_host.win.as_mut()
+                {
+                    w.shutdown_cpu_presenter();
+                }
+            }
             app_events::prepare_fast_exit_wayland(&mut self.hosts, event_loop);
             crate::quit::end_fast(last);
         }

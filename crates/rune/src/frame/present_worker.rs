@@ -1,14 +1,21 @@
-//! Host wrapper around `rune_present::timing::worker::PresentWorker` adding macOS QoS and
-//! Android display-priority/TID registration while keeping `rune-present` `#![forbid(unsafe_code)]`.
+//! Host wrapper around `rune_present::timing::worker::PresentWorker` adding macOS QoS, Android
+//! display-priority/TID registration, and Windows above-normal thread priority while keeping
+//! `rune-present` `#![forbid(unsafe_code)]`.
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "android", target_os = "windows")),
+    allow(dead_code)
+)]
 pub(crate) struct PresentWorker {
     inner: rune_present::timing::worker::PresentWorker,
     #[cfg(target_os = "android")]
     tid: std::sync::Arc<std::sync::atomic::AtomicI32>,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "android", target_os = "windows")),
+    allow(dead_code)
+)]
 impl PresentWorker {
     /// `None` when the thread can't be made; the caller presents on its own thread.
     pub(crate) fn spawn() -> Option<PresentWorker> {
@@ -17,7 +24,7 @@ impl PresentWorker {
         #[cfg(target_os = "android")]
         let worker_tid = std::sync::Arc::clone(&tid);
         let inner = rune_present::timing::worker::PresentWorker::spawn_with_init(move || {
-            #[cfg(any(target_os = "macos", target_os = "android"))]
+            #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows"))]
             interactive();
             #[cfg(target_os = "android")]
             worker_tid.store(current_android_tid(), std::sync::atomic::Ordering::Release);
@@ -119,6 +126,38 @@ fn current_android_tid() -> i32 {
     unsafe { libc::syscall(libc::SYS_gettid) as i32 }
 }
 
+/// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) for the off-thread GDI present worker so DWM
+/// `BitBlt` handoffs are not starved behind multi-threaded CPU tile rasterization.
+#[cfg(any(target_os = "windows", test))]
+const WIN32_PRIORITY_ABOVE_NORMAL: i32 = 1;
+
+/// Whether a Win32 present worker at `current` priority should be raised to
+/// `THREAD_PRIORITY_ABOVE_NORMAL` without downgrading an already-elevated thread or acting on
+/// `THREAD_PRIORITY_ERROR_RETURN` (`i32::MAX`).
+#[cfg(any(target_os = "windows", test))]
+const fn should_raise_win32_priority(current: i32) -> bool {
+    current < WIN32_PRIORITY_ABOVE_NORMAL
+}
+
+/// Presents keep pace with the display when CPU raster threads are busy on Windows.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn interactive() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    const _: () = assert!(THREAD_PRIORITY_ABOVE_NORMAL == WIN32_PRIORITY_ABOVE_NORMAL);
+    // SAFETY: queries and optionally raises only the calling worker thread's own priority;
+    // `THREAD_PRIORITY_ERROR_RETURN` (`i32::MAX`) fails `should_raise_win32_priority`, so
+    // errors and already-elevated priorities are left untouched.
+    unsafe {
+        let thread = GetCurrentThread();
+        if should_raise_win32_priority(GetThreadPriority(thread)) {
+            SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +224,16 @@ mod tests {
             attempts,
             vec![ANDROID_PRIORITY_URGENT_DISPLAY, ANDROID_PRIORITY_DISPLAY]
         );
+    }
+
+    #[test]
+    fn win32_priority_raises_toward_above_normal_without_downgrade_or_error_write() {
+        assert!(should_raise_win32_priority(-2));
+        assert!(should_raise_win32_priority(-1));
+        assert!(should_raise_win32_priority(0));
+        assert!(!should_raise_win32_priority(WIN32_PRIORITY_ABOVE_NORMAL));
+        assert!(!should_raise_win32_priority(2));
+        assert!(!should_raise_win32_priority(15));
+        assert!(!should_raise_win32_priority(i32::MAX));
     }
 }
