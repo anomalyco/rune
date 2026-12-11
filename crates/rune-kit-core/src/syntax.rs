@@ -78,7 +78,7 @@ pub use paths::lang_for_path;
 pub use rune_highlights::{
     EditError, EditReport, HighlightSession, LEXER_DIGEST, LineBytePos, LineChange, LineEnding,
     LineStatus, LineTokens, SessionConfig, SessionEdit, SessionPhase, SessionStamp, StepBudget,
-    StepResult, Utf16Pos,
+    StepResult, Utf16Pos, set_web_highlights_url, set_web_waker, web_ready_generation,
 };
 #[cfg(feature = "syntax")]
 pub use session::{LineHighlights, SyntaxSession, SyntaxSessionPool};
@@ -434,6 +434,29 @@ pub(crate) fn hash_of(v: impl Hash) -> u64 {
     h.finish()
 }
 
+/// Monotonic web generation of the built-in `rune-highlights` module (`0` on native targets or
+/// when the `syntax` feature is disabled).
+#[inline]
+pub(crate) fn builtin_web_generation() -> u64 {
+    #[cfg(feature = "syntax")]
+    {
+        rune_highlights::web_ready_generation()
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        0
+    }
+}
+
+/// Mixes [`builtin_web_generation`] into a cache highlighter id so entries computed while
+/// `highlights.wasm` is still loading (`Lang::AUTO` fallback) miss cleanly once ready, with zero
+/// extra hashing on native targets (`ready_gen == 0`).
+#[inline]
+pub(crate) fn cache_id_with_web_gen(id: u64) -> u64 {
+    let ready_gen = builtin_web_generation();
+    if ready_gen == 0 { id } else { hash_of((id, ready_gen)) }
+}
+
 #[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_stats() -> (usize, usize) {
     CACHE.with_borrow(|c| (c.keys().count(), c.bytes()))
@@ -447,19 +470,21 @@ pub(crate) fn shared_span_cache_stats() -> (usize, usize, usize) {
 #[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
     let code = coloured_prefix(code);
-    let key = hash_of((0u64, lang, code));
+    let cache_id = cache_id_with_web_gen(0u64);
+    let key = hash_of((cache_id, lang, code));
     CACHE.with_borrow(|c| {
-        c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && e.src.as_str() == code)
+        c.peek(&key).is_some_and(|e| e.id == cache_id && e.lang.as_deref() == lang && e.src.as_str() == code)
     })
 }
 
 #[cfg(test)]
 pub(crate) fn cached_src(id: u64, lang: Option<&str>, code: &str) -> Option<Rc<SharedSource>> {
     let code = coloured_prefix(code);
-    let key = hash_of((id, lang, code));
+    let cache_id = cache_id_with_web_gen(id);
+    let key = hash_of((cache_id, lang, code));
     CACHE.with_borrow(|c| {
         c.peek(&key)
-            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.src.as_str() == code)
+            .filter(|e| e.id == cache_id && e.lang.as_deref() == lang && e.src.as_str() == code)
             .map(|e| Rc::clone(&e.src))
     })
 }
@@ -474,11 +499,12 @@ pub(crate) fn shared_span_cached_src(
 ) -> Option<Rc<SharedSource>> {
     let code = coloured_prefix(code);
     let theme_hash = hash_of(*theme);
-    let key = hash_of((id, lang, theme_hash, offset, code));
+    let cache_id = cache_id_with_web_gen(id);
+    let key = hash_of((cache_id, lang, theme_hash, offset, code));
     SHARED_SPAN_CACHE.with_borrow(|c| {
         c.peek(&key)
             .filter(|e| {
-                e.id == id
+                e.id == cache_id
                     && e.lang.as_deref() == lang
                     && e.theme_hash == theme_hash
                     && e.offset == offset

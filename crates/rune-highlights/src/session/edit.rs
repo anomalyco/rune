@@ -33,6 +33,7 @@ impl HighlightSession {
     ///
     /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
     pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
+        self.maybe_upgrade_web_engine();
         if let Engine::Compact(doc) = &self.engine {
             if !has_effective_edits(doc, edits)? {
                 return Ok(unchanged_report(self.revision, doc.line_count(), None));

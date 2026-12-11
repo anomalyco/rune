@@ -124,6 +124,8 @@ pub struct HighlightSession {
     lang: Lang,
     config: SessionConfig,
     revision: u64,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web_gen_checked: u64,
     engine: Engine,
 }
 
@@ -157,7 +159,26 @@ impl HighlightSession {
 
     /// Creates a new session with explicit [`SessionConfig`] at revision `0`.
     pub fn with_config(lang: Lang, src: &str, config: SessionConfig) -> Self {
-        Self { lang, config, revision: 0, engine: init_engine(lang, src) }
+        Self {
+            lang,
+            config,
+            revision: 0,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            web_gen_checked: crate::web_ready_generation(),
+            engine: init_engine(lang, src),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fallback_auto_for_test(lang: Lang, src: &str) -> Self {
+        Self {
+            lang,
+            config: SessionConfig::default(),
+            revision: 0,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            web_gen_checked: 0,
+            engine: Engine::Auto(AutoDoc::new(src)),
+        }
     }
 
     /// Replaces the entire document inside a fresh lexer instance and bumps [`revision`](Self::revision).
@@ -166,6 +187,10 @@ impl HighlightSession {
     /// overgrown instance, freeing excess linear memory and recovering from `Evicted` or `Faulted`.
     pub fn reset(&mut self, src: &str) {
         self.revision = self.revision.saturating_add(1);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.web_gen_checked = crate::web_ready_generation();
+        }
         self.engine = init_engine(self.lang, src);
     }
 
@@ -174,6 +199,10 @@ impl HighlightSession {
     pub fn reset_with_lang(&mut self, lang: Lang, src: &str) {
         self.lang = lang;
         self.revision = self.revision.saturating_add(1);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.web_gen_checked = crate::web_ready_generation();
+        }
         self.engine = init_engine(lang, src);
     }
 
@@ -181,9 +210,14 @@ impl HighlightSession {
     /// reloads the current text in a fresh instance and bumps [`revision`](Self::revision).
     pub fn set_lang(&mut self, lang: Lang) {
         if self.lang == lang {
+            self.maybe_upgrade_web_engine();
             return;
         }
         self.lang = lang;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.web_gen_checked = crate::web_ready_generation();
+        }
         match &self.engine {
             Engine::Evicted | Engine::Faulted => {
                 self.revision = self.revision.saturating_add(1);
@@ -307,9 +341,52 @@ impl HighlightSession {
         self.revision
     }
 
-    /// Cache key tag `(LEXER_DIGEST, lang, revision)`.
+    /// Whether this session is temporarily running [`Engine::Auto`] as a web fallback for a
+    /// dedicated language while `highlights.wasm` is loading or unavailable.
+    #[inline]
+    fn is_fallback_auto(&self) -> bool {
+        matches!(self.engine, Engine::Auto(_))
+            && self.lang != Lang::AUTO
+            && self.lang != Lang::PLAIN
+    }
+
+    /// Upgrades an open fallback [`Engine::Auto`] session to [`Engine::Live`] on browser
+    /// `wasm32` once `highlights.wasm` finishes compiling and bumps
+    /// [`crate::web_ready_generation`].
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(super) fn maybe_upgrade_web_engine(&mut self) {
+        if !self.is_fallback_auto() {
+            return;
+        }
+        let ready_gen = crate::web_ready_generation();
+        if ready_gen == 0 || ready_gen == self.web_gen_checked {
+            return;
+        }
+        self.web_gen_checked = ready_gen;
+        let current = self.text();
+        let upgraded = init_engine(self.lang, &current);
+        if matches!(upgraded, Engine::Live { .. }) {
+            self.engine = upgraded;
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
+    pub(super) fn maybe_upgrade_web_engine(&mut self) {}
+
+    /// Cache key tag `(lexer_digest, lang, revision)`.
+    ///
+    /// Uses a distinct fallback digest when a dedicated language is temporarily running the
+    /// [`Lang::AUTO`] fallback engine on browser `wasm32` so stamp-keyed host caches never
+    /// conflate fallback tokens with dedicated lexer output.
     pub fn stamp(&self) -> SessionStamp {
-        SessionStamp { lexer_digest: LEXER_DIGEST, lang: self.lang, revision: self.revision }
+        let lexer_digest = if self.is_fallback_auto() {
+            types::FALLBACK_AUTO_DIGEST
+        } else {
+            LEXER_DIGEST
+        };
+        SessionStamp { lexer_digest, lang: self.lang, revision: self.revision }
     }
 
     pub fn phase(&self) -> SessionPhase {
@@ -483,7 +560,13 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
     if lang == Lang::AUTO {
         return Engine::Auto(AutoDoc::new(src));
     }
-    let mut wasm = Box::new(Wasm::new());
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let Some(wasm) = Wasm::try_new() else {
+        return Engine::Auto(AutoDoc::new(src));
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let wasm = Wasm::new();
+    let mut wasm = Box::new(wasm);
     let initialized = catch_unwind(AssertUnwindSafe(|| {
         let len = src.len() as i32;
         let ptr = wasm.live_stage(len) as u32 as usize;

@@ -10,7 +10,8 @@ use rune_highlights::Lang;
 
 use super::{
     CACHE, CachedThemedSpans, Entry, Highlight, Highlighter, MAX_TOKENS, SHARED_SPAN_CACHE,
-    SharedSource, SyntaxTheme, ThemedSpanEntry, builtin_rc, coloured_prefix, hash_of, known,
+    SharedSource, SyntaxTheme, ThemedSpanEntry, builtin_rc, cache_id_with_web_gen, coloured_prefix,
+    hash_of, known,
 };
 #[cfg(feature = "syntax")]
 use super::stream::LEXERS;
@@ -42,10 +43,11 @@ impl Highlighter {
     /// reuse the exact allocation and single [`procwatch::Lease`] already owned by `CACHE`.
     pub(crate) fn highlight_with_src(&self, lang: Option<&str>, code: &str) -> (Rc<SharedSource>, Rc<[Highlight]>) {
         let code = coloured_prefix(code);
-        let key = hash_of((self.id, lang, code));
+        let cache_id = cache_id_with_web_gen(self.id);
+        let key = hash_of((cache_id, lang, code));
         if let Some(hit) = CACHE.with_borrow_mut(|c| {
             c.get(&key)
-                .filter(|e| e.id == self.id && e.lang.as_deref() == lang && e.src.as_str() == code)
+                .filter(|e| e.id == cache_id && e.lang.as_deref() == lang && e.src.as_str() == code)
                 .map(|e| (Rc::clone(&e.src), Rc::clone(&e.out)))
         }) {
             return hit;
@@ -61,7 +63,7 @@ impl Highlighter {
             c.insert_with_weights(
                 key,
                 Entry {
-                    id: self.id,
+                    id: cache_id,
                     lang: lang.map(Into::into),
                     src: Rc::clone(&src),
                     out: Rc::clone(&out),
@@ -109,11 +111,12 @@ impl Highlighter {
             return Rc::from([]);
         }
         let theme_hash = hash_of(*theme);
-        let key = hash_of((self.id, lang, theme_hash, offset, code));
+        let cache_id = cache_id_with_web_gen(self.id);
+        let key = hash_of((cache_id, lang, theme_hash, offset, code));
         if let Some(hit) = SHARED_SPAN_CACHE.with_borrow_mut(|c| {
             c.get(&key)
                 .filter(|e| {
-                    e.id == self.id
+                    e.id == cache_id
                         && e.lang.as_deref() == lang
                         && e.theme_hash == theme_hash
                         && e.offset == offset
@@ -134,7 +137,7 @@ impl Highlighter {
             c.insert_with_weights(
                 key,
                 ThemedSpanEntry {
-                    id: self.id,
+                    id: cache_id,
                     lang: lang.map(Into::into),
                     theme_hash,
                     offset,
@@ -156,10 +159,11 @@ impl Highlighter {
         let code = coloured_prefix(code);
         if code.is_empty() { return Some(Rc::from([])); }
         let theme_hash = hash_of(*theme);
-        let key = hash_of((self.id, lang, theme_hash, offset, code, 1u8));
+        let cache_id = cache_id_with_web_gen(self.id);
+        let key = hash_of((cache_id, lang, theme_hash, offset, code, 1u8));
         if let Some(hit) = SHARED_SPAN_CACHE.with_borrow_mut(|c| {
             c.get(&key)
-                .filter(|e| e.id == self.id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.offset == offset && e.src.as_str() == code)
+                .filter(|e| e.id == cache_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.offset == offset && e.src.as_str() == code)
                 .and_then(|e| match &e.spans {
                     CachedThemedSpans::Color(s) => Some(Rc::clone(s)),
                     CachedThemedSpans::Full(_) => None,
@@ -175,7 +179,7 @@ impl Highlighter {
             c.insert_with_weights(
                 key,
                 ThemedSpanEntry {
-                    id: self.id,
+                    id: cache_id,
                     lang: lang.map(Into::into),
                     theme_hash,
                     offset,

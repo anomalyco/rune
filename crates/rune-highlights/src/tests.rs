@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn a_fresh_module_keeps_nothing_above_its_first_page() {
     assert!(Wasm::new().mem[INPUT..].iter().all(|&b| b == 0));
@@ -22,6 +23,7 @@ fn names_match_ignoring_ascii_case() {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn highlighter_allocates_lazily_and_shrink_idle_releases_memory() {
     let rust = Lang::from_name("rust").unwrap();
@@ -59,6 +61,7 @@ fn highlighter_allocates_lazily_and_shrink_idle_releases_memory() {
     assert_eq!(h.highlight(rust, &medium), medium_tokens);
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn highlighter_releases_memory_above_keep_pages() {
     let rust = Lang::from_name("rust").unwrap();

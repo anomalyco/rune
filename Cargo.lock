@@ -4558,8 +4558,13 @@ dependencies = [
 name = "rune-highlights"
 version = "0.0.1"
 dependencies = [
+ "js-sys",
+ "rustc-hash 2.1.3",
  "unicode-ident",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasmparser 0.245.1",
+ "web-sys",
 ]
 
 [[package]]

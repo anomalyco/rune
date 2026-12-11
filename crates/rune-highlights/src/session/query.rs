@@ -16,6 +16,7 @@ impl HighlightSession {
     /// session is [`SessionPhase::Evicted`](super::SessionPhase::Evicted) or
     /// [`SessionPhase::Faulted`](super::SessionPhase::Faulted)).
     pub fn line_status(&mut self, line: usize) -> Option<LineStatus> {
+        self.maybe_upgrade_web_engine();
         let max_bytes = self.config.max_line_bytes;
         match &mut self.engine {
             Engine::Plain(doc) => (line < doc.lines.len()).then_some(LineStatus::Plain),
@@ -56,6 +57,7 @@ impl HighlightSession {
         line: usize,
         out: &mut Vec<(Range<usize>, Token)>,
     ) -> Option<LineStatus> {
+        self.maybe_upgrade_web_engine();
         out.clear();
         let max_bytes = self.config.max_line_bytes;
         match &mut self.engine {
@@ -118,6 +120,7 @@ impl HighlightSession {
     /// [`LineStatus::Ready`] line in that range. Lines that are `Pending` or `Plain` contribute
     /// no runs while preserving exact byte offsets for subsequent lines.
     pub fn doc_tokens_in_lines(&mut self, lines: Range<usize>) -> Vec<(Range<usize>, Token)> {
+        self.maybe_upgrade_web_engine();
         let lc = self.line_count();
         let start = lines.start.min(lc);
         let end = lines.end.min(lc).max(start);

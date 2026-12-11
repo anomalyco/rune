@@ -9,6 +9,12 @@ use crate::{Lang, Token};
 /// Pair with language and revision via [`SessionStamp`] when tagging derived span caches.
 pub const LEXER_DIGEST: &str = "cf5fc4d83e7c1ddab19d163de096f787f87efe61504909aa469434f61ef51e2e";
 
+/// Distinct digest tag returned by [`super::HighlightSession::stamp`] when a dedicated language
+/// (`lang != Lang::AUTO && lang != Lang::PLAIN`) is temporarily running the [`Lang::AUTO`]
+/// fallback engine on browser `wasm32` while `highlights.wasm` finishes loading.
+pub(super) const FALLBACK_AUTO_DIGEST: &str =
+    "cf5fc4d83e7c1ddab19d163de096f787f87efe61504909aa469434f61ef51e2e:auto-fallback";
+
 /// Descriptor flag bits returned by `liveLineFlags(line)`.
 pub(super) const FLAG_TERM_LEN_MASK: i32 = 0b0011;
 pub(super) const FLAG_WIDE32: i32 = 1 << 2;
