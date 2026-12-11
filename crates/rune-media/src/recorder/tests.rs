@@ -585,6 +585,8 @@ fn the_macos_recorder_builds_without_capturing() {
         let recording: Bool = unsafe { msg_send![&*recorder, isRecording] };
         assert!(!recording.as_bool());
     }
+    let opus_opts = Options { format: RecordFormat::OpusWebM, sample_rate: 44_100, channels: 1, device_id: None, fake: None };
+    assert!(macos::make_recorder(&dir.join("c.webm"), &opus_opts).is_err());
     assert!(macos::preflight().is_ok(), "an unbundled test binary is attributed to its terminal");
     // Reading the status never prompts.
     let _ = macos::permission();

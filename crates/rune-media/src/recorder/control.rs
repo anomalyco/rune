@@ -62,6 +62,29 @@ pub(super) struct Control {
     pub path: PathBuf,
 }
 
+/// Output reported by a device backend when it finishes recording.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StoppedDevice {
+    pub duration: f64,
+    /// Optional override path (for example a browser `blob:` object URL).
+    pub path: Option<PathBuf>,
+}
+
+impl StoppedDevice {
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            target_os = "windows",
+            target_os = "linux",
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn from_duration(duration: f64) -> Self {
+        Self { duration, path: None }
+    }
+}
+
 pub(super) enum Event {
     Start { path: PathBuf, virtual_clock: bool },
     /// Microphone access for `attempt`: granted, or why not.
@@ -81,7 +104,7 @@ pub(super) enum Event {
     Resume,
     Stop,
     /// The device finished its file after `Effect::StopDevice`.
-    Stopped { attempt: Attempt, result: Result<f64, String> },
+    Stopped { attempt: Attempt, result: Result<Box<StoppedDevice>, String> },
     Cancel,
 }
 
@@ -303,7 +326,10 @@ impl Control {
             (phase, Event::Stop) => self.stop(phase),
 
             (Phase::Stopping { attempt, .. }, Event::Stopped { attempt: a, result }) if a == attempt => {
-                let result = result.map(|duration| Recording { path: self.path.clone(), duration });
+                let result = result.map(|stopped| Recording {
+                    path: stopped.path.unwrap_or_else(|| self.path.clone()),
+                    duration: stopped.duration,
+                });
                 let phase = match &result {
                     Ok(_) => Phase::Stopped,
                     Err(e) => Phase::Failed(e.clone()),

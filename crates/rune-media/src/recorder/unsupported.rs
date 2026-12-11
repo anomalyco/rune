@@ -1,8 +1,11 @@
 //! Platforms without a recorder yet: starting fails with a clear message. Fake microphones
 //! still work everywhere.
+use super::control::StoppedDevice;
 use super::{MicPermission, Options, Shared};
 use std::path::Path;
 use std::sync::Arc;
+
+pub(super) const IS_SUPPORTED: bool = false;
 
 pub(crate) enum Session {}
 
@@ -30,7 +33,7 @@ pub(super) fn resume(session: &Session) {
     match *session {}
 }
 
-pub(super) fn stop(session: Session) -> Result<f64, String> {
+pub(super) fn stop(session: Session) -> Result<StoppedDevice, String> {
     match session {}
 }
 

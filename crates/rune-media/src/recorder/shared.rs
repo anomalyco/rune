@@ -106,7 +106,7 @@ impl Shared {
                 });
                 Some(Event::FakeOpened { attempt, opened })
             }
-            Unlocked::StopDevice { attempt, session } => Some(Event::Stopped { attempt, result: backend::stop(session) }),
+            Unlocked::StopDevice { attempt, session } => Some(Event::Stopped { attempt, result: backend::stop(session).map(Box::new) }),
             Unlocked::CancelDevice(session) => {
                 backend::cancel(session);
                 None
@@ -177,26 +177,62 @@ impl Shared {
 
     // Reports from a device backend's thread.
 
-    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            target_os = "windows",
+            target_os = "linux",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+            test,
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn began(self: &Arc<Self>, attempt: Attempt) {
         self.apply(Event::Began { attempt });
         self.settle();
     }
 
-    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            target_os = "windows",
+            target_os = "linux",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+            test,
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn failed(self: &Arc<Self>, attempt: Attempt, error: String) {
         self.apply(Event::Failed { attempt, error });
         self.settle();
     }
 
-    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            target_os = "windows",
+            target_os = "linux",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+            test,
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn interrupted(self: &Arc<Self>, attempt: Attempt, reason: String, duration: f64) {
         self.apply(Event::Interrupted { attempt, reason, duration });
         self.settle();
     }
 
     /// A level from the device, published unless the recording moved on.
-    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            target_os = "windows",
+            target_os = "linux",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+            test,
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn metered(self: &Arc<Self>, attempt: Attempt, level: Level) {
         self.apply(Event::Metered { attempt, level });
     }
