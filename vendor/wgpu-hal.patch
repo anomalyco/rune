@@ -3192,10 +3192,10 @@ index 63fb313..b50d69a 100644
 +    }
 +}
 diff --git a/src/dx12/instance.rs b/src/dx12/instance.rs
-index fdb63bc..44338fe 100644
+index fdb63bc..90f0874 100644
 --- a/src/dx12/instance.rs
 +++ b/src/dx12/instance.rs
-@@ -44,16 +44,31 @@ impl crate::Instance for super::Instance {
+@@ -44,7 +44,8 @@ impl crate::Instance for super::Instance {
 
              match hr {
                  Err(err) => log::warn!("Unable to check for tearing support: {err}"),
@@ -3205,69 +3205,7 @@ index fdb63bc..44338fe 100644
              }
          }
 
-         // Initialize the shader compiler
-         let compiler_container = match desc.backend_options.dx12.shader_compiler.clone() {
-             wgt::Dx12Compiler::DynamicDxc { dxc_path } => {
--                CompilerContainer::new_dynamic_dxc(dxc_path.into()).map_err(|e| {
--                    crate::InstanceError::with_source(String::from("Failed to load dynamic DXC"), e)
--                })?
-+                // Rune: fall back to FXC instead of aborting DX12 Instance::init when a shipped
-+                // or app-configured dxcompiler.dll fails to load or instantiate IDxcCompiler3
-+                // (corrupt/wrong-arch DLL, missing dependency, or incompatible DXC version).
-+                match CompilerContainer::new_dynamic_dxc(dxc_path.clone().into()) {
-+                    Ok(v) => v,
-+                    Err(e) => {
-+                        log::warn!(
-+                            "Failed to initialize dynamic DXC from {dxc_path:?} ({e}); falling back to FXC"
-+                        );
-+                        CompilerContainer::new_fxc().map_err(|fxc_err| {
-+                            crate::InstanceError::with_source(
-+                                String::from("Failed to load FXC"),
-+                                fxc_err,
-+                            )
-+                        })?
-+                    }
-+                }
-             }
-             wgt::Dx12Compiler::StaticDxc => CompilerContainer::new_static_dxc().map_err(|e| {
-                 crate::InstanceError::with_source(String::from("Failed to load static DXC"), e)
-@@ -71,26 +86,21 @@ impl crate::Instance for super::Instance {
-                         )
-                     })?
-                 } else {
--                    // Try to load dynamic DXC
--                    let dynamic = CompilerContainer::new_dynamic_dxc("dxcompiler.dll".into());
--                    match dynamic {
-+                    // Rune: fall back to FXC on any dynamic DXC load or instantiation error so a
-+                    // broken or incompatible dxcompiler.dll never aborts DX12 Instance::init.
-+                    match CompilerContainer::new_dynamic_dxc("dxcompiler.dll".into()) {
-                         Ok(v) => v,
--                        Err(super::shader_compilation::GetContainerError::FailedToLoad(..)) => {
--                            // If it can't be found load FXC
--                            CompilerContainer::new_fxc().map_err(|e| {
-+                        Err(e) => {
-+                            log::warn!(
-+                                "Failed to initialize dynamic DXC ({e}); falling back to FXC"
-+                            );
-+                            CompilerContainer::new_fxc().map_err(|fxc_err| {
-                                 crate::InstanceError::with_source(
-                                     String::from("Failed to load FXC"),
--                                    e,
-+                                    fxc_err,
-                                 )
-                             })?
-                         }
--                        Err(e) => {
--                            // If another error occurs when loading static DXC return that error
--                            return Err(crate::InstanceError::with_source(
--                                String::from("Failed to load dynamic DXC"),
--                                e,
--                            ));
--                        }
-                     }
-                 }
-             }
-@@ -187,3 +197,51 @@ impl crate::Instance for super::Instance {
+@@ -187,3 +188,51 @@ impl crate::Instance for super::Instance {
              .collect()
      }
  }
@@ -4605,7 +4543,7 @@ index 4b58a0b..bebe3ee 100644
          let max_unique_samplers = private_caps
              .max_sampler_descriptor_heap_size
 diff --git a/src/dx12/shader_compilation.rs b/src/dx12/shader_compilation.rs
-index ff41e50..fef4453 100644
+index ff41e50..139ad00 100644
 --- a/src/dx12/shader_compilation.rs
 +++ b/src/dx12/shader_compilation.rs
 @@ -17,7 +17,26 @@ pub(super) enum CompilerContainer {
@@ -4645,7 +4583,7 @@ index ff41e50..fef4453 100644
      }
 
      pub(super) fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
-@@ -53,10 +72,15 @@ impl CompilerContainer {
+@@ -53,10 +72,11 @@ impl CompilerContainer {
          let compiler = dxc.create_instance::<Dxc::IDxcCompiler3>()?;
 
          let (mut major, mut minor) = (1, 0);
@@ -4654,17 +4592,13 @@ index ff41e50..fef4453 100644
          if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
 -            unsafe {
 -                version_info.GetVersion(&mut major, &mut minor).unwrap();
-+            match unsafe { version_info.GetVersion(&mut major, &mut minor) } {
-+                Ok(()) => {}
-+                Err(err) => {
-+                    log::warn!("DXC IDxcVersionInfo::GetVersion failed ({err}); assuming DXC 1.0");
-+                    major = 1;
-+                    minor = 0;
-+                }
++            if unsafe { version_info.GetVersion(&mut major, &mut minor) }.is_err() {
++                major = 1;
++                minor = 0;
              }
          }
 
-@@ -114,14 +138,16 @@ impl CompilerContainer {
+@@ -114,14 +134,16 @@ impl CompilerContainer {
          full_stage: &str,
      ) -> Result<super::CompiledShader, crate::PipelineError> {
          match self {
@@ -4683,7 +4617,7 @@ index ff41e50..fef4453 100644
              ),
              CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
              | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
-@@ -164,7 +190,7 @@ impl FxcLib {
+@@ -164,7 +186,7 @@ impl FxcLib {
 
      fn new_dynamic() -> Result<Self, GetContainerError> {
          unsafe {
@@ -4692,7 +4626,7 @@ index ff41e50..fef4453 100644
                  .map_err(|e| GetContainerError::FailedToLoad(FxcLib::PATH, e))?;
              let d3dcompile_fn: D3DCompileFn = *lib.get::<D3DCompileFn>(c"D3DCompile".to_bytes())?;
 
-@@ -293,7 +319,15 @@ struct DxcLib {
+@@ -293,7 +315,15 @@ struct DxcLib {
 
  impl DxcLib {
      fn new_dynamic(lib_path: PathBuf) -> Result<Self, libloading::Error> {

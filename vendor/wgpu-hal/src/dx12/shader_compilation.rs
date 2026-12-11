@@ -74,13 +74,9 @@ impl CompilerContainer {
         let (mut major, mut minor) = (1, 0);
         // DXC 1.0 didn't support this. If the cast or version query fails assume it is DXC 1.0.
         if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
-            match unsafe { version_info.GetVersion(&mut major, &mut minor) } {
-                Ok(()) => {}
-                Err(err) => {
-                    log::warn!("DXC IDxcVersionInfo::GetVersion failed ({err}); assuming DXC 1.0");
-                    major = 1;
-                    minor = 0;
-                }
+            if unsafe { version_info.GetVersion(&mut major, &mut minor) }.is_err() {
+                major = 1;
+                minor = 0;
             }
         }
 

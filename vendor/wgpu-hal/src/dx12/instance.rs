@@ -52,23 +52,9 @@ impl crate::Instance for super::Instance {
         // Initialize the shader compiler
         let compiler_container = match desc.backend_options.dx12.shader_compiler.clone() {
             wgt::Dx12Compiler::DynamicDxc { dxc_path } => {
-                // Rune: fall back to FXC instead of aborting DX12 Instance::init when a shipped
-                // or app-configured dxcompiler.dll fails to load or instantiate IDxcCompiler3
-                // (corrupt/wrong-arch DLL, missing dependency, or incompatible DXC version).
-                match CompilerContainer::new_dynamic_dxc(dxc_path.clone().into()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to initialize dynamic DXC from {dxc_path:?} ({e}); falling back to FXC"
-                        );
-                        CompilerContainer::new_fxc().map_err(|fxc_err| {
-                            crate::InstanceError::with_source(
-                                String::from("Failed to load FXC"),
-                                fxc_err,
-                            )
-                        })?
-                    }
-                }
+                CompilerContainer::new_dynamic_dxc(dxc_path.into()).map_err(|e| {
+                    crate::InstanceError::with_source(String::from("Failed to load dynamic DXC"), e)
+                })?
             }
             wgt::Dx12Compiler::StaticDxc => CompilerContainer::new_static_dxc().map_err(|e| {
                 crate::InstanceError::with_source(String::from("Failed to load static DXC"), e)
@@ -86,20 +72,25 @@ impl crate::Instance for super::Instance {
                         )
                     })?
                 } else {
-                    // Rune: fall back to FXC on any dynamic DXC load or instantiation error so a
-                    // broken or incompatible dxcompiler.dll never aborts DX12 Instance::init.
-                    match CompilerContainer::new_dynamic_dxc("dxcompiler.dll".into()) {
+                    // Try to load dynamic DXC
+                    let dynamic = CompilerContainer::new_dynamic_dxc("dxcompiler.dll".into());
+                    match dynamic {
                         Ok(v) => v,
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to initialize dynamic DXC ({e}); falling back to FXC"
-                            );
-                            CompilerContainer::new_fxc().map_err(|fxc_err| {
+                        Err(super::shader_compilation::GetContainerError::FailedToLoad(..)) => {
+                            // If it can't be found load FXC
+                            CompilerContainer::new_fxc().map_err(|e| {
                                 crate::InstanceError::with_source(
                                     String::from("Failed to load FXC"),
-                                    fxc_err,
+                                    e,
                                 )
                             })?
+                        }
+                        Err(e) => {
+                            // If another error occurs when loading static DXC return that error
+                            return Err(crate::InstanceError::with_source(
+                                String::from("Failed to load dynamic DXC"),
+                                e,
+                            ));
                         }
                     }
                 }
