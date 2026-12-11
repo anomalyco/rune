@@ -54,6 +54,9 @@ pub struct Gpu {
     pub(super) lease: std::sync::Arc<crate::compose::Lease>,
     /// Process-unique key for this GPU's device (`Frame::device_key`), shared by attached renderers.
     pub(super) device_key: crate::compose::DeviceKey,
+    /// Monotonic frame counter for periodic non-blocking encoder polling (`EncoderPoll::Periodic`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) encoder_poll_counter: std::sync::atomic::AtomicU32,
 }
 
 /// Latched process-wide once a Linux direct-driver Vulkan instance fails to serve a device or

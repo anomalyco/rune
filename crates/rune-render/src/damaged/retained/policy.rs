@@ -1,0 +1,181 @@
+//! Adapter-aware retained-damage gating policy for the full-window `"last frame"` texture.
+//!
+//! - **Apple Silicon TBDR and `wasm32`** (`RetainedDamagePolicy::AppleTbdr`): skips `> 32 MiB`
+//!   targets, gates `> 8 MiB` targets behind `8` consecutive small-area (`<= 20%`) frames, and
+//!   releases gated `Behind` textures after `30` whole frames.
+//! - **Low-fill-rate UMA and software GPUs** (`RetainedDamagePolicy::LowFillRateUma`, e.g. Intel
+//!   Gen7.5–Gen11 HD/UHD/Iris non-Xe and CPU/WARP rasterizers): gates `>= 4 MiB` viewports
+//!   (including `1920×1080` at `7.91 MiB`) behind `8` consecutive small-area frames and releases
+//!   gated `Behind` textures after `30` whole frames instead of pinning a full-window copy across
+//!   `360` whole frames of tab switches and sidebar toggles.
+//! - **Discrete GPUs and modern Iris Xe / Arc** (`RetainedDamagePolicy::Standard`): keep the
+//!   standard two-frame priming path and `360`-frame `Behind` release unchanged.
+
+#![forbid(unsafe_code)]
+
+use super::{APPLE_TBDR_GATE_MIN_BYTES, RetainedSpec, USE_TBDR_RETAINED_GATE};
+
+/// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs gate `"last frame"`
+/// allocation behind [`super::APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive small-area frames
+/// (`<= 20%` viewport) and shorten `Behind` release to [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`].
+///
+/// At `4 MiB`, standard `1920×1080` SDR viewports (`7.91 MiB`) are gated while small `< 4 MiB`
+/// popups and overlays (`<= 1280×720` = `3.52 MiB`) remain on fast 2-frame priming.
+pub const LOW_FILL_RATE_UMA_GATE_MIN_BYTES: u64 = 4 << 20;
+const _: () = assert!(LOW_FILL_RATE_UMA_GATE_MIN_BYTES < APPLE_TBDR_GATE_MIN_BYTES);
+
+/// Whether `device_id` (paired with `rune_gpu::present_policy::INTEL_VENDOR_ID` and
+/// `wgpu::DeviceType::IntegratedGpu`) belongs to a pre-Xe Intel integrated GPU generation
+/// (Gen7.5 Haswell, Gen8 Broadwell/Cherryview, Gen9 Skylake/Apollo Lake, Gen9.5 Kaby/Amber/
+/// Gemini/Coffee/Whiskey/Comet Lake, or Gen11 Ice/Elkhart/Jasper Lake).
+///
+/// Explicitly excludes Gen12+ Iris Xe, UHD 7xx, and Arc integrated/discrete GPUs (`0x9Axx`,
+/// `0x4Cxx`, `0x46xx`, `0xA7xx`, `0x7Dxx`, `0x64xx`, `0x56xx`, `0xE2xx`).
+pub const fn is_intel_pre_xe_integrated_device_id(device_id: u32) -> bool {
+    matches!(
+        device_id,
+        0x0400..=0x04FF
+            | 0x0A00..=0x0AFF
+            | 0x0C00..=0x0CFF
+            | 0x0D00..=0x0DFF
+            | 0x1600..=0x163F
+            | 0x22B0..=0x22B3
+            | 0x1900..=0x193F
+            | 0x1A84..=0x1A85
+            | 0x5A84..=0x5A85
+            | 0x5900..=0x593F
+            | 0x87C0
+            | 0x87CA
+            | 0x3184..=0x3185
+            | 0x3E90..=0x3EBF
+            | 0x9B21..=0x9BFF
+            | 0x8A50..=0x8A7F
+            | 0x4541..=0x457F
+            | 0x4E51..=0x4E7F
+    )
+}
+
+fn is_intel_pre_xe_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("arc") || lower.contains("xe") {
+        return false;
+    }
+    lower.contains("hd graphics")
+        || lower.contains("uhd graphics 6")
+        || lower.contains("uhd graphics p6")
+        || lower.contains("iris")
+}
+
+/// Whether `info` describes a low-fill-rate UMA integrated GPU (pre-Xe Intel HD/UHD/Iris) or
+/// CPU/software rasterizer (such as Windows DX12 WARP or llvmpipe).
+///
+/// Discrete GPUs, Apple Silicon GPUs (governed by [`RetainedDamagePolicy::AppleTbdr`]), and
+/// modern Intel Iris Xe / Arc GPUs return `false`.
+pub fn is_low_fill_rate_uma(info: &wgpu::AdapterInfo) -> bool {
+    if info.device_type == wgpu::DeviceType::Cpu || rune_gpu::present_policy::is_dx12_warp(info) {
+        return true;
+    }
+    if info.device_type != wgpu::DeviceType::IntegratedGpu {
+        return false;
+    }
+    if info.vendor != rune_gpu::present_policy::INTEL_VENDOR_ID {
+        return false;
+    }
+    if info.device != 0 {
+        is_intel_pre_xe_integrated_device_id(info.device)
+    } else {
+        is_intel_pre_xe_name(&info.name)
+    }
+}
+
+/// Runtime gating policy for the full-window `"last frame"` partial-damage texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedDamagePolicy {
+    /// Standard desktop/discrete/modern-integrated policy: 2-frame priming and 360-frame `Behind`
+    /// release with no viewport-size small-area gate.
+    Standard,
+    /// Apple Silicon TBDR and `wasm32` policy: skips `> 32 MiB` targets, gates `> 8 MiB` targets
+    /// behind `8` consecutive small-area (`<= 20%`) frames, and releases gated `Behind` textures
+    /// after `30` whole frames.
+    AppleTbdr,
+    /// Low-fill-rate UMA / software GPU policy: gates `>= 4 MiB` viewports behind `8` consecutive
+    /// small-area (`<= 20%`) frames and releases gated `Behind` textures after `30` whole frames.
+    LowFillRateUma,
+}
+
+impl Default for RetainedDamagePolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::platform_default()
+    }
+}
+
+impl RetainedDamagePolicy {
+    /// Compile-time target default when no adapter has been attached yet.
+    #[inline]
+    pub const fn platform_default() -> Self {
+        if USE_TBDR_RETAINED_GATE {
+            Self::AppleTbdr
+        } else {
+            Self::Standard
+        }
+    }
+
+    /// Selects the retained-damage policy for `adapter` (or [`Self::platform_default`] when
+    /// detached).
+    pub fn for_adapter(adapter: Option<&wgpu::Adapter>) -> Self {
+        if USE_TBDR_RETAINED_GATE {
+            return Self::AppleTbdr;
+        }
+        match adapter {
+            Some(a) => Self::for_adapter_info(&a.get_info()),
+            None => Self::Standard,
+        }
+    }
+
+    /// Selects the retained-damage policy for `info` on the current build target.
+    pub fn for_adapter_info(info: &wgpu::AdapterInfo) -> Self {
+        Self::for_adapter_info_with(info, USE_TBDR_RETAINED_GATE)
+    }
+
+    /// Pure policy selector parameterized by `use_apple_tbdr` so unit tests can verify Apple
+    /// Silicon, `wasm32`, low-fill-rate UMA, and discrete/modern adapters on every host OS.
+    pub fn for_adapter_info_with(info: &wgpu::AdapterInfo, use_apple_tbdr: bool) -> Self {
+        if use_apple_tbdr {
+            Self::AppleTbdr
+        } else if is_low_fill_rate_uma(info) {
+            Self::LowFillRateUma
+        } else {
+            Self::Standard
+        }
+    }
+
+    /// Whether this policy skips retained-damage allocation completely for `(size, format)`.
+    #[inline]
+    pub fn exceeds_cap_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+        matches!(self, Self::AppleTbdr) && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format)
+    }
+
+    /// Whether this policy gates `(size, format)` behind [`super::TbdrDamageGate`] (`8` consecutive
+    /// `<= 20%` small-area frames) and shortens `Behind` release to `30` frames.
+    #[inline]
+    pub fn gates_target_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+        let bytes = RetainedSpec::logical_bytes_for(size, format);
+        match self {
+            Self::Standard => false,
+            Self::AppleTbdr => bytes > APPLE_TBDR_GATE_MIN_BYTES,
+            Self::LowFillRateUma => bytes >= LOW_FILL_RATE_UMA_GATE_MIN_BYTES,
+        }
+    }
+
+    /// Static diagnostic reason returned when an armed draw is rejected by this policy.
+    #[inline]
+    pub const fn reject_reason(self, exceeded_cap: bool) -> &'static str {
+        match (self, exceeded_cap) {
+            (Self::AppleTbdr, true) => "apple tbdr size",
+            (Self::AppleTbdr, false) => "apple tbdr area",
+            (Self::LowFillRateUma, _) => "low fill rate uma area",
+            (Self::Standard, _) => "damage gate",
+        }
+    }
+}

@@ -7,7 +7,7 @@
 use super::cull::{LoopUnitsState, PresentBaseline};
 use super::cull::{CullScratch, Runs, UnitBlock};
 use super::hazards::{BlurHazard, LayerHazard, RetainedHazards};
-use super::retained::{ClearQuadCache, Retained, RetainedEvent, RetainedState};
+use super::retained::{ClearQuadCache, Retained, RetainedDamagePolicy, RetainedEvent, RetainedState};
 use super::{DamageState, Instance, MAX_RECTS, Renderer, Slots, lock};
 
 /// Rust-heap breakdown gauge tracking partial-damage CPU scratch (`CullScratch`, `HazardScratch`,
@@ -110,6 +110,7 @@ impl Default for DamageState {
     fn default() -> Self {
         Self {
             retained: RetainedState::default(),
+            policy: RetainedDamagePolicy::platform_default(),
             blit: None,
             clear_transparent: None,
             armed: Vec::new(),
@@ -235,7 +236,8 @@ impl DamageState {
     }
 
     pub(super) fn clear_retained_with(&mut self, event: RetainedEvent) -> Option<Retained> {
-        let (_, retired) = self.retained.step(event);
+        let policy = self.policy;
+        let (_, retired) = self.retained.step_with_policy(event, policy);
         (self.runs, self.drawn, self.cycle) = (None, None, None);
         self.armed.clear();
         self.armed.shrink_to_fit();
@@ -309,7 +311,8 @@ impl Renderer {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_active(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        let (_, retired) = d.retained.step(RetainedEvent::ActiveTrim);
+        let policy = d.policy;
+        let (_, retired) = d.retained.step_with_policy(RetainedEvent::ActiveTrim, policy);
         let dropped = retired.is_some();
         let retired_scroll = if dropped {
             d.copy_ring.reset();

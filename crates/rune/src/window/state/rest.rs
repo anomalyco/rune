@@ -179,6 +179,17 @@ pub(crate) const fn should_poll_on_idle_rest(is_macos: bool, oversized_in_flight
     is_macos || oversized_in_flight
 }
 
+/// Whether `give_back(false)` or `trim_unused` should issue one non-blocking
+/// `Device::poll(Poll)` *after* trimming renderer caches so dropped GPU textures and buffers
+/// enter `wgpu-core`'s `LifetimeTracker::triage_submissions` immediately on Windows DX12
+/// without paying any poll cost on empty rests or no-op trims.
+pub(crate) const fn should_poll_after_resource_drop(
+    is_windows: bool,
+    dropped_resources: bool,
+) -> bool {
+    is_windows && dropped_resources
+}
+
 pub(crate) use super::heap_trim::{
     maybe_trim_heap, maybe_trim_heap_post_compile, set_trim_c_heap as set_c_heap_trim_enabled,
     set_trim_enabled as set_heap_trim_enabled,
@@ -448,5 +459,14 @@ mod tests {
             Some(pressed_at + PRESSED_AFTER),
             "low-memory deadline must remain exact",
         );
+    }
+
+    #[test]
+    fn should_poll_after_resource_drop_polls_only_when_windows_dropped_gpu_resources() {
+        use super::should_poll_after_resource_drop;
+        assert!(should_poll_after_resource_drop(true, true));
+        assert!(!should_poll_after_resource_drop(true, false));
+        assert!(!should_poll_after_resource_drop(false, true));
+        assert!(!should_poll_after_resource_drop(false, false));
     }
 }

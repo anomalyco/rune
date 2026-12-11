@@ -34,8 +34,10 @@ pub use hazards::{HazardScratch, RetainedHazards};
 pub use retained::{
     ACTIVE_TRIM_RELEASE_FRAMES, APPLE_TBDR_BEHIND_RELEASE_FRAMES, APPLE_TBDR_GATE_MIN_BYTES,
     APPLE_TBDR_RETAINED_MAX_BYTES, APPLE_TBDR_SMALL_AREA_FRAMES, Blit, Clear, ClearQuadCache,
-    IS_APPLE_SILICON_TBDR, Retained, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState,
-    TbdrDamageGate, USE_TBDR_RETAINED_GATE, armed_rect_pixels,
+    IS_APPLE_SILICON_TBDR, LOW_FILL_RATE_UMA_GATE_MIN_BYTES, Retained, RetainedDamagePolicy,
+    RetainedEffect, RetainedEvent, RetainedSpec, RetainedState, TbdrDamageGate,
+    USE_TBDR_RETAINED_GATE, armed_rect_pixels, is_intel_pre_xe_integrated_device_id,
+    is_low_fill_rate_uma,
 };
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
 #[cfg(not(target_arch = "wasm32"))]
@@ -256,6 +258,8 @@ pub type PaintCache<T> = Option<(PaintKey, T)>;
 /// The renderer's side of a partial frame.
 pub struct DamageState {
     pub retained: RetainedState,
+    /// Adapter-aware retained-damage gating policy (Apple TBDR, low-fill-rate UMA, or Standard).
+    pub policy: RetainedDamagePolicy,
     pub blit: Option<Blit>,
     pub clear_transparent: Option<Clear>,
     pub armed: Vec<[u32; 4]>,
@@ -316,7 +320,8 @@ pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_,
     let guard = damage.lock().unwrap_or_else(|poisoned| {
         let mut d = poisoned.into_inner();
         retired_scroll = d.retained.take_scroll_back();
-        retired = d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1;
+        let policy = d.policy;
+        retired = d.retained.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy).1;
         d.armed.clear(); d.hazard_scratch.reset_armed();
         d.scratch.clear_units_cache();
         d.runs = None;
@@ -389,7 +394,8 @@ impl Renderer {
             d.copy_ring.reset();
             d.clear_quad_cache.invalidate();
             let scroll = d.retained.take_scroll_back();
-            (d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1, scroll)
+            let policy = d.policy;
+            (d.retained.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy).1, scroll)
         } else {
             (None, None)
         };
