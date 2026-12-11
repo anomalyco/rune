@@ -30,18 +30,33 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
     r.record_reason("image");
     r.record_reason("retained pose");
     r.record_reason("retained pose arm");
+    for reason in [
+        "layer",
+        "backdrop blur",
+        "effect",
+        "surface",
+        "damage gate",
+        "apple tbdr area",
+        "apple tbdr size",
+        "low fill rate uma area",
+        "new size, colour or swap chain",
+        "scroll",
+        "scroll blit",
+    ] {
+        r.record_reason(reason);
+    }
     r.record_reason("whole");
 
     assert_eq!(r.most_changed, 1);
     assert_eq!(r.many_changed, 1);
-    assert_eq!(r.reordered, 1);
-    assert_eq!(r.surface_forces_whole, 9);
-    assert_eq!(r.kept_behind_or_init, 8);
+    assert_eq!(r.reordered, 5);
+    assert_eq!(r.surface_forces_whole, 13);
+    assert_eq!(r.kept_behind_or_init, 11);
     assert_eq!(r.glyph_atlas, 4);
     assert_eq!(r.image, 1);
     assert_eq!(r.retained_pose, 2);
     assert_eq!(r.other, 1);
-    assert_eq!(r.total(), 28);
+    assert_eq!(r.total(), 39);
 
     let mut next = r;
     next.record_reason("most of it changed");
@@ -91,6 +106,8 @@ fn damage_area_pct_handles_empty_zero_clamping_and_full_coverage() {
         damage_area_pct(&[[-50, -50, 2000, 2000]], (1000, 1000)),
         100
     );
+    // Even a single real pixel at the origin must remain distinguishable from no damage.
+    assert_eq!(damage_area_pct(&[[0, 0, 1, 1]], (1000, 1000)), 1);
     // Inverted rect contributes zero.
     assert_eq!(damage_area_pct(&[[200, 200, 100, 100]], (1000, 1000)), 0);
 
