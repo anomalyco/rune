@@ -324,26 +324,89 @@ fn non_neg_finite(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
-fn custom_line_x0(line: &crate::text::MeasuredLine) -> f32 {
+fn custom_line_x_span(line: &crate::text::MeasuredLine) -> (f32, f32) {
     if !line.clusters.is_empty() {
-        let mut lo = f32::INFINITY;
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         for cl in &line.clusters {
-            lo = lo.min(finite_or_zero(cl.x.start).min(finite_or_zero(cl.x.end)));
+            let cs = finite_or_zero(cl.x.start);
+            let ce = finite_or_zero(cl.x.end);
+            lo = lo.min(cs.min(ce));
+            hi = hi.max(cs.max(ce));
         }
-        if lo.is_finite() {
-            return lo;
+        if lo.is_finite() && hi.is_finite() {
+            return (lo, hi);
         }
     }
     if !line.carets.is_empty() {
-        let mut lo = f32::INFINITY;
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         for c in &line.carets {
-            lo = lo.min(finite_or_zero(c.x));
+            let x = finite_or_zero(c.x);
+            lo = lo.min(x);
+            hi = hi.max(x);
         }
-        if lo.is_finite() {
-            return lo;
+        if lo.is_finite() && hi.is_finite() {
+            return (lo, hi);
         }
     }
-    0.0
+    (0.0, 0.0)
+}
+
+/// Whether `line`'s clusters or caret stops progress right-to-left in logical order.
+fn custom_line_is_rtl(line: &crate::text::MeasuredLine) -> bool {
+    let mut first: Option<(usize, f32, f32)> = None;
+    let mut last: Option<(usize, f32, f32)> = None;
+    let mut any_inverted = false;
+    for cl in &line.clusters {
+        if cl.bytes.is_empty() {
+            continue;
+        }
+        let cs = finite_or_zero(cl.x.start);
+        let ce = finite_or_zero(cl.x.end);
+        if ce + 1e-4 < cs {
+            any_inverted = true;
+        }
+        let (lo, hi) = (cs.min(ce), cs.max(ce));
+        match first {
+            Some((fb, flo, fhi)) if cl.bytes.start == fb => {
+                first = Some((fb, flo.min(lo), fhi.max(hi)));
+            }
+            Some((fb, _, _)) if cl.bytes.start > fb => {}
+            _ => first = Some((cl.bytes.start, lo, hi)),
+        }
+        match last {
+            Some((lb, llo, lhi)) if cl.bytes.start == lb => {
+                last = Some((lb, llo.min(lo), lhi.max(hi)));
+            }
+            Some((lb, _, _)) if cl.bytes.start < lb => {}
+            _ => last = Some((cl.bytes.start, lo, hi)),
+        }
+    }
+    if let (Some((fb, flo, fhi)), Some((lb, llo, lhi))) = (first, last) {
+        if fb < lb {
+            let fx = (flo + fhi) * 0.5;
+            let lx = (llo + lhi) * 0.5;
+            if (lx - fx).abs() > 1e-4 {
+                return lx < fx;
+            }
+        } else if any_inverted {
+            return true;
+        }
+    }
+    if line.bytes.start < line.bytes.end && !line.carets.is_empty() {
+        let caret_at = |byte: usize| {
+            line.carets
+                .iter()
+                .find(|c| c.byte == byte && c.side == crate::text::CaretSide::Downstream)
+                .or_else(|| line.carets.iter().find(|c| c.byte == byte))
+                .map(|c| finite_or_zero(c.x))
+        };
+        if let (Some(sx), Some(ex)) = (caret_at(line.bytes.start), caret_at(line.bytes.end))
+            && (ex - sx).abs() > 1e-4
+        {
+            return ex < sx;
+        }
+    }
+    false
 }
 
 /// Number of line-ending bytes (`\r\n`, `\n`, or bare `\r` on a hard break) immediately following
@@ -375,15 +438,19 @@ fn custom_line_break_len(
 }
 
 /// Builds one accessible `Line` from `custom.measured.lines[idx]`, scaling provider logical points
-/// by `custom.scale / s`, attaching any trailing hard line break, and mapping cluster geometry in
-/// `O(N)` over byte-ordered clusters.
+/// by `custom.scale / s`, attaching any trailing hard line break, inferring visual RTL direction,
+/// and mapping cluster geometry in `O(N)` (unioning overlapping or duplicate-byte cluster extents).
+///
+/// When `for_text_run` is `true` (`Role::TextRun`), word starts are computed and RTL positions are
+/// measured from the run's right edge leftward; when `false` (long-field `\x1frune-line`), word
+/// starts are skipped and positions are measured from the left edge rightward.
 pub(super) fn build_custom_line(
     custom: &crate::text::CustomTextLayout,
     idx: usize,
     content: &str,
     s: f32,
     origin: [f32; 2],
-    with_word_starts: bool,
+    for_text_run: bool,
 ) -> Option<Line> {
     let l = custom.measured.lines.get(idx)?;
     let words = content.get(l.bytes.clone())?;
@@ -401,39 +468,74 @@ pub(super) fn build_custom_line(
         Vec::with_capacity(cap)
     };
     let (mut positions, mut widths) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
-    let line_x0 = custom_line_x0(l);
+    let (line_x0, line_x_hi) = custom_line_x_span(l);
+    let adv_w = non_neg_finite(l.full_advance).max(non_neg_finite(l.advance));
+    let line_w_pt = adv_w.max((line_x_hi - line_x0).max(0.0));
+    let line_x1 = line_x0 + line_w_pt;
+    let line_w = line_w_pt * pt_scale;
+    let line_h = non_neg_finite(l.height) * pt_scale;
+    let rtl = custom_line_is_rtl(l);
 
     let clusters = &l.clusters;
-    let sorted = clusters.windows(2).all(|w| w[0].bytes.start <= w[1].bytes.start);
-    let order: Vec<usize> = if sorted {
+    let sorted_disjoint = clusters.iter().all(|c| !c.bytes.is_empty())
+        && clusters.windows(2).all(|w| w[0].bytes.end <= w[1].bytes.start);
+    let merged: Vec<(usize, usize, f32, f32)> = if sorted_disjoint {
         Vec::new()
     } else {
-        let mut ord: Vec<usize> = (0..clusters.len()).collect();
-        ord.sort_by_key(|&i| clusters[i].bytes.start);
-        ord
+        let mut spans: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(clusters.len());
+        for cl in clusters {
+            if cl.bytes.is_empty() {
+                continue;
+            }
+            let cs = finite_or_zero(cl.x.start);
+            let ce = finite_or_zero(cl.x.end);
+            spans.push((cl.bytes.start, cl.bytes.end, cs.min(ce), cs.max(ce)));
+        }
+        spans.sort_unstable_by_key(|&(start, end, _, _)| (start, end));
+        let mut write = 0usize;
+        for read in 0..spans.len() {
+            let (start, end, lo, hi) = spans[read];
+            if write > 0 && start < spans[write - 1].1 {
+                let prev = &mut spans[write - 1];
+                prev.1 = prev.1.max(end);
+                prev.2 = prev.2.min(lo);
+                prev.3 = prev.3.max(hi);
+            } else {
+                spans[write] = (start, end, lo, hi);
+                write += 1;
+            }
+        }
+        spans.truncate(write);
+        spans
     };
     let mut ci = 0usize;
+    let mut emitted_ci: Option<usize> = None;
     let mut push_at = |cursor_b: usize| {
-        let matched = if sorted {
+        let matched = if sorted_disjoint {
             while ci < clusters.len() && clusters[ci].bytes.end <= cursor_b {
                 ci += 1;
             }
-            clusters.get(ci).filter(|cl| cl.bytes.start <= cursor_b)
+            clusters.get(ci).filter(|cl| cl.bytes.start <= cursor_b).map(|cl| {
+                let cs = finite_or_zero(cl.x.start);
+                let ce = finite_or_zero(cl.x.end);
+                (cs.min(ce), cs.max(ce))
+            })
         } else {
-            while ci < order.len() && clusters[order[ci]].bytes.end <= cursor_b {
+            while ci < merged.len() && merged[ci].1 <= cursor_b {
                 ci += 1;
             }
-            order.get(ci).map(|&i| &clusters[i]).filter(|cl| cl.bytes.start <= cursor_b)
+            merged.get(ci).filter(|s| s.0 <= cursor_b).map(|s| (s.2, s.3))
         };
-        let (cx0, cw) = matched.map_or((0.0, 0.0), |cl| {
-            let cs = finite_or_zero(cl.x.start);
-            let ce = finite_or_zero(cl.x.end);
-            let (lo, hi) = (cs.min(ce), cs.max(ce));
+        let (cx0, cw) = matched.map_or((0.0, 0.0), |(lo, hi)| {
             let span_w = (hi - lo).max(0.0);
-            (
-                (lo - line_x0).max(0.0) * pt_scale,
-                if cl.bytes.start == cursor_b { span_w * pt_scale } else { 0.0 },
-            )
+            let pos = if rtl && for_text_run {
+                (line_x1 - hi).max(0.0) * pt_scale
+            } else {
+                (lo - line_x0).max(0.0) * pt_scale
+            };
+            let first_in_span = emitted_ci != Some(ci);
+            emitted_ci = Some(ci);
+            (pos, if first_in_span { span_w * pt_scale } else { 0.0 })
         });
         positions.push(cx0);
         widths.push(cw);
@@ -451,16 +553,14 @@ pub(super) fn build_custom_line(
             cursor_b += len;
         }
     }
-    let word_starts = if with_word_starts {
+    let word_starts = if for_text_run {
         rune_text::segmenter::word_starts_for_lengths(words, &lengths)
     } else {
         Vec::new()
     };
-    let line_w = non_neg_finite(l.full_advance).max(non_neg_finite(l.advance)) * pt_scale;
-    let line_h = non_neg_finite(l.height) * pt_scale;
     if br > 0 {
         lengths.push(br as u8);
-        positions.push(line_w);
+        positions.push(if rtl && !for_text_run { 0.0 } else { line_w });
         widths.push(0.0);
     }
     Some(Line {
@@ -477,7 +577,7 @@ pub(super) fn build_custom_line(
         positions,
         widths,
         word_starts,
-        rtl: false,
+        rtl,
         continues_line: false,
     })
 }

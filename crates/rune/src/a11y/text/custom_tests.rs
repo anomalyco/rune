@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use accesskit::{Node as AkNode, Role};
+use accesskit::{Node as AkNode, Role, TextDirection};
 
 use super::RUN_MAX_BYTES;
 use super::runs;
@@ -433,7 +433,7 @@ fn custom_lines_65536_char_line_uses_linear_cluster_scan() {
     assert_eq!(lines[0].widths[n - 1], cw);
     assert_eq!(lines[0].rect, [0.0, 0.0, n as f32 * cw, 20.0]);
 
-    // Unsorted (visual-order) clusters, multi-byte clusters, and gaps also map accurately.
+    // Unsorted (visual-order) RTL clusters, multi-byte clusters, and gaps also map accurately.
     let mixed = "abcd";
     let unsorted = CustomTextLayout::new(
         MeasuredText {
@@ -456,8 +456,291 @@ fn custom_lines_65536_char_line_uses_linear_cluster_scan() {
     );
     let ulines = runs::lines(TextFlow::Custom(&unsorted), mixed, &[], 1.0, [0.0, 0.0]);
     assert_eq!(ulines.len(), 1);
-    // byte 0 -> cluster 0..2 (x=20..40, start matches -> w=20), byte 1 -> same cluster (w=0),
-    // byte 2 -> gap (0, 0), byte 3 -> cluster 3..4 (x=0..10, w=10).
-    assert_eq!(ulines[0].positions, vec![20.0, 20.0, 0.0, 0.0]);
+    // Visual progression 0..2 at x=20..40 and 3..4 at x=0..10 is RTL, so TextRun positions are
+    // measured from the run's right edge (x1=40): 0..2 -> 40-40=0 (w=20), 3..4 -> 40-10=30 (w=10).
+    assert!(ulines[0].rtl);
+    assert_eq!(ulines[0].positions, vec![0.0, 0.0, 0.0, 30.0]);
     assert_eq!(ulines[0].widths, vec![20.0, 0.0, 0.0, 10.0]);
+
+    // Unsorted LTR clusters (out of byte order, still progressing left-to-right).
+    let unsorted_ltr = single_custom_line(
+        0..4,
+        LineEnd::EndOfText,
+        40.0,
+        vec![VisualCluster { bytes: 3..4, x: 30.0..40.0 }, VisualCluster { bytes: 0..2, x: 0.0..20.0 }],
+        Vec::new(),
+    );
+    let ltr = runs::lines(TextFlow::Custom(&unsorted_ltr), mixed, &[], 1.0, [0.0, 0.0]);
+    assert_eq!(ltr.len(), 1);
+    assert!(!ltr[0].rtl);
+    assert_eq!(ltr[0].positions, vec![0.0, 0.0, 0.0, 30.0]);
+    assert_eq!(ltr[0].widths, vec![20.0, 0.0, 0.0, 10.0]);
+}
+
+fn single_custom_line(
+    bytes: std::ops::Range<usize>,
+    end: LineEnd,
+    advance: f32,
+    clusters: Vec<VisualCluster>,
+    carets: Vec<CaretStop>,
+) -> CustomTextLayout {
+    CustomTextLayout::new(
+        MeasuredText {
+            lines: vec![MeasuredLine {
+                bytes,
+                end,
+                top: 0.0,
+                height: 20.0,
+                baseline: 16.0,
+                advance,
+                full_advance: advance,
+                clusters,
+                carets,
+            }],
+        },
+        1.0,
+    )
+}
+
+fn drawn_line_ids(tree: &accesskit::TreeUpdate) -> Vec<String> {
+    let (_, bx) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.class_name() == Some(LINES_BOX_CLASS))
+        .expect("lines box");
+    bx.children()
+        .iter()
+        .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+        .filter(|n| n.class_name() == Some(LINE_CLASS))
+        .filter_map(|n| n.author_id().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn custom_long_field_full_512_viewport_reserves_offscreen_caret_and_honors_soft_wrap_affinity() {
+    struct State {
+        edit: TextEdit,
+    }
+    fn view_tall(s: &State, _: &mut Cx<State>) -> El {
+        col().size(400.0, 1400.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("long512")
+                .label("Long512")
+                .size(200.0, 1400.0)
+                .on_edit(|st: &mut State| &mut st.edit),
+        )
+    }
+
+    let line_str = "0123456789\n";
+    let line_len = line_str.len();
+    let big = line_str.repeat(6_500);
+    assert!(big.len() > RUN_MAX_BYTES);
+    let caret_start = 6_000 * line_len;
+    let caret_end = caret_start + line_len;
+    let mut edit = TextEdit::new(big);
+    edit.focused = true;
+    edit.set_selection(caret_start + 3, caret_start + 3);
+
+    // 2pt line height in a 1400pt clip band yields 700 visible rows (> 512 budget).
+    let ts = text_system_with(GridMeasurer::new(8.0, 2.0));
+    let mut rt = Runtime::with_text(State { edit }, view_tall, (400.0, 1400.0), Env::new(true, 1.0), ts);
+    rt.frame(0.0);
+    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("long512")).unwrap();
+    assert!(rt.core().a11y_uses_long_field(i));
+
+    let ids = drawn_line_ids(&rt.accessibility_tree());
+    assert_eq!(ids.len(), 512, "viewport must stay within the 512-row budget");
+    assert_eq!(ids[0], "0:11");
+    let expected_caret = format!("{caret_start}:{caret_end}");
+    assert_eq!(
+        ids.last().map(String::as_str),
+        Some(expected_caret.as_str()),
+        "off-screen caret line must be published even when 512 visible rows fill the viewport",
+    );
+
+    // Soft-wrap caret affinity: shift line 0 (bytes 0..10, y=0..20) above clip_y=[0, 120] while
+    // line 1 (bytes 10..20, y=20..40) stays visible.
+    fn view_wrapped(s: &State, _: &mut Cx<State>) -> El {
+        col().size(400.0, 120.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("wrap_long")
+                .label("WrapLong")
+                .absolute(0.0, -25.0)
+                .size(100.0, 200.0)
+                .on_edit(|st: &mut State| &mut st.edit),
+        )
+    }
+
+    let mut wedit = TextEdit::new("a".repeat(RUN_MAX_BYTES + 100));
+    wedit.focused = true;
+    wedit.set_selection(10, 10);
+    wedit.affinity = parley::Affinity::Downstream;
+
+    let ts2 = text_system_with(GridMeasurer::new(10.0, 20.0));
+    let mut rt2 = Runtime::with_text(State { edit: wedit }, view_wrapped, (400.0, 120.0), Env::new(true, 1.0), ts2);
+    rt2.frame(0.0);
+    let downstream_ids = drawn_line_ids(&rt2.accessibility_tree());
+    assert!(downstream_ids.iter().any(|id| id == "10:20"), "line 1 visible: {downstream_ids:?}");
+    assert!(
+        !downstream_ids.iter().any(|id| id == "0:10"),
+        "downstream caret at byte 10 is already covered by visible line 1: {downstream_ids:?}",
+    );
+
+    rt2.update(|s, _| {
+        s.edit.set_selection(10, 10);
+        s.edit.affinity = parley::Affinity::Upstream;
+    });
+    rt2.frame(1.0 / 60.0);
+    let upstream_ids = drawn_line_ids(&rt2.accessibility_tree());
+    assert!(
+        upstream_ids.iter().any(|id| id == "0:10"),
+        "upstream caret at soft wrap must publish off-screen line 0: {upstream_ids:?}",
+    );
+    assert!(upstream_ids.iter().any(|id| id == "10:20"));
+}
+
+#[test]
+fn custom_lines_union_duplicate_and_overlapping_byte_clusters() {
+    // Exact duplicate byte spans (0..1 split across [4..10] and [0..6] -> union [0..10]) and
+    // partially overlapping byte spans (1..3 at [10..18] + 2..4 at [18..34] -> union 1..4 [10..34]).
+    let custom = single_custom_line(
+        0..4,
+        LineEnd::EndOfText,
+        34.0,
+        vec![
+            VisualCluster { bytes: 0..1, x: 4.0..10.0 },
+            VisualCluster { bytes: 0..1, x: 0.0..6.0 },
+            VisualCluster { bytes: 1..3, x: 10.0..18.0 },
+            VisualCluster { bytes: 2..4, x: 18.0..34.0 },
+        ],
+        Vec::new(),
+    );
+    let lines = runs::lines(TextFlow::Custom(&custom), "abcd", &[], 1.0, [0.0, 0.0]);
+    assert_eq!(lines.len(), 1);
+    assert!(!lines[0].rtl);
+    assert_eq!(lines[0].positions, vec![0.0, 10.0, 10.0, 10.0]);
+    assert_eq!(lines[0].widths, vec![10.0, 24.0, 0.0, 0.0]);
+
+    // Multi-byte UTF-8 character with split duplicate byte spans ('🦀' = 0..4, 'a' = 4..5).
+    let emoji = single_custom_line(
+        0..5,
+        LineEnd::EndOfText,
+        30.0,
+        vec![
+            VisualCluster { bytes: 0..4, x: 0.0..12.0 },
+            VisualCluster { bytes: 0..4, x: 12.0..20.0 },
+            VisualCluster { bytes: 4..5, x: 20.0..30.0 },
+        ],
+        Vec::new(),
+    );
+    let elines = runs::lines(TextFlow::Custom(&emoji), "🦀a", &[], 1.0, [0.0, 0.0]);
+    assert_eq!(elines.len(), 1);
+    assert!(!elines[0].rtl);
+    assert_eq!(elines[0].lengths, vec![4, 1]);
+    assert_eq!(elines[0].positions, vec![0.0, 20.0]);
+    assert_eq!(elines[0].widths, vec![20.0, 10.0]);
+}
+
+#[test]
+fn custom_lines_detect_rtl_direction_for_runs_and_long_fields() {
+    let content = "אבג\n";
+    let rtl_custom = single_custom_line(
+        0..6,
+        LineEnd::HardBreak,
+        30.0,
+        vec![
+            VisualCluster { bytes: 4..6, x: 10.0..20.0 },
+            VisualCluster { bytes: 2..4, x: 20.0..30.0 },
+            VisualCluster { bytes: 0..2, x: 30.0..40.0 },
+        ],
+        Vec::new(),
+    );
+
+    // Role::TextRun path: rtl = true, positions measured from right edge (x1 = 40) leftward.
+    let run_lines = runs::lines(TextFlow::Custom(&rtl_custom), content, &[], 1.0, [0.0, 0.0]);
+    assert_eq!(run_lines.len(), 1);
+    assert!(run_lines[0].rtl);
+    assert_eq!(run_lines[0].rect, [10.0, 0.0, 30.0, 20.0]);
+    assert_eq!(run_lines[0].lengths, vec![2, 2, 2, 1]);
+    assert_eq!(run_lines[0].positions, vec![0.0, 10.0, 20.0, 30.0]);
+    assert_eq!(run_lines[0].widths, vec![10.0, 10.0, 10.0, 0.0]);
+
+    // Long-field path: rtl = true, positions measured from left edge (x0 = 10) rightward, break at 0.
+    let lf = runs::build_custom_line(&rtl_custom, 0, content, 1.0, [0.0, 0.0], false)
+        .expect("long-field custom RTL line");
+    assert!(lf.rtl);
+    assert_eq!(lf.rect, [10.0, 0.0, 30.0, 20.0]);
+    assert_eq!(lf.positions, vec![20.0, 10.0, 0.0, 0.0]);
+    assert_eq!(lf.widths, vec![10.0, 10.0, 10.0, 0.0]);
+
+    // Single-cluster RTL inferred from caret progression or inverted cluster x span.
+    let single_caret = single_custom_line(
+        0..2,
+        LineEnd::EndOfText,
+        10.0,
+        vec![VisualCluster { bytes: 0..2, x: 0.0..10.0 }],
+        vec![
+            CaretStop { byte: 0, side: CaretSide::Downstream, x: 10.0 },
+            CaretStop { byte: 2, side: CaretSide::Downstream, x: 0.0 },
+        ],
+    );
+    assert!(runs::lines(TextFlow::Custom(&single_caret), "א", &[], 1.0, [0.0, 0.0])[0].rtl);
+
+    let single_inv = single_custom_line(
+        0..2,
+        LineEnd::EndOfText,
+        10.0,
+        vec![VisualCluster { bytes: 0..2, x: 10.0..0.0 }],
+        Vec::new(),
+    );
+    assert!(runs::lines(TextFlow::Custom(&single_inv), "א", &[], 1.0, [0.0, 0.0])[0].rtl);
+
+    // End-to-end AccessKit tree publishes TextDirection::RightToLeft on custom RTL TextRun.
+    struct RtlGridMeasurer;
+    impl TextMeasurer for RtlGridMeasurer {
+        fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            let chars: Vec<(usize, usize)> =
+                req.display.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+            let total_w = chars.len() as f32 * 10.0;
+            let clusters = chars
+                .iter()
+                .enumerate()
+                .map(|(k, &(s, e))| {
+                    let right = total_w - k as f32 * 10.0;
+                    VisualCluster { bytes: s..e, x: (right - 10.0)..right }
+                })
+                .collect();
+            Some(MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..req.display.len(),
+                    end: LineEnd::EndOfText,
+                    top: 0.0,
+                    height: 20.0,
+                    baseline: 16.0,
+                    advance: total_w,
+                    full_advance: total_w,
+                    clusters,
+                    carets: Vec::new(),
+                }],
+            })
+        }
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 80.0).child(
+            text("אבג").key("rtl_custom").selectable(true).font(TextStyle::new(14.0, 400.0)),
+        )
+    }
+
+    let ts = text_system_with(Rc::new(RtlGridMeasurer));
+    let mut rt = Runtime::with_text((), view, (300.0, 80.0), Env::new(true, 1.0), ts);
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let (_, rtl_runs) = text_runs_for(&tree, "rtl_custom");
+    assert_eq!(rtl_runs.len(), 1);
+    let run = rtl_runs[0].1;
+    assert_eq!(run.text_direction(), Some(TextDirection::RightToLeft));
+    assert_eq!(run.character_lengths(), &[2, 2, 2]);
+    assert_eq!(run.character_positions(), Some(&[0.0, 10.0, 20.0][..]));
+    assert_eq!(run.character_widths(), Some(&[10.0, 10.0, 10.0][..]));
 }

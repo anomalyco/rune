@@ -281,7 +281,7 @@ fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> 
             }
         }
     }
-    if input.edit.focused && out.len() < MAX_DRAWN_LINES {
+    if input.edit.focused {
         let caret = if input.edit.preedit().is_some() {
             caret_index(&input.edit, content)
         } else {
@@ -289,19 +289,13 @@ fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> 
         }
         .min(content.len());
         let upstream = input.edit.anchor == input.edit.focus && input.edit.affinity == parley::Affinity::Upstream;
-        let covered = out.iter().any(|l| {
-            (l.range.start <= caret && caret < l.range.end)
-                || (l.range.start == caret && l.range.end == caret)
-                || (caret == l.range.end && caret == content.len() && !content.ends_with('\n'))
-        });
+        let covered = out.iter().any(|l| line_covers_caret(l, caret, upstream, content));
         if !covered {
             if let crate::text::TextFlow::Custom(custom) = layout {
                 if let Some(li) = custom_caret_line_index(&custom.measured.lines, caret, upstream)
                     && let Some(cl) = runs::build_custom_line(custom, li, content, px, origin, false)
-                    && !out.iter().any(|l| l.range == cl.range)
                 {
-                    let pos = out.partition_point(|l| l.range.start < cl.range.start);
-                    out.insert(pos, cl);
+                    insert_caret_line(&mut out, cl);
                 }
             } else {
                 let cp = layout.piece_at(caret);
@@ -312,8 +306,7 @@ fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> 
                         let mut single = Vec::new();
                         push_piece_lines_in(layout, cp, content, px, origin, None, 1, &mut single);
                         if let Some(cl) = single.pop() {
-                            let pos = out.partition_point(|l| l.range.start < cl.range.start);
-                            out.insert(pos, cl);
+                            insert_caret_line(&mut out, cl);
                         }
                     } else if total > 0 {
                         let (mut lo, mut hi) = (0usize, total - 1);
@@ -346,8 +339,7 @@ fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> 
                                 cl.positions.push(if cl.rtl { 0.0 } else { cl.rect[2] });
                                 cl.widths.push(0.0);
                             }
-                            let pos = out.partition_point(|l| l.range.start < cl.range.start);
-                            out.insert(pos, cl);
+                            insert_caret_line(&mut out, cl);
                         }
                     }
                 }
@@ -355,6 +347,44 @@ fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> 
         }
     }
     out
+}
+
+fn line_ends_hard_break(content: &str, range: &std::ops::Range<usize>) -> bool {
+    range.end > range.start && matches!(content.as_bytes().get(range.end - 1), Some(b'\n' | b'\r'))
+}
+
+fn line_covers_caret(l: &Line, caret: usize, upstream: bool, content: &str) -> bool {
+    if l.range.start < caret && caret < l.range.end {
+        return true;
+    }
+    if caret == l.range.end
+        && l.range.start < l.range.end
+        && !line_ends_hard_break(content, &l.range)
+        && (upstream || caret == content.len())
+    {
+        return true;
+    }
+    if caret == l.range.start && l.range.start <= l.range.end {
+        // At a soft-wrap boundary, an upstream caret belongs to the preceding visual line rather
+        // than the line starting at `caret` (unless `caret` is at start-of-text or after a hard break).
+        return !upstream
+            || caret == 0
+            || matches!(content.as_bytes().get(caret - 1), Some(b'\n' | b'\r'));
+    }
+    false
+}
+
+/// Inserts the focused caret line in byte order, replacing the last visible row when the viewport
+/// already filled the `MAX_DRAWN_LINES` budget so an off-screen caret is always published.
+fn insert_caret_line(out: &mut Vec<Line>, cl: Line) {
+    if out.iter().any(|l| l.range == cl.range) {
+        return;
+    }
+    if out.len() >= MAX_DRAWN_LINES {
+        out.truncate(MAX_DRAWN_LINES.saturating_sub(1));
+    }
+    let pos = out.partition_point(|l| l.range.start < cl.range.start);
+    out.insert(pos, cl);
 }
 
 fn custom_caret_line_index(
