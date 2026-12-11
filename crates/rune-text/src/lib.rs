@@ -619,6 +619,9 @@ pub struct TextSystem {
     glide: [f32; 2],
     /// How the glyphs placed next draw ([`Self::begin_text`], [`Self::set_emit`]).
     emit: outline::Emit,
+    /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
+    /// `Emit::Outline` (`true` by default; `false` on low-fill-rate GPUs).
+    outline_gliding: bool,
     /// Optional outline stroke or drop-shadow mask mode for subsequent glyph placements.
     glyph_effect: Option<GlyphEffect>,
     /// Each painted text's raster path (`outline::RasterPath`), by node.

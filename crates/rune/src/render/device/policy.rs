@@ -510,6 +510,12 @@ impl super::Gpu {
         self.whole_frames_reason().is_some()
     }
 
+    /// Whether fixed-scale text glides may emit per-pixel Windfoil outlines on this adapter.
+    #[inline]
+    pub(crate) fn outline_gliding(&self) -> bool {
+        self.outline_gliding
+    }
+
     /// Cached DX12 `wgpu::Instance` configured with `Dx12SwapchainKind::DxgiFromHwnd`, used on
     /// Windows when automatic `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
     ///

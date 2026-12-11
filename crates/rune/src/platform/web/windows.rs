@@ -265,6 +265,7 @@ impl WebWindows {
                         }));
                         renderer.set_srgb_blend(srgb_blend);
                         renderer.attach_text(&mut rt.text.atlas);
+                        rt.set_outline_gliding(side.gpu.outline_gliding());
                         rt.invalidate_text_atlas();
                         rt.set_renderer_kind(crate::RendererKind::Gpu);
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
@@ -286,6 +287,7 @@ impl WebWindows {
             let Some(slot_gpu) = gpu_slots[idx].as_mut() else { return };
             if rt.renderer_kind() != crate::RendererKind::Gpu {
                 slot_gpu.renderer.attach_text(&mut rt.text.atlas);
+                rt.set_outline_gliding(side.gpu.outline_gliding());
                 rt.invalidate_text_atlas();
                 rt.set_renderer_kind(crate::RendererKind::Gpu);
             }

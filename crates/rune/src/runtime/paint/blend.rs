@@ -143,6 +143,21 @@ impl RuntimeCore {
         self.text.font_smoothing()
     }
 
+    /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
+    /// per-pixel outlines (`Emit::Outline`). Defaults to `true`; low-fill-rate GPU hosts set this
+    /// to `false` so fixed-scale glides stay on cached atlas quads (`Emit::Atlas` / `TextQuads`)
+    /// while actual scale animations still use outlines.
+    pub fn set_outline_gliding(&mut self, enabled: bool) {
+        if self.text.set_outline_gliding(enabled) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Whether fixed-scale translation/scroll glides may use per-pixel Windfoil outlines.
+    pub fn outline_gliding(&self) -> bool {
+        self.text.outline_gliding()
+    }
+
     /// Overrides the horizontal LCD subpixel order used by subpixel text smoothing modes
     /// (`FontSmoothing::WindfoilRgb`, `FontSmoothing::ClearType`).
     pub fn set_subpixel_order(&mut self, order: crate::text::SubpixelOrder) {

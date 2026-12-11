@@ -1,8 +1,9 @@
 use super::{
-    INTEL_VENDOR_ID, MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, dx12_handover_swapchain_kind,
-    forces_whole_frames, is_dx12_warp, is_intel_haswell_device_id, is_legacy_intel_dx12,
-    is_legacy_intel_dx12_driver, parse_dx12_driver_version, warp_handover_prefers_hwnd,
-    whole_frames_reason,
+    INTEL_VENDOR_ID, MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, OUTLINE_GLIDE_ENV,
+    dx12_handover_swapchain_kind, forces_whole_frames, is_dx12_warp, is_intel_haswell_device_id,
+    is_legacy_intel_dx12, is_legacy_intel_dx12_driver, is_low_fill_rate_intel_igpu,
+    outline_gliding_for_adapter_with, parse_dx12_driver_version, parse_outline_glide_override,
+    warp_handover_prefers_hwnd, whole_frames_reason,
 };
 
 fn adapter(
@@ -217,5 +218,113 @@ fn warp_handover_prefers_hwnd_unless_visual_is_explicitly_requested() {
         assert_eq!(dx12_handover_swapchain_kind(&hw, None), Dx12SwapchainKind::DxgiFromVisual, "hardware/non-DX12 {} keeps DComp", hw.name);
         assert_eq!(dx12_handover_swapchain_kind(&hw, Some(Dx12SwapchainKind::DxgiFromHwnd)), Dx12SwapchainKind::DxgiFromHwnd);
         assert_eq!(dx12_handover_swapchain_kind(&hw, Some(Dx12SwapchainKind::DxgiFromVisual)), Dx12SwapchainKind::DxgiFromVisual);
+    }
+}
+
+#[test]
+fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_preserving_fast_gpus() {
+    use wgpu::{Backend, DeviceType};
+
+    let low_fill_rate = [
+        // Win10 Intel HD 630 (Kaby Lake Gen9.5) — with PCI ID and with unspecified device 0.
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x5912, "Intel(R) HD Graphics 630", "30.0.101.1660"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) HD Graphics 630", ""),
+        // Intel UHD 620 / 630 (Coffee Lake / Whiskey Lake / Comet Lake) — by PCI ID and by name.
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x3EA0, "Intel(R) UHD Graphics 620", "30.0.101.1660"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x3E92, "Intel(R) UHD Graphics 630", "31.0.101.2111"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9BC5, "Intel(R) UHD Graphics 630", "31.0.101.2111"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics 630", ""),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics P630", ""),
+        // Legacy Haswell / Broadwell / Skylake / Ice Lake non-Xe iGPUs.
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x0412, "Intel(R) HD Graphics 4600", "20.19.15.5126"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "27.20.100.9664"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x8A52, "Intel(R) Iris(R) Plus Graphics", "31.0.101.2111"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) Iris(R) Pro Graphics 580", ""),
+        // Gen9.5 PCI ID with generic adapter name.
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x591B, "Intel Graphics", "Mesa 24.0.0"),
+        // Software/CPU rasterizers (including DeviceType::Other on wasm/WebGL/ANGLE).
+        adapter(Backend::Dx12, DeviceType::Cpu, 0x1414, 0x008C, "Microsoft Basic Render Driver", "10.0.19041.3636"),
+        adapter(Backend::Vulkan, DeviceType::Cpu, 0x10005, 0x0000, "llvmpipe (LLVM 17.0.6, 256 bits)", "24.0.0"),
+        adapter(Backend::Gl, DeviceType::Other, 0, 0, "Google SwiftShader", ""),
+        adapter(Backend::Gl, DeviceType::Other, 0, 0, "llvmpipe (LLVM 17.0.6, 256 bits)", ""),
+        adapter(Backend::Vulkan, DeviceType::Other, 0, 0, "lavapipe", ""),
+        adapter(Backend::Gl, DeviceType::Other, 0, 0, "softpipe", ""),
+        adapter(Backend::Gl, DeviceType::Other, 0, 0, "ANGLE (Microsoft, Microsoft Basic Render, D3D11)", ""),
+        adapter(Backend::Gl, DeviceType::Other, 0, 0, "ANGLE (Microsoft, Direct3D11 WARP, D3D11)", ""),
+        adapter(Backend::Gl, DeviceType::Other, 0, 0, "Apple Software Renderer", ""),
+    ];
+    for info in &low_fill_rate {
+        assert!(
+            !outline_gliding_for_adapter_with(info, None),
+            "expected outline_gliding=false for {} ({:?}, 0x{:04X}:0x{:04X})",
+            info.name, info.device_type, info.vendor, info.device
+        );
+        assert!(
+            outline_gliding_for_adapter_with(info, Some(true)),
+            "RUNE_OUTLINE_GLIDE=1 must force outline_gliding=true on {}",
+            info.name
+        );
+        assert!(
+            !outline_gliding_for_adapter_with(info, Some(false)),
+            "RUNE_OUTLINE_GLIDE=0 must keep outline_gliding=false on {}",
+            info.name
+        );
+    }
+
+    let fast_gpus = [
+        // Apple Silicon (Metal).
+        adapter(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, 0x0000, "Apple M1 Max", ""),
+        adapter(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, 0x0000, "Apple M4", ""),
+        // Discrete NVIDIA and AMD GPUs.
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", "32.0.15.6636"),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX", "32.0.11037.4004"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, 0x1002, 0x13C0, "AMD Radeon(TM) Graphics", "31.0.24002.92"),
+        // Modern Intel Gen12+ UHD 7xx (Rocket/Alder/Raptor Lake Xe-LP), Arc, and Iris Xe.
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4680, "Intel(R) UHD Graphics 770", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics 770", ""),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4C8A, "Intel(R) UHD Graphics 750", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4682, "Intel(R) UHD Graphics 730", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4693, "Intel(R) UHD Graphics 710", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, INTEL_VENDOR_ID, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x7D55, "Intel(R) Arc(TM) Graphics", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x46A6, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+    ];
+    for info in &fast_gpus {
+        assert!(
+            !is_low_fill_rate_intel_igpu(info),
+            "fast GPU {} must not classify as legacy Intel iGPU",
+            info.name
+        );
+        assert!(
+            outline_gliding_for_adapter_with(info, None),
+            "expected outline_gliding=true for {} ({:?}, 0x{:04X}:0x{:04X})",
+            info.name, info.device_type, info.vendor, info.device
+        );
+        assert!(
+            !outline_gliding_for_adapter_with(info, Some(false)),
+            "RUNE_OUTLINE_GLIDE=0 must override fast GPU {} to false",
+            info.name
+        );
+        assert!(
+            outline_gliding_for_adapter_with(info, Some(true)),
+            "RUNE_OUTLINE_GLIDE=1 must keep fast GPU {} true",
+            info.name
+        );
+    }
+}
+
+#[test]
+fn parse_outline_glide_override_handles_explicit_values_and_ignores_unknown() {
+    assert_eq!(OUTLINE_GLIDE_ENV, "RUNE_OUTLINE_GLIDE");
+    for truthy in ["1", "true", "TRUE", "on", "ON", "yes", "  1  "] {
+        assert_eq!(parse_outline_glide_override(Some(truthy)), Some(true), "expected Some(true) for {truthy:?}");
+    }
+    for falsy in ["0", "false", "FALSE", "off", "OFF", "no", "  0  "] {
+        assert_eq!(parse_outline_glide_override(Some(falsy)), Some(false), "expected Some(false) for {falsy:?}");
+    }
+    for ignored in [None, Some(""), Some("   "), Some("auto"), Some("2")] {
+        assert_eq!(parse_outline_glide_override(ignored), None, "expected None for {ignored:?}");
     }
 }

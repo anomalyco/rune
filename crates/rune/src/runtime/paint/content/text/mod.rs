@@ -90,17 +90,19 @@ impl RuntimeCore {
         let (glide, off) = if can_subpx_glide {
             let ox = r[0] - r[0].round();
             let oy = r[1] - r[1].round();
-            if !has_grad && self.text.draws_outlines() {
-                ([ox, oy], [ox, oy])
+            let eps = if !has_grad && self.text.draws_outline_glides() {
+                1.0 / 256.0
             } else {
-                let eps = 1.0 / 64.0;
-                ([if ox.abs() < eps { 0.0 } else { ox }, if oy.abs() < eps { 0.0 } else { oy }], [ox, oy])
-            }
+                1.0 / 64.0
+            };
+            ([if ox.abs() < eps { 0.0 } else { ox }, if oy.abs() < eps { 0.0 } else { oy }], [ox, oy])
         } else {
             ([0.0; 2], [0.0; 2])
         };
+        let subpx_glide = glide[0] != 0.0 || glide[1] != 0.0;
         let moving_outline = cover.is_none()
-            && (scale_motion != ScaleMotion::Still || gliding || rigid_gliding);
+            && (scale_motion != ScaleMotion::Still
+                || (self.text.outline_gliding() && subpx_glide));
         let place_masks = if has_grad {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false
@@ -364,5 +366,7 @@ fn slice_piece_color_spans<'a>(
     scratch.as_slice()
 }
 
+#[cfg(test)]
+mod outline_glide_tests;
 #[cfg(test)]
 mod reveal_tests;

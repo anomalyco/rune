@@ -66,6 +66,10 @@ impl Renderer {
         self.gpu_host.as_ref().map(|host| &host.adapter)
     }
 
+    pub(crate) fn outline_gliding(&self) -> Option<bool> {
+        self.gpu_host.as_ref().map(|host| host.outline_gliding)
+    }
+
     pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
         let host = self.gpu_host.as_ref()?;
         Some(crate::compose::GpuHandle::new(

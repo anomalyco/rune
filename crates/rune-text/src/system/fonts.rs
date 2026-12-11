@@ -312,6 +312,7 @@ impl TextSystem {
             glyph_cache: Default::default(),
             glide: [0.0; 2],
             emit: outline::Emit::Atlas,
+            outline_gliding: true,
             glyph_effect: None,
             paths: Default::default(),
             masks: Default::default(),

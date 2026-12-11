@@ -44,6 +44,8 @@ pub struct Gpu {
     /// Static reason when this adapter forces whole frames (no partial damage / `Present1` rects).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) whole_frames_reason: Option<&'static str>,
+    /// Whether fixed-scale text glides may evaluate per-pixel Windfoil outlines on this adapter.
+    pub(super) outline_gliding: bool,
     /// Shared device-lost and uncaptured-error callback state (`gpu_loss`).
     pub(super) callbacks: super::gpu_loss::GpuCallbacks,
     /// D3D12 removes a device before wgpu hears of it (`Gpu::is_lost`).
