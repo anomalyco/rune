@@ -1,7 +1,9 @@
 package dev.rune
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.LocaleManager
+import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
 import android.content.Context
@@ -9,6 +11,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.net.Uri
@@ -17,6 +20,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.InputType
 import android.util.SparseArray
 import android.view.Choreographer
@@ -115,6 +119,8 @@ open class RuneView @JvmOverloads constructor(
     private var destroyed = false
     private var componentCallbacks: ComponentCallbacks2? = null
     private var crossWindowBlurListener: Consumer<Boolean>? = null
+    private var accessibilitySettingsObserver: ContentObserver? = null
+    private var contrastChangeListener: Any? = null
     private val tmpRect = Rect()
     private val tmpLocation = IntArray(2)
 
@@ -222,6 +228,7 @@ open class RuneView @JvmOverloads constructor(
         setOnApplyWindowInsetsListener { _, insets ->
             dispatchInsets(insets)
         }
+        syncSystemAccessibility()
         val initialLocales = localeTags()
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
             cancelParkedHostWatchdog(retainedHostToken)
@@ -234,6 +241,7 @@ open class RuneView @JvmOverloads constructor(
         syncTouchControls()
         syncLongPressTimeout()
         syncSystemAppearance()
+        syncSystemAccessibility()
         syncTextScale()
         syncDarkMode()
     }
@@ -245,8 +253,10 @@ open class RuneView @JvmOverloads constructor(
             applyExcludeFromCapture()
         }
         registerCrossWindowBlurListener()
+        registerAccessibilityObservers()
         registerComponentCallbacks()
         syncSystemAppearance()
+        syncSystemAccessibility()
         syncTextScale()
         syncDarkMode()
         syncLocales()
@@ -255,6 +265,7 @@ open class RuneView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         unregisterComponentCallbacks()
+        unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
@@ -266,6 +277,7 @@ open class RuneView @JvmOverloads constructor(
         if (detached) return
         syncTouchControls(newConfig)
         syncSystemAppearance()
+        syncSystemAccessibility()
         syncTextScale(newConfig)
         syncLocales(newConfig)
     }
@@ -823,6 +835,137 @@ open class RuneView @JvmOverloads constructor(
             wm.removeCrossWindowBlurEnabledListener(listener)
         } catch (_: Throwable) {
             // Ignore teardown races.
+        }
+    }
+
+    private fun readAnimatorDurationScale(): Float? {
+        val resolver = context.contentResolver ?: return null
+        return try {
+            Settings.Global.getFloat(
+                resolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1.0f,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readAnimatorsEnabled(): Boolean? {
+        if (Build.VERSION.SDK_INT < 33) return null
+        return try {
+            ValueAnimator.areAnimatorsEnabled()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readHighTextContrastEnabled(): Boolean {
+        val resolver = context.contentResolver ?: return false
+        return try {
+            Settings.Secure.getInt(
+                resolver,
+                SETTING_HIGH_TEXT_CONTRAST_ENABLED,
+                0,
+            ) != 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun readUiModeContrast(): Float? {
+        if (Build.VERSION.SDK_INT < 34) return null
+        val um = context.getSystemService(UiModeManager::class.java) ?: return null
+        return try {
+            um.contrast
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun syncSystemAccessibility(uiContrastOverride: Float? = null) {
+        if (detached) return
+        val animatorScale = readAnimatorDurationScale()
+        val animatorsEnabled = readAnimatorsEnabled()
+        val highTextContrast = readHighTextContrastEnabled()
+        val uiContrast = uiContrastOverride ?: readUiModeContrast()
+        nativeSystemAccessibility(
+            animatorScale != null,
+            animatorScale ?: 1.0f,
+            animatorsEnabled != null,
+            animatorsEnabled ?: true,
+            highTextContrast,
+            uiContrast != null,
+            uiContrast ?: 0.0f,
+        )
+    }
+
+    private fun registerAccessibilityObservers() {
+        if (detached || destroyed) return
+        if (accessibilitySettingsObserver == null) {
+            val resolver = context.contentResolver
+            if (resolver != null) {
+                val observer = object : ContentObserver(mainHandler) {
+                    override fun onChange(selfChange: Boolean) {
+                        syncSystemAccessibility()
+                    }
+                }
+                var registered = false
+                for (uri in listOfNotNull(
+                    Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
+                    Settings.Secure.getUriFor(SETTING_HIGH_TEXT_CONTRAST_ENABLED),
+                )) {
+                    try {
+                        resolver.registerContentObserver(uri, false, observer)
+                        registered = true
+                    } catch (_: Throwable) {
+                        // Ignore restricted environments that refuse settings observers.
+                    }
+                }
+                if (registered) {
+                    accessibilitySettingsObserver = observer
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 34 && contrastChangeListener == null) {
+            val um = context.getSystemService(UiModeManager::class.java)
+            if (um != null) {
+                val listener = UiModeManager.ContrastChangeListener { contrast ->
+                    syncSystemAccessibility(uiContrastOverride = contrast)
+                }
+                try {
+                    um.addContrastChangeListener(context.mainExecutor, listener)
+                    contrastChangeListener = listener
+                } catch (_: Throwable) {
+                    // Ignore UiModeManager environments that refuse contrast listeners.
+                }
+            }
+        }
+    }
+
+    private fun unregisterAccessibilityObservers() {
+        val observer = accessibilitySettingsObserver
+        accessibilitySettingsObserver = null
+        if (observer != null) {
+            try {
+                context.contentResolver?.unregisterContentObserver(observer)
+            } catch (_: Throwable) {
+                // Ignore teardown races.
+            }
+        }
+        val contrastListener = contrastChangeListener
+        contrastChangeListener = null
+        if (contrastListener != null && Build.VERSION.SDK_INT >= 34) {
+            val um = context.getSystemService(UiModeManager::class.java)
+            if (um != null) {
+                (contrastListener as? UiModeManager.ContrastChangeListener)?.let { listener ->
+                    try {
+                        um.removeContrastChangeListener(listener)
+                    } catch (_: Throwable) {
+                        // Ignore teardown races.
+                    }
+                }
+            }
         }
     }
 
@@ -1623,8 +1766,10 @@ open class RuneView @JvmOverloads constructor(
     fun onResume() {
         if (detached) return
         voteHighRefreshRate(holder.surface)
+        registerAccessibilityObservers()
         syncLongPressTimeout()
         syncSystemAppearance()
+        syncSystemAccessibility()
         syncTextScale()
         syncLocales()
         nativeResume()
@@ -1675,6 +1820,7 @@ open class RuneView @JvmOverloads constructor(
         if (detached) return
         nativeDarkMode(dark)
         syncSystemAppearance()
+        syncSystemAccessibility()
     }
 
     /**
@@ -1742,6 +1888,7 @@ open class RuneView @JvmOverloads constructor(
         onUserPresence = null
         holder.removeCallback(this)
         setOnApplyWindowInsetsListener(null)
+        unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
@@ -1812,6 +1959,15 @@ open class RuneView @JvmOverloads constructor(
         selectionArgb: Int,
         hasBlurState: Boolean,
         blurEnabled: Boolean,
+    )
+    private external fun nativeSystemAccessibility(
+        hasAnimatorScale: Boolean,
+        animatorScale: Float,
+        hasAnimatorsEnabled: Boolean,
+        animatorsEnabled: Boolean,
+        highTextContrast: Boolean,
+        hasUiContrast: Boolean,
+        uiContrast: Float,
     )
     private external fun nativeTextScale(fontScale: Float)
     private external fun nativeSetLocales(languageTags: String)
@@ -2000,6 +2156,7 @@ open class RuneView @JvmOverloads constructor(
 
         @JvmStatic
         private external fun nativeDestroyParked(token: Long): Boolean
+        private const val SETTING_HIGH_TEXT_CONTRAST_ENABLED = "high_text_contrast_enabled"
         /** `ComponentCallbacks2.TRIM_MEMORY_COMPLETE`, kept literal for API 34+ warning cleanliness. */
         private const val TRIM_MEMORY_COMPLETE_LEVEL: Int = 80
         /** API 33+ MotionEvent.FLAG_CANCELED, safe to mask on API 26+. */

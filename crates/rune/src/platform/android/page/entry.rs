@@ -38,6 +38,8 @@ pub(crate) struct StackEnv {
     pub(crate) touch_long_press: Option<f64>,
     pub(crate) accent: crate::SystemAccent,
     pub(crate) reduced_transparency: bool,
+    pub(crate) reduced_motion: bool,
+    pub(crate) increased_contrast: bool,
     pub(crate) text_scale: f32,
     pub(crate) languages: Option<Rc<[String]>>,
 }
@@ -55,6 +57,8 @@ impl Default for StackEnv {
             touch_long_press: None,
             accent: crate::SystemAccent::DEFAULT,
             reduced_transparency: false,
+            reduced_motion: false,
+            increased_contrast: false,
             text_scale: crate::platform::text_scale::DEFAULT,
             languages: None,
         }

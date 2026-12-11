@@ -164,6 +164,16 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    pub(crate) fn set_reduced_motion(&mut self, reduced: bool) {
+        self.env.reduced_motion = reduced;
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_increased_contrast(&mut self, increased: bool) {
+        self.env.increased_contrast = increased;
+        self.sync_top_env();
+    }
+
     pub(crate) fn set_text_scale(&mut self, scale: f32) {
         self.env.text_scale = super::machine::sanitize_text_scale(scale);
         self.sync_top_env();

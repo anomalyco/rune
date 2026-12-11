@@ -59,6 +59,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
+            jni_method(c"nativeSystemAccessibility", c"(ZFZZZZF)V", native_system_accessibility as *const () as *mut c_void),
             jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeSetLocales", c"(Ljava/lang/String;)V", native_set_locales as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
@@ -184,11 +185,17 @@ unsafe extern "system" fn native_init(
         // SAFETY: `env` and `language_tags` (possibly null) are valid JNI handles from `RuneView`.
         let raw_locales = unsafe { bridge::from_jstring(env, language_tags) }.unwrap_or_default();
         let langs = crate::platform::languages::set_android_languages_from_tags(&raw_locales);
+        let reduced_motion = crate::platform::preferences::reduced_motion();
+        let increased_contrast = crate::platform::preferences::increased_contrast_with(false);
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
             let mut host = Host::new(bridge);
             host.state.languages = Some(langs.clone());
             host.stack.set_languages(langs);
+            host.state.reduced_motion = reduced_motion;
+            host.state.increased_contrast = increased_contrast;
+            host.stack.set_reduced_motion(reduced_motion);
+            host.stack.set_increased_contrast(increased_contrast);
             PENDING_SPECS.with(|pending| {
                 let specs = pending.borrow_mut().take();
                 if let Some(specs) = specs {
@@ -365,6 +372,36 @@ unsafe extern "system" fn native_system_appearance(
         let effective_reduced = crate::platform::preferences::reduced_transparency();
         let _ = dispatch(env, this, Event::AccentChanged(accent), ptr::null_mut());
         let _ = dispatch(env, this, Event::ReducedTransparencyChanged(effective_reduced), ptr::null_mut());
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn native_system_accessibility(
+    env: *mut JNIEnv,
+    this: jobject,
+    has_animator_scale: jboolean,
+    animator_scale: jfloat,
+    has_animators_enabled: jboolean,
+    animators_enabled: jboolean,
+    high_text_contrast: jboolean,
+    has_ui_contrast: jboolean,
+    ui_contrast: jfloat,
+) {
+    jni_guard((), || {
+        let scale = (has_animator_scale != JNI_FALSE).then_some(animator_scale);
+        let animators = (has_animators_enabled != JNI_FALSE).then_some(animators_enabled != JNI_FALSE);
+        let contrast = (has_ui_contrast != JNI_FALSE).then_some(ui_contrast);
+        let reduced_motion = crate::platform::preferences::android_animator_scale_is_reduced(scale, animators);
+        let increased_contrast = crate::platform::preferences::android_contrast_is_increased(
+            high_text_contrast != JNI_FALSE,
+            contrast,
+        );
+        crate::platform::preferences::set_android_reduced_motion(reduced_motion);
+        crate::platform::preferences::set_android_increased_contrast(increased_contrast);
+        let effective_motion = crate::platform::preferences::reduced_motion();
+        let effective_contrast = crate::platform::preferences::increased_contrast_with(false);
+        dispatch(env, this, Event::ReducedMotionChanged(effective_motion), ptr::null_mut());
+        dispatch(env, this, Event::IncreasedContrastChanged(effective_contrast), ptr::null_mut());
     })
 }
 

@@ -4,6 +4,8 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(any(test, target_os = "android"))]
+mod android;
 #[cfg(any(test, target_os = "linux"))]
 mod linux_fallback;
 mod transparency;
@@ -31,6 +33,15 @@ pub(crate) use transparency::reduced_transparency_preset;
 pub(crate) use windows_dark::{follow as follow_windows_dark, on_setting_change as on_windows_setting_change};
 #[cfg(test)]
 pub(crate) use windows_dark::{WindowsSystemDarkCache, apps_use_light_theme_is_dark};
+#[cfg(any(test, target_os = "android"))]
+pub(crate) use android::{
+    android_animator_scale_is_reduced, android_contrast_is_increased,
+    set_android_increased_contrast, set_android_reduced_motion,
+};
+#[cfg(test)]
+pub(crate) use android::{
+    ANDROID_CONTRAST_THRESHOLD, read_android_increased_contrast, read_android_reduced_motion,
+};
 #[cfg(any(test, target_os = "android"))]
 pub(crate) use transparency::android_cross_window_blur_is_reduced;
 #[cfg(target_os = "android")]
@@ -161,7 +172,12 @@ pub(crate) fn reduced_motion() -> bool {
     unsafe { UIAccessibilityIsReduceMotionEnabled().as_bool() }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(target_os = "android")]
+pub(crate) fn reduced_motion() -> bool {
+    android::read_android_reduced_motion()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
 pub(crate) fn reduced_motion() -> bool { false }
 
 /// `RUNE_INCREASE_CONTRAST=1`: [`increased_contrast_with`] on, for captures and checks.
@@ -178,15 +194,19 @@ pub(crate) fn increased_contrast_preset() -> bool {
 }
 
 /// Whether the system asks apps for more contrast: macOS/iOS Increase Contrast (Accessibility >
-/// Display), a Windows contrast theme, or Linux's XDG desktop portal `org.freedesktop.appearance`
+/// Display), a Windows contrast theme, Linux's XDG desktop portal `org.freedesktop.appearance`
 /// `contrast` setting (falling back to GNOME's `high-contrast` GSettings key when the portal
-/// does not answer). `RUNE_INCREASE_CONTRAST=1` reports it on, for captures and checks, without
-/// turning it on for the whole machine. Read as [`reduced_motion`] is, on macOS/iOS again when
-/// display options change (`a11y/macos.rs`, `ios/view/lifecycle.rs`), and on Linux portal redraws.
+/// does not answer), or Android's `high_text_contrast_enabled` / API 34+ `UiModeManager.getContrast()`.
+/// `RUNE_INCREASE_CONTRAST=1` reports it on, for captures and checks, without turning it on for
+/// the whole machine. Read as [`reduced_motion`] is, on macOS/iOS again when display options
+/// change (`a11y/macos.rs`, `ios/view/lifecycle.rs`), on Android when settings or configuration
+/// change (`RuneView.kt`), and on Linux portal redraws.
 ///
 /// Reuses an already-sampled `contrast().is_some()` on Windows so callers that read both avoid
 /// querying `SPI_GETHIGHCONTRAST` twice and always see a consistent pair.
-pub(crate) fn increased_contrast_with(has_contrast: bool) -> bool {
+pub(crate) fn increased_contrast_with(
+    #[cfg_attr(target_os = "android", allow(unused_variables))] has_contrast: bool,
+) -> bool {
     #[cfg(test)]
     if let Some(v) = test_overrides::increased_contrast() { return v; }
     if increased_contrast_preset() { return true; }
@@ -218,7 +238,11 @@ pub(crate) fn increased_contrast_with(has_contrast: bool) -> bool {
         // SAFETY: `UIAccessibilityDarkerSystemColorsEnabled` is a standard UIKit C function taking no arguments.
         unsafe { UIAccessibilityDarkerSystemColorsEnabled().as_bool() }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    {
+        android::read_android_increased_contrast()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
     {
         let _ = has_contrast;
         false
