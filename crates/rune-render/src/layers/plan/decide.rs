@@ -321,7 +321,7 @@ impl Planner {
             while let Some(source) = self.slots[index] {
                 let held = pools.held(source);
                 if size_fits(held.size, width, height, bucket) && fits_cache_budget(&held) {
-                    if is_cached && held.size != bucket {
+                    if is_cached {
                         let extra = kept_bytes_of(&held).saturating_sub(reserved_cache_bytes);
                         if extra > 0 {
                             active += extra;
@@ -343,7 +343,8 @@ impl Planner {
                     // Check for a fitting spare BEFORE trimming `self.parked` so parking `source`
                     // cannot LRU-evict the exact spare this layer is about to claim (e.g. two
                     // oscillating targets whose combined size exceeds `spare_cap`, while each
-                    // fits on its own).
+                    // fits on its own). Defer `trim_parked` until before any `Move::Create` or
+                    // end of Pass 3 so later layers can still claim their spares first.
                     let spare_cap = spare_bytes_for_bpp(bpp);
                     if held.bytes <= spare_cap {
                         if let Some(at) = self.parked.position(pools, spare_fits) {
@@ -358,25 +359,25 @@ impl Planner {
                             });
                             if is_cached {
                                 let cheld = pools.held(claimed);
-                                if cheld.size != bucket {
-                                    let extra =
-                                        kept_bytes_of(&cheld).saturating_sub(reserved_cache_bytes);
-                                    if extra > 0 {
-                                        active += extra;
-                                        self.trim(active, active_caches, budget, max_caches, pools);
-                                    }
+                                let extra =
+                                    kept_bytes_of(&cheld).saturating_sub(reserved_cache_bytes);
+                                if extra > 0 {
+                                    active += extra;
+                                    self.trim(active, active_caches, budget, max_caches, pools);
                                 }
                             }
-                            self.trim_parked(spare_cap, pools);
-                            parked_needs_trim = false;
+                            parked_needs_trim = true;
                         } else {
-                            self.park_slot(index, pools);
-                            parked_needs_trim = false;
+                            if self.park_slot_untrimmed(index, pools) {
+                                parked_needs_trim = true;
+                            }
                             spare_missed = true;
                         }
                     } else {
-                        self.park_slot(index, pools);
-                        parked_needs_trim = false;
+                        // Oversized target drops directly without touching `self.parked` or
+                        // clearing an already-pending `parked_needs_trim`.
+                        self.slots[index] = None;
+                        self.moves.push(Move::DropSlot(index));
                     }
                     break;
                 }
@@ -395,13 +396,10 @@ impl Planner {
                         });
                         if is_cached {
                             let cheld = pools.held(claimed);
-                            if cheld.size != bucket {
-                                let extra =
-                                    kept_bytes_of(&cheld).saturating_sub(reserved_cache_bytes);
-                                if extra > 0 {
-                                    active += extra;
-                                    self.trim(active, active_caches, budget, max_caches, pools);
-                                }
+                            let extra = kept_bytes_of(&cheld).saturating_sub(reserved_cache_bytes);
+                            if extra > 0 {
+                                active += extra;
+                                self.trim(active, active_caches, budget, max_caches, pools);
                             }
                         }
                     }
@@ -462,9 +460,6 @@ impl Planner {
         })
     }
 
-    /// Parks slot `index`'s target for a later layer of its size: targets larger than the format's
-    /// spare cap (`spare_bytes_for_bpp(pools.bpp)`) drop directly without evicting smaller warm
-    /// spares; otherwise, what pushes `spare` past that cap drops least recently used first.
     /// Parks slot `index`'s target into `self.parked` without running spare-pool LRU eviction yet
     /// (dropping it directly if it exceeds `spare_bytes_for_bpp(pools.bpp)`). Returns `true` when
     /// a target was pushed onto `self.parked` and a subsequent `trim_parked` is required.
@@ -480,12 +475,6 @@ impl Planner {
         self.moves.push(Move::Park(index));
         self.parked.push(source);
         true
-    }
-
-    fn park_slot<T: Describe>(&mut self, index: usize, pools: &Pools<'_, T>) {
-        if self.park_slot_untrimmed(index, pools) {
-            self.trim_parked(spare_bytes_for_bpp(pools.bpp), pools);
-        }
     }
 
     /// Evicts least recently used spares until `self.parked` fits within `spare_cap` and
@@ -806,6 +795,124 @@ mod tests {
             }) && planner.moves.contains(&Move::Drop(Kept::Retained(0))),
             "claiming 128 KiB blurred spare under 128 KiB budget must trim retained cache: {:?}",
             planner.moves,
+        );
+
+        // 4. Exact-bucket 64x64 HDR blurred target (64 KiB = 32 KiB tex + 32 KiB blur scratch)
+        //    under a 64 KiB budget charges its extra 32 KiB scratch and trims another 32 KiB
+        //    retained entry so active + retained stays <= 64 KiB.
+        let exact_blurred_spare = [HeldTarget(super::super::Held {
+            size: [64, 64],
+            bytes: 64 * 1024,
+            cache: None,
+            last_used: 1,
+            content: [0.0; 2],
+        })];
+        let pools_exact = Pools {
+            slots: &empty_slots,
+            retained: &retained,
+            spare: &exact_blurred_spare,
+            bpp: 8,
+        };
+        planner.decide(&blurred_cache, &pools_exact, 64 * 1024, true, 4096, 16384);
+        assert!(
+            planner.moves.contains(&Move::Set {
+                slot: 0,
+                from: Kept::Spare(0),
+            }) && planner.moves.contains(&Move::Drop(Kept::Retained(0))),
+            "exact-bucket 64x64 blurred spare must charge 32 KiB scratch and trim retained: {:?}",
+            planner.moves,
+        );
+    }
+
+    #[test]
+    fn oversized_slot_drop_preserves_pending_spare_trim_to_sdr_cap() {
+        let mk = |size: [u32; 2], cache: Option<(u64, u64)>, last_used: u64| {
+            HeldTarget(super::super::Held {
+                size,
+                bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
+                cache,
+                last_used,
+                content: [0.0; 2],
+            })
+        };
+        let mut planner = Planner::default();
+        let budget = crate::layers::default_cache_budget_for_bpp(4);
+        let spare_cap = spare_bytes_for_bpp(4);
+
+        // Pass 2 parks slot 0 (1536x1024 = 6 MiB, last_used=2) beside spare[0] (1024x1536 = 6 MiB,
+        // last_used=1) while putting retained[0] (64x64) into slot 0 -> 12 MiB parked (> 8 MiB).
+        // Slot 1 holds an oversized 2048x2048 SDR target (16 MiB > 8 MiB cap) and resizes to 128x64
+        // (claiming small spare[1], so no Move::Create runs). End-of-pass trim MUST still evict
+        // spare[0] so final parked bytes stay <= 8 MiB!
+        let slots = [
+            Some(mk([1536, 1024], None, 2)),
+            Some(mk([2048, 2048], None, 3)),
+        ];
+        let retained = [mk([64, 64], Some((7, 1)), 1)];
+        let spare = [mk([1024, 1536], None, 1), mk([128, 64], None, 2)];
+        let pools = Pools {
+            slots: &slots,
+            retained: &retained,
+            spare: &spare,
+            bpp: 4,
+        };
+        let plan = [
+            layer_with(64.0, 64.0, 1.0, 0.0, Some((7, 2))),
+            layer_with(128.0, 64.0, 0.5, 0.0, None),
+        ];
+        planner.decide(&plan, &pools, budget, true, 4096, 16384);
+        assert!(
+            planner.moves.contains(&Move::DropSlot(1)),
+            "oversized slot 1 drops directly: {:?}",
+            planner.moves,
+        );
+        assert!(
+            planner.moves.contains(&Move::Set {
+                slot: 1,
+                from: Kept::Spare(1),
+            }),
+            "slot 1 claims fitting small spare: {:?}",
+            planner.moves,
+        );
+        assert!(
+            planner.moves.contains(&Move::Drop(Kept::Spare(0))),
+            "end-of-pass trim must still evict oldest 6 MiB spare to stay <= 8 MiB: {:?}",
+            planner.moves,
+        );
+
+        // Replay moves and assert final spare pool stays strictly within `spare_cap`.
+        let mut live_slots = slots.to_vec();
+        let mut live_retained = retained.to_vec();
+        let mut live_spare = spare.to_vec();
+        for &m in &planner.moves {
+            match m {
+                Move::Park(s) => {
+                    if let Some(t) = live_slots[s].take() {
+                        live_spare.push(t);
+                    }
+                }
+                Move::DropSlot(s) => live_slots[s] = None,
+                Move::Set {
+                    slot,
+                    from: Kept::Retained(at),
+                } => live_slots[slot] = Some(live_retained.swap_remove(at)),
+                Move::Set {
+                    slot,
+                    from: Kept::Spare(at),
+                } => live_slots[slot] = Some(live_spare.swap_remove(at)),
+                Move::Drop(Kept::Spare(at)) => {
+                    live_spare.swap_remove(at);
+                }
+                Move::Drop(Kept::Retained(at)) => {
+                    live_retained.swap_remove(at);
+                }
+                _ => {}
+            }
+        }
+        let final_spare_bytes: u64 = live_spare.iter().map(|t| t.0.bytes).sum();
+        assert!(
+            final_spare_bytes <= spare_cap,
+            "final spare bytes {final_spare_bytes} must be <= {spare_cap}",
         );
     }
 }
