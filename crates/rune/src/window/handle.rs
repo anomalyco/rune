@@ -3,6 +3,22 @@
 
 use super::*;
 
+/// Level of non-focus-stealing user attention requested for a window via
+/// [`WindowHandle::request_attention`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Attention {
+    /// Bounded attention: bounces the macOS Dock icon once, flashes the Windows taskbar button
+    /// twice (`FLASHW_TRAY`, leaving it lit until foreground), sets X11 urgency, or requests
+    /// Wayland `xdg_activation_v1` attention. Equivalent to [`WindowHandle::flash(true)`](WindowHandle::flash).
+    #[default]
+    Informational,
+    /// Persistent attention: bounces the macOS Dock icon continuously until the app becomes
+    /// active, flashes the Windows taskbar button continuously until the window comes to the
+    /// foreground (`FLASHW_TRAY | FLASHW_TIMERNOFG`), sets X11 urgency, or requests Wayland
+    /// `xdg_activation_v1` attention.
+    Critical,
+}
+
 pub(super) type Request = Box<dyn FnOnce(usize) -> WakeEvent + Send>;
 
 #[derive(Default)]
@@ -368,17 +384,34 @@ impl WindowHandle {
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let _ = state;
     }
-    /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising or
-    /// unminimizing the window. Safe from any thread, works while minimized, and preserves redraw
-    /// pacing; no-op when closed, headless, or on web (`false` still clears live hidden windows).
-    /// Windows flashes twice (`FLASHW_TRAY`, skipped when foreground or in Focus Assist) and stops
-    /// on `false` (`FLASHW_STOP`); elsewhere uses winit's `request_user_attention(Informational)` /
-    /// `None` (macOS Dock, X11 urgency, Wayland `xdg_activation_v1`; see [`App::flash_wait`](crate::App::flash_wait)).
-    pub fn flash(&self, on: bool) {
+    /// Requests (`Some(_)`) or clears (`None`) non-focus-stealing user attention without raising
+    /// or unminimizing the window. Safe from any thread, works while minimized, and preserves
+    /// redraw pacing; no-op when closed, headless, or on web (`None` still clears live hidden
+    /// windows).
+    ///
+    /// - **macOS:** delegates to winit's `request_user_attention`:
+    ///   [`Attention::Informational`] bounces the Dock icon once, [`Attention::Critical`]
+    ///   bounces it until the app becomes active, and `None` is a no-op.
+    /// - **Windows:** skips flashing when the window is foreground or Focus Assist holds
+    ///   notifications back; [`Attention::Informational`] flashes twice (`FLASHW_TRAY`, leaving
+    ///   the taskbar button lit), [`Attention::Critical`] flashes continuously until the window
+    ///   comes to the foreground (`FLASHW_TRAY | FLASHW_TIMERNOFG`), and `None` stops flashing
+    ///   (`FLASHW_STOP`).
+    /// - **Linux:** delegates to winit's `request_user_attention` (X11 `WM_HINTS.urgent`,
+    ///   Wayland `xdg_activation_v1`; see [`App::flash_wait`](crate::App::flash_wait)).
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    pub fn request_attention(&self, attention: Option<Attention>) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.send(move |slot| WakeEvent::Flash(slot, on));
-        #[cfg(target_arch = "wasm32")]
-        let _ = on;
+        self.send(move |slot| WakeEvent::Flash(slot, attention));
+    }
+    /// Requests (`true`, [`Attention::Informational`]) or clears (`false`, `None`)
+    /// non-focus-stealing user attention without raising or unminimizing the window.
+    ///
+    /// Shorthand for [`Self::request_attention`]: `flash(true)` requests
+    /// `Some(Attention::Informational)` and `flash(false)` clears any active informational or
+    /// critical attention request (`None`).
+    pub fn flash(&self, on: bool) {
+        self.request_attention(on.then_some(Attention::Informational));
     }
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
         if self.native.non_winit.load(Ordering::Acquire) && !self.is_closed() {
@@ -570,4 +603,5 @@ pub(crate) use frame::sanitize_scale;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use frame::top_down_to_appkit_rect;
 
+#[cfg(test)] mod attention_tests;
 #[cfg(test)] #[path = "handle_tests.rs"] mod tests;

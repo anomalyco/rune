@@ -52,7 +52,7 @@ impl Host {
                 }
                 crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell => match event {
                     WakeEvent::Focus(_) => self.focus(event_loop),
-                    WakeEvent::Flash(_, on) => self.flash(on),
+                    WakeEvent::Flash(_, attention) => self.flash(attention),
                     WakeEvent::Position(_, position) => self.set_position(event_loop, position),
                     WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
                     WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),
@@ -152,7 +152,7 @@ impl Host {
                 self.shell(event_loop);
             }
             WakeEvent::Focus(_) => self.focus(event_loop),
-            WakeEvent::Flash(_, on) => self.flash(on),
+            WakeEvent::Flash(_, attention) => self.flash(attention),
             WakeEvent::Position(_, position) => self.set_position(event_loop, position),
             WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
             WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),

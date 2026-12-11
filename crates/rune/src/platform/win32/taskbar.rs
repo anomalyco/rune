@@ -108,16 +108,29 @@ fn run(from: Receiver<Job>) {
         }
     }
 }
-/// Flashes `window`'s taskbar button twice and leaves it lit until the window comes forward,
-/// or stops it (`on` false). Nothing flashes while Focus Assist (Do not disturb) holds
-/// notifications back, or for a window in front.
-pub(crate) fn flash(window: &winit::window::Window, on: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetForegroundWindow};
+/// Maps [`crate::Attention`] to Win32 `FlashWindowEx` `(dwFlags, uCount)` parameters:
+/// `Informational` flashes twice (`FLASHW_TRAY`), `Critical` flashes continuously until
+/// foreground (`FLASHW_TRAY | FLASHW_TIMERNOFG`), and `None` stops flashing (`FLASHW_STOP`).
+pub(crate) const fn flash_params(attention: Option<crate::Attention>) -> (u32, u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    match attention {
+        Some(crate::Attention::Informational) => (FLASHW_TRAY, 2),
+        Some(crate::Attention::Critical) => (FLASHW_TRAY | FLASHW_TIMERNOFG, 0),
+        None => (FLASHW_STOP, 0),
+    }
+}
+
+/// Flashes `window`'s taskbar button for `attention` (`Informational` twice leaving it lit until
+/// foreground, `Critical` continuously until foreground), or stops flashing (`None`). Nothing
+/// flashes while Focus Assist (Do not disturb) holds notifications back, or for a window in front.
+pub(crate) fn flash(window: &winit::window::Window, attention: Option<crate::Attention>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHWINFO, FlashWindowEx, GetForegroundWindow};
     let Some(hwnd) = super::hwnd(window) else { return };
+    let (dw_flags, u_count) = flash_params(attention);
     // SAFETY: plain calls on a live window this thread owns.
     unsafe {
-        if on && (GetForegroundWindow() == hwnd || !accepts_notifications()) { return; }
-        let info = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: if on { FLASHW_TRAY } else { FLASHW_STOP }, uCount: if on { 2 } else { 0 }, dwTimeout: 0 };
+        if attention.is_some() && (GetForegroundWindow() == hwnd || !accepts_notifications()) { return; }
+        let info = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: dw_flags, uCount: u_count, dwTimeout: 0 };
         FlashWindowEx(&info);
     }
 }
