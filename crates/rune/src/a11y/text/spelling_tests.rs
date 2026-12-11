@@ -600,6 +600,153 @@ fn spellcheck_field_menu_skips_excluded_ranges_and_pills() {
     rt.resolve_popup(None).expect("dismiss error menu");
 }
 
+fn long_field_line_nodes<'a>(
+    tree: &'a accesskit::TreeUpdate,
+    key: &str,
+) -> (&'a AkNode, Vec<(AkId, &'a AkNode)>) {
+    let (_, node) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some(key))
+        .unwrap_or_else(|| panic!("missing node `{key}`"));
+    let box_node = node
+        .children()
+        .iter()
+        .find_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+        .filter(|n| n.class_name() == Some("\x1frune-lines"))
+        .unwrap_or_else(|| panic!("missing \x1frune-lines container under `{key}`"));
+    let lines = box_node
+        .children()
+        .iter()
+        .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(id, n)| (*id, n)))
+        .filter(|(_, n)| n.class_name() == Some("\x1frune-line"))
+        .collect();
+    (node, lines)
+}
+
+#[test]
+fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
+    let _guard = crate::spell::with_test_misspelled(fake_checker);
+
+    // 1. > 64 KiB field: visible "wrnog" splits the windowed `\x1frune-line` and syncs with paint.
+    struct LongState {
+        edit: TextEdit,
+        skip: Vec<Range<usize>>,
+    }
+    fn long_view(s: &LongState, _: &mut Cx<LongState>) -> El {
+        col().size(440.0, 140.0).child(
+            text_input(&s.edit, style())
+                .key("big")
+                .label("Big")
+                .w(420.0)
+                .h(120.0)
+                .spellcheck(true)
+                .spellcheck_skip(s.skip.clone())
+                .on_edit(|s: &mut LongState| &mut s.edit),
+        )
+    }
+
+    let mut body = String::from("Hello wrnog world\n");
+    body.push_str(&"clean filler line of text\n".repeat(2600));
+    body.push_str("tail anotherr line");
+    assert!(body.len() > super::RUN_MAX_BYTES);
+
+    let mut rt = Runtime::new(
+        LongState { edit: TextEdit::new(body), skip: Vec::new() },
+        long_view,
+        (440.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.a11y_activate("Test");
+    let snap = rt.frame_snapshot(0.0);
+    let _ = rt.a11y_update();
+    let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("big")).unwrap();
+    assert!(rt.core().a11y_uses_long_field(idx), "> 64 KiB field must use long-field path");
+    assert_eq!(spelling_fill_count(&snap, "big"), 1, "only visible wrnog draws a spelling mark");
+
+    let tree = rt.accessibility_tree();
+    assert!(!tree.nodes.iter().any(|(_, n)| n.role() == Role::TextRun));
+    let (big_node, lines) = long_field_line_nodes(&tree, "big");
+    let big_val = big_node.value().expect("long field value");
+    let err_segs: Vec<(&AkNode, &str)> = lines
+        .iter()
+        .filter(|(_, n)| n.is_spelling_error())
+        .map(|(_, n)| {
+            let (a, b) = n.author_id().and_then(|s| s.split_once(':')).expect("line byte span");
+            let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap());
+            (*n, &big_val[a..b])
+        })
+        .collect();
+    assert_eq!(err_segs.len(), 1);
+    assert_eq!(err_segs[0].1, "wrnog");
+    assert!(err_segs[0].0.previous_on_line().is_some());
+    assert!(err_segs[0].0.next_on_line().is_some());
+    assert_eq!(
+        find_json(&rt.accessibility_json(), "big").unwrap()["spellingErrors"],
+        serde_json::json!(["wrnog"])
+    );
+
+    // Skipping "wrnog" invalidates `lines_box_print` incrementally and clears marks + a11y error.
+    rt.state.skip = vec![6..11];
+    rt.invalidate();
+    let snap2 = rt.frame_snapshot(1.0 / 60.0);
+    assert!(rt.a11y_update().is_some(), "skipping long-field word must emit a11y update");
+    assert_eq!(spelling_fill_count(&snap2, "big"), 0);
+    assert!(rt.accessibility_tree().nodes.iter().all(|(_, n)| !n.is_spelling_error()));
+
+    // 2. Elided field: visible "wrnog" before ellipsis is marked; cut "anotherr" is omitted.
+    struct ElidedState {
+        edit: TextEdit,
+    }
+    fn elided_view(s: &ElidedState, _: &mut Cx<ElidedState>) -> El {
+        let mut field = text_input(&s.edit, style())
+            .key("trunc")
+            .label("Truncated")
+            .w(140.0)
+            .h(32.0)
+            .spellcheck(true)
+            .on_edit(|s: &mut ElidedState| &mut s.edit);
+        if let Some(t) = &mut field.text {
+            t.wrap = false;
+            t.truncate = true;
+        }
+        col().size(200.0, 60.0).child(field)
+    }
+
+    let mut ert = Runtime::new(
+        ElidedState {
+            edit: TextEdit::new("wrnog visible extra filler text before anotherr hidden tail"),
+        },
+        elided_view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    ert.a11y_activate("Test");
+    let esnap = ert.frame_snapshot(0.0);
+    let eidx = ert.tree.nodes.iter().position(|n| n.key.as_deref() == Some("trunc")).unwrap();
+    assert!(ert.tree.nodes[eidx].elided.is_some(), "overflowing truncated field must elide");
+    assert!(ert.core().a11y_uses_long_field(eidx));
+    assert_eq!(spelling_fill_count(&esnap, "trunc"), 1, "only visible wrnog paints on elided field");
+
+    let etree = ert.accessibility_tree();
+    let (enode, elines) = long_field_line_nodes(&etree, "trunc");
+    let eval = enode.value().expect("elided field value");
+    let e_errs: Vec<&str> = elines
+        .iter()
+        .filter(|(_, n)| n.is_spelling_error())
+        .map(|(_, n)| {
+            let (a, b) = n.author_id().and_then(|s| s.split_once(':')).expect("elided line span");
+            let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap());
+            &eval[a..b]
+        })
+        .collect();
+    assert_eq!(e_errs, vec!["wrnog"]);
+    assert_eq!(
+        find_json(&ert.accessibility_json(), "trunc").unwrap()["spellingErrors"],
+        serde_json::json!(["wrnog"])
+    );
+}
+
 #[test]
 fn vendored_adapters_map_is_spelling_error_and_preserve_size_budgets() {
     const MACOS_NODE: &str = include_str!("../../../../../vendor/accesskit_macos/src/node.rs");

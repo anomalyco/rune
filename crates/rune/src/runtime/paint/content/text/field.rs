@@ -122,10 +122,13 @@ impl RuntimeCore {
         // Windows, Linux and the web check word by word, so the paragraphs shown are
         // checked alone: a 20,000-line draft hashes and walks only what's on screen.
         // macOS finds each text's language from the whole of it.
+        let (shown_disp_a, shown_disp_b) = n
+            .elided
+            .map_or((shown_a, shown_b), |el| el.content_span(shown_a, shown_b));
         let (from, to) = if e.has_display_transforms() {
-            (e.model_index_start(shown_a).min(e.text.len()), e.model_index(shown_b).min(e.text.len()))
+            (e.model_index_start(shown_disp_a).min(e.text.len()), e.model_index(shown_disp_b).min(e.text.len()))
         } else {
-            (shown_a.min(e.text.len()), shown_b.min(e.text.len()))
+            (shown_disp_a.min(e.text.len()), shown_disp_b.min(e.text.len()))
         };
         let slice = e.text.get(from..to);
         let found: std::rc::Rc<[(usize, usize)]> = if inp.is_spellcheck_slice_fully_skipped(from, to) {
@@ -301,14 +304,17 @@ impl RuntimeCore {
             let color = premul(SPELLING, o, srgb);
             for &(a, b) in found.iter().filter(|&&(a, b)| caret.is_none_or(|c| c < a || c > b)) {
                 let (da, db) = e.display_selection_range(a, b);
-                if da >= db || db < shown_a || da > shown_b {
-                    continue;
-                }
-                for (bb, baseline) in flow.range_boxes(da, db, false) {
-                    // Its top a point under the baseline, as Chromium's.
-                    let top = origin[1] + (baseline + s) * tk;
-                    let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
-                    push_spelling_marker(&mut self.instances, x0, x1, top, s * tk, color, clip, fade);
+                let parts = n.elided.map_or([Some((da, db)), None], |el| el.visible_parts(da, db));
+                for (pa, pb) in parts.into_iter().flatten() {
+                    if pa >= pb || pb < shown_a || pa > shown_b {
+                        continue;
+                    }
+                    for (bb, baseline) in flow.range_boxes(pa, pb, false) {
+                        // Its top a point under the baseline, as Chromium's.
+                        let top = origin[1] + (baseline + s) * tk;
+                        let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                        push_spelling_marker(&mut self.instances, x0, x1, top, s * tk, color, clip, fade);
+                    }
                 }
             }
         }

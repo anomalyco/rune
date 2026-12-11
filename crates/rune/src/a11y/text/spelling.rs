@@ -43,6 +43,11 @@ pub(super) fn field_display_misspelled(
             out.push((da, db));
         }
     }
+    merge_ranges(&mut out);
+    out
+}
+
+fn merge_ranges(out: &mut Vec<(usize, usize)>) {
     if out.len() > 1 {
         out.sort_unstable();
         out.dedup_by(|next, prev| {
@@ -54,6 +59,87 @@ pub(super) fn field_display_misspelled(
             }
         });
     }
+}
+
+/// Active misspelled UTF-8 byte ranges in `content` (display coordinates) intersecting any
+/// display byte band `(band_a, band_b)` in `bands`, for windowed long fields (`> 64 KiB`)
+/// so off-screen megabytes are never scanned.
+pub(super) fn field_display_misspelled_in_bands(
+    view: SemanticView<'_>,
+    i: usize,
+    content: &str,
+    bands: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if bands.is_empty() {
+        return Vec::new();
+    }
+    let n = &view.nodes()[i];
+    if n.is_secure() || view.node_is_secure(i) {
+        return Vec::new();
+    }
+    let Some(input) = n.input.as_deref() else {
+        return Vec::new();
+    };
+    let e = &input.edit;
+    if !input.spellcheck || e.is_secure() || view.is_node_read_only(i) || e.preedit().is_some() {
+        return Vec::new();
+    }
+    let pause_caret = if e.focused {
+        view.spell_pause_caret(&n.path, e.range())
+    } else {
+        None
+    };
+    let text_len = e.text.len();
+    let content_len = content.len();
+    let mut out = Vec::new();
+    for &(band_a, band_b) in bands {
+        if band_a >= band_b {
+            continue;
+        }
+        let (mut from, mut to) = if e.has_display_transforms() {
+            (
+                e.model_index_start(band_a).min(text_len),
+                e.model_index(band_b).min(text_len),
+            )
+        } else {
+            (band_a.min(text_len), band_b.min(text_len))
+        };
+        from = e.text.floor_char_boundary(from);
+        to = e.text.ceil_char_boundary(to);
+        while from > 0 {
+            let Some(ch) = e.text[..from].chars().next_back() else { break };
+            if ch.is_whitespace() {
+                break;
+            }
+            from -= ch.len_utf8();
+        }
+        while to < text_len {
+            let Some(ch) = e.text[to..].chars().next() else { break };
+            if ch.is_whitespace() {
+                break;
+            }
+            to += ch.len_utf8();
+        }
+        if from >= to || input.is_spellcheck_slice_fully_skipped(from, to) {
+            continue;
+        }
+        let Some(sub) = e.text.get(from..to) else {
+            continue;
+        };
+        let raw = crate::spell::misspelled(sub, Some(view.live_waker()));
+        for &(ra, rb) in raw.iter() {
+            let (a, b) = (ra + from, rb + from);
+            if input.is_spellcheck_skipped(a, b) || pause_caret.is_some_and(|c| (a..=b).contains(&c)) {
+                continue;
+            }
+            let (da, db) = e.display_selection_range(a, b);
+            let (da, db) = (da.min(content_len), db.min(content_len));
+            if da < db && content.is_char_boundary(da) && content.is_char_boundary(db) {
+                out.push((da, db));
+            }
+        }
+    }
+    merge_ranges(&mut out);
     out
 }
 
@@ -84,6 +170,19 @@ pub(super) fn split_lines_for_spelling(
     lines: Vec<Line>,
     misspelled: &[(usize, usize)],
     max_runs: usize,
+) -> Vec<Line> {
+    split_lines_for_spelling_with(content, lines, misspelled, max_runs, true)
+}
+
+/// Like [`split_lines_for_spelling`], letting callers specify whether RTL character positions
+/// are measured from the run's right edge (`true` for BiDi `TextRun`s, `false` for left-origin
+/// long-field visual lines).
+pub(super) fn split_lines_for_spelling_with(
+    content: &str,
+    lines: Vec<Line>,
+    misspelled: &[(usize, usize)],
+    max_runs: usize,
+    rtl_from_right: bool,
 ) -> Vec<Line> {
     if misspelled.is_empty()
         || lines.is_empty()
@@ -163,7 +262,7 @@ pub(super) fn split_lines_for_spelling(
                 max_p = 0.0;
             }
             let seg_w = (max_p - min_p).max(0.0);
-            let seg_x0 = if line.rtl {
+            let seg_x0 = if rtl_from_right && line.rtl {
                 line.rect[0] + line.rect[2] - max_p
             } else {
                 line.rect[0] + min_p

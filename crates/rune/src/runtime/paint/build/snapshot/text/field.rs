@@ -291,25 +291,28 @@ impl RuntimeCore {
             if sp_c.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                 for &(a, b) in found.iter().filter(|&&(a, b)| caret.is_none_or(|c| c < a || c > b)) {
                     let (da, db) = e.display_selection_range(a, b);
-                    if da >= db || db < shown_a || da > shown_b { continue; }
-                    for (bb, baseline, line_idx) in flow.range_boxes_with_lines(da, db, false) {
-                        let top = origin[1] + (baseline + s) * tk;
-                        let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
-                        let rect = [lx0, top, (lx1 - lx0).max(0.0), (s * tk).max(1.0)];
-                        if rect[2] > 0.0 && selection::visibility::rect_in_clip(rect, clip) {
-                            rec.push(PaintCommand::Fill {
-                                element_index: Some(i),
-                                key: key.clone(),
-                                role: "spelling",
-                                shape: rounded_box_pt(rect, [0.0; 4], inv_s),
-                                color: sp_c,
-                                text_line_index: Some(line_idx),
-                                decoration_style: Some(if cfg!(target_os = "macos") {
-                                    crate::DecorationStyle::Dotted
-                                } else {
-                                    crate::DecorationStyle::Wavy
-                                }),
-                            });
+                    let parts = n.elided.map_or([Some((da, db)), None], |el| el.visible_parts(da, db));
+                    for (pa, pb) in parts.into_iter().flatten() {
+                        if pa >= pb || pb < shown_a || pa > shown_b { continue; }
+                        for (bb, baseline, line_idx) in flow.range_boxes_with_lines(pa, pb, false) {
+                            let top = origin[1] + (baseline + s) * tk;
+                            let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                            let rect = [lx0, top, (lx1 - lx0).max(0.0), (s * tk).max(1.0)];
+                            if rect[2] > 0.0 && selection::visibility::rect_in_clip(rect, clip) {
+                                rec.push(PaintCommand::Fill {
+                                    element_index: Some(i),
+                                    key: key.clone(),
+                                    role: "spelling",
+                                    shape: rounded_box_pt(rect, [0.0; 4], inv_s),
+                                    color: sp_c,
+                                    text_line_index: Some(line_idx),
+                                    decoration_style: Some(if cfg!(target_os = "macos") {
+                                        crate::DecorationStyle::Dotted
+                                    } else {
+                                        crate::DecorationStyle::Wavy
+                                    }),
+                                });
+                            }
                         }
                     }
                 }

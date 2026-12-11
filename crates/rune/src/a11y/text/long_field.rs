@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 
 use super::RUN_MAX_BYTES;
 use super::runs::{self, Line, build_visual_line, push_piece_lines_in, push_span_chunks};
+use super::spelling;
 use super::super::tree::{LINES_BOX_CLASS, LINE_CLASS, Walk, drawn_line_id, lines_box_id, round};
 use crate::runtime::caret_index;
 use crate::runtime::semantic::SemanticView;
@@ -130,6 +131,7 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
     n.text_layout().map(crate::text::TextLayout::address).hash(&mut h);
     long_content_key(view, i).hash(&mut h);
     n.text_spec().map_or(0, |t| t.display_str(n.input.as_deref()).len()).hash(&mut h);
+    n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
     view.drawn()[i].map(f32::to_bits).hash(&mut h);
     w.shift.map(f64::to_bits).hash(&mut h);
     w.clip_y.map(f32::to_bits).hash(&mut h);
@@ -137,10 +139,26 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
     view.scale().to_bits().hash(&mut h);
     view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);
     view.input_scroll(&n.path).map(f32::to_bits).hash(&mut h);
+    let secure = n.is_secure() || view.node_is_secure(i);
+    let read_only = view.is_node_read_only(i);
+    (secure, read_only).hash(&mut h);
     if let Some(input) = n.input.as_deref() {
         let e = &input.edit;
         let upstream = e.focused && e.anchor == e.focus && e.affinity == parley::Affinity::Upstream;
         (e.text.len(), e.anchor, e.focus, e.focused, upstream, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
+        input.spellcheck.hash(&mut h);
+        if input.spellcheck && !secure && !read_only && !e.is_secure() {
+            input.spellcheck_skip.hash(&mut h);
+            crate::spell::revision().hash(&mut h);
+            if e.focused {
+                view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
+            }
+            if !e.is_plain() {
+                for (r, _) in e.pills() {
+                    (r.start, r.end).hash(&mut h);
+                }
+            }
+        }
     }
     h.finish()
 }
@@ -162,7 +180,81 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
     );
     box_node.set_author_id(format!("{content_key:x}:{upstream}"));
 
-    let drawn = drawn_lines(view, i, w.clip_y);
+    let elided_owned = n.elided.and_then(|el| {
+        let spec = n.text_spec()?;
+        let full = spec.display_str(Some(input));
+        (el.drawn_len(full.len()) <= RUN_MAX_BYTES).then(|| el.drawn_text(spec, full))
+    });
+    let mut drawn = drawn_lines(view, i, w.clip_y, elided_owned.as_deref());
+    if !drawn.is_empty()
+        && !n.is_secure()
+        && !view.node_is_secure(i)
+        && let Some(spec) = n.text_spec()
+    {
+        let full_content = spec.display_str(Some(input));
+        if let (Some(el), Some(elided_str)) = (n.elided, elided_owned.as_deref()) {
+            let disp_misspelled = spelling::field_display_misspelled(view, i, full_content);
+            if !disp_misspelled.is_empty() {
+                let mut elided_misspelled = Vec::with_capacity(disp_misspelled.len());
+                for (da, db) in disp_misspelled {
+                    for (pa, pb) in el.visible_parts(da, db).into_iter().flatten() {
+                        if pb <= elided_str.len()
+                            && elided_str.is_char_boundary(pa)
+                            && elided_str.is_char_boundary(pb)
+                        {
+                            elided_misspelled.push((pa, pb));
+                        }
+                    }
+                }
+                if elided_misspelled.len() > 1 {
+                    elided_misspelled.sort_unstable();
+                    elided_misspelled.dedup_by(|next, prev| {
+                        if next.0 <= prev.1 {
+                            prev.1 = prev.1.max(next.1);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                if !elided_misspelled.is_empty() {
+                    drawn = spelling::split_lines_for_spelling_with(
+                        elided_str,
+                        drawn,
+                        &elided_misspelled,
+                        MAX_DRAWN_LINES,
+                        false,
+                    );
+                }
+            }
+        } else if n.elided.is_none() {
+            let mut bands: Vec<(usize, usize)> = Vec::new();
+            for l in &drawn {
+                if l.range.is_empty() {
+                    continue;
+                }
+                if let Some(last) = bands.last_mut()
+                    && l.range.start <= last.1.saturating_add(256)
+                {
+                    last.1 = last.1.max(l.range.end);
+                } else {
+                    bands.push((l.range.start, l.range.end));
+                }
+            }
+            let misspelled = spelling::field_display_misspelled_in_bands(view, i, full_content, &bands);
+            if !misspelled.is_empty() {
+                drawn = spelling::split_lines_for_spelling_with(
+                    full_content,
+                    drawn,
+                    &misspelled,
+                    MAX_DRAWN_LINES,
+                    false,
+                );
+            }
+        }
+    }
+    drawn.truncate(MAX_DRAWN_LINES);
+
     let preedit_info = input.edit.preedit().map(|(p, cur)| {
         let r = input.edit.range();
         let caret_in_pre = cur.map_or(p.len(), |(_, b)| b.min(p.len()));
@@ -184,25 +276,43 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
         }
     };
 
-    let count = drawn.len().min(MAX_DRAWN_LINES);
+    let count = drawn.len();
     let mut out = Vec::with_capacity(1 + count);
     out.push((box_id, box_node));
     let mut child_ids = Vec::with_capacity(count);
-    for (k, l) in drawn.into_iter().take(MAX_DRAWN_LINES).enumerate() {
-        let disp_range = l.range.clone();
+    let next_continues: Vec<bool> = (0..count)
+        .map(|k| drawn.get(k + 1).is_some_and(|nx| nx.continues_line))
+        .collect();
+    for (k, l) in drawn.into_iter().enumerate() {
+        let disp_range = match n.elided {
+            Some(el) => {
+                let (ua, ub) = el.content_span(l.range.start, l.range.end);
+                ua..ub
+            }
+            None => l.range.clone(),
+        };
         let (a, b) = (map_disp(disp_range.start, false), map_disp(disp_range.end, true));
         let id = drawn_line_id(n.id, k);
         let mut line_node = AkNode::new(Role::GenericContainer);
         line_node.set_class_name(LINE_CLASS);
         line_node.set_author_id(format!("{a}:{b}"));
         line_node.set_text_direction(if l.rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
+        if l.continues_line && k > 0 {
+            line_node.set_previous_on_line(drawn_line_id(n.id, k - 1));
+        }
+        if next_continues[k] {
+            line_node.set_next_on_line(drawn_line_id(n.id, k + 1));
+        }
+        if l.spelling_error {
+            line_node.set_is_spelling_error();
+        }
         let bounds = AkRect {
             x0: round(f64::from(l.rect[0]) + w.shift[0]), y0: round(f64::from(l.rect[1]) + w.shift[1]),
             x1: round(f64::from(l.rect[0] + l.rect[2]) + w.shift[0]), y1: round(f64::from(l.rect[1] + l.rect[3]) + w.shift[1]),
         };
         let (lengths, mut positions, widths) = match preedit_info {
             Some((sel_a, sel_b, p_len, caret_in_pre))
-                if disp_range.start < sel_a + p_len && disp_range.end > sel_a =>
+                if n.elided.is_none() && disp_range.start < sel_a + p_len && disp_range.end > sel_a =>
             {
                 fold_line_preedit(
                     model_text,
@@ -229,18 +339,26 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
     out
 }
 
-/// The shaped visual lines of long field `i` inside window clip band `clip_y` (plus its
-/// focused caret visual line when outside `clip_y`, kept intentionally so Windows Magnifier
+/// The shaped visual lines of long or elided field `i` inside window clip band `clip_y` (plus
+/// its focused caret visual line when outside `clip_y`, kept intentionally so Windows Magnifier
 /// can locate an off-screen caret), in points in its content space.
-fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> {
+fn drawn_lines(
+    view: SemanticView<'_>,
+    i: usize,
+    clip_y: [f32; 2],
+    elided_content: Option<&str>,
+) -> Vec<Line> {
     let n = &view.nodes()[i];
     let (Some(spec), Some(tl), Some(input)) = (n.text_spec(), n.text_layout(), n.input.as_deref()) else {
         return Vec::new();
     };
-    if n.elided.is_some() { return Vec::new(); }
+    if n.elided.is_some() && elided_content.is_none() {
+        return Vec::new();
+    }
     // `spec.display_str` is already the laid-out display string (borrowing `edit.text` when plain), so no
     // copy of a multi-megabyte buffer is ever made here.
-    let content = spec.display_str(Some(input));
+    let full_content = spec.display_str(Some(input));
+    let content = elided_content.unwrap_or(full_content);
     let layout = tl.view();
     let (origin, px) = super::node_text_origin(view, i, spec, layout);
     let base_h = layout.spec_height_with_mode(spec.style, view.scale(), spec.exact_lines, spec.cold.line_height_mode);
@@ -282,12 +400,16 @@ fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> 
         }
     }
     if input.edit.focused {
-        let caret = if input.edit.preedit().is_some() {
-            caret_index(&input.edit, content)
+        let raw_caret = if input.edit.preedit().is_some() {
+            caret_index(&input.edit, full_content)
         } else {
             input.edit.display_index(input.edit.focus)
         }
-        .min(content.len());
+        .min(full_content.len());
+        let caret = n
+            .elided
+            .map_or(raw_caret, |el| el.drawn(raw_caret, false))
+            .min(content.len());
         let upstream = input.edit.anchor == input.edit.focus && input.edit.affinity == parley::Affinity::Upstream;
         let covered = out.iter().any(|l| line_covers_caret(l, caret, upstream, content));
         if !covered {

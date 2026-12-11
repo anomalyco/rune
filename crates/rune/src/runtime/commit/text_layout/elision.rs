@@ -74,8 +74,40 @@ impl Elision {
     /// The drawn string's length for content `len` bytes long.
     pub(crate) fn drawn_len(self, len: usize) -> usize { self.drawn(len, true) }
 
-    /// Reconstructs the drawn string (`content[..head] + ellipsis + content[tail..]`) for `spec`.
-    pub(in crate::runtime) fn drawn_text(self, spec: &TextSpec, content: &str) -> String {
+    /// The visible sub-ranges of display byte range `a..b` in drawn (elided) coordinates,
+    /// omitting the ellipsis itself so spellcheck underlines and accessible spelling segments
+    /// stay strictly on visible text and never cover hidden bytes.
+    pub(crate) fn visible_parts(self, a: usize, b: usize) -> [Option<(usize, usize)>; 2] {
+        let (h, t, after) = (self.head, self.tail, self.after());
+        let (a0, b0) = (a.min(h), b.min(h));
+        let head_part = (a0 < b0).then_some((a0, b0));
+        let (a1, b1) = (a.max(t), b.max(t));
+        let tail_part = (a1 < b1).then_some((after + (a1 - t), after + (b1 - t)));
+        [head_part, tail_part]
+    }
+
+    /// Maps a drawn (elided) byte span `start..end` back to unelided content bytes.
+    pub(crate) fn content_span(self, start: usize, end: usize) -> (usize, usize) {
+        let after = self.after();
+        let a = if start < self.head {
+            start
+        } else if start < after {
+            self.head
+        } else {
+            self.tail + (start - after)
+        };
+        let b = if end <= self.head {
+            end
+        } else if end <= after {
+            self.tail
+        } else {
+            self.tail + (end - after)
+        };
+        (a, b.max(a))
+    }
+
+    /// Reconstructs the drawn (elided) string of `content` matching the laid-out `TextLayout`.
+    pub(crate) fn drawn_text(self, spec: &TextSpec, content: &str) -> String {
         let ellipsis = if self.ellipsis_len == 0 {
             ""
         } else if self.ascii_ellipsis {

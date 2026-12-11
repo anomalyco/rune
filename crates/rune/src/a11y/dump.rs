@@ -219,7 +219,8 @@ impl Tree<'_> {
         Some(v)
     }
 
-    /// Misspelled `TextRun` slices directly under `n` (or its inline `Heading` blocks).
+    /// Misspelled `TextRun` slices directly under `n` (or its inline `Heading` blocks),
+    /// plus misspelled windowed/elided long-field line segments under `\x1frune-lines`.
     fn spelling_errors<'a>(&'a self, n: &'a Node, out: &mut Vec<&'a str>) {
         for c in n.children() {
             if self.is_secure(*c) { continue; }
@@ -230,6 +231,22 @@ impl Tree<'_> {
                 }
             } else if c.role() == Role::Heading {
                 self.spelling_errors(c, out);
+            } else if c.class_name() == Some("\x1frune-lines")
+                && let Some(val) = n.value()
+            {
+                for lc in c.children() {
+                    if self.is_secure(*lc) { continue; }
+                    let Some(&line) = self.nodes.get(&lc.0) else { continue };
+                    if line.class_name() == Some("\x1frune-line")
+                        && line.is_spelling_error()
+                        && let Some((a, b)) = line.author_id().and_then(|id| id.split_once(':'))
+                        && let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>())
+                        && let Some(slice) = val.get(a..b)
+                        && !slice.is_empty()
+                    {
+                        out.push(slice);
+                    }
+                }
             }
         }
     }

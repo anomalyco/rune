@@ -350,10 +350,44 @@ impl RuntimeCore {
         }
     }
 
+    /// Re-verifies that the field at `path` is still live, editable, non-secure, spellchecked,
+    /// and that byte range `a..b` still holds `word` outside any `El::spellcheck_skip` range or
+    /// atomic `Mark::Pill` chip before executing a cached spelling menu pick.
+    fn can_apply_spelling_action(
+        &self,
+        app: &mut dyn AppDriver,
+        path: &str,
+        a: usize,
+        b: usize,
+        word: &str,
+    ) -> bool {
+        let Some(i) = self.live(path) else { return false };
+        if self.node_disabled(i)
+            || self.is_node_read_only(i)
+            || self.tree.node_is_secure(i)
+        {
+            return false;
+        }
+        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        if !input.spellcheck
+            || input.edit.is_secure()
+            || input.is_spellcheck_explicitly_skipped(a, b)
+        {
+            return false;
+        }
+        let Some(access) = input.access.clone() else { return false };
+        let Some(e) = access(app.states()) else { return false };
+        if e.is_secure() || e.preedit().is_some() || e.text.get(a..b) != Some(word) {
+            return false;
+        }
+        e.is_plain() || !e.pills().any(|(r, _)| r.start < b && a < r.end)
+    }
+
     /// Does what `picked` in field menu `menu` asks, on its field.
     pub(in crate::runtime) fn field_menu_pick(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
-        if self.kbd.focus.path() != Some(&*menu.path) && self.live(&menu.path).is_some() {
-            self.set_focus(app, Some(menu.path.into_string()), false);
+        let menu_path = menu.path;
+        if self.kbd.focus.path() != Some(&*menu_path) && self.live(&menu_path).is_some() {
+            self.set_focus(app, Some(menu_path.as_ref().to_owned()), false);
         }
         let key_platform = self.kbd.key_platform;
         match picked {
@@ -379,7 +413,9 @@ impl RuntimeCore {
                 }
             }
             "learn-spelling" => {
-                if let Some((_, _, word)) = &menu.word {
+                if let Some((a, b, word)) = &menu.word
+                    && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)
+                {
                     crate::spell::learn(word);
                     self.commit.dirty = true;
                 }
@@ -405,8 +441,12 @@ impl RuntimeCore {
             id if id.starts_with("suggestion-") => {
                 let n = id.strip_prefix("suggestion-").and_then(|n| n.parse::<usize>().ok());
                 if !self.focused_input_read_only()
-                    && let (Some((a, b, _)), Some(suggestion)) = (menu.word, n.and_then(|n| menu.suggestions.get(n)))
+                    && self.kbd.focus.path() == Some(&*menu_path)
+                    && let (Some((a, b, word)), Some(suggestion)) =
+                        (&menu.word, n.and_then(|n| menu.suggestions.get(n)))
+                    && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)
                 {
+                    let (a, b) = (*a, *b);
                     self.with_focused(
                         app,
                         |e| {
@@ -433,3 +473,7 @@ mod tests;
 #[cfg(test)]
 #[path = "field_menu_disable_tests.rs"]
 mod disable_tests;
+
+#[cfg(test)]
+#[path = "field_menu_spell_tests.rs"]
+mod spell_tests;
