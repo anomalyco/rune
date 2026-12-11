@@ -568,8 +568,8 @@ pub fn scatter_dxbc_slots<T>(built: Vec<Option<T>>) -> Vec<Option<T>> {
 /// The pinned pipelines for `format` (`Renderer::start_pinned`'s thread): none taken (refused, or
 /// every fragment stale) is none at all, so nothing is split. Aborts early when `cancel` is set.
 /// Results are placed by explicit runtime slot (`DXBC_PINNED[i].slot`), including outline-free
-/// `GlyphAtlas` (slot 5) when regenerated, and leaving Vulkan-only slots (`Image`, `ImageFast`,
-/// `Layer`) `None`.
+/// `GlyphAtlas` (slot 5), `Image` (slot 3), and `Layer` (slot 6) when regenerated, and leaving
+/// Vulkan-only `ImageFast` (slot 4) `None`.
 #[cfg(target_os = "windows")]
 fn make_pinned(
     device: &wgpu::Device,

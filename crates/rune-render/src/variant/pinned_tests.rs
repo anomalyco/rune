@@ -183,25 +183,88 @@ fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
         Some("glyph"),
         Some("tri"),
         Some("glyph_atlas"),
+        Some("image"),
+        Some("layer"),
     ]);
     assert_eq!(full.len(), PINNED_SLOTS);
     assert_eq!(full[PINNED_SLOT_RECT], Some("rect"));
     assert_eq!(full[PINNED_SLOT_SHADOW], Some("shadow"));
     assert_eq!(full[PINNED_SLOT_GLYPH], Some("glyph"));
+    assert_eq!(full[PINNED_SLOT_IMAGE], Some("image"));
     assert_eq!(full[PINNED_SLOT_GLYPH_ATLAS], Some("glyph_atlas"));
+    assert_eq!(full[PINNED_SLOT_LAYER], Some("layer"));
     assert_eq!(full[PINNED_SLOT_TRIANGLE], Some("tri"));
-    // Non-DX12 slots (including slot 6 = Layer != kind 6 = Triangle) remain `None`.
-    assert_eq!(full[PINNED_SLOT_IMAGE], None);
+    // Vulkan-only `image_fast` remains `None` on DX12.
     assert_eq!(full[PINNED_SLOT_IMAGE_FAST], None);
-    assert_eq!(full[PINNED_SLOT_LAYER], None);
 
-    // Cold/stale triangle and outline-free glyph-atlas slots leave slots 7 and 5 `None` while
+    // Cold/stale triangle, glyph-atlas, image, and layer slots leave their slots `None` while
     // preserving core slots.
-    let stale = super::scatter_dxbc_slots(vec![Some("rect"), Some("shadow"), Some("glyph"), None, None]);
+    let stale = super::scatter_dxbc_slots(vec![
+        Some("rect"),
+        Some("shadow"),
+        Some("glyph"),
+        None,
+        None,
+        None,
+        None,
+    ]);
     assert_eq!(stale[PINNED_SLOT_RECT], Some("rect"));
+    assert_eq!(stale[PINNED_SLOT_SHADOW], Some("shadow"));
     assert_eq!(stale[PINNED_SLOT_GLYPH], Some("glyph"));
+    assert_eq!(stale[PINNED_SLOT_IMAGE], None);
     assert_eq!(stale[PINNED_SLOT_GLYPH_ATLAS], None);
+    assert_eq!(stale[PINNED_SLOT_LAYER], None);
     assert_eq!(stale[PINNED_SLOT_TRIANGLE], None);
+}
+
+#[test]
+fn dxbc_pinned_specs_select_dedicated_layer_and_image_slots() {
+    use super::super::{
+        DXBC_PINNED, DXBC_PINNED_KINDS, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
+        PINNED_SLOT_LAYER, PINNED_SLOT_TRIANGLE, pinned_classic_wgsl, pinned_spec_wgsl_blake3,
+        pinned_wgsl,
+    };
+    use crate::Kind;
+
+    assert_eq!(DXBC_PINNED.len(), 7);
+    assert_eq!(DXBC_PINNED_KINDS, [0, 1, 2, 6, 2, 7, 8]);
+
+    let image_idx = crate::dxbc::pinned_spec_index(PINNED_SLOT_IMAGE)
+        .expect("PINNED_SLOT_IMAGE must map to a dedicated DXBC_PINNED spec");
+    let layer_idx = crate::dxbc::pinned_spec_index(PINNED_SLOT_LAYER)
+        .expect("PINNED_SLOT_LAYER must map to a dedicated DXBC_PINNED spec");
+    let tri_idx = crate::dxbc::pinned_spec_index(PINNED_SLOT_TRIANGLE)
+        .expect("PINNED_SLOT_TRIANGLE must map to a dedicated DXBC_PINNED spec");
+    assert_eq!(crate::dxbc::pinned_spec_index(PINNED_SLOT_IMAGE_FAST), None);
+
+    assert_eq!(image_idx, 5);
+    assert_eq!(layer_idx, 6);
+    assert_ne!(layer_idx, tri_idx, "slot 6 Layer must not collide with Kind::Triangle (6)");
+
+    let image_spec = DXBC_PINNED[image_idx];
+    assert_eq!(image_spec.slot, PINNED_SLOT_IMAGE);
+    assert_eq!(image_spec.kind, Kind::Image.as_u32());
+    assert!(image_spec.classic, "DXBC image fragment should compile from outline-free Classic WGSL");
+    assert_eq!(image_spec.tag, "k7");
+
+    let layer_spec = DXBC_PINNED[layer_idx];
+    assert_eq!(layer_spec.slot, PINNED_SLOT_LAYER);
+    assert_eq!(layer_spec.kind, Kind::Layer.as_u32());
+    assert!(layer_spec.classic, "DXBC layer fragment should compile from outline-free Classic WGSL");
+    assert_eq!(layer_spec.tag, "k8");
+
+    // Verify each spec hashes its outline-free Classic WGSL rather than Windfoil WGSL.
+    let hash_lf = |src: String| {
+        let lf = if src.contains('\r') { src.replace("\r\n", "\n") } else { src };
+        blake3::hash(lf.as_bytes()).to_hex().to_string()
+    };
+    let image_hash = pinned_spec_wgsl_blake3(image_spec).expect("image spec WGSL hash");
+    let layer_hash = pinned_spec_wgsl_blake3(layer_spec).expect("layer spec WGSL hash");
+    assert_ne!(image_hash, layer_hash);
+    assert_eq!(image_hash, hash_lf(pinned_classic_wgsl(Kind::Image.as_u32()).expect("classic image wgsl")));
+    assert_eq!(layer_hash, hash_lf(pinned_classic_wgsl(Kind::Layer.as_u32()).expect("classic layer wgsl")));
+    assert_ne!(image_hash, hash_lf(pinned_wgsl(Kind::Image.as_u32()).expect("windfoil image wgsl")));
+    assert_ne!(layer_hash, hash_lf(pinned_wgsl(Kind::Layer.as_u32()).expect("windfoil layer wgsl")));
 }
 
 #[test]

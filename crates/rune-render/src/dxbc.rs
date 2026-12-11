@@ -12,7 +12,7 @@
 //! assignments wgpu's root signature for the uber layout expects. `uber_dxbc_is_fresh`
 //! (Windows) compares the HLSL wgpu generates now with the HLSL the general and subpixel bytecode
 //! came from, and `cargo run -p rune --example regen_dxbc` rewrites everything, the pinned fragments
-//! (`uber.fs-k0/k1/k2/k6.dxbc`) and the hash of the WGSL each came from included: no other path writes
+//! (`uber.fs-k0/k1/k2/k6/k2-atlas/k7/k8.dxbc`) and the hash of the WGSL each came from included: no other path writes
 //! those, and a pinned fragment is used only while the build finds that WGSL and those files (`PINNED_FRESH`). The
 //! bytecode is used only while the WGSL hashes as it did when it was compiled, which the build
 //! knows (`build.rs` hashes the WGSL with `\r\n` read as `\n`, so a CRLF checkout matches too, and
@@ -36,7 +36,8 @@ pub const VERTEX_DUAL: &[u8] = include_bytes!("../shaders/dxbc/uber.vs-dual.dxbc
 #[cfg(target_os = "windows")]
 pub const FRAGMENT_DUAL: &[u8] = include_bytes!("../shaders/dxbc/uber.fs-dual.dxbc");
 /// The fragment stage pinned to one kind each (render/variant.rs `DXBC_PINNED`), beside the shared
-/// vertex stage: rects, shadows, Windfoil glyphs, triangles, and outline-free atlas glyphs.
+/// vertex stage: rects, shadows, Windfoil glyphs, triangles, outline-free atlas glyphs, images,
+/// and isolated layer composites.
 #[cfg(target_os = "windows")]
 pub const FRAGMENT_PINNED: [&[u8]; super::variant::DXBC_PINNED.len()] = super::uber_wgsl::PINNED_FS_BYTES;
 // `FRAGMENT_PINNED` is in `DXBC_PINNED`'s order and its files are named by tag: the two must agree.
@@ -51,7 +52,11 @@ const _: () = assert!(
         && super::variant::DXBC_PINNED[3].kind == 6
         && !super::variant::DXBC_PINNED[3].classic
         && super::variant::DXBC_PINNED[4].kind == 2
-        && super::variant::DXBC_PINNED[4].classic,
+        && super::variant::DXBC_PINNED[4].classic
+        && super::variant::DXBC_PINNED[5].kind == 7
+        && super::variant::DXBC_PINNED[5].classic
+        && super::variant::DXBC_PINNED[6].kind == 8
+        && super::variant::DXBC_PINNED[6].classic,
     "render/variant.rs DXBC_PINNED changed: match build.rs DXBC_PINNED_SPECS and run regen_dxbc",
 );
 
@@ -422,8 +427,8 @@ pub fn uber_dual<T>(device: &wgpu::Device, make_pipeline: impl FnOnce(&Shaders) 
 }
 
 /// Maps a runtime pinned pipeline slot (`variant::PINNED_SLOT_*`) to its index in `DXBC_PINNED`,
-/// returning `None` for non-DX12 slots (so slot 6 `Layer` never collides with `Kind::Triangle` 6).
-#[cfg(target_os = "windows")]
+/// returning `None` for non-DX12 slots (and keeping slot 6 `Layer` distinct from `Kind::Triangle` 6).
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub fn pinned_spec_index(slot: usize) -> Option<usize> {
     super::variant::DXBC_PINNED.iter().position(|spec| spec.slot == slot)
 }
