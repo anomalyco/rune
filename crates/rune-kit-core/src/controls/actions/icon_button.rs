@@ -151,7 +151,7 @@ impl IconButton {
     /// Shorthand for a square button of `px × px` points (`self.size_px(px, px)`), keeping the
     /// [`ControlSize`] tier's corner radius and glyph size. Negative or non-finite values clamp
     /// to `0.0`.
-    pub fn side(mut self, px: f32) -> Self {
+    pub fn side(self, px: f32) -> Self {
         self.size_px(px, px)
     }
 
