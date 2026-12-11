@@ -247,15 +247,29 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
         );
         let static_shape = build_shape(kind, &snap, &theme, size, 1.0, &ChartOpts::default());
 
+        struct StaticShape {
+            size: [f32; 2],
+            shape: Shape,
+        }
+        fn static_view(st: &StaticShape, _: &mut Cx<StaticShape>) -> El {
+            el().size(st.size[0], st.size[1]).shape(st.shape.clone())
+        }
+
         let mut rt_live = Runtime::new(
-            (),
-            move |_, _| el().size(size[0], size[1]).shape(live_shape.clone()),
+            StaticShape {
+                size,
+                shape: live_shape,
+            },
+            static_view,
             (size[0], size[1]),
             Env::new(true, 1.0),
         );
         let mut rt_static = Runtime::new(
-            (),
-            move |_, _| el().size(size[0], size[1]).shape(static_shape.clone()),
+            StaticShape {
+                size,
+                shape: static_shape,
+            },
+            static_view,
             (size[0], size[1]),
             Env::new(true, 1.0),
         );
