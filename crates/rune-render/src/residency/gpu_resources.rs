@@ -315,8 +315,8 @@ impl Renderer {
         let mut out = GpuResourceUsage::new(self.device_key().as_u64(), window_id);
         self.collect_layer_gpu_resources(&mut out);
 
-        if let Some((dmg_bytes, _)) = self.retained_damage_residency() {
-            out.kind_mut(GpuResourceKind::DamageCopy).add(dmg_bytes, 1);
+        if let Some((dmg_bytes, dmg_count, _)) = self.retained_damage_residency_with_count() {
+            out.kind_mut(GpuResourceKind::DamageCopy).add(dmg_bytes, dmg_count);
         }
         for bd in &self.backdrops {
             out.kind_mut(GpuResourceKind::BackdropCopies)

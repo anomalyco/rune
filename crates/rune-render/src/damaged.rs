@@ -21,8 +21,13 @@ mod draw_armed;
 pub mod hazards;
 pub mod restore;
 pub mod retained;
+pub mod scroll_blit;
 pub mod trim;
 pub use copy_ring::{CopyPlan, CopyRing, CopyRingTarget};
+pub use scroll_blit::{
+    SCROLL_BACK_IDLE_FRAMES, SCROLL_BACK_MAX_BYTES, ScrollBack, ScrollBlit, ScrollBlitRecord,
+    scroll_blit_fits,
+};
 pub use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32, u32_rect_to_i32};
 pub use trim::DAMAGE_GAUGE;
 pub use hazards::{HazardScratch, RetainedHazards};
@@ -275,6 +280,9 @@ pub struct DamageState {
     pub copy_ring: CopyRing,
     pub copy_ring_target: CopyRingTarget,
     pub last_copy_plan: copy_ring::CopyPlanRecord,
+    /// Optional validated GPU scroll-blit shift armed alongside `armed` dirty strips for this frame.
+    pub scroll_blit: Option<ScrollBlit>,
+    pub last_scroll_blit: ScrollBlitRecord,
     /// The armed rectangles are a loop-only frame's (`arm_loop`), for `RUNE_LOOP_CHECK=2`.
     #[cfg(not(target_arch = "wasm32"))]
     pub looped: bool,
@@ -304,8 +312,10 @@ pub enum Slots { #[default] Off, Armed, Unchanged }
 /// says: it's marked behind and nothing stays armed, so the next armed frame draws whole.
 pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, DamageState> {
     let mut retired = None;
+    let mut retired_scroll = None;
     let guard = damage.lock().unwrap_or_else(|poisoned| {
         let mut d = poisoned.into_inner();
+        retired_scroll = d.retained.take_scroll_back();
         retired = d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1;
         d.armed.clear(); d.hazard_scratch.reset_armed();
         d.scratch.clear_units_cache();
@@ -314,6 +324,8 @@ pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_,
         d.copy_ring.reset();
         d.copy_ring_target = CopyRingTarget::NonPreserving;
         d.last_copy_plan = Default::default();
+        d.scroll_blit = None;
+        d.last_scroll_blit = Default::default();
         d.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         { d.present_baseline = PresentBaseline::Stale; d.loop_units.invalidate(); d.filtered_patched.clear(); }
@@ -321,9 +333,10 @@ pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_,
         damage.clear_poison();
         d
     });
-    if retired.is_some() {
+    if retired.is_some() || retired_scroll.is_some() {
         drop(guard);
         drop(retired);
+        drop(retired_scroll);
         return lock(damage);
     }
     guard
@@ -370,13 +383,15 @@ impl Renderer {
         let loop_units_changed = false;
         let slots = std::mem::replace(&mut d.slots, Slots::Off);
         d.copy_ring_target = CopyRingTarget::NonPreserving;
+        d.scroll_blit = None;
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
-        let retired = if drawn.is_err() {
+        let (retired, retired_scroll) = if drawn.is_err() {
             d.copy_ring.reset();
             d.clear_quad_cache.invalidate();
-            d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1
+            let scroll = d.retained.take_scroll_back();
+            (d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1, scroll)
         } else {
-            None
+            (None, None)
         };
         if retired.is_some() || loop_units_changed { d.sync_gauge(); }
         #[cfg(not(target_arch = "wasm32"))]
@@ -388,6 +403,7 @@ impl Renderer {
         let _ = slots;
         drop(d);
         drop(retired);
+        drop(retired_scroll);
         #[cfg(not(target_arch = "wasm32"))]
         drop(stale);
         drawn
@@ -411,12 +427,17 @@ impl Renderer {
         d.slots = Slots::Off;
         d.copy_ring.reset();
         d.copy_ring_target = CopyRingTarget::NonPreserving;
+        d.scroll_blit = None;
+        d.last_scroll_blit = Default::default();
+        let retired_scroll = d.retained.take_scroll_back();
         d.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
             d.looped = false;
         }
         d.sync_gauge();
+        drop(d);
+        drop(retired_scroll);
     }
 
     /// Whether the frame about to be armed is an opted-in compositor's, set every frame before arming.

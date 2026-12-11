@@ -214,6 +214,8 @@ pub struct Retained {
     pub view_format: wgpu::TextureFormat,
     pub blit_bind: Option<wgpu::BindGroup>,
     pub hazards: RetainedHazards,
+    /// Lazily allocated ping-pong backing texture used during active GPU scroll-blit bursts.
+    pub scroll_back: Option<super::scroll_blit::ScrollBack>,
 }
 
 impl Retained {
@@ -587,6 +589,29 @@ impl RetainedState {
             Self::Behind { retained: r, .. } => Some((r, false)),
             Self::Current { retained: r, .. } => Some((r, true)),
             Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
+        }
+    }
+
+    /// Takes any allocated ping-pong scroll backing texture so the caller can drop its GPU handle
+    /// outside the damage mutex.
+    #[inline]
+    pub fn take_scroll_back(&mut self) -> Option<super::scroll_blit::ScrollBack> {
+        self.as_allocated_mut()
+            .and_then(|(r, _)| r.scroll_back.take())
+    }
+
+    /// Advances the idle counter on an allocated ping-pong scroll backing texture after a
+    /// non-scroll partial frame, retiring it once [`super::SCROLL_BACK_IDLE_FRAMES`] consecutive
+    /// non-scroll frames have elapsed.
+    #[inline]
+    pub fn tick_scroll_back_idle(&mut self) -> Option<super::scroll_blit::ScrollBack> {
+        let (r, _) = self.as_allocated_mut()?;
+        let back = r.scroll_back.as_mut()?;
+        back.idle_frames = back.idle_frames.saturating_add(1);
+        if back.idle_frames >= super::SCROLL_BACK_IDLE_FRAMES {
+            r.scroll_back.take()
+        } else {
+            None
         }
     }
 

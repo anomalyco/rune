@@ -42,6 +42,13 @@ impl Renderer {
             rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
             copy_dst: bool
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(clippy::too_many_arguments)]
+        core_mut pub(crate) fn arm_damage_scroll_culled(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
+            blit: ScrollBlit, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32),
+            format: wgpu::TextureFormat, copy_dst: bool
+        ) -> bool;
         #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_cycle(

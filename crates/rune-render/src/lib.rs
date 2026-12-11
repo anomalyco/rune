@@ -97,7 +97,7 @@ pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, Backdro
 pub use blend::{blend_mode_state, blend_state};
 pub use damaged::KeptDraw;
 pub use damaged::MAX_RECTS;
-pub use damaged::{CopyPlan, CopyRing, CopyRingTarget};
+pub use damaged::{CopyPlan, CopyRing, CopyRingTarget, ScrollBlit, scroll_blit_fits};
 #[cfg(not(target_arch = "wasm32"))]
 pub use damaged::restore_via_copy as damage_restore_via_copy;
 pub use damaged::supports_clear;

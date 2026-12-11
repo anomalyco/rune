@@ -308,6 +308,7 @@ fn tbdr_gate_releases_3x_iphone_retained_texture_after_30_behind_frames() {
             view_format: format,
             blit_bind: None,
             hazards: RetainedHazards::default(),
+            scroll_back: None,
         }
     };
 

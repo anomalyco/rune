@@ -68,6 +68,7 @@ impl Renderer {
         rects_buf[..rect_count].copy_from_slice(&d.armed[..rect_count]);
         d.armed.clear(); d.loop_armed = false;
         let rects = &rects_buf[..rect_count];
+        let scroll_blit = d.scroll_blit.take();
         let runs = d.runs.take();
         let layers_reached = d.layers_reached;
         let clear = d.clear;
@@ -136,12 +137,41 @@ impl Renderer {
             d.drawn = Some(Err("size"));
             return false;
         }
+        let scroll_targets = if partial && let Some(blit) = scroll_blit {
+            let copy_both = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+            let Some(back) = kept.scroll_back.as_ref().filter(|b| {
+                can_copy
+                    && !slots
+                    && blit.is_valid_for((dst.width(), dst.height()))
+                    && kept.texture.usage().contains(copy_both)
+                    && b.matches((dst.width(), dst.height()), kept.texture.format())
+            }) else {
+                d.scratch.stash_runs(runs);
+                d.drawn = Some(Err("scroll blit"));
+                return false;
+            };
+            Some((blit, back.texture.clone(), back.view.clone()))
+        } else {
+            None
+        };
         let (kept_texture, kept_view, blit_bind) = (kept.texture.clone(), kept.view.clone(), kept.blit_bind.clone());
         let cached_blur_epoch = if partial { kept.hazards.pyramid_epoch } else { None };
         let blur_epoch_before = (!partial).then(|| self.backdrop_blur_pyramid_epoch());
         let copy_plan = if can_copy {
-            d.copy_ring
-                .plan_copy(copy_target, (dst.width(), dst.height()), partial, rects)
+            if let Some((blit, _, _)) = &scroll_targets {
+                let mut copy_rects = [[0u32; 4]; MAX_RECTS + 1];
+                copy_rects[0] = blit.dst_xywh();
+                copy_rects[1..1 + rect_count].copy_from_slice(rects);
+                d.copy_ring.plan_copy(
+                    copy_target,
+                    (dst.width(), dst.height()),
+                    true,
+                    &copy_rects[..1 + rect_count],
+                )
+            } else {
+                d.copy_ring
+                    .plan_copy(copy_target, (dst.width(), dst.height()), partial, rects)
+            }
         } else {
             d.copy_ring.reset();
             CopyPlan::Whole
@@ -193,6 +223,17 @@ impl Renderer {
                     },
                 )
             });
+            if let Some((blit, back_texture, _)) = &scroll_targets {
+                scroll_blit::encode_scroll_blit_copy(
+                    encoder,
+                    &kept_texture,
+                    back_texture,
+                    *blit,
+                    (dst.width(), dst.height()),
+                    rects,
+                );
+            }
+            let render_view = scroll_targets.as_ref().map_or(&kept_view, |(_, _, v)| v);
             if owns_ring {
                 self.frame_draw_counters.mark_timestamps_written();
             }
@@ -200,7 +241,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &kept_view,
+                    view: render_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
@@ -256,9 +297,10 @@ impl Renderer {
                 self.draw_load_inner(encoder, &kept_view, wgpu::LoadOp::Clear(clear_color), draw_ts, owns_ring);
             }
         }
+        let restore_texture = scroll_targets.as_ref().map_or(&kept_texture, |(_, t, _)| t);
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept_texture, clear, rects, slots.then_some(&mut *hook)); }
+        if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, restore_texture, clear, rects, slots.then_some(&mut *hook)); }
         if can_copy {
             match copy_plan {
                 CopyPlan::Whole => {
@@ -268,13 +310,13 @@ impl Renderer {
                         depth_or_array_layers: 1,
                     };
                     encoder.copy_texture_to_texture(
-                        kept_texture.as_image_copy(),
+                        restore_texture.as_image_copy(),
                         dst.as_image_copy(),
                         whole,
                     );
                 }
                 CopyPlan::SubRects(subrects) => {
-                    encode_subrect_copy(encoder, &kept_texture, dst, subrects.as_slice());
+                    encode_subrect_copy(encoder, restore_texture, dst, subrects.as_slice());
                 }
             }
         } else {
@@ -303,6 +345,21 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         let mut d = lock(&self.damage);
+        let mut retired_scroll = None;
+        if let Some((blit, _, _)) = &scroll_targets {
+            if let Some((k, _)) = d.retained.as_allocated_mut()
+                && let Some(back) = k.scroll_back.as_mut()
+            {
+                std::mem::swap(&mut k.texture, &mut back.texture);
+                std::mem::swap(&mut k.view, &mut back.view);
+                back.idle_frames = 0;
+            }
+            d.last_scroll_blit.record(*blit);
+        } else if partial {
+            retired_scroll = d.retained.tick_scroll_back_idle();
+        } else {
+            retired_scroll = d.retained.take_scroll_back();
+        }
         d.retained.step(RetainedEvent::FinishDraw { partial });
         if let Some(before) = blur_epoch_before
             && let Some((k, true)) = d.retained.as_allocated_mut()
@@ -320,6 +377,8 @@ impl Renderer {
             d.last_copy_plan.record(copy_plan);
         }
         d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
+        drop(d);
+        drop(retired_scroll);
         true
     }
 }
