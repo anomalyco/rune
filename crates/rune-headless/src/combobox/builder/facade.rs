@@ -38,7 +38,7 @@ impl<S: 'static> Combobox<S> {
         0 => "ErasedCombobox";
         ((impl Into<String>): label, placeholder, search_label)
         ((Option<&str>): current, current_label)
-        ((bool): external_filter, disabled, modal_wheel_outside, controls, wire_trigger_role)
+        ((bool): external_filter, disabled, modal_wheel_outside, controls, wire_trigger_role, multiple, close_on_choose)
         ((El): trigger, search_input, surface, list_container, empty_content, footer)
         (filter(predicate: impl Fn(&ComboboxOption, &str) -> bool + 'static))
         (filter_with(rank: impl Fn(&[ComboboxOption], &str) -> Vec<usize> + 'static))
@@ -58,11 +58,32 @@ impl<S: 'static> Combobox<S> {
         self.0.build_overlay(layer);
     }
 
+    /// Sets the ordered list of currently selected option IDs for multi-select mode.
+    pub fn selected<T: AsRef<str>>(mut self, ids: impl IntoIterator<Item = T>) -> Self {
+        self.0 = self.0.selected(ids);
+        self
+    }
+
+    /// Sets optional display labels matching [`Self::selected`] by index.
+    pub fn selected_labels<T: AsRef<str>>(mut self, labels: impl IntoIterator<Item = T>) -> Self {
+        self.0 = self.0.selected_labels(labels);
+        self
+    }
+
     /// Called when an enabled option is chosen via click or `Enter`.
     pub fn on_choose(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
         self.0 = self
             .0
             .on_choose_handler(Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)));
+        self
+    }
+
+    /// Called when a selected chip is removed via its remove button or by pressing `Backspace`
+    /// while the search field is empty. Falls back to [`Self::on_choose`] when unset.
+    pub fn on_remove(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
+        self.0 = self
+            .0
+            .on_remove_handler(Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)));
         self
     }
 

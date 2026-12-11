@@ -1,0 +1,131 @@
+//! Default multi-select trigger chrome: wrapping removable chips and disclosure chevron.
+
+use rune::{El, Icon, el, icon, row, text};
+use rune_headless::{
+    ComboboxOption, combobox_chip_key, combobox_chip_remove_key,
+    resolve_combobox_multi_trigger_value, resolve_combobox_selected_labels,
+};
+
+use super::ComboboxBind;
+use crate::overlays::overlay::trigger_key;
+use crate::{Kit, over};
+
+pub(super) struct MultiTriggerSpec<'a> {
+    pub(super) key: &'a str,
+    pub(super) open: bool,
+    pub(super) disabled: bool,
+    pub(super) fill: bool,
+    pub(super) width: f32,
+    pub(super) label: Option<&'a str>,
+    pub(super) placeholder: &'a str,
+    pub(super) current_label: Option<&'a str>,
+    pub(super) options: &'a [ComboboxOption],
+    pub(super) selected: &'a [String],
+    pub(super) selected_labels: Option<&'a [String]>,
+}
+
+pub(super) fn build_multi_trigger(
+    spec: MultiTriggerSpec<'_>,
+    k: &Kit,
+    bind: &dyn ComboboxBind,
+) -> El {
+    let c = &k.c;
+    let open = spec.open && !spec.disabled;
+    let name = spec.label.unwrap_or(spec.placeholder);
+    let trigger_value = resolve_combobox_multi_trigger_value(
+        spec.options,
+        spec.selected,
+        spec.selected_labels,
+        spec.current_label,
+    );
+    let sm = k.select_metrics();
+    let chevron: &'static Icon = if open { k.glyph.chevron_up } else { k.glyph.chevron_down };
+    let mut chips =
+        row().key("chips").grow(1.0).shrink().min_w(0.0).flex_wrap().gap(4.0).center_y();
+    if spec.selected.is_empty() {
+        chips = chips.child(
+            text(spec.placeholder)
+                .key("placeholder")
+                .font(k.ty.ui_compact)
+                .color(k.field_placeholder_color())
+                .truncate()
+                .a11y_hidden(),
+        );
+    } else {
+        let chip_h = k.text_size(20.0);
+        let btn_s = k.text_size(16.0);
+        let close_s = k.text_size(10.0);
+        for (id, label) in
+            resolve_combobox_selected_labels(spec.options, spec.selected, spec.selected_labels)
+        {
+            let mut remove_btn = el()
+                .key(combobox_chip_remove_key(spec.key, id))
+                .size(btn_s, btn_s)
+                .center()
+                .radius(k.radius.sm)
+                .role("button")
+                .label(format!("Remove {label}"))
+                .disabled(spec.disabled)
+                .focusable(!spec.disabled)
+                .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
+            if !spec.disabled {
+                remove_btn = bind
+                    .bind_chip_remove(k.apply_hover_motion(remove_btn.hover(c.hover)), id.to_owned());
+            }
+            let chip = row()
+                .key(combobox_chip_key(spec.key, id))
+                .h(chip_h)
+                .pl(6.0)
+                .pr(2.0)
+                .gap(2.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(c.layer_02)
+                .border(1.0, c.border_base)
+                .child(
+                    text(label)
+                        .key("label")
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .shrink()
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(remove_btn);
+            chips = chips.child(chip);
+        }
+    }
+    let chevron_el = el()
+        .size(sm.chevron_box, sm.chevron_box)
+        .center()
+        .child(icon(chevron, sm.chevron).key("chevron").color(c.icon_muted))
+        .a11y_hidden();
+    let base = row().center_y();
+    let mut t = if spec.fill { base.w_full().shrink() } else { base.w(spec.width) }
+        .key(trigger_key(&[spec.key, "-value"].concat()))
+        .min_h(k.text_size(28.0))
+        .pl(if spec.selected.is_empty() { 8.0 } else { 4.0 })
+        .pr(6.0)
+        .py(3.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .fill(if open { over(c.hover, c.bg_base) } else { c.bg_base })
+        .role("combobox")
+        .label(name)
+        .disabled(spec.disabled)
+        .focusable(!spec.disabled)
+        .child(chips)
+        .child(chevron_el);
+    if let Some(val) = trigger_value {
+        t = t.a11y_value(val);
+    }
+    t = k.elevate(t, k.elevation.input());
+    t = if open || spec.disabled {
+        t.no_focus_ring()
+    } else {
+        k.apply_hover_motion(
+            t.focus_within_ring(1.0, -1.0, c.border_focus).focus_within_flat().hover(c.hover),
+        )
+    };
+    k.disabled_dim(t, spec.disabled)
+}
