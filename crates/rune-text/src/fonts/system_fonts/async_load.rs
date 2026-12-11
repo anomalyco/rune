@@ -169,9 +169,7 @@ pub(super) enum FallbackJob {
     Cjk(Box<CjkJob>),
     MissingChars(Box<MissingCharsJob>),
     SystemMono,
-    InstalledFamily {
-        name: String,
-    },
+    InstalledFamily { name: String },
 }
 
 #[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
@@ -210,12 +208,8 @@ pub(super) enum FallbackResult {
         emoji: Option<Box<(String, Vec<PreloadedFont>)>>,
     },
     #[cfg(any(windows, target_vendor = "apple"))]
-    Emoji {
-        entries: Vec<PreloadedFont>,
-    },
-    Math {
-        entries: Vec<PreloadedFont>,
-    },
+    Emoji { entries: Vec<PreloadedFont> },
+    Math { entries: Vec<PreloadedFont> },
     Script {
         index: usize,
         entries: Vec<PreloadedFont>,
@@ -223,14 +217,8 @@ pub(super) enum FallbackResult {
     },
     Cjk(Box<CjkResult>),
     MissingChars(Box<MissingCharsResult>),
-    SystemMono {
-        preferred_family: Option<String>,
-        entries: Vec<PreloadedFont>,
-    },
-    InstalledFamily {
-        name: String,
-        entries: Vec<PreloadedFont>,
-    },
+    SystemMono { preferred_family: Option<String>, entries: Vec<PreloadedFont> },
+    InstalledFamily { name: String, entries: Vec<PreloadedFont> },
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -243,10 +231,7 @@ struct Inbox {
 
 impl Inbox {
     fn new() -> Self {
-        Self {
-            ready: AtomicBool::new(false),
-            results: Mutex::new(Vec::new()),
-        }
+        Self { ready: AtomicBool::new(false), results: Mutex::new(Vec::new()) }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -298,13 +283,9 @@ impl AsyncFallbacks {
     #[inline]
     pub(super) fn is_enabled(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
+        { false }
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.waker.is_some()
-        }
+        { self.waker.is_some() }
     }
 
     #[inline]
@@ -367,9 +348,14 @@ impl AsyncFallbacks {
         }
     }
 
-    /// Clears pending script/slot bits for a drained notification whose fonts are skipped because
-    /// system fonts are disabled, leaving no slot stuck pending.
-    pub(super) fn clear_pending_result(&mut self, result: &FallbackResult) {
+    /// Clears pending slot/script/Windows fast-path bits for a drained notification skipped while
+    /// system fonts are disabled, so no request stays stuck pending after re-enable.
+    pub(super) fn clear_pending_result(
+        &mut self,
+        result: &FallbackResult,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        windows_fast: &mut super::windows_fast_path::WindowsFastPathState,
+    ) {
         match result {
             #[cfg(not(windows))]
             FallbackResult::Symbols { .. } => {
@@ -386,9 +372,15 @@ impl AsyncFallbacks {
                 }
             }
             FallbackResult::SystemMono { .. } => self.clear_pending(FallbackSlot::SystemMono),
-            FallbackResult::Cjk(_)
-            | FallbackResult::MissingChars(_)
-            | FallbackResult::InstalledFamily { .. } => {}
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            FallbackResult::Cjk(res) => windows_fast.msyh.clear_pending(res.msyh_weights),
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            FallbackResult::MissingChars(res) => windows_fast
+                .segoe
+                .clear_pending(res.windows_segoe_styles, res.windows_text_symbols_checked),
+            #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+            FallbackResult::Cjk(_) | FallbackResult::MissingChars(_) => {}
+            FallbackResult::InstalledFamily { .. } => {}
         }
     }
 
@@ -412,15 +404,9 @@ impl AsyncFallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn enqueue(&mut self, job: FallbackJob) -> bool {
         #[cfg(test)]
-        if self.fail_enqueue {
-            return false;
-        }
-        if !system_fonts_enabled() {
-            return false;
-        }
-        let Some(waker) = self.waker.clone() else {
-            return false;
-        };
+        if self.fail_enqueue { return false; }
+        if !system_fonts_enabled() { return false; }
+        let Some(waker) = self.waker.clone() else { return false; };
         let inbox = Arc::downgrade(self.inbox.get_or_insert_with(|| Arc::new(Inbox::new())));
         dispatch_job(WorkItem { job, inbox, waker })
     }
@@ -672,7 +658,11 @@ impl TextSystem {
         }
         if !self.allows_system_fonts() {
             for result in &results {
-                self.fallbacks.async_load.clear_pending_result(result);
+                self.fallbacks.async_load.clear_pending_result(
+                    result,
+                    #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                    &mut self.fallbacks.windows_fast,
+                );
             }
             return false;
         }

@@ -64,7 +64,7 @@ pub(super) fn empty_fallback_result(job: &FallbackJob) -> FallbackResult {
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                 windows_text_entries: None,
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
-                windows_text_symbols_checked: false,
+                windows_text_symbols_checked: job.windows_text_symbols,
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                 windows_segoe_entries: Vec::new(),
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]

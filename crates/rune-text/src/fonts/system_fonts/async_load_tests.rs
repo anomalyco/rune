@@ -10,8 +10,12 @@ use rune_core::tok::TextStyle;
 use crate::TextSystem;
 
 use super::super::blobs;
+use super::super::windows_fast_path::{
+    MsyhEffect, MsyhEvent, MsyhState, MsyhWeights, SegoeEffect, SegoeEvent, SegoeState,
+    SegoeStyles, step_msyh, step_segoe,
+};
 use super::super::worker::OnDemandWorker;
-use super::{CjkResult, FallbackResult, FallbackSlot, SlotLoadState};
+use super::{CjkResult, FallbackResult, FallbackSlot, MissingCharsResult, SlotLoadState};
 
 static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -654,6 +658,11 @@ fn follow_async_fallbacks_with_system_fonts_disabled_clears_pending_without_regi
     assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono));
     assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts));
     ts.fallbacks.async_load.mark_script_pending(0);
+    step_msyh(&mut ts.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(MsyhWeights::REGULAR));
+    step_segoe(
+        &mut ts.fallbacks.windows_fast.segoe,
+        SegoeEvent::Enqueue { styles: SegoeStyles::REGULAR, with_text_symbols: true },
+    );
 
     ts.fallbacks.async_load.push_for_test(FallbackResult::Math {
         entries: vec![(mono_path.clone(), mono_blob.clone())],
@@ -664,9 +673,21 @@ fn follow_async_fallbacks_with_system_fonts_disabled_clears_pending_without_regi
     });
     ts.fallbacks.async_load.push_for_test(FallbackResult::Script {
         index: 0,
-        entries: vec![(mono_path, mono_blob)],
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
         mono_entries: Some(Vec::new().into_boxed_slice()),
     });
+    ts.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+        msyh_entries: vec![(mono_path.clone(), mono_blob.clone())],
+        msyh_weights: MsyhWeights::REGULAR,
+    })));
+    ts.fallbacks.async_load.push_for_test(FallbackResult::MissingChars(Box::new(MissingCharsResult {
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+        windows_text_entries: None,
+        windows_text_symbols_checked: true,
+        windows_segoe_entries: vec![(mono_path, mono_blob)],
+        windows_segoe_styles: SegoeStyles::REGULAR,
+    })));
 
     assert!(ts.async_fallbacks_ready());
     assert!(!ts.follow_async_fallbacks(), "disabled system fonts must skip font registration");
@@ -677,4 +698,21 @@ fn follow_async_fallbacks_with_system_fonts_disabled_clears_pending_without_regi
     assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::SystemMono));
     assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
     assert!(!ts.fallbacks.async_load.is_script_pending(0));
+    assert_eq!(ts.fallbacks.windows_fast.msyh, MsyhState::Idle);
+    assert_eq!(
+        step_msyh(&mut ts.fallbacks.windows_fast.msyh, MsyhEvent::Request(MsyhWeights::REGULAR)),
+        MsyhEffect::Load(MsyhWeights::REGULAR),
+    );
+    assert_eq!(ts.fallbacks.windows_fast.segoe, SegoeState::Idle);
+    assert_eq!(
+        step_segoe(
+            &mut ts.fallbacks.windows_fast.segoe,
+            SegoeEvent::Request {
+                styles: SegoeStyles::REGULAR,
+                needs_text_symbols: true,
+                text_symbols_loaded: false,
+            },
+        ),
+        SegoeEffect::Load { styles: SegoeStyles::REGULAR, allow_text_symbols: true },
+    );
 }

@@ -158,6 +158,22 @@ impl MsyhState {
             Self::Ready { loaded, .. } => loaded,
         }
     }
+
+    pub(in super::super) fn clear_pending(&mut self, weights: MsyhWeights) {
+        if weights.is_empty() {
+            return;
+        }
+        if let Self::Pending { loaded, used, pending, .. } = self {
+            *pending = pending.difference(weights);
+            if pending.is_empty() {
+                *self = if loaded.is_empty() && !*used {
+                    Self::Idle
+                } else {
+                    Self::Ready { loaded: *loaded, used: *used }
+                };
+            }
+        }
+    }
 }
 
 pub(in super::super) fn step_msyh(state: &mut MsyhState, event: MsyhEvent) -> MsyhEffect {
@@ -295,6 +311,25 @@ impl SegoeState {
 
     pub(in super::super) const fn text_symbols_pending(self) -> bool {
         matches!(self, Self::Pending { text_symbols_pending: true, .. })
+    }
+
+    pub(in super::super) fn clear_pending(&mut self, styles: SegoeStyles, clear_text_symbols: bool) {
+        if styles.is_empty() && !clear_text_symbols {
+            return;
+        }
+        if let Self::Pending { loaded, pending, text_symbols_pending, .. } = self {
+            *pending = pending.difference(styles);
+            if clear_text_symbols {
+                *text_symbols_pending = false;
+            }
+            if pending.is_empty() {
+                *self = if loaded.is_empty() {
+                    Self::Idle
+                } else {
+                    Self::Ready { loaded: *loaded }
+                };
+            }
+        }
     }
 }
 
