@@ -37,6 +37,7 @@ use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManag
 use super::text::undo::UndoGestureState;
 
 mod lifecycle;
+mod pointer;
 mod scale;
 #[cfg(test)]
 mod scale_tests;
@@ -84,6 +85,7 @@ struct ViewCell {
     inner: RefCell<Option<ViewInner>>,
     text_host: RefCell<TextInputHost>,
     selection_host: RefCell<selection::SelectionUiHost>,
+    pointer_host: RefCell<pointer::PointerHost>,
 }
 
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
@@ -124,6 +126,50 @@ pub(super) unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<A
     }
     // SAFETY: `view` is a live, non-deallocating `RuneView *` on the main thread.
     unsafe { Retained::retain(view) }
+}
+
+pub(super) unsafe fn query_pointer_target(
+    view: &Retained<AnyObject>,
+    x: f32,
+    y: f32,
+) -> crate::runtime::PointerTarget {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return crate::runtime::PointerTarget::default();
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return crate::runtime::PointerTarget::default();
+    }
+    // Keep the immutable `ViewInner` borrow strictly scoped inside `EventPump::guard_read` so any
+    // reentrant `Event::Destroy` fired from an app `pointer_map` callback is deferred until the
+    // borrow drops and drained even if the callback unwinds, ensuring `Effect::Shutdown` is never
+    // skipped.
+    let Some(target) = cell_ref.pump.guard_read(
+        || {
+            let Ok(guard) = cell_ref.inner.try_borrow() else {
+                return crate::runtime::PointerTarget::default();
+            };
+            guard
+                .as_ref()
+                .map_or_else(crate::runtime::PointerTarget::default, |inner| {
+                    inner.app.pointer_target_at(x, y)
+                })
+        },
+        |ev| {
+            // SAFETY: `view` is strongly retained on the main thread and `cell_ref.inner` is
+            // unborrowed once `read` exits (normally or via unwind).
+            unsafe { step_view_retained(view, ev) };
+        },
+    ) else {
+        return crate::runtime::PointerTarget::default();
+    };
+    if !cell_ref.slot.is_alive() {
+        return crate::runtime::PointerTarget::default();
+    }
+    target
 }
 
 pub(super) unsafe fn query_can_perform(this: *mut AnyObject, action: EditAction) -> bool {
@@ -320,6 +366,9 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     let scroll_top = unsafe {
         top::ScrollToTopSentinel::attach(&*view, Arc::clone(&slot), frame.size.width as f32)
     };
+    // SAFETY: main-thread UIKit setup attaching `UIHoverGestureRecognizer` and
+    // `UIPointerInteraction` (iPadOS 13.4+) when available on the running OS.
+    let pointer_host = unsafe { pointer::PointerHost::attach(&*view, Arc::clone(&slot)) };
     let native_views = {
         let nv = crate::native_view::ios::NativeViews::default();
         let wake_nv = waker.clone();
@@ -350,6 +399,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         })),
         text_host: RefCell::new(TextInputHost::default()),
         selection_host: RefCell::new(selection::SelectionUiHost::default()),
+        pointer_host: RefCell::new(pointer_host),
     }));
     // SAFETY: `view` is the freshly initialized `RuneView`; `set_cell_ptr` writes `_runeState`
     // through `Ivar::load_ptr` without forming `&mut AnyObject` while `WakeSlot` and observers

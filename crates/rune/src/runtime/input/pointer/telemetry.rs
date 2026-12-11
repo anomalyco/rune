@@ -5,6 +5,22 @@ use crate::TouchPhase;
 
 use super::*;
 
+/// Resolved cursor shape and hovered element geometry in logical window points (`to_window`),
+/// used by native pointer-region hosts such as iPadOS `UIPointerInteraction`.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PointerTarget {
+    pub cursor: crate::el::Cursor,
+    /// Stable node or inline-link identity (`0` when over empty background or override).
+    pub target_id: u64,
+    /// Clipped element bounding box `[x, y, w, h]` in logical window points.
+    pub rect: Option<[f32; 4]>,
+    /// Element corner radius in logical window points (`>= 0.0`).
+    pub corner_radius: f32,
+    /// Preferred vertical I-beam length in logical window points when `cursor == Cursor::Text`.
+    pub beam_length: Option<f32>,
+}
+
 /// Active and last-observed pointer telemetry stored on `PointerState`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::runtime) struct TelemetryState {
@@ -169,7 +185,7 @@ impl RuntimeCore {
     /// the touch pipeline (`touch() == true`, scroll panning, touch long-press), while stylus and
     /// indirect pointer events (`Pen` / `Mouse`) unify on hover/pointer routing (`touch() == false`).
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     pub(crate) fn dispatch_platform_pointer(
         &mut self,
         app: &mut dyn AppDriver,
@@ -187,9 +203,10 @@ impl RuntimeCore {
         }
     }
 
-    /// Routes a platform hover move (e.g. Android `onHoverEvent` for stylus or mouse) through
-    /// hover observation while preserving pointer kind, ID, and metrics.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// Routes a platform hover move (e.g. Android `onHoverEvent` or iPadOS
+    /// `UIHoverGestureRecognizer` for stylus or mouse) through hover observation while preserving
+    /// pointer kind, ID, and metrics.
+    #[cfg_attr(not(any(test, target_os = "android", target_os = "ios")), allow(dead_code))]
     pub(crate) fn dispatch_platform_hover(
         &mut self,
         app: &dyn ViewDriver,
@@ -198,6 +215,87 @@ impl RuntimeCore {
         telemetry: PointerTelemetry,
     ) -> bool {
         self.with_pointer_telemetry(telemetry, |rt| rt.observe_pointer(app, x, y))
+    }
+
+    /// Resolves the hovered cursor and element geometry in logical window points (`to_window`)
+    /// at view point `(x, y)`, for hosts with native pointer regions (such as iPadOS
+    /// `UIPointerInteraction`).
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn pointer_target_at(&self, x: f32, y: f32) -> PointerTarget {
+        if !self.in_viewport(x, y) {
+            return PointerTarget::default();
+        }
+        if let Some(override_cursor) = self.pointer.cursor_override {
+            return PointerTarget { cursor: override_cursor, ..PointerTarget::default() };
+        }
+        if let Some(pan) = self.autoscroll_cursor() {
+            return PointerTarget { cursor: pan, ..PointerTarget::default() };
+        }
+        let (cursor, owner, link_idx) = self.resolve_cursor_at(x, y);
+        let Some(i) = owner else {
+            return PointerTarget { cursor, ..PointerTarget::default() };
+        };
+        let n = &self.tree.nodes[i];
+        let target_id = match link_idx {
+            Some(k) => n.id.0 ^ ((k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            None => n.id.0,
+        };
+        let zoom = self.zoom();
+        let drawn_scale = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+        let node_edges = self.node_conservative_screen_rect(i).map(|(r, _)| r);
+        let view_edges = if let Some(k) = link_idx {
+            let boxes = self.link_boxes_for(i, k, self.drawn_edges(i));
+            let hit_box = boxes
+                .iter()
+                .find(|&&(_, r)| contains(r, x, y))
+                .or_else(|| boxes.first())
+                .map(|&(_, r)| r);
+            match (hit_box, node_edges) {
+                (Some(lb), Some(ne)) => {
+                    let clipped = crate::runtime::rect::intersect(lb, ne);
+                    (clipped[0] < clipped[2] && clipped[1] < clipped[3]).then_some(clipped)
+                }
+                (Some(lb), None) => Some(lb),
+                (None, ne) => ne,
+            }
+        } else {
+            node_edges
+        };
+        let rect = view_edges.and_then(|e| {
+            let w = self.to_window(e);
+            let rw = w[2] - w[0];
+            let rh = w[3] - w[1];
+            (w.iter().all(|v| v.is_finite()) && rw > 0.0 && rh > 0.0)
+                .then_some([w[0], w[1], rw, rh])
+        });
+        let corner_radius = if link_idx.is_some() {
+            4.0 * zoom
+        } else {
+            let radii = self
+                .scene
+                .presented(n.id)
+                .map_or_else(|| n.vis.radii(), |p| p.radius.0);
+            let max_r = radii.into_iter().fold(0.0f32, f32::max);
+            if max_r.is_finite() && max_r > 0.0 { max_r * drawn_scale * zoom } else { 0.0 }
+        };
+        let beam_length = (cursor == crate::el::Cursor::Text)
+            .then(|| {
+                n.text_spec()
+                    .map(|spec| spec.style.line_px() * drawn_scale * zoom)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| rect.map(|r| r[3]))
+            })
+            .flatten();
+        PointerTarget { cursor, target_id, rect, corner_radius, beam_length }
+    }
+
+    /// Resolves the hovered [`PointerTarget`] at the current runtime pointer position.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn current_pointer_target(&self) -> PointerTarget {
+        match self.pointer.pos {
+            Some((x, y)) => self.pointer_target_at(x, y),
+            None => PointerTarget::default(),
+        }
     }
 }
 
@@ -277,7 +375,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn dispatch_platform_pointer(
         &mut self,
@@ -291,5 +389,73 @@ impl<S: 'static> Runtime<S> {
         self.with_scoped_driver(|core, app| {
             core.dispatch_platform_pointer(app, id, phase, x, y, time, telemetry);
         });
+    }
+
+    /// Maps a logical window-point hover move `(x, y)` through the installed pointer map (or
+    /// default [`Self::zoom`]) and routes it with explicit W3C pointer telemetry, leaving hover
+    /// when mapped off-plane (`None`).
+    #[cfg(any(target_os = "ios", test))]
+    #[inline]
+    pub(crate) fn dispatch_window_hover(
+        &mut self,
+        x: f32,
+        y: f32,
+        telemetry: PointerTelemetry,
+    ) -> bool {
+        self.with_scoped_driver(|core, app| match core.map_window_point(app, x, y) {
+            Some((vx, vy)) => core.dispatch_platform_hover(app, vx, vy, telemetry),
+            None => core.observe_pointer_leave(),
+        })
+    }
+
+    /// Maps a logical window-point touch or stylus event `(x, y)` through the installed pointer
+    /// map (or default [`Self::zoom`]) and routes finger contacts through the touch pipeline
+    /// while routing stylus and indirect pointers through the unified hover/pointer pipeline.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(any(target_os = "ios", test))]
+    #[inline]
+    pub(crate) fn dispatch_window_platform_pointer(
+        &mut self,
+        id: u64,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        time: f64,
+        telemetry: PointerTelemetry,
+    ) -> bool {
+        self.with_scoped_driver(|core, app| {
+            let mapped = core.map_window_point(app, x, y);
+            if telemetry.kind == PointerKind::Touch {
+                let zoom = core.zoom();
+                let scaled = PointerTelemetry {
+                    metrics: telemetry.metrics.map(|m| m.div_contact_size(zoom)),
+                    ..telemetry
+                };
+                core.with_pointer_telemetry(scaled, |rt| {
+                    rt.dispatch_mapped_touch(
+                        app,
+                        id,
+                        phase,
+                        mapped,
+                        time,
+                        cx::PrimaryPointer::Touch,
+                    )
+                })
+            } else {
+                core.dispatch_mapped_phased_pointer(app, phase, mapped, telemetry)
+            }
+        })
+    }
+
+    /// Resolves the hovered element's cursor and geometry in logical window points at window
+    /// point `(x, y)` (mapped through the installed pointer map or default [`Self::zoom`]).
+    #[cfg(any(target_os = "ios", test))]
+    #[inline]
+    pub(crate) fn pointer_target_at_window(&self, x: f32, y: f32) -> PointerTarget {
+        let (core, app) = self.split();
+        match core.map_window_point(&app, x, y) {
+            Some((vx, vy)) => core.pointer_target_at(vx, vy),
+            None => PointerTarget::default(),
+        }
     }
 }

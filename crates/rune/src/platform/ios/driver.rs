@@ -77,6 +77,10 @@ pub(super) trait IosApp {
     fn scroll_to_top(&mut self) -> bool;
     fn will_terminate(&mut self);
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry);
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool;
+    fn pointer_leave(&mut self) -> bool;
+    fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget;
+    fn current_pointer_target(&self) -> crate::runtime::PointerTarget;
     fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool);
     fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState);
     fn keys_lost(&mut self);
@@ -485,8 +489,36 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) {
         if let Some(host) = &mut self.host {
-            host.runtime_mut().dispatch_platform_pointer(id, phase, x, y, time_secs, telemetry);
+            host.runtime_mut().dispatch_window_platform_pointer(id, phase, x, y, time_secs, telemetry);
         }
+    }
+
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|host| host.runtime_mut().dispatch_window_hover(x, y, telemetry))
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|host| host.runtime_mut().core_mut().observe_pointer_leave())
+    }
+
+    fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget {
+        self.host
+            .as_ref()
+            .map_or_else(crate::runtime::PointerTarget::default, |host| {
+                host.runtime().pointer_target_at_window(x, y)
+            })
+    }
+
+    fn current_pointer_target(&self) -> crate::runtime::PointerTarget {
+        self.host
+            .as_ref()
+            .map_or_else(crate::runtime::PointerTarget::default, |host| {
+                host.runtime().core().current_pointer_target()
+            })
     }
 
     fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool) {

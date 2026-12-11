@@ -42,6 +42,9 @@ mod files;
 mod host;
 #[cfg(test)]
 mod host_tests;
+pub(crate) mod hover;
+#[cfg(test)]
+mod hover_tests;
 pub(crate) mod insets;
 #[cfg(test)]
 mod insets_tests;

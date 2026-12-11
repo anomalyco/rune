@@ -10,6 +10,7 @@
 use crate::machine::{Attempt, Effects, Seq};
 use crate::{KeyModifierState, Mods, SystemAccent};
 
+use super::hover;
 use super::insets;
 use super::keys::{HeldKeys, RepeatState};
 use super::lifecycle;
@@ -116,6 +117,7 @@ pub(crate) struct State {
     pub(crate) prefs: SystemPrefs,
     pub(crate) display_features: Vec<crate::DisplayFeature>,
     pub(crate) touches: TouchTracker,
+    pub(crate) hovering: bool,
     pub(crate) key_repeat: RepeatState,
     repeat_seq: Seq,
     pub(crate) held_keys: HeldKeys,
@@ -140,6 +142,7 @@ impl Default for State {
             prefs: SystemPrefs::default(),
             display_features: Vec::new(),
             touches: TouchTracker::default(),
+            hovering: false,
             key_repeat: RepeatState::default(),
             repeat_seq: Seq::default(),
             held_keys: HeldKeys::default(),
@@ -398,6 +401,34 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if !state.touches.record_with_kind(id, telemetry.kind, phase) { return effects; }
             effects.push(Effect::Touch { id, phase, x, y, time_secs: touch::sanitize_timestamp(time_secs), telemetry });
             ensure_link_running(state, &mut effects);
+        }
+        Event::Hover { raw_state, x, y, telemetry } => {
+            if !matches!(state.surface, Surface::Attached { .. }) { return effects; }
+            match hover::gesture_action_from_raw(raw_state) {
+                Some(hover::HoverGestureAction::Move) => {
+                    if !state.foreground { return effects; }
+                    let Some((x, y)) = touch::sanitize_point(x, y) else { return effects; };
+                    state.hovering = true;
+                    effects.push(Effect::PointerHover {
+                        x,
+                        y,
+                        telemetry: hover::raw_hover_to_pointer(telemetry),
+                    });
+                }
+                Some(hover::HoverGestureAction::Leave) => {
+                    if state.hovering {
+                        state.hovering = false;
+                        effects.push(Effect::PointerLeave);
+                    }
+                }
+                None => {}
+            }
+        }
+        Event::HoverLeave => {
+            if matches!(state.surface, Surface::Attached { .. }) && state.hovering {
+                state.hovering = false;
+                effects.push(Effect::PointerLeave);
+            }
         }
         event @ (Event::KeyDown(_) | Event::KeyChanged(_) | Event::KeyUp(_) | Event::KeyRepeatTimer(_)) => {
             key_step::step_key(state, event, &mut effects);

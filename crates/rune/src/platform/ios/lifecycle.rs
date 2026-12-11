@@ -7,9 +7,12 @@
 //! callback), Dynamic Type scaling across every `UIContentSizeCategory` size, and lifecycle
 //! notification decoding are verified off-device.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::thread;
 
 use crate::platform::text_scale;
 
@@ -216,18 +219,45 @@ pub(crate) struct EventPump {
 struct ActiveGuard<'a> {
     active: &'a Cell<bool>,
     destroy_queued: &'a Cell<bool>,
-    deferred: &'a RefCell<VecDeque<Event>>,
 }
 
 impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
+        // Release the active reentrancy gate without discarding queued lifecycle events (such as
+        // a deferred `Event::Destroy`), so the next dispatch or `dealloc` still drains them.
         self.active.set(false);
-        // If `handle` unwound with deferred events still queued, drop them and allow a later
-        // `Destroy` (for example from `dealloc`) to complete teardown.
-        let mut deferred = self.deferred.borrow_mut();
-        if !deferred.is_empty() {
-            deferred.clear();
-            self.destroy_queued.set(false);
+        self.destroy_queued.set(false);
+    }
+}
+
+struct ReadGuard<'a, F: FnMut(Event)> {
+    pump: &'a EventPump,
+    drain: F,
+}
+
+impl<F: FnMut(Event)> Drop for ReadGuard<'_, F> {
+    fn drop(&mut self) {
+        self.pump.active.set(false);
+        self.pump.destroy_queued.set(false);
+        let mut pending = std::mem::take(&mut *self.pump.deferred.borrow_mut());
+        let mut first_panic: Option<Box<dyn Any + Send>> = None;
+        loop {
+            let next = pending
+                .pop_front()
+                .or_else(|| self.pump.deferred.borrow_mut().pop_front());
+            let Some(ev) = next else {
+                break;
+            };
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| (self.drain)(ev)))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+        }
+        if let Some(payload) = first_panic
+            && !thread::panicking()
+        {
+            resume_unwind(payload);
         }
     }
 }
@@ -244,7 +274,19 @@ impl EventPump {
 
     /// Dispatches `event` immediately if idle, or defers it to the active outer dispatch if
     /// called reentrantly. Events arriving after `Event::Destroy` has been accepted are dropped.
+    #[cfg(test)]
     pub(crate) fn dispatch(&self, event: Event, mut handle: impl FnMut(Event)) {
+        self.dispatch_handled(event, |ev| {
+            handle(ev);
+            true
+        });
+    }
+
+    /// Dispatches `event` immediately if idle, or defers it to the active outer dispatch if
+    /// called reentrantly. `handle` returns `true` once it processed the event; returning `false`
+    /// for `Event::Destroy` (e.g. when `ViewInner` was borrowed) leaves `destroyed` unset so a
+    /// subsequent teardown still runs `Effect::Shutdown`.
+    pub(crate) fn dispatch_handled(&self, event: Event, mut handle: impl FnMut(Event) -> bool) {
         if self.destroyed.get() || self.destroy_queued.get() {
             return;
         }
@@ -260,21 +302,34 @@ impl EventPump {
         let _guard = ActiveGuard {
             active: &self.active,
             destroy_queued: &self.destroy_queued,
-            deferred: &self.deferred,
         };
 
         let mut run = |ev: Event| {
             if self.destroyed.get() {
                 return;
             }
-            if matches!(ev, Event::Destroy) {
+            let is_destroy = matches!(ev, Event::Destroy);
+            if is_destroy {
                 self.destroyed.set(true);
                 self.destroy_queued.set(false);
             }
-            handle(ev);
+            if !handle(ev) && is_destroy {
+                self.destroyed.set(false);
+            }
         };
 
-        run(event);
+        let has_deferred = !self.deferred.borrow().is_empty();
+        if has_deferred {
+            let mut deferred = self.deferred.borrow_mut();
+            if matches!(event, Event::Destroy)
+                || deferred.iter().any(|ev| matches!(ev, Event::Destroy))
+            {
+                self.destroy_queued.set(true);
+            }
+            deferred.push_back(event);
+        } else {
+            run(event);
+        }
         loop {
             let next = self.deferred.borrow_mut().pop_front();
             let Some(next) = next else {
@@ -282,5 +337,33 @@ impl EventPump {
             };
             run(next);
         }
+    }
+
+    /// Marks the pump active across a read-only `ViewInner` borrow that may invoke app callbacks
+    /// (such as a custom `pointer_map`), deferring any reentrant events—including `Event::Destroy`
+    /// —until the borrow drops so `Effect::Shutdown` is never skipped.
+    ///
+    /// Returns `None` when the pump is already active or tearing down. Otherwise invokes `read`
+    /// and drains every deferred event through `drain` once the read borrow ends—even if `read`
+    /// unwinds—before returning `Some(result)` on normal completion.
+    pub(crate) fn guard_read<R>(
+        &self,
+        read: impl FnOnce() -> R,
+        drain: impl FnMut(Event),
+    ) -> Option<R> {
+        if self.active.get() || self.destroyed.get() || self.destroy_queued.get() {
+            return None;
+        }
+        self.active.set(true);
+        let _guard = ReadGuard { pump: self, drain };
+        let destroy_pending = self
+            .deferred
+            .borrow()
+            .iter()
+            .any(|ev| matches!(ev, Event::Destroy));
+        if destroy_pending {
+            return None;
+        }
+        Some(read())
     }
 }
