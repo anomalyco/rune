@@ -267,6 +267,7 @@ impl RuntimeCore {
             painted: bool,
             new_overlaps: bool,
             unquantized_tri: bool,
+            unboxed_rect: bool,
             abs_start: usize,
             abs_end: usize,
             scratch_start: usize,
@@ -356,6 +357,7 @@ impl RuntimeCore {
                     painted: false,
                     new_overlaps: false,
                     unquantized_tri: false,
+                    unboxed_rect: false,
                     abs_start: 0,
                     abs_end: 0,
                     scratch_start: 0,
@@ -389,6 +391,8 @@ impl RuntimeCore {
             }
             let spliced_rev = sb.resolved_rev().unwrap_or(snapped_rev);
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
+            let unboxed_rect = slot.emit.snaps
+                && new_shape.as_deref().is_some_and(crate::el::shape_has_unboxed_rect);
             let scratch_start = scratch.len();
             let unquantized_tri = new_shape.as_deref().is_some_and(|shape| {
                 shape_patch::emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
@@ -409,6 +413,7 @@ impl RuntimeCore {
                 painted: true,
                 new_overlaps,
                 unquantized_tri,
+                unboxed_rect,
                 abs_start,
                 abs_end,
                 scratch_start,
@@ -444,10 +449,10 @@ impl RuntimeCore {
                     slot.had_overlaps = p.new_overlaps;
                 }
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.unquantized_tri);
+                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.unquantized_tri, p.unboxed_rect);
             } else {
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, false);
+                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, false, false);
             }
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
@@ -475,6 +480,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
+        self.paint.fast.node_unboxed_rect_shape = false;
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
         let now = self.t;
@@ -538,10 +544,13 @@ impl RuntimeCore {
             };
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
-            if let Some(shape) = resolved.as_deref()
-                && shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines))
-            {
-                self.paint.keep.node_unquantized_tri = true;
+            if let Some(shape) = resolved.as_deref() {
+                if emit.snaps && crate::el::shape_has_unboxed_rect(shape) {
+                    self.paint.fast.node_unboxed_rect_shape = true;
+                }
+                if shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines)) {
+                    self.paint.keep.node_unquantized_tri = true;
+                }
             }
             if is_versioned {
                 self.paint.fast.pending_shape_slot = Some(shape_patch::PendingShapeSlot {

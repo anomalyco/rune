@@ -233,16 +233,12 @@ impl RuntimeCore {
             // keep true eased coordinates intact without post-hoc slice translation or rounding.
             (0.0, 0.0, gliding, cap.base_bounds)
         } else {
-            let mut has_integer_baked = false;
+            let mut has_atlas_glyph = false;
             let mut has_triangle = false;
             for inst in &self.instances[inst_start..] {
                 match inst.kind() {
-                    Some(Kind::Triangle) => {
-                        has_integer_baked = true;
-                        has_triangle = true;
-                    }
-                    Some(Kind::Segment) => has_integer_baked = true,
-                    Some(Kind::Glyph) if inst.radii[3] == 0.0 => has_integer_baked = true,
+                    Some(Kind::Triangle) => has_triangle = true,
+                    Some(Kind::Glyph) if inst.radii[3] == 0.0 => has_atlas_glyph = true,
                     _ => {}
                 }
             }
@@ -255,12 +251,15 @@ impl RuntimeCore {
                 && (self.paint.keep.subtree_shift_vis_cleared(cap.node_index)
                     || self.subtree_has_unquantized_shape_ops(cap.node_index));
             // Match `shift.rs` and `cycle/scroll.rs`: when the fallback slice contains an atlas
-            // mask / unboxed shape or `pixel_snap.easing()` is active under a fractional pose,
-            // or contains unquantized / expanded-stroke triangles under ANY nonzero shift (integer
-            // or fractional — since `f32` vertex addition is not associative across exponent
-            // binades), reject retained slice translation and force a fresh paint pass with the
-            // live pose baked into `build()` instead of calling `Instance::translate`.
-            if ((is_frac && (has_integer_baked || self.paint.pixel_snap.easing()))
+            // glyph mask, an unboxed window-snapped rect shape, or `pixel_snap.easing()` is
+            // active under a fractional pose, or contains unquantized / expanded-stroke triangles
+            // under ANY nonzero shift (integer or fractional — since `f32` vertex addition is not
+            // associative across exponent binades), reject retained slice replay and force a fresh
+            // paint pass with the true eased coordinates.
+            if ((is_frac
+                && (has_atlas_glyph
+                    || self.paint.pixel_snap.easing()
+                    || self.subtree_has_unboxed_rect_shape(cap.node_index)))
                 || (has_shift && has_unquantized_tri))
                 && let Some(bridge) = self.paint.present.as_deref_mut()
                 && !bridge.fallback_fresh_ids.iter().any(|&(id, _)| id == cap.spec.id)

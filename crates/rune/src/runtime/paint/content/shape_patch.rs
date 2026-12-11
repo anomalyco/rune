@@ -91,6 +91,7 @@ pub(in crate::runtime) struct PaintFastState {
     /// after non-recording or non-spliceable passes.
     pub(super) painted_revs: HashMap<NodeId, (u32, u64)>,
     pub(in crate::runtime::paint) pending_shape_slot: Option<PendingShapeSlot>,
+    pub(in crate::runtime::paint) node_unboxed_rect_shape: bool,
     pub(super) splice_scratch: Vec<Instance>,
     pub(in crate::runtime) had_any_surface: bool,
     pub(in crate::runtime) had_unkeepable_image: bool,
@@ -135,6 +136,7 @@ impl PaintFastState {
     #[inline]
     pub(in crate::runtime) fn begin_build(&mut self, tree_order: bool) {
         self.pending_shape_slot = None;
+        self.node_unboxed_rect_shape = false;
         self.had_any_surface = false;
         self.had_unkeepable_image = false;
         self.had_painted_loop = false;
@@ -294,8 +296,8 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
         paint::shape::RectSnap::Window {
             origin_pt: shape.view_box.is_none().then_some(a.origin_pt),
             s,
-            rigid: if shape.view_box.is_some() { [0.0; 2] } else { a.rigid },
-            shift: if shape.view_box.is_some() { [0.0; 2] } else { a.rigid_shift },
+            rigid: if shape.view_box.is_some() { a.rigid_shift } else { a.rigid },
+            shift: a.rigid_shift,
         }
     } else {
         let exact_origin = match shape.view_box {
@@ -622,6 +624,8 @@ impl RuntimeCore {
                 ok = false; break;
             }
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
+            let unboxed_rect = slot.emit.snaps
+                && new_shape.as_deref().is_some_and(crate::el::shape_has_unboxed_rect);
             let scratch_start = scratch.len();
             let unquantized_tri = new_shape.as_deref().is_some_and(|shape| {
                 emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
@@ -643,7 +647,7 @@ impl RuntimeCore {
             patches.push(LoopShapePatch {
                 node_idx: i, node_id: n.id, node_epoch: n.epoch, rev: spliced_rev,
                 shape_size: slot.emit.shape_size, staged_shape: new_shape, new_overlaps,
-                unquantized_tri, abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
+                unquantized_tri, unboxed_rect, abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
             });
         }
 
@@ -699,7 +703,7 @@ impl RuntimeCore {
                 slot.had_overlaps = p.new_overlaps;
             }
             self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.unquantized_tri);
+            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.unquantized_tri, p.unboxed_rect);
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
@@ -732,6 +736,7 @@ struct LoopShapePatch {
     staged_shape: Option<std::rc::Rc<crate::Shape>>,
     new_overlaps: bool,
     unquantized_tri: bool,
+    unboxed_rect: bool,
     abs_start: usize,
     abs_end: usize,
     scratch_start: usize,

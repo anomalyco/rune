@@ -72,8 +72,49 @@ impl RuntimeCore {
         false
     }
 
-    /// Returns `true` when `root_idx`'s subtree contains text or shape leaves that can emit
-    /// integer-baked atlas glyph masks or unboxed `Segment`/`Triangle` primitives.
+    /// Returns `true` when `root_idx`'s subtree contains a pixel-snapped shape leaf whose
+    /// resolved `Shape` has an unboxed window-snapped `Op::Rect` / `Op::RectGradient`.
+    pub(in crate::runtime::paint) fn subtree_has_unboxed_rect_shape(&self, root_idx: usize) -> bool {
+        let n_nodes = self.tree.nodes.len();
+        for j in root_idx..n_nodes {
+            if j > root_idx && !self.is_descendant_of(j, root_idx) {
+                break;
+            }
+            let node = &self.tree.nodes[j];
+            if node.vis_flags.no_pixel_snap() {
+                continue;
+            }
+            let Some(vc) = node.vis.cold.get() else {
+                continue;
+            };
+            let unboxed_rect = vc
+                .shape
+                .as_deref()
+                .is_some_and(crate::el::shape_has_unboxed_rect)
+                || vc
+                    .shape_builder
+                    .as_deref()
+                    .is_some_and(|sb| sb.cached_has_unboxed_rect() == Some(true));
+            if unboxed_rect {
+                let mut snap_off = false;
+                let mut cur = node.parent();
+                while let Some(p) = cur {
+                    if self.tree.nodes[p].vis_flags.no_pixel_snap() {
+                        snap_off = true;
+                        break;
+                    }
+                    cur = self.tree.nodes[p].parent();
+                }
+                if !snap_off {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `root_idx`'s subtree contains text, grid, or pixel-snapped unboxed-rect
+    /// shape leaves that emit integer-baked atlas glyph masks or `origin_pt`-snapped rects.
     fn subtree_has_integer_baked_leaves(&self, root_idx: usize) -> bool {
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
@@ -83,14 +124,12 @@ impl RuntimeCore {
             let node = &self.tree.nodes[j];
             if node.text().is_some()
                 || node.text_spec().is_some()
-                || node.vis.cold.get().is_some_and(|vc| {
-                    vc.grid.is_some() || vc.shape.is_some() || vc.shape_builder.is_some()
-                })
+                || node.vis.cold.get().is_some_and(|vc| vc.grid.is_some())
             {
                 return true;
             }
         }
-        false
+        self.subtree_has_unboxed_rect_shape(root_idx)
     }
 
     /// Returns `true` when `root_idx`'s subtree contains shape or grid ops that can emit

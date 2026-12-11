@@ -3,7 +3,16 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::shape::Shape;
+use crate::shape::{Op, Shape};
+
+/// Returns `true` when `shape` has `view_box.is_none()` and contains any `Op::Rect` or
+/// `Op::RectGradient`, whose edges snap from `f32` `origin_pt` via `grid(v, s)` instead of
+/// translating rigidly with the node's `r_paint_exact` / `r` origin.
+#[inline]
+pub(crate) fn shape_has_unboxed_rect(shape: &Shape) -> bool {
+    shape.view_box.is_none()
+        && shape.ops.iter().any(|op| matches!(op, Op::Rect { .. } | Op::RectGradient { .. }))
+}
 
 /// How passive revisioned shapes (`El::shape_with_rev`) sample their revision cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +99,13 @@ impl ShapeBuilder {
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
         matches!(self.source, ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_))
+    }
+
+    /// Inspects the cached [`Shape`] (if already resolved) without invoking the builder closure,
+    /// returning whether it contains an unboxed `Op::Rect` or `Op::RectGradient`.
+    #[inline]
+    pub(crate) fn cached_has_unboxed_rect(&self) -> Option<bool> {
+        self.cached.borrow().as_ref().map(|(_, sh)| shape_has_unboxed_rect(sh))
     }
 
     #[inline]

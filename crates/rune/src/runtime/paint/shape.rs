@@ -321,10 +321,10 @@ fn resolve_rect_edges(rect: &[f32; 4], origin: [f32; 2], k: [f32; 2], rect_snap:
                     [px(ox + rx), px(oy + ry), px(ox + rx + rw), px(oy + ry + rh)]
                 }
                 None => [
-                    origin[0] + rx * k[0],
-                    origin[1] + ry * k[1],
-                    origin[0] + (rx + rw) * k[0],
-                    origin[1] + (ry + rh) * k[1],
+                    origin[0] + pixel_snap::quantize_px(rx * k[0]),
+                    origin[1] + pixel_snap::quantize_px(ry * k[1]),
+                    origin[0] + pixel_snap::quantize_px((rx + rw) * k[0]),
+                    origin[1] + pixel_snap::quantize_px((ry + rh) * k[1]),
                 ],
             };
             pixel_snap::snap_with_shift(edge_px, [0.0; 4], rigid, shift, None, |_, c| c).0
