@@ -575,7 +575,14 @@ pub(crate) fn read_file_or_ktx2(
         Ok(e) => e,
         Err(e) => return Some(Err(DecodeFailure::from(e))),
     };
+    let file_len = handle_meta.len();
     let mut read_range = |offset: u64, len: usize| -> Result<Vec<u8>, DecodeFailure> {
+        let Some(end) = offset.checked_add(len as u64) else {
+            return Err(DecodeFailure::from(ImageError("KTX2 range offset overflow".into())));
+        };
+        if end > file_len {
+            return Err(DecodeFailure::from(ImageError("truncated KTX2 file".into())));
+        }
         file.seek(SeekFrom::Start(offset)).map_err(io_err)?;
         let mut buf = vec![0u8; len];
         file.read_exact(&mut buf).map_err(io_err)?;

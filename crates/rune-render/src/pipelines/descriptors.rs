@@ -261,7 +261,8 @@ pub(crate) fn sampled_image_view_mip(images: &wgpu::Texture, mip: u32) -> wgpu::
 }
 
 /// Creates the `@binding(6)` (`images_plain`) texture view for mip `mip`: a non-sRGB alias for an
-/// aliasable image texture (`alias_plain == true`), or the texture's default format otherwise.
+/// aliasable `*_Srgb` image texture (`alias_plain == true`), or the texture's default format
+/// otherwise (linear `*_Unorm` textures bypass `images_plain` in `shader.wgsl` via `IMAGE_FLAG_LINEAR`).
 #[inline]
 pub(crate) fn plain_image_view_mip(
     device: &wgpu::Device,

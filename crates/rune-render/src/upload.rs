@@ -32,7 +32,6 @@ pub use block_hash::{
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
-pub(crate) use compressed::BlockGpuTexture;
 pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
 

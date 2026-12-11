@@ -356,3 +356,221 @@ fn display_p3_and_premul_vs_straight_block_images_match_pixels() {
         }
     }
 }
+
+#[test]
+fn linear_unorm_straight_alpha_encodes_under_srgb_blend_on_gpu_and_fallback() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Opaque linear UNORM ASTC 4x4 ([128, 128, 128, 255] = ~0.502 linear -> sRGB ~188) and
+    // translucent linear UNORM straight-alpha BC7 ([128, 128, 128, 128] -> ~94 over black, ~221 over white).
+    let astc_lin = cache.blocks(
+        [10u8; 32],
+        Blocks {
+            format: BlockFormat::Astc { w: 4, h: 4 },
+            size: [8, 8],
+            levels: vec![Arc::from(fill_blocks(8, 8, astc_void_extent([128, 128, 128, 255], false)))],
+            gamut: ColorGamut::Srgb,
+            srgb: false,
+            premultiplied: false,
+        },
+    );
+    let bc7_lin = cache.blocks(
+        [11u8; 32],
+        Blocks {
+            format: BlockFormat::Bc7,
+            size: [8, 8],
+            levels: vec![Arc::from(fill_blocks(8, 8, bc7_solid_mode6([128, 128, 128, 128])))],
+            gamut: ColorGamut::Srgb,
+            srgb: false,
+            premultiplied: false,
+        },
+    );
+    let p3_lin = cache.blocks(
+        [12u8; 32],
+        Blocks {
+            format: BlockFormat::Astc { w: 4, h: 4 },
+            size: [8, 8],
+            levels: vec![Arc::from(fill_blocks(8, 8, astc_void_extent([128, 128, 128, 255], false)))],
+            gamut: ColorGamut::DisplayP3,
+            srgb: false,
+            premultiplied: false,
+        },
+    );
+
+    let all_comp = wgpu::Features::TEXTURE_COMPRESSION_ASTC | wgpu::Features::TEXTURE_COMPRESSION_BC;
+    for (disable, filter) in [
+        (wgpu::Features::empty(), ImageFilter::Nearest),
+        (wgpu::Features::empty(), ImageFilter::Linear),
+        (all_comp, ImageFilter::Linear),
+    ] {
+        for (bg, want_bc7) in [(Color::BLACK, 94i32), (Color::WHITE, 221i32)] {
+            // Draw 8x8 sources at 16x16 so ImageFilter::Linear exercises the bilinear (non-promoted) path.
+            let mut rt = Runtime::new(
+                (astc_lin.clone(), bc7_lin.clone(), p3_lin.clone(), bg, filter),
+                |(a, b, p3, bg, filt), _| {
+                    row()
+                        .size(48.0, 16.0)
+                        .fill(*bg)
+                        .child(el().size(16.0, 16.0).pixels(a.pixels()).image_filter(*filt))
+                        .child(el().size(16.0, 16.0).pixels(b.pixels()).image_filter(*filt))
+                        .child(el().size(16.0, 16.0).pixels(p3.pixels()).image_filter(*filt))
+                },
+                (48.0, 16.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_srgb_blend(true);
+            rt.frame(0.0);
+
+            let fmt = wgpu::TextureFormat::Rgba8Unorm;
+            let mut ren = Renderer::new(&gpu.device, fmt);
+            ren.set_disabled_compression_features(disable);
+            let off = Offscreen::with_format(&gpu.device, 48, 16, fmt);
+            ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &off, &mut rt);
+            let raw = off.read(&gpu.device);
+            let px_at = |x: usize| &raw[(8 * 48 + x) * 4..(8 * 48 + x) * 4 + 4];
+            let a_px = px_at(8);
+            let b_px = px_at(24);
+            let p3_px = px_at(40);
+            for c in 0..3 {
+                assert!(
+                    (i32::from(a_px[c]) - 188).abs() <= 2,
+                    "linear ASTC opaque ch {c} got {} (expected ~188, not 128), filter={filter:?}, disable={disable:?}",
+                    a_px[c]
+                );
+                assert!(
+                    (i32::from(b_px[c]) - want_bc7).abs() <= 2,
+                    "linear BC7 straight alpha ch {c} got {} (expected ~{want_bc7}), bg={bg:?}, filter={filter:?}",
+                    b_px[c]
+                );
+                assert!(
+                    (i32::from(p3_px[c]) - 188).abs() <= 2,
+                    "linear P3 neutral grey ch {c} got {} (expected ~188)",
+                    p3_px[c]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_boot_paints_ktx2_and_blocks_matching_gpu_and_cpu_backing() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    // 1. KTX2 ASTC 4x4 sRGB ([220, 60, 40, 255]).
+    let astc_ktx = build_uncompressed_ktx2(
+        158,
+        8,
+        8,
+        &[fill_blocks(8, 8, astc_void_extent([220, 60, 40, 255], true))],
+        1,
+        2,
+        false,
+    );
+    let astc_img = cache.load(astc_ktx);
+    assert_eq!(astc_img.wait(), Ok([8, 8]));
+    // 2. In-memory BC7 sRGB ([40, 190, 90, 255]).
+    let bc7_img = cache.blocks(
+        [20u8; 32],
+        Blocks {
+            format: BlockFormat::Bc7,
+            size: [8, 8],
+            levels: vec![Arc::from(fill_blocks(8, 8, bc7_solid_mode6([40, 190, 90, 254])))],
+            gamut: ColorGamut::Srgb,
+            srgb: true,
+            premultiplied: false,
+        },
+    );
+    // 3. Linear UNORM ASTC 4x4 straight alpha ([128, 128, 128, 255] -> sRGB ~188).
+    let lin_img = cache.blocks(
+        [21u8; 32],
+        Blocks {
+            format: BlockFormat::Astc { w: 4, h: 4 },
+            size: [8, 8],
+            levels: vec![Arc::from(fill_blocks(8, 8, astc_void_extent([128, 128, 128, 255], false)))],
+            gamut: ColorGamut::Srgb,
+            srgb: false,
+            premultiplied: false,
+        },
+    );
+
+    let mut rt = Runtime::new(
+        (astc_img, bc7_img, lin_img),
+        |(a, b, l), _| {
+            row()
+                .size(24.0, 8.0)
+                .fill(Color::BLACK)
+                .child(el().size(8.0, 8.0).pixels(a.pixels()).image_filter(ImageFilter::Nearest))
+                .child(el().size(8.0, 8.0).pixels(b.pixels()).image_filter(ImageFilter::Nearest))
+                .child(el().size(8.0, 8.0).pixels(l.pixels()).image_filter(ImageFilter::Nearest))
+        },
+        (24.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+
+    let check_bgra = |buf: &[u8], label: &str| {
+        let px = |x: usize| {
+            let at = (4 * 24 + x) * 4;
+            // cpu_boot::Target writes BGRA8 -> return RGBA.
+            [buf[at + 2], buf[at + 1], buf[at], buf[at + 3]]
+        };
+        let p_astc = px(4);
+        let p_bc7 = px(12);
+        let p_lin = px(20);
+        for (got, want, name) in [
+            (p_astc, [220u8, 60, 40, 255], "astc srgb"),
+            (p_bc7, [40u8, 190, 90, 254], "bc7 srgb"),
+            (p_lin, [188u8, 188, 188, 255], "astc linear unorm"),
+        ] {
+            for c in 0..3 {
+                assert!(
+                    (i32::from(got[c]) - i32::from(want[c])).abs() <= 2,
+                    "{label} {name} ch {c}: got {got:?}, want ~{want:?}"
+                );
+            }
+        }
+    };
+
+    // Pass 1: lazy decode via read_page_rgba when page.data is empty.
+    let mut bgra1 = vec![0u8; 24 * 8 * 4];
+    let scene1 = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (24, 8), [0.0; 4]).srgb_blend(true);
+    cpu_boot::CpuPainter::new(1)
+        .paint(&scene1, &mut cpu_boot::Target::new(&mut bgra1, 24, 8))
+        .unwrap();
+    check_bgra(&bgra1, "lazy read_page_rgba");
+
+    // Pass 2: explicit Backing::Cpu materializes page.data for block pages, and Backing::Gpu drops it.
+    rt.images.set_backing(crate::pixels::Backing::Cpu);
+    assert!(rt.images.cpu_bytes() > 0, "Backing::Cpu should materialize block page RGBA");
+    let mut bgra2 = vec![0u8; 24 * 8 * 4];
+    let scene2 = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (24, 8), [0.0; 4]).srgb_blend(true);
+    cpu_boot::CpuPainter::new(1)
+        .paint(&scene2, &mut cpu_boot::Target::new(&mut bgra2, 24, 8))
+        .unwrap();
+    check_bgra(&bgra2, "materialized Backing::Cpu");
+    assert_eq!(bgra1, bgra2);
+
+    rt.images.set_backing(crate::pixels::Backing::Gpu);
+    assert_eq!(rt.images.cpu_bytes(), 0, "Backing::Gpu must release block page CPU RGBA");
+
+    // Optional GPU parity check when headless GPU is available.
+    if let Some(gpu) = Gpu::test_headless() {
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let mut ren = Renderer::new(&gpu.device, fmt);
+        let off = Offscreen::with_format(&gpu.device, 24, 8, fmt);
+        ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &off, &mut rt);
+        let gpu_rgba = off.read(&gpu.device);
+        for x in [4usize, 12, 20] {
+            let at = (4 * 24 + x) * 4;
+            let cpu_rgba = [bgra1[at + 2], bgra1[at + 1], bgra1[at]];
+            let gpu_rgb = [gpu_rgba[at], gpu_rgba[at + 1], gpu_rgba[at + 2]];
+            for c in 0..3 {
+                assert!(
+                    (i32::from(cpu_rgba[c]) - i32::from(gpu_rgb[c])).abs() <= 2,
+                    "CPU vs GPU mismatch at x={x} ch {c}: cpu={cpu_rgba:?} vs gpu={gpu_rgb:?}"
+                );
+            }
+        }
+    }
+}

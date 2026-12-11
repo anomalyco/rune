@@ -212,10 +212,18 @@ impl ImageAtlas {
             }
             Backing::Cpu => {
                 for index in 0..self.pages.len() {
-                    if self.pages[index].is_active() && !self.pages[index].is_block() && self.pages[index].data().is_empty() {
-                        let buf = self.read_page_rgba(index);
-                        *self.pages[index].data_mut() = buf;
-                        self.request_reload_missing_gpu_only_slots(index);
+                    if self.pages[index].is_active() && self.pages[index].data().is_empty() {
+                        if self.pages[index].is_block() {
+                            if let Some(buf) = self.try_read_block_page_rgba(index) {
+                                *self.pages[index].data_mut() = buf;
+                            } else {
+                                self.request_block_reload(index);
+                            }
+                        } else {
+                            let buf = self.read_page_rgba(index);
+                            *self.pages[index].data_mut() = buf;
+                            self.request_reload_missing_gpu_only_slots(index);
+                        }
                     }
                 }
             }

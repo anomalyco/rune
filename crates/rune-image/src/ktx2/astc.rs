@@ -51,8 +51,8 @@ fn reverse_128(lo: u64, hi: u64) -> (u64, u64) {
 #[inline]
 fn bise_bit_count(count: usize, range_idx: usize) -> usize {
     let (t, q, b) = BISE_RANGES[range_idx];
-    let t_bits = if t != 0 { (count * 8 + 4) / 5 } else { 0 };
-    let q_bits = if q != 0 { (count * 7 + 2) / 3 } else { 0 };
+    let t_bits = if t != 0 { (count * 8).div_ceil(5) } else { 0 };
+    let q_bits = if q != 0 { (count * 7).div_ceil(3) } else { 0 };
     t_bits + q_bits + count * (b as usize)
 }
 

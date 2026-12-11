@@ -150,6 +150,9 @@ impl ImageAtlas {
             {
                 self.copies += 1;
             }
+            if !page.data().is_empty() {
+                page.drop_cpu_data();
+            }
             page.set_block_meta(meta);
             page.full_upload = true;
             page.queue_pending(PendingWrite {
@@ -172,6 +175,7 @@ impl ImageAtlas {
             page: page_idx,
             premultiplied: blocks.premultiplied,
             gamut,
+            linear: !blocks.srgb,
         };
         let held = Some(Held { id: pixels.id, level, generation, limit, placed });
         self.sync_gauge();
@@ -224,6 +228,7 @@ impl ImageAtlas {
                 page: slot.page,
                 premultiplied: bmeta.premultiplied,
                 gamut,
+                linear: !bmeta.srgb,
             };
             let held = Some(Held { id: pixels.id, level, generation, limit, placed });
             self.sync_gauge();
@@ -275,6 +280,7 @@ impl ImageAtlas {
                 page,
                 premultiplied: bmeta.premultiplied,
                 gamut,
+                linear: !bmeta.srgb,
             };
             let held = Some(Held { id: pixels.id, level, generation, limit, placed });
             self.sync_gauge();
@@ -391,36 +397,14 @@ impl ImageAtlas {
     }
 
     /// Software-decodes a block page's displayed mip level into `width × height × 4` sRGB-encoded
-    /// RGBA8 bytes for `CpuPainter` readback (`read_page_rgba`).
-    pub(super) fn read_block_page_rgba(&self, index: usize) -> Vec<u8> {
-        let Some(page) = self.pages.get(index) else { return Vec::new() };
-        let Some(meta) = page.block_meta() else { return Vec::new() };
-        let Some((decoded, _)) = self.find_block_decoded(index) else {
-            for slot in self.slots.values() {
-                if slot.page != index {
-                    continue;
-                }
-                if let Some(inner) = slot.live.upgrade() {
-                    let missing = {
-                        let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                        match &frame.data {
-                            FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
-                            _ => None,
-                        }
-                    };
-                    if let Some(handle) = missing {
-                        handle.request_reload();
-                    }
-                }
-            }
-            return vec![0u8; (page.width as usize).saturating_mul(page.height as usize).saturating_mul(4)];
-        };
-        let Some(blocks) = decoded.blocks.as_deref() else {
-            return vec![0u8; (page.width as usize).saturating_mul(page.height as usize).saturating_mul(4)];
-        };
-        let Some((_, _, mut rgba)) = blocks.decode_level_raw_rgba(meta.mip_level as usize) else {
-            return vec![0u8; (page.width as usize).saturating_mul(page.height as usize).saturating_mul(4)];
-        };
+    /// RGBA8 bytes when CPU block bytes are resident, returning `None` if a `with_gpu_only(true)`
+    /// image has already released its CPU copy.
+    pub(super) fn try_read_block_page_rgba(&self, index: usize) -> Option<Vec<u8>> {
+        let page = self.pages.get(index)?;
+        let meta = page.block_meta()?;
+        let (decoded, _) = self.find_block_decoded(index)?;
+        let blocks = decoded.blocks.as_deref()?;
+        let (_, _, mut rgba) = blocks.decode_level_raw_rgba(meta.mip_level as usize)?;
         // `CpuPainter` reads `Image` pages through sRGB decode tables; linear `_UNORM` block
         // textures therefore encode their linear RGB channels to sRGB8 here so the CPU painter
         // matches GPU `_UNORM` sampling.
@@ -432,6 +416,34 @@ impl ImageAtlas {
                 }
             }
         }
-        rgba
+        Some(rgba)
+    }
+
+    /// Software-decodes a block page's displayed mip level into `width × height × 4` sRGB-encoded
+    /// RGBA8 bytes for `CpuPainter` readback (`read_page_rgba`), requesting an async reload when
+    /// a `with_gpu_only(true)` image's CPU copy has already been released.
+    pub(super) fn read_block_page_rgba(&self, index: usize) -> Vec<u8> {
+        let Some(page) = self.pages.get(index) else { return Vec::new() };
+        if let Some(rgba) = self.try_read_block_page_rgba(index) {
+            return rgba;
+        }
+        for slot in self.slots.values() {
+            if slot.page != index {
+                continue;
+            }
+            if let Some(inner) = slot.live.upgrade() {
+                let missing = {
+                    let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+                    match &frame.data {
+                        FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
+                        _ => None,
+                    }
+                };
+                if let Some(handle) = missing {
+                    handle.request_reload();
+                }
+            }
+        }
+        vec![0u8; (page.width as usize).saturating_mul(page.height as usize).saturating_mul(4)]
     }
 }

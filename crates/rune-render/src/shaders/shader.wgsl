@@ -278,13 +278,12 @@ fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
-/// One image texel in the frame's blend space (premultiplied so filtering doesn't darken
-/// translucent edges). On `srgb_blend` targets (`g.flags.x > 0.5`), converts linear Display P3
-/// to linear sRGB before `srgb_encode` so out-of-gamut channels clamp cleanly in linear light
-/// before gamma encoding, and filters in sRGB encoding to match vector anti-aliasing.
-fn image_texel(t: vec2<i32>, premultiplied: bool, display_p3: bool) -> vec4<f32> {
+/// One image texel in the frame's blend space (premultiplied). Under `srgb_blend` (`g.flags.x > 0.5`),
+/// converts linear Display P3 to linear sRGB and applies `srgb_encode` (bypassing `images_plain` for
+/// `linear` `_UNORM` textures, whose raw bytes are linear rather than sRGB-encoded).
+fn image_texel(t: vec2<i32>, premultiplied: bool, display_p3: bool, linear: bool) -> vec4<f32> {
     if (g.flags.x > 0.5) {
-        if (!premultiplied && !display_p3 && g.pad.x > 0.5) {
+        if (!premultiplied && !display_p3 && !linear && g.pad.x > 0.5) {
             let e = textureLoad(images_plain, t, 0);
             return vec4<f32>(e.rgb * e.a, e.a);
         }
@@ -674,15 +673,14 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
             }
         } else {
-            // Image (kind 7): params.z is a bitmask: bit 0 = premultiplied, bit 1 = alpha tint in
-            // fill, bit 2 = nearest-neighbour sampling, bit 3 = Display P3 gamut. params.w selects
-            // wrap mode: <= 1.5 uses i.rect clamped to [lo, hi] (border unused); 2 = Extend,
-            // 3 = Repeat, 4 = Mirror against the placed rect in i.border.
+            // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM.
+            // params.w wrap mode: <=1.5 clamped to [lo, hi]; 2=Extend, 3=Repeat, 4=Mirror against i.border.
             let flags = u32(max(i.params.z, 0.0) + 0.5);
             let premultiplied = (flags & 1u) != 0u;
             let tinted = (flags & 2u) != 0u;
             let nearest = (flags & 4u) != 0u;
             let display_p3 = (flags & 8u) != 0u;
+            let linear = (flags & 16u) != 0u;
             let srgb_blend = g.flags.x > 0.5;
             let hw_bilinear = tinted || (premultiplied && !srgb_blend);
             let wrap = u32(max(i.params.w, 0.0) + 0.5);
@@ -707,12 +705,12 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 if (nearest) {
                     let b = vec2<i32>(floor(uv_pos));
                     let t = lo + vec2<i32>(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
-                    c = image_texel(t, premultiplied, display_p3);
+                    c = image_texel(t, premultiplied, display_p3, linear);
                 } else if (wrap < 3u && hw_bilinear) {
                     c = image_sample_clamped(uv_pos, lo, hi, false);
                 } else {
                     var tapped = false;
-                    if (wrap < 3u && srgb_blend && !premultiplied && !display_p3 && g.pad.x > 0.5) {
+                    if (wrap < 3u && srgb_blend && !premultiplied && !display_p3 && !linear && g.pad.x > 0.5) {
                         c = image_sample_clamped(uv_pos, lo, hi, true);
                         tapped = c.a >= 1.0;
                     }
@@ -726,8 +724,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                         let ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
                         let tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
                         let ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
-                        c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, display_p3), image_texel(vec2<i32>(tx1, ty0), premultiplied, display_p3), f.x),
-                                mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, display_p3), image_texel(vec2<i32>(tx1, ty1), premultiplied, display_p3), f.x), f.y);
+                        c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, display_p3, linear), image_texel(vec2<i32>(tx1, ty0), premultiplied, display_p3, linear), f.x),
+                                mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, display_p3, linear), image_texel(vec2<i32>(tx1, ty1), premultiplied, display_p3, linear), f.x), f.y);
                     }
                 }
             } else {

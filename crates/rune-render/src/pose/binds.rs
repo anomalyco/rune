@@ -83,7 +83,7 @@ impl Renderer {
             let (binds, page, atlas, image, is_image_atlas, mip) = match *kind {
                 BatchBind::Image(page) => match self.images.get(page) {
                     Some(Some((texture, _))) => {
-                        let mip = self.image_mip_levels.get(page).copied().unwrap_or(0);
+                        let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
                         (&mut image_binds, page, &self.atlas, texture, true, mip)
                     }
                     _ => continue,

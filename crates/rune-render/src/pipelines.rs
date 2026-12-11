@@ -228,11 +228,6 @@ impl Renderer {
             image_sampler,
             atlas_pages: Vec::new(),
             images: Vec::new(),
-            image_mip_levels: Vec::new(),
-            image_block_keys: Vec::new(),
-            block_textures: rustc_hash::FxHashMap::default(),
-            #[cfg(any(test, feature = "test-hooks"))]
-            disabled_compression_features: wgpu::Features::empty(),
             image_batches: Vec::new(),
             instances,
             compact_glyphs: Default::default(),

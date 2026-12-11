@@ -353,7 +353,9 @@ impl ImagePage {
         }
     }
 
-    /// Allocates a standalone block-compressed page holding one mip-level view with zero CPU RGBA shadow.
+    /// Allocates a standalone block-compressed page holding one mip-level view; CPU RGBA fallback
+    /// pixels stay unallocated on the GPU path and materialize lazily via `read_page_rgba` or
+    /// `ImageAtlas::set_backing(Backing::Cpu)`.
     pub(crate) fn new_block(w: u32, h: u32, meta: crate::blocks::BlockPageMeta) -> Self {
         let page_id = next_page_id();
         let mut shelves = Shelves::default();

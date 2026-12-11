@@ -167,6 +167,7 @@ fn decode_sequences(
     section: &[u8],
     literals: &[u8],
     state: &mut FrameState,
+    frame_start: usize,
     window_size: usize,
     max_output: usize,
     out: &mut Vec<u8>,
@@ -264,7 +265,7 @@ fn decode_sequences(
             return Err(err("decompressed output exceeds limit"));
         }
         out.extend_from_slice(lit_slice);
-        if offset == 0 || offset > out.len() || offset > window_size {
+        if offset == 0 || offset > out.len() - frame_start || offset > window_size {
             return Err(err("match offset out of window"));
         }
         let match_start = out.len() - offset;
@@ -375,7 +376,7 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
             if out.len().saturating_add(expected) > max_output {
                 return Err(err("declared frame content size exceeds limit"));
             }
-            out.reserve(expected);
+            out.reserve(expected.min(64 * 1024));
             if single_segment {
                 window_size = expected.max(1);
             }
@@ -391,7 +392,7 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
             let last_block = (bh & 1) != 0;
             let block_type = (bh >> 1) & 3;
             let block_size = (bh >> 3) as usize;
-            let max_blk = MAX_BLOCK_SIZE.min(window_size.max(MAX_BLOCK_SIZE));
+            let max_blk = MAX_BLOCK_SIZE.min(window_size);
             if block_size > max_blk {
                 return Err(err("block size exceeds RFC 8878 limit"));
             }
@@ -417,7 +418,7 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
                     pos += block_size;
                     let lit_used = decode_literals(block, &mut state, &mut literals)?;
                     let seq_section = block.get(lit_used..).ok_or_else(|| err("missing sequences section"))?;
-                    decode_sequences(seq_section, &literals, &mut state, window_size, max_output, &mut out)?;
+                    decode_sequences(seq_section, &literals, &mut state, frame_start, window_size, max_output, &mut out)?;
                 }
                 _ => return Err(err("reserved block type")),
             }

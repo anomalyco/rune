@@ -54,6 +54,7 @@ pub struct Placed {
     pub page: usize,
     pub premultiplied: bool,
     pub gamut: crate::ColorGamut,
+    pub linear: bool,
 }
 
 /// Old and new atlas-texel bounds of a live slot moved when [`ImageAtlas::rest`] compacts a
@@ -223,7 +224,7 @@ impl ImageAtlas {
                 self.pages[slot.page].touched = true;
                 #[cfg(test)]
                 { self.last_lock_hold = std::time::Duration::ZERO; }
-                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: slot.page, premultiplied: false, gamut: slot.gamut };
+                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: slot.page, premultiplied: false, gamut: slot.gamut, linear: false };
                 let held = Some(Held { id: pixels.id, level: 0, generation: slot.generation, limit, placed });
                 return Some((placed, None, held));
             }
@@ -376,7 +377,7 @@ impl ImageAtlas {
                         slot.touched = true;
                         slot.last_frame = self.frame;
                         self.pages[slot.page].touched = true;
-                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied: true, gamut };
+                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied: true, gamut, linear: false };
                         let held = (!slot.relocate).then_some(Held { id: pixels.id, level, generation, limit, placed });
                         self.sync_gauge();
                         return Some((placed, None, held));
@@ -498,7 +499,7 @@ impl ImageAtlas {
                 page.mark_dirty_rows(slot.y, slot.y + h);
             }
         }
-        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut };
+        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut, linear: false };
         let held = (!animated).then_some(Held { id: pixels.id, level, generation, limit, placed });
         self.sync_gauge();
         Some((placed, next, held))

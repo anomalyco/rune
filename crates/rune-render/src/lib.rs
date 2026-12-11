@@ -307,11 +307,6 @@ macro_rules! def_renderer {
             $vis image_sampler: wgpu::Sampler,
             $vis atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
             $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
-            $vis image_mip_levels: Vec<u32>,
-            $vis image_block_keys: Vec<Option<(u64, u32, u64)>>,
-            $vis block_textures: rustc_hash::FxHashMap<u64, upload::BlockGpuTexture>,
-            #[cfg(any(test, feature = "test-hooks"))]
-            $vis disabled_compression_features: wgpu::Features,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
             #[cfg(any(test, feature = "test-hooks"))]

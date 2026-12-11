@@ -461,3 +461,113 @@ fn software_astc_bc7_and_zstd_decoders_verify() {
     bad[last] ^= 0xFF;
     assert!(zstd::decompress(&bad, sample.len()).is_err());
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn ktx2_file_rejects_oversized_range_before_alloc() {
+    let dir = std::env::temp_dir().join(format!("rune-ktx2-oob-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Base ~120 B KTX2 file (4x4 ASTC 4x4 sRGB, 1 level).
+    let mut base = vec![0u8; 120];
+    base[0..12].copy_from_slice(&KTX2_IDENTIFIER);
+    base[12..16].copy_from_slice(&158u32.to_le_bytes()); // ASTC 4x4 sRGB
+    base[16..20].copy_from_slice(&1u32.to_le_bytes()); // type_size
+    base[20..24].copy_from_slice(&4u32.to_le_bytes()); // width
+    base[24..28].copy_from_slice(&4u32.to_le_bytes()); // height
+    base[36..40].copy_from_slice(&1u32.to_le_bytes()); // face_count
+    base[40..44].copy_from_slice(&1u32.to_le_bytes()); // level_count
+
+    // Case 1: ~120 B file whose level 0 claims 64 MiB (must reject before vec![0; len]).
+    let mut huge_lv = base.clone();
+    huge_lv[80..88].copy_from_slice(&104u64.to_le_bytes()); // level 0 byte_offset
+    huge_lv[88..96].copy_from_slice(&(64u64 * 1024 * 1024).to_le_bytes()); // byte_length = 64 MiB
+    huge_lv[96..104].copy_from_slice(&16u64.to_le_bytes()); // uncompressed_byte_length
+    let path1 = dir.join("huge_level.ktx2");
+    std::fs::write(&path1, &huge_lv).unwrap();
+    let res1 = read_file_or_ktx2(&path1, 64 * 1024 * 1024, None, ImageLimits::new(), &|| true);
+    assert!(matches!(res1, Some(Err(_))), "oversized level range must fail without allocating");
+
+    // Case 2: ~120 B file whose DFD claims 512 KiB (passes header cap, rejected by file_len check).
+    let mut huge_dfd = base.clone();
+    huge_dfd[48..52].copy_from_slice(&104u32.to_le_bytes()); // dfd_offset
+    huge_dfd[52..56].copy_from_slice(&(512u32 * 1024).to_le_bytes()); // dfd_length = 512 KiB
+    let path2 = dir.join("huge_dfd.ktx2");
+    std::fs::write(&path2, &huge_dfd).unwrap();
+    let res2 = read_file_or_ktx2(&path2, 64 * 1024 * 1024, None, ImageLimits::new(), &|| true);
+    assert!(matches!(res2, Some(Err(_))), "oversized DFD range must fail without allocating");
+
+    // Case 3: ~120 B file whose level 0 offset + length overflows u64.
+    let mut ovf_lv = base;
+    ovf_lv[80..88].copy_from_slice(&(u64::MAX - 8).to_le_bytes()); // level 0 byte_offset
+    ovf_lv[88..96].copy_from_slice(&16u64.to_le_bytes()); // level 0 byte_length
+    ovf_lv[96..104].copy_from_slice(&16u64.to_le_bytes()); // level 0 uncompressed_length
+    let path3 = dir.join("ovf_level.ktx2");
+    std::fs::write(&path3, &ovf_lv).unwrap();
+    let res3 = read_file_or_ktx2(&path3, 64 * 1024 * 1024, None, ImageLimits::new(), &|| true);
+    assert!(matches!(res3, Some(Err(_))), "overflowing level range must fail before seek/alloc");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn zstd_rejects_tiny_header_huge_fcs_window_block_cap_and_cross_frame_match() {
+    // 1. Tiny 13-byte header declaring a 512 MiB frame content size with no blocks must fail
+    // cleanly without pre-allocating 512 MiB.
+    let mut tiny_fcs = Vec::with_capacity(13);
+    tiny_fcs.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    tiny_fcs.push(0xE0); // fcs_flag = 3 (8-byte FCS), single_segment = 1
+    tiny_fcs.extend_from_slice(&(512u64 * 1024 * 1024).to_le_bytes());
+    assert!(zstd::decompress(&tiny_fcs, 512 * 1024 * 1024).is_err());
+
+    // 2. Block size exceeding window_size (single-segment fcs = 4 -> window_size = 4, block = 8)
+    // must be rejected per RFC 8878 max_blk = min(128 KiB, window_size).
+    let mut over_win = Vec::new();
+    over_win.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    over_win.push(0x20); // single_segment = 1, 1-byte FCS
+    over_win.push(4); // fcs = 4 -> window_size = 4
+    let bh = 1u32 | (8u32 << 3); // last raw block of 8 bytes (> window_size 4)
+    over_win.extend_from_slice(&[bh as u8, (bh >> 8) as u8, (bh >> 16) as u8]);
+    over_win.extend_from_slice(&[0u8; 8]);
+    assert!(zstd::decompress(&over_win, 64).is_err());
+
+    // 3. Concatenated two-frame stream: frame 1 emits 8 bytes ("ABCDEFGH"); frame 2 emits 1
+    // literal ('Z') plus 1 match sequence of length 3.
+    let build_two_frame = |of_sym: u8, bits_byte: u8| -> Vec<u8> {
+        let mut s = Vec::new();
+        // Frame 1: single-segment raw block "ABCDEFGH".
+        s.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        s.push(0x20);
+        s.push(8);
+        let bh1 = 1u32 | (8u32 << 3);
+        s.extend_from_slice(&[bh1 as u8, (bh1 >> 8) as u8, (bh1 >> 16) as u8]);
+        s.extend_from_slice(b"ABCDEFGH");
+        // Frame 2: window_size = 1024 (wd = 0), last compressed block of 8 bytes.
+        s.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        s.push(0x00); // non-single-segment, no FCS, no dict, no checksum
+        s.push(0x00); // window_size = 1024
+        let blk: [u8; 8] = [
+            0x08, // raw literals, 1 byte
+            b'Z', // literal
+            0x01, // num_seq = 1
+            0x54, // RLE modes for LL, OF, ML
+            0x01, // LL symbol 1 -> lit_len = 1
+            of_sym,
+            0x00, // ML symbol 0 -> match_len = 3
+            bits_byte,
+        ];
+        let bh2 = 1u32 | (2u32 << 1) | ((blk.len() as u32) << 3);
+        s.extend_from_slice(&[bh2 as u8, (bh2 >> 8) as u8, (bh2 >> 16) as u8]);
+        s.extend_from_slice(&blk);
+        s
+    };
+    // Positive control: of_sym = 2, extra = 0 (bits 0x04) -> offset = 1 (within frame 2).
+    let ok_stream = build_two_frame(2, 0x04);
+    assert_eq!(zstd::decompress(&ok_stream, 64).unwrap(), b"ABCDEFGHZZZZ");
+    // Cross-frame match: of_sym = 3, extra = 0 (bits 0x08) -> offset = 5 (reaches into frame 1).
+    let cross_stream = build_two_frame(3, 0x08);
+    assert!(
+        zstd::decompress(&cross_stream, 64).is_err(),
+        "frame 2 must not backreference bytes from frame 1"
+    );
+}
