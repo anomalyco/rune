@@ -8,7 +8,8 @@ use jni_sys::{
     JNI_FALSE, JNIEnv, jbyte, jbyteArray, jclass, jlong, jlongArray, jobject, jobjectArray, jsize,
 };
 use rune_media::video::android_bridge::{
-    AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, color_info_from_media_format,
+    AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, check_plane_bounds,
+    color_info_from_media_format, validate_frame_dimensions,
 };
 
 use super::super::bridge::{LocalRef, from_jstring, jni_clear_exception, to_jstring_ref};
@@ -55,28 +56,30 @@ pub(super) unsafe fn to_string_array(
     }
 }
 
-unsafe fn read_long_array(env: *mut JNIEnv, arr: jlongArray, min_len: usize) -> Option<Vec<jlong>> {
+unsafe fn read_long_array(env: *mut JNIEnv, arr: jlongArray, need: usize) -> Option<Vec<jlong>> {
     if arr.is_null() {
         return None;
     }
+    let need_jsize = jsize::try_from(need).ok()?;
     // SAFETY: `env` and `arr` are valid JNI handles for a `long[]`.
     unsafe {
         let len = (**env).GetArrayLength?(env, arr);
-        if jni_clear_exception(env) || len < min_len as jsize {
+        if jni_clear_exception(env) || len < need_jsize {
             return None;
         }
-        let count = len as usize;
-        let mut out = vec![0 as jlong; count];
-        let get_region = (**env).GetLongArrayRegion?;
-        get_region(env, arr, 0, len, out.as_mut_ptr());
-        if jni_clear_exception(env) {
-            return None;
+        let mut out = vec![0 as jlong; need];
+        if need > 0 {
+            let get_region = (**env).GetLongArrayRegion?;
+            get_region(env, arr, 0, need_jsize, out.as_mut_ptr());
+            if jni_clear_exception(env) {
+                return None;
+            }
         }
         Some(out)
     }
 }
 
-unsafe fn read_bounded_byte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>> {
+unsafe fn bounded_byte_array_len(env: *mut JNIEnv, arr: jbyteArray) -> Option<usize> {
     if arr.is_null() {
         return None;
     }
@@ -87,19 +90,28 @@ unsafe fn read_bounded_byte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<V
             return None;
         }
         let count = usize::try_from(len).ok()?;
-        if count > MAX_JNI_FRAME_BYTES {
-            return None;
-        }
-        let mut out = vec![0u8; count];
-        if count > 0 {
+        (count <= MAX_JNI_FRAME_BYTES).then_some(count)
+    }
+}
+
+unsafe fn copy_byte_array(env: *mut JNIEnv, arr: jbyteArray, count: usize) -> Option<Vec<u8>> {
+    if arr.is_null() || count > MAX_JNI_FRAME_BYTES {
+        return None;
+    }
+    let len = jsize::try_from(count).ok()?;
+    let mut out = vec![0u8; count];
+    if count > 0 {
+        // SAFETY: `env` and `arr` are valid JNI handles and `count` was verified against `arr`'s
+        // immutable Java array length by `bounded_byte_array_len`.
+        unsafe {
             let get_region = (**env).GetByteArrayRegion?;
             get_region(env, arr, 0, len, out.as_mut_ptr().cast::<jbyte>());
             if jni_clear_exception(env) {
                 return None;
             }
         }
-        Some(out)
     }
+    Some(out)
 }
 
 pub(super) unsafe fn parse_status_longs(
@@ -157,14 +169,18 @@ pub(super) unsafe fn parse_frame_packet(
                 return None;
             }
         }
-        let [meta_obj, y_obj, u_obj, v_obj] = elems.map(|e| LocalRef::adopt(env, e));
-        let meta = read_long_array(env, meta_obj.obj(), 12)?;
-        let y = read_bounded_byte_array(env, y_obj.obj())?;
-        let u = read_bounded_byte_array(env, u_obj.obj())?;
-        let v = read_bounded_byte_array(env, v_obj.obj())?;
+        let meta_obj = LocalRef::adopt(env, elems[0]);
+        let y_obj = LocalRef::adopt(env, elems[1]);
+        let u_obj = LocalRef::adopt(env, elems[2]);
+        let v_obj = LocalRef::adopt(env, elems[3]);
 
+        // Validate dimensions, strides, and plane lengths BEFORE allocating or copying plane
+        // bytes across JNI so corrupt or oversized frames are rejected with zero allocation.
+        let meta = read_long_array(env, meta_obj.obj(), 12)?;
         let width = u32::try_from(meta[0]).ok()?;
         let height = u32::try_from(meta[1]).ok()?;
+        let (w, h) = validate_frame_dimensions(width, height).ok()?;
+
         let rotation_degrees = i32::try_from(meta[2]).unwrap_or(0);
         let pts_us = meta[3];
         let color_standard = i32::try_from(meta[4]).unwrap_or(1);
@@ -175,6 +191,20 @@ pub(super) unsafe fn parse_frame_packet(
         let u_pixel_stride = usize::try_from(meta[9]).ok()?;
         let v_row_stride = usize::try_from(meta[10]).ok()?;
         let v_pixel_stride = usize::try_from(meta[11]).ok()?;
+
+        let y_len = bounded_byte_array_len(env, y_obj.obj())?;
+        let u_len = bounded_byte_array_len(env, u_obj.obj())?;
+        let v_len = bounded_byte_array_len(env, v_obj.obj())?;
+
+        let uv_w = w.div_ceil(2);
+        let uv_h = h.div_ceil(2);
+        check_plane_bounds("Y", y_len, w, h, y_row_stride, 1).ok()?;
+        check_plane_bounds("U", u_len, uv_w, uv_h, u_row_stride, u_pixel_stride).ok()?;
+        check_plane_bounds("V", v_len, uv_w, uv_h, v_row_stride, v_pixel_stride).ok()?;
+
+        let y = copy_byte_array(env, y_obj.obj(), y_len)?;
+        let u = copy_byte_array(env, u_obj.obj(), u_len)?;
+        let v = copy_byte_array(env, v_obj.obj(), v_len)?;
 
         let (full_range, color) =
             color_info_from_media_format(color_standard, color_range, color_transfer);
@@ -207,9 +237,11 @@ pub(super) unsafe fn take_exception_message(env: *mut JNIEnv) -> Option<String> 
         if check(env) == JNI_FALSE {
             return None;
         }
-        let exc = (**env)
-            .ExceptionOccurred
-            .map(|f| LocalRef::adopt(env, f(env)));
+        let exc = if let Some(occurred) = (**env).ExceptionOccurred {
+            Some(LocalRef::adopt(env, occurred(env)))
+        } else {
+            None
+        };
         if let Some(clear) = (**env).ExceptionClear {
             clear(env);
         }

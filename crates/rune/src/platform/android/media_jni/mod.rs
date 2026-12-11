@@ -386,7 +386,7 @@ impl AndroidPlayerFactory for JniMediaFactory {
                 Ok(global)
             }
         })
-        .ok_or_else(|| "Android JVM is not initialized".to_owned())?;
+        .unwrap_or_else(|| Err("Android JVM is not initialized".to_owned()));
 
         match result {
             Ok(global) => Ok(Box::new(JniPlayerSession {
@@ -440,7 +440,7 @@ impl AndroidPlayerFactory for JniMediaFactory {
                     .ok_or_else(|| "RuneMediaPlayer.probeMetadata returned invalid data".to_owned())
             }
         })
-        .ok_or_else(|| "Android JVM is not initialized".to_owned())?;
+        .unwrap_or_else(|| Err("Android JVM is not initialized".to_owned()));
 
         unregister_stream(stream_id);
         result
@@ -483,7 +483,7 @@ impl AndroidPlayerFactory for JniMediaFactory {
                     .ok_or_else(|| "RuneMediaPlayer.decodeStill returned no frame".to_owned())
             }
         })
-        .ok_or_else(|| "Android JVM is not initialized".to_owned())?;
+        .unwrap_or_else(|| Err("Android JVM is not initialized".to_owned()));
 
         unregister_stream(stream_id);
         result

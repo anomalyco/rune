@@ -47,6 +47,16 @@ class RuneMediaPlayer private constructor(
     private val stateLock = ReentrantLock()
     private val stateChanged = stateLock.newCondition()
     private val closed = AtomicBoolean(false)
+    private val resourceLock = Any()
+    private val resourcesReleased = AtomicBoolean(false)
+
+    private var activeExtractor: MediaExtractor? = null
+    private var activePfd: ParcelFileDescriptor? = null
+    private var activeDataSource: NativeStreamDataSource? = null
+    private var activeVideoCodec: MediaCodec? = null
+    private var activeAudioCodec: MediaCodec? = null
+    private var activeImageReader: ImageReader? = null
+    private var activeAudioTrack: AudioTrack? = null
 
     @Volatile private var ready = false
     @Volatile private var ended = false
@@ -230,6 +240,130 @@ class RuneMediaPlayer private constructor(
                 Thread.currentThread().interrupt()
             }
         }
+        // Always release MediaCodec, MediaExtractor, AudioTrack, and ImageReader cleanly even if
+        // workerThread.join(1500L) timed out or was interrupted; resourceLock + resourcesReleased
+        // guarantees neither close() nor an exiting worker ever double-releases a handle.
+        releaseResources()
+    }
+
+    private fun registerOpenedExtractor(opened: OpenedExtractor): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeExtractor = opened.extractor
+                activePfd = opened.pfd
+                activeDataSource = opened.dataSource
+                true
+            }
+        }
+        if (!accepted) {
+            try { opened.extractor.release() } catch (_: Throwable) {}
+            try { opened.pfd?.close() } catch (_: Throwable) {}
+            try { opened.dataSource?.close() } catch (_: Throwable) {}
+        }
+        return accepted
+    }
+
+    private fun registerImageReader(reader: ImageReader): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeImageReader = reader
+                true
+            }
+        }
+        if (!accepted) {
+            try { reader.close() } catch (_: Throwable) {}
+        }
+        return accepted
+    }
+
+    private fun registerVideoCodec(codec: MediaCodec): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeVideoCodec = codec
+                true
+            }
+        }
+        if (!accepted) {
+            safeReleaseCodec(codec)
+        }
+        return accepted
+    }
+
+    private fun registerAudioCodec(codec: MediaCodec): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeAudioCodec = codec
+                true
+            }
+        }
+        if (!accepted) {
+            safeReleaseCodec(codec)
+        }
+        return accepted
+    }
+
+    private fun replaceAudioTrack(next: AudioTrack?): AudioTrack? {
+        var previous: AudioTrack? = null
+        var rejected = false
+        synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                rejected = true
+            } else {
+                previous = activeAudioTrack
+                activeAudioTrack = next
+            }
+        }
+        safeReleaseAudioTrack(previous)
+        if (rejected) {
+            safeReleaseAudioTrack(next)
+            return null
+        }
+        return next
+    }
+
+    private fun releaseResources() {
+        val vCodec: MediaCodec?
+        val aCodec: MediaCodec?
+        val track: AudioTrack?
+        val reader: ImageReader?
+        val ext: MediaExtractor?
+        val fd: ParcelFileDescriptor?
+        val ds: NativeStreamDataSource?
+        synchronized(resourceLock) {
+            if (!resourcesReleased.compareAndSet(false, true)) {
+                return
+            }
+            vCodec = activeVideoCodec
+            activeVideoCodec = null
+            aCodec = activeAudioCodec
+            activeAudioCodec = null
+            track = activeAudioTrack
+            activeAudioTrack = null
+            reader = activeImageReader
+            activeImageReader = null
+            ext = activeExtractor
+            activeExtractor = null
+            fd = activePfd
+            activePfd = null
+            ds = activeDataSource
+            activeDataSource = null
+        }
+        abandonAudioFocus()
+        safeReleaseCodec(vCodec)
+        safeReleaseCodec(aCodec)
+        safeReleaseAudioTrack(track)
+        try { reader?.close() } catch (_: Throwable) {}
+        try { ext?.release() } catch (_: Throwable) {}
+        try { fd?.close() } catch (_: Throwable) {}
+        try { ds?.close() } catch (_: Throwable) {}
     }
 
     private fun notifyNative() {
@@ -245,10 +379,13 @@ class RuneMediaPlayer private constructor(
     private fun effectiveGain(): Float = if (muted) 0f else (volume * duckFactor).coerceIn(0f, 1f)
 
     private fun requestAudioFocusIfNeeded() {
-        if (hasAudioFocus || !hasAudioTrack || muted) return
+        if (closed.get() || resourcesReleased.get() || !hasAudioTrack || muted) return
         val ctx = appContext ?: return
-        val am = audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
-            audioManager = it
+        val am = synchronized(resourceLock) {
+            if (hasAudioFocus || closed.get() || resourcesReleased.get()) return
+            audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
+                audioManager = it
+            }
         } ?: return
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -265,17 +402,35 @@ class RuneMediaPlayer private constructor(
             AudioManager.AUDIOFOCUS_REQUEST_FAILED
         }
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            focusRequest = req
-            hasAudioFocus = true
+            val keep = synchronized(resourceLock) {
+                if (closed.get() || resourcesReleased.get()) {
+                    false
+                } else {
+                    focusRequest = req
+                    hasAudioFocus = true
+                    true
+                }
+            }
+            if (!keep) {
+                try {
+                    am.abandonAudioFocusRequest(req)
+                } catch (_: Throwable) {
+                    // Ignore teardown races.
+                }
+            }
         }
     }
 
     private fun abandonAudioFocus() {
-        if (!hasAudioFocus) return
-        val am = audioManager
-        val req = focusRequest
-        hasAudioFocus = false
-        focusRequest = null
+        val am: AudioManager?
+        val req: AudioFocusRequest?
+        synchronized(resourceLock) {
+            if (!hasAudioFocus) return
+            am = audioManager
+            req = focusRequest
+            hasAudioFocus = false
+            focusRequest = null
+        }
         if (am != null && req != null) {
             try {
                 am.abandonAudioFocusRequest(req)
@@ -286,19 +441,16 @@ class RuneMediaPlayer private constructor(
     }
 
     private fun runWorker() {
-        var extractor: MediaExtractor? = null
-        var pfd: ParcelFileDescriptor? = null
-        var dataSource: NativeStreamDataSource? = null
         var videoCodec: MediaCodec? = null
         var audioCodec: MediaCodec? = null
         var imageReader: ImageReader? = null
         var audioTrack: AudioTrack? = null
 
         try {
+            if (closed.get() || resourcesReleased.get()) return
             val opened = openExtractor(sourceKind, source, headers, streamHandle)
-            extractor = opened.extractor
-            pfd = opened.pfd
-            dataSource = opened.dataSource
+            if (!registerOpenedExtractor(opened)) return
+            val extractor = opened.extractor
 
             val tracks = selectTracks(extractor, videoEnabled)
             if (tracks.videoIndex < 0 && tracks.audioIndex < 0) {
@@ -327,11 +479,13 @@ class RuneMediaPlayer private constructor(
                     ?: throw IOException("video track missing MIME type")
                 extractor.selectTrack(tracks.videoIndex)
                 val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 3)
+                if (!registerImageReader(reader)) return
                 imageReader = reader
                 val vCodec = MediaCodec.createDecoderByType(vMime)
+                if (!registerVideoCodec(vCodec)) return
+                videoCodec = vCodec
                 vCodec.configure(vFmt, reader.surface, null, 0)
                 vCodec.start()
-                videoCodec = vCodec
             }
 
             val aFmt = tracks.audioFormat
@@ -340,10 +494,11 @@ class RuneMediaPlayer private constructor(
                     ?: throw IOException("audio track missing MIME type")
                 extractor.selectTrack(tracks.audioIndex)
                 val aCodec = MediaCodec.createDecoderByType(aMime)
+                if (!registerAudioCodec(aCodec)) return
+                audioCodec = aCodec
                 aCodec.configure(aFmt, null, null, 0)
                 aCodec.start()
-                audioCodec = aCodec
-                audioTrack = buildAudioTrack(aFmt)
+                audioTrack = replaceAudioTrack(buildAudioTrack(aFmt)) ?: return
             }
 
             ready = true
@@ -513,10 +668,11 @@ class RuneMediaPlayer private constructor(
                     val outIdx = audioCodec.dequeueOutputBuffer(audioInfo, 2_000L)
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val newFmt = audioCodec.outputFormat
-                        safeReleaseAudioTrack(audioTrack)
-                        audioTrack = buildAudioTrack(newFmt)
+                        replaceAudioTrack(null)
+                        audioTrack = replaceAudioTrack(buildAudioTrack(newFmt))
                         audioPlaying = false
                         audioDirty = true
+                        if (audioTrack == null) break
                     } else if (outIdx >= 0) {
                         val pts = audioInfo.presentationTimeUs.coerceAtLeast(0L)
                         val skipForSeek = seekDropUntilUs >= 0L && pts + 1_000L < seekDropUntilUs
@@ -635,14 +791,7 @@ class RuneMediaPlayer private constructor(
                 notifyNative()
             }
         } finally {
-            abandonAudioFocus()
-            safeReleaseCodec(videoCodec)
-            safeReleaseCodec(audioCodec)
-            safeReleaseAudioTrack(audioTrack)
-            try { imageReader?.close() } catch (_: Throwable) {}
-            try { extractor?.release() } catch (_: Throwable) {}
-            try { pfd?.close() } catch (_: Throwable) {}
-            try { dataSource?.close() } catch (_: Throwable) {}
+            releaseResources()
         }
     }
 

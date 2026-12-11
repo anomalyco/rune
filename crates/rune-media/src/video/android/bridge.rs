@@ -11,7 +11,9 @@ use super::super::MediaStream;
 use super::super::Shared;
 #[cfg(target_os = "android")]
 use crate::lock::lock;
-pub use super::yuv::color_info_from_media_format;
+pub use super::yuv::{
+    check_plane_bounds, color_info_from_media_format, validate_frame_dimensions,
+};
 use crate::native_surface::ColorInfo;
 #[cfg(target_os = "android")]
 use std::sync::{Arc, Mutex, OnceLock, Weak};

@@ -37,7 +37,7 @@ pub(crate) struct Yuv420Planes<'a> {
 }
 
 /// Validates frame dimensions against zero, per-axis, pixel-count, and byte-size caps.
-pub(crate) fn validate_frame_dimensions(width: u32, height: u32) -> Result<(usize, usize), String> {
+pub fn validate_frame_dimensions(width: u32, height: u32) -> Result<(usize, usize), String> {
     if width == 0 || height == 0 {
         return Err("decoded video frame has zero dimensions".into());
     }
@@ -58,7 +58,7 @@ pub(crate) fn validate_frame_dimensions(width: u32, height: u32) -> Result<(usiz
 }
 
 /// Validates that a strided plane buffer covers every `(row, col)` sample in `0..rows` x `0..cols`.
-pub(crate) fn check_plane_bounds(
+pub fn check_plane_bounds(
     plane_name: &'static str,
     buf_len: usize,
     cols: usize,
@@ -96,7 +96,7 @@ pub(crate) fn check_plane_bounds(
 /// - `COLOR_STANDARD_BT709 = 1`, `BT601_PAL = 2`, `BT601_NTSC = 4`, `BT2020 = 6`
 /// - `COLOR_RANGE_FULL = 1`, `COLOR_RANGE_LIMITED = 2`
 /// - `COLOR_TRANSFER_LINEAR = 1`, `SDR_VIDEO = 3`, `ST2084 = 6`, `HLG = 7`
-pub(crate) fn color_info_from_media_format(
+pub fn color_info_from_media_format(
     color_standard: i32,
     color_range: i32,
     color_transfer: i32,
