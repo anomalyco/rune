@@ -192,7 +192,7 @@ impl RuntimeCore {
             if order.is_empty() {
                 i
             } else {
-                order.iter().position(|&idx| idx == i).unwrap_or(i)
+                order.iter().position(|&idx| idx as usize == i).unwrap_or(i)
             }
         };
         let mut best: Option<(usize, i32, bool, usize)> = None;

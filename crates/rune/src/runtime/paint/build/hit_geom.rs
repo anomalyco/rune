@@ -19,7 +19,7 @@ impl RuntimeCore {
             return false;
         }
         if let Some(p) = self.tree.nodes[i].parent()
-            && !same_f32_4(self.paint.inh_scratch[p].clip, prev.inh[p].clip)
+            && !same_f32_4(self.paint.inh_clip_of(&self.paint.inh_scratch[p]), prev.inh_clip_at(p))
         {
             return false;
         }

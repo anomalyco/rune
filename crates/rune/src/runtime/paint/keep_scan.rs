@@ -36,8 +36,8 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f32; 8]], pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, c: &InhCold, is_default_cold: bool) -> (u64, u64) {
-    let (inh, inh_base) = inh_keys(p, c, is_default_cold);
+pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
+    let (inh, inh_base) = inh_keys(p, c, is_default_cold, clips);
     if !has_sticky && c.snap_layer == 0 { return (inh, inh_base); }
     let mut base = fold_layer_snap(inh_base, pixel_snap, c.snap_layer);
     if has_sticky {
@@ -50,7 +50,7 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
         bits(&mut h, &band);
         base = h.finish();
     }
-    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, p.clip, p.paint_clip, c.fade_origin, c.paint_fade_origin), base)
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
 
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
@@ -94,15 +94,16 @@ pub(super) fn cached_inh_keys(
     pixel_snap: &pixel_snap::Glides,
     nodes: &[Node],
     has_sticky: bool,
-    sticky_frame: &[[f32; 8]],
+    sticky_frame: &inh::StickyFrameTable,
     i: usize,
     p: &Inh,
+    clips: ([f32; 4], [f32; 4]),
     pcold_buf: Option<&InhCold>,
 ) -> (u64, u64) {
     let (pcold, from_table, is_default) = match pcold_buf {
-        Some(c) => (c, false, *c == InhCold::DEFAULT),
+        Some(c) => (c, false, c.is_default_sans_clip_spill()),
         None => match p.cold.checked_sub(1).and_then(|k| inh_cold.get(k as usize)) {
-            Some(c) => (c, true, false),
+            Some(c) => (c, true, c.is_default_sans_clip_spill()),
             None => (&InhCold::DEFAULT, true, true),
         },
     };
@@ -111,14 +112,14 @@ pub(super) fn cached_inh_keys(
         match *cache {
             Some((k, base)) if k == key => base,
             _ => {
-                let (_, base) = inh_keys(p, pcold, is_default);
+                let (_, base) = inh_keys(p, pcold, is_default, clips);
                 let base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
                 *cache = Some((key, base));
                 base
             }
         }
     } else {
-        fold_layer_snap(inh_keys(p, pcold, is_default).1, pixel_snap, pcold.snap_layer)
+        fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer)
     };
     let inh_base = if has_sticky {
         let band = nodes[i].parent().map_or(
@@ -135,9 +136,9 @@ pub(super) fn cached_inh_keys(
     } else {
         raw_base
     };
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.group_rect, p.clip, p.paint_clip, pcold.fade_origin, pcold.paint_fade_origin);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
-    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, pcold, is_default));
+    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, clips, pcold, is_default));
     (full, inh_base)
 }
 
@@ -202,7 +203,7 @@ impl ScanCtx {
 
 /// Matches current nodes to previous paint indices via cursor advance, 1-step lookahead, and suffix-only `by_id`.
 pub(super) fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> u64 {
-    old.clear(); old.resize(nodes.len(), NONE); by_id.clear();
+    old.clear(); reserve_twin_headroom(old, nodes.len(), 64); old.resize(nodes.len(), NONE); by_id.clear();
     let (mut cursor, mut unvisited_lo, mut built, mut cur_max) = (0usize, 0usize, false, 0u64);
     for (i, node) in nodes.iter().enumerate() {
         let id = node.id;
@@ -221,24 +222,24 @@ pub(super) fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64
     cur_max
 }
 
-/// Fills `k.fits` (`static_ok` per node), reusing the whole slice across non-committing frames
-/// when neither `nodes_gen` nor `EPOCH` moved.
+/// Fills `SCAN_FITS` (`static_ok` per node) in `k.scan_flags`, reusing cached bits across
+/// non-committing frames when neither `nodes_gen` nor `EPOCH` moved.
 pub(super) fn fill_fits(rt: &mut RuntimeCore) {
     let n = rt.tree.nodes.len();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = &mut rt.paint.keep;
-    if k.fits_stamp == Some(stamp) && k.fits.len() == n {
+    if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n {
         return;
     }
-    k.fits.clear();
-    k.fits.reserve(n);
     for i in 0..n {
         let o = k.old[i];
         let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == rt.tree.nodes[i].epoch) {
             Some(r) => r.fits(),
             None => static_ok(&rt.tree.nodes[i]),
         };
-        k.fits.push(fits);
+        if fits {
+            k.scan_flags[i] |= SCAN_FITS;
+        }
     }
     k.fits_stamp = Some(stamp);
 }
@@ -281,14 +282,16 @@ pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64
         Some(default_own) if !rt.tree.nodes[i].virtual_list() => default_own,
         _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
     };
-    let k = &rt.paint.keep;
-    let fit = k.fits[i] && (!ctx.has_lifted || !k.lifted_excl[i]) && (!ctx.any_dynamic || dynamic_ok_with(rt, ctx, i, &k.ranged));
+    let flags = rt.paint.keep.scan_flags[i];
+    let fit = (flags & SCAN_FITS) != 0
+        && (!ctx.has_lifted || (flags & SCAN_LIFTED_EXCL) == 0)
+        && (!ctx.any_dynamic || dynamic_ok_with(rt, ctx, i, (flags & SCAN_RANGED) != 0));
     (own, fit)
 }
 
 #[inline]
-fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, ranged: &[bool]) -> bool {
-    if ranged.get(i).copied().unwrap_or(false) || rt.paint.row_mask_at(i) >= 0.0 || ctx.collapsed_caret == Some(i) {
+fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, is_ranged: bool) -> bool {
+    if is_ranged || rt.paint.row_mask_at(i) >= 0.0 || ctx.collapsed_caret == Some(i) {
         return false;
     }
     if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales || ctx.has_retreating_shadows {
@@ -314,12 +317,13 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, ranged: &[bool]) -
 /// on (nothing between it and the node's open changes what they read), else asked now.
 pub(super) fn own_and_keep(rt: &RuntimeCore, i: usize) -> (u64, bool) {
     let k = &rt.paint.keep;
+    let flags = k.scan_flags[i];
     if !k.on {
-        return (own_key(rt, i), k.fits[i] && dynamic_ok(rt, i, &k.ranged));
+        return (own_key(rt, i), (flags & SCAN_FITS) != 0 && dynamic_ok(rt, i, flags));
     }
-    let found = (k.own_at[i], k.keep_at[i]);
+    let found = (k.own_at[i], (flags & SCAN_KEEP) != 0);
     #[cfg(test)]
-    assert_eq!(found, (own_key(rt, i), k.fits[i] && dynamic_ok(rt, i, &k.ranged)), "paint keep: node {i} changed between keep_begin and its open");
+    assert_eq!(found, (own_key(rt, i), (flags & SCAN_FITS) != 0 && dynamic_ok(rt, i, flags)), "paint keep: node {i} changed between keep_begin and its open");
     found
 }
 
@@ -368,11 +372,11 @@ pub(super) fn static_ok(n: &Node) -> bool {
         && text_cold_ok
 }
 
-/// What the runtime holds for a node besides it: selection and marks (`ranged`, per node),
+/// What the runtime holds for a node besides it: selection and marks (`SCAN_RANGED`),
 /// reveals, loops, scales settling, sticky holds, exiting subtrees and folds.
-pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
-    if ranged.get(i).copied().unwrap_or(false)
-        || (rt.paint.keep.has_lifted && rt.paint.keep.lifted_excl[i])
+pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
+    if (flags & SCAN_RANGED) != 0
+        || (rt.paint.keep.has_lifted && (flags & SCAN_LIFTED_EXCL) != 0)
         || rt.paint.row_mask_at(i) >= 0.0
         || rt.caret_browse_collapsed_on(i).is_some()
     {

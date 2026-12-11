@@ -143,7 +143,7 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     let mut cur: Vec<u32> = Vec::with_capacity(16_384);
     cur.resize(500, 1);
     let mut prev: Vec<u32> = Vec::with_capacity(64);
-    swap_twin(&mut cur, &mut prev, true);
+    swap_twin(&mut cur, &mut prev, true, 64);
     assert_eq!(prev.len(), 500);
     assert_eq!(cur.len(), 0);
     assert!(
@@ -182,7 +182,7 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     );
 
     // (a) Periodic active trim (`idle_rest = false`) after 16,000 -> 500 spike: BOTH live buffers
-    // and cleared previous-frame twins shrink tightly to 1.5x live (~750), never staying at 16,000.
+    // and cleared previous-frame twins shrink tightly to 1.125x quantized (~576), never 16,000.
     k.rest(500, 500, (500, 500), 500, false);
 
     assert_eq!(k.recs.len(), 500, "active trim preserves live recs");
@@ -638,4 +638,182 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
     rt.rest();
     assert_eq!(rt.core().marks.capacity(), 0, "marks freed once track_marks turns off");
     assert_eq!(rt.core().paint.keep.marks.capacity(), 0, "PaintKeep::marks freed once track_marks turns off");
+}
+
+#[test]
+fn twin_hysteresis_1_125x_avoids_doubling_on_streamed_growth_and_shrinks_symmetrically() {
+    // 0. Small floors (8/16/32) are preserved without rounding up to 64, and reserve_twin_headroom
+    //    always provides slack past low_water (including 49..=57 and 113..=114).
+    assert_eq!(headroom_1_125(2, 8), 8);
+    assert_eq!(headroom_1_125(5, 16), 16);
+    assert_eq!(headroom_1_125(12, 32), 32);
+    for len in [50usize, 57, 113, 114] {
+        let mut v: Vec<u32> = Vec::new();
+        reserve_twin_headroom(&mut v, len, 64);
+        assert_eq!(v.capacity(), headroom_1_125(len, 64), "len={len}: trim and reserve must agree");
+        assert!(v.capacity() > len + 16, "len={len} must reserve genuine slack, got {}", v.capacity());
+    }
+
+    // 1. +1 streamed growth across ping-pong twins stays near 1.125x and never doubles to 2x.
+    let mut a: Vec<u32> = Vec::new();
+    let mut b: Vec<u32> = Vec::new();
+    for len in 4_000..=4_500usize {
+        std::mem::swap(&mut a, &mut b);
+        a.clear();
+        reserve_twin_headroom(&mut a, b.len(), 64);
+        a.resize(len, 1);
+    }
+    let max_expected = headroom_1_125(4_500, 64);
+    assert!(
+        a.capacity() >= 4_500 && a.capacity() <= max_expected + 64,
+        "streamed twin a must stay near 1.125x ({max_expected}), got {}",
+        a.capacity()
+    );
+    assert!(
+        b.capacity() >= 4_499 && b.capacity() <= max_expected + 64,
+        "streamed twin b must stay near 1.125x ({max_expected}), got {}",
+        b.capacity()
+    );
+
+    // 2. Active trim_unused shrinks both RuntimeCore::instances and PaintKeep twins to 1.125x;
+    //    idle rest shrinks live RuntimeCore::instances to exact 1.0x / 64 floor and cleared twin <= 64.
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            let mut root = col().key("root").w_full().h_full().fill(BG);
+            for i in 0..400usize {
+                root = root.child(el().key(format!("n-{i}")).size(10.0, 10.0).fill(CARD));
+            }
+            root
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.core_mut().instances.reserve_exact(16_000);
+    rt.core_mut().paint.keep.instances.reserve_exact(16_000);
+
+    let live_inst = rt.core().instances.len();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let target_active = headroom_1_125(live_inst, 64);
+        rt.core_mut().trim_unused();
+        assert!(
+            rt.core().instances.capacity() <= target_active,
+            "active trim must shrink RuntimeCore::instances to <= 1.125x ({target_active}), got {}",
+            rt.core().instances.capacity()
+        );
+        assert!(
+            rt.core().paint.keep.instances.capacity() <= target_active,
+            "active trim must shrink PaintKeep::instances to <= 1.125x ({target_active}), got {}",
+            rt.core().paint.keep.instances.capacity()
+        );
+    }
+
+    rt.rest();
+    assert!(
+        rt.core().instances.capacity() <= live_inst.max(64),
+        "idle rest must shrink live RuntimeCore::instances to exact 1.0x/64 ({}), got {}",
+        live_inst.max(64),
+        rt.core().instances.capacity()
+    );
+    assert!(
+        rt.core().paint.keep.instances.capacity() <= 64,
+        "idle rest must drop cleared PaintKeep::instances to <= 64, got {}",
+        rt.core().paint.keep.instances.capacity()
+    );
+
+    // 3. Bitpacked scan_flags & inh_clips are accurately accounted in PaintKeep::retained_bytes.
+    let mut k = PaintKeep::default();
+    let before = k.retained_bytes();
+    k.scan_flags.reserve_exact(4_096);
+    k.inh_clips.reserve_exact(64);
+    let after = k.retained_bytes();
+    assert_eq!(
+        after - before,
+        k.scan_flags.capacity() * std::mem::size_of::<u8>()
+            + k.inh_clips.capacity() * std::mem::size_of::<([f32; 4], [f32; 4])>(),
+        "PaintKeep::retained_bytes must track scan_flags and inh_clips exactly"
+    );
+}
+
+#[test]
+fn bitpacked_scan_flags_preserve_fits_stamp_and_match_fresh_paint() {
+    // All 6 scan bits must be distinct non-overlapping flags inside a single byte.
+    let bits = [SCAN_MOVED, SCAN_CLEAN, SCAN_FITS, SCAN_RANGED, SCAN_KEEP, SCAN_LIFTED_EXCL];
+    let mut union = 0u8;
+    for b in bits {
+        assert_eq!(b.count_ones(), 1);
+        assert_eq!(union & b, 0);
+        union |= b;
+    }
+
+    struct State {
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                row()
+                    .key("steady")
+                    .size(160.0, 24.0)
+                    .fill(CARD)
+                    .clip_rounded(4.0)
+                    .child(text("Steady").key("steady-lbl").color(Color::WHITE)),
+            )
+            .child(
+                row()
+                    .key("live")
+                    .size(160.0, 24.0)
+                    .fill(CARD)
+                    .child(text(format!("Tick {}", s.tick)).key("live-lbl").color(Color::WHITE)),
+            )
+            .child(
+                el().key("raised-badge")
+                    .size(20.0, 20.0)
+                    .fill(ACCENT)
+                    .raise(),
+            )
+    }
+
+    let mut copy = Runtime::new(State { tick: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(State { tick: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
+    copy.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+    for r in [&mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(1.0 / 60.0);
+    }
+
+    // Non-committing frame reuses cached SCAN_FITS via fits_stamp without losing cleanliness.
+    copy.frame(1.0 / 60.0);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert_eq!(copy.paint_keep_mismatches(), 0);
+    assert!(copy.core().paint.keep.fits_stamp.is_some());
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+    );
+
+    // Committing frame updates only `live` while keeping `steady` clean and excluding `raised-badge`.
+    for step in 1..=3u32 {
+        copy.update(|s, _| s.tick = step);
+        fresh.update(|s, _| s.tick = step);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(copy.paint_keep_mismatches(), 0, "step {step}");
+        assert!(copy.core().paint.keep.last_kept > 0, "step {step} must copy clean sibling");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "step {step}: bitpacked scan_flags output differs from fresh paint"
+        );
+    }
 }

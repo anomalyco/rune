@@ -5,6 +5,9 @@ use crate::runtime::paint::retained::keep::copy_prev_slices;
 
 #[inline(always)]
 fn intern_inh_cold(nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, idx: usize, val: InhCold) -> u32 {
+    if val == InhCold::DEFAULT {
+        return 0;
+    }
     let parent_cold = nodes[idx].parent().map_or(0, |p| inh_scratch[p].cold);
     if parent_cold != 0 && inh_cold.get(parent_cold as usize - 1) == Some(&val) {
         parent_cold
@@ -87,14 +90,15 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
     let shift_round = has_round && plan.mode == ShiftMode::Visible;
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_sticky = rt.tree.has_sticky;
-    let (mut last_cold, mut layer_end) = ((0u32, 0u32), 0usize);
+    let (mut last_cold, mut last_clip, mut layer_end) = ((0u32, 0u32), (0u16, 0u16), 0usize);
     for d in 0..len {
         if has_layer && (k.prev_shift[o + d].flags & SELF_LAYER) != 0 {
             layer_end = layer_end.max((k.prev[o + d].end as usize).saturating_sub(o));
         }
         let idx = i + d;
         let old_idx = o + d;
-        let mut h = k.inh[old_idx];
+        let old_h = k.inh[old_idx];
+        let mut h = old_h;
         let old_cold = h.cold;
         h.dx = shift_offset(h.dx, plan.ddx, s, pow2);
         h.rigid[0] = shift_offset(h.rigid[0], plan.ddx, s, pow2);
@@ -142,27 +146,53 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 &rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, k, (i, o, idx), old_cold, &mut last_cold,
             );
         }
+        let parent_cid = rt.tree.nodes[idx].parent().map_or(inh::CLIP_DEFAULT, |pr| rt.paint.inh_scratch[pr].clip_id);
         if has_clip || has_layer || plan.clip_changed {
-            if plan.mode == ShiftMode::Visible {
-                layers::patch_visible_inh_clips(&mut h, &plan, has_clip, d < layer_end);
+            let (cur_c, cur_pc) = if plan.mode == ShiftMode::Visible {
+                let (mut c, mut pc) = k.prev_inh_clips_of(&old_h);
+                layers::patch_visible_inh_clips(&mut c, &mut pc, &plan, has_clip, d < layer_end);
+                (c, pc)
             } else {
                 let n = &rt.tree.nodes[idx];
-                let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent().unwrap()].paint_clip };
-                let lc = if d == 0 { plan.outer_clip } else { rt.paint.inh_scratch[n.parent().unwrap()].clip };
+                let (lc, mut pc) = if d == 0 {
+                    (plan.outer_clip, plan.outer_paint_clip)
+                } else {
+                    inh::resolve_inh_clips(&rt.paint.inh_scratch[n.parent().unwrap()], &rt.paint.inh_clips, &rt.paint.inh_cold)
+                };
                 let axes = if n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some() { Some(crate::el::ClipAxes::Both) } else { n.clip_axes() };
                 if let Some(axes) = axes {
                     let nr = [new_drawn[0] * s, new_drawn[1] * s, (new_drawn[0] + new_drawn[2]) * s, (new_drawn[1] + new_drawn[3]) * s];
                     pc = axes.intersect(pc, nr);
                 }
-                h.paint_clip = pc;
-                h.clip = intersect(lc, pc);
+                (intersect(lc, pc), pc)
+            };
+            let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[h.cold as usize - 1] };
+            let had_spill = cur_cold.clip_spill.is_some();
+            let cid = inh::store_inh_clips_into(&mut rt.paint.inh_clips, parent_cid, cur_c, cur_pc, &mut cur_cold);
+            h.clip_id = cid;
+            if had_spill || cid == inh::CLIP_OVERFLOW {
+                h.cold = intern_inh_cold(&rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, idx, cur_cold);
+            }
+        } else if old_h.clip_id != inh::CLIP_DEFAULT && old_h.clip_id != inh::CLIP_OVERFLOW {
+            if old_h.clip_id == last_clip.0 {
+                h.clip_id = last_clip.1;
+            } else {
+                let (c, pc) = k.inh_clips[(old_h.clip_id - 1) as usize];
+                let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[h.cold as usize - 1] };
+                let cid = inh::store_inh_clips_into(&mut rt.paint.inh_clips, parent_cid, c, pc, &mut cur_cold);
+                h.clip_id = cid;
+                if cid == inh::CLIP_OVERFLOW {
+                    h.cold = intern_inh_cold(&rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, idx, cur_cold);
+                } else {
+                    last_clip = (old_h.clip_id, cid);
+                }
             }
         }
         rt.paint.inh_scratch[idx] = h;
 
         if has_sticky {
             let sf = k.sticky_frame[old_idx];
-            rt.scroll.sticky_frame[idx] = [sf[0], sf[1], sf[2] + plan.ddy, sf[3] + plan.ddy, sf[4], sf[5], sf[6] + plan.ddx, sf[7] + plan.ddx];
+            rt.scroll.sticky_frame.set(idx, [sf[0], sf[1], sf[2] + plan.ddy, sf[3] + plan.ddy, sf[4], sf[5], sf[6] + plan.ddx, sf[7] + plan.ddx]);
         }
     }
     if plan.mode == ShiftMode::Visible && plan.recompute_drawn_y {
@@ -214,7 +244,8 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 let row_dy = (f64::from(rt.paint.row_dy.get(idx).copied().unwrap_or(0.0)) + origin) as f32;
                 cpinh.dy += row_dy;
                 cpinh.grow_rigid(row_dy);
-                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, &cp_cold, is_default_cold);
+                let cp_clips = inh::resolve_inh_clips(&cpinh, &rt.paint.inh_clips, &rt.paint.inh_cold);
+                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold);
                 ps.inh_base = base;
                 full
             }
@@ -254,7 +285,8 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 }
                 ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
                 let is_default_cold = cp_cold == InhCold::DEFAULT;
-                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, &cp_cold, is_default_cold);
+                let cp_clips = inh::resolve_inh_clips(&cpinh, &rt.paint.inh_clips, &rt.paint.inh_cold);
+                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold);
                 ps.inh_base = base;
                 full
             }
@@ -296,7 +328,7 @@ fn recompute_shifted_hit_y(
             y1 = (y1 * s) / s;
         }
         if let Some(p) = n.parent() {
-            let c = if idx == i { plan.outer_clip } else { paint.inh_scratch[p].clip };
+            let c = if idx == i { plan.outer_clip } else { paint.inh_clip_of(&paint.inh_scratch[p]) };
             y0 = y0.max(c[1] / s);
             y1 = y1.min(c[3] / s);
         }

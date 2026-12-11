@@ -135,7 +135,7 @@ impl tracks::MotionState {
                     crate::render::NO_CLIP
                 } else {
                     flight_clip::clip_px_to_pt(
-                        screen_clip_of(from_parent_built, &paint.inh_scratch, &paint.turn_scratch),
+                        screen_clip_of(from_parent_built, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch),
                         scale,
                     )
                 }
@@ -259,7 +259,7 @@ impl tracks::MotionState {
         let (Some(spec), Some(laid), Some(r)) = (&n.text(), &n.text_layout(), paint.drawn.get(i)) else { return };
         if spec.redacted || spec.display_str(n.input.as_deref()).is_empty() { return; }
         let (rect, origin) = text_extent(tables.node_inset(n), spec, laid.view(), *r, scale);
-        let clip = screen_clip_of(n.parent(), &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
+        let clip = screen_clip_of(n.parent(), &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch).map(|v| v / scale);
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),
             (rect.x + rect.w).min(clip[2]).min(viewport.0), (rect.y + rect.h).min(clip[3]).min(viewport.1)];
         if rect.w <= 0.0 || clip[2] <= clip[0] || clip[3] <= clip[1] { return; }
@@ -328,7 +328,7 @@ impl tracks::MotionState {
             let (Some(spec), Some(laid), Some(r)) = (&nodes[j].text(), &nodes[j].text_layout(), paint.drawn.get(j)) else { return None };
             if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
             let (_, origin) = text_extent(tables.node_inset(&nodes[j]), spec, laid.view(), *r, scale);
-            let raw_clip = screen_clip_of(nodes[j].parent(), &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
+            let raw_clip = screen_clip_of(nodes[j].parent(), &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch).map(|v| v / scale);
             let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
             let from_clip = has_clip.then_some([
                 raw_clip[0].max(0.0),

@@ -35,6 +35,9 @@ pub(in crate::runtime) struct CyclePaint {
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
     track_slots: Vec<fast::OpacityTrackSlot>,
     scrolls: Vec<scroll::ScrollSlot>,
+    scroll_base_inh_clips_len: usize,
+    scroll_base_inh_cold_len: usize,
+    scroll_base_sticky_frames_len: usize,
     pub(in crate::runtime::paint) caret_pulse: Option<CaretPulseSlot>,
     /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
     /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
@@ -422,6 +425,12 @@ impl CyclePaint {
         }
     }
 
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_bytes(&self) -> usize {
+        self.scrolls.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
+            + self.scrolls.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.drawn_loops, 32);
@@ -462,6 +471,9 @@ impl CyclePaint {
         self.icons.clear();
         self.track_slots.clear();
         self.scrolls.clear();
+        self.scroll_base_inh_clips_len = 0;
+        self.scroll_base_inh_cold_len = 0;
+        self.scroll_base_sticky_frames_len = 0;
         self.caret_pulse = None;
         self.open = None;
         self.open_cycle = None;

@@ -112,7 +112,7 @@ fn update_layer_paint_order_lifts_chained_anchors_through_key_index() {
     let order = core.paint.layer_paint_order();
     let rank_of = |key: &str| {
         let idx = at(&core.tree.nodes, key, None);
-        order.iter().position(|&n| n == idx).expect("in paint order")
+        order.iter().position(|&n| n as usize == idx).expect("in paint order")
     };
     let mut prev_rank = rank_of("raised-trig");
     for k in 0..12 {

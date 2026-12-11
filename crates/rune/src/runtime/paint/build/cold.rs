@@ -341,6 +341,7 @@ impl RuntimeCore {
         sticky_y: Option<(crate::el::StickyEdge, f32, bool)>,
         sticky_x: Option<(crate::el::StickyEdge, f32)>,
         pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold_buf: &mut Option<InhCold>,
         layers: &[(usize, usize, usize)],
     ) -> f32 {
@@ -365,7 +366,7 @@ impl RuntimeCore {
             .iter()
             .find(|b| Some(b.0) == node_parent)
         {
-            pinh.paint_clip[1] = band_top;
+            pinh_clips.1[1] = band_top;
         }
         if let Some((edge, inset, tail)) = sticky_y {
             let (frame, viewport) = self.sticky_frame_of(i, edge);
@@ -540,22 +541,24 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn reopen_raised_layers(
         &mut self,
         node_parent: Option<usize>,
         stop_at: Option<usize>,
         pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold: &mut InhCold,
         layers: &mut Vec<(usize, usize, usize)>,
         s: f32,
     ) {
         if self.paint.is_snapshot() {
-            self.snapshot_reopen_raised_layers(node_parent, stop_at, pinh, pcold);
+            self.snapshot_reopen_raised_layers(node_parent, stop_at, pinh, pinh_clips, pcold);
             return;
         }
         // Out of its ancestors' layers: their opacity applies directly instead.
         pinh.paint_opacity = pinh.opacity;
-        pinh.paint_clip = pinh.clip;
+        pinh_clips.1 = pinh_clips.0;
         pcold.paint_fade = pcold.fade;
         pcold.paint_fade_origin = pcold.fade_origin;
         pinh.set_in_cache(false);
@@ -570,13 +573,14 @@ impl RuntimeCore {
         chain.clear();
         let mut parent = node_parent;
         while let Some(p) = parent {
-            chain.push(p);
+            chain.push(p as u32);
             if stop_at == Some(p) {
                 break;
             }
             parent = self.tree.nodes[p].parent();
         }
-        for &p in chain.iter().rev() {
+        for &p_u32 in chain.iter().rev() {
+            let p = p_u32 as usize;
             let ancestor = &self.tree.nodes[p];
             let k = self.paint.inh_scratch[p].turn;
             if k != 0

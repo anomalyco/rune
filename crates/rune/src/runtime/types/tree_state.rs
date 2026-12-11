@@ -686,7 +686,7 @@ impl RuntimeCore {
         let hit_bytes = self.hit.retained_bytes();
         let motion_bytes = self.motion.retained_bytes();
         let scroll_bytes = vec_cap_bytes(&self.scroll.stuck)
-            .saturating_add(vec_cap_bytes(&self.scroll.sticky_frame))
+            .saturating_add(self.scroll.sticky_frame.retained_bytes())
             .saturating_add(vec_cap_bytes(&self.scroll.sticky_bands))
             .saturating_add(map_cap_bytes(&self.scroll.fold_sections))
             .saturating_add(map_cap_bytes(&self.scroll.scrolls))

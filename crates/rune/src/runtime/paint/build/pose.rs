@@ -21,23 +21,38 @@ pub(super) fn step_static_scale(
 }
 
 #[inline(always)]
-pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &Node, inset: [f32; 4], raw_edges: [f32; 4]) {
-    let up = n.parent().map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
-    // Content scrolls without end on a viewport's scrolling axes; non-scrolling axes
-    // bound sticky children to this node's content box.
+pub(super) fn update_sticky_frame(
+    sticky_frame: &mut inh::StickyFrameTable,
+    i: usize,
+    n: &Node,
+    inset: [f32; 4],
+    raw_edges: [f32; 4],
+) {
     let sc_y = n.scroll.is_some() && n.scroll_axes.y();
     let sc_x = n.scroll.is_some() && n.scroll_axes.x();
+    let is_anc = sticky_frame.is_ancestor(i);
+    if !sc_y && !sc_x && !is_anc {
+        sticky_frame.set_from_parent_band(i, n.parent());
+        return;
+    }
+    let up = n.parent().map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
+    // Content scrolls without end on a viewport's scrolling axes; non-scrolling axes
+    // bound sticky children to this node's content box (needed only on sticky ancestors).
     let v = if sc_y {
         [raw_edges[1], raw_edges[3], f32::NEG_INFINITY, f32::INFINITY]
-    } else {
+    } else if is_anc {
         [up[0], up[1], raw_edges[1] + inset[1], raw_edges[3] - inset[3]]
+    } else {
+        [up[0], up[1], f32::NEG_INFINITY, f32::INFINITY]
     };
     let x = if sc_x {
         [raw_edges[0], raw_edges[2], f32::NEG_INFINITY, f32::INFINITY]
-    } else {
+    } else if is_anc {
         [up[4], up[5], raw_edges[0] + inset[0], raw_edges[2] - inset[2]]
+    } else {
+        [up[4], up[5], f32::NEG_INFINITY, f32::INFINITY]
     };
-    sticky_frame[i] = [v[0], v[1], v[2], v[3], x[0], x[1], x[2], x[3]];
+    sticky_frame.set(i, [v[0], v[1], v[2], v[3], x[0], x[1], x[2], x[3]]);
 }
 
 /// Presented `[w_frac, h_frac]` from `El::live_w_frac` / `El::live_h_frac`, clamped `>= 0.0`.
@@ -312,12 +327,14 @@ pub(super) fn flight_cover(
 
 impl RuntimeCore {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_sticky_inh(
         &mut self,
         i: usize,
         node_parent: Option<usize>,
         p: &rune_motion::Presented,
         pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold_buf: &mut Option<InhCold>,
         layers: &[(usize, usize, usize)],
     ) -> f32 {
@@ -326,7 +343,7 @@ impl RuntimeCore {
         if sticky_y.is_none() && sticky_x.is_none() {
             return 1.0;
         }
-        self.apply_sticky_inh_active(i, node_parent, p, sticky_y, sticky_x, pinh, pcold_buf, layers)
+        self.apply_sticky_inh_active(i, node_parent, p, sticky_y, sticky_x, pinh, pinh_clips, pcold_buf, layers)
     }
 }
 
@@ -338,6 +355,7 @@ impl crate::runtime::tracks::MotionState {
         node_parent: Option<usize>,
         paint: &paint_state::PaintState,
         pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold: &mut InhCold,
         scale: f32,
         dxy: [f32; 2],
@@ -348,15 +366,14 @@ impl crate::runtime::tracks::MotionState {
             [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
         } else {
             pcold.outer.unwrap_or_else(|| {
-                let clip = if pinh.turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.turn_scratch) } else { pinh.clip };
+                let clip = if pinh.turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
                 [clip, pcold.fade, pcold.fade_origin]
             })
         };
         pinh.opacity = 1.0;
         pinh.paint_opacity = 1.0;
         pinh.hit_opacity = 1.0;
-        pinh.clip = clip;
-        pinh.paint_clip = clip;
+        *pinh_clips = (clip, clip);
         pinh.scale = scale;
         pinh.dx = dxy[0];
         pinh.dy = dxy[1];
@@ -403,21 +420,22 @@ impl crate::runtime::tracks::MotionState {
         viewport: (f32, f32),
         live: bool,
         pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold: &mut InhCold,
     ) -> Option<FlightDest> {
         let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
         if lifted && self.launches().launched(node_id) {
             let orig_clip_top = if pinh.turn != 0 {
-                screen_clip_of(node_parent, &paint.inh_scratch, &paint.turn_scratch)[1]
+                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)[1]
             } else {
-                pinh.clip[1]
+                pinh_clips.0[1]
             };
             // An ancestor paint layer folds `paint_clip` / `paint_fade` into `clip` / `fade` and
             // resets them, so keep hit-test and paint top fades distinct while falling back cleanly.
-            let dest_paint_top = pinh.paint_clip[1].max(orig_clip_top);
+            let dest_paint_top = pinh_clips.1[1].max(orig_clip_top);
             let orig_hit_top_fade = (pcold.fade[1], pcold.fade_origin[1]);
             let orig_paint_top_fade = if pcold.paint_fade[1] != 0.0
-                && (pinh.paint_clip[1] >= orig_clip_top
+                && (pinh_clips.1[1] >= orig_clip_top
                     || pcold.paint_fade_origin[1] + super::super::soft_edges::fade_extent(pcold.paint_fade[1]) > dest_paint_top)
             {
                 (pcold.paint_fade[1], pcold.paint_fade_origin[1])
@@ -425,7 +443,7 @@ impl crate::runtime::tracks::MotionState {
                 orig_hit_top_fade
             };
             let (scale, anchor, anchor_to) = pcold.still;
-            self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, anchor, anchor_to);
+            self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, anchor, anchor_to);
             let raw_dy = pinh.dy;
             let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen, live);
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
@@ -490,8 +508,7 @@ impl crate::runtime::tracks::MotionState {
                     pcold.fade_origin[3] = clip[3];
                 }
             }
-            pinh.clip = clip;
-            pinh.paint_clip = paint_clip;
+            *pinh_clips = (clip, paint_clip);
             return None;
         }
         let held = pcold.held;
@@ -500,8 +517,8 @@ impl crate::runtime::tracks::MotionState {
         let scale = 1.0 + (held.0 - 1.0) * k_t;
         let anc_off = ancestor_scene_offset(nodes, scene, node_parent);
         if lifted {
-            self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
-            self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh, pcold);
+            self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
+            self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh_clips, pcold);
         } else {
             pinh.scale = scale;
             pinh.dx = dxy[0];

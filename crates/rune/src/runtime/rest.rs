@@ -113,9 +113,9 @@ impl hit::HitState {
 }
 
 impl requests::ScrollTables {
-    pub(super) fn rest(&mut self) {
+    pub(super) fn rest(&mut self, idle_rest: bool) {
         shrink_vec(&mut self.stuck, 32);
-        shrink_vec(&mut self.sticky_frame, 32);
+        self.sticky_frame.rest(32, idle_rest);
         shrink_vec(&mut self.sticky_bands, 32);
         shrink_map(&mut self.fold_sections, 16);
         shrink_map(&mut self.scrolls, 16);
@@ -251,9 +251,9 @@ impl RuntimeCore {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
         let live_hits = (self.hit.hits.len(), self.hit.wheel_hits.len());
-        shrink_vec(&mut self.instances, live_inst.max(128));
+        paint_keep::shrink_live_vec(&mut self.instances, 64, idle_rest);
         if self.track_marks && !self.marks.is_empty() {
-            shrink_vec(&mut self.marks, live_inst.max(128));
+            paint_keep::shrink_live_vec(&mut self.marks, 64, idle_rest);
         } else {
             if !self.marks.is_empty() {
                 self.paint.keep.invalidate();
@@ -267,11 +267,12 @@ impl RuntimeCore {
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
         }
-        self.scroll.rest();
+        self.scroll.rest(idle_rest);
         if idle_rest {
             paint::shape::clear_stroke_cache();
         }
-        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest, &self.tree);
+        let live_sticky_frames = self.scroll.sticky_frame.frames_len();
+        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();

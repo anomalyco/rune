@@ -41,7 +41,7 @@ impl state::PaintState {
             f.presented = MRect::new(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]);
             let p = f.progress(now, reduced);
             let (source_alpha, target_alpha) = f.alphas(target, now, reduced);
-            let actual_clip = screen_clip_of(n.parent(), &self.inh_scratch, &self.turn_scratch).map(|v| v / s);
+            let actual_clip = screen_clip_of(n.parent(), &self.inh_scratch, &self.inh_clips, &self.inh_cold, &self.turn_scratch).map(|v| v / s);
             let actual_clip = [actual_clip[0].max(0.0), actual_clip[1].max(0.0), actual_clip[2].min(viewport[2]), actual_clip[3].min(viewport[3])];
             let current = f.presented;
             let zoom = current.w / f.source.w;

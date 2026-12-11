@@ -110,11 +110,12 @@ fn plain_tree_allocates_zero_inh_cold_and_inh_keys_track_color_matrix() {
     let inh = Inh::default();
     let mut a = InhCold::DEFAULT;
     let mut b = InhCold::DEFAULT;
-    let k_default = inh_keys(&inh, &InhCold::DEFAULT, true);
+    let no_clips = (crate::render::NO_CLIP, crate::render::NO_CLIP);
+    let k_default = inh_keys(&inh, &InhCold::DEFAULT, true, no_clips);
     a.color_matrix = Some(ColorMatrix::grayscale(1.0));
     b.color_matrix = Some(ColorMatrix::sepia(1.0));
-    let ka = inh_keys(&inh, &a, false);
-    let kb = inh_keys(&inh, &b, false);
+    let ka = inh_keys(&inh, &a, false, no_clips);
+    let kb = inh_keys(&inh, &b, false, no_clips);
     assert_ne!(k_default, ka);
     assert_ne!(ka, kb);
 }

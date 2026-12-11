@@ -5,10 +5,10 @@ use crate::{Cx, El, Env, Runtime, col, el};
 fn reference_order(
     tree: &types::TreeState,
     sticky_of: impl Fn(usize) -> bool,
-) -> (Vec<usize>, Vec<usize>) {
+) -> (Vec<u32>, Vec<u32>) {
     let n = tree.nodes.len();
-    let mut first = vec![n; n + 1];
-    let mut next = vec![n; n];
+    let mut first = vec![u32::MAX; n + 1];
+    let mut next = vec![u32::MAX; n];
     let mut ranks: Vec<((i32, u8), usize)> = (0..n)
         .map(|i| {
             let nd = &tree.nodes[i];
@@ -28,7 +28,7 @@ fn reference_order(
     for &(_, i) in ranks.iter().rev() {
         let parent = tree.nodes[i].parent().map_or(0, |p| p + 1);
         next[i] = first[parent];
-        first[parent] = i;
+        first[parent] = i as u32;
     }
     (first, next)
 }
@@ -116,7 +116,7 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
     rt.core_mut().tree.has_above = false;
     rt.core_mut().tree.has_raise = false;
     check_case(&mut rt, "empty");
-    assert_eq!(rt.core().paint.order_first, vec![0]);
+    assert_eq!(rt.core().paint.order_first, vec![u32::MAX]);
     assert!(rt.core().paint.order_next.is_empty());
     assert!(rt.core().paint.layer_paint_order().is_empty());
 }
@@ -334,4 +334,290 @@ fn scaled_capture_preserves_empty_drawn_scale_and_keep_copy_materializes_lazily(
     assert!(paint.drawn_scale.is_empty());
     paint.copy_kept_drawn_scale(2, 2, 2);
     assert_eq!(paint.drawn_scale, vec![1.0, 1.0, 0.5, 0.25, 1.0, 1.0]);
+}
+
+#[test]
+fn inh_size_and_indexed_clip_table_including_overflow_spill() {
+    assert!(
+        std::mem::size_of::<Inh>() <= 56,
+        "Inh must stay <= 56 B, got {} B",
+        std::mem::size_of::<Inh>()
+    );
+    assert_eq!(std::mem::size_of::<Inh>(), 52);
+
+    let mut paint = PaintState::new();
+    let mut cold = InhCold::DEFAULT;
+
+    // Default (NO_CLIP, NO_CLIP) uses sentinel 0 with zero table allocations.
+    let cid0 = paint.store_inh_clips(inh::CLIP_DEFAULT, NO_CLIP, NO_CLIP, &mut cold);
+    assert_eq!(cid0, inh::CLIP_DEFAULT);
+    assert!(paint.inh_clips.is_empty());
+
+    // Distinct clips deduplicate via parent_clip_id and recent-tail scan.
+    let c1 = [10.0, 20.0, 300.0, 400.0];
+    let pc1 = [10.0, 48.0, 300.0, 400.0];
+    let cid1 = paint.store_inh_clips(inh::CLIP_DEFAULT, c1, pc1, &mut cold);
+    assert_eq!(cid1, 1);
+    assert_eq!(paint.store_inh_clips(cid1, c1, pc1, &mut cold), cid1);
+    assert_eq!(paint.store_inh_clips(inh::CLIP_DEFAULT, c1, pc1, &mut cold), cid1);
+    assert_eq!(paint.inh_clips.len(), 1);
+
+    let h1 = Inh { clip_id: cid1, ..Inh::default() };
+    assert_eq!(paint.inh_clips_of(&h1), (c1, pc1));
+
+    // Filling past 65,534 distinct pairs spills cleanly into `InhCold::clip_spill`.
+    let max_inline = inh::CLIP_OVERFLOW as usize - 1;
+    let base_bytes = paint.scratch_retained_bytes();
+    let cap_before = paint.inh_clips.capacity();
+    for k in 1..max_inline {
+        let f = k as f32;
+        let cid = paint.store_inh_clips(
+            inh::CLIP_DEFAULT,
+            [0.0, f, 100.0, f + 50.0],
+            [0.0, f + 1.0, 100.0, f + 50.0],
+            &mut cold,
+        );
+        assert_eq!(cid, (k + 1) as u16);
+    }
+    assert_eq!(paint.inh_clips.len(), max_inline);
+    let cap_after = paint.inh_clips.capacity();
+    let after_bytes = paint.scratch_retained_bytes();
+    assert_eq!(
+        after_bytes - base_bytes,
+        (cap_after - cap_before) * std::mem::size_of::<([f32; 4], [f32; 4])>(),
+        "scratch_retained_bytes must track inh_clips capacity exactly"
+    );
+
+    let spill_c = [1.0, 2.0, 3.0, 4.0];
+    let spill_pc = [5.0, 6.0, 7.0, 8.0];
+    let mut spill_cold = InhCold::DEFAULT;
+    let spill_cid = paint.store_inh_clips(inh::CLIP_DEFAULT, spill_c, spill_pc, &mut spill_cold);
+    assert_eq!(spill_cid, inh::CLIP_OVERFLOW);
+    assert_eq!(spill_cold.clip_spill, Some((spill_c, spill_pc)));
+    let spill_cold_idx = paint.store_inh_cold(0, spill_cold);
+    assert_ne!(spill_cold_idx, 0);
+    let mut h_spill = Inh { clip_id: spill_cid, cold: spill_cold_idx, ..Inh::default() };
+    assert_eq!(paint.inh_clips_of(&h_spill), (spill_c, spill_pc));
+
+    // Crossing the 65,534 spill boundary with identical resolved clips must preserve inh_keys
+    // and InhCold equality (clip_spill is excluded from default/hash checks).
+    assert!(spill_cold.is_default_sans_clip_spill());
+    assert!(spill_cold.eq_sans_clip_spill(&InhCold::DEFAULT));
+    let k_inline = inh::inh_keys(&Inh::default(), &InhCold::DEFAULT, true, (spill_c, spill_pc));
+    let k_spilled = inh::inh_keys(&h_spill, &spill_cold, false, (spill_c, spill_pc));
+    assert_eq!(k_inline, k_spilled, "clip_spill must not perturb inh_keys across spill boundary");
+
+    // Resetting an overflowed Inh back to NO_CLIP clears the spill cleanly.
+    paint.set_inh_clips(&mut h_spill, inh::CLIP_DEFAULT, NO_CLIP, NO_CLIP);
+    assert_eq!(h_spill.clip_id, inh::CLIP_DEFAULT);
+    assert_eq!(paint.inh_clips_of(&h_spill), (NO_CLIP, NO_CLIP));
+    assert_eq!(paint.inh_cold_of(&h_spill).clip_spill, None);
+}
+
+#[test]
+fn sticky_frame_table_interns_bands_handles_overflow_and_preserves_sticky_scroll_parity() {
+    use crate::{Color, ScrollSpec, row, text};
+
+    // 1. Direct table test: 500 nodes across 2 viewport bands reuse <= 3 distinct band entries.
+    let mut tbl = inh::StickyFrameTable::new();
+    tbl.prepare(500);
+    let vp_a = [0.0, 200.0, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
+    let vp_b = [200.0, 400.0, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
+    tbl.set(1, vp_a);
+    for i in 2..250 {
+        tbl.set_from_parent_band(i, Some(i - 1));
+    }
+    tbl.set(250, vp_b);
+    for i in 251..500 {
+        tbl.set_from_parent_band(i, Some(i - 1));
+    }
+    assert_eq!(tbl.distinct_bands(), 2);
+    assert_eq!(tbl[0], sticky::UNBOUNDED);
+    assert_eq!(tbl[120], vp_a);
+    assert_eq!(tbl[499], vp_b);
+
+    let mut copy_tbl = inh::StickyFrameTable::new();
+    copy_tbl.prepare(500);
+    copy_tbl.copy_range_from(0, 0, 500, &tbl);
+    assert_eq!(copy_tbl, tbl);
+    assert_eq!(copy_tbl.distinct_bands(), 2);
+
+    // 2. Overflow > 65,534 distinct entries round-trips identically through Index & copy_range_from.
+    let count = u16::MAX as usize + 8;
+    let mut big = inh::StickyFrameTable::new();
+    big.prepare(count);
+    for i in 0..count {
+        let v = i as f32;
+        big.set(i, [v, v + 1.0, v + 2.0, v + 3.0, 0.0, 100.0, 0.0, 100.0]);
+    }
+    assert_eq!(big[count - 1], [(count - 1) as f32, count as f32, (count + 1) as f32, (count + 2) as f32, 0.0, 100.0, 0.0, 100.0]);
+    let sliced = big.slice_clone(count - 16..count);
+    for k in 0..16 {
+        assert_eq!(sliced[k], big[count - 16 + k]);
+    }
+
+    // 3. End-to-end sticky + scroll parity: compact StickyFrameTable keeps distinct bands tiny
+    //    while matching fresh paint byte-for-byte.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut content = col().key("content").w_full().gap(4.0);
+        for s in 0..4usize {
+            let mut sec = col().key(format!("sec-{s}")).w_full().gap(2.0);
+            sec = sec.child(
+                row()
+                    .key(format!("hdr-{s}"))
+                    .size(220.0, 24.0)
+                    .fill(Color::WHITE)
+                    .sticky_top(0.0)
+                    .child(text(format!("Header {s}")).color(Color::BLACK)),
+            );
+            for r in 0..40usize {
+                sec = sec.child(
+                    el().key(format!("row-{s}-{r}"))
+                        .size(220.0, 16.0)
+                        .fill(Color { r: 0.2, g: 0.25, b: 0.3, a: 1.0 }),
+                );
+            }
+            content = content.child(sec);
+        }
+        col()
+            .key("scroller")
+            .size(240.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(content)
+    }
+
+    let mut rt_copy = Runtime::new((), view, (260.0, 220.0), Env::new(true, 1.0));
+    let mut rt_fresh = Runtime::new((), view, (260.0, 220.0), Env::new(true, 1.0));
+    rt_copy.set_paint_keep_strict(true);
+    rt_copy.core_mut().paint.keep.force_copy = true;
+    for r in [&mut rt_copy, &mut rt_fresh] {
+        r.frame(0.0);
+        r.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt_copy.core().scroll.sticky_frame.distinct_bands() <= 16,
+        "expected compact sticky bands (<= 16), got {} for {} nodes",
+        rt_copy.core().scroll.sticky_frame.distinct_bands(),
+        rt_copy.core().tree.nodes.len()
+    );
+    for step in 1..=5u32 {
+        let y = step as f32 * 36.0;
+        for r in [&mut rt_copy, &mut rt_fresh] {
+            r.update(|_, tx| tx.scroll_to_y("scroller", y));
+        }
+        rt_copy.frame(1.0 / 60.0);
+        rt_fresh.core_mut().paint.keep.off_once = true;
+        rt_fresh.frame(1.0 / 60.0);
+        assert_eq!(rt_copy.paint_keep_mismatches(), 0, "step {step}");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&rt_copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&rt_fresh.core().instances),
+            "step {step}: sticky instances differ"
+        );
+        assert_eq!(rt_copy.core().scroll.sticky_frame, rt_fresh.core().scroll.sticky_frame);
+    }
+}
+
+#[test]
+fn u32_paint_order_scratch_uses_four_byte_indices() {
+    let paint = PaintState::new();
+    fn elem_size<T>(_: &Vec<T>) -> usize {
+        std::mem::size_of::<T>()
+    }
+    assert_eq!(elem_size(&paint.layer_paint_order), 4);
+    assert_eq!(elem_size(&paint.lifted_anchors), 4);
+    assert_eq!(elem_size(&paint.order_first), 4);
+    assert_eq!(elem_size(&paint.order_next), 4);
+    assert_eq!(elem_size(&paint.order_lifted), 4);
+    assert_eq!(elem_size(&paint.order_base_rank), 4);
+    assert_eq!(elem_size(&paint.order_above), 4);
+}
+
+#[test]
+fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
+    use crate::{Color, ScrollSpec, row};
+
+    const DT: f64 = 1.0 / 600.0;
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let sidebar = col()
+            .key("sidebar")
+            .size(80.0, 360.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .w_full()
+                    .child(el().key("stick").size(80.0, 24.0).fill(Color::WHITE).sticky_top(0.0))
+                    .child(el().size(80.0, 600.0)),
+            );
+        // Place rounded-clipped cards comfortably in the middle of the 360 px viewport so all
+        // 100 smooth `loop_step` ticks stay inside the safe rigid-scroll band.
+        let mut content = col().key("content").w_full().gap(6.0);
+        content = content.child(el().size(200.0, 140.0));
+        for i in 0..6usize {
+            content = content.child(
+                el().key(format!("card-{i}"))
+                    .size(200.0, 20.0)
+                    .fill(Color { r: 0.15, g: 0.18, b: 0.24, a: 1.0 })
+                    .clip_rounded(4.0),
+            );
+        }
+        content = content.child(el().size(200.0, 500.0));
+        let scroller = col()
+            .key("scroller")
+            .size(240.0, 360.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(content);
+        row().w_full().h_full().child(sidebar).child(scroller)
+    }
+
+    let mut fast = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
+    let mut ref_rt = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
+    fast.set_system_reduced_motion(false);
+    fast.wall_start = Some(crate::time::now());
+    ref_rt.set_system_reduced_motion(false);
+    fast.frame(0.0);
+    ref_rt.frame(0.0);
+    assert!(fast.core().tree.has_sticky, "tree must exercise StickyFrameTable");
+    fast.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    ref_rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    fast.frame(DT);
+    ref_rt.frame(DT);
+
+    let base_clips = fast.core().paint.inh_clips.len();
+    let base_cold = fast.core().paint.inh_cold.len();
+    let base_sticky = fast.core().scroll.sticky_frame.frames_len();
+
+    for step in 0..100u32 {
+        let res = fast.core_mut().loop_step(DT);
+        assert!(res.is_ok(), "step {step}: expected fast loop_step scroll hit, got {res:?}");
+        ref_rt.frame(DT);
+        assert!(
+            fast.core().paint.inh_clips.len() <= base_clips + 16,
+            "step {step}: inh_clips grew unboundedly (base={base_clips}, cur={})",
+            fast.core().paint.inh_clips.len()
+        );
+        assert!(
+            fast.core().paint.inh_cold.len() <= base_cold + 16,
+            "step {step}: inh_cold grew unboundedly (base={base_cold}, cur={})",
+            fast.core().paint.inh_cold.len()
+        );
+        assert!(
+            fast.core().scroll.sticky_frame.frames_len() <= base_sticky + 8,
+            "step {step}: sticky_frame bands grew unboundedly (base={base_sticky}, cur={})",
+            fast.core().scroll.sticky_frame.frames_len()
+        );
+    }
+
+    // Resolved clips after 100 loop_step ticks must match ordinary fresh paint across every node.
+    let n = fast.core().paint.inh_scratch.len();
+    assert_eq!(n, ref_rt.core().paint.inh_scratch.len());
+    for i in 0..n {
+        let a = fast.core().paint.inh_clips_of(&fast.core().paint.inh_scratch[i]);
+        let b = ref_rt.core().paint.inh_clips_of(&ref_rt.core().paint.inh_scratch[i]);
+        assert!(
+            (0..4).all(|k| (a.0[k] == b.0[k] || (a.0[k] - b.0[k]).abs() <= 1e-3)
+                && (a.1[k] == b.1[k] || (a.1[k] - b.1[k]).abs() <= 1e-3)),
+            "node {i}: loop_step clips {a:?} differed from fresh build {b:?}"
+        );
+    }
 }

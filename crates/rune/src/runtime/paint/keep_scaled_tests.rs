@@ -462,13 +462,14 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
     // Unit check: `inh_keys` must distinguish `None` vs distinct finite `growth_bottom` values
     // (both `full` and `inh_base`) so a moving growth clamp never reuses stale border paint.
     let inh = Inh::default();
-    let k_none = inh_keys(&inh, &InhCold::DEFAULT, true);
+    let no_clips = (crate::render::NO_CLIP, crate::render::NO_CLIP);
+    let k_none = inh_keys(&inh, &InhCold::DEFAULT, true, no_clips);
     let mut a = InhCold::DEFAULT;
     a.growth_bottom = Some(128.0);
     let mut b = InhCold::DEFAULT;
     b.growth_bottom = Some(160.0);
-    let ka = inh_keys(&inh, &a, false);
-    let kb = inh_keys(&inh, &b, false);
+    let ka = inh_keys(&inh, &a, false, no_clips);
+    let kb = inh_keys(&inh, &b, false, no_clips);
     assert_ne!(k_none.0, ka.0);
     assert_ne!(k_none.1, ka.1);
     assert_ne!(ka.0, kb.0);

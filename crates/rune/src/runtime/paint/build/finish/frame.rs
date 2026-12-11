@@ -77,6 +77,7 @@ impl RuntimeCore {
         let n_nodes = self.tree.nodes.len();
         self.paint.snapshot_reset_pass(n_nodes);
         self.paint.inh_scratch.clear();
+        self.paint.inh_clips.clear();
         self.paint.inh_cold.clear();
         self.paint.turn_scratch.clear();
         self.paint.unturned_drawn.clear();
@@ -85,8 +86,10 @@ impl RuntimeCore {
         if !masked_pass {
             self.pointer.flight_rests_mut().clear();
         }
+        paint_keep::reserve_twin_headroom(&mut self.paint.inh_scratch, n_nodes, 64);
         self.paint.inh_scratch.resize(n_nodes, Inh::default());
         self.paint.drawn.clear();
+        paint_keep::reserve_twin_headroom(&mut self.paint.drawn, n_nodes, 64);
         self.paint.drawn.resize(n_nodes, [0.0; 4]);
         self.paint.drawn_scale.clear();
         self.paint.seen.clear_and_resize(n_nodes);
@@ -95,7 +98,17 @@ impl RuntimeCore {
         self.scroll.sticky_frame.clear();
         if self.tree.has_sticky {
             self.scroll.stuck.resize(n_nodes, [0.0; 2]);
-            self.scroll.sticky_frame.resize(n_nodes, sticky::UNBOUNDED);
+            self.scroll.sticky_frame.prepare(n_nodes);
+            let has_holds = self.scroll.requests.has_keeps();
+            for idx in (0..n_nodes).rev() {
+                let is_sticky = self.tree.nodes[idx].sticky.is_some()
+                    || (has_holds && self.scroll.hold_of(&self.tree.nodes[idx].path).is_some());
+                if (is_sticky || self.scroll.sticky_frame.is_ancestor(idx))
+                    && let Some(pr) = self.tree.nodes[idx].parent()
+                {
+                    self.scroll.sticky_frame.mark_ancestor(pr);
+                }
+            }
         }
         let sel_ranges = self.painted_selection_ranges();
         let mark_ranges = self.mark_ranges();
@@ -256,5 +269,324 @@ impl RuntimeCore {
         let build_changed = self.frame.queue.len() > queued || interaction;
         self.paint.fast.last_build_interaction = build_changed;
         build_changed
+    }
+}
+
+#[inline(always)]
+fn frame_bits_eq(a: [f32; 8], b: [f32; 8]) -> bool {
+    (0..8).all(|k| a[k].to_bits() == b[k].to_bits())
+}
+
+#[inline(always)]
+fn is_pure_viewport_band(f: &[f32; 8]) -> bool {
+    f[2].to_bits() == f32::NEG_INFINITY.to_bits()
+        && f[3].to_bits() == f32::INFINITY.to_bits()
+        && f[6].to_bits() == f32::NEG_INFINITY.to_bits()
+        && f[7].to_bits() == f32::INFINITY.to_bits()
+}
+
+/// Compact per-frame sticky-frame table replacing dense `n_nodes × 32 B` `Vec<[f32; 8]>` twins.
+///
+/// Non-ancestor nodes only inherit their enclosing scroll viewport's 4-float band (1–4 distinct
+/// entries per window); only ancestors of sticky/held nodes also store their own content box.
+/// Distinct `[f32; 8]` entries live in `frames` indexed by 1-based `idx: Vec<u16>` (`0` =
+/// `sticky::UNBOUNDED`, `u16::MAX` = sparse overflow in `overflow`).
+#[derive(Clone, Default)]
+pub(in crate::runtime) struct StickyFrameTable {
+    frames: Vec<[f32; 8]>,
+    idx: Vec<u16>,
+    overflow: Vec<(u32, u32)>,
+    ancestors: paint_state::BitVec,
+}
+
+/// Iterator yielding `&[f32; 8]` per node in a [`StickyFrameTable`].
+pub(in crate::runtime) struct StickyFrameIter<'a> {
+    table: &'a StickyFrameTable,
+    pos: usize,
+}
+
+impl<'a> Iterator for StickyFrameIter<'a> {
+    type Item = &'a [f32; 8];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = self.pos;
+        if i < self.table.idx.len() {
+            self.pos = i + 1;
+            Some(&self.table[i])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.table.idx.len().saturating_sub(self.pos);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for StickyFrameIter<'_> {}
+
+impl<'a> IntoIterator for &'a StickyFrameTable {
+    type Item = &'a [f32; 8];
+    type IntoIter = StickyFrameIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl std::ops::Index<usize> for StickyFrameTable {
+    type Output = [f32; 8];
+
+    #[inline(always)]
+    fn index(&self, i: usize) -> &[f32; 8] {
+        match self.idx[i] {
+            0 => &sticky::UNBOUNDED,
+            u16::MAX => {
+                let key = i as u32;
+                let pos = self
+                    .overflow
+                    .binary_search_by_key(&key, |&(k, _)| k)
+                    .expect("sticky_frame overflow entry missing");
+                &self.frames[self.overflow[pos].1 as usize]
+            }
+            id => &self.frames[(id - 1) as usize],
+        }
+    }
+}
+
+impl PartialEq for StickyFrameTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.idx.len() == other.idx.len() && (0..self.idx.len()).all(|i| self[i] == other[i])
+    }
+}
+
+impl std::fmt::Debug for StickyFrameTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl StickyFrameTable {
+    #[inline]
+    pub(in crate::runtime) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn len(&self) -> usize {
+        self.idx.len()
+    }
+
+
+    #[inline]
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.frames.clear();
+        self.idx.clear();
+        self.overflow.clear();
+        self.ancestors.clear();
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn mark_ancestor(&mut self, i: usize) {
+        self.ancestors.set(i, true);
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn is_ancestor(&self, i: usize) -> bool {
+        self.ancestors.get(i).copied().unwrap_or(false)
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn get(&self, i: usize) -> Option<&[f32; 8]> {
+        (i < self.idx.len()).then(|| &self[i])
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn iter(&self) -> StickyFrameIter<'_> {
+        StickyFrameIter { table: self, pos: 0 }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn frames_len(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_overflow(&self) -> bool {
+        !self.overflow.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn truncate_frames(&mut self, len: usize) {
+        if self.overflow.is_empty() && self.frames.len() > len {
+            self.frames.truncate(len);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn distinct_bands(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Resets the table for `n` nodes, sizing `idx` with `1.125×` headroom to avoid 2× doubling.
+    #[inline]
+    pub(in crate::runtime) fn prepare(&mut self, n: usize) {
+        self.frames.clear();
+        self.overflow.clear();
+        self.idx.clear();
+        paint_keep::reserve_twin_headroom(&mut self.idx, n, 64);
+        self.idx.resize(n, 0);
+        self.ancestors.clear_and_resize(n);
+    }
+
+    /// Interns `frame` and records it for node `i`.
+    #[inline]
+    pub(in crate::runtime) fn set(&mut self, i: usize, frame: [f32; 8]) {
+        if frame_bits_eq(frame, sticky::UNBOUNDED) {
+            self.idx[i] = 0;
+            return;
+        }
+        let max_inline = u16::MAX as usize - 1;
+        let scan_from = self.frames.len().saturating_sub(32);
+        for (off, &entry) in self.frames[scan_from..].iter().enumerate() {
+            let pos = scan_from + off;
+            if pos < max_inline && frame_bits_eq(entry, frame) {
+                self.idx[i] = (pos + 1) as u16;
+                return;
+            }
+        }
+        let pos = self.frames.len();
+        self.frames.push(frame);
+        if pos < max_inline {
+            self.idx[i] = (pos + 1) as u16;
+        } else {
+            self.idx[i] = u16::MAX;
+            let (key, val) = (i as u32, pos as u32);
+            match self.overflow.last() {
+                Some(&(last_k, _)) if last_k < key => self.overflow.push((key, val)),
+                None => self.overflow.push((key, val)),
+                _ => match self.overflow.binary_search_by_key(&key, |&(k, _)| k) {
+                    Ok(at) => self.overflow[at].1 = val,
+                    Err(at) => self.overflow.insert(at, (key, val)),
+                },
+            }
+        }
+    }
+
+    /// Fast path for non-scroll, non-sticky-ancestor nodes: inherits only the enclosing viewport
+    /// band `[up[0], up[1], -inf, +inf, up[4], up[5], -inf, +inf]` in O(1).
+    #[inline(always)]
+    pub(in crate::runtime) fn set_from_parent_band(&mut self, i: usize, parent: Option<usize>) {
+        let Some(pr) = parent else {
+            self.idx[i] = 0;
+            return;
+        };
+        let pid = self.idx[pr];
+        if pid == 0 {
+            self.idx[i] = 0;
+            return;
+        }
+        if pid != u16::MAX {
+            let up = &self.frames[(pid - 1) as usize];
+            if is_pure_viewport_band(up) {
+                self.idx[i] = pid;
+                return;
+            }
+            let band = [
+                up[0],
+                up[1],
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                up[4],
+                up[5],
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+            ];
+            self.set(i, band);
+            return;
+        }
+        let up = self[pr];
+        self.set(
+            i,
+            [
+                up[0],
+                up[1],
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                up[4],
+                up[5],
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+            ],
+        );
+    }
+
+    /// Copies `len` entries from `prev[src..src + len]` into `self[dst..dst + len]`, caching the
+    /// last remapped band handle so copied subtrees run in O(len) integer copies.
+    pub(in crate::runtime) fn copy_range_from(
+        &mut self,
+        dst: usize,
+        src: usize,
+        len: usize,
+        prev: &Self,
+    ) {
+        let mut last = (0u16, 0u16);
+        for d in 0..len {
+            let old_id = prev.idx[src + d];
+            if old_id == 0 {
+                self.idx[dst + d] = 0;
+            } else if old_id != u16::MAX && old_id == last.0 {
+                self.idx[dst + d] = last.1;
+            } else {
+                let frame = prev[src + d];
+                self.set(dst + d, frame);
+                let new_id = self.idx[dst + d];
+                if old_id != u16::MAX && new_id != u16::MAX {
+                    last = (old_id, new_id);
+                }
+            }
+        }
+    }
+
+    /// Clones logical entries for `range` into a standalone compact [`StickyFrameTable`].
+    pub(in crate::runtime) fn slice_clone(&self, range: std::ops::Range<usize>) -> Self {
+        let len = range.end.saturating_sub(range.start);
+        let mut out = Self::default();
+        if len > 0 {
+            out.idx.resize(len, 0);
+            out.copy_range_from(0, range.start, len, self);
+        }
+        out
+    }
+
+    /// Shrinks live table buffers symmetrically (`1.125×` on active trim, exact `1.0×` / floor on
+    /// idle rest).
+    pub(in crate::runtime) fn rest(&mut self, floor: usize, idle_rest: bool) {
+        paint_keep::shrink_live_vec(&mut self.frames, 16, idle_rest);
+        paint_keep::shrink_live_vec(&mut self.idx, floor, idle_rest);
+        paint_keep::shrink_live_vec(&mut self.overflow, 0, idle_rest);
+        self.ancestors.shrink_tight(floor);
+    }
+
+    /// Clears all entries and shrinks capacities down to `node_floor` / `frames_floor`.
+    pub(in crate::runtime) fn shrink_clear(&mut self, node_floor: usize, frames_floor: usize) {
+        paint_keep::shrink_tight_clear(&mut self.frames, frames_floor);
+        paint_keep::shrink_tight_clear(&mut self.idx, node_floor);
+        paint_keep::shrink_tight_clear(&mut self.overflow, 0);
+        self.ancestors.shrink_tight_clear(node_floor);
+    }
+
+    /// O(1) retained heap bytes of all backing buffers in this table.
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.frames.capacity().saturating_mul(std::mem::size_of::<[f32; 8]>())
+            + self.idx.capacity().saturating_mul(std::mem::size_of::<u16>())
+            + self.overflow.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>())
+            + self.ancestors.heap_bytes()
     }
 }

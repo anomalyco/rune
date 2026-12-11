@@ -579,7 +579,7 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
             let d = rt.paint.drawn[idx];
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         };
-        let outer_clip = rt.paint.inh_scratch[label].paint_clip;
+        let outer_clip = rt.paint.inh_paint_clip_of(&rt.paint.inh_scratch[label]);
         let sheen_vis = paint::build::pose::loop_visible(
             &rt.tree.nodes, &rt.scene, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
         );

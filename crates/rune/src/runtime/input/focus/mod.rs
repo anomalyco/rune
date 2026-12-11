@@ -554,7 +554,7 @@ impl ModalScope {
     fn build(
         nodes: &[Node],
         nodes_gen: u64,
-        paint_order: &[usize],
+        paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
@@ -565,7 +565,7 @@ impl ModalScope {
         nodes: &[Node],
         nodes_gen: u64,
         candidates: impl Iterator<Item = usize>,
-        paint_order: &[usize],
+        paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
@@ -579,7 +579,7 @@ impl ModalScope {
         if all.is_empty() { return None; }
         let paint_ranks: Vec<(usize, usize)> = if all.len() >= 2 && !paint_order.is_empty() {
             all.iter()
-                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p == idx).unwrap_or(idx)))
+                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p as usize == idx).unwrap_or(idx)))
                 .collect()
         } else {
             Vec::new()

@@ -3,9 +3,8 @@
 //! and shares identical rules with `loop_step` rigid scroll patching.
 
 use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
-use crate::runtime::paint::inh::Inh;
 #[cfg(debug_assertions)]
-use crate::runtime::paint::inh::InhCold;
+use crate::runtime::paint::inh::{Inh, InhCold};
 #[cfg(debug_assertions)]
 use crate::runtime::paint::keep::PaintRec;
 
@@ -148,24 +147,30 @@ pub(in crate::runtime::paint::keep) fn shift_rounded_mask(
 /// `paint_clip` was reset to `NO_CLIP` on layer open and never references the outer paint clip,
 /// so every finite edge shifts unconditionally via `shift_open_clip`.
 #[inline(always)]
-pub(super) fn patch_visible_inh_clips(h: &mut Inh, plan: &ShiftPlan, has_clip: bool, in_layer: bool) {
+pub(super) fn patch_visible_inh_clips(
+    clip: &mut [f32; 4],
+    paint_clip: &mut [f32; 4],
+    plan: &ShiftPlan,
+    has_clip: bool,
+    in_layer: bool,
+) {
     if in_layer {
         if plan.clip_changed {
             for e in 0..4 {
-                if h.clip[e].to_bits() == plan.old_outer_clip[e].to_bits() {
-                    h.clip[e] = plan.outer_clip[e];
-                } else if has_clip && h.clip[e].abs() < OPEN_EDGE {
-                    h.clip[e] += if e % 2 == 0 { plan.shift_x } else { plan.shift_y };
+                if clip[e].to_bits() == plan.old_outer_clip[e].to_bits() {
+                    clip[e] = plan.outer_clip[e];
+                } else if has_clip && clip[e].abs() < OPEN_EDGE {
+                    clip[e] += if e % 2 == 0 { plan.shift_x } else { plan.shift_y };
                 }
             }
         } else {
-            shift_outer_or_inner_clip(&mut h.clip, plan.outer_clip, plan.shift_x, plan.shift_y);
+            shift_outer_or_inner_clip(clip, plan.outer_clip, plan.shift_x, plan.shift_y);
         }
-        shift_open_clip(&mut h.paint_clip, plan.shift_x, plan.shift_y);
+        shift_open_clip(paint_clip, plan.shift_x, plan.shift_y);
     } else if plan.clip_changed {
         patch_inh_clips(
-            &mut h.clip,
-            &mut h.paint_clip,
+            clip,
+            paint_clip,
             plan.old_outer_clip,
             plan.outer_clip,
             plan.old_outer_paint_clip,
@@ -175,8 +180,8 @@ pub(super) fn patch_visible_inh_clips(h: &mut Inh, plan: &ShiftPlan, has_clip: b
             plan.shift_y,
         );
     } else {
-        shift_outer_or_inner_clip(&mut h.clip, plan.outer_clip, plan.shift_x, plan.shift_y);
-        shift_outer_or_inner_clip(&mut h.paint_clip, plan.outer_paint_clip, plan.shift_x, plan.shift_y);
+        shift_outer_or_inner_clip(clip, plan.outer_clip, plan.shift_x, plan.shift_y);
+        shift_outer_or_inner_clip(paint_clip, plan.outer_paint_clip, plan.shift_x, plan.shift_y);
     }
 }
 
@@ -184,8 +189,8 @@ pub(super) fn patch_visible_inh_clips(h: &mut Inh, plan: &ShiftPlan, has_clip: b
 /// `patch_visible_inh_clips` with isolated-layer nesting tracked via `SELF_LAYER`.
 #[cfg(debug_assertions)]
 pub(super) fn visible_inh_clips_differ(
-    now_inh: &[Inh],
-    prev_inh: &[Inh],
+    now: (&[Inh], &[([f32; 4], [f32; 4])], &[InhCold]),
+    prev: (&[Inh], &[([f32; 4], [f32; 4])], &[InhCold]),
     prev_recs: &[PaintRec],
     prev_shift: &[ShiftRec],
     o: usize,
@@ -193,14 +198,15 @@ pub(super) fn visible_inh_clips_differ(
 ) -> bool {
     let has_clip = (plan.flags & INNER_CLIP) != 0;
     let mut layer_end = 0usize;
-    for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
+    for (d, (cur, was)) in now.0.iter().zip(prev.0).enumerate() {
         if (prev_shift[d].flags & SELF_LAYER) != 0 {
             layer_end = layer_end.max((prev_recs[d].end as usize).saturating_sub(o));
         }
-        let mut expected = *was;
-        patch_visible_inh_clips(&mut expected, plan, has_clip, d < layer_end);
-        if expected.clip.map(f32::to_bits) != cur.clip.map(f32::to_bits)
-            || expected.paint_clip.map(f32::to_bits) != cur.paint_clip.map(f32::to_bits)
+        let (mut exp_c, mut exp_pc) = crate::runtime::paint::inh::resolve_inh_clips(was, prev.1, prev.2);
+        patch_visible_inh_clips(&mut exp_c, &mut exp_pc, plan, has_clip, d < layer_end);
+        let (cur_c, cur_pc) = crate::runtime::paint::inh::resolve_inh_clips(cur, now.1, now.2);
+        if exp_c.map(f32::to_bits) != cur_c.map(f32::to_bits)
+            || exp_pc.map(f32::to_bits) != cur_pc.map(f32::to_bits)
         {
             return true;
         }

@@ -218,13 +218,16 @@ impl RuntimeCore {
         } else {
             raw_bottom * s
         };
-        if pushed && bottom <= inh.paint_clip[1].max(inh.clip[1]) { return; }
+        let (inh_clip, mut inh_paint_clip) = self.paint.inh_clips_of(&inh);
+        if pushed && bottom <= inh_paint_clip[1].max(inh_clip[1]) { return; }
         cold.paint_fade[1] = w;
         cold.paint_fade_origin[1] = if w == 0.0 { NO_CLIP[1] } else { bottom - o * paint::soft_edges::fade_extent(w) };
+        self.scroll.sticky_bands.push((section, inh_paint_clip[1]));
+        inh_paint_clip[1] = inh_paint_clip[1].max(bottom);
+        let new_clip_id = self.paint.store_inh_clips(inh.clip_id, inh_clip, inh_paint_clip, &mut cold);
         let new_cold = self.paint.store_inh_cold(inh.cold, cold);
         let inh = &mut self.paint.inh_scratch[section];
-        self.scroll.sticky_bands.push((section, inh.paint_clip[1]));
-        inh.paint_clip[1] = inh.paint_clip[1].max(bottom);
+        inh.clip_id = new_clip_id;
         inh.cold = new_cold;
     }
 }
@@ -407,11 +410,12 @@ mod tests {
                 // Section A's inherited paint state must clip at hdr-a's bottom with no fade ramp.
                 let sec_a_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-a")).unwrap();
                 let sec_a_inh = rt.core().paint.inh_scratch[sec_a_idx];
+                let sec_a_pclip = rt.core().paint.inh_paint_clip_of(&sec_a_inh);
                 let sec_a_cold = rt.core().paint.inh_cold_of(&sec_a_inh);
                 assert!(
-                    (sec_a_inh.paint_clip[1] - expected_bottom * scale).abs() <= 0.5,
+                    (sec_a_pclip[1] - expected_bottom * scale).abs() <= 0.5,
                     "scale {scale} y={scroll_y}: sec-a paint_clip[1]={} expected {}",
-                    sec_a_inh.paint_clip[1],
+                    sec_a_pclip[1],
                     expected_bottom * scale,
                 );
                 assert_eq!(sec_a_cold.paint_fade[1], 0.0, "scale {scale} y={scroll_y}: no fade ramp during push-off");

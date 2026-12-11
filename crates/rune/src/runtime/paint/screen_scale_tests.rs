@@ -779,7 +779,7 @@ fn paint_keep_inh_key_and_toggle_match_fresh_runtime() {
         .map(|&m| {
             let mut c = InhCold::DEFAULT;
             c.screen_units = m;
-            inh_keys(&base_inh, &c, false)
+            inh_keys(&base_inh, &c, false, (crate::render::NO_CLIP, crate::render::NO_CLIP))
         })
         .collect();
     for i in 0..keys.len() {

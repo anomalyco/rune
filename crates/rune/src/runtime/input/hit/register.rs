@@ -28,7 +28,7 @@ impl RuntimeCore {
             // in-window `hits` stay gated on `modal_member(i)`.
             let modal_ok = self.modal_member(i);
             if modal_ok || takes_overlay {
-                let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_scratch[0].clip };
+                let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
                 let rect_pt = if (press_k - 1.0).abs() > 1e-5 {
                     let [ax, ay] = press_anchor;
                     [ax + (rect_pt[0] - ax) / press_k, ay + (rect_pt[1] - ay) / press_k,
@@ -76,7 +76,7 @@ impl RuntimeCore {
             || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))
             && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible
         {
-            let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_scratch[0].clip };
+            let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
             let r = if n.parent().is_some() {
                 [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)]
             } else { rect_pt };

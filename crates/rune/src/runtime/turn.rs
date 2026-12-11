@@ -441,18 +441,25 @@ pub(super) fn open_turned_layer(
     idx
 }
 
-pub(super) fn screen_clip_of(parent: Option<usize>, inh: &[Inh], turns: &[Turn]) -> [f32; 4] {
+pub(super) fn screen_clip_of(
+    parent: Option<usize>,
+    inh: &[Inh],
+    clips: &[([f32; 4], [f32; 4])],
+    cold: &[InhCold],
+    turns: &[Turn],
+) -> [f32; 4] {
     let Some(pi) = parent else { return NO_CLIP };
     let Some(h) = inh.get(pi) else { return NO_CLIP };
+    let clip = paint::inh::resolve_inh_clips(h, clips, cold).0;
     if let Some(&t) = h.turn.checked_sub(1).and_then(|k| turns.get(k as usize)) {
         if t.is_singular() {
             return [0.0; 4];
         }
-        let ic = if h.clip == NO_CLIP { NO_CLIP } else { t.bbox(h.clip) };
+        let ic = if clip == NO_CLIP { NO_CLIP } else { t.bbox(clip) };
         let oc = t.outer_clip;
         intersect(oc, ic)
     } else {
-        h.clip
+        clip
     }
 }
 
