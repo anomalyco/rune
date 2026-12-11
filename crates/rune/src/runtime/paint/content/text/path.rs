@@ -157,21 +157,48 @@ impl RuntimeCore {
                 if let Some(pixels) = self.text.color_glyph_opt(q.color)
                     && let Some(image) = self.images.place(pixels, [drawn_w, drawn_h])
                 {
-                    self.instances.push(Instance {
-                        rect,
-                        radii: [0.0; 4],
-                        fill: [0.0, 0.0, 0.0, fill[3]],
-                        border: [0.0; 4],
-                        params: [
-                            image.page as f32,
-                            KIND_IMAGE,
-                            placed_image_flags(&image) as f32,
-                            1.0,
-                        ],
-                        uv: image.rect.map(|v| v as f32),
-                        clip,
-                        fade: packed_fade,
-                    });
+                    if angle != 0.0 {
+                        let mut layer = Instance::begin_layer(
+                            rect,
+                            clip,
+                            crate::render::LayerSpec::default(),
+                        )
+                        .turned(angle, [world_cx, world_cy]);
+                        layer.fade = packed_fade;
+                        self.instances.push(layer);
+                        self.instances.push(Instance {
+                            rect,
+                            radii: [0.0; 4],
+                            fill: [0.0, 0.0, 0.0, fill[3]],
+                            border: [0.0; 4],
+                            params: [
+                                image.page as f32,
+                                KIND_IMAGE,
+                                placed_image_flags(&image) as f32,
+                                1.0,
+                            ],
+                            uv: image.rect.map(|v| v as f32),
+                            clip: crate::render::NO_CLIP,
+                            fade: [0; 4],
+                        });
+                        self.instances.push(Instance::end_layer());
+                    } else {
+                        self.instances.push(Instance {
+                            rect,
+                            radii: [0.0; 4],
+                            fill: [0.0, 0.0, 0.0, fill[3]],
+                            border: [0.0; 4],
+                            params: [
+                                image.page as f32,
+                                KIND_IMAGE,
+                                placed_image_flags(&image) as f32,
+                                1.0,
+                            ],
+                            uv: image.rect.map(|v| v as f32),
+                            clip,
+                            fade: packed_fade,
+                        });
+                    }
                     *glyph_count += 1;
                 }
                 continue;

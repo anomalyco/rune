@@ -381,3 +381,209 @@ fn accessibility_exposes_single_label_node_with_no_text_runs() {
         .count();
     assert_eq!(text_runs, 0, "non-selectable curved text must not emit per-glyph/line TextRuns");
 }
+/// Builds a minimal SFNT colour font from bundled IBM Plex Mono where `'X'` (glyph ID 56) paints
+/// through `COLR` v0 + `CPAL` v0 (`q.color != 0` -> `KIND_IMAGE`) while other ASCII glyphs remain
+/// monochrome (`KIND_GLYPH`).
+fn make_colr_x_font() -> Vec<u8> {
+    const BASE: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+    let num = u16::from_be_bytes([BASE[4], BASE[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + 2);
+    for rec in BASE[12..12 + num * 16].as_chunks::<16>().0 {
+        let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+        let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+        if !matches!(&tag, b"name" | b"COLR" | b"CPAL") {
+            tables.push((tag, BASE[off..off + len].to_vec()));
+        }
+    }
+    let entries = [
+        (0x0409u16, 1u16, "RuneTextPathColr"),
+        (0x0409u16, 2u16, "Regular"),
+        (0x0409u16, 4u16, "RuneTextPathColr Regular"),
+        (0x0409u16, 6u16, "RuneTextPathColr-Regular"),
+    ];
+    let mut str_data = Vec::new();
+    let mut records = Vec::with_capacity(entries.len());
+    for (lang_id, name_id, val) in entries {
+        let offset = str_data.len() as u16;
+        for u in val.encode_utf16() {
+            str_data.extend_from_slice(&u.to_be_bytes());
+        }
+        let len = (str_data.len() as u16) - offset;
+        records.push((lang_id, name_id, len, offset));
+    }
+    let storage_off = (6 + records.len() * 12) as u16;
+    let mut name = Vec::with_capacity(storage_off as usize + str_data.len());
+    name.extend_from_slice(&0u16.to_be_bytes());
+    name.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    name.extend_from_slice(&storage_off.to_be_bytes());
+    for (lang_id, name_id, len, offset) in records {
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&lang_id.to_be_bytes());
+        name.extend_from_slice(&name_id.to_be_bytes());
+        name.extend_from_slice(&len.to_be_bytes());
+        name.extend_from_slice(&offset.to_be_bytes());
+    }
+    name.extend_from_slice(&str_data);
+
+    let mut cpal = Vec::with_capacity(18);
+    cpal.extend_from_slice(&0u16.to_be_bytes());
+    cpal.extend_from_slice(&1u16.to_be_bytes());
+    cpal.extend_from_slice(&1u16.to_be_bytes());
+    cpal.extend_from_slice(&1u16.to_be_bytes());
+    cpal.extend_from_slice(&14u32.to_be_bytes());
+    cpal.extend_from_slice(&0u16.to_be_bytes());
+    cpal.extend_from_slice(&[0x30, 0x90, 0xFF, 0xFF]);
+
+    let mut colr = Vec::with_capacity(24);
+    colr.extend_from_slice(&0u16.to_be_bytes());
+    colr.extend_from_slice(&1u16.to_be_bytes());
+    colr.extend_from_slice(&14u32.to_be_bytes());
+    colr.extend_from_slice(&20u32.to_be_bytes());
+    colr.extend_from_slice(&1u16.to_be_bytes());
+    colr.extend_from_slice(&56u16.to_be_bytes());
+    colr.extend_from_slice(&0u16.to_be_bytes());
+    colr.extend_from_slice(&1u16.to_be_bytes());
+    colr.extend_from_slice(&56u16.to_be_bytes());
+    colr.extend_from_slice(&0u16.to_be_bytes());
+
+    tables.push((*b"name", name));
+    tables.push((*b"CPAL", cpal));
+    tables.push((*b"COLR", colr));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count {
+        entry_sel += 1;
+    }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 1, 0, 0]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+#[test]
+fn color_glyph_rotates_via_turned_layer_on_curve_and_stays_layerless_when_upright() {
+    use std::f32::consts::FRAC_PI_2;
+    use crate::render::{KIND_IMAGE, NO_CLIP};
+    use crate::text::{FontConfig, TextSystem};
+    use crate::Family;
+
+    struct S {
+        tp: TextPath,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().child(
+            text("AXB")
+                .key("colr-path")
+                .font(TextStyle::new(22.0, 500.0))
+                .color(Color::WHITE)
+                .span_family(1..2, Family::Named("RuneTextPathColr"))
+                .size(240.0, 240.0)
+                .text_path(s.tp.clone()),
+        )
+    }
+
+    let colr_font = std::sync::Arc::<[u8]>::from(make_colr_x_font());
+    let make_rt = |tp: TextPath| {
+        let ts = TextSystem::with_config(
+            FontConfig::new()
+                .bundled_fonts(true)
+                .with_font(colr_font.clone())
+                .system_fonts(false),
+        );
+        let mut rt = Runtime::with_text(S { tp }, view, (240.0, 240.0), Env::new(true, 1.0), ts);
+        rt.frame(0.0);
+        rt
+    };
+
+    // 1. Horizontal path (angle == 0): colour glyph emits a bare KIND_IMAGE with zero layers.
+    let horiz = make_rt(
+        TextPath::new(Path::new().move_to([20.0, 100.0]).line_to([220.0, 100.0]))
+            .anchor(TextAnchor::Middle)
+            .start_offset_frac(0.5),
+    );
+    assert_eq!(layer_count(&horiz), 0, "upright colour glyph needs no turned layer");
+    assert_eq!(glyph_instances(&horiz).len(), 2, "'A' and 'B' remain monochrome KIND_GLYPH");
+    assert_eq!(
+        horiz.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).count(),
+        1,
+        "'X' emits one KIND_IMAGE"
+    );
+
+    // 2. Vertical downward path (angle == π/2): colour glyph wraps its KIND_IMAGE in a turned
+    //    layer rotated by +π/2 about its centre, while monochrome siblings stay layerless, and
+    //    cpu_boot renders the exact quarter-turned colour glyph natively.
+    let vert = make_rt(
+        TextPath::new(Path::new().move_to([120.0, 20.0]).line_to([120.0, 220.0]))
+            .anchor(TextAnchor::Middle)
+            .start_offset_frac(0.5),
+    );
+    assert_eq!(glyph_instances(&vert).len(), 2);
+    let layer_idx = vert
+        .instances
+        .iter()
+        .position(|i| i.params[1] == KIND_LAYER)
+        .expect("rotated colour glyph must emit turned KIND_LAYER");
+    let layer = &vert.instances[layer_idx];
+    let img = &vert.instances[layer_idx + 1];
+    let end = &vert.instances[layer_idx + 2];
+    assert_eq!(img.params[1], KIND_IMAGE);
+    assert_eq!(img.clip, NO_CLIP);
+    assert_eq!(end.params[1], KIND_LAYER_END);
+    assert!((layer.border[1] - FRAC_PI_2).abs() < 1e-4, "turned layer angle: {}", layer.border[1]);
+    assert!(
+        (layer.border[2] - glyph_center_x(img)).abs() < 1e-3
+            && (layer.border[3] - glyph_center_y(img)).abs() < 1e-3,
+        "turned layer pivot {:?} must match colour glyph centre",
+        &layer.border[2..4]
+    );
+    let px = render_cpu(&vert, 240, 240, [0.0, 0.0, 0.0, 0.0]);
+    let colored_px = px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&[b, g, r, a]| a > 128 && r > b.saturating_add(40) && g < 200)
+        .count();
+    assert!(colored_px > 10, "cpu_boot must draw rotated COLR glyph pixels (got {colored_px})");
+
+    // 3. Curved quarter-arc (-π/2 .. 0): middle colour glyph 'X' sits at angle ≈ +π/4.
+    let arc = make_rt(
+        TextPath::arc([120.0, 120.0], 80.0, -FRAC_PI_2, 0.0)
+            .anchor(TextAnchor::Middle)
+            .start_offset_frac(0.5),
+    );
+    let arc_layer = arc
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_LAYER)
+        .expect("curved colour glyph must emit turned KIND_LAYER");
+    assert!(
+        (arc_layer.border[1] - FRAC_PI_4).abs() < 0.08,
+        "curved colour glyph angle {} must follow +π/4 arc tangent",
+        arc_layer.border[1]
+    );
+}
