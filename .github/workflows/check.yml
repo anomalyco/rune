@@ -82,7 +82,7 @@ jobs:
         with:
           shared-key: windows-check
           cache-on-failure: true
-      - run: cargo check -p rune -p rune-headless -p rune-kit
+      - run: cargo check -p rune -p rune-headless -p rune-kit -p rune-notify
       - name: Check lean rune-kit-core (studio off) and no-default-features facade
         run: |
           cargo check -p rune-kit-core -p rune-theme-opencode

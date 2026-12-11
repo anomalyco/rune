@@ -258,12 +258,14 @@ impl LastDamage {
             rects
                 .iter()
                 .filter(|&&[x0, y0, x1, y1]| x1 > x0 && y1 > y0)
-                .map(|&[x0, y0, x1, y1]| [
-                    x0 as f32 * inv,
-                    y0 as f32 * inv,
-                    (x1 - x0) as f32 * inv,
-                    (y1 - y0) as f32 * inv,
-                ]),
+                .map(|&[x0, y0, x1, y1]| {
+                    [
+                        x0 as f32 * inv,
+                        y0 as f32 * inv,
+                        (x1 - x0) as f32 * inv,
+                        (y1 - y0) as f32 * inv,
+                    ]
+                }),
         );
     }
 
@@ -276,12 +278,14 @@ impl LastDamage {
             rects
                 .iter()
                 .filter(|&&[x0, y0, x1, y1]| x1 > x0 && y1 > y0)
-                .map(|&[x0, y0, x1, y1]| [
-                    x0 as f32 * inv,
-                    y0 as f32 * inv,
-                    (x1 - x0) as f32 * inv,
-                    (y1 - y0) as f32 * inv,
-                ]),
+                .map(|&[x0, y0, x1, y1]| {
+                    [
+                        x0 as f32 * inv,
+                        y0 as f32 * inv,
+                        (x1 - x0) as f32 * inv,
+                        (y1 - y0) as f32 * inv,
+                    ]
+                }),
         );
     }
 
@@ -296,7 +300,11 @@ impl LastDamage {
 
 #[inline]
 fn inv_scale(scale: f32) -> f32 {
-    if scale.is_finite() && scale > 0.0 { 1.0 / scale } else { 1.0 }
+    if scale.is_finite() && scale > 0.0 {
+        1.0 / scale
+    } else {
+        1.0
+    }
 }
 
 #[inline]
@@ -318,7 +326,10 @@ pub(super) fn margin_and_flex(
     viewport_w: f32,
 ) -> ([f32; 4], Option<FlexInfo>) {
     let margin_basis = parent
-        .map_or(viewport_w, |p| { let pins = tables.node_inset(p); p.local.w - pins[0] - pins[2] })
+        .map_or(viewport_w, |p| {
+            let pins = tables.node_inset(p);
+            p.local.w - pins[0] - pins[2]
+        })
         .max(0.0);
     let m = CoreStyle::margin(style);
     let mut margin = [
@@ -327,7 +338,9 @@ pub(super) fn margin_and_flex(
         resolve_compact(m.right.into_raw(), margin_basis),
         resolve_compact(m.bottom.into_raw(), margin_basis),
     ];
-    if parent.is_some_and(|p| p.flow() == crate::el::Flow::Rtl && node.pin() == crate::el::Pin::Flowing) {
+    if parent
+        .is_some_and(|p| p.flow() == crate::el::Flow::Rtl && node.pin() == crate::el::Pin::Flowing)
+    {
         margin.swap(0, 2);
     }
     let layout = (style.display() == Display::Flex).then(|| {
@@ -400,7 +413,9 @@ impl RuntimeCore {
 
     #[inline]
     pub(crate) fn record_presented_damage_i32(&mut self, rects: &[[i32; 4]]) {
-        self.frame.last_damage.record_i32_bounds(rects, self.env.scale);
+        self.frame
+            .last_damage
+            .record_i32_bounds(rects, self.env.scale);
     }
 
     #[allow(dead_code)]
@@ -433,7 +448,20 @@ impl RuntimeCore {
 impl types::TreeState {
     /// Authored geometry goals, before scroll and spring sampling, in parent space.
     pub(crate) fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
-        self.nodes.iter().map(|n| (n.path.as_str(), [n.local.x, n.local.y, n.local.w, n.local.h, n.vis.offset[0], n.vis.offset[1], n.static_scale]))
+        self.nodes.iter().map(|n| {
+            (
+                n.path.as_str(),
+                [
+                    n.local.x,
+                    n.local.y,
+                    n.local.w,
+                    n.local.h,
+                    n.vis.offset[0],
+                    n.vis.offset[1],
+                    n.static_scale,
+                ],
+            )
+        })
     }
 
     /// Elements that draw nothing and hold nothing: no paint of their own, no text, no field,
@@ -442,44 +470,97 @@ impl types::TreeState {
     pub(crate) fn blank_leaves(&self) -> HashSet<&str> {
         let mut parents = vec![false; self.nodes.len()];
         for n in &self.nodes {
-            if let Some(p) = n.parent() { parents[p] = true; }
+            if let Some(p) = n.parent() {
+                parents[p] = true;
+            }
         }
-        self.nodes.iter().enumerate().filter(|&(i, n)| {
-            let v = &n.vis;
-            !parents[i] && n.text().is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none() && n.native_view.is_none()
-                && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
-                && v.shadows.is_empty() && !v.has_surface() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
-                && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
-                && v.hover().a == 0.0 && v.press().a == 0.0
-        }).map(|(_, n)| n.path.as_str()).collect()
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|&(i, n)| {
+                let v = &n.vis;
+                !parents[i]
+                    && n.text().is_none()
+                    && n.input.is_none()
+                    && !n.focus.enabled
+                    && n.material.is_none()
+                    && n.native_view.is_none()
+                    && v.fill.a == 0.0
+                    && (v.border_width() == 0.0
+                        || v.border().a == 0.0
+                            && v.border_bottom.is_none_or(|c| c.a == 0.0)
+                            && n.focus.border.is_none_or(|c| c.a == 0.0))
+                    && v.shadows.is_empty()
+                    && !v.has_surface()
+                    && v.icon.is_none()
+                    && v.gradient.is_none()
+                    && v.radial.is_none()
+                    && v.outline.is_none()
+                    && !v.has_shape()
+                    && v.grid.is_none()
+                    && v.pixels.is_none()
+                    && v.web_image.is_none()
+                    && v.effect.is_none()
+                    && v.hover().a == 0.0
+                    && v.press().a == 0.0
+            })
+            .map(|(_, n)| n.path.as_str())
+            .collect()
     }
 
     /// Video elements' playback state by element path, for `--tree`.
     #[cfg(feature = "media")]
     pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
-        self.nodes.iter()
-            .filter_map(|n| Some((n.path.to_string(), n.vis.surface.as_ref()?.0.video()?.snapshot())))
+        self.nodes
+            .iter()
+            .filter_map(|n| {
+                Some((
+                    n.path.to_string(),
+                    n.vis.surface.as_ref()?.0.video()?.snapshot(),
+                ))
+            })
             .collect()
     }
 
     /// Whether node `i` in `nodes` is secure itself or lies inside a secure ancestor (or a
     /// portal owned by one), matching accessibility subtree suppression.
     pub(crate) fn node_is_secure_in(nodes: &[Node], i: usize) -> bool {
+        let Some(first) = nodes.get(i) else {
+            return false;
+        };
+        if first.in_secure() || first.is_secure() {
+            return true;
+        }
         let limit = nodes.len();
-        let mut steps = 0usize;
-        std::iter::successors(Some(i), |&j| {
+        let mut cur = first.parent();
+        let mut steps = 1usize;
+        while let Some(j) = cur {
+            if steps >= limit {
+                break;
+            }
+            let Some(n) = nodes.get(j) else {
+                break;
+            };
+            if n.in_secure() || n.is_secure() {
+                return true;
+            }
+            cur = n.parent();
             steps += 1;
-            (steps < limit)
-                .then(|| nodes.get(j).and_then(Node::parent))
-                .flatten()
-        })
-        .any(|j| nodes.get(j).is_some_and(|n| n.in_secure() || n.is_secure()))
+        }
+        false
     }
 
     /// Whether node `i` is secure itself or lies inside a secure ancestor (or a portal owned
     /// by one), matching accessibility subtree suppression.
     #[inline]
     pub(crate) fn node_is_secure(&self, i: usize) -> bool {
+        if self.input_indices.is_fresh(self.nodes_gen(), &self.nodes) {
+            return self.has_secure_nodes
+                && self
+                    .nodes
+                    .get(i)
+                    .is_some_and(|n| n.in_secure() || n.is_secure());
+        }
         Self::node_is_secure_in(&self.nodes, i)
     }
 
@@ -521,12 +602,18 @@ impl RuntimeCore {
         let hov_v = if !focus_flat
             && (n.vis.tracks_hover_paint() || store.is_animating(node_id, P_HOVER_C))
         {
-            self.scene.get(node_id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene
+                .get(node_id, P_HOVER)
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || store.is_animating(node_id, P_PRESS_C) {
-            self.scene.get(node_id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene
+                .get(node_id, P_PRESS)
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -536,12 +623,19 @@ impl RuntimeCore {
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
                 .map_or(0.0, |h| h.group);
-            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, parent_group)
+            group_paint_lit(
+                &self.scene,
+                self.kbd.focus.keyboard(),
+                self.kbd.focus.path(),
+                n,
+                parent_group,
+            )
         } else {
             0.0
         };
-        let is_native_material =
-            n.material.is_some() && self.paint.tracks_native_materials() && !self.paint.material_fallback(node_id);
+        let is_native_material = n.material.is_some()
+            && self.paint.tracks_native_materials()
+            && !self.paint.material_fallback(node_id);
         let rest_fill = if is_native_material {
             Color::TRANSPARENT
         } else if n.material.is_some() {
@@ -558,20 +652,30 @@ impl RuntimeCore {
         );
         let srgb = self.paint.srgb_blend;
         let mut overlay = [0.0f32; 4];
-        if let Some(c) = n.focus.highlight && self.highlight_visible(i) {
+        if let Some(c) = n.focus.highlight
+            && self.highlight_visible(i)
+        {
             overlay = over(premul(c, 1.0, srgb), overlay);
         }
-        if let Some(c) = n.focus.fill && self.focus_ring_visible(i) {
+        if let Some(c) = n.focus.fill
+            && self.focus_ring_visible(i)
+        {
             overlay = over(premul(c, 1.0, srgb), overlay);
         }
         if !focus_flat
             && (n.vis.hover().a > 0.0 || store.is_animating(node_id, P_HOVER_C))
             && hov_v > 0.0
         {
-            overlay = over(premul(self.color(node_id, P_HOVER_C, n.vis.hover()), hov_v, srgb), overlay);
+            overlay = over(
+                premul(self.color(node_id, P_HOVER_C, n.vis.hover()), hov_v, srgb),
+                overlay,
+            );
         }
         if (n.vis.press().a > 0.0 || store.is_animating(node_id, P_PRESS_C)) && prs_v > 0.0 {
-            overlay = over(premul(self.color(node_id, P_PRESS_C, n.vis.press()), prs_v, srgb), overlay);
+            overlay = over(
+                premul(self.color(node_id, P_PRESS_C, n.vis.press()), prs_v, srgb),
+                overlay,
+            );
         }
         let final_fill = if overlay[3] <= 0.0 {
             resolved_fill

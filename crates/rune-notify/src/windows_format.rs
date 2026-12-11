@@ -3,11 +3,26 @@
 //! registration token detachment, and bounded toast click-handler retention. Compiled on Windows
 //! and in tests on every host so logic runs deterministically without WinRT or registry mutation.
 
-use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::marker::PhantomData;
 
-use super::{Action, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission, Urgency};
+mod preboot;
+mod removal;
+
+#[cfg(target_os = "windows")]
+pub(crate) use preboot::{
+    HISTORY_OPEN_MAX_RETRIES, PrebootHistoryTracker, REMOVAL_QUEUE_CAP, RemovalEffect,
+    RemovalEvent, WorkerGateDecision, WorkerGateEvent, WorkerGateState, coalesce_queued_event,
+    coalesce_removal_effects, step_preboot_history, step_worker_gate,
+};
+#[cfg(target_os = "windows")]
+pub(crate) use removal::TrackedToast;
+pub(crate) use removal::{EventToken, PostedTracker};
+
+use super::{
+    Action, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission,
+    Urgency,
+};
 
 /// Default Windows toast group for notifications without an explicit [`Notification::group`].
 pub(crate) const DEFAULT_GROUP: &str = "rune";
@@ -190,7 +205,9 @@ impl fmt::Display for XmlEscaped<'_> {
                 '>' => "&gt;",
                 '"' => "&quot;",
                 '\'' => "&apos;",
-                c if is_xml_1_0_char(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r')) => continue,
+                c if is_xml_1_0_char(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r')) => {
+                    continue;
+                }
                 _ => "",
             };
             f.write_str(&s[start..i])?;
@@ -288,7 +305,11 @@ fn push_percent(out: &mut String, s: &str) {
 }
 
 /// Appends user info as `key=value&key=value`, each part percent-encoded.
-pub(crate) fn encode_args_into(out: &mut String, info: &[(String, String)], extra: &[(&str, &str)]) {
+pub(crate) fn encode_args_into(
+    out: &mut String,
+    info: &[(String, String)],
+    extra: &[(&str, &str)],
+) {
     let mut first = true;
     for (k, v) in info
         .iter()
@@ -334,13 +355,22 @@ pub(crate) fn write_toast_images(
         .ok();
     }
     if let Some(uri) = image_uri {
-        write!(out, "<image placement=\"hero\" src=\"{}\"/>", XmlEscaped(uri)).ok();
+        write!(
+            out,
+            "<image placement=\"hero\" src=\"{}\"/>",
+            XmlEscaped(uri)
+        )
+        .ok();
     }
 }
 
 /// Builds Windows Toast XML for `n` without per-notification image overrides.
 #[cfg(test)]
-pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activator: bool) -> String {
+pub(crate) fn format_toast_xml(
+    n: &Notification,
+    scheme: Option<&str>,
+    has_activator: bool,
+) -> String {
     format_toast_xml_with_images(n, scheme, has_activator, None, None)
 }
 
@@ -363,25 +393,42 @@ pub(crate) fn format_toast_xml_with_images(
     match scheme {
         Some(scheme) => {
             write_protocol_link(&mut scratch, scheme, n);
-            write!(out, "activationType=\"protocol\" launch=\"{}\"", XmlEscaped(&scratch)).ok();
+            write!(
+                out,
+                "activationType=\"protocol\" launch=\"{}\"",
+                XmlEscaped(&scratch)
+            )
+            .ok();
         }
         None => {
             encode_args_into(&mut scratch, &n.info, &[]);
             write!(out, "launch=\"{}\"", XmlEscaped(&scratch)).ok();
         }
     }
-    write!(out, "><visual><binding template=\"ToastGeneric\"><text>{}</text>", XmlEscaped(&n.title)).ok();
+    write!(
+        out,
+        "><visual><binding template=\"ToastGeneric\"><text>{}</text>",
+        XmlEscaped(&n.title)
+    )
+    .ok();
     if !n.body.is_empty() {
         write!(out, "<text>{}</text>", XmlEscaped(&n.body)).ok();
     }
     write_toast_images(&mut out, avatar_uri, image_uri);
     out.push_str("</binding></visual>");
     if !n.actions.is_empty() {
-        let activation = if has_activator { "background" } else { "foreground" };
+        let activation = if has_activator {
+            "background"
+        } else {
+            "foreground"
+        };
         out.push_str("<actions>");
         // Inputs come before buttons in the schema.
         for a in n.actions.iter().take(5) {
-            if let Action::Reply { id, placeholder, .. } = a {
+            if let Action::Reply {
+                id, placeholder, ..
+            } = a
+            {
                 write!(
                     out,
                     "<input id=\"{}\" type=\"text\" placeHolderContent=\"{}\"/>",
@@ -395,7 +442,11 @@ pub(crate) fn format_toast_xml_with_images(
             match a {
                 Action::Button { id, label } => {
                     scratch.clear();
-                    encode_args_into(&mut scratch, &n.info, &[(crate::ACTION, id.as_str()), (ARG_ID, n.id.as_str())]);
+                    encode_args_into(
+                        &mut scratch,
+                        &n.info,
+                        &[(crate::ACTION, id.as_str()), (ARG_ID, n.id.as_str())],
+                    );
                     write!(
                         out,
                         "<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\"/>",
@@ -406,7 +457,11 @@ pub(crate) fn format_toast_xml_with_images(
                 }
                 Action::Reply { id, label, .. } => {
                     scratch.clear();
-                    encode_args_into(&mut scratch, &n.info, &[(crate::ACTION, id.as_str()), (ARG_ID, n.id.as_str())]);
+                    encode_args_into(
+                        &mut scratch,
+                        &n.info,
+                        &[(crate::ACTION, id.as_str()), (ARG_ID, n.id.as_str())],
+                    );
                     write!(
                         out,
                         "<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\" hint-inputId=\"{}\"/>",
@@ -437,8 +492,12 @@ pub(crate) fn toast_binding_xml(
     image_uri: Option<&str>,
 ) -> String {
     let mut out = String::with_capacity(128 + title.len() + body.len());
-    write!(out, "<visual><binding template=\"ToastGeneric\"><text>{}</text>", XmlEscaped(title))
-        .ok();
+    write!(
+        out,
+        "<visual><binding template=\"ToastGeneric\"><text>{}</text>",
+        XmlEscaped(title)
+    )
+    .ok();
     if !body.is_empty() {
         write!(out, "<text>{}</text>", XmlEscaped(body)).ok();
     }
@@ -462,151 +521,6 @@ pub(crate) const fn clamp_click_retention(limit: usize) -> usize {
         MAX_CLICK_RETENTION
     } else {
         limit
-    }
-}
-
-/// Tracks a WinRT event registration token (`i64` in `windows` 0.62) so `Activated` is detached at
-/// most once across explicit cleanup and `Drop`.
-#[derive(Debug)]
-pub(crate) struct EventToken {
-    token: Option<i64>,
-}
-
-impl EventToken {
-    pub(crate) const fn new(token: i64) -> Self {
-        Self { token: Some(token) }
-    }
-
-    /// Consumes the stored registration token once, passing it to `remove` if still attached.
-    pub(crate) fn detach_with(&mut self, remove: impl FnOnce(i64)) {
-        if let Some(token) = self.token.take() {
-            remove(token);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn is_attached(&self) -> bool {
-        self.token.is_some()
-    }
-}
-
-/// One tracked Windows toast handle paired with its notification id, tag, and group.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct TrackedToast<T> {
-    pub(crate) id: String,
-    pub(crate) tag: String,
-    pub(crate) group: String,
-    pub(crate) handle: T,
-}
-
-/// Bounded FIFO store of active Windows toast handles kept alive for their `Activated` callbacks.
-///
-/// Mutating operations return displaced [`TrackedToast`] values instead of dropping them in place
-/// so callers release mutex locks before invoking WinRT `RemoveActivated` / COM release (avoiding
-/// deadlocks with in-flight `Activated` callbacks).
-#[derive(Debug)]
-pub(crate) struct PostedTracker<T> {
-    entries: VecDeque<TrackedToast<T>>,
-    limit: usize,
-}
-
-impl<T> PostedTracker<T> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            entries: VecDeque::new(),
-            limit: DEFAULT_CLICK_RETENTION,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn limit(&self) -> usize {
-        self.limit
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Updates the retention cap (clamped to `1..=MAX_CLICK_RETENTION`) and returns any oldest
-    /// entries evicted by shrinking the cap, in FIFO eviction order.
-    pub(crate) fn set_limit(&mut self, limit: usize) -> (usize, Vec<TrackedToast<T>>) {
-        let clamped = clamp_click_retention(limit);
-        self.limit = clamped;
-        // The oldest entries past the cap, front first, collected into an exact-size `Vec`.
-        let excess = self.entries.len().saturating_sub(clamped);
-        let evicted = self.entries.drain(..excess).collect();
-        (clamped, evicted)
-    }
-
-    /// Inserts a newly posted toast, replacing any existing entry with the same `tag` before
-    /// enforcing the retention cap (so replacing a toast at capacity never evicts an unrelated
-    /// older toast).
-    ///
-    /// Returns every displaced entry (replaced same-tag entries first, then oldest evicted
-    /// entries) for post-lock detachment.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn insert(&mut self, id: String, tag: String, handle: T) -> Vec<TrackedToast<T>> {
-        self.insert_grouped(id, tag, DEFAULT_GROUP.to_owned(), handle)
-    }
-
-    /// Inserts a newly posted toast with its Windows `group`, replacing any existing entry with
-    /// the same `tag` before enforcing the retention cap.
-    pub(crate) fn insert_grouped(
-        &mut self,
-        id: String,
-        tag: String,
-        group: String,
-        handle: T,
-    ) -> Vec<TrackedToast<T>> {
-        let mut displaced = self.remove_tag(&tag);
-        while self.entries.len() >= self.limit {
-            if let Some(old) = self.entries.pop_front() {
-                displaced.push(old);
-            }
-        }
-        self.entries.push_back(TrackedToast { id, tag, group, handle });
-        displaced
-    }
-
-    /// Removes and returns all tracked entries matching `tag`.
-    pub(crate) fn remove_tag(&mut self, tag: &str) -> Vec<TrackedToast<T>> {
-        let mut removed = Vec::new();
-        let mut idx = 0;
-        while idx < self.entries.len() {
-            if self.entries[idx].tag == tag {
-                if let Some(old) = self.entries.remove(idx) {
-                    removed.push(old);
-                }
-            } else {
-                idx += 1;
-            }
-        }
-        removed
-    }
-
-    /// Removes and returns all tracked entries matching `group`.
-    pub(crate) fn remove_group(&mut self, group: &str) -> Vec<TrackedToast<T>> {
-        let mut removed = Vec::new();
-        let mut idx = 0;
-        while idx < self.entries.len() {
-            if self.entries[idx].group == group {
-                if let Some(old) = self.entries.remove(idx) {
-                    removed.push(old);
-                }
-            } else {
-                idx += 1;
-            }
-        }
-        removed
-    }
-
-    /// Resolves the original notification `id` for `tag`, if still tracked.
-    pub(crate) fn id_for_tag(&self, tag: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|entry| entry.tag == tag)
-            .map(|entry| entry.id.as_str())
     }
 }
 
