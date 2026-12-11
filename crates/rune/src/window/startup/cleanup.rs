@@ -74,6 +74,7 @@ impl Windows {
             self.clipboard_watch.shutdown();
             self.memory_pressure.shutdown();
             self.network_watch.shutdown();
+            self.clock_watch.shutdown();
         }
         let closed_overlays: Vec<usize> = if !(no_main && fast_exit) {
             self.hosts

@@ -18,7 +18,12 @@ impl RuntimeCore {
     /// stall timer right before the app callback runs.
     pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
         // Its wakes count from now (`schedule_pending_wakes`), so its clock reads now too.
-        let one = Tx { clock: self.now_clock(), ..self.transaction(app) };
+        let now = self.now_clock();
+        let one = Tx {
+            clock: now,
+            wall_time_ns: Some(self.frame.wall_now_ns(now)),
+            ..self.transaction(app)
+        };
         (one, crate::tooling::perf_warn::Stall::start())
     }
 
@@ -477,7 +482,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
         let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, key_platform: Some(self.kbd.key_platform), selection,
-            input_time: crate::input::time::current(), clock: self.polled_at(), t: self.t, scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
+            input_time: crate::input::time::current(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         self.refresh_tx_focus(&mut tx);

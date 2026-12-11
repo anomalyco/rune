@@ -230,6 +230,8 @@ pub(crate) enum Event {
     /// Android `ComponentCallbacks2.onTrimMemory(level)` (or `onLowMemory()` mapped to
     /// `TRIM_MEMORY_COMPLETE`).
     TrimMemory(i32),
+    /// Android `ACTION_TIMEZONE_CHANGED`, `ACTION_TIME_CHANGED`, or `ACTION_DATE_CHANGED`.
+    ClockChanged(crate::ClockChangeKind),
     /// Activity destroyed permanently (`isChangingConfigurations == false`, or parked host abandoned).
     Destroy,
 }
@@ -319,6 +321,8 @@ pub(crate) enum Effect {
     /// Release runtime and GPU caches according to `action`, and invoke app `on_rest` /
     /// `on_memory_warning` hooks as appropriate.
     TrimMemory(TrimMemoryAction),
+    /// Deliver a wall-clock or time-zone change notification to every initialized page.
+    ClockChanged(crate::ClockChangeKind),
     Shutdown,
 }
 
@@ -765,6 +769,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if let Some(action) = classify_trim_memory(level) {
                 effects.push(Effect::TrimMemory(action));
             }
+        }
+        Event::ClockChanged(kind) => {
+            effects.push(Effect::ClockChanged(kind));
         }
         Event::Destroy => {
             state.ime_inset_anim.reset();

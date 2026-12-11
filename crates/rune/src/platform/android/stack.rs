@@ -632,6 +632,14 @@ impl PageStack {
         }
     }
 
+    /// Delivers a system wall-clock or time-zone change notification to every initialized page.
+    pub(crate) fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
+        for page in self.slots.iter_mut().flatten() {
+            page.notify_clock_change(kind);
+        }
+        _ = self.pump();
+    }
+
     /// Releases runtime and GPU caches across every initialized page in the stack according to
     /// `action`, invokes `on_rest` / `on_memory_warning` hooks as appropriate, and returns
     /// whether the top visible page became stale (needs a redraw when foregrounded).

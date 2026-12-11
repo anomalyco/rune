@@ -604,3 +604,31 @@ pub(crate) fn notify_opened() {
         waker();
     }
 }
+
+/// JNI entry point invoked by `RuneView.nativeClockChanged(kind)` on Android broadcast receipt.
+///
+/// # Safety
+/// `env` must be the UI thread's valid `JNIEnv*` and `this` the live `RuneView` reference.
+pub(super) unsafe extern "system" fn native_clock_changed(
+    env: *mut jni_sys::JNIEnv,
+    this: jni_sys::jobject,
+    kind: jni_sys::jint,
+) {
+    super::bridge::jni_guard((), || {
+        if this.is_null() {
+            return;
+        }
+        let Some(change) = crate::clock::decode_android_clock_change(kind) else {
+            return;
+        };
+        let is_current = HOST.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|host| !host.state.is_inactive() && host.matches_view(env, this))
+        });
+        if !is_current {
+            return;
+        }
+        _ = emit::dispatch(env, this, super::machine::Event::ClockChanged(change), std::ptr::null_mut());
+    })
+}

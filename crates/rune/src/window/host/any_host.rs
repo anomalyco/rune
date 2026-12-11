@@ -206,6 +206,7 @@ impl AnyHost for Host {
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
     fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
     fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status)) }
+    fn clock_change(&mut self, event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) { self.in_turn(|h| h.clock_change_in_turn(event_loop, kind)) }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn apply_app_color_scheme(&mut self) { self.sync_app_color_scheme(); }

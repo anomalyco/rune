@@ -51,6 +51,15 @@ pub(crate) const UI_A11Y_REDUCE_TRANSPARENCY_CHANGED: &str =
 /// `UIContentSizeCategoryDidChangeNotification`.
 pub(crate) const UI_CONTENT_SIZE_CATEGORY_CHANGED: &str =
     "UIContentSizeCategoryDidChangeNotification";
+/// `NSSystemTimeZoneDidChangeNotification`.
+pub(crate) const NS_SYSTEM_TIME_ZONE_DID_CHANGE: &str =
+    crate::clock::APPLE_TIME_ZONE_DID_CHANGE;
+/// `NSSystemClockDidChangeNotification`.
+pub(crate) const NS_SYSTEM_CLOCK_DID_CHANGE: &str =
+    crate::clock::APPLE_SYSTEM_CLOCK_DID_CHANGE;
+/// `UIApplicationSignificantTimeChangeNotification`.
+pub(crate) const UI_APP_SIGNIFICANT_TIME_CHANGE: &str =
+    crate::clock::IOS_SIGNIFICANT_TIME_CHANGE;
 
 /// Semantic UIKit system notification recognized by `RuneView`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +74,9 @@ pub(crate) enum LifecycleNotification {
     IncreasedContrastChanged,
     ReducedTransparencyChanged,
     ContentSizeCategoryChanged,
+    TimeZoneChanged,
+    SystemClockChanged,
+    SignificantTimeChange,
 }
 
 /// All UIKit notification names observed by a live `RuneView`, paired with their decoded action.
@@ -79,6 +91,9 @@ pub(crate) const OBSERVED_NOTIFICATIONS: &[(&str, LifecycleNotification)] = &[
     (UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED, LifecycleNotification::IncreasedContrastChanged),
     (UI_A11Y_REDUCE_TRANSPARENCY_CHANGED, LifecycleNotification::ReducedTransparencyChanged),
     (UI_CONTENT_SIZE_CATEGORY_CHANGED, LifecycleNotification::ContentSizeCategoryChanged),
+    (NS_SYSTEM_TIME_ZONE_DID_CHANGE, LifecycleNotification::TimeZoneChanged),
+    (NS_SYSTEM_CLOCK_DID_CHANGE, LifecycleNotification::SystemClockChanged),
+    (UI_APP_SIGNIFICANT_TIME_CHANGE, LifecycleNotification::SignificantTimeChange),
 ];
 
 /// Decodes a UIKit `NSNotificationName` string into a [`LifecycleNotification`].

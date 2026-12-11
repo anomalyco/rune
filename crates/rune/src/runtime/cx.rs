@@ -1,6 +1,7 @@
 //! View environment (`Env`), background wake handle (`Waker`) and view context (`Cx`).
 use super::*;
 
+mod clock;
 pub(super) mod display_features;
 pub(super) mod edr_headroom;
 pub(crate) mod keyboard_inset;
@@ -145,6 +146,9 @@ pub(crate) struct CxCore {
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
     pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
     pub(super) network_status_read: std::cell::Cell<bool>,
+    pub(super) clock_generation: Rc<std::cell::Cell<u64>>,
+    pub(super) wall_now_ns: Rc<std::cell::Cell<i128>>,
+    pub(super) wall_wake: std::cell::Cell<Option<i128>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
@@ -231,6 +235,13 @@ impl CxCore {
         let mut shader_reads = self.shader_status_reads.borrow_mut();
         for hash in other.shader_status_reads.into_inner() {
             shader_status::note_shader_read(&mut shader_reads, hash);
+        }
+        if let Some(other_wake) = other.wall_wake.get() {
+            let merged = match self.wall_wake.get() {
+                Some(cur) => cur.min(other_wake),
+                None => other_wake,
+            };
+            self.wall_wake.set(Some(merged));
         }
         let mut reads = self.layout_reads.borrow_mut();
         for read in other.layout_reads.into_inner() {

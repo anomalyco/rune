@@ -35,6 +35,8 @@ pub(crate) enum KeyedWakeOp {
     At(f64),
     /// Arm or replace the key's wake with a duration relative to the scheduling clock.
     After(std::time::Duration),
+    /// Arm or replace the key's wake with a wall-clock deadline (nanoseconds since `UNIX_EPOCH`).
+    AtWall(i128),
     /// Remove any pending wake armed under this key.
     Cancel,
 }
@@ -110,27 +112,75 @@ impl Tx {
         self.cold_mut().set_keyed_wake(key, KeyedWakeOp::After(duration));
     }
 
-    /// Cancels any pending wake armed under `key` via [`Tx::wake_at_key`] or
-    /// [`Tx::wake_after_key`].
+    /// Wake the app's `poll` hook once the system wall clock reaches `at`.
+    ///
+    /// Unlike [`Tx::wake_at`] and [`Tx::wake_after`], which run on the monotonic logical clock,
+    /// wall-clock deadlines automatically re-evaluate on sleep/wake, NTP steps, manual clock
+    /// adjustments, and [`ClockChangeKind`](crate::ClockChangeKind) notifications without polling.
+    /// A deadline already at or before the current wall time wakes on the next turn.
+    pub fn wake_at_wall_time(&mut self, at: crate::time::SystemTime) {
+        self.cold_mut()
+            .wall_wakes
+            .push(crate::clock::system_time_to_unix_ns(at));
+    }
+
+    /// Wake the app's `poll` hook once the system wall clock reaches `at`, replacing any earlier
+    /// monotonic or wall-clock wake armed under `key`. Call [`Tx::cancel_wake`] to disarm it
+    /// before it fires.
+    pub fn wake_at_wall_time_key(&mut self, key: WakeKey, at: crate::time::SystemTime) {
+        let deadline_ns = crate::clock::system_time_to_unix_ns(at);
+        self.cold_mut()
+            .set_keyed_wake(key, KeyedWakeOp::AtWall(deadline_ns));
+    }
+
+    /// Wake the app's `poll` hook once the system wall clock reaches `epoch_ms` (milliseconds
+    /// since `UNIX_EPOCH`, matching [`LocalTime::at`](crate::time::LocalTime::at)).
+    pub fn wake_at_unix(&mut self, epoch_ms: i64) {
+        self.cold_mut()
+            .wall_wakes
+            .push(crate::clock::unix_ms_to_unix_ns(epoch_ms));
+    }
+
+    /// Wake the app's `poll` hook once the system wall clock reaches `epoch_ms` (milliseconds
+    /// since `UNIX_EPOCH`), replacing any earlier wake armed under `key`.
+    pub fn wake_at_unix_key(&mut self, key: WakeKey, epoch_ms: i64) {
+        let deadline_ns = crate::clock::unix_ms_to_unix_ns(epoch_ms);
+        self.cold_mut()
+            .set_keyed_wake(key, KeyedWakeOp::AtWall(deadline_ns));
+    }
+
+    /// Cancels any pending wake armed under `key` via [`Tx::wake_at_key`],
+    /// [`Tx::wake_after_key`], [`Tx::wake_at_wall_time_key`], or [`Tx::wake_at_unix_key`].
     ///
     /// Cancelling a key that was never armed or has already fired is a no-op. Unkeyed wakes
-    /// scheduled with [`Tx::wake_at`] or [`Tx::wake_after`] and wakes under other keys are
-    /// unaffected. Within the same turn, the last call for `key` wins (`wake_at_key` then
-    /// `cancel_wake` disarms; `cancel_wake` then `wake_at_key` arms).
+    /// scheduled with [`Tx::wake_at`], [`Tx::wake_after`], [`Tx::wake_at_wall_time`], or
+    /// [`Tx::wake_at_unix`] and wakes under other keys are unaffected. Within the same turn, the
+    /// last call for `key` wins.
     pub fn cancel_wake(&mut self, key: WakeKey) {
         self.cold_mut().set_keyed_wake(key, KeyedWakeOp::Cancel);
     }
 
-    /// Whether this transaction requests an immediate next-frame wake at `clock` (either an
-    /// unkeyed zero-duration wake or a coalesced keyed wake due at or before `clock`).
+    /// Whether this transaction requests an immediate next-frame wake at `clock`.
+    #[cfg(test)]
     pub(crate) fn has_immediate_wake(&self, clock: f64) -> bool {
+        let wall_ns = self.wall_time_ns.unwrap_or_else(|| {
+            crate::clock::system_time_to_unix_ns(crate::time::system_now())
+        });
+        self.has_immediate_wake_at(clock, wall_ns)
+    }
+
+    /// Whether this transaction requests an immediate next-frame wake at `(clock, wall_ns)`
+    /// (an unkeyed zero-duration wake, a due wall-clock wake, or a coalesced keyed wake due now).
+    pub(crate) fn has_immediate_wake_at(&self, clock: f64, wall_ns: i128) -> bool {
         self.wakes.iter().any(std::time::Duration::is_zero)
             || self.cold().is_some_and(|cold| {
-                cold.keyed_wakes.iter().any(|w| match w.op {
-                    KeyedWakeOp::After(d) => d.is_zero(),
-                    KeyedWakeOp::At(due) => due <= clock,
-                    KeyedWakeOp::Cancel => false,
-                })
+                cold.wall_wakes.iter().any(|&due_ns| due_ns <= wall_ns)
+                    || cold.keyed_wakes.iter().any(|w| match w.op {
+                        KeyedWakeOp::After(d) => d.is_zero(),
+                        KeyedWakeOp::At(due) => due <= clock,
+                        KeyedWakeOp::AtWall(due_ns) => due_ns <= wall_ns,
+                        KeyedWakeOp::Cancel => false,
+                    })
             })
     }
 
@@ -139,9 +189,11 @@ impl Tx {
     pub(crate) fn has_arming_wakes(&self) -> bool {
         !self.wakes.is_empty()
             || self.cold().is_some_and(|cold| {
-                cold.keyed_wakes
-                    .iter()
-                    .any(|w| !matches!(w.op, KeyedWakeOp::Cancel))
+                !cold.wall_wakes.is_empty()
+                    || cold
+                        .keyed_wakes
+                        .iter()
+                        .any(|w| !matches!(w.op, KeyedWakeOp::Cancel))
             })
     }
 }

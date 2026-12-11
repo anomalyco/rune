@@ -80,6 +80,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeReattach", c"(J)Z", native_reattach as *const () as *mut c_void),
             jni_method(c"nativeDestroyParked", c"(J)Z", native_destroy_parked as *const () as *mut c_void),
             jni_method(c"nativeTrimMemory", c"(I)V", native_trim_memory as *const () as *mut c_void),
+            jni_method(c"nativeClockChanged", c"(I)V", super::native_clock_changed as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
             jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),

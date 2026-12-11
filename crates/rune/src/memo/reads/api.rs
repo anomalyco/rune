@@ -49,6 +49,16 @@ pub(crate) fn read_network_status(cell: &Rc<Cell<crate::NetworkStatus>>, value: 
     record(|| Read::NetworkStatus(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::clock_generation` read for the memo building, if any.
+pub(crate) fn read_clock_generation(cell: &Rc<Cell<u64>>, generation: u64) {
+    record(|| Read::ClockGeneration(Rc::clone(cell), generation));
+}
+
+/// Records a `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request for the memo building, if any.
+pub(crate) fn read_wall_wake(cell: &Rc<Cell<i128>>, deadline_ns: i128) {
+    record(|| Read::WallWake(Rc::clone(cell), deadline_ns));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(key.to_owned(), rect));

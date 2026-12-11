@@ -165,6 +165,9 @@ pub(super) struct Windows {
     pub(super) memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch,
     /// Lazy desktop OS network reachability monitor driving `Cx::network_status` and `App::on_network_change`.
     pub(super) network_watch: crate::platform::network::NetworkWatch,
+    /// Zero-polling OS wall-clock and time-zone watcher driving `App::on_clock_change` and
+    /// wall-clock deadline re-evaluation.
+    pub(super) clock_watch: crate::clock::ClockWatch,
     /// Wayland `ext_session_lock_v1` lifecycle controller (reports `Unsupported` off Wayland).
     pub(super) session_lock: session_lock::SessionLockController,
     /// Front-to-back host focus/open order for cross-window in-app drag z-order fallback.

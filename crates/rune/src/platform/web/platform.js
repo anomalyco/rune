@@ -1041,12 +1041,41 @@ export function viewport(canvas, callback, embedded) {
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
     const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
+    const CLOCK_DRIFT_THRESHOLD_MS = 2000;
+    const sampleClock = () => ({
+        wallMs: Date.now(),
+        monoMs: performance.now(),
+        tzOffsetMin: new Date().getTimezoneOffset(),
+    });
+    let lastClockSample = sampleClock();
+    const checkClockChange = () => {
+        if (disposed) return;
+        const now = sampleClock();
+        const prev = lastClockSample;
+        lastClockSample = now;
+        const tzChanged = now.tzOffsetMin !== prev.tzOffsetMin;
+        const wallDelta = now.wallMs - prev.wallMs;
+        const monoDelta = now.monoMs - prev.monoMs;
+        const drift = Math.abs(wallDelta - monoDelta);
+        if (tzChanged) {
+            callback(JSON.stringify({ kind: 'clock_change', change: 'time_zone' }));
+        } else if (Number.isFinite(drift) && drift >= CLOCK_DRIFT_THRESHOLD_MS) {
+            callback(JSON.stringify({
+                kind: 'clock_change',
+                change: wallDelta < 0 ? 'system_clock' : 'significant_time',
+            }));
+        }
+    };
     const emitVisibility = (visible, focused = document.hasFocus()) => {
         if (disposed) return;
         if (visible) {
+            checkClockChange();
+            if (disposed) return;
             checkDpr();
             if (disposed) return;
             textScale();
+        } else {
+            lastClockSample = sampleClock();
         }
         if (disposed) return;
         callback(JSON.stringify({ kind: 'visibility', visible, focused }));

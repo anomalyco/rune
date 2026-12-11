@@ -330,7 +330,9 @@ impl RuntimeCore {
         let due_keymap = self.kbd.keymap.pending_due(self.clock);
         let due_paste = self.edit.paste_queue.pending_due(self.clock);
         self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_arena || due_help || due_repeat || due_keymap || due_paste, live_woke);
-        self.frame.drain_due_wakes(due);
+        if self.frame.drain_due_wakes(due) {
+            self.commit.dirty = true;
+        }
         self.fire_hover_delays();
         self.fire_press_repeat();
         self.fire_edge_scroll();

@@ -291,6 +291,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
+                WakeEvent::ClockChange(kind) => {
+                    this.clock_change(event_loop, *kind);
+                    this.cleanup(event_loop);
+                    return;
+                }
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 WakeEvent::MaterialPolicyChanged => {
                     for host in this.hosts.iter_mut().flatten() {

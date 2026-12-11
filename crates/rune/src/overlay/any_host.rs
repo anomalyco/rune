@@ -52,6 +52,21 @@ impl AnyHost for OverlayHost {
         self.core.wake_deadline(self.app.rt())
     }
 
+    fn clock_change(&mut self, _event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) {
+        if self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
+            return;
+        }
+        self.app.with_driver(&mut |core, driver| {
+            core.notify_clock_change_with_driver(driver, kind);
+        });
+        self.core.dirty = true;
+        if self.core.presence.shown()
+            && let Some(w) = self.core.live_window()
+        {
+            w.request_redraw();
+        }
+    }
+
     #[cfg(any(
         target_os = "windows",
         all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),

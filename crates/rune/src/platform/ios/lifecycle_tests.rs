@@ -504,14 +504,15 @@ fn sanitizes_dynamic_type_text_scale_bounds_and_invalid_values() {
 #[test]
 fn decodes_all_observed_uikit_lifecycle_notifications() {
     use super::lifecycle::{
-        LifecycleNotification, OBSERVED_NOTIFICATIONS, UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED,
+        LifecycleNotification, NS_SYSTEM_CLOCK_DID_CHANGE, NS_SYSTEM_TIME_ZONE_DID_CHANGE,
+        OBSERVED_NOTIFICATIONS, UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED,
         UI_A11Y_REDUCE_MOTION_CHANGED, UI_A11Y_REDUCE_TRANSPARENCY_CHANGED,
         UI_APP_DID_BECOME_ACTIVE, UI_APP_DID_ENTER_BACKGROUND, UI_APP_DID_RECEIVE_MEMORY_WARNING,
-        UI_APP_WILL_ENTER_FOREGROUND, UI_APP_WILL_RESIGN_ACTIVE, UI_APP_WILL_TERMINATE,
-        UI_CONTENT_SIZE_CATEGORY_CHANGED, notification_from_name,
+        UI_APP_SIGNIFICANT_TIME_CHANGE, UI_APP_WILL_ENTER_FOREGROUND, UI_APP_WILL_RESIGN_ACTIVE,
+        UI_APP_WILL_TERMINATE, UI_CONTENT_SIZE_CATEGORY_CHANGED, notification_from_name,
     };
 
-    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 10);
+    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 13);
     assert_eq!(
         notification_from_name(UI_APP_WILL_RESIGN_ACTIVE),
         Some(LifecycleNotification::WillResignActive)
@@ -551,6 +552,18 @@ fn decodes_all_observed_uikit_lifecycle_notifications() {
     assert_eq!(
         notification_from_name(UI_CONTENT_SIZE_CATEGORY_CHANGED),
         Some(LifecycleNotification::ContentSizeCategoryChanged)
+    );
+    assert_eq!(
+        notification_from_name(NS_SYSTEM_TIME_ZONE_DID_CHANGE),
+        Some(LifecycleNotification::TimeZoneChanged)
+    );
+    assert_eq!(
+        notification_from_name(NS_SYSTEM_CLOCK_DID_CHANGE),
+        Some(LifecycleNotification::SystemClockChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_APP_SIGNIFICANT_TIME_CHANGE),
+        Some(LifecycleNotification::SignificantTimeChange)
     );
     assert_eq!(notification_from_name("UIDeviceOrientationDidChangeNotification"), None);
 }

@@ -227,6 +227,7 @@ pub(super) fn dispatch_with_target(
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
         if (matches!(event, Event::TrimMemory(_)) && view_obj.is_null())
+            || (matches!(event, Event::ClockChanged(_)) && view_obj.is_null())
             || !host.matches_view(env, view_obj)
         {
             return;
@@ -574,6 +575,15 @@ pub(super) fn dispatch_with_target(
                 Effect::TrimMemory(action) => {
                     let stale = host.stack.trim_memory_on_surface(host.surface.as_ref(), action);
                     if stale && host.state.can_draw() {
+                        let follow = machine::step(&mut host.state, Event::Wake);
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
+                    }
+                }
+                Effect::ClockChanged(kind) => {
+                    host.stack.notify_clock_change(kind);
+                    if host.state.can_draw() {
                         let follow = machine::step(&mut host.state, Event::Wake);
                         for next in follow {
                             apply_view_schedule(env, &host.bridge, next);

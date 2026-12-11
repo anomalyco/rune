@@ -97,6 +97,27 @@ pub(crate) fn apply_languages(rt: &mut RuntimeCore, event: &serde_json::Value) -
     rt.set_languages(parse_languages(&event["languages"]))
 }
 
+pub(crate) fn parse_clock_change(event: &serde_json::Value) -> Option<crate::ClockChangeKind> {
+    match event["change"].as_str()? {
+        "time_zone" => Some(crate::ClockChangeKind::TimeZoneChanged),
+        "system_clock" => Some(crate::ClockChangeKind::SystemClockAdjusted),
+        "significant_time" => Some(crate::ClockChangeKind::SignificantTimeChange),
+        _ => None,
+    }
+}
+
+pub(crate) fn apply_clock_change(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    event: &serde_json::Value,
+) -> bool {
+    let Some(kind) = parse_clock_change(event) else {
+        return false;
+    };
+    rt.notify_clock_change_with_driver(app, kind);
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FocusChange {
     pub focused: bool,

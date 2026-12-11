@@ -22,6 +22,11 @@ macro_rules! measurement {
             edr_headroom: $core.host.edr_headroom.clone(),
             shader_statuses: $core.host.shader_statuses.clone(),
             network_status: $core.host.network_status.clone(),
+            clock_generation: {
+                $core.host.wall_now_ns.set($core.frame.wall_now_ns($core.clock));
+                $core.host.clock_generation.clone()
+            },
+            wall_now_ns: $core.host.wall_now_ns.clone(),
             display_features: $core.host.display_features.clone(),
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,

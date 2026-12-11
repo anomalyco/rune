@@ -288,6 +288,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 memory_warning: true,
             });
         }
+        Event::ClockChanged(kind) => {
+            effects.push(Effect::ClockChanged(kind));
+        }
         Event::WillTerminate => {
             if !state.terminated {
                 state.terminated = true;

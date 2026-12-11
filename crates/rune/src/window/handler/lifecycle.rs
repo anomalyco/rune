@@ -94,6 +94,7 @@ impl Windows {
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
             this.network_watch.sync(&this.hosts, &this.proxy);
+            this.clock_watch.start(&this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -320,6 +321,7 @@ impl Windows {
         self.clipboard_watch.shutdown();
         self.memory_pressure.shutdown();
         self.network_watch.shutdown();
+        self.clock_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,
