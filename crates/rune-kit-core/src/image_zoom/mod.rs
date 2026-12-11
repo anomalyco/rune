@@ -53,6 +53,9 @@ pub use controls::{CLOSE_KEY, KEY};
 pub use frame::PreviewFrame;
 pub use stage::{Stage, StageZoom};
 
+/// Ignore sub-half-point container size jitter (matches `El::on_layout`'s report threshold).
+const AUTO_SIZE_EPS: f32 = 0.5;
+
 /// One preview's zoom: its gestures and the springs that hold the view.
 pub struct ImageZoom {
     state: State,
@@ -62,6 +65,8 @@ pub struct ImageZoom {
     bounds: Cell<ZoomBounds>,
     fit_ratio: Cell<f32>,
     reduced_motion: Cell<bool>,
+    /// Last positive container size observed by [`Preview::build_auto`].
+    auto_size: Option<[f32; 2]>,
     /// The resolved pan, which the image draws offset by.
     pan: Live<[f32; 2]>,
 }
@@ -74,6 +79,7 @@ impl Default for ImageZoom {
             bounds: Cell::default(),
             fit_ratio: Cell::default(),
             reduced_motion: Cell::default(),
+            auto_size: None,
             pan: Live::new([0.0, 0.0]),
         }
     }
@@ -119,8 +125,44 @@ impl ImageZoom {
         true
     }
 
-    /// Back to fit at once, as a new image opens.
-    pub fn reset(&mut self) { *self = ImageZoom::default(); }
+    /// Read-only live pan handle for custom chrome (`.live_offset(zoom.pan_live())`).
+    pub fn pan_live(&self) -> &Live<[f32; 2]> { &self.pan }
+
+    /// Current displayed scale relative to fit (`1.0` at fit).
+    pub fn scale(&self) -> f32 { self.view().scale }
+
+    /// Current clamped pan offset `[x, y]` in points from the viewport centre.
+    pub fn offset(&self) -> [f32; 2] {
+        let v = math::clamp_view(self.view(), &self.bounds.get());
+        [v.x, v.y]
+    }
+
+    /// Smallest allowed fit-relative scale (`1.0`).
+    pub fn min_scale(&self) -> f32 { 1.0 }
+
+    /// Largest allowed fit-relative scale from the last [`Self::measure`] (at least `1.0`).
+    pub fn max_scale(&self) -> f32 { self.bounds.get().max_scale.max(1.0) }
+
+    /// Whether the target scale is below [`Self::max_scale`].
+    pub fn can_zoom_in(&self) -> bool { self.glide.goal().scale < self.max_scale() }
+
+    /// Whether the target scale is above [`Self::min_scale`].
+    pub fn can_zoom_out(&self) -> bool { self.glide.goal().scale > 1.0 }
+
+    /// Last flex-measured container size observed by [`Preview::build_auto`], if any.
+    pub fn measured_size(&self) -> Option<[f32; 2]> { self.auto_size }
+
+    /// Sets whether eased zoom actions (`zoom_in`, `zoom_out`, `fit`, `actual_size`, double-click)
+    /// snap immediately instead of springing.
+    pub fn set_reduced_motion(&self, reduced_motion: bool) { self.reduced_motion.set(reduced_motion); }
+
+    /// Back to fit at once, as a new image opens. Preserves any flex-measured container size from
+    /// [`Preview::build_auto`] so switching images in place keeps the viewport dimensions.
+    pub fn reset(&mut self) {
+        let auto_size = self.auto_size;
+        *self = ImageZoom::default();
+        self.auto_size = auto_size;
+    }
 
     fn sync_pan(&self) -> ZoomView {
         let v = math::clamp_view(self.view(), &self.bounds.get());
@@ -136,6 +178,60 @@ impl ImageZoom {
 
     /// ⌘ 0, 0, the level button and a double-click on a zoomed image.
     pub fn fit(&mut self, tx: &mut Tx) { self.ease(FIT_VIEW, tx) }
+
+    /// Zooms to 100% of the image's natural pixel size (1:1) about the viewport centre, clamped
+    /// to `[min_scale, max_scale]`. Eases unless reduced motion is active.
+    pub fn actual_size(&mut self, tx: &mut Tx) {
+        let fit = self.fit_ratio.get();
+        let target = if fit > 0.0 { 1.0 / fit } else { 1.0 };
+        let goal = self.glide.goal();
+        self.ease(math::zoom_at(goal, target, [0.0, 0.0], &self.bounds.get()), tx);
+    }
+
+    /// Zooms directly to `scale` (relative to fit, clamped to `[min_scale, max_scale]`) keeping
+    /// body-local point `at` pinned under the pointer. Ignores `NaN` scale or non-finite `at`.
+    pub fn zoom_at(&mut self, scale: f32, at: [f32; 2], tx: &mut Tx) {
+        if scale.is_nan() || !at[0].is_finite() || !at[1].is_finite() {
+            return;
+        }
+        let b = self.bounds.get();
+        let v = math::clamp_view(self.view(), &b);
+        let to = math::zoom_at(v, scale, self.centred(at), &b);
+        self.follow(to, tx);
+    }
+
+    /// Pans directly by `delta` points, clamped to bounds. Updates `pan_live` without rebuilding
+    /// the view (`Tx::live_only`) when no glide or scale change is active.
+    pub fn pan_by(&mut self, delta: [f32; 2], tx: &mut Tx) {
+        if !delta[0].is_finite() || !delta[1].is_finite() {
+            return;
+        }
+        let was_still = !self.gliding();
+        let was_dragging = self.dragging();
+        let b = self.bounds.get();
+        let v = math::clamp_view(self.view(), &b);
+        let to = math::pan_by(v, delta, &b);
+        self.follow(to, tx);
+        if was_still && self.dragging() == was_dragging && to.scale == v.scale {
+            tx.live_only();
+        }
+    }
+
+    fn observe_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        let next = [rect[2], rect[3]];
+        if !next[0].is_finite() || !next[1].is_finite() || next[0] <= 0.0 || next[1] <= 0.0 {
+            tx.live_only();
+            return;
+        }
+        if let Some(prev) = self.auto_size
+            && (prev[0] - next[0]).abs() <= AUTO_SIZE_EPS
+            && (prev[1] - next[1]).abs() <= AUTO_SIZE_EPS
+        {
+            tx.live_only();
+            return;
+        }
+        self.auto_size = Some(next);
+    }
 
     fn step_by(&mut self, factor: f32, tx: &mut Tx) {
         let goal = self.glide.goal();
@@ -188,10 +284,13 @@ impl ImageZoom {
     /// Measures the preview for a `window` of points showing an image of `natural` pixels
     /// (a pixel a point, shrunk to fit and never grown) and holds the view inside the new
     /// bounds. Returns the body's rect and the fitted size.
-    fn measure(&self, window: [f32; 2], natural: [f32; 2], band: f32) -> ([f32; 4], [f32; 2]) {
-        let side = (window[0] * 0.03).clamp(8.0, 36.0);
-        let body = [side, band, (window[0] - 2.0 * side).max(1.0), (window[1] - 2.0 * band).max(1.0)];
-        let [nw, nh] = natural.map(|v| v.max(1.0));
+    pub fn measure(&self, window: [f32; 2], natural: [f32; 2], band: f32) -> ([f32; 4], [f32; 2]) {
+        let ww = if window[0].is_finite() { window[0].max(0.0) } else { 0.0 };
+        let wh = if window[1].is_finite() { window[1].max(0.0) } else { 0.0 };
+        let band = if band.is_finite() { band.max(0.0) } else { 0.0 };
+        let side = (ww * 0.03).clamp(8.0, 36.0);
+        let body = [side, band, (ww - 2.0 * side).max(1.0), (wh - 2.0 * band).max(1.0)];
+        let [nw, nh] = natural.map(|v| if v.is_finite() { v.max(1.0) } else { 1.0 });
         let k = ((body[2] - 2.0 * PAD).max(1.0) / nw).min((body[3] - 2.0 * PAD).max(1.0) / nh).min(1.0);
         let fitted = [nw * k, nh * k];
         self.fit_ratio.set(k);
@@ -201,13 +300,14 @@ impl ImageZoom {
 
     /// Where the image shows in the body at pan zero, `[x, y, w, h]` from the body's top-left,
     /// syncing the live offset to the clamped pan.
-    fn image_base_rect(&self, body: [f32; 4], fitted: [f32; 2]) -> [f32; 4] {
+    pub fn image_base_rect(&self, body: [f32; 4], fitted: [f32; 2]) -> [f32; 4] {
         let v = self.sync_pan();
         let (w, h) = (fitted[0] * v.scale, fitted[1] * v.scale);
         [(body[2] - w) / 2.0, (body[3] - h) / 2.0, w, h]
     }
 
-    fn hits_image(&self, at: [f32; 2]) -> bool {
+    /// Whether body-local point `at` lands on the displayed image rather than the backdrop.
+    pub fn hits_image(&self, at: [f32; 2]) -> bool {
         let b = self.bounds.get();
         let v = math::clamp_view(self.view(), &b);
         let [x, y] = [at[0] - b.viewport_width / 2.0 - v.x, at[1] - b.viewport_height / 2.0 - v.y];
@@ -221,7 +321,7 @@ impl ImageZoom {
 
     /// The preview's keys: ⌘ + (or =), ⌘ − (or _), ⌘ 0 and 0, and Escape, which fits a zoomed
     /// image first. True when Escape asks to close.
-    fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
+    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         let m = ev.mods;
         let bare = !m.cmd && !m.ctrl && !m.alt && !m.logo;
         match &ev.key {
@@ -238,7 +338,9 @@ impl ImageZoom {
         }
     }
 
-    fn wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
+    /// Handles a wheel event on the body: Ctrl/Cmd + wheel zooms about the pointer, plain wheel
+    /// (and Ctrl/Cmd + Option + wheel) pans.
+    pub fn wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
         let was_still = !self.gliding();
         let was_dragging = self.dragging();
         let b = self.bounds.get();
@@ -257,7 +359,8 @@ impl ImageZoom {
         true
     }
 
-    fn magnify(&mut self, e: rune::MagnifyEvent, tx: &mut Tx) -> bool {
+    /// Handles a pinch-magnify gesture on the body about the gesture's pointer coordinates.
+    pub fn magnify(&mut self, e: rune::MagnifyEvent, tx: &mut Tx) -> bool {
         let v = self.view();
         // A browser's `deltaY`: Ctrl + wheel's own, or what Chromium makes of a macOS pinch.
         let delta_y = if e.wheel { -e.delta * 200.0 } else { -100.0 * (1.0 + e.delta).max(0.01).ln() };
@@ -269,7 +372,7 @@ impl ImageZoom {
 
     /// A press on the body (`on_body`, where a zoomed image pans) or the band around it.
     /// Returns true when the gesture asks to close the preview.
-    fn press(&mut self, d: &Drag, on_body: bool, tx: &mut Tx) -> bool {
+    pub fn press(&mut self, d: &Drag, on_body: bool, tx: &mut Tx) -> bool {
         let at = [d.x, d.y];
         match d.phase {
             Phase::Down => {
@@ -306,6 +409,7 @@ type OnKey<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 trait PreviewBind: ControlsBind {
     fn body(&self, e: El) -> El;
     fn root(&self, e: El) -> El;
+    fn layout(&self, e: El) -> El;
 }
 
 struct PreviewHandlers<S> {
@@ -366,6 +470,13 @@ impl<S: 'static> PreviewBind for PreviewHandlers<S> {
             }
         })
     }
+
+    fn layout(&self, e: El) -> El {
+        let lens = self.lens.clone();
+        e.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
+            lens(s).observe_layout(r, tx);
+        })
+    }
 }
 
 struct PreviewCore {
@@ -391,8 +502,10 @@ impl PreviewCore {
         }
     }
 
-    fn build(self, zoom: &ImageZoom, k: &Kit, window: [f32; 2], reduced_motion: bool, bind: &dyn PreviewBind) -> El {
+    fn build(self, zoom: &ImageZoom, k: &Kit, window: Option<[f32; 2]>, reduced_motion: bool, bind: &dyn PreviewBind) -> El {
         zoom.reduced_motion.set(reduced_motion);
+        let auto = window.is_none();
+        let window = window.or(zoom.auto_size).unwrap_or([0.0, 0.0]);
         let (body, fitted) = zoom.measure(window, self.natural, band(k));
         let [x, y, w, h] = zoom.image_base_rect(body, fitted);
         let level = (self.format)(zoom.level());
@@ -400,7 +513,11 @@ impl PreviewCore {
         let scale = zoom.view().scale;
         // A glide's frames, a pinch and a pan move it to exactly where the view says.
         let image = self.image.absolute(x, y).size(w, h).live_offset(&zoom.pan).radius(k.radius.md * scale).instant_changes();
-        let mut body_el = bind.body(el().key("image-preview-body").absolute(body[0], body[1]).size(body[2], body[3])).child(image);
+        let mut body_box = el().key("image-preview-body").absolute(body[0], body[1]).size(body[2], body[3]);
+        if auto {
+            body_box = body_box.instant_changes();
+        }
+        let mut body_el = bind.body(body_box).child(image);
         if zoom.zoomed() {
             // A zoomed image fades out across the padding instead of being cut at the edge; a
             // fitted one never reaches it.
@@ -411,7 +528,12 @@ impl PreviewCore {
         }
         // The preview holds focus, so its keys reach it before the app's (which zoom the window
         // on the same shortcuts) wherever the pointer pressed.
-        bind.root(root_el(self.label, self.focus_return))
+        let root = if auto {
+            bind.layout(controls::root_el_auto(self.label, self.focus_return))
+        } else {
+            root_el(self.label, self.focus_return)
+        };
+        bind.root(root)
             .child(body_el)
             .child(bar_row)
     }
@@ -513,9 +635,20 @@ impl<S: 'static> Preview<S> {
 
     /// The preview over a `window` of points. `reduced_motion` makes steps land at once.
     pub fn build(self, zoom: &ImageZoom, k: &Kit, window: [f32; 2], reduced_motion: bool) -> El {
-        self.core.build(zoom, k, window, reduced_motion, &self.handlers)
+        self.core.build(zoom, k, Some(window), reduced_motion, &self.handlers)
+    }
+
+    /// Builds the preview filling its parent container (`w_full`, `h_full`, `grow(1.0)`) and
+    /// measuring its laid-out viewport automatically via layout feedback instead of requiring an
+    /// upfront `window` size. `reduced_motion` makes steps land at once.
+    pub fn build_auto(self, zoom: &ImageZoom, k: &Kit, reduced_motion: bool) -> El {
+        self.core.build(zoom, k, None, reduced_motion, &self.handlers)
     }
 }
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod engine_tests;
 
 #[cfg(test)]
 #[path = "preview_tests.rs"]

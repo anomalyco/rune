@@ -55,13 +55,13 @@ fn measure_returns_pan_zero_base_and_clamps_live_pan_on_resize() {
     assert_eq!(z.pan, [150.0, -90.0]);
     assert_eq!(z.live_pan.get(), [150.0, -90.0]);
 
-    let base = z.measure(Geom { fit: 0.5, size: [400.0, 300.0], natural: [1600.0, 1200.0] });
+    let base = z.measure_geom(Geom { fit: 0.5, size: [400.0, 300.0], natural: [1600.0, 1200.0] });
     assert_eq!(base, [-600.0, -450.0, 1600.0, 1200.0]);
     assert_eq!(z.rect(), [-450.0, -540.0, 1600.0, 1200.0]);
     assert_eq!(z.live_pan.get(), [150.0, -90.0]);
 
     // Shrinking fit tightens pan bounds: measure updates live_pan to the clamped value.
-    let smaller = z.measure(Geom { fit: 0.1, size: [400.0, 300.0], natural: [1600.0, 1200.0] });
+    let smaller = z.measure_geom(Geom { fit: 0.1, size: [400.0, 300.0], natural: [1600.0, 1200.0] });
     assert_eq!(smaller, [40.0, 30.0, 320.0, 240.0]);
     assert_eq!(z.live_pan.get(), [80.0, -60.0]);
 
@@ -121,4 +121,117 @@ fn ctrl_option_wheel_pans_stage_while_ctrl_and_cmd_wheel_zoom() {
 
     assert!(z.wheel(WheelEvent::new(0.0, -10.0).at(200.0, 150.0).mods(cmd), &mut tx));
     assert!((z.zoom - 2.0).abs() < 1e-4);
+}
+
+#[test]
+fn stage_public_engine_methods_cover_zoom_fit_actual_size_pan_and_clamping() {
+    let mut z = StageZoom::new();
+    let mut tx = Tx::default();
+
+    // 1600x1200 fitted into 400x300 with 24pt per-side padding => fit = 252/1200 = 0.21.
+    let base = z.measure([400.0, 300.0], [1600.0, 1200.0], false);
+    assert!((base[0] - 32.0).abs() < 1e-3 && (base[1] - 24.0).abs() < 1e-3);
+    assert!((base[2] - 336.0).abs() < 1e-3 && (base[3] - 252.0).abs() < 1e-3);
+    assert_eq!(z.base_rect(), base);
+    assert_eq!(z.rect(), base);
+    assert_eq!(z.scale(), 1.0);
+    assert_eq!(z.level(), 21);
+    assert_eq!(z.offset(), [0.0, 0.0]);
+    assert_eq!(z.pan_live().get(), [0.0, 0.0]);
+    assert!(!z.panning());
+    assert!(z.can_zoom_in() && z.can_zoom_out());
+
+    // Step in / out match Stage controls (1.25x).
+    z.zoom_in(&mut tx);
+    assert!((z.scale() - 1.25).abs() < 1e-5);
+    z.zoom_out(&mut tx);
+    assert!((z.scale() - 1.0).abs() < 1e-5);
+
+    // Actual size (1:1 natural pixels): level == 100%.
+    z.actual_size(&mut tx);
+    assert_eq!(z.level(), 100);
+    assert!(z.zoomed());
+    let expected_scale = 1.0 / 0.21;
+    assert!((z.scale() - expected_scale).abs() < 1e-4);
+
+    // Panning clamps to exact bounds and syncs pan_live + rect().
+    z.pan_by([5000.0, -5000.0], &mut tx);
+    let lim_x = 1600.0 * 0.21 * (z.scale() - 1.0) / 2.0;
+    let lim_y = 1200.0 * 0.21 * (z.scale() - 1.0) / 2.0;
+    let off = z.offset();
+    assert!((off[0] - lim_x).abs() < 1e-2 && (off[1] + lim_y).abs() < 1e-2, "clamped pan: {off:?}");
+    assert_eq!(z.pan_live().get(), off);
+    let r = z.rect();
+    let b = z.base_rect();
+    assert!((r[0] - (b[0] + off[0])).abs() < 1e-3 && (r[1] - (b[1] + off[1])).abs() < 1e-3);
+
+    // Non-finite pan deltas are ignored.
+    z.pan_by([f32::NAN, 20.0], &mut tx);
+    z.pan_by([10.0, f32::INFINITY], &mut tx);
+    assert_eq!(z.offset(), off);
+
+    // Clamping at max_zoom and min_zoom updates can_zoom_in / can_zoom_out.
+    z.zoom_at(10_000.0, [200.0, 150.0], &mut tx);
+    assert!((z.scale() - z.max_zoom()).abs() < 1e-5);
+    assert!(!z.can_zoom_in() && z.can_zoom_out());
+
+    z.zoom_at(0.001, [200.0, 150.0], &mut tx);
+    assert!((z.scale() - z.min_zoom()).abs() < 1e-5);
+    assert!(z.can_zoom_in() && !z.can_zoom_out());
+
+    // Non-finite zoom_at inputs are ignored.
+    let saved_scale = z.scale();
+    let saved_off = z.offset();
+    z.zoom_at(f32::NAN, [200.0, 150.0], &mut tx);
+    z.zoom_at(2.0, [f32::INFINITY, 150.0], &mut tx);
+    assert_eq!(z.scale(), saved_scale);
+    assert_eq!(z.offset(), saved_off);
+
+    // Fit returns to 1.0 and zeroes pan + pan_live.
+    z.fit(&mut tx);
+    assert_eq!(z.scale(), 1.0);
+    assert_eq!(z.offset(), [0.0, 0.0]);
+    assert_eq!(z.pan_live().get(), [0.0, 0.0]);
+}
+
+#[test]
+fn stage_measure_supports_svg_grows_and_sanitizes_non_finite_inputs() {
+    let mut z = StageZoom::new();
+    let mut tx = Tx::default();
+
+    let fixed = z.measure([400.0, 300.0], [100.0, 100.0], false);
+    assert_eq!(fixed, [150.0, 100.0, 100.0, 100.0]);
+
+    let grown = z.measure([400.0, 300.0], [100.0, 100.0], true);
+    assert!((grown[0] - 74.0).abs() < 1e-3 && (grown[1] - 24.0).abs() < 1e-3);
+    assert!((grown[2] - 252.0).abs() < 1e-3 && (grown[3] - 252.0).abs() < 1e-3);
+    z.actual_size(&mut tx);
+    assert_eq!(z.level(), 100);
+
+    let safe = z.measure([f32::NAN, -20.0], [0.0, f32::INFINITY], true);
+    assert!(safe.iter().all(|v| v.is_finite()));
+    assert!(z.min_zoom().is_finite() && z.max_zoom().is_finite());
+}
+
+#[test]
+fn stage_observe_layout_ignores_zero_non_finite_and_sub_half_point_jitter() {
+    let mut z = StageZoom::new();
+    assert_eq!(z.measured_size(), None);
+
+    z.observe_layout([0.0, 0.0, 0.0, 300.0], &mut Tx::default());
+    assert_eq!(z.measured_size(), None);
+
+    z.observe_layout([0.0, 0.0, f32::NAN, 300.0], &mut Tx::default());
+    assert_eq!(z.measured_size(), None);
+
+    z.observe_layout([12.0, 24.0, 400.0, 300.0], &mut Tx::default());
+    assert_eq!(z.measured_size(), Some([400.0, 300.0]));
+
+    // Position change or <= 0.5pt jitter keeps the recorded size unchanged.
+    z.observe_layout([80.0, 40.0, 400.4, 299.6], &mut Tx::default());
+    assert_eq!(z.measured_size(), Some([400.0, 300.0]));
+
+    // Real resize updates the recorded size.
+    z.observe_layout([80.0, 40.0, 520.0, 360.0], &mut Tx::default());
+    assert_eq!(z.measured_size(), Some([520.0, 360.0]));
 }
