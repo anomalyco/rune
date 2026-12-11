@@ -252,16 +252,16 @@ fn loop_units_state_rebuilds_after_bypassed_upload_disarm_and_shared_arc() {
     state.on_prepare(true);
 
     // Frame 2 (3-frame bypass scenario): a non-arm_loop upload (whole / dirty_images / pose_arming)
-    // moves slot M under the SAME (paint, size) key. on_prepare(false) transitions to Unsynced.
+    // moves slot M under the SAME (paint, size) key. on_prepare(false) invalidates sync (recycling capacity).
     insts[1].rect = [210.0, 20.0, 30.0, 20.0];
     state.on_prepare(false);
     assert!(
         state.is_none(),
-        "bypassed upload must invalidate loop_units to Unsynced"
+        "bypassed upload must invalidate loop_units synchronization"
     );
 
     // Frame 3: arm_loop moves ONLY slot S under the same (paint, size) key.
-    // Because state is Unsynced, it rebuilds fresh so slot M gets its Frame 2 bounds (NOT stale Frame 1)!
+    // Because sync was invalidated, it rebuilds fresh so slot M gets its Frame 2 bounds (NOT stale Frame 1)!
     insts[2].clip = [208.0, 20.0, 228.0, 40.0];
     let u3 = state
         .sync_for_loop(key, &insts, &[2], true, false)
@@ -287,15 +287,15 @@ fn loop_units_state_rebuilds_after_bypassed_upload_disarm_and_shared_arc() {
     assert_eq!(*shared, shared_snapshot, "shared clone untouched");
     assert_eq!(**u4, units(&insts, size).unwrap());
 
-    // Un-uploaded PendingUpload cleared by on_frame_ended() or rebuilt on a subsequent arm_loop.
+    // Un-uploaded PendingUpload retired by on_frame_ended() (recycling capacity) or rebuilt on next arm_loop.
     state.on_frame_ended();
     assert!(
         state.is_none(),
-        "abandoned PendingUpload clears on frame end"
+        "abandoned PendingUpload invalidates on frame end"
     );
 
     // Non-arm_loop prepare arriving even with loop_armed_patch=true while Synced (e.g. arm_cycle)
-    // also invalidates to Unsynced because state is not PendingUpload.
+    // also invalidates sync because state is not PendingUpload.
     let _ = state
         .sync_for_loop(key, &insts, &[2], false, false)
         .expect("seed");
@@ -304,7 +304,7 @@ fn loop_units_state_rebuilds_after_bypassed_upload_disarm_and_shared_arc() {
     state.on_prepare(true);
     assert!(
         state.is_none(),
-        "Synced + on_prepare must transition to Unsynced"
+        "Synced + on_prepare must invalidate synchronization"
     );
 }
 

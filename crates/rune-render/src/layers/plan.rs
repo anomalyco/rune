@@ -142,7 +142,7 @@ pub enum Kept {
 pub enum Move {
     /// Parks a slot's target for a later layer of its size.
     Park(usize),
-    /// Drops a slot's target: it no longer fits this layer and no later layer in the frame can take it.
+    /// Drops a slot's target directly because it exceeds the format's spare cap and cannot be parked.
     DropSlot(usize),
     /// Swaps two slots' targets so a later layer in this frame takes one that no longer fits here.
     Swap(usize, usize),

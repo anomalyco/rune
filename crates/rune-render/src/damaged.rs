@@ -342,19 +342,24 @@ impl Renderer {
         let mut d = lock(&self.damage);
         d.armed.clear(); d.loop_armed = false; d.hazard_scratch.reset_armed();
         #[cfg(not(target_arch = "wasm32"))]
-        let stale = {
+        let (stale, loop_units_changed) = {
             d.looped = false;
+            let prev_loop_bytes = d.loop_units.heap_bytes();
             d.loop_units.on_frame_ended();
+            let changed = d.loop_units.heap_bytes() != prev_loop_bytes;
             // The check may wait on the GPU to resolve: not while the damage state is locked.
             let pixel = d.pixel.take();
             drop(d);
             let pixel = pixel.map(|mut c| { c.frame_ended(); c });
             d = lock(&self.damage);
-            match pixel {
+            let stale = match pixel {
                 Some(c) if d.pixel.is_none() => { d.pixel = Some(c); None }
                 other => other,
-            }
+            };
+            (stale, changed)
         };
+        #[cfg(target_arch = "wasm32")]
+        let loop_units_changed = false;
         let slots = std::mem::replace(&mut d.slots, Slots::Off);
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         let retired = if drawn.is_err() {
@@ -363,7 +368,7 @@ impl Renderer {
         } else {
             None
         };
-        if retired.is_some() { d.sync_gauge(); }
+        if retired.is_some() || loop_units_changed { d.sync_gauge(); }
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.finish_frame(
             drawn.is_ok() && self.in_place_besides_effects().is_ok(),
