@@ -1,9 +1,12 @@
 //! Validate flag combinations and resolve the runtime settings they select.
 
-use super::{Args, Length};
+use super::Args;
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+use super::Length;
 use crate::runtime::RuntimeCore;
 
 impl Args {
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.plan.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             return Err("--plan needs a non-empty file path or - for stdin");

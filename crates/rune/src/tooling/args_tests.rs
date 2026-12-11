@@ -787,3 +787,106 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
         "crates/rune-text/Cargo.toml must keep brotli-decompressor optional on non-browser targets"
     );
 }
+
+#[test]
+fn set_extra_args_populates_slot_and_first_call_wins() {
+    use std::sync::OnceLock;
+
+    use super::app_args::{extra_args_in, set_extra_args_in};
+
+    let slot = OnceLock::new();
+    assert!(extra_args_in(&slot).is_empty());
+
+    let initial = vec_s(&["--server", "http://127.0.0.1:4096", "--theme", "dark", "--help"]);
+    set_extra_args_in(&slot, initial.clone());
+    assert_eq!(extra_args_in(&slot), initial.as_slice());
+
+    set_extra_args_in(&slot, vec_s(&["--ignored"]));
+    assert_eq!(extra_args_in(&slot), initial.as_slice());
+
+    let empty_slot = OnceLock::new();
+    set_extra_args_in(&empty_slot, Vec::new());
+    set_extra_args_in(&empty_slot, vec_s(&["--late"]));
+    assert!(extra_args_in(&empty_slot).is_empty());
+}
+
+#[test]
+fn set_extra_args_public_signature_and_scoped_guard() {
+    use super::app_args::ExtraArgsGuard;
+
+    // Compile-time checks against the public API without mutating process-wide EXTRA.
+    let _: fn(Vec<String>) = crate::tooling::set_extra_args;
+    let _: fn() -> &'static [String] = crate::tooling::extra_args;
+    let _: fn() -> &'static [String] = crate::extra_args;
+
+    {
+        let _outer = ExtraArgsGuard::push(vec_s(&["--server", "http://127.0.0.1:4096"]));
+        assert_eq!(crate::extra_args(), ["--server", "http://127.0.0.1:4096"].as_slice());
+        {
+            let _inner = ExtraArgsGuard::push(vec_s(&["--session", "abc"]));
+            assert_eq!(crate::extra_args(), ["--session", "abc"].as_slice());
+        }
+        assert_eq!(crate::extra_args(), ["--server", "http://127.0.0.1:4096"].as_slice());
+    }
+}
+
+#[test]
+fn native_cli_parsing_remains_invariant_with_tooling() {
+    use super::StartError;
+
+    let (parsed, extra) = Args::try_parse_from(vec_s(&[
+        "--size", "1024x768",
+        "--scale", "2",
+        "--theme", "dark",
+        "--snap", "out.png",
+        "--server", "http://127.0.0.1:4096",
+        "--custom-flag",
+    ]))
+    .expect("native CLI flags must continue to parse");
+    assert!(parsed.headless());
+    assert_eq!(parsed.size, Some((1024.0, 768.0)));
+    assert_eq!(parsed.scale, Some(2.0));
+    assert_eq!(parsed.theme.as_deref(), Some("dark"));
+    assert_eq!(parsed.snap, Some(PathBuf::from("out.png")));
+    assert_eq!(extra, vec_s(&["--server", "http://127.0.0.1:4096", "--custom-flag"]));
+
+    assert!(matches!(Args::try_parse_from(vec_s(&["--help"])), Err(StartError::Help)));
+    assert!(matches!(Args::try_parse_from(vec_s(&["-h"])), Err(StartError::Help)));
+    assert!(Args::try_parse_from(vec_s(&["--scale", "0"])).is_err());
+    assert!(Args::try_parse_from(vec_s(&["--snap"])).is_err());
+    assert!(!flags_for(true).is_empty());
+    assert!(HELP.contains("--snap"));
+}
+
+#[test]
+fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
+    let flags_src = include_str!("flags.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\nmacro_rules! define_flags",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\ndefine_flags! {",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn help_text() -> String",
+        "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n    {\n        &[]\n    }",
+    ] {
+        assert!(flags_src.contains(gated), "missing wasm32 CLI gate in tooling/flags.rs: {gated}");
+    }
+
+    let args_src = include_str!("args.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            set_extra_args(argv);\n            Args::defaults()\n        }",
+        "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            Ok((Args::defaults(), argv))\n        }",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n    fn try_parse_split(",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) static HELP:",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn unwrap_parsed",
+    ] {
+        assert!(args_src.contains(gated), "missing wasm32 CLI gate in tooling/args.rs: {gated}");
+    }
+
+    let tooling_src = include_str!("../tooling.rs").replace("\r\n", "\n");
+    for gated in [
+        "pub use app_args::{extra_args, set_extra_args};",
+        "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", *args::HELP),",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", *args::HELP);",
+    ] {
+        assert!(tooling_src.contains(gated), "missing wasm32 CLI gate in tooling.rs: {gated}");
+    }
+}

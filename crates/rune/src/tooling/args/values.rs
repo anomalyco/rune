@@ -69,6 +69,7 @@ impl LivePrefs {
     }
 }
 
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Length {
     Seconds(f64),
@@ -76,6 +77,7 @@ pub(crate) enum Length {
     Auto,
 }
 
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TreeTime {
     Seconds(f64),
@@ -83,10 +85,12 @@ pub(crate) enum TreeTime {
 }
 
 /// Retain the whole expression until the script is loaded: a mark's name can end in `-1`.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn mark_time(v: &str) -> Option<String> {
     v.strip_prefix("mark:").map(str::to_owned)
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn try_num(s: &str) -> Result<f64, String> {
     s.trim().parse().map_err(|_| flag_err(format_args!("not a number: {s}")))
 }
@@ -96,6 +100,7 @@ pub(super) fn positive(s: &str) -> Option<f32> {
 }
 
 /// `--tree-at T1,T2,...`, non-negative seconds or `mark:NAME[+-S]`.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
     let mut out = Vec::new();
     for raw in v.split(',') {
@@ -135,6 +140,7 @@ pub(crate) fn parse_stage(v: &str) -> Result<(f32, f32), String> {
     parse_dimensions("--stage", v)
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_scale(v: &str) -> Result<f32, String> {
     positive(v).ok_or_else(|| flag_err(format_args!("--scale is a number above 0: {v}")))
 }
@@ -159,6 +165,7 @@ pub(crate) fn parse_prefer(v: &str) -> Result<PreferPrefs, String> {
 }
 
 /// `--text-scale N`: finite positive factor, clamped to the host `0.25..=5.0` range.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_text_scale(v: &str) -> Result<f32, String> {
     v.trim()
         .parse::<f32>()
@@ -167,6 +174,7 @@ pub(crate) fn parse_text_scale(v: &str) -> Result<f32, String> {
         .ok_or_else(|| flag_err(format_args!("--text-scale must be a finite number above 0: {v}")))
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {
     match v.trim() {
         "always" => Ok(crate::ScrollBars::Always),
@@ -176,6 +184,7 @@ pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_font_smoothing(v: &str) -> Result<crate::FontSmoothing, String> {
     use crate::FontSmoothing as Fs;
     const TABLE: &[(&str, Fs)] = &[

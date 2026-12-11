@@ -26,8 +26,9 @@ pub(crate) use pixel::{
 };
 pub(crate) use video::{
     Container, ProResProfile, VideoCodec, VideoConfig, ffmpeg_args, ffmpeg_args_with,
-    parse_bitrate, parse_crf, parse_prores_profile, parse_video_codec,
 };
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+pub(crate) use video::{parse_bitrate, parse_crf, parse_prores_profile, parse_video_codec};
 
 /// Readbacks and uncaptured frames in flight: rendering frame n + 1 and n + 2 overlaps frame n.
 pub(crate) const DEPTH: usize = 3;

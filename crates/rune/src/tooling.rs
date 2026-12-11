@@ -295,7 +295,7 @@ mod strip;
 #[path = "tooling/trace.rs"]
 mod trace;
 
-pub use app_args::extra_args;
+pub use app_args::{extra_args, set_extra_args};
 pub(crate) use app_args::{ExtraArgsGuard, set_process_extra_args};
 pub use args::{Args, is_headless};
 pub use args::{RELAUNCH_DROPS, without_relaunch_drops};
@@ -411,6 +411,7 @@ pub(crate) enum StartError {
     Headless(String),
     #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
     CheckFailed(String),
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
     Help,
 }
 
@@ -457,7 +458,10 @@ pub(crate) fn finish_start(result: Result<(), StartError>) {
 pub(crate) fn finish_start(result: Result<(), StartError>) {
     match result {
         Ok(()) => {}
+        #[cfg(feature = "tooling")]
         Err(StartError::Help) => eprintln!("{}", *args::HELP),
+        #[cfg(not(feature = "tooling"))]
+        Err(StartError::Help) => {}
         Err(error) => started(Err(error.message())),
     }
 }
@@ -474,6 +478,7 @@ pub(crate) fn finish_try_start_report(result: Result<Option<&'static HeadlessRun
     match result {
         Ok(report) => Ok(report),
         Err(StartError::Help) => {
+            #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
             eprintln!("{}", *args::HELP);
             Ok(None)
         }

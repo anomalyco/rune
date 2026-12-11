@@ -95,3 +95,36 @@ fn try_run_leaves_process_extra_args_unlatched() {
         out.status,
     );
 }
+
+const SET_EXTRA_CHILD: &str = "RUNE_SET_EXTRA_ARGS_CHILD";
+
+#[test]
+fn child_set_extra_args_populates_before_run() {
+    if std::env::var_os(SET_EXTRA_CHILD).is_none() { return; }
+    let expected = vec![
+        "--server".to_owned(),
+        "http://127.0.0.1:4096".to_owned(),
+        "--theme".to_owned(),
+        "dark".to_owned(),
+        "--help".to_owned(),
+    ];
+    rune::tooling::set_extra_args(expected.clone());
+    rune::tooling::set_extra_args(vec!["--ignored".to_owned()]);
+    assert_eq!(rune::extra_args(), expected.as_slice());
+}
+
+#[test]
+fn set_extra_args_populates_extra_args_before_run() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["extra_args::child_set_extra_args_populates_before_run", "--exact", "--", "--scale", "2", "--doc", "a.txt"])
+        .env(SET_EXTRA_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "child set_extra_args test failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status,
+    );
+}

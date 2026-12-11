@@ -36,6 +36,7 @@ pub(crate) enum VideoCodec {
 }
 
 /// Apple ProRes profile override passed via `--prores` for `.mov` output.
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProResProfile {
     /// ProRes 422 HQ (`-profile:v hq`, `yuv422p10le`).
@@ -47,6 +48,7 @@ pub(crate) enum ProResProfile {
 }
 
 /// Parses `--codec h264|hevc`.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_video_codec(v: &str) -> Result<VideoCodec, String> {
     let s = v.trim();
     if s.eq_ignore_ascii_case("h264") {
@@ -59,6 +61,7 @@ pub(crate) fn parse_video_codec(v: &str) -> Result<VideoCodec, String> {
 }
 
 /// Parses `--prores 4444|4444xq|422hq`.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_prores_profile(v: &str) -> Result<ProResProfile, String> {
     let s = v.trim();
     if s.eq_ignore_ascii_case("422hq") || s.eq_ignore_ascii_case("422-hq") {
@@ -74,6 +77,7 @@ pub(crate) fn parse_prores_profile(v: &str) -> Result<ProResProfile, String> {
 
 /// Parses `--crf N` as an integer in `0..=63` (codec-specific ceilings such as `51` for
 /// H.264/HEVC are enforced in [`VideoConfig::validate_for`]).
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_crf(v: &str) -> Result<u8, String> {
     let s = v.trim();
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -87,6 +91,7 @@ pub(crate) fn parse_crf(v: &str) -> Result<u8, String> {
     Ok(n)
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 #[cold]
 #[inline(never)]
 fn bad_crf(v: &str) -> String {
