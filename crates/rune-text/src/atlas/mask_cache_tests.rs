@@ -585,7 +585,12 @@ fn rest_evicts_unshown_color_glyph_and_retires_its_font_blob_in_same_pass() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn promoted_gpu_text_system(smoothing: FontSmoothing, text: &str, size: f32) -> TextSystem {
+fn promoted_gpu_text_system_at_phases(
+    smoothing: FontSmoothing,
+    text: &str,
+    size: f32,
+    x_phases: &[f32],
+) -> TextSystem {
     let mut ts = TextSystem::default();
     ts.set_font_smoothing(smoothing);
     ts.atlas.outlines.set_support(outline::Support::Drawn);
@@ -595,7 +600,10 @@ fn promoted_gpu_text_system(smoothing: FontSmoothing, text: &str, size: f32) -> 
     let style = TextStyle::new(size, 400.0);
     let layout = ts.layout_rich(text, &[], style, 1.0, None);
     let mut quads = Vec::new();
-    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    for &dx in x_phases {
+        quads.clear();
+        ts.glyphs_for_layout(&layout, 1.0, [dx, 0.0], true, &mut quads);
+    }
 
     let mut i = 1u32;
     while ts.atlas.outlines.rows() <= outline::OutlineStore::MIN_ROWS {
@@ -611,6 +619,11 @@ fn promoted_gpu_text_system(smoothing: FontSmoothing, text: &str, size: f32) -> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn promoted_gpu_text_system(smoothing: FontSmoothing, text: &str, size: f32) -> TextSystem {
+    promoted_gpu_text_system_at_phases(smoothing, text, size, &[0.0])
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn item_gpu_mask_encodes_bit_identically_to_synchronous_reconstruct_gpu_mask() {
     use crate::atlas::fill::Residency;
@@ -620,18 +633,33 @@ fn item_gpu_mask_encodes_bit_identically_to_synchronous_reconstruct_gpu_mask() {
         (FontSmoothing::WindfoilChromium, 15.0f32, 91u64),
         (FontSmoothing::Windfoil, 14.0f32, 92u64),
     ] {
-        let ts = promoted_gpu_text_system(smoothing, "Bit-exact Windfoil cache 0123456789!", size);
+        // Render at four quarter-pixel x phases so multiple subpixel keys share outlines in
+        // `GpuMaskScratch` while matching the independent full-capacity synchronous path.
+        let ts = promoted_gpu_text_system_at_phases(
+            smoothing,
+            "Bit-exact Windfoil cache 0123456789!",
+            size,
+            &[0.0, 0.25, 0.5, 0.75],
+        );
         let mut sync_items = Vec::new();
+        let mut expected_keys = Vec::new();
+        let mut gpu_mask_count = 0usize;
         for (key, residency) in ts.atlas.map.iter() {
             if key.apple() & (WINDFOIL_KEY | DIRECT_WRITE_KEY) != WINDFOIL_KEY
                 || !ts.masks.fonts.contains_key(&key.font)
             {
                 continue;
             }
+            let (blob, cached_hash) = &ts.masks.fonts[&key.font];
+            let stable = StableKey::of(key, cached_hash.unwrap_or_else(|| font_identity(blob.as_ref())));
+            expected_keys.push(stable);
             match *residency {
                 Residency::Blank => sync_items.push((*key, Item::Blank)),
                 Residency::GpuMask(g) => {
-                    let Some(bytes) = ts.reconstruct_gpu_mask(key, g) else { continue };
+                    let bytes = ts
+                        .reconstruct_gpu_mask(key, g)
+                        .expect("every promoted GpuMask entry must reconstruct");
+                    gpu_mask_count += 1;
                     sync_items.push((
                         *key,
                         Item::Bytes(
@@ -650,6 +678,7 @@ fn item_gpu_mask_encodes_bit_identically_to_synchronous_reconstruct_gpu_mask() {
                 _ => panic!("expected only Blank or promoted GpuMask entries after rest()"),
             }
         }
+        assert!(gpu_mask_count >= 20, "expected many promoted GpuMask entries ({smoothing:?})");
         let sync_snap = Snapshot {
             stamp,
             items: sync_items,
@@ -670,9 +699,14 @@ fn item_gpu_mask_encodes_bit_identically_to_synchronous_reconstruct_gpu_mask() {
         );
         let decoded = decode(&deferred_bytes, Some(stamp)).expect("deferred snapshot decodes");
         let sync_decoded = decode(&sync_bytes, Some(stamp)).expect("sync snapshot decodes");
-        assert!(!decoded.is_empty());
         assert_eq!(decoded.len(), sync_decoded.len());
         assert_eq!(decoded.data, sync_decoded.data);
+        for key in expected_keys {
+            let de = decoded.entries.get(&key).expect("expected StableKey present in decoded snapshot");
+            let se = sync_decoded.entries.get(&key).expect("expected StableKey present in sync snapshot");
+            assert_eq!((de.w, de.h, de.left, de.top, de.lcd()), (se.w, se.h, se.left, se.top, se.lcd()));
+            assert_eq!(&decoded.data[de.range()], &sync_decoded.data[se.range()]);
+        }
     }
 }
 
@@ -745,4 +779,149 @@ fn mask_snapshot_defers_gpu_mask_reconstruction_off_ui_thread() {
         .expect("mask-cache worker thread");
     let decoded = decode(&encoded, Some(95)).expect("off-thread encoded snapshot decodes");
     assert!(decoded.len() >= gpu_items);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_mask_scratch_wraps_cleanly_on_overflow_and_matches_full_store() {
+    use crate::atlas::fill::Residency;
+    use crate::raster::windfoil::{
+        GpuMaskScratch, gpu_mask_needs_cg_hint, reconstruct_gpu_mask_with_scratch,
+    };
+
+    for (smoothing, size) in [
+        (FontSmoothing::WindfoilChromium, 15.0f32),
+        (FontSmoothing::Windfoil, 14.0f32),
+    ] {
+        let ts = promoted_gpu_text_system(
+            smoothing,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%&*",
+            size,
+        );
+        let entries: Vec<(GlyphKey, crate::atlas::AtlasGlyph)> = ts
+            .atlas
+            .map
+            .iter()
+            .filter_map(|(k, r)| match *r {
+                Residency::GpuMask(g) if ts.masks.fonts.contains_key(&k.font) => Some((*k, g)),
+                _ => None,
+            })
+            .collect();
+        assert!(entries.len() >= 40, "expected enough glyphs to force 1-row scratch overflow");
+
+        // Cap scratch to 1 row (1,024 texels) so normal glyphs force multiple in-place wraps
+        // (and any single outline exceeding 1 row exercises the one-shot full-capacity fallback).
+        let mut scratch = GpuMaskScratch::with_max_rows(1);
+        for &(key, g) in &entries {
+            let blob = ts.mask_font_blob(key.font).expect("retained font blob");
+            let coords: &[i16] = ts
+                .outline_coords
+                .get(&(key.font, key.index(), key.coords))
+                .map_or(&[], |c| c.as_ref());
+            let apple_pipeline =
+                (key.skew() == 0 && gpu_mask_needs_cg_hint(key.apple())).then(|| ts.apple_pipeline());
+            assert!(
+                reconstruct_gpu_mask_with_scratch(
+                    &mut scratch,
+                    &key,
+                    u32::from(g.w),
+                    u32::from(g.h),
+                    g.lcd,
+                    blob.as_ref(),
+                    coords,
+                    apple_pipeline,
+                ),
+                "reconstruct_gpu_mask_with_scratch must succeed across wrap/fallback ({smoothing:?})",
+            );
+            let expected = ts
+                .reconstruct_gpu_mask(&key, g)
+                .expect("full-capacity reconstruct_gpu_mask must succeed");
+            assert_eq!(
+                scratch.bytes, expected,
+                "wrapped/fallback scratch mask bytes must match full-capacity store bit-for-bit ({smoothing:?})",
+            );
+        }
+        assert!(
+            scratch.store_generation() >= 1,
+            "1-row scratch store must have wrapped at least once ({smoothing:?})",
+        );
+
+        // Subsequent glyphs continue reusing the cleanly reset scratch store accurately.
+        for &(key, g) in entries.iter().take(5) {
+            let blob = ts.mask_font_blob(key.font).expect("retained font blob");
+            let coords: &[i16] = ts
+                .outline_coords
+                .get(&(key.font, key.index(), key.coords))
+                .map_or(&[], |c| c.as_ref());
+            let apple_pipeline =
+                (key.skew() == 0 && gpu_mask_needs_cg_hint(key.apple())).then(|| ts.apple_pipeline());
+            assert!(reconstruct_gpu_mask_with_scratch(
+                &mut scratch,
+                &key,
+                u32::from(g.w),
+                u32::from(g.h),
+                g.lcd,
+                blob.as_ref(),
+                coords,
+                apple_pipeline,
+            ));
+            let expected = ts.reconstruct_gpu_mask(&key, g).expect("full-capacity reconstruct");
+            assert_eq!(scratch.bytes, expected);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn snapshot_encode_skips_duplicate_and_out_of_range_gpu_masks_before_reconstruction() {
+    use crate::atlas::fill::Residency;
+
+    let ts = promoted_gpu_text_system(FontSmoothing::WindfoilChromium, "AB", 15.0);
+    let mut entries = ts.atlas.map.iter().filter_map(|(k, r)| match *r {
+        Residency::GpuMask(g) if ts.masks.fonts.contains_key(&k.font) => Some((
+            *k,
+            Mask {
+                w: u32::from(g.w),
+                h: u32::from(g.h),
+                left: i32::from(g.left),
+                top: i32::from(g.top),
+                lcd: g.lcd,
+                color: false,
+            },
+        )),
+        _ => None,
+    });
+    let (k1, m1) = entries.next().expect("first promoted GpuMask");
+    let (k2, m2) = entries.next().expect("second promoted GpuMask");
+    assert_ne!(k1, k2);
+
+    let snap = Snapshot {
+        stamp: 97,
+        items: vec![
+            (k1, Item::GpuMask(m1)),
+            // Duplicate StableKey already in `seen`: must skip before reconstruction.
+            (k1, Item::GpuMask(m1)),
+            // Out-of-range i16 bearings: must skip before reconstruction and not poison `seen`.
+            (k2, Item::GpuMask(Mask { left: i32::from(i16::MAX) + 1, ..m2 })),
+            (k2, Item::GpuMask(Mask { top: i32::from(i16::MIN) - 1, ..m2 })),
+            // Valid k2 after out-of-range entries: must reconstruct and encode cleanly.
+            (k2, Item::GpuMask(m2)),
+        ],
+        icons: Vec::new(),
+        fills: Vec::new(),
+        store: None,
+        rebuild: None,
+        gpu_coords: ts.outline_coords.clone(),
+        apple_pipeline: None,
+        fonts: ts.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect(),
+        earlier: None,
+    };
+
+    let (encoded, reconstructed) = snap.encode_with_budget_counted(BUDGET);
+    assert_eq!(
+        reconstructed, 2,
+        "duplicate StableKey and out-of-range i16 bearings must skip GpuMask reconstruction",
+    );
+    let decoded = decode(&encoded, Some(97)).expect("encoded snapshot decodes");
+    assert_eq!(decoded.len(), 2);
 }

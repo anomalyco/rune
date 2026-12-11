@@ -167,10 +167,10 @@ impl TextSystem {
                     let (w, h) = (u32::from(g.w), u32::from(g.h));
                     if !self.outline_coords.is_empty() {
                         let ck = (key.font, key.index(), key.coords);
-                        if !gpu_coords.contains_key(&ck)
+                        if let std::collections::hash_map::Entry::Vacant(slot) = gpu_coords.entry(ck)
                             && let Some(c) = self.outline_coords.get(&ck)
                         {
-                            gpu_coords.insert(ck, c.clone());
+                            slot.insert(c.clone());
                         }
                     }
                     if apple_pipeline.is_none()

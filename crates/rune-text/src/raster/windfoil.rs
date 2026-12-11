@@ -263,7 +263,7 @@ impl TextSystem {
             .outline_coords
             .get(&(key.font, key.index(), key.coords))
             .map_or(&[], |c| c.as_ref());
-        let mut scratch = GpuMaskScratch::default();
+        let mut scratch = GpuMaskScratch::unbounded();
         reconstruct_gpu_mask_inner(
             &mut scratch,
             key,
@@ -362,11 +362,35 @@ pub(crate) struct GpuMaskScratch {
     pub(crate) bytes: Vec<u8>,
 }
 
+impl GpuMaskScratch {
+    /// Full-capacity (`MAX_ROWS = 2048`) one-shot scratch used by `TextSystem::reconstruct_gpu_mask`.
+    fn unbounded() -> Self {
+        Self {
+            store: outline::OutlineStore::default(),
+            face_kinds: FxHashMap::default(),
+            hint_metrics: FxHashMap::default(),
+            bytes: Vec::new(),
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn with_max_rows(rows: u32) -> Self {
+        let mut scratch = Self::default();
+        scratch.store.limit_rows(rows);
+        scratch
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn store_generation(&self) -> u64 {
+        self.store.generation()
+    }
+}
+
 impl Default for GpuMaskScratch {
     fn default() -> Self {
         let mut store = outline::OutlineStore::default();
         // Cap scratch texels at 64 rows (1 MiB) and reset in place via `begin_frame(false)` if
-        // filled so steady allocation stays bounded while reusing its buffer across glyphs.
+        // filled (falling back to a one-shot full-capacity store for any single complex outline).
         store.limit_rows(64);
         Self {
             store,
@@ -466,29 +490,6 @@ fn reconstruct_gpu_mask_inner(
         outline::Hinting::None
     };
     let tt_hinted = matches!(hinting, outline::Hinting::TrueType(_));
-    let okey = outline::Key {
-        font: key.font,
-        index,
-        glyph,
-        coords: key.coords,
-        skew,
-        hinted: hinting.key(),
-    };
-    let og = match scratch.store.glyph(okey, || {
-        outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)
-    }) {
-        outline::Found::Outline(og) => og,
-        outline::Found::Empty => return false,
-        outline::Found::Full => {
-            scratch.store.begin_frame(false);
-            match scratch.store.glyph(okey, || {
-                outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)
-            }) {
-                outline::Found::Outline(og) => og,
-                outline::Found::Empty | outline::Found::Full => return false,
-            }
-        }
-    };
     let dilated = f64::from(f32::from_bits(key.dilation));
     let base_dilate = if smoothing == FontSmoothing::Windfoil && tt_hinted {
         dilated * (CJK_WEIGHT / outline::TEXT_WEIGHT)
@@ -510,7 +511,7 @@ fn reconstruct_gpu_mask_inner(
                 .map(|t| t.values),
             CgHintSource::OffThread(Some(pipeline)) => {
                 let ppem_f64 = f64::from(ppem);
-                if pipeline.hint && (7.0..=18.0).contains(&ppem_f64) && ppem_f64.fract() == 0.0 {
+                if pipeline.hint && super::macos::smoothing::hint_eligible(ppem_f64) {
                     let metrics = *scratch
                         .hint_metrics
                         .entry((key.font, index, key.coords))
@@ -530,25 +531,92 @@ fn reconstruct_gpu_mask_inner(
             CgHintSource::OffThread(None) => None,
         }
     };
-    let (og, hint_rec) = match hint_values {
-        None => (og, 0),
-        Some(values) => {
-            let h_rec = scratch.store.hint(values);
-            if h_rec != 0 {
-                (og, h_rec)
-            } else {
-                scratch.store.begin_frame(false);
-                let og = match scratch.store.glyph(okey, || {
-                    outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)
-                }) {
-                    outline::Found::Outline(og) => og,
-                    outline::Found::Empty | outline::Found::Full => return false,
-                };
+    let okey = outline::Key {
+        font: key.font,
+        index,
+        glyph,
+        coords: key.coords,
+        skew,
+        hinted: hinting.key(),
+    };
+    let hint_need = if hint_values.is_some() { 3 } else { 0 };
+    let remaining = scratch.store.remaining_texels();
+    let mut saved_built = None;
+    let first_og = match scratch.store.glyph(okey, || {
+        let built = outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)?;
+        if built.texels.len().saturating_add(hint_need) > remaining {
+            saved_built = Some(built.clone());
+        }
+        Some(built)
+    }) {
+        outline::Found::Outline(og) => Some(og),
+        outline::Found::Empty => return false,
+        outline::Found::Full => None,
+    };
+    let mut fallback_store: Option<outline::OutlineStore> = None;
+    let resolved = if let Some(og) = first_og {
+        match hint_values {
+            None => Some((og, 0)),
+            Some(values) => {
                 let h_rec = scratch.store.hint(values);
-                (og, h_rec)
+                (h_rec != 0).then_some((og, h_rec))
             }
         }
+    } else {
+        None
     };
+    let (og, hint_rec) = if let Some(pair) = resolved {
+        pair
+    } else {
+        // Either the outline or its 3-texel hint overflowed `scratch.store`. Reset in place
+        // (preserving its allocated buffer) so `scratch.store` stays clean (`full = false`) for
+        // subsequent glyphs, then fit into the reset store or a one-shot full-capacity fallback.
+        scratch.store.begin_frame(false);
+        let Some(built) = saved_built
+            .take()
+            .or_else(|| outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting))
+        else {
+            return false;
+        };
+        if built.texels.len().saturating_add(hint_need) <= scratch.store.remaining_texels() {
+            let outline::Found::Outline(og) = scratch.store.glyph(okey, || Some(built)) else {
+                scratch.store.begin_frame(false);
+                return false;
+            };
+            let h_rec = match hint_values {
+                None => 0,
+                Some(values) => {
+                    let h = scratch.store.hint(values);
+                    if h == 0 {
+                        scratch.store.begin_frame(false);
+                        return false;
+                    }
+                    h
+                }
+            };
+            (og, h_rec)
+        } else {
+            // Single complex glyph (plus optional hint) exceeds the steady row cap: reconstruct
+            // once in a full-capacity `OutlineStore::default()` without polluting `scratch.store`.
+            let mut full = outline::OutlineStore::default();
+            let outline::Found::Outline(og) = full.glyph(okey, || Some(built)) else {
+                return false;
+            };
+            let h_rec = match hint_values {
+                None => 0,
+                Some(values) => {
+                    let h = full.hint(values);
+                    if h == 0 {
+                        return false;
+                    }
+                    h
+                }
+            };
+            fallback_store = Some(full);
+            (og, h_rec)
+        }
+    };
+    let store = fallback_store.as_ref().unwrap_or(&scratch.store);
     let (phase_x, _) = pen_phase(tt_hinted || look.whole_pens, key.subpx());
     let shift_y = key.subpy() as f32 / GLIDE_PHASES as f32;
     let o = Outline {
@@ -575,7 +643,7 @@ fn reconstruct_gpu_mask_inner(
     }
     scratch.bytes.clear();
     scratch.bytes.reserve(need);
-    outline::fill_mask(&scratch.store, &fill, [0, 0], raw_w, h, &mut scratch.bytes);
+    outline::fill_mask(store, &fill, [0, 0], raw_w, h, &mut scratch.bytes);
     scratch.bytes.len() == need
 }
 
