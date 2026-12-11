@@ -468,29 +468,23 @@ fn links_armed_drag_slop_menus_and_selectable_opt_outs() {
     assert_eq!(rt.selected_text(), None);
 }
 
-fn count_pixels<S: 'static>(
-    rt: &mut Runtime<S>,
-    key: &str,
-    pred: impl Fn(u8, u8, u8, u8) -> bool,
-) -> usize {
+const LINK_RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+const LINK_BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+const LINK_GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+const LINK_YELLOW: Color = Color { r: 1.0, g: 1.0, b: 0.0, a: 1.0 };
+fn is_red(r: u8, g: u8, b: u8, a: u8) -> bool { r > 200 && g < 40 && b < 40 && a > 200 }
+fn is_blue(r: u8, g: u8, b: u8, a: u8) -> bool { b > 200 && r < 40 && g < 40 && a > 200 }
+fn is_green(r: u8, g: u8, b: u8, a: u8) -> bool { g > 200 && r < 40 && b < 40 && a > 200 }
+fn is_yellow(r: u8, g: u8, b: u8, a: u8) -> bool { r > 200 && g > 200 && b < 40 && a > 200 }
+
+fn count_pixels<S: 'static>(rt: &mut Runtime<S>, key: &str, pred: impl Fn(u8, u8, u8, u8) -> bool) -> usize {
     let pix = rt.capture_subtree_pixels(key).expect("capture_subtree_pixels");
-    pix.with_rgba(|_, _, bytes| {
-        bytes.chunks_exact(4).filter(|px| pred(px[0], px[1], px[2], px[3])).count()
-    })
-    .expect("captured RGBA")
+    pix.with_rgba(|_, _, bytes| bytes.chunks_exact(4).filter(|px| pred(px[0], px[1], px[2], px[3])).count())
+        .expect("captured RGBA")
 }
 
 #[test]
 fn positioned_text_link_paint_mouse_and_touch_press() {
-    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
-    const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
-    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
-    const YELLOW: Color = Color { r: 1.0, g: 1.0, b: 0.0, a: 1.0 };
-    let is_red = |r: u8, g: u8, b: u8, a: u8| r > 200 && g < 40 && b < 40 && a > 200;
-    let is_blue = |r: u8, g: u8, b: u8, a: u8| b > 200 && r < 40 && g < 40 && a > 200;
-    let is_green = |r: u8, g: u8, b: u8, a: u8| g > 200 && r < 40 && b < 40 && a > 200;
-    let is_yellow = |r: u8, g: u8, b: u8, a: u8| r > 200 && g > 200 && b < 40 && a > 200;
-
     let mut s = String::new();
     let mut rects = Vec::new();
     push_line(&mut s, &mut rects, "Hello link world", [20.0, 20.0], [8.0, 14.0], "\n");
@@ -516,11 +510,11 @@ fn positioned_text_link_paint_mouse_and_touch_press() {
                         .w_full()
                         .h_full()
                         .selectable(d.selectable)
-                        .link(Link::new(6..10, "fn-0").pressed(LinkPaint::new().bg(RED)))
+                        .link(Link::new(6..10, "fn-0").pressed(LinkPaint::new().bg(LINK_RED)))
                         .link(
                             Link::new(17..26, "multi")
-                                .hover(LinkPaint::new().bg(BLUE).underline(GREEN))
-                                .focused(LinkPaint::new().ring(YELLOW, 2.0)),
+                                .hover(LinkPaint::new().bg(LINK_BLUE).underline(LINK_GREEN))
+                                .focused(LinkPaint::new().ring(LINK_YELLOW, 2.0)),
                         )
                         .on_link(|s: &mut Demo, id, _| s.clicked.push(id.to_owned())),
                 ),
@@ -663,38 +657,69 @@ fn positioned_text_link_paint_mouse_and_touch_press() {
 }
 
 #[test]
-fn regular_text_link_touch_pressed_without_hover_and_clears_on_leave_or_pan() {
-    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
-    const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
-    let is_red = |r: u8, g: u8, b: u8, a: u8| r > 200 && g < 40 && b < 40 && a > 200;
-    let is_blue = |r: u8, g: u8, b: u8, a: u8| b > 200 && r < 40 && g < 40 && a > 200;
+fn positioned_text_thin_line_box_underline_clamps_to_box_height_at_2x() {
+    let (mut s, mut rects) = (String::new(), Vec::new());
+    push_line(&mut s, &mut rects, "link", [10.0, 20.0], [8.0, 0.5], "");
+    let page = PositionedText::new(s, rects).view_box(100.0, 60.0);
+    let mut rt = Runtime::new(
+        page,
+        |p: &PositionedText, _| {
+            col().size(100.0, 60.0).child(
+                positioned_text(p)
+                    .key("pdf")
+                    .w_full()
+                    .h_full()
+                    .link(Link::new(0..4, "thin").hover(LinkPaint::new().underline(LINK_GREEN))),
+            )
+        },
+        (100.0, 60.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_move(20.0, 20.25);
+    rt.frame(1.0 / 60.0);
+    let ul = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[1] > 0.5).expect("underline rect");
+    assert_eq!(ul.rect, [20.0, 40.0, 64.0, 1.0], "1-device-px line box underline must clamp to pr[3]");
+    let pix = rt.capture_subtree_pixels("pdf").expect("capture");
+    let (above, on_row, below) = pix
+        .with_rgba(|w, _, bytes| {
+            let row_green = |y: usize| {
+                (0..w as usize)
+                    .filter(|&x| {
+                        let o = (y * w as usize + x) * 4;
+                        is_green(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3])
+                    })
+                    .count()
+            };
+            (row_green(39), row_green(40), row_green(41))
+        })
+        .expect("captured RGBA");
+    assert_eq!(above, 0, "underline must not extend above pr[1]");
+    assert_eq!(on_row, 64, "underline must cover the 1-device-px line box row");
+    assert_eq!(below, 0, "underline must not extend below pr[1] + pr[3]");
+}
 
+#[test]
+fn regular_text_link_touch_pressed_without_hover_and_clears_on_leave_or_pan() {
     #[derive(Default)]
-    struct State {
-        clicks: Vec<String>,
-        hovers: Vec<Option<String>>,
-    }
+    struct State { clicks: Vec<String>, hovers: Vec<Option<String>> }
 
     fn view(_: &State, _: &mut Cx<State>) -> El {
-        col()
-            .key("scroller")
-            .size(280.0, 120.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(
-                col().size(280.0, 400.0).padding(16.0).child(
-                    text("Tap link here to test")
-                        .key("doc")
-                        .w(240.0)
-                        .font(TextStyle::new(14.0, 400.0).lh(20.0))
-                        .link(
-                            Link::new(4..8, "doc-link")
-                                .hover(LinkPaint::new().bg(BLUE))
-                                .pressed(LinkPaint::new().bg(RED)),
-                        )
-                        .on_link(|s: &mut State, id, _| s.clicks.push(id.to_owned()))
-                        .on_link_hover(|s: &mut State, url, _, _| s.hovers.push(url.map(str::to_owned))),
-                ),
-            )
+        col().key("scroller").size(280.0, 120.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            col().size(280.0, 400.0).padding(16.0).child(
+                text("Tap link here to test")
+                    .key("doc")
+                    .w(240.0)
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .link(
+                        Link::new(4..8, "doc-link")
+                            .hover(LinkPaint::new().bg(LINK_BLUE))
+                            .pressed(LinkPaint::new().bg(LINK_RED)),
+                    )
+                    .on_link(|s: &mut State, id, _| s.clicks.push(id.to_owned()))
+                    .on_link_hover(|s: &mut State, url, _, _| s.hovers.push(url.map(str::to_owned))),
+            ),
+        )
     }
 
     let mut rt = Runtime::new(State::default(), view, (280.0, 120.0), Env::new(true, 1.0));
