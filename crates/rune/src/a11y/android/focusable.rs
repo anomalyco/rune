@@ -25,8 +25,8 @@ mod index;
 use accesskit::{ActionRequest, Node, NodeId, Role, TreeUpdate};
 
 use super::semantics::{
-    ActivePane, AndroidNodeSemantics, FOCUS_ACCESSIBILITY, FOCUS_INPUT, HOST_VIEW_ID, PaneEvent,
-    diff_pane_events, resolve_custom_action_request,
+    ActivePane, AndroidNodeSemantics, CustomActionIdMap, FOCUS_ACCESSIBILITY, FOCUS_INPUT,
+    HOST_VIEW_ID, PaneEvent, diff_pane_events, resolve_custom_action_request,
 };
 use crate::runtime::HashMap;
 
@@ -183,6 +183,7 @@ pub(crate) struct AndroidTreeIndex {
     entries: Vec<IndexedNode>,
     vvid_to_node: HashMap<i32, NodeId>,
     node_to_vvid: HashMap<u64, i32>,
+    custom_action_ids: CustomActionIdMap,
     accessibility_focus: Option<i32>,
     active_panes: Vec<(NodeId, ActivePane)>,
     pending_panes: Vec<(NodeId, ActivePane)>,
@@ -251,10 +252,27 @@ impl AndroidTreeIndex {
     }
 
     /// Direct per-node Android semantics lookup (flags, collection, item, pane title, actions).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn semantics_for_node(&mut self, id: NodeId) -> AndroidNodeSemantics {
         self.ensure_indexed();
         self.semantics_by_id.get(&id.0).cloned().unwrap_or_default()
+    }
+
+    /// Records the authoritative mapping between an Android virtual view ID and its exact
+    /// AccessKit [`NodeId`], replacing any stale pairing on either side.
+    pub(crate) fn bind_virtual_view(&mut self, virtual_view_id: i32, node_id: NodeId) {
+        if virtual_view_id < 0 {
+            return;
+        }
+        if let Some(prev_node) = self.vvid_to_node.insert(virtual_view_id, node_id)
+            && prev_node != node_id
+        {
+            self.node_to_vvid.remove(&prev_node.0);
+        }
+        if let Some(prev_vvid) = self.node_to_vvid.insert(node_id.0, virtual_view_id)
+            && prev_vvid != virtual_view_id
+        {
+            self.vvid_to_node.remove(&prev_vvid);
+        }
     }
 
     /// Resolves `FLAG_SCREEN_READER_FOCUSABLE | FLAG_HEADING` for an `AccessibilityNodeInfo`
@@ -285,8 +303,24 @@ impl AndroidTreeIndex {
             .unwrap_or_default()
     }
 
+    /// Resolves a TalkBack `performAction` custom action ID directly against an exact AccessKit
+    /// [`NodeId`] without heuristic query lookup.
+    pub(crate) fn resolve_custom_action_for_node(
+        &mut self,
+        node_id: NodeId,
+        android_action_id: i32,
+    ) -> Option<ActionRequest> {
+        self.ensure_indexed();
+        if !self.semantics_by_id.contains_key(&node_id.0) {
+            return None;
+        }
+        let node = self.nodes.get(&node_id.0)?;
+        resolve_custom_action_request(node_id, node, android_action_id, &self.custom_action_ids)
+    }
+
     /// Resolves a TalkBack `performAction(virtual_view_id, action)` custom action ID into an
-    /// AccessKit `Action::CustomAction` request for the mapped live node.
+    /// AccessKit `Action::CustomAction` request for the exact mapped live node.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_custom_action(
         &mut self,
         virtual_view_id: i32,
@@ -298,11 +332,7 @@ impl AndroidTreeIndex {
         } else {
             *self.vvid_to_node.get(&virtual_view_id)?
         };
-        if !self.semantics_by_id.contains_key(&node_id.0) {
-            return None;
-        }
-        let node = self.nodes.get(&node_id.0)?;
-        resolve_custom_action_request(node_id, node, android_action_id)
+        self.resolve_custom_action_for_node(node_id, android_action_id)
     }
 
     fn resolve_query_node(
@@ -328,10 +358,6 @@ impl AndroidTreeIndex {
             }
             if let Some(&cached) = self.vvid_to_node.get(&vvid)
                 && self.semantics_by_id.contains_key(&cached.0)
-                && self
-                    .nodes
-                    .get(&cached.0)
-                    .is_some_and(|n| android_class_name(n) == query.class_name)
             {
                 return Some(cached);
             }
@@ -340,12 +366,7 @@ impl AndroidTreeIndex {
         if let Some(vvid) = effective_vvid
             && vvid >= 0
         {
-            if let Some(prev_node) = self.vvid_to_node.insert(vvid, matched)
-                && prev_node != matched
-            {
-                self.node_to_vvid.remove(&prev_node.0);
-            }
-            self.node_to_vvid.insert(matched.0, vvid);
+            self.bind_virtual_view(vvid, matched);
         }
         Some(matched)
     }
@@ -362,7 +383,9 @@ impl AndroidTreeIndex {
 
     fn lookup_node_id(&self, query: &NodeQuery<'_>, vvid: Option<i32>) -> Option<NodeId> {
         // Pass 1: exact match including child count and actionable flags.
-        let mut exact_fallback: Option<NodeId> = None;
+        // Refuse ambiguous matches so identical sibling nodes can never bind a virtual view ID
+        // to the wrong row; callers with an exact AccessKit NodeId bind via `bind_virtual_view`.
+        let mut exact: Option<NodeId> = None;
         for entry in &self.entries {
             if entry.class_name != query.class_name
                 || entry.focusable != query.focusable
@@ -374,15 +397,16 @@ impl AndroidTreeIndex {
             {
                 continue;
             }
-            if !self.is_claimed_by_other(entry.id, vvid) {
-                return Some(entry.id);
+            if self.is_claimed_by_other(entry.id, vvid) {
+                continue;
             }
-            if exact_fallback.is_none() {
-                exact_fallback = Some(entry.id);
+            if exact.is_some() {
+                return None;
             }
+            exact = Some(entry.id);
         }
-        if exact_fallback.is_some() {
-            return exact_fallback;
+        if exact.is_some() {
+            return exact;
         }
 
         // Pass 2: fallback when common_filter clipped offscreen children inside a scroll

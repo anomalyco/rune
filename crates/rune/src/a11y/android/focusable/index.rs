@@ -140,7 +140,7 @@ impl AndroidTreeIndex {
 
         self.props_by_id.insert(id.0, props);
 
-        let custom_actions = custom_actions_for_node(&node);
+        let custom_actions = custom_actions_for_node(&node, &mut self.custom_action_ids);
         let pane_title = pane_title_for_node(&node, &self.nodes);
         if let Some(ref title) = pane_title {
             self.pending_panes.push((

@@ -20,7 +20,7 @@ mod throttle_tests;
 mod bridge {
     use std::time::Duration;
 
-    use accesskit::ActionHandler;
+    use accesskit::{ActionHandler, ActionRequest, NodeId};
     use accesskit_android::jni::JNIEnv;
     use accesskit_android::jni::objects::JObject;
     use accesskit_android::jni::sys::{jfloat, jint};
@@ -32,9 +32,10 @@ mod bridge {
     use crate::time::Instant;
 
     use super::focusable::{AndroidTreeIndex, NodeQuery};
-    use super::semantics::{FOCUS_INPUT, PaneEvent};
+    use super::semantics::{FOCUS_ACCESSIBILITY, FOCUS_INPUT, PaneEvent};
     use super::throttle::{self, Effect, Event, State};
 
+    const ACTION_FOCUS: jint = 1 << 0;
     const ACTION_ACCESSIBILITY_FOCUS: jint = 1 << 6;
     const ACTION_CLEAR_ACCESSIBILITY_FOCUS: jint = 1 << 7;
 
@@ -127,18 +128,49 @@ mod bridge {
             outcome
         }
 
+        /// Resolves the exact AccessKit [`NodeId`] mapped by `accesskit_android` for
+        /// `virtual_view_id` via a side-effect-free `ACTION_FOCUS` probe on `self.inner`.
+        fn resolve_exact_node_id(
+            &mut self,
+            env: &mut JNIEnv<'_>,
+            virtual_view_id: jint,
+        ) -> Option<NodeId> {
+            struct NodeIdProbe(Option<NodeId>);
+            impl ActionHandler for NodeIdProbe {
+                fn do_action(&mut self, request: ActionRequest) {
+                    self.0 = Some(request.target_node);
+                }
+            }
+            let null = JObject::null();
+            let probe_action = PlatformAction::from_java(env, ACTION_FOCUS, &null)?;
+            let mut probe = NodeIdProbe(None);
+            if let Some(events) =
+                self.inner.perform_action(&mut probe, virtual_view_id, &probe_action)
+            {
+                drop(events);
+            }
+            probe.0
+        }
+
         pub(crate) fn create_accessibility_node_info<'local>(
             &mut self,
             env: &mut JNIEnv<'local>,
             host: &JObject,
             virtual_view_id: jint,
         ) -> JObject<'local> {
-            self.inner.create_accessibility_node_info(
+            let info = self.inner.create_accessibility_node_info(
                 &mut self.activation,
                 env,
                 host,
                 virtual_view_id,
-            )
+            );
+            if !info.is_null()
+                && virtual_view_id >= 0
+                && let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id)
+            {
+                self.index.bind_virtual_view(virtual_view_id, node_id);
+            }
+            info
         }
 
         pub(crate) fn find_focus<'local>(
@@ -152,15 +184,31 @@ mod bridge {
             if focus_type == FOCUS_INPUT && self.index.focus_is_root() {
                 return JObject::null();
             }
-            self.inner.find_focus(&mut self.activation, env, host, focus_type)
+            let info = self.inner.find_focus(&mut self.activation, env, host, focus_type);
+            if !info.is_null()
+                && focus_type == FOCUS_ACCESSIBILITY
+                && let Some(vvid) = self.index.accessibility_focus()
+                && vvid >= 0
+                && let Some(node_id) = self.resolve_exact_node_id(env, vvid)
+            {
+                self.index.bind_virtual_view(vvid, node_id);
+            }
+            info
         }
 
         pub(crate) fn perform_custom_action(
             &mut self,
+            env: &mut JNIEnv<'_>,
             virtual_view_id: jint,
             action: jint,
         ) -> bool {
-            let Some(request) = self.index.resolve_custom_action(virtual_view_id, action) else {
+            let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id) else {
+                return false;
+            };
+            if virtual_view_id >= 0 {
+                self.index.bind_virtual_view(virtual_view_id, node_id);
+            }
+            let Some(request) = self.index.resolve_custom_action_for_node(node_id, action) else {
                 return false;
             };
             self.actions.do_action(request);
@@ -169,6 +217,7 @@ mod bridge {
 
         pub(crate) fn perform_action(
             &mut self,
+            env: &mut JNIEnv<'_>,
             virtual_view_id: jint,
             raw_action: jint,
             action: &PlatformAction,
@@ -176,6 +225,11 @@ mod bridge {
             let events = self.inner.perform_action(&mut self.actions, virtual_view_id, action)?;
             if raw_action == ACTION_ACCESSIBILITY_FOCUS {
                 self.index.set_accessibility_focus(Some(virtual_view_id));
+                if virtual_view_id >= 0
+                    && let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id)
+                {
+                    self.index.bind_virtual_view(virtual_view_id, node_id);
+                }
             } else if raw_action == ACTION_CLEAR_ACCESSIBILITY_FOCUS
                 && self.index.accessibility_focus() == Some(virtual_view_id)
             {
@@ -195,10 +249,26 @@ mod bridge {
 
         pub(crate) fn node_semantics_json(
             &mut self,
+            env: &mut JNIEnv<'_>,
             virtual_view_id: Option<jint>,
             focus_type: jint,
             query: &NodeQuery<'_>,
         ) -> Option<String> {
+            if focus_type != FOCUS_INPUT {
+                let effective_vvid = if focus_type == FOCUS_ACCESSIBILITY {
+                    self.index.accessibility_focus()
+                } else {
+                    virtual_view_id
+                };
+                if let Some(vvid) = effective_vvid
+                    && let Some(node_id) = self.resolve_exact_node_id(env, vvid)
+                {
+                    if vvid >= 0 {
+                        self.index.bind_virtual_view(vvid, node_id);
+                    }
+                    return self.index.semantics_for_node(node_id).to_json();
+                }
+            }
             self.index
                 .semantics_for_query(virtual_view_id, focus_type, query)
                 .to_json()

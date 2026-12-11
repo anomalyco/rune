@@ -229,11 +229,18 @@ unsafe extern "system" fn native_a11y_perform_action(
             if env.is_null() || this.is_null() {
                 return JNI_FALSE;
             }
+            // SAFETY: `env`, `this`, and `arguments` (nullable) are valid JNI handles on the UI thread.
+            let Ok(mut ak_env) =
+                (unsafe { accesskit_android::jni::JNIEnv::from_raw(env.cast()) })
+            else {
+                return JNI_FALSE;
+            };
             // Custom actions registered via `El::a11y_action` live in Rune's `0x3Fxxxxxx`
             // namespace and bypass `accesskit_android::Adapter::perform_action`.
             if crate::a11y::android::semantics::is_custom_action_id(action) {
                 let handled = super::host::with_host_mut(|host| {
-                    host.a11y.perform_custom_action(virtual_view_id, action)
+                    host.a11y
+                        .perform_custom_action(&mut ak_env, virtual_view_id, action)
                 })
                 .unwrap_or(false);
                 return if handled {
@@ -242,12 +249,6 @@ unsafe extern "system" fn native_a11y_perform_action(
                     JNI_FALSE
                 };
             }
-            // SAFETY: `env`, `this`, and `arguments` (nullable) are valid JNI handles on the UI thread.
-            let Ok(mut ak_env) =
-                (unsafe { accesskit_android::jni::JNIEnv::from_raw(env.cast()) })
-            else {
-                return JNI_FALSE;
-            };
             // SAFETY: `arguments` is a valid JNI `Bundle` reference (or null) for this call; `JObject::from_raw` does not take ownership.
             let args_obj =
                 unsafe { accesskit_android::jni::objects::JObject::from_raw(arguments.cast()) };
@@ -258,7 +259,7 @@ unsafe extern "system" fn native_a11y_perform_action(
             };
             let events = super::host::with_host_mut(|host| {
                 host.a11y
-                    .perform_action(virtual_view_id, action, &platform_action)
+                    .perform_action(&mut ak_env, virtual_view_id, action, &platform_action)
             })
             .flatten();
             let Some(events) = events else {
@@ -391,7 +392,7 @@ unsafe extern "system" fn native_a11y_node_semantics(
             let vvid = (virtual_view_id >= crate::a11y::android::semantics::HOST_VIEW_ID)
                 .then_some(virtual_view_id);
             let json = super::host::with_host_mut(|host| {
-                host.a11y.node_semantics_json(vvid, focus_type, &query)
+                host.a11y.node_semantics_json(&mut ak_env, vvid, focus_type, &query)
             })
             .flatten();
             let Some(json) = json else {

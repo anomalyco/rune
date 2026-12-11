@@ -32,6 +32,8 @@ use crate::runtime::HashMap;
 pub(crate) const CUSTOM_ACTION_ID_PREFIX: i32 = 0x3F00_0000;
 /// Low 24-bit payload mask within [`CUSTOM_ACTION_ID_PREFIX`].
 pub(crate) const CUSTOM_ACTION_ID_MASK: i32 = 0x00FF_FFFF;
+/// Maximum number of distinct Android custom action IDs in `0x3F00_0000..=0x3FFF_FFFF`.
+pub(crate) const CUSTOM_ACTION_ID_CAPACITY: u32 = (CUSTOM_ACTION_ID_MASK as u32) + 1;
 
 /// Android `AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE`.
 pub(crate) const SELECTION_MODE_NONE: i32 = 0;
@@ -186,18 +188,82 @@ pub(crate) const fn is_custom_action_id(action_id: i32) -> bool {
     (action_id & !CUSTOM_ACTION_ID_MASK) == CUSTOM_ACTION_ID_PREFIX
 }
 
-/// Deterministically maps an AccessKit `CustomAction::id` into Rune's non-colliding Android
-/// custom-action ID range (`0x3F00_0000..=0x3FFF_FFFF`).
-#[inline]
-pub(crate) const fn android_custom_action_id(accesskit_id: i32) -> i32 {
-    let bits = accesskit_id as u32;
-    let folded = bits ^ (bits >> 24);
-    CUSTOM_ACTION_ID_PREFIX | ((folded as i32) & CUSTOM_ACTION_ID_MASK)
+/// Persistent bidirectional allocator mapping Rune/AccessKit custom action IDs (`i32`) to stable,
+/// non-colliding Android `AccessibilityAction` IDs in `0x3F00_0000..=0x3FFF_FFFF`.
+///
+/// Unseen AccessKit IDs receive sequential IDs starting at `0x3F00_0000`. Previously seen IDs
+/// retain their assigned Android ID regardless of action ordering on a node or across updates.
+/// Once the namespace is exhausted, unseen IDs are cleanly refused (`None`) instead of wrapping
+/// or emitting duplicates.
+#[derive(Clone, Debug)]
+pub(crate) struct CustomActionIdMap {
+    accesskit_to_android: HashMap<i32, i32>,
+    android_to_accesskit: HashMap<i32, i32>,
+    next_offset: u32,
+    capacity: u32,
 }
 
-/// Derives Android TalkBack custom actions for `node`, deduplicating any 24-bit collisions
-/// deterministically within `0x3F00_0000..=0x3FFF_FFFF`.
-pub(crate) fn custom_actions_for_node(node: &Node) -> Vec<AndroidCustomAction> {
+impl Default for CustomActionIdMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CustomActionIdMap {
+    /// Creates an allocator spanning the full 24-bit Rune Android custom-action namespace.
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(CUSTOM_ACTION_ID_CAPACITY)
+    }
+
+    /// Creates an allocator capped at `capacity` slots (clamped to [`CUSTOM_ACTION_ID_CAPACITY`]).
+    pub(crate) fn with_capacity(capacity: u32) -> Self {
+        Self {
+            accesskit_to_android: HashMap::default(),
+            android_to_accesskit: HashMap::default(),
+            next_offset: 0,
+            capacity: capacity.min(CUSTOM_ACTION_ID_CAPACITY),
+        }
+    }
+
+    /// Returns the stable Android custom action ID for `accesskit_id`, allocating the next
+    /// sequential ID in `0x3F00_0000..=0x3FFF_FFFF` if unseen, or `None` if the namespace is full.
+    pub(crate) fn get_or_assign(&mut self, accesskit_id: i32) -> Option<i32> {
+        if let Some(&android_id) = self.accesskit_to_android.get(&accesskit_id) {
+            return Some(android_id);
+        }
+        if self.next_offset >= self.capacity {
+            return None;
+        }
+        let android_id = CUSTOM_ACTION_ID_PREFIX | (self.next_offset as i32);
+        self.next_offset += 1;
+        self.accesskit_to_android.insert(accesskit_id, android_id);
+        self.android_to_accesskit.insert(android_id, accesskit_id);
+        Some(android_id)
+    }
+
+    /// Looks up the AccessKit custom action ID previously assigned to `android_id`.
+    #[inline]
+    pub(crate) fn accesskit_id(&self, android_id: i32) -> Option<i32> {
+        if !is_custom_action_id(android_id) {
+            return None;
+        }
+        self.android_to_accesskit.get(&android_id).copied()
+    }
+
+    /// Looks up the Android custom action ID previously assigned to `accesskit_id`, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn android_id(&self, accesskit_id: i32) -> Option<i32> {
+        self.accesskit_to_android.get(&accesskit_id).copied()
+    }
+}
+
+/// Derives Android TalkBack custom actions for `node`, assigning each unseen AccessKit action ID
+/// a persistent, non-colliding Android ID in `0x3F00_0000..=0x3FFF_FFFF`.
+pub(crate) fn custom_actions_for_node(
+    node: &Node,
+    id_map: &mut CustomActionIdMap,
+) -> Vec<AndroidCustomAction> {
     if node.is_disabled() || !node.supports_action(Action::CustomAction) {
         return Vec::new();
     }
@@ -210,15 +276,11 @@ pub(crate) fn custom_actions_for_node(node: &Node) -> Vec<AndroidCustomAction> {
         if ca.description.trim().is_empty() {
             continue;
         }
-        let mut android_id = android_custom_action_id(ca.id);
-        let mut probes = 0usize;
-        while out.iter().any(|prev: &AndroidCustomAction| prev.android_id == android_id) {
-            probes += 1;
-            if probes > 4096 {
-                break;
-            }
-            let next_low = android_id.wrapping_add(1) & CUSTOM_ACTION_ID_MASK;
-            android_id = CUSTOM_ACTION_ID_PREFIX | next_low;
+        let Some(android_id) = id_map.get_or_assign(ca.id) else {
+            continue;
+        };
+        if out.iter().any(|prev: &AndroidCustomAction| prev.android_id == android_id) {
+            continue;
         }
         out.push(AndroidCustomAction {
             android_id,
@@ -230,23 +292,29 @@ pub(crate) fn custom_actions_for_node(node: &Node) -> Vec<AndroidCustomAction> {
 }
 
 /// Validates and routes an Android `performAction` custom action ID on `node` back to an
-/// AccessKit `Action::CustomAction` request.
+/// AccessKit `Action::CustomAction` request using the persistent `id_map`.
 pub(crate) fn resolve_custom_action_request(
     target_node: NodeId,
     node: &Node,
     android_action_id: i32,
+    id_map: &CustomActionIdMap,
 ) -> Option<ActionRequest> {
-    if !is_custom_action_id(android_action_id) {
+    if node.is_disabled() || !node.supports_action(Action::CustomAction) {
         return None;
     }
-    let matched = custom_actions_for_node(node)
-        .into_iter()
-        .find(|ca| ca.android_id == android_action_id)?;
+    let accesskit_id = id_map.accesskit_id(android_action_id)?;
+    let active = node
+        .custom_actions()
+        .iter()
+        .any(|ca| ca.id == accesskit_id && !ca.description.trim().is_empty());
+    if !active {
+        return None;
+    }
     Some(ActionRequest {
         action: Action::CustomAction,
         target_tree: TreeId::ROOT,
         target_node,
-        data: Some(ActionData::CustomAction(matched.accesskit_id)),
+        data: Some(ActionData::CustomAction(accesskit_id)),
     })
 }
 

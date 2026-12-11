@@ -14,8 +14,8 @@ use super::semantics::{
     AndroidCollectionInfo, AndroidCollectionItemInfo, COLLECTION_COUNT_UNKNOWN,
     CONTENT_CHANGE_TYPE_PANE_APPEARED, CONTENT_CHANGE_TYPE_PANE_DISAPPEARED,
     CONTENT_CHANGE_TYPE_PANE_TITLE, CUSTOM_ACTION_ID_MASK, CUSTOM_ACTION_ID_PREFIX,
-    FOCUS_ACCESSIBILITY, FOCUS_INPUT, FOCUS_NONE, HOST_VIEW_ID, SELECTION_MODE_MULTIPLE,
-    SELECTION_MODE_NONE, SELECTION_MODE_SINGLE, android_custom_action_id, custom_actions_for_node,
+    CustomActionIdMap, FOCUS_ACCESSIBILITY, FOCUS_INPUT, FOCUS_NONE, HOST_VIEW_ID,
+    SELECTION_MODE_MULTIPLE, SELECTION_MODE_NONE, SELECTION_MODE_SINGLE, custom_actions_for_node,
     is_custom_action_id, pane_title_for_node, resolve_custom_action_request,
 };
 
@@ -46,26 +46,17 @@ fn custom_action_ids_never_collide_with_android_standard_or_framework_actions() 
     // `AccessibilityAction(int, CharSequence)` check (`(id & 0xFF00_0000) == 0 && bitCount != 1`)
     // or collide with `android.R.id.accessibilityAction*` (`0x01xxxxxx`).
     let samples = [
-        0,
-        1,
-        3,
-        16,
-        64,
-        128,
-        4096,
-        8192,
-        131_072,
-        0x00FF_FFFF,
-        0x0102_0036, // ACTION_SHOW_ON_SCREEN
-        0x0102_003d, // ACTION_SET_PROGRESS
-        0x0102_005e, // ACTION_SCROLL_IN_DIRECTION
-        0x7F00_0001, // app R.id.*
-        -1,
-        i32::MIN,
-        i32::MAX,
+        0, 1, 3, 16, 64, 128, 4096, 8192, 131_072, 0x00FF_FFFF,
+        0x0102_0036, 0x0102_003d, 0x0102_005e, 0x7F00_0001, -1, i32::MIN, i32::MAX,
     ];
+    let mut id_map = CustomActionIdMap::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     for ak_id in samples {
-        let android_id = android_custom_action_id(ak_id);
+        let android_id = id_map.get_or_assign(ak_id).expect("custom action id assigned");
+        assert!(seen.insert(android_id), "distinct AccessKit IDs must get distinct Android IDs");
+        assert_eq!(id_map.get_or_assign(ak_id), Some(android_id), "mapping must be idempotent");
+        assert_eq!(id_map.android_id(ak_id), Some(android_id));
+        assert_eq!(id_map.accesskit_id(android_id), Some(ak_id));
         assert!(is_custom_action_id(android_id), "mapped id must be in custom namespace");
         assert!(android_id > 0, "mapped id {android_id:#x} must be positive");
         assert_eq!(
@@ -85,45 +76,101 @@ fn custom_action_ids_never_collide_with_android_standard_or_framework_actions() 
     // classified as Rune custom actions.
     for standard in [0, -1, 0x0102_0036, 0x0102_003d, 0x0102_0054, 0x0102_005e, 0x7F08_0001] {
         assert!(!is_custom_action_id(standard));
+        assert_eq!(id_map.accesskit_id(standard), None);
     }
 }
 
 #[test]
-fn custom_actions_deduplicate_24bit_collisions_and_guard_disabled_nodes() {
-    // Two distinct AccessKit IDs whose `(bits ^ (bits >> 24)) & 0x00FF_FFFF` fold identically:
-    // 0x0000_0042 -> 0x42; 0x0100_0043 -> (0x43 ^ 0x01) = 0x42.
+fn custom_actions_preserve_stable_ids_across_reordering_and_refuse_when_full() {
+    // IDs that would collide under 24-bit folding must still get distinct, order-independent IDs.
+    let mut id_map = CustomActionIdMap::new();
     let mut n = Node::new(Role::ListItem);
     n.add_action(Action::CustomAction);
     n.set_custom_actions(vec![
         CustomAction { id: 0x0000_0042, description: "Pin".to_owned() },
         CustomAction { id: 0x0100_0043, description: "Archive".to_owned() },
+        CustomAction { id: 0x0200_0040, description: "Mute".to_owned() },
         CustomAction { id: 0x0000_0099, description: "   ".to_owned() },
     ]);
 
-    let actions = custom_actions_for_node(&n);
-    assert_eq!(actions.len(), 2, "blank description is skipped");
-    assert_ne!(actions[0].android_id, actions[1].android_id);
-    assert_eq!(actions[0].label, "Pin");
-    assert_eq!(actions[1].label, "Archive");
+    let first = custom_actions_for_node(&n, &mut id_map);
+    assert_eq!(first.len(), 3, "blank description is skipped");
+    let (pin_id, archive_id, mute_id) = (first[0].android_id, first[1].android_id, first[2].android_id);
+    assert_ne!(pin_id, archive_id);
+    assert_ne!(pin_id, mute_id);
+    assert_ne!(archive_id, mute_id);
 
-    let req0 = resolve_custom_action_request(NodeId(42), &n, actions[0].android_id)
-        .expect("first action routes");
-    assert_eq!(req0.action, Action::CustomAction);
-    assert_eq!(req0.target_tree, TreeId::ROOT);
-    assert_eq!(req0.target_node, NodeId(42));
-    assert_eq!(req0.data, Some(ActionData::CustomAction(0x0000_0042)));
+    // Reorder actions completely: every action must preserve its previously advertised Android ID.
+    n.set_custom_actions(vec![
+        CustomAction { id: 0x0200_0040, description: "Mute".to_owned() },
+        CustomAction { id: 0x0100_0043, description: "Archive".to_owned() },
+        CustomAction { id: 0x0000_0042, description: "Pin".to_owned() },
+    ]);
+    let reordered = custom_actions_for_node(&n, &mut id_map);
+    assert_eq!(reordered.len(), 3);
+    assert_eq!((reordered[0].label.as_str(), reordered[0].android_id), ("Mute", mute_id));
+    assert_eq!((reordered[1].label.as_str(), reordered[1].android_id), ("Archive", archive_id));
+    assert_eq!((reordered[2].label.as_str(), reordered[2].android_id), ("Pin", pin_id));
 
-    let req1 = resolve_custom_action_request(NodeId(42), &n, actions[1].android_id)
-        .expect("second collided action routes distinctly");
-    assert_eq!(req1.data, Some(ActionData::CustomAction(0x0100_0043)));
-
-    // Standard Android ACTION_CLICK never routes as custom action.
-    assert!(resolve_custom_action_request(NodeId(42), &n, 16).is_none());
+    let req_pin = resolve_custom_action_request(NodeId(42), &n, pin_id, &id_map).expect("pin routes");
+    assert_eq!(req_pin.action, Action::CustomAction);
+    assert_eq!(req_pin.target_tree, TreeId::ROOT);
+    assert_eq!(req_pin.target_node, NodeId(42));
+    assert_eq!(req_pin.data, Some(ActionData::CustomAction(0x0000_0042)));
+    assert_eq!(
+        resolve_custom_action_request(NodeId(42), &n, archive_id, &id_map).and_then(|r| r.data),
+        Some(ActionData::CustomAction(0x0100_0043)),
+    );
+    assert_eq!(
+        resolve_custom_action_request(NodeId(42), &n, mute_id, &id_map).and_then(|r| r.data),
+        Some(ActionData::CustomAction(0x0200_0040)),
+    );
+    assert!(resolve_custom_action_request(NodeId(42), &n, 16, &id_map).is_none());
 
     // Disabled node exposes no custom actions and refuses dispatch.
     n.set_disabled();
-    assert!(custom_actions_for_node(&n).is_empty());
-    assert!(resolve_custom_action_request(NodeId(42), &n, actions[0].android_id).is_none());
+    assert!(custom_actions_for_node(&n, &mut id_map).is_empty());
+    assert!(resolve_custom_action_request(NodeId(42), &n, pin_id, &id_map).is_none());
+
+    // AndroidTreeIndex preserves custom action IDs across tree updates that reorder actions.
+    let mut r = Node::new(Role::Window);
+    r.set_children(vec![NodeId(10)]);
+    let mut item = Node::new(Role::ListItem);
+    item.add_action(Action::CustomAction);
+    item.set_custom_actions(vec![
+        CustomAction { id: 0x0000_0042, description: "Pin".to_owned() },
+        CustomAction { id: 0x0100_0043, description: "Archive".to_owned() },
+    ]);
+    let mut idx = AndroidTreeIndex::default();
+    idx.apply_update(&tree(NodeId(1), NodeId(1), vec![(NodeId(1), r.clone()), (NodeId(10), item.clone())]));
+    let before = idx.semantics_for_node(NodeId(10)).custom_actions;
+    item.set_custom_actions(vec![
+        CustomAction { id: 0x0100_0043, description: "Archive".to_owned() },
+        CustomAction { id: 0x0000_0042, description: "Pin".to_owned() },
+    ]);
+    idx.apply_update(&tree(NodeId(1), NodeId(1), vec![(NodeId(1), r), (NodeId(10), item)]));
+    let after = idx.semantics_for_node(NodeId(10)).custom_actions;
+    assert_eq!(after[0].android_id, before[1].android_id);
+    assert_eq!(after[1].android_id, before[0].android_id);
+    assert_eq!(
+        idx.resolve_custom_action_for_node(NodeId(10), before[0].android_id).and_then(|req| req.data),
+        Some(ActionData::CustomAction(0x0000_0042)),
+    );
+
+    // Exhaustion: once capacity is full, unseen IDs are cleanly skipped without duplicates.
+    let mut capped = CustomActionIdMap::with_capacity(2);
+    let mut capped_node = Node::new(Role::ListItem);
+    capped_node.add_action(Action::CustomAction);
+    capped_node.set_custom_actions(vec![
+        CustomAction { id: 10, description: "One".to_owned() },
+        CustomAction { id: 20, description: "Two".to_owned() },
+        CustomAction { id: 30, description: "Three".to_owned() },
+    ]);
+    let bounded = custom_actions_for_node(&capped_node, &mut capped);
+    assert_eq!(bounded.len(), 2, "unseen action beyond capacity is cleanly skipped");
+    assert_ne!(bounded[0].android_id, bounded[1].android_id);
+    assert_eq!(capped.get_or_assign(10), Some(bounded[0].android_id));
+    assert_eq!(capped.get_or_assign(30), None);
 }
 
 #[test]
@@ -666,6 +713,71 @@ fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
     assert_eq!(ev3[0].title, "Settings");
     assert_eq!(ev3[1].change_type, CONTENT_CHANGE_TYPE_PANE_DISAPPEARED);
     assert_eq!(ev3[1].title, "Share link");
+}
+
+#[test]
+fn identical_sibling_list_rows_dispatch_custom_action_to_exact_targeted_row() {
+    #[derive(Default)]
+    struct State { log: Vec<&'static str> }
+
+    fn make_row(key: &'static str, tag: &'static str) -> El {
+        row().key(key).role("listitem").label("Message").focusable(true).w(360.0).h(48.0)
+            .a11y_action("delete", "Delete", move |s: &mut State, _| s.log.push(tag))
+            .child(text("Message"))
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().w(360.0).h(200.0).child(
+            col().key("rows").role("list")
+                .child(make_row("row-1", "row-1:delete"))
+                .child(make_row("row-2", "row-2:delete")),
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (360.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let update = link.service(&mut rt, "Inbox").expect("initial a11y tree");
+    let (row1_id, row2_id) = (id_by_key(&update, "row-1"), id_by_key(&update, "row-2"));
+    assert_ne!(row1_id, row2_id);
+
+    let mut index = AndroidTreeIndex::default();
+    index.apply_update(&update);
+    // Bind row 2 first by exact NodeId, then invoke row 2's custom action: must fire row 2 only.
+    index.bind_virtual_view(102, row2_id);
+    index.bind_virtual_view(101, row1_id);
+    let row2_sem = index.semantics_for_node(row2_id);
+    assert_eq!(row2_sem.collection_item.map(|i| i.row_index), Some(1));
+    let delete_android_id = row2_sem.custom_actions[0].android_id;
+
+    let req2 = index.resolve_custom_action(102, delete_android_id).expect("row 2 resolves");
+    assert_eq!(req2.target_node, row2_id, "must target row 2, never row 1");
+    link.queue_action(req2);
+    assert!(link.receive_core(rt.core_mut(), "Inbox"));
+    rt.frame(0.016);
+    assert_eq!(rt.state.log, vec!["row-2:delete"]);
+
+    // Identical sibling rows sharing even identical bounds refuse ambiguous query-only binding.
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(10), NodeId(20)]);
+    let mut dup1 = Node::new(Role::ListItem);
+    dup1.set_label("Same");
+    dup1.set_bounds(Rect::new(0.0, 0.0, 360.0, 48.0));
+    dup1.add_action(Action::CustomAction);
+    dup1.set_custom_actions(vec![CustomAction { id: 5, description: "Delete".to_owned() }]);
+    let mut dup_index = AndroidTreeIndex::default();
+    dup_index.apply_update(&tree(
+        NodeId(1), NodeId(1), vec![(NodeId(1), root), (NodeId(10), dup1.clone()), (NodeId(20), dup1)],
+    ));
+    let dup_query = NodeQuery {
+        class_name: "android.view.View", bounds_px: Some([0, 0, 360, 48]),
+        content_description: Some("Same"), text: None, child_count: 0, focusable: false, clickable: false,
+    };
+    let dup_action_id = dup_index.semantics_for_node(NodeId(20)).custom_actions[0].android_id;
+    assert!(dup_index.semantics_for_query(Some(50), FOCUS_NONE, &dup_query).is_empty());
+    assert!(dup_index.resolve_custom_action(50, dup_action_id).is_none());
+    dup_index.bind_virtual_view(50, NodeId(20));
+    assert_eq!(dup_index.resolve_custom_action(50, dup_action_id).map(|r| r.target_node), Some(NodeId(20)));
 }
 
 #[test]
