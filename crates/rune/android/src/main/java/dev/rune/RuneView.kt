@@ -58,6 +58,7 @@ open class RuneView @JvmOverloads constructor(
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var detached = false
+    private var parkedHostToken: Long = retainedHostToken
     private var frameScheduled = false
     private var surfaceTranslucent = false
     private var votedRefreshHz: Float = 0f
@@ -183,12 +184,12 @@ open class RuneView @JvmOverloads constructor(
         setOnApplyWindowInsetsListener { _, insets ->
             dispatchInsets(insets)
         }
-        if (retainedHostToken != 0L) {
-            cancelParkedHostWatchdog(retainedHostToken)
-        }
         syncLocales()
-        if (retainedHostToken == 0L || !nativeReattach(retainedHostToken)) {
-            cancelParkedHostWatchdog()
+        if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
+            cancelParkedHostWatchdog(retainedHostToken)
+        } else {
+            clearParkedHostWatchdog()
+            parkedHostToken = 0L
             nativeInit()
         }
         syncLocales()
@@ -1447,6 +1448,7 @@ open class RuneView @JvmOverloads constructor(
         if (detached) return 0L
         teardownViewCallbacks()
         val token = nativeDetachForConfigChange()
+        parkedHostToken = token
         if (token != 0L) {
             scheduleParkedHostWatchdog(token)
         }
@@ -1456,7 +1458,9 @@ open class RuneView @JvmOverloads constructor(
     fun onDestroy() {
         if (detached) return
         teardownViewCallbacks()
-        cancelParkedHostWatchdog()
+        val token = parkedHostToken
+        parkedHostToken = 0L
+        cancelParkedHostWatchdog(token)
         nativeDestroy()
     }
 
@@ -1589,9 +1593,15 @@ open class RuneView @JvmOverloads constructor(
         private var parkedWatchdogToken: Long = 0L
         private var parkedWatchdogRunnable: Runnable? = null
 
+        private fun clearParkedHostWatchdog() {
+            parkedWatchdogRunnable?.let { parkedWatchdogHandler.removeCallbacks(it) }
+            parkedWatchdogRunnable = null
+            parkedWatchdogToken = 0L
+        }
+
         private fun scheduleParkedHostWatchdog(token: Long) {
-            cancelParkedHostWatchdog()
             if (token == 0L) return
+            clearParkedHostWatchdog()
             val runnable = Runnable {
                 if (parkedWatchdogToken == token) {
                     parkedWatchdogToken = 0L
@@ -1604,11 +1614,9 @@ open class RuneView @JvmOverloads constructor(
             parkedWatchdogHandler.postDelayed(runnable, PARKED_HOST_TIMEOUT_MS)
         }
 
-        private fun cancelParkedHostWatchdog(token: Long = 0L) {
-            if (token != 0L && parkedWatchdogToken != token) return
-            parkedWatchdogRunnable?.let { parkedWatchdogHandler.removeCallbacks(it) }
-            parkedWatchdogRunnable = null
-            parkedWatchdogToken = 0L
+        private fun cancelParkedHostWatchdog(token: Long) {
+            if (token == 0L || parkedWatchdogToken != token) return
+            clearParkedHostWatchdog()
         }
 
         /**

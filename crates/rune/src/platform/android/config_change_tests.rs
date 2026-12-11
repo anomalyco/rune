@@ -751,6 +751,22 @@ fn kotlin_host_retains_runtime_on_config_change_and_destroys_on_real_exit() {
             && view_src.contains("mainHandler.removeCallbacksAndMessages(null)"),
         "RuneView teardown must release surface, inset, IME runnable, and handler references",
     );
+    let view_destroy_start = view_src.find("fun onDestroy()").expect("RuneView.onDestroy");
+    let view_destroy_end = view_src[view_destroy_start..]
+        .find("private external fun nativeInit()")
+        .expect("RuneView.onDestroy end");
+    let view_destroy_slice = &view_src[view_destroy_start..view_destroy_start + view_destroy_end];
+    assert!(
+        !view_src.contains("cancelParkedHostWatchdog()")
+            && view_src.contains("private fun cancelParkedHostWatchdog(token: Long)")
+            && view_src.contains("if (token == 0L || parkedWatchdogToken != token) return")
+            && view_src.contains("if (retainedHostToken != 0L && nativeReattach(retainedHostToken))")
+            && view_src.contains("cancelParkedHostWatchdog(retainedHostToken)")
+            && view_destroy_slice.contains("parkedHostToken")
+            && view_destroy_slice.contains("cancelParkedHostWatchdog(token)")
+            && !view_destroy_slice.contains("clearParkedHostWatchdog()"),
+        "RuneView must cancel the parked-host watchdog only for a matching non-zero token",
+    );
     assert!(
         presence_src.contains("fun detachForConfigChange()")
             && presence_src.contains("fun takePendingCredentialId(): Long?")
