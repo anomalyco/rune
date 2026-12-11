@@ -496,3 +496,180 @@ fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_acti
     assert!(!rt.state.combo.is_open());
     assert_eq!(rt.state.chosen, vec!["opt-1", "opt-23"]);
 }
+
+#[test]
+fn multi_select_chips_wrap_preserve_filter_and_remove_by_button_and_backspace() {
+    struct MultiKitApp {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+        selected_labels: Option<Vec<String>>,
+        external_filter: bool,
+        use_on_remove: bool,
+        removed: Vec<String>,
+    }
+
+    fn toggle(list: &mut Vec<String>, id: &str) {
+        if let Some(pos) = list.iter().position(|x| x == id) {
+            list.remove(pos);
+        } else {
+            list.push(id.to_owned());
+        }
+    }
+
+    fn view(s: &MultiKitApp, _: &mut Cx<MultiKitApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &s.options, |s: &mut MultiKitApp| &mut s.combo)
+            .label("Tags")
+            .placeholder("Choose tags")
+            .width(180.0)
+            .multiple(true)
+            .selected(&s.selected)
+            .external_filter(s.external_filter)
+            .on_choose(|s: &mut MultiKitApp, id, _| toggle(&mut s.selected, id));
+        if let Some(labels) = &s.selected_labels {
+            cb = cb.selected_labels(labels);
+        }
+        if s.use_on_remove {
+            cb = cb.on_remove(|s: &mut MultiKitApp, id, _| {
+                s.selected.retain(|x| x != id);
+                s.removed.push(id.to_owned());
+            });
+        }
+        let trigger = cb.build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(trigger), layer)
+    }
+
+    let options = vec![
+        ComboboxOption::new("alpha", "Alpha Kit"),
+        ComboboxOption::new("gamma", "Gamma Kit"),
+        ComboboxOption::new("delta", "Delta Kit"),
+        ComboboxOption::new("sigma", "Sigma Kit"),
+        ComboboxOption::new("off", "Omega Kit").disabled(true),
+    ];
+
+    let mut rt = Runtime::new(
+        MultiKitApp {
+            combo: ComboboxState::default(),
+            options,
+            selected: Vec::new(),
+            selected_labels: None,
+            external_filter: false,
+            use_on_remove: false,
+            removed: Vec::new(),
+        },
+        view,
+        (480.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let empty_h = find_el(&rt, "tags-value-trigger").rect[3];
+    assert!((empty_h - 28.0).abs() < 0.5, "empty multi-select trigger keeps 28pt height: {empty_h}");
+
+    // Open popover by clicking trigger.
+    let (tx, ty) = rt.find("tags-value-trigger").expect("trigger");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.state.combo.is_open());
+
+    // Listbox is multiselectable; active option starts unselected.
+    let has_state = |n: &serde_json::Value, st: &str| {
+        n["states"].as_array().is_some_and(|arr| arr.iter().any(|v| v == st))
+    };
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "viewport").expect("listbox"), "multiselectable"));
+    assert!(has_state(find_a11y(&tree, "tags-option-alpha").expect("alpha"), "unselected"));
+
+    // Type filter "kit", choose 4 items via Enter and click without closing popover.
+    send_key(&mut rt, Key::Text("kit".into()));
+    send_key(&mut rt, Key::Enter);
+    assert!(rt.state.combo.is_open());
+    assert_eq!(rt.state.combo.search().text, "kit");
+    assert_eq!(rt.state.selected, vec!["alpha"]);
+
+    send_key(&mut rt, Key::Down);
+    send_key(&mut rt, Key::Enter);
+    assert!(rt.state.combo.is_open());
+    assert_eq!(rt.state.combo.search().text, "kit");
+    assert_eq!(rt.state.combo.active(), Some("gamma"));
+    assert_eq!(rt.state.selected, vec!["alpha", "gamma"]);
+
+    let (dx, dy) = rt.find("tags-option-delta").expect("delta option");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.0);
+    let (sx, sy) = rt.find("tags-option-sigma").expect("sigma option");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    assert!(rt.state.combo.is_open(), "pointer toggle must keep popover open");
+    assert_eq!(rt.state.combo.search().text, "kit");
+    assert_eq!(rt.state.selected, vec!["alpha", "gamma", "delta", "sigma"]);
+
+    // 4 wide chips inside a 180pt field wrap onto multiple lines and grow trigger height.
+    let wrapped_h = find_el(&rt, "tags-value-trigger").rect[3];
+    assert!(
+        wrapped_h > empty_h + 16.0,
+        "wrapping chips must expand trigger height: {empty_h} -> {wrapped_h}"
+    );
+    let chip_a = find_el(&rt, &crate::headless::combobox_chip_key("tags", "alpha")).rect;
+    let chip_s = find_el(&rt, &crate::headless::combobox_chip_key("tags", "sigma")).rect;
+    assert!(chip_s[1] > chip_a[1] + 10.0, "later chip wraps onto a lower row: {chip_a:?} vs {chip_s:?}");
+
+    // ARIA selected state matches chosen set independently of active highlight.
+    let tree = rt.accessibility_json();
+    for id in ["alpha", "gamma", "delta", "sigma"] {
+        let opt = find_a11y(&tree, &format!("tags-option-{id}")).expect(id);
+        assert!(has_state(opt, "selected"), "{id} must report selected: {opt}");
+    }
+
+    // Backspace deletes search chars first without removing chips.
+    for expected in ["ki", "k", ""] {
+        send_key(&mut rt, Key::Backspace);
+        assert_eq!(rt.state.combo.search().text, expected);
+        assert_eq!(rt.state.selected, vec!["alpha", "gamma", "delta", "sigma"]);
+    }
+
+    // Key-repeat Backspace on empty search is ignored; discrete Backspace removes last chip.
+    rt.repeat_key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.selected, vec!["alpha", "gamma", "delta", "sigma"]);
+    send_key(&mut rt, Key::Backspace);
+    assert!(rt.state.combo.is_open());
+    assert_eq!(rt.state.selected, vec!["alpha", "gamma", "delta"]);
+
+    // Enable explicit on_remove, close popover, and remove "gamma" via its chip button.
+    rt.update(|s, _| s.use_on_remove = true);
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Escape);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(!rt.state.combo.is_open());
+
+    let (rx, ry) = rt
+        .find(&crate::headless::combobox_chip_remove_key("tags", "gamma"))
+        .expect("gamma remove button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.0);
+    assert!(!rt.state.combo.is_open(), "chip remove must not reopen popover");
+    assert_eq!(rt.state.selected, vec!["alpha", "delta"]);
+    assert_eq!(rt.state.removed, vec!["gamma"]);
+
+    // external_filter + selected_labels keeps chip labels when selected options are filtered out.
+    rt.update(|s, _| {
+        s.external_filter = true;
+        s.options.clear();
+        s.selected_labels = Some(vec!["Custom Alpha".into(), "Custom Delta".into()]);
+    });
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "tags-value-trigger").unwrap()["value"], "Custom Alpha, Custom Delta");
+    assert_eq!(
+        find_a11y(&tree, &crate::headless::combobox_chip_remove_key("tags", "alpha")).unwrap()["name"],
+        "Remove Custom Alpha"
+    );
+}

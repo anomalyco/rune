@@ -172,6 +172,19 @@ impl ListboxItem {
         })
     }
 
+    /// Like [`Self::build_virtual_option`], also emitting explicit `aria-selected` (`checked`)
+    /// from [`Self::selected`] so multi-select option rows expose checked/selected state
+    /// independently of the active keyboard highlight.
+    pub fn build_virtual_option_selected(self, index: usize, count: usize, active: bool) -> El {
+        self.build_with_wire(ItemWire {
+            default_role: "option",
+            position: Some((index, count)),
+            active,
+            emit_aria_selected: true,
+            ..ItemWire::default()
+        })
+    }
+
     /// Wires a single focusable `menuitem` (or checkable/radio override) keyed `key`.
     pub fn build_menu_item(self, key: String, active: bool) -> El {
         self.build_with_wire(ItemWire {

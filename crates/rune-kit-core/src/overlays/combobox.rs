@@ -14,11 +14,14 @@ pub use rune_headless::{
     ComboboxEffect, ComboboxEvent, ComboboxOption, ComboboxPhase, ComboboxState,
 };
 use rune_headless::{
-    ComboboxFilter, ComboboxKeyOutcome, combobox_option_key, combobox_search_label,
-    handle_combobox_search_key, on_combobox_search_change, resolve_combobox_trigger_label,
-    toggle_combobox,
+    ComboboxFilter, ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome, combobox_option_key,
+    combobox_search_label, handle_combobox_search_key_with, on_combobox_search_change,
+    resolve_combobox_trigger_label, toggle_combobox,
 };
 
+mod chips;
+
+use self::chips::{MultiTriggerSpec, build_multi_trigger};
 use super::overlay::{anchor_trigger, trigger_key};
 use super::popover::{MenuWidth, PopupSurface};
 use super::popup_list::{PopupHandlers, PopupListCore, PopupRows};
@@ -122,6 +125,7 @@ type SearchChange<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 
 trait ComboboxBind {
     fn bind_trigger(&self, trigger: El, current: Option<String>, key: String) -> El;
+    fn bind_chip_remove(&self, button: El, id: String) -> El;
     fn bind_popover(&self, popover: Popover) -> Popover;
     fn bind_field(
         &self,
@@ -130,15 +134,31 @@ trait ComboboxBind {
         filter: ComboboxFilter,
         key: String,
         page: usize,
+        close_on_choose: bool,
+        backspace_remove: Option<String>,
     ) -> TextInput;
-    fn build_list(&self, list: PopupListCore, k: &Kit) -> El;
+    fn build_list(&self, list: PopupListCore, k: &Kit, close_on_choose: bool) -> El;
+}
+
+enum ComboSelection {
+    Single(Option<String>),
+    Multiple(Rc<[String]>),
+}
+
+impl ComboSelection {
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::Single(current) => current.as_deref() == Some(id),
+            Self::Multiple(selected) => selected.iter().any(|s| s == id),
+        }
+    }
 }
 
 /// The options a query lists, each made a row only when it mounts.
 struct ComboRows {
     options: Rc<[ComboboxOption]>,
     choices: Rc<[usize]>,
-    current: Option<String>,
+    selection: ComboSelection,
     check: &'static Icon,
     check_size: f32,
     ink: Color,
@@ -154,8 +174,10 @@ impl PopupRows for ComboRows {
     fn disabled(&self, i: usize) -> bool { self.options[self.choices[i]].disabled }
     fn item(&self, i: usize) -> Cow<'_, PopupItem> {
         let option = &self.options[self.choices[i]];
-        let chosen = self.current.as_deref() == Some(option.id.as_str());
-        let mut item = PopupItem::new(&option.id, &option.label).disabled(option.disabled);
+        let chosen = self.selection.contains(&option.id);
+        let mut item = PopupItem::new(&option.id, &option.label)
+            .disabled(option.disabled)
+            .selected(chosen);
         if let Some(leading) = self.leading.as_ref().and_then(|f| f(option)) {
             item = item.leading(leading);
         }
@@ -184,6 +206,7 @@ impl PopupRows for ComboRows {
 struct ComboboxHandlers<S> {
     access: Access<S>,
     choose: Option<Choose<S>>,
+    remove: Option<Choose<S>>,
     search_change: Option<SearchChange<S>>,
 }
 
@@ -199,6 +222,14 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         })
     }
 
+    fn bind_chip_remove(&self, button: El, id: String) -> El {
+        if let Some(cb) = self.remove.clone().or_else(|| self.choose.clone()) {
+            button.on_press(move |s: &mut S, tx: &mut Tx| cb(s, &id, tx))
+        } else {
+            button.on_press(|_: &mut S| {})
+        }
+    }
+
     fn bind_popover(&self, popover: Popover) -> Popover {
         let access = self.access.clone();
         popover.on_close(move |s: &mut S| access(s).close())
@@ -211,11 +242,14 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         filter: ComboboxFilter,
         key: String,
         page: usize,
+        close_on_choose: bool,
+        backspace_remove: Option<String>,
     ) -> TextInput {
         let (edit_access, change_access, key_access) =
             (self.access.clone(), self.access.clone(), self.access.clone());
         let (change_options, change_filter, change_key) =
             (options.clone(), filter.clone(), key.clone());
+        let remove = self.remove.clone().or_else(|| self.choose.clone());
         let (choose, search_change) = (self.choose.clone(), self.search_change.clone());
         field
             .on_edit(move |s: &mut S| edit_access(s).search_mut())
@@ -230,12 +264,31 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
                 }
             })
             .on_key(move |s: &mut S, ev, tx| {
-                match handle_combobox_search_key(key_access(s), &options, &filter, &key, page, ev, tx) {
-                    ComboboxKeyOutcome::Ignored => false,
-                    ComboboxKeyOutcome::Handled => true,
-                    ComboboxKeyOutcome::Choose(selected) => {
+                let cfg = ComboboxSearchKeyConfig {
+                    close_on_choose,
+                    backspace_remove: backspace_remove.as_deref(),
+                };
+                match handle_combobox_search_key_with(
+                    key_access(s),
+                    &options,
+                    &filter,
+                    &key,
+                    page,
+                    ev,
+                    tx,
+                    cfg,
+                ) {
+                    ComboboxSearchKeyOutcome::Ignored => false,
+                    ComboboxSearchKeyOutcome::Handled => true,
+                    ComboboxSearchKeyOutcome::Choose(selected) => {
                         if let Some(choose) = &choose {
                             choose(s, &selected, tx);
+                        }
+                        true
+                    }
+                    ComboboxSearchKeyOutcome::RemoveLast(id) => {
+                        if let Some(remove) = &remove {
+                            remove(s, &id, tx);
                         }
                         true
                     }
@@ -243,11 +296,13 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
             })
     }
 
-    fn build_list(&self, list: PopupListCore, k: &Kit) -> El {
+    fn build_list(&self, list: PopupListCore, k: &Kit, close_on_choose: bool) -> El {
         let (choose_access, choose) = (self.access.clone(), self.choose.clone());
         let mut handlers = PopupHandlers::<S>::default();
         handlers.on_choose = Some(Rc::new(move |s: &mut S, id: &str, tx: &mut Tx| {
-            choose_access(s).close();
+            if close_on_choose {
+                choose_access(s).close();
+            }
             if let Some(choose) = &choose {
                 choose(s, id, tx);
             }
@@ -263,6 +318,10 @@ struct ComboboxCore {
     filter: ComboboxFilter,
     current: Option<String>,
     current_label: Option<String>,
+    multiple: bool,
+    close_on_choose: Option<bool>,
+    selected: Vec<String>,
+    selected_labels: Option<Vec<String>>,
     placeholder: String,
     search_placeholder: Option<String>,
     search_label: Option<String>,
@@ -289,18 +348,54 @@ impl ComboboxCore {
     fn new(key: String, state: &ComboboxState, options: &[ComboboxOption]) -> Self {
         Self {
             key, state: state.clone(), options: Rc::from(options), filter: ComboboxFilter::BuiltIn,
-            current: None, current_label: None, placeholder: String::new(), search_placeholder: None,
-            search_label: None, empty: "No results".into(), width: 280.0, fill: false,
-            menu_width: MenuWidth::default(), max_height: 192.0, placement: Placement::BottomStart,
-            trigger: None, footer: None, show_check: true, leading: None, trailing: None,
-            render_option: None, disabled: false, animate_filtering: false, label: None,
-            surface: PopupSurface::default(), modal_wheel_outside: false,
+            current: None, current_label: None, multiple: false, close_on_choose: None,
+            selected: Vec::new(), selected_labels: None, placeholder: String::new(),
+            search_placeholder: None, search_label: None, empty: "No results".into(), width: 280.0,
+            fill: false, menu_width: MenuWidth::default(), max_height: 192.0,
+            placement: Placement::BottomStart, trigger: None, footer: None, show_check: true,
+            leading: None, trailing: None, render_option: None, disabled: false,
+            animate_filtering: false, label: None, surface: PopupSurface::default(),
+            modal_wheel_outside: false,
         }
+    }
+
+    fn should_close_on_choose(&self) -> bool {
+        self.close_on_choose.unwrap_or(!self.multiple)
+    }
+
+    fn set_selected(&mut self, ids: Vec<String>) {
+        self.selected.clear();
+        for id in ids {
+            if !self.selected.contains(&id) {
+                self.selected.push(id);
+            }
+        }
+    }
+
+    fn multi_trigger(&self, k: &Kit, bind: &dyn ComboboxBind) -> El {
+        build_multi_trigger(
+            MultiTriggerSpec {
+                key: &self.key,
+                open: self.state.is_open(),
+                disabled: self.disabled,
+                fill: self.fill,
+                width: self.width,
+                label: self.label.as_deref(),
+                placeholder: &self.placeholder,
+                current_label: self.current_label.as_deref(),
+                options: &self.options,
+                selected: &self.selected,
+                selected_labels: self.selected_labels.as_deref(),
+            },
+            k,
+            bind,
+        )
     }
 
     fn make_trigger(&mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         let mut trigger = match self.trigger.take() {
             Some(trigger) => trigger,
+            None if self.multiple => self.multi_trigger(k, bind),
             None => {
                 let name = self.label.as_deref().unwrap_or(&self.placeholder);
                 let trigger_label = resolve_combobox_trigger_label(
@@ -319,7 +414,12 @@ impl ComboboxCore {
             }
         };
         if !self.disabled {
-            trigger = bind.bind_trigger(trigger, self.current.clone(), self.key.clone());
+            let initial = if self.multiple {
+                self.selected.first().cloned()
+            } else {
+                self.current.clone()
+            };
+            trigger = bind.bind_trigger(trigger, initial, self.key.clone());
         }
         trigger
     }
@@ -363,16 +463,32 @@ impl ComboboxCore {
             .auto_complete(rune::AutoComplete::List)
             .active_descendant(active.map(|i| combobox_option_key(&self.key, &self.options[i].id)));
         // Without it, an edit's commit is instant: the filtered rows and the height land with the text.
+        let multiple = self.multiple;
+        let close_on_choose = self.should_close_on_choose();
+        let backspace_remove = multiple.then(|| self.selected.last().cloned()).flatten();
+        let selection = if multiple {
+            ComboSelection::Multiple(Rc::from(self.selected))
+        } else {
+            ComboSelection::Single(self.current)
+        };
         if self.animate_filtering { field = field.animate_edit_layout(); }
         let field = bind
-            .bind_field(field, self.options.clone(), self.filter, self.key.clone(), page)
+            .bind_field(
+                field,
+                self.options.clone(),
+                self.filter,
+                self.key.clone(),
+                page,
+                close_on_choose,
+                backspace_remove,
+            )
             .build(k)
             .key("search");
         let active_pos = active.and_then(|orig| choices.iter().position(|&c| c == orig));
         let rows = ComboRows {
             options: self.options,
             choices,
-            current: self.current,
+            selection,
             check: k.glyph.check_small,
             check_size: k.text_size(14.0),
             ink: k.c.icon_base,
@@ -387,7 +503,8 @@ impl ComboboxCore {
         list.rows = Some(Rc::new(rows));
         list.active = active_pos;
         list.empty = self.empty;
-        let list = bind.build_list(list, k);
+        list.multiselectable = multiple;
+        let list = bind.build_list(list, k, close_on_choose);
         let results = col().key("results").w_full().padding(4.0).shrink().min_h(0.0).child(list);
         let mut body = col()
             .w_full()
@@ -447,7 +564,12 @@ impl<S: 'static> Combobox<S> {
     ) -> Self {
         Self {
             core: ComboboxCore::new(key.into(), state, options),
-            handlers: ComboboxHandlers { access: Rc::new(access), choose: None, search_change: None },
+            handlers: ComboboxHandlers {
+                access: Rc::new(access),
+                choose: None,
+                remove: None,
+                search_change: None,
+            },
         }
     }
     menu_width_setters!(core.menu_width);
@@ -522,7 +644,33 @@ impl<S: 'static> Combobox<S> {
         /// Dismisses the open combobox popover on a non-momentum wheel event outside its surface and
         /// forwards that wheel to what lies beneath (matching [`Popover::modal_wheel_outside`]).
         [set] modal_wheel_outside(enabled: bool) => core.modal_wheel_outside;
+        /// Enables multi-select mode: choosing an option keeps the popover open (unless overridden
+        /// via [`Self::close_on_choose`]), marks the listbox `multiselectable` with per-option
+        /// selected semantics, renders chosen items as wrapping removable chips in the default
+        /// trigger, and removes the last chip on `Backspace` when the search field is empty.
+        [set] multiple(enabled: bool) => core.multiple;
+        /// Overrides whether selecting an option closes the popover (defaults to `true` in
+        /// single-select mode and `false` when [`Self::multiple`] is enabled).
+        [some] close_on_choose(close: bool) => core.close_on_choose;
         [rc] on_choose(choose: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.choose;
+        /// Called when a selected chip is removed via its chip button or by pressing `Backspace`
+        /// on an empty search field. Falls back to [`Self::on_choose`] when unset.
+        [rc] on_remove(remove: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.remove;
+    }
+    /// Sets the ordered selected option IDs for multi-select mode (deduplicating repeated IDs
+    /// while preserving first-seen order).
+    #[inline]
+    pub fn selected<T: AsRef<str>>(mut self, ids: impl IntoIterator<Item = T>) -> Self {
+        self.core.set_selected(ids.into_iter().map(|id| id.as_ref().to_owned()).collect());
+        self
+    }
+    /// Sets optional display labels matching [`Self::selected`] by index, for
+    /// [`Self::external_filter`] or split [`Self::build_trigger`] when `options` omits a chosen ID.
+    #[inline]
+    pub fn selected_labels<T: AsRef<str>>(mut self, labels: impl IntoIterator<Item = T>) -> Self {
+        self.core.selected_labels =
+            Some(labels.into_iter().map(|l| l.as_ref().to_owned()).collect());
+        self
     }
     /// Skips the built-in subsequence filter when `true` and renders `options` in slice order as
     /// supplied by the caller (for pre-filtered, locale-folded, domain-ranked, or pinned results).

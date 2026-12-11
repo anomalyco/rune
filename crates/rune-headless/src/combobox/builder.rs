@@ -8,10 +8,11 @@ use rune::{
 };
 
 use super::{
-    ComboboxFilter, ComboboxKeyOutcome, ComboboxOption, ComboboxOptionState, ComboboxState,
-    combobox_option_key, combobox_search_label, handle_combobox_search_key,
-    on_combobox_option_hover, on_combobox_search_change, resolve_combobox_trigger_label,
-    toggle_combobox,
+    ComboboxFilter, ComboboxOption, ComboboxOptionState, ComboboxSearchKeyConfig,
+    ComboboxSearchKeyOutcome, ComboboxState, combobox_chip_key, combobox_chip_remove_key,
+    combobox_option_key, combobox_search_label, handle_combobox_search_key_with,
+    on_combobox_option_hover, on_combobox_search_change, resolve_combobox_multi_trigger_value,
+    resolve_combobox_selected_labels, resolve_combobox_trigger_label, toggle_combobox,
 };
 use crate::popover::{apply_opt, builder_setters, floating_builder_setters};
 use crate::{
@@ -35,6 +36,10 @@ pub struct ErasedCombobox {
     filter: ComboboxFilter,
     current: Option<String>,
     current_label: Option<String>,
+    multiple: bool,
+    close_on_choose: Option<bool>,
+    selected: Vec<String>,
+    selected_labels: Option<Vec<String>>,
     label: Option<String>,
     placeholder: String,
     search_label: Option<String>,
@@ -54,6 +59,7 @@ pub struct ErasedCombobox {
     footer: Option<El>,
     access: Lens<ComboboxState>,
     choose: Option<StrHandler>,
+    remove: Option<StrHandler>,
     search_change: Option<StrHandler>,
 }
 
@@ -83,6 +89,10 @@ impl ErasedCombobox {
             filter: ComboboxFilter::BuiltIn,
             current: None,
             current_label: None,
+            multiple: false,
+            close_on_choose: None,
+            selected: Vec::new(),
+            selected_labels: None,
             label: None,
             placeholder: String::new(),
             search_label: None,
@@ -102,6 +112,7 @@ impl ErasedCombobox {
             footer: None,
             access: lens,
             choose: None,
+            remove: None,
             search_change: None,
         }
     }
@@ -112,10 +123,15 @@ impl ErasedCombobox {
         (into(String): placeholder)
         (opt_str: current, current_label)
         (set: filter_mode => filter: ComboboxFilter, has_popup => has_popup: Option<HasPopup>)
-        (set(bool): disabled, modal_wheel_outside, controls, wire_trigger_role)
+        (set(bool): disabled, modal_wheel_outside, controls, wire_trigger_role, multiple)
         (some(El): search_input, surface, list_container, empty_content, footer)
         (boxed: render_option: impl Fn(ComboboxOptionState<'_>) -> El + 'static)
-        (some: on_choose_handler => choose: StrHandler, on_search_change_handler => search_change: StrHandler)
+        (some:
+            close_on_choose => close_on_choose: bool,
+            on_choose_handler => choose: StrHandler,
+            on_remove_handler => remove: StrHandler,
+            on_search_change_handler => search_change: StrHandler
+        )
     );
 
     /// Skips the built-in subsequence filter when `true` and preserves caller slice order.
@@ -149,6 +165,36 @@ impl ErasedCombobox {
         self
     }
 
+    /// Sets the ordered list of currently selected option IDs for multi-select mode (deduplicating
+    /// repeated IDs while preserving first-seen order).
+    #[inline]
+    pub fn selected<T: AsRef<str>>(mut self, ids: impl IntoIterator<Item = T>) -> Self {
+        self.set_selected_inner(ids.into_iter().map(|id| id.as_ref().to_owned()).collect());
+        self
+    }
+
+    fn set_selected_inner(&mut self, ids: Vec<String>) {
+        self.selected.clear();
+        for id in ids {
+            if !self.selected.contains(&id) {
+                self.selected.push(id);
+            }
+        }
+    }
+
+    /// Sets optional display labels matching [`Self::selected`] by index (for
+    /// [`Self::external_filter`] or split [`Self::build_trigger`]).
+    #[inline]
+    pub fn selected_labels<T: AsRef<str>>(mut self, labels: impl IntoIterator<Item = T>) -> Self {
+        self.selected_labels =
+            Some(labels.into_iter().map(|l| l.as_ref().to_owned()).collect());
+        self
+    }
+
+    fn should_close_on_choose(&self) -> bool {
+        self.close_on_choose.unwrap_or(!self.multiple)
+    }
+
     fn name(&self) -> String {
         self.label.as_ref().unwrap_or(&self.placeholder).clone()
     }
@@ -156,14 +202,61 @@ impl ErasedCombobox {
     fn make_trigger_el(&mut self) -> El {
         let open = self.state.is_open() && !self.disabled;
         let name = self.name();
-        let trigger_label = resolve_combobox_trigger_label(
-            &self.options,
-            self.current.as_deref(),
-            self.current_label.as_deref(),
-        )
-        .map(str::to_owned);
+        let trigger_label = if self.multiple {
+            resolve_combobox_multi_trigger_value(
+                &self.options,
+                &self.selected,
+                self.selected_labels.as_deref(),
+                self.current_label.as_deref(),
+            )
+        } else {
+            resolve_combobox_trigger_label(
+                &self.options,
+                self.current.as_deref(),
+                self.current_label.as_deref(),
+            )
+            .map(str::to_owned)
+        };
         let mut trigger = match self.trigger.take() {
             Some(custom) => custom,
+            None if self.multiple => {
+                let mut t = row()
+                    .key([self.key.as_str(), "-value-trigger"].concat())
+                    .flex_wrap();
+                if self.selected.is_empty() {
+                    t = t.child(text(&self.placeholder).a11y_hidden());
+                } else {
+                    let remove_handler = self.remove.clone().or_else(|| self.choose.clone());
+                    for (id, label) in resolve_combobox_selected_labels(
+                        &self.options,
+                        &self.selected,
+                        self.selected_labels.as_deref(),
+                    ) {
+                        let mut remove_btn = row()
+                            .key(combobox_chip_remove_key(&self.key, id))
+                            .role("button")
+                            .label(format!("Remove {label}"))
+                            .disabled(self.disabled)
+                            .focusable(!self.disabled)
+                            .child(text("×").a11y_hidden());
+                        if !self.disabled {
+                            let handler = remove_handler.clone();
+                            let remove_id = id.to_owned();
+                            remove_btn = remove_btn.on_press(TxHandler::from_erased(move |s, tx| {
+                                if let Some(cb) = &handler {
+                                    cb(s, &remove_id, tx);
+                                }
+                            }));
+                        }
+                        let chip = row()
+                            .key(combobox_chip_key(&self.key, id))
+                            .child(text(label).a11y_hidden())
+                            .child(remove_btn);
+                        t = t.child(chip);
+                    }
+                }
+                t
+            }
             None => {
                 let shown = trigger_label.as_deref().unwrap_or(&self.placeholder);
                 row()
@@ -187,7 +280,11 @@ impl ErasedCombobox {
         if !self.disabled {
             let access = Rc::clone(&self.access);
             let search_change = self.search_change.clone();
-            let current = self.current.clone();
+            let current = if self.multiple {
+                self.selected.first().cloned()
+            } else {
+                self.current.clone()
+            };
             let key = self.key.clone();
             trigger = trigger.on_press(TxHandler::from_erased(move |mut s, tx| {
                 let cleared = toggle_combobox(access(s.reborrow()), current.as_deref(), &key, tx);
@@ -201,6 +298,11 @@ impl ErasedCombobox {
 
     fn build_open_popover(self, trigger: Option<El>) -> Popover {
         let name = self.name();
+        let multiple = self.multiple;
+        let close_on_choose = self.should_close_on_choose();
+        let backspace_remove = multiple.then(|| self.selected.last().cloned()).flatten();
+        let current = self.current;
+        let selected = self.selected;
         let listbox_key = [self.key.as_str(), "-listbox"].concat();
         let choices: Rc<[usize]> = self
             .filter
@@ -225,6 +327,7 @@ impl ErasedCombobox {
         let (change_options, key_options) = (Rc::clone(&self.options), Rc::clone(&self.options));
         let (change_filter, key_filter) = (self.filter.clone(), self.filter);
         let (change_key, key_name) = (self.key.clone(), self.key.clone());
+        let key_remove = self.remove.or_else(|| self.choose.clone());
         let (search_change, key_choose, page) =
             (self.search_change, self.choose.clone(), self.page_size);
 
@@ -249,7 +352,11 @@ impl ErasedCombobox {
                 }
             }))
             .on_input_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
-                match handle_combobox_search_key(
+                let cfg = ComboboxSearchKeyConfig {
+                    close_on_choose,
+                    backspace_remove: backspace_remove.as_deref(),
+                };
+                match handle_combobox_search_key_with(
                     key_access(s.reborrow()),
                     &key_options,
                     &key_filter,
@@ -257,12 +364,19 @@ impl ErasedCombobox {
                     page,
                     ev,
                     tx,
+                    cfg,
                 ) {
-                    ComboboxKeyOutcome::Ignored => false,
-                    ComboboxKeyOutcome::Handled => true,
-                    ComboboxKeyOutcome::Choose(selected) => {
+                    ComboboxSearchKeyOutcome::Ignored => false,
+                    ComboboxSearchKeyOutcome::Handled => true,
+                    ComboboxSearchKeyOutcome::Choose(chosen) => {
                         if let Some(choose) = &key_choose {
-                            choose(s, &selected, tx);
+                            choose(s, &chosen, tx);
+                        }
+                        true
+                    }
+                    ComboboxSearchKeyOutcome::RemoveLast(id) => {
+                        if let Some(remove) = &key_remove {
+                            remove(s, &id, tx);
                         }
                         true
                     }
@@ -273,7 +387,11 @@ impl ErasedCombobox {
             .list_container
             .unwrap_or_else(col)
             .key(listbox_key)
-            .role("listbox");
+            .role("listbox")
+            .preserve_focus_on_press(true);
+        if multiple {
+            list = list.multiselectable(true);
+        }
         apply_opt!(list; nonblank(&name) => label);
         if choices.is_empty() {
             apply_opt!(list; self.empty_content => child);
@@ -282,7 +400,11 @@ impl ErasedCombobox {
             for (visible_idx, &orig_idx) in choices.iter().enumerate() {
                 let opt = &self.options[orig_idx];
                 let is_active = active == Some(orig_idx);
-                let is_selected = self.current.as_deref() == Some(opt.id.as_str());
+                let is_selected = if multiple {
+                    selected.iter().any(|s| s == &opt.id)
+                } else {
+                    current.as_deref() == Some(opt.id.as_str())
+                };
                 let visual = match &self.render_option {
                     Some(render) => render(ComboboxOptionState {
                         index: visible_idx,
@@ -293,12 +415,17 @@ impl ErasedCombobox {
                     }),
                     None => row().child(text(&opt.label).a11y_hidden()),
                 };
-                let mut row_el = ListboxItem::new(&opt.id, &opt.label)
+                let item = ListboxItem::new(&opt.id, &opt.label)
                     .description(&opt.detail)
                     .disabled(opt.disabled)
-                    .visual(visual)
-                    .build_virtual_option(visible_idx, count, is_active)
-                    .key(combobox_option_key(&self.key, &opt.id));
+                    .selected(is_selected)
+                    .visual(visual);
+                let mut row_el = if multiple {
+                    item.build_virtual_option_selected(visible_idx, count, is_active)
+                } else {
+                    item.build_virtual_option(visible_idx, count, is_active)
+                }
+                .key(combobox_option_key(&self.key, &opt.id));
                 if !opt.disabled {
                     let hover_access = Rc::clone(&self.access);
                     let (hover_options, hover_choices) =
@@ -315,7 +442,9 @@ impl ErasedCombobox {
                             );
                         }))
                         .on_press(TxHandler::from_erased(move |mut s, tx| {
-                            choose_access(s.reborrow()).close();
+                            if close_on_choose {
+                                choose_access(s.reborrow()).close();
+                            }
                             if let Some(cb) = &choose {
                                 cb(s, &id, tx);
                             }

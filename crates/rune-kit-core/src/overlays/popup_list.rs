@@ -22,6 +22,7 @@ pub struct PopupItem {
     description: Option<String>,
     leading: Option<El>,
     trailing: Option<El>,
+    selected: bool,
     disabled: bool,
 }
 
@@ -34,6 +35,7 @@ impl PopupItem {
             description: None,
             leading: None,
             trailing: None,
+            selected: false,
             disabled: false,
         }
     }
@@ -57,6 +59,8 @@ impl PopupItem {
         [some] leading(el: El) => leading;
         /// Trailing element at the right edge of the row (a keybind hint, badge, or check icon).
         [some] trailing(el: El) => trailing;
+        /// Whether this option is selected in a multiselectable listbox.
+        [set] selected(selected: bool) => selected;
         [set] disabled(disabled: bool) => disabled;
     }
     pub fn id(&self) -> &str { &self.id }
@@ -258,6 +262,7 @@ pub(super) struct PopupListCore {
     pub(super) surface: PopupSurface,
     pub(super) modal_wheel_outside: bool,
     pub(super) non_blocking_dismiss: bool,
+    pub(super) multiselectable: bool,
 }
 
 impl PopupListCore {
@@ -267,7 +272,7 @@ impl PopupListCore {
             boundary: None, width: 260.0, max_height: 240.0, padding: 4.0, row_radius: None,
             items: Vec::new(), rows: None, animate_filtering: false, active: None,
             empty: "No results".into(), label: None, surface: PopupSurface::default(),
-            modal_wheel_outside: false, non_blocking_dismiss: false,
+            modal_wheel_outside: false, non_blocking_dismiss: false, multiselectable: false,
         }
     }
 
@@ -286,10 +291,13 @@ impl PopupListCore {
             let (items, prefix) = (items.clone(), prefix.clone());
             Rc::new(move |i| format!("{prefix}{}", items.id(i)))
         };
+        let multiselectable = self.multiselectable;
         let selected = active.map(|i| key(i));
         let build: RowBuild = {
             let (items, k) = (items.clone(), Rc::new(k.clone()));
-            Rc::new(move |i, bind| build_row(&k, &items.item(i), i, count, active == Some(i), row_h, row_r, bind))
+            Rc::new(move |i, bind| {
+                build_row(&k, &items.item(i), i, count, active == Some(i), multiselectable, row_h, row_r, bind)
+            })
         };
         let mut rows = bind
             .virtual_rows(col().key("rows").w_full().growth(GrowthSpec::default()), count, row_h, key, build)
@@ -311,6 +319,9 @@ impl PopupListCore {
             )
             .focus_group(false)
             .emit_orientation(false);
+        if multiselectable {
+            listbox = listbox.multiselectable(true);
+        }
         if let Some(label) = self.label.as_deref() {
             listbox = listbox.label(label);
         }
@@ -374,7 +385,7 @@ impl PopupListCore {
 
 /// Option row `i` of `count`, highlighted when `active`.
 #[allow(clippy::too_many_arguments)]
-fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, row_h: f32, row_r: f32, bind: &dyn PopupBind) -> El {
+fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, multiselectable: bool, row_h: f32, row_r: f32, bind: &dyn PopupBind) -> El {
     let mut item = row()
         .w_full()
         .h(row_h)
@@ -413,11 +424,16 @@ fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, 
     }
     let mut h_item = headless::ListboxItem::new(&option.id, &option.label)
         .disabled(option.disabled)
+        .selected(option.selected)
         .visual(item);
     if let Some(desc) = option.description.as_deref() {
         h_item = h_item.description(desc);
     }
-    let item = h_item.build_virtual_option(i, count, active);
+    let item = if multiselectable {
+        h_item.build_virtual_option_selected(i, count, active)
+    } else {
+        h_item.build_virtual_option(i, count, active)
+    };
     if option.disabled {
         bind.bind_disabled_item(k.disabled_dim(item, true))
     } else {
