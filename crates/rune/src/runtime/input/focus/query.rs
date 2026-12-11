@@ -385,10 +385,30 @@ impl RuntimeCore {
             && node_visible(&self.tree.nodes, i)
     }
 
+    /// Whether moving roving focus to `item` inside `focus_group` `group` also runs `item`'s
+    /// `on_press` handler (selection follows focus).
+    ///
+    /// Precedence: per-item [`El::no_focus_follows`] / [`El::focus_follows`] wins first; otherwise
+    /// the group's setting applies; otherwise `tab` and `radio` items auto-press while other roles
+    /// (such as a trailing overflow `button` inside a tab strip) do not.
+    pub(super) fn roving_follows(&self, group: usize, item: usize) -> bool {
+        let n = &self.tree.nodes[item];
+        match n.focus.follows {
+            crate::el::FocusFollows::Never => false,
+            crate::el::FocusFollows::Always => true,
+            crate::el::FocusFollows::Default => match self.tree.nodes[group].focus.follows {
+                crate::el::FocusFollows::Never => false,
+                crate::el::FocusFollows::Always => true,
+                crate::el::FocusFollows::Default => matches!(n.role(), "radio" | "tab"),
+            },
+        }
+    }
+
     /// Whether Return goes to focused element `i` rather than the default button: a focused
-    /// link, a `focus_highlight` row, an element opted in with [`El::press_on_return`], or an
-    /// item of a menu, list, tree or grid group. Under [`Cx::press_on_return`] or
-    /// [`Cx::web_focus`], any focused focusable control with `on_press` activates on Return too.
+    /// link, a `focus_highlight` row, an element opted in with [`El::press_on_return`], a manual-
+    /// activation `tab` item (opted out via [`El::no_focus_follows`]), or an item of a menu,
+    /// list, tree or grid group. Under [`Cx::press_on_return`] or [`Cx::web_focus`], any focused
+    /// focusable control with `on_press` activates on Return too.
     pub(super) fn takes_return(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         self.edit.link_focused(n)
@@ -401,6 +421,10 @@ impl RuntimeCore {
             || self.focus_group(i).is_some_and(|g| {
                 LIST_ROLES.contains(&self.tree.nodes[g].role())
                     || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())
+                    || (n.role() == "tab"
+                        && n.handlers.on_press.is_some()
+                        && self.takes_focus(n)
+                        && !self.roving_follows(g, i))
             })
     }
 

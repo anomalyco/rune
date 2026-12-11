@@ -445,8 +445,18 @@ impl RuntimeCore {
     /// selects another item (a shortcut, say), focus in that group moves to it.
     pub(in crate::runtime) fn sync_follows(&mut self, app: &mut dyn AppDriver) -> bool {
         let Some(i) = self.focused_index() else { return false };
-        if self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.selected { return false; }
-        let Some(g) = self.focus_group(i).filter(|&g| self.tree.nodes[g].focus.follows) else { return false };
+        if self.tree.nodes[i].input.is_some()
+            || self.tree.nodes[i].focus.selected
+            || self.tree.nodes[i].focus.follows == crate::el::FocusFollows::Never
+        {
+            return false;
+        }
+        let Some(g) = self
+            .focus_group(i)
+            .filter(|&g| self.tree.nodes[g].focus.follows == crate::el::FocusFollows::Always)
+        else {
+            return false;
+        };
         let Some(j) = (0..self.tree.nodes.len())
             .find(|&j| self.tree.nodes[j].focus.selected && self.focus_group(j) == Some(g) && self.can_focus(j)) else { return false };
         let path = self.tree.nodes[j].path.clone();
