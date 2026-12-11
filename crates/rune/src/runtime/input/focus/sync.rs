@@ -292,6 +292,23 @@ impl RuntimeCore {
         }).flatten();
         // `Tx::focus`: the first shown element with the key, or its first focusable child,
         // else a shown text's `Link` with that id.
+        let mut return_suppressed = false;
+        let asked = asked.and_then(|(scope, key, ring, ask)| {
+            let scope_ref = scope.as_deref();
+            let by_key = (0..nodes.len())
+                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref))
+                .and_then(|anchor| {
+                    (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
+                        .find(|&j| within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
+                        .map(|j| (j, first_link(j)))
+                });
+            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
+                return_suppressed = true;
+                return None;
+            }
+            Some((nodes[j].path.to_string(), link, ring, ask))
+        });
         let virtual_picked: Option<(String, Option<usize>, bool)> =
             self.kbd.pending_virtual_focus.as_ref().and_then(|pending| {
                 let row_path = crate::runtime::commit::path::node_path(&pending.list_path, Some(&pending.row_key), 0);
@@ -318,23 +335,6 @@ impl RuntimeCore {
         if virtual_picked.is_some() {
             self.kbd.pending_virtual_focus = None;
         }
-        let mut return_suppressed = false;
-        let asked = asked.and_then(|(scope, key, ring, ask)| {
-            let scope_ref = scope.as_deref();
-            let by_key = (0..nodes.len())
-                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref))
-                .and_then(|anchor| {
-                    (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
-                        .find(|&j| within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
-                        .map(|j| (j, first_link(j)))
-                });
-            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str()).map(|(j, k)| (j, Some(k))))?;
-            if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
-                return_suppressed = true;
-                return None;
-            }
-            Some((nodes[j].path.to_string(), link, ring, ask))
-        });
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
             any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
                 n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.focused)
