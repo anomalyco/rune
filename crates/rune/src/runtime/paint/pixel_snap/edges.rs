@@ -46,7 +46,7 @@ pub(in crate::runtime) fn offset_snap_rect(
 /// through `ease(edge, correction)`.
 #[inline]
 pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
-    snap_with(r, motion, rigid, parent, false, ease)
+    snap_with_shift_cap(r, motion, rigid, [round(rigid[0]), round(rigid[1])], parent, false, ease)
 }
 
 /// Like [`snap`], with `cap_thin` keeping out-of-flow/pinned thin bars (`0.5 <= extent <= 1.5` px,
@@ -54,7 +54,21 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
 /// doubling to 2 px when `rest_a` and `rest_b` straddle a half-pixel. In-flow boxes pass
 /// `cap_thin = false` so flush flex/grid siblings share their rounded edge with zero seam.
 #[inline]
-pub(super) fn snap_with(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, cap_thin: bool, mut ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
+pub(super) fn snap_with(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, cap_thin: bool, ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
+    snap_with_shift_cap(r, motion, rigid, [round(rigid[0]), round(rigid[1])], parent, cap_thin, ease)
+}
+
+/// Like [`snap`], applying an explicit effective rigid translation `shift` (device px) per axis:
+/// `round(rigid[axis])` at rest, or continuous `rigid[axis] + rigid_corr[axis]` during active
+/// rigid glide so boxes keep constant integer size and shared edges while gliding sub-pixel.
+#[inline]
+pub(in crate::runtime) fn snap_with_shift(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], shift: [f32; 2], parent: Option<Rest>, ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
+    snap_with_shift_cap(r, motion, rigid, shift, parent, false, ease)
+}
+
+/// Core edge snapper combining explicit rigid `shift` with out-of-flow `cap_thin`.
+#[inline]
+pub(super) fn snap_with_shift_cap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], shift: [f32; 2], parent: Option<Rest>, cap_thin: bool, mut ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
     let mut out = r;
     let mut rest = Rest { exact: [0.0; 4], at: [0.0; 4] };
     // A scaled layer's edges and its scaled rigid translation each land a little off the 1/64 px
@@ -72,7 +86,7 @@ pub(super) fn snap_with(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: 
         if extent < 0.5 {
             continue;
         }
-        let shift = round(rigid[axis]);
+        let shift_a = shift[axis];
         let (lo, hi) = parent.and_then(|p| resting(p, axis, (rest_a, rest_b))).unwrap_or_else(|| {
             let lo = round(rest_a);
             let hi = if cap_thin && extent <= 1.5 { lo + 1.0 } else { round(rest_b).max(lo + 1.0) };
@@ -82,7 +96,7 @@ pub(super) fn snap_with(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: 
         for (k, rest, at) in [(a, rest_a, lo), (b, rest_b, hi)] {
             // Built from the rounded edge, so a box at rest lands exactly on whole pixels.
             let (c, eased) = (at - rest, ease(k, at - rest));
-            out[k] = if eased == c { at } else { rest + eased } + shift + motion[k];
+            out[k] = if eased == c { at } else { rest + eased } + shift_a + motion[k];
         }
     }
     (out, rest)

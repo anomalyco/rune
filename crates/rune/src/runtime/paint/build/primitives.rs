@@ -481,6 +481,7 @@ impl RuntimeCore {
             && n.handlers.get().is_none() && n.focus.get().is_none()
             && !n.vis_flags.hit() && n.help.is_none();
         let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s)];
+        let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
         let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
         let moving_to_one = scale_motion == ScaleMotion::Moving && scale_lands_at_one && (pcold.still.0 - 1.0).abs() <= 1e-5;
         let contain_px = pcold.snap_contain.map(|v| v * s);
@@ -488,7 +489,7 @@ impl RuntimeCore {
         let steady = pcold.snap_steady.map(|v| pixel_snap::quantize_px(v * s));
         let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
             let (rg, st) = (rigid[a], steady[a]);
-            ((rg + 0.5).floor() - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
+            (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
         });
         // A node's own `El::offset` stays unsnapped only while its ancestor scale differs from 1;
         // once `sc -> 1.0` lands, `build` snaps it by `offset_delta_px(target)` and clears
@@ -578,7 +579,7 @@ impl RuntimeCore {
             let still_snapped = if unscaled && snap_rest.is_some() && still_exact == r_exact {
                 r
             } else if snaps && !snap_disabled {
-                pixel_snap::snap(still_exact, [0.0; 4], rigid, pcold.snap_parent.map(|p| p.rest()), |_, c| c).0
+                pixel_snap::snap_with_shift(still_exact, [0.0; 4], rigid, eff_shift, pcold.snap_parent.map(|p| p.rest()), |_, c| c).0
             } else {
                 still_exact
             };
@@ -618,6 +619,8 @@ impl RuntimeCore {
                 shape_size,
                 direct_turn: direct_shape_turn,
                 rigid,
+                rigid_shift: eff_shift,
+                rigid_gliding: pcold.rigid_gliding[0] || pcold.rigid_gliding[1],
                 snaps,
                 radii,
                 sc, stroke_sc,

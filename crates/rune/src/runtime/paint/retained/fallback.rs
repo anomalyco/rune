@@ -211,12 +211,16 @@ impl RuntimeCore {
                 opacity: cap.spec.opacity,
                 scroll_delta: rune_motion::Vec2::ZERO,
                 force_isolated: cap.spec.force_isolated || cap.spec.opacity < 1.0 - 1e-4,
+                has_active_motion: false,
             });
         let s = cap.dpi_scale;
         let dx_pt = pose.translation.x - pose.scroll_delta.x;
         let dy_pt = pose.translation.y - pose.scroll_delta.y;
-        let dx_px = (dx_pt * s).round();
-        let dy_px = (dy_pt * s).round();
+        let (dx_px, dy_px) = if pose.has_active_motion {
+            (dx_pt * s, dy_pt * s)
+        } else {
+            ((dx_pt * s).round(), (dy_pt * s).round())
+        };
         let dx_pt_snapped = dx_px / s;
         let dy_pt_snapped = dy_px / s;
 
@@ -227,11 +231,12 @@ impl RuntimeCore {
             cap.base_bounds.h,
         );
         let eff_clip_px = if cap.spec.scroll.is_some() {
+            let snap_edge = |v: f32| if pose.has_active_motion { v } else { v.round() };
             [
-                cap.outer_clip_px[0].max((shifted_bounds.x * s).round()),
-                cap.outer_clip_px[1].max((shifted_bounds.y * s).round()),
-                cap.outer_clip_px[2].min((shifted_bounds.right() * s).round()),
-                cap.outer_clip_px[3].min((shifted_bounds.bottom() * s).round()),
+                cap.outer_clip_px[0].max(snap_edge(shifted_bounds.x * s)),
+                cap.outer_clip_px[1].max(snap_edge(shifted_bounds.y * s)),
+                cap.outer_clip_px[2].min(snap_edge(shifted_bounds.right() * s)),
+                cap.outer_clip_px[3].min(snap_edge(shifted_bounds.bottom() * s)),
             ]
         } else {
             cap.outer_clip_px

@@ -377,9 +377,10 @@ impl RuntimeCore {
             let eo = sr.exact_off(steady);
             [eo[0] + contain_shift[0], eo[1] + contain_shift[1]]
         } else if snaps && !snap_disabled && moving_to_one {
+            let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
             let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
                 let (rg, st) = (rigid[a], steady[a]);
-                ((rg + 0.5).floor() - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
+                (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
             });
             core::array::from_fn(|a| {
                 let q = pixel_snap::quantize_px(r_exact[a] - rigid[a]) + rigid[a];

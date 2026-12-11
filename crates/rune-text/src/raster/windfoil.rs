@@ -40,8 +40,18 @@ enum Found {
 impl TextSystem {
     /// Whether moving text draws from its outlines: in a mode drawn from them, unless the
     /// renderer has said it can't.
-    pub(crate) fn draws_outlines(&self) -> bool {
+    #[doc(hidden)]
+    pub fn draws_outlines(&self) -> bool {
         self.smoothing.look().is_some() && self.atlas.outlines.support() != outline::Support::Unavailable
+    }
+
+    /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
+    /// outline-glyph instances without re-running [`Self::begin_text`].
+    #[doc(hidden)]
+    pub fn keep_outline_moving(&mut self, node: u64) {
+        if self.draws_outlines() {
+            self.paths.keep_moving(node);
+        }
     }
 
     /// Whether pens sit on quarter pixels (Skia's) rather than CoreGraphics' steps.
@@ -145,7 +155,11 @@ impl TextSystem {
     }
 
     /// [`Self::push_glyph`] from the glyph's outline, on the pen its atlas mask would sit at.
-    /// None for a glyph outlines can't draw, which takes the atlas.
+    /// While translating (`self.glide != [0.0, 0.0]`), shifts both `o.pen` and the quad `rect`
+    /// continuously by exact unquantized `f32` `self.glide` (bypassing `GLIDE_PHASES` quarter-
+    /// pixel quantization) so Windfoil evaluates exact analytic coverage (`outline.wgsl`) and
+    /// stays translation-invariant across frames. None for a glyph outlines can't draw, which
+    /// takes the atlas.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_outline(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
         let ppem = face.size * k;
@@ -155,15 +169,25 @@ impl TextSystem {
             Found::Elsewhere => return None,
         };
         let quarters = self.quarter_pens();
-        let ([fx, fy], [subpx, subpy]) = glyph_emit::place(at, ppem, self.glide, quarters);
+        let (rx, r_subpx) = if quarters { windows::glyph_x(at[0]) } else { coretext_match::glyph_x(at[0], ppem) };
         let (radius, hint, _) = self.outline_look(face, coords, ppem, ink, tt_hinted);
-        let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), subpx);
-        let shift_y = subpy as f32 / GLIDE_PHASES as f32;
+        let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), r_subpx);
         let mut o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn() };
-        // The quad of the atlas mask it lands on, so nothing that reads quads sees it change.
+        // The quad of the atlas mask it lands on, shifted continuously by `self.glide` while
+        // translating so `rect` and `pen` stay exact and translation-invariant across frames.
         let [left, top, w, h] = mask_box(&o, g.bbox);
-        o.pen = [fx + nudge + phase_x, fy + shift_y];
-        out.push(GlyphQuad { rect: [fx + nudge + left, fy + top, w, h], uv: [0.0; 2], ink, byte, color: 0, outline: Some(o), lcd: false });
+        let base_x = rx + nudge;
+        let base_y = at[1].round();
+        o.pen = [base_x + phase_x + self.glide[0], base_y + self.glide[1]];
+        out.push(GlyphQuad {
+            rect: [base_x + left + self.glide[0], base_y + top + self.glide[1], w, h],
+            uv: [0.0; 2],
+            ink,
+            byte,
+            color: 0,
+            outline: Some(o),
+            lcd: false,
+        });
         Some(Placed::Other)
     }
 

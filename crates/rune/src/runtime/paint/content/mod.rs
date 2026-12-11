@@ -29,6 +29,10 @@ pub(in crate::runtime) struct LeafBox {
     pub direct_turn: Option<(f32, [f32; 2])>,
     /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
     pub rigid: [f32; 2],
+    /// Effective rigid shift (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
+    pub rigid_shift: [f32; 2],
+    /// True while an enclosing scroll viewport or growth stack is actively rigid-gliding.
+    pub rigid_gliding: bool,
     /// Whether pixel snapping is active for this node.
     pub snaps: bool,
     pub radii: [f32; 4],
@@ -82,10 +86,10 @@ pub(in crate::runtime) struct LeafBox {
 /// matching `pixel_snap::snap` so scrolled shapes and icons move by the same whole-pixel shift
 /// as their boxes. Quantising `v - c` onto the 1/64 px grid keeps half-pixel edges stable
 /// against floating-point drift at non-power-of-two scales.
-pub(super) fn on_grid(v: f32, c: f32) -> f32 {
+pub(super) fn on_grid(v: f32, c: f32, shift: f32) -> f32 {
     let round = |x: f32| (x + 0.5).floor();
     let grid = |x: f32| (x * 64.0).round() / 64.0;
-    round(grid(v - c)) + round(c)
+    round(grid(v - c)) + shift
 }
 
 pub(super) fn text_tint(n: &Node, c: Color, group: f32, press_to: Option<Color>, pressed: f32) -> Color {

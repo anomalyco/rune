@@ -15,7 +15,7 @@ impl RuntimeCore {
             self.paint.text_quads.begin_frame();
             self.paint.gradient_glyphs.begin_frame();
             let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
-            let pin_outlines = !self.motion.flights().is_empty();
+            let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.prev_has_outlines;
             for f in self.motion.flights() {
                 for q in &f.glyphs {
                     if q.params[1] == KIND_GLYPH {
@@ -126,6 +126,7 @@ impl RuntimeCore {
         let active_cache: Option<ActiveCache> = None;
         self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
         self.paint.pixel_snap.set_settled(self.settled);
+        self.paint.pixel_snap.set_reduced_motion(self.reduced_motion);
         PaintFrameInit {
             video_clock,
             video_signature,

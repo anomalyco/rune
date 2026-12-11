@@ -210,24 +210,40 @@ fn text_keeps_its_place_against_its_fill() {
 
 #[test]
 fn scrolled_rows_stay_crisp_and_keep_their_spacing() {
+    // Updated for `RigidGlide`: active fractional scroll glides continuously sub-pixel while
+    // preserving exact constant integer row heights and invariant inter-row pitch, then eases
+    // back onto exact whole device pixels once motion settles (replacing the old mid-motion
+    // hard integer snap).
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().size(40.0, 60.0).gap(1.1).scroll(crate::el::ScrollSpec { stick_bottom: false })
             .children((0..20).map(|i| el().key(format!("r{i}")).size(20.0, 7.3).fill(Color::WHITE)))
     }
     let mut rt = Runtime::new((), view, (40.0, 60.0), Env::new(true, 2.0));
+    rt.set_system_reduced_motion(false);
     rt.frame(0.0);
     let pitch = |rt: &Runtime<()>| fills(rt).windows(2).map(|w| w[1][1] - w[0][1]).collect::<Vec<_>>();
     let want = pitch(&rt);
     let mut fractional = false;
+    let mut painted_fractional = false;
     for _ in 0..12 {
         rt.wheel(20.0, 30.0, -0.37);
         rt.frame(1.0 / 120.0);
         let r0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap().rect;
         fractional |= !whole(r0[1] * 2.0);
-        assert!(fills(&rt).iter().all(|r| r.iter().all(|&v| whole(v))), "{:?}", fills(&rt));
-        assert_eq!(pitch(&rt), want);
+        let fs = fills(&rt);
+        painted_fractional |= fs.iter().any(|r| !whole(r[1]));
+        assert!(fs.iter().all(|r| whole(r[0]) && whole(r[2]) && whole(r[3])), "row widths/heights stay integer while gliding: {fs:?}");
+        for (a, b) in pitch(&rt).iter().zip(&want) {
+            assert!((a - b).abs() < 1e-4, "row spacing drifted while gliding: {a} vs {b}");
+        }
     }
     assert!(fractional, "scrolled by fractional pixels");
+    assert!(painted_fractional, "active scroll glides continuously sub-pixel");
+    for _ in 0..30 {
+        rt.frame(1.0 / 120.0);
+    }
+    assert!(fills(&rt).iter().all(|r| r.iter().all(|&v| whole(v))), "lands crisp on whole pixels at rest: {:?}", fills(&rt));
+    assert_eq!(pitch(&rt), want);
 }
 
 #[test]

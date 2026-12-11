@@ -76,6 +76,7 @@ pub struct FallbackPose {
     pub opacity: f32,
     pub scroll_delta: Vec2,
     pub force_isolated: bool,
+    pub has_active_motion: bool,
 }
 
 /// Snapshot of the last committed per-layer properties used to emit minimal incremental patches

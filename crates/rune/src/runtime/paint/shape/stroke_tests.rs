@@ -552,7 +552,7 @@ fn push_shape_stroke_paths_and_translucent_fallback_match_expected_emission() {
             [3.25, 5.5],
             [1.25, 1.25],
             1.25,
-            RectSnap::Window { origin_pt: None, s: 1.25, rigid: [0.0, 0.0] },
+            RectSnap::Window { origin_pt: None, s: 1.25, rigid: [0.0, 0.0], shift: [0.0, 0.0] },
             None,
         ),
         (
@@ -566,14 +566,14 @@ fn push_shape_stroke_paths_and_translucent_fallback_match_expected_emission() {
             [6.0, 8.0],
             [1.25, 1.25],
             1.25,
-            RectSnap::Window { origin_pt: None, s: 1.25, rigid: [0.0, 0.0] },
+            RectSnap::Window { origin_pt: None, s: 1.25, rigid: [0.0, 0.0], shift: [0.0, 0.0] },
             Some((0.65, [24.0, 18.0])),
         ),
         (
             [0.5, 1.5],
             [1.0, 1.0],
             1.0,
-            RectSnap::Window { origin_pt: None, s: 1.0, rigid: [0.0, 0.0] },
+            RectSnap::Window { origin_pt: None, s: 1.0, rigid: [0.0, 0.0], shift: [0.0, 0.0] },
             None,
         ),
     ];

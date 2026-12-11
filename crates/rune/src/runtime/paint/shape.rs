@@ -18,6 +18,7 @@ pub(in crate::runtime) enum RectSnap {
         origin_pt: Option<[f32; 2]>,
         s: f32,
         rigid: [f32; 2],
+        shift: [f32; 2],
     },
     /// Exact (unsnapped) placement from `origin` (device px) scaled by `k`: used when pixel
     /// snapping is disabled, rotated, scaled, gliding, or in a matched flight.
@@ -296,7 +297,7 @@ pub(in crate::runtime) fn push_shape(
 fn resolve_rect_edges(rect: &[f32; 4], origin: [f32; 2], k: [f32; 2], rect_snap: RectSnap) -> [f32; 4] {
     let [rx, ry, rw, rh] = *rect;
     match rect_snap {
-        RectSnap::Window { origin_pt, s, rigid } => {
+        RectSnap::Window { origin_pt, s, rigid, shift } => {
             let edge_px = match origin_pt {
                 Some([ox, oy]) => {
                     let px = |v: f32| rune_motion::snap::grid(v, s) * s;
@@ -309,7 +310,7 @@ fn resolve_rect_edges(rect: &[f32; 4], origin: [f32; 2], k: [f32; 2], rect_snap:
                     origin[1] + (ry + rh) * k[1],
                 ],
             };
-            pixel_snap::snap(edge_px, [0.0; 4], rigid, None, |_, c| c).0
+            pixel_snap::snap_with_shift(edge_px, [0.0; 4], rigid, shift, None, |_, c| c).0
         }
         RectSnap::Exact { origin: ro } => [
             ro[0] + rx * k[0],

@@ -415,6 +415,8 @@ impl RuntimeCore {
                             || c.exact_anchor_to_y != oc.exact_anchor_to_y
                             || c.has_exact_anchor != oc.has_exact_anchor
                             || c.snap_contain[1] != snap_contain_y
+                            || c.rigid_gliding[1] != oc.rigid_gliding[1]
+                            || c.rigid_corr[1] != oc.rigid_corr[1]
                     }
                     None => {
                         c.in_scroll
@@ -426,6 +428,8 @@ impl RuntimeCore {
                             || c.scroll_rigid_err != 0.0
                             || c.has_exact_anchor
                             || c.snap_contain[1] != snap_contain_y
+                            || c.rigid_gliding[1]
+                            || c.rigid_corr[1] != 0.0
                     }
                 };
                 if need_cold {
@@ -440,6 +444,8 @@ impl RuntimeCore {
                         pc.exact_anchor_y = oc.exact_anchor_y;
                         pc.exact_anchor_to_y = oc.exact_anchor_to_y;
                         pc.has_exact_anchor = oc.has_exact_anchor;
+                        pc.rigid_gliding[1] = oc.rigid_gliding[1];
+                        pc.rigid_corr[1] = oc.rigid_corr[1];
                         pc.in_scroll = true;
                     } else {
                         pc.clear_scroll_snap();
@@ -463,6 +469,16 @@ impl RuntimeCore {
             stuck_xy[0] = dx;
             pinh.dx += dx;
             pinh.scroll_rigid(0, dx);
+            if dx != 0.0
+                && pcold_buf
+                    .as_ref()
+                    .unwrap_or_else(|| self.paint.inh_cold_of(pinh))
+                    .rigid_gliding[0]
+            {
+                let pc = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
+                pc.rigid_gliding[0] = false;
+                pc.rigid_corr[0] = 0.0;
+            }
             let slot = if edge == crate::el::StickyEdge::Left {
                 0
             } else {

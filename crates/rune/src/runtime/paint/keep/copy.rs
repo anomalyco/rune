@@ -34,6 +34,20 @@ impl RuntimeCore {
             return None;
         }
         let plan = if r.inh == inh {
+            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
+                let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+                if !(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]) || pcold.rigid_corr != [0.0; 2] {
+                    return None;
+                }
+                let s = self.env.scale;
+                let eff_x = pixel_snap::quantize_px(pinh.rigid[0] * s);
+                let eff_y = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
+                let frac = (pcold.rigid_gliding[0] && (eff_x - eff_x.round()).abs() >= pixel_snap::RIGID_EPS)
+                    || (pcold.rigid_gliding[1] && (eff_y - eff_y.round()).abs() >= pixel_snap::RIGID_EPS);
+                if !frac {
+                    return None;
+                }
+            }
             None
         } else {
             Some(shift::plan(self, i, o, pinh, pcold, inh, inh_base)?)
@@ -96,6 +110,14 @@ impl RuntimeCore {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
+        if (self.paint.keep.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
+            for j in i..end {
+                if self.tree.nodes[j].text().is_some() {
+                    self.text.keep_outline_moving(self.tree.nodes[j].id.0);
+                }
+            }
+            self.paint.keep.has_outlines = true;
+        }
         let paint = &mut self.paint;
         paint.drawn[i..end].copy_from_slice(&paint.keep.drawn[o..o + len]);
         paint.copy_kept_drawn_scale(i, o, len);

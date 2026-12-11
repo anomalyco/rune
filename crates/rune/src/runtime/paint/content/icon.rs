@@ -4,10 +4,10 @@ use super::*;
 
 /// Resting square icon origin on one axis inside a box starting at `lo` with exact extent `span`
 /// and square side `exact` (all device px), snapped against rigid translation `c`.
-fn icon_on_grid(lo: f32, span: f32, exact: f32, c: f32) -> f32 {
+fn icon_on_grid(lo: f32, span: f32, exact: f32, c: f32, shift: f32) -> f32 {
     let round = |x: f32| (x + 0.5).floor();
     let grid = |x: f32| (x * 64.0).round() / 64.0;
-    round(grid(lo - c) + (grid(span) - grid(exact)) * 0.5) + round(c)
+    round(grid(lo - c) + (grid(span) - grid(exact)) * 0.5) + shift
 }
 
 impl RuntimeCore {
@@ -26,6 +26,7 @@ impl RuntimeCore {
             r_exact,
             raw_size,
             rigid,
+            rigid_shift,
             snaps,
             sc,
             o,
@@ -118,7 +119,7 @@ impl RuntimeCore {
                 let side = sw.min(sh);
                 (side > 1e-4).then(|| {
                     let canvas = (side - 1.0 / 64.0).ceil().max(1.0) as u32;
-                    let rest_at = [icon_on_grid(se[0], sw, side, rigid[0]), icon_on_grid(se[1], sh, side, rigid[1])];
+                    let rest_at = [icon_on_grid(se[0], sw, side, rigid[0], rigid_shift[0]), icon_on_grid(se[1], sh, side, rigid[1], rigid_shift[1])];
                     let dx = rest_at[0] - (se[0] + (sw - side) * 0.5);
                     let dy = rest_at[1] - (se[1] + (sh - side) * 0.5);
                     let at = [
@@ -132,7 +133,7 @@ impl RuntimeCore {
         if kind == crate::text::IconKind::AnimatedMono && (!self.reduced_motion || !icon_playback.is_auto()) && drawn > 1e-4 {
             let (canvas, scale_side, at, draw_side) = if resting && exact > 1e-4 {
                 let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
-                let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1])];
+                let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0], rigid_shift[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1], rigid_shift[1])];
                 (canvas, exact, at, canvas as f32)
             } else if let Some(sm) = settling_mono {
                 sm
@@ -160,7 +161,7 @@ impl RuntimeCore {
             }
         } else if resting && exact > 1e-4 && kind != crate::text::IconKind::Color {
             let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
-            let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1])];
+            let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0], rigid_shift[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1], rigid_shift[1])];
             if let Some(q) = self.text.icon_quad_sized_scaled_source(ic, (canvas, exact), at, facing, stroke_scale) {
                 self.push_icon(icon_inst(&q, at, canvas as f32, 0.0, premul(color, o, srgb), clip, fade));
             }

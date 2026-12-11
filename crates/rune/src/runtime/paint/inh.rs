@@ -222,6 +222,11 @@ pub(in crate::runtime) struct InhCold {
     /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
     /// grid as reflowed subtrees.
     pub(in crate::runtime) in_scroll: bool,
+    /// Active continuous rigid-translation correction (device px) inherited from an enclosing
+    /// moving/settling scroll viewport or growth stack (`shift = rigid + rigid_corr`).
+    pub(in crate::runtime) rigid_corr: [f32; 2],
+    /// Per-axis flag: when true, `rigid_corr` applies instead of hard `round(rigid)`.
+    pub(in crate::runtime) rigid_gliding: [bool; 2],
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     pub(in crate::runtime) snap_layer: u32,
     /// The parent's edges, for centring.
@@ -271,6 +276,8 @@ impl InhCold {
         exact_anchor_to_y: 0.0,
         has_exact_anchor: false,
         in_scroll: false,
+        rigid_corr: [0.0; 2],
+        rigid_gliding: [false; 2],
         snap_layer: 0,
         snap_parent: None,
         growth_bottom: None,
@@ -302,6 +309,8 @@ impl InhCold {
         self.exact_anchor_to_y = 0.0;
         self.has_exact_anchor = false;
         self.in_scroll = false;
+        self.rigid_corr = [0.0; 2];
+        self.rigid_gliding = [false; 2];
     }
 
     #[inline]
@@ -435,8 +444,11 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
                 | (u8::from(c.in_scroll) << 2)
                 | (u8::from(c.has_exact_anchor) << 3)
                 | (u8::from(c.screen_units.non_scaling_strokes) << 4)
-                | (u8::from(c.screen_units.screen_text) << 5),
+                | (u8::from(c.screen_units.screen_text) << 5)
+                | (u8::from(c.rigid_gliding[0]) << 6)
+                | (u8::from(c.rigid_gliding[1]) << 7),
         );
+        hash_f32s(&mut h, &c.rigid_corr);
         hash_f32s(&mut h, &c.anchor);
         hash_f32s(&mut h, &c.anchor_to);
         hash_f32s(&mut h, &c.cover);

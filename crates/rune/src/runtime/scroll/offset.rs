@@ -114,6 +114,7 @@ impl RuntimeCore {
                 st.spring = None;
                 st.x.motion = XMotion::Rest;
             }
+            self.paint.pixel_snap.settle_rigid(id);
             let viewport = self.tree.nodes[i].path.as_str();
             self.scroll.requests.step(requests::Event::Stop { viewport });
         }
@@ -285,6 +286,9 @@ impl RuntimeCore {
                 }
             }
             self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
+        }
+        for &(id, _, _, _, _) in &jumps {
+            self.paint.pixel_snap.settle_rigid(id);
         }
         // Run after entering ScrollMode::Glide / XMotion::Glide so release_hover_hold sees
         // layout_moving() == true and releases hover through the glide, matching wheel_notch.
