@@ -134,16 +134,21 @@ impl CachedQuads<'_> {
         packed_fade: [u32; 4],
     ) -> usize {
         let [dx, dy] = self.delta;
-        let all_in = self.cull[2] + dx <= clip[2]
-            && self.cull[0] + dx >= clip[0]
-            && self.cull[3] + dy <= clip[3]
-            && self.cull[1] + dy >= clip[1];
+        let counter_cull = cycles
+            .open_counter_outer_clip(self.instances.len())
+            .map(|outer| [outer[0], clip[1], outer[2], clip[3]]);
+        let cull_clip = counter_cull.unwrap_or(clip);
+        let outer_culled = counter_cull.is_some();
+        let all_in = self.cull[2] + dx <= cull_clip[2]
+            && self.cull[0] + dx >= cull_clip[0]
+            && self.cull[3] + dy <= cull_clip[3]
+            && self.cull[1] + dy >= cull_clip[1];
         if all_in {
             out.reserve(self.instances.len());
             for &q in self.instances {
                 let inst = self.to_inst(q, dx, dy, clip, packed_fade);
                 let [x0, y0, w, h] = inst.rect;
-                cycles.glyph([x0, y0, x0 + w, y0 + h], true);
+                cycles.glyph_with([x0, y0, x0 + w, y0 + h], true, outer_culled);
                 out.push(inst);
             }
             return self.instances.len();
@@ -152,8 +157,9 @@ impl CachedQuads<'_> {
         for &q in self.instances {
             let (x0, y0) = (q.rect[0] + dx, q.rect[1] + dy);
             let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
-            let clipped = y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0];
-            cycles.glyph([x0, y0, x1, y1], !clipped);
+            let clipped =
+                y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0];
+            cycles.glyph_with([x0, y0, x1, y1], !clipped, outer_culled);
             if !clipped {
                 out.push(self.to_inst(q, dx, dy, clip, packed_fade));
             }

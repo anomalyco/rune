@@ -80,6 +80,8 @@ pub enum FillRule {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Stroke { points: Vec<[f32; 2]>, closed: bool, width: f32, cap: LineCap, color: Color },
+    Segment { a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color },
+    Hidden,
     StrokeStyled { points: Vec<[f32; 2]>, closed: bool, width: f32, style: Box<StrokeStyle>, color: Color },
     Fill { points: Vec<[f32; 2]>, color: Color, anti_alias: bool },
     FillCompound { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, color: Color, anti_alias: bool },
@@ -114,18 +116,33 @@ pub struct Shape {
     /// `preserveAspectRatio="none"`); stroke widths stay in points.
     #[doc(hidden)]
     pub view_box: Option<[f32; 2]>,
+    /// When `true`, `push_shape` emits a zero-extent hidden placeholder instead of dropping
+    /// alpha- or geometry-culled `Op::Rect` / `Op::RectGradient` / `Op::Segment` primitives so
+    /// GPU instance arity stays constant under any ancestor opacity or snapping.
+    #[doc(hidden)]
+    pub fixed_arity: bool,
 }
 
 impl Shape {
     pub fn new() -> Shape { Shape::default() }
 
     /// Creates an empty [`Shape`] with room for at least `cap` operations pre-allocated.
-    pub fn with_capacity(cap: usize) -> Shape { Shape { ops: Vec::with_capacity(cap), view_box: None } }
+    pub fn with_capacity(cap: usize) -> Shape {
+        Shape { ops: Vec::with_capacity(cap), view_box: None, fixed_arity: false }
+    }
 
-    /// Removes all operations and resets `view_box` while retaining the operation buffer's capacity.
+    /// Marks this shape for fixed GPU instance arity so alpha- or edge-culled primitives emit
+    /// zero-extent hidden placeholders instead of shrinking the instance count.
+    pub fn with_fixed_arity(mut self) -> Shape {
+        self.fixed_arity = true;
+        self
+    }
+
+    /// Removes all operations and resets `view_box` and `fixed_arity` while retaining capacity.
     pub fn clear(&mut self) {
         self.ops.clear();
         self.view_box = None;
+        self.fixed_arity = false;
     }
 
     /// An open polyline through `points`, `width` points wide, with round caps and joints.
@@ -157,6 +174,28 @@ impl Shape {
     /// A straight line from `a` to `b`.
     pub fn line(self, a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color) -> Shape {
         self.stroke_with(vec![a, b], false, width, cap, color)
+    }
+
+    /// A single straight line segment from `a` to `b` stored inline with zero heap allocation.
+    pub fn segment(
+        mut self,
+        a: [f32; 2],
+        b: [f32; 2],
+        width: f32,
+        cap: LineCap,
+        color: Color,
+    ) -> Shape {
+        if width > 0.0 {
+            self.ops.push(Op::Segment { a, b, width, cap, color });
+        }
+        self
+    }
+
+    /// Appends an invisible zero-size placeholder slot that emits one zero-alpha, zero-extent
+    /// instance (`pixel_bounds == [0; 4]`) to preserve fixed instance arity across frames.
+    pub fn hidden(mut self) -> Shape {
+        self.ops.push(Op::Hidden);
+        self
     }
 
     fn push_fill(mut self, points: Vec<[f32; 2]>, color: Color, anti_alias: bool) -> Shape {
@@ -399,8 +438,10 @@ impl Shape {
     #[doc(hidden)]
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
+            Op::Hidden => 0,
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
-            Op::StrokeStyled { .. }
+            Op::Segment { .. }
+            | Op::StrokeStyled { .. }
             | Op::Fill { .. }
             | Op::FillCompound { .. }
             | Op::FillArea { .. }
@@ -439,6 +480,7 @@ impl Shape {
         };
         let total: f32 = self.ops.iter().map(|op| match op {
             Op::Stroke { points, closed, .. } | Op::StrokeStyled { points, closed, .. } => len(points, *closed),
+            Op::Segment { a, b, .. } => dist(*a, *b),
             _ => 0.0,
         }).sum();
         let (from, at) = (start * total, t * total);
@@ -487,6 +529,20 @@ impl Shape {
                     }
                     done += l;
                 }
+                Op::Segment { a, b, width, cap, color } => {
+                    let l = dist(*a, *b);
+                    let (lo, hi) = (from.max(done), at.min(done + l));
+                    if lo <= done && hi >= done + l {
+                        ops.push(op.clone());
+                    } else if hi > lo && l > 0.0 {
+                        let k0 = ((lo - done) / l).clamp(0.0, 1.0);
+                        let k1 = ((hi - done) / l).clamp(0.0, 1.0);
+                        let lerp = |k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+                        ops.push(Op::Segment { a: lerp(k0), b: lerp(k1), width: *width, cap: *cap, color: *color });
+                    }
+                    done += l;
+                }
+                Op::Hidden => ops.push(Op::Hidden),
                 _ => {
                     let a = fill_fade(total, done, at, t);
                     if a <= 0.0 {
@@ -504,13 +560,13 @@ impl Shape {
                         | Op::FillCompoundGradient { gradient, .. }
                         | Op::FillAreaGradient { gradient, .. }
                         | Op::RectGradient { gradient, .. } => *gradient = gradient.with_alpha(a),
-                        Op::Stroke { .. } | Op::StrokeStyled { .. } => unreachable!(),
+                        Op::Stroke { .. } | Op::StrokeStyled { .. } | Op::Segment { .. } | Op::Hidden => unreachable!(),
                     }
                     ops.push(next);
                 }
             }
         }
-        Shape { ops, view_box: self.view_box }
+        Shape { ops, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }
 }
 

@@ -501,6 +501,14 @@ impl RuntimeCore {
             && (!self.track_marks || self.marks.len() == self.instances.len())
     }
 
+    /// Frame preconditions for `try_splice_dirty_versioned_shapes` on a quiet fallback draw
+    /// (`Hold` -> `Live` promotion). Permits active painted loops and animated icons when every
+    /// spliced leaf is zero-shift (`delta == 0`) and disjoint from `CyclePaint` slots so fallback
+    /// quiet draws avoid running a second full `self.build()`.
+    pub(super) fn quiet_splice_frame_preconditions(&self) -> bool {
+        self.paint.fast.can_reuse_keep_same_frame() && self.loop_shape_splice_preconditions()
+    }
+
     /// Frame preconditions for zero-shift in-place `VersionedShapeSlot` splicing inside
     /// `RuntimeCore::loop_step` (permits active painted loops and animated icons because instance
     /// counts stay unchanged and `CyclePaint` indices are never shifted or reset).
@@ -677,19 +685,22 @@ impl RuntimeCore {
     }
 
     /// Commits planned same-length shape splices into `self.instances` inside `loop_step`,
-    /// publishes staged shapes into `ShapeBuilder`, bumps `cycles.paint` so a missed drawable
-    /// never desyncs `arm_loop`'s `held_paint` shadow, and restores the reusable scratch buffer.
+    /// publishes staged shapes into `ShapeBuilder`, records spliced ranges on `CyclePaint` so a
+    /// missed drawable never desyncs `held` while keeping `held_paint` valid for `arm_loop_inline`,
+    /// and restores the reusable scratch buffer.
     pub(in crate::runtime::paint) fn apply_loop_shape_splices(
         &mut self,
         mut plan: LoopShapePlan,
-        patched: &mut Vec<u32>,
     ) {
         let s = self.env.scale;
         for p in &mut plan.patches {
             let new_slice = &plan.scratch[p.scratch_start..p.scratch_end];
             if !new_slice.is_empty() {
                 self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
-                patched.extend((p.abs_start as u32)..(p.abs_end as u32));
+                self.paint
+                    .keep
+                    .cycles
+                    .record_spliced_shape_range((p.abs_start as u32)..(p.abs_end as u32));
                 if self.track_marks {
                     self.marks[p.abs_start..p.abs_end].fill(p.mark);
                     if p.mark != 0 { self.paint.has_compositor_markers = true; }
@@ -708,10 +719,10 @@ impl RuntimeCore {
             }
         }
         if !plan.patches.is_empty() {
-            // Bump `paint_id` without clearing `CyclePaint` slots so `Renderer::arm_loop` falls
-            // back to `Damage::plan` partial upload until `held_paint` catches up (missed-drawable
-            // safe; avoids stale shape instances and `block_hash.rs:413` mismatches).
-            self.paint.keep.cycles.bump_paint();
+            // Keep `cycles.paint` unchanged so `Renderer::arm_loop_inline` keeps matching
+            // `held_paint` instead of falling back to full `Damage::plan`; missed-drawable safety
+            // is preserved by re-including `cycles.spliced_shape_ranges` in `patched` until the
+            // next full paint or `bump_paint`.
             self.paint.fast.invalidate_idle();
         }
         plan.scratch.clear();

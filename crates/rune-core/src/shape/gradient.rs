@@ -516,6 +516,14 @@ impl super::Shape {
                 cap: *cap,
                 color: *color,
             },
+            super::Op::Segment { a, b, width, cap, color } => super::Op::Segment {
+                a: rot(*a),
+                b: rot(*b),
+                width: *width,
+                cap: *cap,
+                color: *color,
+            },
+            super::Op::Hidden => super::Op::Hidden,
             super::Op::StrokeStyled { points, closed, width, style, color } => super::Op::StrokeStyled {
                 points: points.iter().copied().map(rot).collect(),
                 closed: *closed,
@@ -572,7 +580,7 @@ impl super::Shape {
                 gradient: gradient.rotated(radians, pivot),
             },
         }).collect();
-        super::Shape { ops, view_box: self.view_box }
+        super::Shape { ops, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }
 }
 

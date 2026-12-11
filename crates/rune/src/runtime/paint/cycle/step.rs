@@ -389,7 +389,10 @@ impl RuntimeCore {
             self.apply_caret_pulse(cp, wall, &mut patched);
         }
         if let Some(sp) = shape_plan {
-            self.apply_loop_shape_splices(sp, &mut patched);
+            self.apply_loop_shape_splices(sp);
+        }
+        for range in &self.paint.keep.cycles.spliced_shape_ranges {
+            patched.extend(range.start..range.end);
         }
         self.rearm_loop_wake(icon_wake);
         if rewind_active {
