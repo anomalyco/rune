@@ -1,7 +1,10 @@
 //! Budgeted `end_frame`, `trim_unused`, `rest`, `rest_unseen`, and OS memory-pressure
 //! lifecycle transitions for [`ImageAtlas`].
 
-use super::super::{ImageAtlas, ImagePage, PAGE0_UNSHOWN_GRACE_FRAMES, RelocatedSlot};
+use super::super::{
+    IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, ImageAtlas, ImagePage,
+    PAGE0_UNSHOWN_GRACE_FRAMES, RelocatedSlot,
+};
 use crate::residency;
 
 impl ImageAtlas {
@@ -53,6 +56,9 @@ impl ImageAtlas {
         if plan.excess_tail_bytes > 0 {
             self.evict_excess_tail_slots(plan.excess_tail_bytes);
         }
+        // Unmanaged `Pixels` shelves stay governed by the legacy atlas slot/byte/page caps even
+        // while a process-wide GPU residency budget is active for `ImageCache` heads and tails.
+        self.enforce_unmanaged_bounds();
 
         self.retain_starts();
         for slot in self.slots.values_mut() {
@@ -73,11 +79,68 @@ impl ImageAtlas {
             .rposition(|(i, page)| page.live_slots > 0 || held(i))
             .map_or(0, |i| i + 1);
         self.pages.truncate(keep);
+        if self.pages.len() > IMAGE_ATLAS_MAX_PAGES
+            && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
+        {
+            for slot in self.slots.values_mut() {
+                if slot.page >= IMAGE_ATLAS_MAX_PAGES
+                    && !self.pages[slot.page].is_standalone_image()
+                    && !self.pages[slot.page].is_tail_page()
+                {
+                    slot.relocate = true;
+                }
+            }
+        }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
         self.sync_budget_pages();
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
+    }
+
+    fn enforce_unmanaged_bounds(&mut self) {
+        let is_unmanaged = |p: &ImagePage| !p.is_standalone_image() && !p.is_tail_page();
+        let mut slots: usize = self.pages.iter().filter(|p| is_unmanaged(p)).map(|p| p.live_slots).sum();
+        let mut bytes: usize = self.pages.iter().filter(|p| is_unmanaged(p)).map(ImagePage::pixel_bytes).sum();
+        let mut active: usize = self.pages.iter().filter(|p| is_unmanaged(p) && p.is_active()).count();
+        let over = |slots: usize, bytes: usize, active: usize| {
+            slots > IMAGE_ATLAS_MAX_SLOTS
+                || bytes > IMAGE_ATLAS_MAX_BYTES
+                || active > IMAGE_ATLAS_MAX_PAGES
+        };
+        if !over(slots, bytes, active) {
+            return;
+        }
+        let mut evictable: Vec<((u64, usize), u64)> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| !s.touched && is_unmanaged(&self.pages[s.page]))
+            .map(|(&k, s)| (k, s.last_frame))
+            .collect();
+        evictable.sort_unstable_by_key(|&(k, last)| (last, k));
+        let deferred = self.deferred_pages();
+        for (key, _) in evictable {
+            if !over(slots, bytes, active) {
+                break;
+            }
+            if let Some(s) = self.slots.remove(&mut self.pages, &key) {
+                slots -= 1;
+                let page = &mut self.pages[s.page];
+                page.free_rect(s.x, s.y, s.w);
+                if !deferred.get(s.page).copied().unwrap_or(false) && page.live_slots == 0 {
+                    bytes -= page.pixel_bytes();
+                    active -= usize::from(page.is_active());
+                    page.empty();
+                }
+            }
+        }
+        if bytes > IMAGE_ATLAS_MAX_BYTES {
+            for page in &mut self.pages {
+                if is_unmanaged(page) {
+                    page.shrink_to_fit_rows();
+                }
+            }
+        }
     }
 
     fn evict_excess_tail_slots(&mut self, mut need_bytes: u64) {

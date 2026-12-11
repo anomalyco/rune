@@ -8,7 +8,6 @@ pub(crate) enum PendingData {
     /// Snapshotted block-compressed tail bytes (for a `with_gpu_only(true)` image whose head was
     /// uploaded off-thread via `Image::warm()` before first draw).
     BlockTail {
-        format: crate::BlockFormat,
         srgb: bool,
         bytes: std::sync::Arc<[u8]>,
     },

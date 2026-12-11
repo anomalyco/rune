@@ -520,7 +520,7 @@ impl ImageAtlas {
             slot_h: h,
             level,
             frame: 0,
-            data: PendingData::BlockTail { format, srgb, bytes },
+            data: PendingData::BlockTail { srgb, bytes },
         });
         page.mark_dirty_rows(y, y + h);
         self.sync_budget_pages();
@@ -623,7 +623,7 @@ impl ImageAtlas {
                         }
                     }
                 }
-                PendingData::BlockTail { srgb, bytes, .. } => {
+                PendingData::BlockTail { srgb, bytes } => {
                     if native_ok {
                         let pw = p.w.next_multiple_of(bw);
                         let ph = p.h.next_multiple_of(bh);

@@ -422,8 +422,8 @@ impl Renderer {
 
     #[cfg(any(target_os = "macos", target_os = "android"))]
     #[inline]
-    pub(crate) fn note_plain_submit(&self) {
-        self.core.note_plain_submit();
+    pub(crate) fn note_plain_submit(&self) -> rune_render::PlainSubmitPinGuard {
+        self.core.note_plain_submit()
     }
 
     #[inline]

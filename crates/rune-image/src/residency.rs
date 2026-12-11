@@ -121,7 +121,7 @@ pub struct HeadRegistration {
     pub source_id: u64,
     pub generation: u64,
     pub bytes: u64,
-    pub live: Weak<FrameInner>,
+    pub(crate) live: Weak<FrameInner>,
     pub atlas_id: Option<u64>,
     pub control: Option<Arc<dyn GpuHeadControl>>,
     pub supports_purgeable: bool,

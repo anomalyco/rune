@@ -507,7 +507,7 @@ impl Renderer {
     /// Advances native-surface importer frame generation and records first-frame submission when
     /// a plain worker-thread submission bypasses [`Self::submit`].
     #[cfg(any(target_os = "macos", target_os = "android"))]
-    pub fn note_plain_submit(&self) {
+    pub fn note_plain_submit(&self) -> crate::PlainSubmitPinGuard {
         #[cfg(feature = "media")]
         if let Some(s) = &self.surfaces {
             s.note_frame_submitted();
@@ -515,7 +515,7 @@ impl Renderer {
             importer.note_frame_submitted();
         }
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
-        self.uploads.pinned_budget_atlases.unpin_all();
+        self.uploads.pinned_budget_atlases.take_guard()
     }
 
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4]) {

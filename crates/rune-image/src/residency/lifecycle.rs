@@ -119,7 +119,10 @@ pub(crate) fn touch_warm_source(source_id: u64) {
             {
                 rec.state = HeadState::Resident;
                 rec.last_touch = touch;
-                let _excess = c.enforce_locked(Some(key), &mut actions);
+                // Do not protect an undrawn head promoted by `warm()`: `last_touch` already gives
+                // it newest-LRU priority when `budget.resident` can fit it, while `resident == 0`
+                // stays strictly bounded.
+                let _excess = c.enforce_locked(None, &mut actions);
             }
         } else if let Some(rec) = c.heads.remove(&key)
             && let Some(old_ctrl) = rec.control

@@ -38,6 +38,27 @@ impl PinnedBudgetAtlases {
             rune_image::unpin_atlas_after_submit(id);
         }
     }
+
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    pub(crate) fn take_guard(&self) -> PlainSubmitPinGuard {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        PlainSubmitPinGuard(std::mem::take(&mut *list))
+    }
+}
+
+/// Guard returned by [`Renderer::note_plain_submit`] that keeps drawn budgeted image heads pinned
+/// across off-thread `PresentWorker` handoff until `queue.submit` finishes (or the guard drops).
+#[cfg(any(target_os = "macos", target_os = "android"))]
+#[must_use = "drop after queue.submit completes so drawn image heads stay pinned through handoff"]
+pub struct PlainSubmitPinGuard(Vec<u64>);
+
+#[cfg(any(target_os = "macos", target_os = "android"))]
+impl Drop for PlainSubmitPinGuard {
+    fn drop(&mut self) {
+        for id in self.0.drain(..) {
+            rune_image::unpin_atlas_after_submit(id);
+        }
+    }
 }
 
 impl Drop for PinnedBudgetAtlases {

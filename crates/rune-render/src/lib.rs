@@ -125,6 +125,9 @@ pub use gpu_timer::{
     SlotEvent, SlotPhase, step_slot, ticks_to_gpu_us,
 };
 pub use host::{DeviceKey, HostDeviceHooks};
+#[cfg(any(target_os = "macos", target_os = "android"))]
+#[doc(hidden)]
+pub use upload::PlainSubmitPinGuard;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{NativeHostServices, register_native_host_services};
 #[cfg(target_arch = "wasm32")]
