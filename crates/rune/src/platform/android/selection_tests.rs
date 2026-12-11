@@ -1,7 +1,8 @@
 use super::selection::{
     self, CARET_HANDLE_TIMEOUT_SECS, Effect, Event, HANDLE_TARGET_DP, HandleKind, HandlePose,
-    Mode, Presentation, State, TOOLBAR_COPY, TOOLBAR_CUT, TOOLBAR_SELECT_ALL, ToolbarActions,
-    step,
+    MAX_TOOLBAR_SUGGESTIONS, Mode, Presentation, State, TOOLBAR_COPY, TOOLBAR_CUT,
+    TOOLBAR_LEARN_SPELLING, TOOLBAR_SELECT_ALL, TOOLBAR_SUGGESTION_BASE, ToolbarActions,
+    ToolbarMenu, step,
 };
 use crate::runtime::selection::touch_ui::{
     HandleAnchor, TouchSelectionKind, TouchSelectionSnapshot,
@@ -75,7 +76,7 @@ fn toolbar_content_rect_clears_foot_of_48dp_handle_targets() {
     let mut st = State::default();
     let actions = ToolbarActions(ToolbarActions::CUT | ToolbarActions::COPY | ToolbarActions::PASTE);
     let snap = range_snap(anchor(20.0, 100.0, 120.0, true), anchor(110.0, 100.0, 120.0, true), [20.0, 100.0, 110.0, 120.0]);
-    let eff: Vec<_> = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(snap), menu: Some(actions) }).into_iter().collect();
+    let eff: Vec<_> = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(snap), menu: Some(ToolbarMenu::from_actions(actions)) }).into_iter().collect();
     let [Effect::Apply(p)] = eff.as_slice() else { panic!("expected single Apply, got {eff:?}") };
     assert_eq!(p.toolbar_actions, actions);
     assert_eq!(p.toolbar_rect, [20.0, 100.0, 110.0, 120.0 + HANDLE_TARGET_DP]);
@@ -86,13 +87,14 @@ fn dragging_handle_hides_toolbar_tracks_magnifier_and_reopens_toolbar_on_release
     let mut st = State::default();
     let actions = ToolbarActions(ToolbarActions::COPY);
     let snap = range_snap(anchor(20.0, 50.0, 70.0, true), anchor(90.0, 50.0, 70.0, true), [20.0, 50.0, 90.0, 70.0]);
-    let _ = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(snap), menu: Some(actions) });
+    let sync0 = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(snap), menu: Some(ToolbarMenu::from_actions(actions)) });
+    assert!(!sync0.is_empty());
 
     // Grabbing End dismisses open text menu, grabs runtime handle, hides toolbar, shows magnifier.
     let grab: Vec<_> = step(&mut st, Event::HandleGrab { handle: HandleKind::End, x: 90.0, y: 60.0 }).into_iter().collect();
     assert!(grab.contains(&Effect::ResolveTextMenu(None)));
     assert!(grab.contains(&Effect::GrabHandle { handle: HandleKind::End, x: 90.0, y: 60.0 }));
-    let applied = grab.iter().find_map(|e| match e { Effect::Apply(p) => Some(*p), _ => None }).unwrap();
+    let applied = grab.iter().find_map(|e| match e { Effect::Apply(p) => Some(p.clone()), _ => None }).unwrap();
     assert!(applied.toolbar_actions.is_empty(), "toolbar hides during handle drag");
     assert_eq!(applied.magnifier, Some((90.0, 60.0)), "magnifier tracks active handle midpoint");
 
@@ -107,7 +109,7 @@ fn dragging_handle_hides_toolbar_tracks_magnifier_and_reopens_toolbar_on_release
     let rel: Vec<_> = step(&mut st, Event::HandleRelease { now: 1.2 }).into_iter().collect();
     assert!(rel.contains(&Effect::ReleaseHandle));
     assert!(rel.contains(&Effect::RequestTextMenu));
-    let rel_p = rel.iter().find_map(|e| match e { Effect::Apply(p) => Some(*p), _ => None }).unwrap();
+    let rel_p = rel.iter().find_map(|e| match e { Effect::Apply(p) => Some(p.clone()), _ => None }).unwrap();
     assert_eq!(rel_p.magnifier, None);
 }
 
@@ -116,7 +118,8 @@ fn clipped_handles_hide_and_reappear_when_scrolled_back() {
     let mut st = State::default();
     let actions = ToolbarActions(ToolbarActions::COPY);
     let vis = range_snap(anchor(20.0, 50.0, 70.0, true), anchor(90.0, 50.0, 70.0, true), [20.0, 50.0, 90.0, 70.0]);
-    let _ = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(vis), menu: Some(actions) });
+    let sync0 = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(vis), menu: Some(ToolbarMenu::from_actions(actions)) });
+    assert!(!sync0.is_empty());
 
     // Scrolled completely offscreen: both handles and toolbar hide.
     let off = range_snap(anchor(20.0, -40.0, -20.0, false), anchor(90.0, -40.0, -20.0, false), [0.0; 4]);
@@ -136,7 +139,8 @@ fn suspend_and_resume_survive_home_and_rotation() {
     let mut st = State::default();
     let actions = ToolbarActions(ToolbarActions::CUT | ToolbarActions::COPY);
     let snap = range_snap(anchor(20.0, 50.0, 70.0, true), anchor(90.0, 50.0, 70.0, true), [20.0, 50.0, 90.0, 70.0]);
-    let _ = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(snap), menu: Some(actions) });
+    let sync0 = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(snap), menu: Some(ToolbarMenu::from_actions(actions)) });
+    assert!(!sync0.is_empty());
 
     // Home / rotation suspends native overlays without clearing selection.
     let susp: Vec<_> = step(&mut st, Event::Suspend).into_iter().collect();
@@ -144,11 +148,12 @@ fn suspend_and_resume_survive_home_and_rotation() {
     assert!(st.suspended);
 
     // Resume + post-rotation Sync restores handles at new coordinates and requests fresh toolbar.
-    let _ = step(&mut st, Event::Resume);
+    let resume0 = step(&mut st, Event::Resume);
+    assert!(!resume0.is_empty());
     let rotated = range_snap(anchor(30.0, 80.0, 100.0, true), anchor(120.0, 80.0, 100.0, true), [30.0, 80.0, 120.0, 100.0]);
     let res: Vec<_> = step(&mut st, Event::Sync { now: 2.0, snapshot: Some(rotated), menu: None }).into_iter().collect();
     assert!(res.contains(&Effect::RequestTextMenu), "toolbar must restore after Home/rotation");
-    let p = res.iter().find_map(|e| match e { Effect::Apply(p) => Some(*p), _ => None }).unwrap();
+    let p = res.iter().find_map(|e| match e { Effect::Apply(p) => Some(p.clone()), _ => None }).unwrap();
     assert_eq!(p.start, Some(HandlePose { x: 30.0, top: 80.0, bottom: 100.0 }));
     assert_eq!(p.end, Some(HandlePose { x: 120.0, top: 80.0, bottom: 100.0 }));
 }
@@ -156,13 +161,15 @@ fn suspend_and_resume_survive_home_and_rotation() {
 #[test]
 fn caret_tap_toggles_toolbar_and_select_all_reopens_toolbar() {
     let mut st = State::default();
-    let _ = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(caret_snap(anchor(40.0, 10.0, 30.0, true), 1)), menu: None });
+    let sync0 = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(caret_snap(anchor(40.0, 10.0, 30.0, true), 1)), menu: None });
+    assert!(!sync0.is_empty());
     let tap: Vec<_> = step(&mut st, Event::CaretHandleTapped { now: 1.5 }).into_iter().collect();
     assert_eq!(tap, [Effect::RequestTextMenu]);
 
     // Toolbar opens -> caret auto-hide timer suspends while toolbar is open.
     let paste_all = ToolbarActions(ToolbarActions::PASTE | ToolbarActions::SELECT_ALL);
-    let _ = step(&mut st, Event::Sync { now: 1.6, snapshot: Some(caret_snap(anchor(40.0, 10.0, 30.0, true), 1)), menu: Some(paste_all) });
+    let sync1 = step(&mut st, Event::Sync { now: 1.6, snapshot: Some(caret_snap(anchor(40.0, 10.0, 30.0, true), 1)), menu: Some(ToolbarMenu::from_actions(paste_all)) });
+    assert!(!sync1.is_empty());
     assert_eq!(st.wake_after_secs(1.6), None);
 
     // Picking Select All resolves select-all and reopens toolbar on the next range Sync.
@@ -201,4 +208,55 @@ fn toolbar_actions_respect_enabled_items_and_empty_field_select_all() {
     assert_eq!(HandleKind::Start.to_runtime(), crate::runtime::selection::touch_ui::Handle::Start);
     assert_eq!(HandleKind::End.to_runtime(), crate::runtime::selection::touch_ui::Handle::End);
     assert_eq!(HandleKind::Caret.to_runtime(), crate::runtime::selection::touch_ui::Handle::Caret);
+}
+
+#[test]
+fn toolbar_menu_extracts_and_resolves_spellcheck_suggestions_and_learn_spelling() {
+    let popup = PopupMenu::new()
+        .item(PopupItem::new("suggestion-0", "hello"))
+        .item(PopupItem::new("suggestion-1", "help"))
+        .item(PopupItem::new("suggestion-2", "halo"))
+        .item(PopupItem::new("suggestion-3", "hero"))
+        .item(PopupItem::new("suggestion-4", "held"))
+        .item(PopupItem::new("suggestion-5", "overflow"))
+        .item(PopupItem::new("learn-spelling", "Learn Spelling"))
+        .item(PopupItem::new("cut", "Cut"))
+        .item(PopupItem::new("copy", "Copy"))
+        .item(PopupItem::new("paste", "Paste"))
+        .item(PopupItem::new("select-all", "Select All"));
+
+    let toolbar = ToolbarMenu::from_popup_menu(&popup, true);
+    assert_eq!(toolbar.suggestions.len(), MAX_TOOLBAR_SUGGESTIONS);
+    assert_eq!(
+        toolbar.suggestions.iter().map(|s| &**s).collect::<Vec<_>>(),
+        vec!["hello", "help", "halo", "hero", "held"]
+    );
+    assert!(toolbar.actions.contains(ToolbarActions::LEARN_SPELLING));
+    assert_eq!(toolbar.learn_label.as_deref(), Some("Learn Spelling"));
+
+    // Verify action_id mappings for suggestions and learn-spelling.
+    assert_eq!(ToolbarActions::action_id(TOOLBAR_LEARN_SPELLING), Some("learn-spelling"));
+    assert_eq!(ToolbarActions::action_id(TOOLBAR_SUGGESTION_BASE), Some("suggestion-0"));
+    assert_eq!(ToolbarActions::action_id(TOOLBAR_SUGGESTION_BASE + 4), Some("suggestion-4"));
+    assert_eq!(ToolbarActions::action_id(TOOLBAR_SUGGESTION_BASE + 5), None);
+
+    // State machine surfaces suggestions in Presentation and resolves picked suggestion cleanly.
+    let mut st = State::default();
+    let snap = range_snap(anchor(10.0, 40.0, 60.0, true), anchor(60.0, 40.0, 60.0, true), [10.0, 40.0, 60.0, 60.0]);
+    let eff: Vec<_> = step(&mut st, Event::Sync { now: 1.0, snapshot: Some(snap), menu: Some(toolbar.clone()) }).into_iter().collect();
+    let [Effect::Apply(p)] = eff.as_slice() else { panic!("expected Apply, got {eff:?}") };
+    assert_eq!(p.toolbar_suggestions, toolbar.suggestions);
+    assert_eq!(p.toolbar_learn_label.as_deref(), Some("Learn Spelling"));
+
+    let pick: Vec<_> = step(&mut st, Event::ToolbarAction { code: TOOLBAR_SUGGESTION_BASE + 1, now: 1.5 }).into_iter().collect();
+    assert!(pick.contains(&Effect::ResolveTextMenu(Some("suggestion-1"))));
+    let cleared = pick.iter().find_map(|e| match e { Effect::Apply(p) => Some(p.clone()), _ => None }).unwrap();
+    assert!(cleared.toolbar_suggestions.is_empty());
+    assert!(cleared.toolbar_actions.is_empty());
+
+    // Learn Spelling resolves "learn-spelling".
+    let reopen = step(&mut st, Event::Sync { now: 2.0, snapshot: Some(snap), menu: Some(toolbar) });
+    assert!(!reopen.is_empty());
+    let learn: Vec<_> = step(&mut st, Event::ToolbarAction { code: TOOLBAR_LEARN_SPELLING, now: 2.2 }).into_iter().collect();
+    assert!(learn.contains(&Effect::ResolveTextMenu(Some("learn-spelling"))));
 }

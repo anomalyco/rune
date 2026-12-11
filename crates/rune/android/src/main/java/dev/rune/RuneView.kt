@@ -126,6 +126,7 @@ open class RuneView @JvmOverloads constructor(
     private var a11yWakeRunnable: Runnable? = null
     private val clipboard: RuneClipboard
     private val credentials: RuneCredentials
+    private val spellChecker: RuneSpellChecker
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -268,6 +269,20 @@ open class RuneView @JvmOverloads constructor(
         RuneMediaPlayer.init(context)
         clipboard = RuneClipboard.getOrCreate(context)
         credentials = RuneCredentials.getOrCreate(context)
+        spellChecker = RuneSpellChecker(
+            context = context,
+            onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
+                if (!detached) {
+                    nativeSpellCheckResult(
+                        requestId,
+                        offsetsUtf16,
+                        lengthsUtf16,
+                        suggestionCounts,
+                        flatSuggestions,
+                    )
+                }
+            },
+        )
         selectionOverlay = RuneSelectionOverlay(
             hostView = this,
             onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
@@ -287,6 +302,7 @@ open class RuneView @JvmOverloads constructor(
         syncSystemAccessibility()
         val initialLocales = localeTags()
         val pendingSavedState = takeStagedSavedState()
+        spellChecker.updateLocale(initialLocales)
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
             cancelParkedHostWatchdog(retainedHostToken)
             nativeSetLocales(initialLocales)
@@ -340,6 +356,7 @@ open class RuneView @JvmOverloads constructor(
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
+        spellChecker.releaseSession()
         super.onDetachedFromWindow()
     }
 
@@ -909,7 +926,11 @@ open class RuneView @JvmOverloads constructor(
     }
 
     private fun syncLocales(config: Configuration = resources.configuration) {
-        if (!detached) nativeSetLocales(localeTags(config))
+        if (!detached) {
+            val tags = localeTags(config)
+            spellChecker.updateLocale(tags)
+            nativeSetLocales(tags)
+        }
     }
 
     private fun resolveThemeColor(attr: Int): Int? {
@@ -1737,6 +1758,16 @@ open class RuneView @JvmOverloads constructor(
     fun getCredentials(): RuneCredentials = credentials
 
     /**
+     * Called by Rust (`rune-spell` Android backend) to dispatch an asynchronous
+     * `SpellCheckerSession.getSentenceSuggestions` check. Returns `false` when detached or when
+     * no system spell checker is installed or enabled.
+     */
+    fun requestSpellCheck(requestId: Long, text: String, maxSuggestions: Int): Boolean {
+        if (detached) return false
+        return spellChecker.check(requestId, text, maxSuggestions)
+    }
+
+    /**
      * Called by Rust (UI thread) when the active window requests a translucent surface
      * (`WindowOptions::default().transparent(true)`) or returns to an opaque one.
      *
@@ -2249,6 +2280,7 @@ open class RuneView @JvmOverloads constructor(
 
     fun onResume() {
         if (detached) return
+        spellChecker.onResume()
         voteHighRefreshRate(holder.surface)
         registerAccessibilityObservers()
         syncLongPressTimeout()
@@ -2322,7 +2354,9 @@ open class RuneView @JvmOverloads constructor(
      */
     fun onLocalesChanged(languageTags: String) {
         if (!detached) {
-            nativeSetLocales(mergeLocaleTags(applicationLocaleTags(context), languageTags))
+            val merged = mergeLocaleTags(applicationLocaleTags(context), languageTags)
+            spellChecker.updateLocale(merged)
+            nativeSetLocales(merged)
         }
     }
 
@@ -2426,6 +2460,8 @@ open class RuneView @JvmOverloads constructor(
         hasCaret: Boolean, caretX: Float, caretTop: Float, caretBottom: Float,
         hasMagnifier: Boolean, magX: Float, magY: Float,
         toolbarActions: Int,
+        spellSuggestions: Array<String>,
+        learnSpellingLabel: String?,
         rectLeft: Float, rectTop: Float, rectRight: Float, rectBottom: Float,
     ) {
         selectionOverlay.update(
@@ -2434,6 +2470,8 @@ open class RuneView @JvmOverloads constructor(
             hasCaret, caretX, caretTop, caretBottom,
             hasMagnifier, magX, magY,
             toolbarActions,
+            spellSuggestions,
+            learnSpellingLabel,
             rectLeft, rectTop, rectRight, rectBottom,
         )
     }
@@ -2463,6 +2501,7 @@ open class RuneView @JvmOverloads constructor(
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
+        spellChecker.close()
         clearRefreshRateVote(holder.surface)
         votedRefreshHz = 0f
         cancelFrame()
@@ -2676,6 +2715,13 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeSelectionCaretTap()
     private external fun nativeSelectionToolbarAction(action: Int)
     private external fun nativeNetworkStatus(online: Boolean, expensive: Boolean, constrained: Boolean, kind: Int)
+    private external fun nativeSpellCheckResult(
+        requestId: Long,
+        offsetsUtf16: IntArray,
+        lengthsUtf16: IntArray,
+        suggestionCounts: IntArray,
+        flatSuggestions: Array<String>,
+    )
 
     companion object {
         /** Maximum saved-state payload written to an Android [Bundle] (`256 KiB`). */
