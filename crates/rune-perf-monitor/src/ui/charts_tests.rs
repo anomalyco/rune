@@ -319,8 +319,9 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
         }
     }
 
-    // Effective alpha <= 0.0005 under a 0.5-opacity ancestor (0.0008 * 0.5 == 0.0004) must still
-    // preserve constant GPU instance arity via `Shape::with_fixed_arity()`.
+    // Effective alpha <= 0.0005 on the shape leaf itself (`dim(0.5)` multiplies
+    // `0.0008 * 0.5 == 0.0004` inside `push_shape` without opening a group layer) must still
+    // preserve constant GPU instance arity and emit zero-extent hidden placeholders.
     struct FadedAllocHarness {
         theme: PerfTheme,
         rev: Rc<Cell<u64>>,
@@ -329,24 +330,22 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
     fn faded_alloc_view(st: &FadedAllocHarness, _: &mut Cx<FadedAllocHarness>) -> El {
         let theme = st.theme;
         let ring = Rc::clone(&st.ring);
-        el().size(120.0, 20.0).opacity(0.5).child(
-            el().key("faded-alloc").size(120.0, 20.0).shape_with_rev(
-                Rc::clone(&st.rev),
-                move |size, scale, shape| {
-                    build_live_shape(
-                        PerfChartKind::Alloc,
-                        &ring.borrow(),
-                        5.0,
-                        16.0,
-                        &theme,
-                        size,
-                        scale,
-                        &ChartOpts::default(),
-                        shape,
-                    )
-                },
-            ),
-        )
+        el().key("faded-alloc")
+            .size(120.0, 20.0)
+            .dim(0.5)
+            .shape_with_rev(Rc::clone(&st.rev), move |size, scale, shape| {
+                build_live_shape(
+                    PerfChartKind::Alloc,
+                    &ring.borrow(),
+                    5.0,
+                    16.0,
+                    &theme,
+                    size,
+                    scale,
+                    &ChartOpts::default(),
+                    shape,
+                )
+            })
     }
     let mut faded_theme = PerfTheme::dark();
     faded_theme.chart_alloc.a = 0.0008;
@@ -364,12 +363,20 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
     );
     faded_rt.frame(0.0);
     let faded_empty_count = faded_rt.instances().len();
+    assert!(faded_empty_count > 0);
     *faded_ring.borrow_mut() = make_ring(4);
     faded_rev.set(1);
     faded_rt.frame(1.0 / 60.0);
     assert_eq!(
         faded_rt.instances().len(),
         faded_empty_count,
-        "ancestor-opacity-culled live bars must still emit fixed-arity hidden placeholders"
+        "opacity-culled live bars must preserve constant GPU instance arity"
+    );
+    assert!(
+        faded_rt
+            .instances()
+            .iter()
+            .all(|q| q.rect[2] == 0.0 && q.rect[3] == 0.0 && q.clip == [0.0; 4]),
+        "every alpha-culled populated slot must emit a zero-extent hidden placeholder"
     );
 }
