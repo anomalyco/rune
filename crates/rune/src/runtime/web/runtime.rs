@@ -127,6 +127,7 @@ pub(crate) struct Mirror {
     pub secure: bool,
     pub single_line: bool,
     pub input_mode: crate::InputMode,
+    pub enter_key_hint: Option<crate::EnterKeyHint>,
     pub autofill: Option<crate::Autofill>,
     pub peer: Option<CredentialPeer>,
     pub test_id: String,
@@ -192,7 +193,7 @@ impl Mirror {
 
     #[cfg(test)]
     fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_with(key, edit, false, crate::InputMode::Text, None, None, "", false)
+        self.update_with(key, edit, false, crate::InputMode::Text, None, None, None, "", false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,6 +203,7 @@ impl Mirror {
         edit: Option<&crate::TextEdit>,
         single_line: bool,
         input_mode: crate::InputMode,
+        enter_key_hint: Option<crate::EnterKeyHint>,
         autofill: Option<crate::Autofill>,
         peer: Option<CredentialPeer>,
         test_id: &str,
@@ -219,6 +221,7 @@ impl Mirror {
             && self.secure == secure
             && self.single_line == single_line
             && self.input_mode == input_mode
+            && self.enter_key_hint == enter_key_hint
             && self.autofill == autofill
             && self.peer == peer
             && self.test_id == test_id
@@ -230,7 +233,8 @@ impl Mirror {
         self.app_ime = app_ime;
         self.text.clear(); self.text.push_str(text);
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
-        self.single_line = single_line; self.input_mode = input_mode; self.autofill = autofill;
+        self.single_line = single_line; self.input_mode = input_mode;
+        self.enter_key_hint = enter_key_hint; self.autofill = autofill;
         self.peer = peer;
         self.test_id.clear(); self.test_id.push_str(test_id);
         true
@@ -300,12 +304,13 @@ impl RuntimeCore {
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
         let input = self.focused_input()?;
         let access = input.access.clone()?;
-        let (single_line, input_mode, autofill) = (input.single_line, input.input_mode, input.autofill);
+        let (single_line, input_mode, enter_key_hint, autofill) =
+            (input.single_line, input.input_mode, input.enter_key_hint, input.autofill);
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
         let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
         let edit = access(app.states())?;
-        Some(mirror.update_with(key, Some(edit), single_line, input_mode, autofill, peer, test_id, false))
+        Some(mirror.update_with(key, Some(edit), single_line, input_mode, enter_key_hint, autofill, peer, test_id, false))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -429,13 +434,14 @@ impl RuntimeCore {
                     Some(&input.edit),
                     input.single_line,
                     input.input_mode,
+                    input.enter_key_hint,
                     input.autofill,
                     peer,
                     self.focused_input_test_id(),
                     false,
                 )
             }
-            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, "", self.web_has_app_ime()),
+            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, None, "", self.web_has_app_ime()),
         }
     }
 
@@ -627,8 +633,14 @@ impl RuntimeCore {
                     edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
                     return EditOutcome::default();
                 }
+                let expected_len = edit.text.len().saturating_sub(b - a).saturating_add(text.len());
                 edit.insert_user(text);
-                if snapped { return EditOutcome::default(); }
+                // Keep `insert_user`'s caret when pill snapping, `max_len`/`input_budget`
+                // clamping, single-line stripping, or multi-caret editing diverged from the
+                // browser's optimistic post-edit length.
+                if snapped || edit.text.len() != expected_len {
+                    return EditOutcome::default();
+                }
             }
             if let Some((anchor, focus)) = number("anchor").zip(number("focus"))
                 && let Some((a, f)) = byte_at(&edit.text[base..], anchor).zip(byte_at(&edit.text[base..], focus)) {
@@ -650,3 +662,7 @@ mod tests;
 #[cfg(test)]
 #[path = "ime_tests.rs"]
 mod ime_tests;
+
+#[cfg(test)]
+#[path = "mobile_input_tests.rs"]
+mod mobile_input_tests;

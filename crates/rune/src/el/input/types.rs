@@ -1,4 +1,4 @@
-//! HTML `inputmode` and `autocomplete` hints, captured model flags, line geometry, and [`InputSpec`].
+//! HTML `inputmode`, `enterkeyhint`, and `autocomplete` hints, captured model flags, line geometry, and [`InputSpec`].
 
 use super::*;
 
@@ -112,6 +112,37 @@ html_token_enum! {
         StreetAddress => "street-address",
         /// Postal or ZIP code (`autocomplete="postal-code"`).
         PostalCode => "postal-code",
+    }
+
+    /// Action label hint for the virtual keyboard's Enter / Return key ([`El::enter_key_hint`]),
+    /// following HTML's `enterkeyhint` attribute.
+    ///
+    /// Defaults to `None`. On the web, [`InputMode::Search`] implies `enterkeyhint="search"` when
+    /// no explicit hint is set, while an explicit `enter_key_hint` overrides it (on both plain and
+    /// [`secure`](El::secure) fields).
+    ///
+    /// ```
+    /// # use rune::{EnterKeyHint, TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let composer = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .enter_key_hint(EnterKeyHint::Send);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum EnterKeyHint ("The corresponding HTML `enterkeyhint` attribute value.") {
+        /// Inserts a new line (`enterkeyhint="enter"`).
+        Enter => "enter",
+        /// Finishes editing and closes the virtual keyboard (`enterkeyhint="done"`).
+        Done => "done",
+        /// Navigates to the entered target or URL (`enterkeyhint="go"`).
+        Go => "go",
+        /// Moves focus to the next field (`enterkeyhint="next"`).
+        Next => "next",
+        /// Moves focus to the previous field (`enterkeyhint="previous"`).
+        Previous => "previous",
+        /// Submits a search query (`enterkeyhint="search"`).
+        Search => "search",
+        /// Delivers the text to its target, such as a chat message (`enterkeyhint="send"`).
+        Send => "send",
     }
 }
 
@@ -338,6 +369,8 @@ pub struct InputSpec {
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
     pub(crate) input_mode: InputMode,
+    /// [`El::enter_key_hint`]: virtual keyboard Enter/Return key action hint (HTML `enterkeyhint`).
+    pub(crate) enter_key_hint: Option<EnterKeyHint>,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
     /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
