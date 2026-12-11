@@ -126,21 +126,18 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: boo
     if should_start_warp_hwnd_directly(direct_warp_hwnd, swapchain_kind, policy, env_override) {
         return prepare_warp_hwnd(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, latest);
     }
+    let mut dcomp_fallback_error = None;
     let handover = match swapchain_kind {
         wgpu::Dx12SwapchainKind::DxgiFromHwnd => None,
         wgpu::Dx12SwapchainKind::DxgiFromVisual => match Handover::new(hwnd).map_err(with_wine_hwnd_hint) {
             Ok(h) => Some(h),
             Err(error) => {
-                if should_fallback_dcomp_failure_to_warp_hwnd(
-                    defer_software,
-                    prefer_warp_hwnd,
-                    crate::gpu::pick::dxgi_has_hardware_adapter(),
-                ) && let PrepareOutcome::Ready(prepared) =
-                    prepare_warp_hwnd(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, latest)
-                {
-                    return PrepareOutcome::Ready(prepared);
+                if should_fallback_dcomp_failure_to_hwnd(policy, env_override) {
+                    dcomp_fallback_error = Some(error);
+                    None
+                } else {
+                    return PrepareOutcome::Failed(error);
                 }
-                return PrepareOutcome::Failed(error);
             }
         },
     };
@@ -189,27 +186,45 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: boo
     };
     // Reuse the active shared surface GPU when compatible instead of creating a duplicate D3D12
     // device on secondary windows or windows handing over while an overlay/peer window is live.
-    let reused = crate::render::live_surface_gpu().and_then(|gpu| {
-        if should_defer_prepared_adapter(defer_software, gpu.adapter.get_info().device_type) {
-            return None;
-        }
-        let surface = make_surface(&gpu.instance).ok()?;
-        if !crate::render::translucency::serves(&gpu, &surface, features, false) {
-            return None;
-        }
-        match setup_surface(&gpu, &surface, None) {
-            Ok(outcome) => Some((gpu, surface, outcome)),
-            Err(_) => None,
-        }
-    });
+    // Skip reuse after a DirectComposition failure because a live `DxgiFromVisual` GPU cannot
+    // create a plain HWND DX12 swap chain.
+    let reused = if dcomp_fallback_error.is_some() {
+        None
+    } else {
+        crate::render::live_surface_gpu().and_then(|gpu| {
+            if should_defer_prepared_adapter(defer_software, gpu.adapter.get_info().device_type) {
+                return None;
+            }
+            let surface = make_surface(&gpu.instance).ok()?;
+            if !crate::render::translucency::serves(&gpu, &surface, features, false) {
+                return None;
+            }
+            match setup_surface(&gpu, &surface, None) {
+                Ok(outcome) => Some((gpu, surface, outcome)),
+                Err(_) => None,
+            }
+        })
+    };
     let (gpu, surface, outcome) = match reused {
         Some(res) => res,
-        None => match Gpu::for_surface_setup(features, false, make_surface, setup_surface)
-            .map_err(format_window_setup_error)
-        {
-            Ok((gpu, surface, outcome)) => (Arc::new(gpu), surface, outcome),
-            Err(error) => return PrepareOutcome::Failed(error),
-        },
+        None => {
+            let setup_result = match dcomp_fallback_error {
+                Some(dcomp_error) => Gpu::for_surface_setup_on(
+                    Gpu::wgpu_dx12_hwnd_instance(),
+                    features,
+                    false,
+                    make_surface,
+                    setup_surface,
+                )
+                .map_err(|err| format!("{dcomp_error}; plain HWND fallback failed: {}", err.message)),
+                None => Gpu::for_surface_setup(features, false, make_surface, setup_surface)
+                    .map_err(format_window_setup_error),
+            };
+            match setup_result {
+                Ok((gpu, surface, outcome)) => (Arc::new(gpu), surface, outcome),
+                Err(error) => return PrepareOutcome::Failed(error),
+            }
+        }
     };
     let (config, mut renderer) = match outcome {
         SetupOutcome::Ready(ready) => *ready,

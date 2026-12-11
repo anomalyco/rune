@@ -178,17 +178,18 @@ pub(crate) const fn should_start_warp_hwnd_directly(
         && should_prefer_warp_hwnd_handover(policy, env_override)
 }
 
-/// Whether `prepare` should fall back to `prepare_warp_hwnd` when DirectComposition `Handover::new`
-/// fails: only when software adapters are allowed (`!defer_software`), WARP HWND handover is
-/// preferred (`Policy::Automatic` without `WGPU_DX12_PRESENTATION_SYSTEM=visual`), and DXGI did
-/// not confirm a hardware adapter (`has_hardware_dxgi != Some(true)`), so a real hardware GPU is
-/// never silently downgraded to WARP.
-pub(crate) const fn should_fallback_dcomp_failure_to_warp_hwnd(
-    defer_software: bool,
-    prefer_warp_hwnd: bool,
-    has_hardware_dxgi: Option<bool>,
+/// Whether `prepare` should fall back from a failed DirectComposition `Handover::new` to a plain
+/// HWND swap chain (`Gpu::wgpu_dx12_hwnd_instance()`) while keeping normal hardware-first adapter
+/// selection and `should_defer_prepared_adapter`.
+///
+/// Only applies under `Policy::Automatic` without an explicit
+/// `WGPU_DX12_PRESENTATION_SYSTEM=visual` override, so pinned adapters and explicit visual-mode
+/// requests preserve the original DirectComposition error unchanged.
+pub(crate) const fn should_fallback_dcomp_failure_to_hwnd(
+    policy: Policy,
+    env_override: Option<wgpu::Dx12SwapchainKind>,
 ) -> bool {
-    !defer_software && prefer_warp_hwnd && !matches!(has_hardware_dxgi, Some(true))
+    should_prefer_warp_hwnd_handover(policy, env_override)
 }
 
 /// Whether `prepare` (having opened an uncommitted DirectComposition `Handover`) should drop the
@@ -314,3 +315,6 @@ const TRIES: u8 = 3;
 #[cfg(test)]
 #[path = "handover_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "handover_gpu_tests.rs"]
+mod gpu_tests;
