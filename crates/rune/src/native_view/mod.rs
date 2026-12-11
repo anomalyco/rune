@@ -16,17 +16,25 @@
 //!   `CATransaction` as the Metal drawable (sharing `presentsWithTransaction` with
 //!   `El::system_material` and dropping it automatically once settled). On iOS, container frames
 //!   and clips commit inside an action-disabled `CATransaction` each drawn frame.
-//! - **Modals and `El::inert`:** Because native subviews composite above `CAMetalLayer`, a host
-//!   behind an active [`El::modal`](crate::El::modal) is omitted from [`Runtime::native_views`]
-//!   and hidden until the modal closes (and skipped in Tab order). A host inside an
-//!   [`El::inert`](crate::El::inert) subtree without a modal stays visible with hit-testing
-//!   disabled (`inert: true`) and is skipped in Tab order.
+//! - **Modals, non-modal overlays, and `El::inert`:** Because native subviews composite above
+//!   `CAMetalLayer` / Win32 swap chains, a host behind an active [`El::modal`](crate::El::modal)
+//!   is omitted from [`Runtime::native_views`] and hidden until the modal closes (and skipped in
+//!   Tab order). Non-modal overlays painted above a host (anchored popovers, popup menu
+//!   fallbacks, `El::help` tooltips, toasts, drag previews, and higher `paint_order` elements)
+//!   are recorded on [`NativeViewDraw::occluders`] and punched out of the host's visible and
+//!   hit-test region (`CAShapeLayer` mask + `hitTest:` cutout on macOS and iOS; subtracted
+//!   `HRGN` via `SetWindowRgn` on Windows). A host inside an [`El::inert`](crate::El::inert)
+//!   subtree without a modal stays visible with hit-testing disabled (`inert: true`) and is
+//!   skipped in Tab order.
 //! - **Cross-platform:** Off macOS, iOS, and Windows (or when created off the main thread in
 //!   headless tests on Apple platforms), [`NativeView`] stays a lightweight cloneable token whose
 //!   [`HasWindowHandle::window_handle`] returns `Err(HandleError::Unavailable)` and whose
 //!   [`NativeView::in_window`] returns `false`, while layout, clipping, and
 //!   [`Runtime::native_views`] remain identical so apps compile without `#[cfg]` clutter.
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) mod apple_mask;
+pub(crate) mod cutout;
 pub(crate) mod focus;
 #[cfg(target_os = "ios")]
 pub(crate) mod ios;
@@ -41,6 +49,8 @@ mod focus_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
 #[cfg(test)]
+mod occlusion_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
@@ -51,6 +61,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::Occluder;
+
+use self::cutout::{ClipCutout, clip_cutouts_from_draw};
 use self::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 
 use rune_motion::NodeId;
@@ -307,6 +320,15 @@ pub struct NativeViewDraw {
     /// Inside an [`El::inert`](crate::El::inert) subtree: container stays visible, hit-testing is
     /// disabled, and Tab skips it.
     pub inert: bool,
+    /// Visible Rune surfaces painted strictly above this hosted view that intersect its visible
+    /// bounds (anchored popovers, popup menu fallbacks, `El::help` tooltips, toasts, drag
+    /// previews, and higher `paint_order` overlays), in back-to-front paint order and physical
+    /// pixels (matching [`Self::rect`] and [`Self::clip`]).
+    ///
+    /// Empty when nothing is drawn above this view. Platform hosts automatically cut these
+    /// regions out of the hosted container's visible and hit-test area, and apps with custom
+    /// child-view integration can read them directly via [`Self::occluders_points`].
+    pub occluders: Vec<Occluder>,
     /// Weak handle to the slot so the frame draw list never extends a dropped [`NativeView`]'s
     /// lifetime.
     #[cfg_attr(
@@ -328,7 +350,22 @@ impl NativeViewDraw {
         )
     }
 
-    /// Compact `Copy` fingerprint for idle-frame comparison (`window::surface::Presented`) without
+    /// Visible Rune surfaces drawn above this view converted to window points using the window
+    /// backing scale (`Runtime::window_scale`).
+    pub fn occluders_points(&self, scale: f32) -> Vec<Occluder> {
+        let s = scale.max(1e-3);
+        self.occluders
+            .iter()
+            .map(|occ| Occluder {
+                rect: occ.rect.map(|v| v / s),
+                radii: occ.radii.map(|v| v / s),
+                alpha: occ.alpha,
+                color: occ.color,
+            })
+            .collect()
+    }
+
+    /// Compact fingerprint for idle-frame comparison (`window::surface::Presented`) without
     /// retaining any reference to the [`NativeView`] allocation.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
@@ -342,6 +379,7 @@ impl NativeViewDraw {
             continuous: self.continuous,
             opacity: self.opacity,
             inert: self.inert,
+            occluders: self.occluders.clone(),
         }
     }
 
@@ -364,6 +402,7 @@ impl PartialEq for NativeViewDraw {
             && self.continuous == other.continuous
             && self.opacity == other.opacity
             && self.inert == other.inert
+            && self.occluders == other.occluders
     }
 }
 
@@ -378,14 +417,15 @@ impl fmt::Debug for NativeViewDraw {
             .field("continuous", &self.continuous)
             .field("opacity", &self.opacity)
             .field("inert", &self.inert)
+            .field("occluders", &self.occluders)
             .finish()
     }
 }
 
-/// `Copy` snapshot of a [`NativeViewDraw`] stored by `window::surface::Presented` so resting
-/// frames never pin `NativeView` allocations and still detect every geometry or state change.
+/// Snapshot of a [`NativeViewDraw`] stored by `window::surface::Presented` so resting frames
+/// never pin `NativeView` allocations and still detect every geometry, occlusion, or state change.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NativeViewStamp {
     pub(crate) id: NodeId,
     pub(crate) view_id: NativeViewId,
@@ -395,6 +435,7 @@ pub(crate) struct NativeViewStamp {
     pub(crate) continuous: bool,
     pub(crate) opacity: f32,
     pub(crate) inert: bool,
+    pub(crate) occluders: Vec<Occluder>,
 }
 
 impl crate::El {
@@ -485,7 +526,7 @@ pub(crate) fn clip_and_inner_frames(rect: [f64; 4], clip: Option<[f64; 4]>) -> (
 
 /// Last-applied point-space properties for one visible hosted native view slot.
 #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppliedState {
     pub(crate) view_id: NativeViewId,
     pub(crate) clip_frame: [f64; 4],
@@ -494,6 +535,7 @@ pub(crate) struct AppliedState {
     pub(crate) continuous: bool,
     pub(crate) alpha: f64,
     pub(crate) hit_enabled: bool,
+    pub(crate) cutouts: Vec<ClipCutout>,
 }
 
 impl AppliedState {
@@ -502,6 +544,7 @@ impl AppliedState {
     pub(crate) fn from_draw(draw: &NativeViewDraw, scale: f32) -> Self {
         let (rect, clip, radius) = draw.points(scale);
         let (clip_frame, inner_frame) = clip_and_inner_frames(rect, clip);
+        let cutouts = clip_cutouts_from_draw(clip_frame, &draw.occluders, scale);
         Self {
             view_id: draw.view_id,
             clip_frame,
@@ -510,6 +553,7 @@ impl AppliedState {
             continuous: draw.continuous,
             alpha: f64::from(draw.opacity.clamp(0.0, 1.0)),
             hit_enabled: !draw.inert,
+            cutouts,
         }
     }
 }

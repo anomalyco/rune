@@ -92,7 +92,52 @@ impl RuntimeCore {
             continuous,
             opacity,
             inert,
+            occluders: Vec::new(),
             weak,
         });
+    }
+
+    /// Populates [`NativeViewDraw::occluders`] for every recorded native view once the frame's
+    /// full paint order, `El::help` tooltips, and active in-app drag preview have finished.
+    ///
+    /// Returns immediately in O(1) when the frame contains no native views.
+    pub(super) fn resolve_native_view_occluders(&mut self) {
+        let len = self.paint.native_views().len();
+        if len == 0 {
+            return;
+        }
+        let s = self.env.scale;
+        if !s.is_finite() || s <= 0.0 {
+            return;
+        }
+        let mut resolved = Vec::with_capacity(len);
+        for idx in 0..len {
+            let draw = &self.paint.native_views()[idx];
+            let occs = self
+                .tree
+                .node_index
+                .get(&draw.id)
+                .copied()
+                .map(|node_idx| {
+                    let vis = draw.clip.unwrap_or(draw.rect);
+                    let target_vis = [
+                        vis[0] / s,
+                        vis[1] / s,
+                        (vis[0] + vis[2]) / s,
+                        (vis[1] + vis[3]) / s,
+                    ];
+                    let mut list = self.drawn_above_node(node_idx, target_vis);
+                    for occ in &mut list {
+                        occ.rect = occ.rect.map(|v| v * s);
+                        occ.radii = occ.radii.map(|v| v * s);
+                    }
+                    list
+                })
+                .unwrap_or_default();
+            resolved.push(occs);
+        }
+        for (draw, occs) in self.paint.native_views_mut().iter_mut().zip(resolved) {
+            draw.occluders = occs;
+        }
     }
 }

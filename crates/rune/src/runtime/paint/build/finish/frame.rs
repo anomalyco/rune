@@ -245,6 +245,7 @@ impl RuntimeCore {
         }
         self.update_help();
         if self.paint.is_snapshot() { self.snapshot_drag_preview(); } else { self.paint_app_drag_preview(); }
+        self.resolve_native_view_occluders();
         self.resolve_ca_dot_cycles(&mut ambient);
         self.tree.built = true;
         self.tree.build_gen = self.tree.build_gen.wrapping_add(1);

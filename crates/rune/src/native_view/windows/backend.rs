@@ -4,14 +4,15 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroIsize;
 use std::ptr;
 use std::rc::{Rc, Weak};
 
 use windows_sys::Win32::Foundation::{HMODULE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, DeleteObject, HGDIOBJ, SetWindowRgn,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_DIFF, RGN_ERROR,
+    SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -29,7 +30,7 @@ use crate::platform::win32::is_live_hwnd;
 use super::super::NativeViewId;
 use super::super::focus::{FocusDir, FocusInbox};
 use super::focus::{enter_container, is_hwnd_inside};
-use super::plan::{RoundRegionSpec, SlotDiff, WinAppliedState, inert_ex_style};
+use super::plan::{RoundRegionSpec, SlotDiff, WinAppliedState, WinClipRegion, inert_ex_style};
 use super::wndproc::{
     CLIP_CLASS, CONTAINER_CLASS, ParkingWindow, SlotWndState, ensure_classes, get_window_long_ptr,
     register_hwnd, resize_direct_children, set_window_long_ptr, unregister_hwnd,
@@ -65,6 +66,7 @@ pub(crate) struct Backend {
     container_hwnd: HWND,
     attached_parent: Cell<Option<HWND>>,
     last_region: Cell<Option<RoundRegionSpec>>,
+    last_clip_region: RefCell<Option<WinClipRegion>>,
     state: Rc<SlotWndState>,
     // Declared last so `clip_hwnd` is destroyed in `Drop::drop` before the parking window drops.
     parking: Option<Rc<ParkingWindow>>,
@@ -140,6 +142,7 @@ impl Backend {
             container_hwnd,
             attached_parent: Cell::new(None),
             last_region: Cell::new(None),
+            last_clip_region: RefCell::new(None),
             state,
             parking: Some(parking),
         }
@@ -156,6 +159,7 @@ impl Backend {
             container_hwnd: ptr::null_mut(),
             attached_parent: Cell::new(None),
             last_region: Cell::new(None),
+            last_clip_region: RefCell::new(None),
             state,
             parking: None,
         }
@@ -288,8 +292,12 @@ impl Backend {
 
     /// Applies `inert` hit-test/input gating, inner container placement, child resizing, and
     /// rounded-corner `HRGN` (`SetWindowRgn`) for `next`. Outer `clip_hwnd` positioning, show,
-    /// and Z-order are applied atomically in `NativeViews::sync` via `DeferWindowPos`.
-    pub(super) fn apply_inner_and_style(&self, prev: Option<WinAppliedState>, next: WinAppliedState) {
+    /// occlusion region, and Z-order are coordinated in `NativeViews::sync`.
+    pub(super) fn apply_inner_and_style(
+        &self,
+        prev: Option<&WinAppliedState>,
+        next: &WinAppliedState,
+    ) {
         if !self.is_backed() {
             return;
         }
@@ -357,6 +365,68 @@ impl Backend {
                     SetWindowRgn(self.container_hwnd, ptr::null_mut(), 1);
                 }
                 self.last_region.set(None);
+            }
+        }
+    }
+
+    /// Applies or clears the non-modal occlusion cutout `HRGN` on `clip_hwnd` (`SetWindowRgn`),
+    /// subtracting each occluding overlay with `CombineRgn(..., RGN_DIFF)` so both painting and
+    /// mouse hit-testing pass through the cutout to Rune's parent window.
+    pub(super) fn apply_clip_region(&self, spec: Option<&WinClipRegion>, redraw: bool) {
+        if !self.is_backed() {
+            return;
+        }
+        if self.last_clip_region.borrow().as_ref() == spec {
+            return;
+        }
+        let redraw_flag = i32::from(redraw);
+        match spec {
+            Some(r) => {
+                // SAFETY: allocates GDI `HRGN`s in `clip_hwnd`-local physical pixels and subtracts
+                // each occluder via `CombineRgn(..., RGN_DIFF)`. Temporary hole regions are always
+                // freed with `DeleteObject`; Windows assumes ownership of `base` on `SetWindowRgn`
+                // success (`!= 0`), and we delete `base` on failure (`0`) to avoid GDI leaks.
+                unsafe {
+                    let base = CreateRectRgn(0, 0, r.width, r.height);
+                    if base.is_null() {
+                        return;
+                    }
+                    for c in &r.cutouts {
+                        let hole = if c.ellipse > 0 {
+                            CreateRoundRectRgn(
+                                c.left,
+                                c.top,
+                                c.right.saturating_add(1),
+                                c.bottom.saturating_add(1),
+                                c.ellipse,
+                                c.ellipse,
+                            )
+                        } else {
+                            CreateRectRgn(c.left, c.top, c.right, c.bottom)
+                        };
+                        if !hole.is_null() {
+                            let res = CombineRgn(base, base, hole, RGN_DIFF);
+                            DeleteObject(hole as HGDIOBJ);
+                            if res == RGN_ERROR {
+                                DeleteObject(base as HGDIOBJ);
+                                return;
+                            }
+                        }
+                    }
+                    if SetWindowRgn(self.clip_hwnd, base, redraw_flag) == 0 {
+                        DeleteObject(base as HGDIOBJ);
+                    } else {
+                        *self.last_clip_region.borrow_mut() = Some(r.clone());
+                    }
+                }
+            }
+            None => {
+                // SAFETY: passing null `HRGN` resets `clip_hwnd` back to its full rectangular
+                // region; Windows frees any previously owned region automatically.
+                unsafe {
+                    SetWindowRgn(self.clip_hwnd, ptr::null_mut(), redraw_flag);
+                }
+                *self.last_clip_region.borrow_mut() = None;
             }
         }
     }

@@ -122,13 +122,81 @@ pub(crate) fn round_region_spec(
     })
 }
 
-/// Last-applied Win32 physical-pixel properties for one visible hosted native view slot.
+/// One occluding cutout rectangle in `clip_hwnd`-local physical pixels for
+/// `CombineRgn(base, base, hole, RGN_DIFF)`.
+///
+/// Coordinates may extend outside `[0, 0, clip_w, clip_h]` because `CombineRgn` clips `hole`
+/// against `base` automatically, preserving rounded corners when an overlay straddles the edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WinCutout {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+    /// Clamped corner ellipse diameter (`2 * min_radius`) in physical pixels when every corner has
+    /// a positive radius, or `0` for rectangular `CreateRectRgn`.
+    pub(crate) ellipse: i32,
+}
+
+/// Target `SetWindowRgn` cutout specification for `clip_hwnd` in physical pixels, or `None` when
+/// unoccluded (restoring the full rectangular window region).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WinClipRegion {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) cutouts: Vec<WinCutout>,
+}
+
+/// Converts physical-pixel [`crate::Occluder`]s into `clip_hwnd`-local [`WinCutout`]s that
+/// intersect `[0, 0, clip_rect.w, clip_rect.h]`.
+pub(crate) fn win_cutouts_from_draw(
+    clip_rect: PhysicalRect,
+    occluders: &[crate::Occluder],
+) -> Vec<WinCutout> {
+    if clip_rect.is_empty() || occluders.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(occluders.len());
+    for occ in occluders {
+        if !occ.rect.iter().all(|v| v.is_finite()) || occ.rect[2] <= 0.0 || occ.rect[3] <= 0.0 {
+            continue;
+        }
+        let r = edge_rounded_rect(occ.rect);
+        if r.is_empty() {
+            continue;
+        }
+        let left = r.x.saturating_sub(clip_rect.x);
+        let top = r.y.saturating_sub(clip_rect.y);
+        let right = left.saturating_add(r.w);
+        let bottom = top.saturating_add(r.h);
+        if right <= 0 || bottom <= 0 || left >= clip_rect.w || top >= clip_rect.h {
+            continue;
+        }
+        let min_r = occ
+            .radii
+            .iter()
+            .copied()
+            .map(|v| if v.is_finite() { v.abs() } else { 0.0 })
+            .fold(f32::INFINITY, f32::min);
+        let short_side = r.w.min(r.h);
+        let ellipse = if min_r.is_finite() && min_r > 0.0 && short_side > 0 {
+            (min_r * 2.0).round().clamp(0.0, short_side as f32) as i32
+        } else {
+            0
+        };
+        out.push(WinCutout { left, top, right, bottom, ellipse });
+    }
+    out
+}
+
+/// Last-applied Win32 physical-pixel properties for one visible hosted native view slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WinAppliedState {
     pub(crate) view_id: NativeViewId,
     pub(crate) clip_rect: PhysicalRect,
     pub(crate) inner_rect: PhysicalRect,
     pub(crate) region: Option<RoundRegionSpec>,
+    pub(crate) clip_region: Option<WinClipRegion>,
     pub(crate) hit_enabled: bool,
 }
 
@@ -142,11 +210,18 @@ impl WinAppliedState {
             return None;
         }
         let region = round_region_spec(inner_rect.w, inner_rect.h, draw.radius);
+        let cutouts = win_cutouts_from_draw(clip_rect, &draw.occluders);
+        let clip_region = (!cutouts.is_empty()).then_some(WinClipRegion {
+            width: clip_rect.w,
+            height: clip_rect.h,
+            cutouts,
+        });
         Some(Self {
             view_id: draw.view_id,
             clip_rect,
             inner_rect,
             region,
+            clip_region,
             hit_enabled: !draw.inert,
         })
     }
@@ -159,6 +234,7 @@ pub(crate) struct SlotDiff {
     pub(crate) clip_changed: bool,
     pub(crate) inner_changed: bool,
     pub(crate) region_changed: bool,
+    pub(crate) clip_region_changed: bool,
     pub(crate) hit_changed: bool,
     pub(crate) went_inert: bool,
 }
@@ -167,13 +243,14 @@ impl SlotDiff {
     /// Computes which Win32 properties changed between `prev` (`None` when hidden/unattached) and
     /// `next`.
     #[inline]
-    pub(crate) fn compute(prev: Option<WinAppliedState>, next: WinAppliedState) -> Self {
+    pub(crate) fn compute(prev: Option<&WinAppliedState>, next: &WinAppliedState) -> Self {
         match prev {
             None => Self {
                 newly_shown: true,
                 clip_changed: true,
                 inner_changed: true,
                 region_changed: true,
+                clip_region_changed: true,
                 hit_changed: true,
                 went_inert: false,
             },
@@ -182,6 +259,7 @@ impl SlotDiff {
                 clip_changed: p.clip_rect != next.clip_rect,
                 inner_changed: p.inner_rect != next.inner_rect,
                 region_changed: p.region != next.region,
+                clip_region_changed: p.clip_region != next.clip_region,
                 hit_changed: p.hit_enabled != next.hit_enabled,
                 went_inert: p.hit_enabled && !next.hit_enabled,
             },
@@ -208,7 +286,7 @@ pub(crate) fn shown_matches_win_draws(
 
 /// Logical visibility/property transition computed by [`plan_visibility_step`].
 #[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SlotTransition {
     Show(WinAppliedState),
     Update { prev: WinAppliedState, next: WinAppliedState, diff: SlotDiff },
@@ -216,8 +294,8 @@ pub(crate) enum SlotTransition {
 }
 
 /// Computes the next visible slot list and ordered transitions (`Show` / `Update` / `Hide`) for a
-/// frame's deduplicated draws. Used directly by unit tests to verify unmount, modal cover, and
-/// `El::inert` transitions deterministically across all platforms.
+/// frame's deduplicated draws. Used directly by unit tests to verify unmount, modal cover,
+/// non-modal overlay occlusion, and `El::inert` transitions deterministically across all platforms.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn plan_visibility_step(
     prev_visible: &[WinAppliedState],
@@ -231,13 +309,22 @@ pub(crate) fn plan_visibility_step(
         let Some(next) = WinAppliedState::from_draw(&draws[idx]) else {
             continue;
         };
-        if let Some(prev) = prev_visible.iter().copied().find(|p| p.view_id == next.view_id) {
-            let diff = SlotDiff::compute(Some(prev), next);
-            if diff.clip_changed || diff.inner_changed || diff.region_changed || diff.hit_changed {
-                transitions.push(SlotTransition::Update { prev, next, diff });
+        if let Some(prev) = prev_visible.iter().find(|p| p.view_id == next.view_id) {
+            let diff = SlotDiff::compute(Some(prev), &next);
+            if diff.clip_changed
+                || diff.inner_changed
+                || diff.region_changed
+                || diff.clip_region_changed
+                || diff.hit_changed
+            {
+                transitions.push(SlotTransition::Update {
+                    prev: prev.clone(),
+                    next: next.clone(),
+                    diff,
+                });
             }
         } else {
-            transitions.push(SlotTransition::Show(next));
+            transitions.push(SlotTransition::Show(next.clone()));
         }
         next_visible.push(next);
     }

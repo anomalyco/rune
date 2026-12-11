@@ -214,6 +214,7 @@ mod host {
             let winners = dedup_last_indices(draws);
             let mut next_shown = Vec::with_capacity(winners.len());
             let mut placements = Vec::with_capacity(winners.len());
+            let mut post_clip_regions = Vec::new();
             let mut visible_clips = Vec::with_capacity(winners.len());
             let mut seen_ids = Vec::with_capacity(winners.len());
 
@@ -234,23 +235,33 @@ mod host {
                 }
                 let prev =
                     if let Some(entry) = self.tracked.iter_mut().find(|t| t.id == draw.view_id) {
-                        let prev = if was_in_parent { entry.applied } else { None };
-                        entry.applied = Some(state);
-                        prev
+                        if was_in_parent {
+                            entry.applied.replace(state.clone())
+                        } else {
+                            entry.applied = Some(state.clone());
+                            None
+                        }
                     } else {
                         self.tracked.push(Tracked {
                             id: draw.view_id,
                             weak: draw.weak.clone(),
-                            applied: Some(state),
+                            applied: Some(state.clone()),
                         });
                         None
                     };
-                let diff = SlotDiff::compute(prev, state);
+                let diff = SlotDiff::compute(prev.as_ref(), &state);
                 let went_inert = diff.went_inert && inner.backend.holds_focus();
                 let weak_inbox = Rc::downgrade(&self.inbox);
                 *inner.inbox.borrow_mut() = Some(weak_inbox.clone());
                 inner.backend.set_inbox(weak_inbox);
-                inner.backend.apply_inner_and_style(prev, state);
+                inner.backend.apply_inner_and_style(prev.as_ref(), &state);
+                if diff.newly_shown {
+                    // Apply cutout region before `SWP_SHOWWINDOW` so newly shown views never flash
+                    // unoccluded above a non-modal overlay.
+                    inner.backend.apply_clip_region(state.clip_region.as_ref(), false);
+                } else if diff.clip_region_changed {
+                    post_clip_regions.push((Rc::clone(&inner), state.clip_region.clone()));
+                }
                 if went_inert {
                     needs_reclaim = true;
                 }
@@ -315,6 +326,9 @@ mod host {
                 }
             }
             apply_window_positions(&ops);
+            for (inner, region) in post_clip_regions {
+                inner.backend.apply_clip_region(region.as_ref(), true);
+            }
 
             self.sync_dispatch_slots();
             if needs_reclaim {
