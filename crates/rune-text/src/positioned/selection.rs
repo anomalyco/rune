@@ -13,6 +13,56 @@ use super::{PositionedText, is_visual};
 }
 #[inline] fn cmp2(a: (f32, f32), b: (f32, f32)) -> Cmp { a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)) }
 
+/// Per-line highlight box buffer: zero heap allocation for the common 1-box-per-line case.
+#[derive(Default)]
+struct LineBoxes {
+    first: Option<[f32; 4]>,
+    extra: Vec<[f32; 4]>,
+}
+
+impl LineBoxes {
+    #[inline] fn is_empty(&self) -> bool { self.first.is_none() }
+    #[inline] fn clear(&mut self) { self.first = None; self.extra.clear(); }
+    #[inline] fn push(&mut self, r: [f32; 4]) {
+        if self.first.is_none() { self.first = Some(r); } else { self.extra.push(r); }
+    }
+    #[inline] fn for_each_mut(&mut self, mut f: impl FnMut(&mut [f32; 4])) {
+        if let Some(r) = &mut self.first { f(r); }
+        for r in &mut self.extra { f(r); }
+    }
+    #[inline] fn drain(&mut self, f: &mut impl FnMut([f32; 4])) {
+        if let Some(r) = self.first.take() && r[2] > 0.0 && r[3] > 0.0 { f(r); }
+        for r in self.extra.drain(..) {
+            if r[2] > 0.0 && r[3] > 0.0 { f(r); }
+        }
+    }
+}
+
+/// Clamps vertical overlap between boxes on consecutive positioned lines that share horizontal
+/// extent, splitting at the overlap midpoint while leaving disjoint columns untouched.
+fn clamp_line_boxes(prev: &mut LineBoxes, curr: &mut LineBoxes) {
+    prev.for_each_mut(|p| {
+        if p[2] <= 0.0 || p[3] <= 0.0 { return; }
+        curr.for_each_mut(|c| {
+            if p[3] <= 0.0 || c[2] <= 0.0 || c[3] <= 0.0 { return; }
+            let (p_x0, p_y0, p_x1, p_y1) = (p[0], p[1], p[0] + p[2], p[1] + p[3]);
+            let (c_x0, c_y0, c_x1, c_y1) = (c[0], c[1], c[0] + c[2], c[1] + c[3]);
+            if !(p_x0 < c_x1 && p_x1 > c_x0) { return; }
+            if p_y0 < c_y0 && p_y1 > c_y0 {
+                let split = 0.5 * (p_y1.min(c_y1) + c_y0);
+                p[3] = (split - p_y0).max(0.0);
+                c[1] = split;
+                c[3] = (c_y1 - split).max(0.0);
+            } else if c_y0 < p_y0 && c_y1 > p_y0 {
+                let split = 0.5 * (c_y1.min(p_y1) + p_y0);
+                c[3] = (split - c_y0).max(0.0);
+                p[1] = split;
+                p[3] = (p_y1 - split).max(0.0);
+            }
+        });
+    });
+}
+
 impl PositionedText {
     /// Hit-tests source point `(x, y)` to `(caret_byte, cluster_byte)`.
     ///
@@ -150,7 +200,9 @@ impl PositionedText {
         out
     }
 
-    /// Allocation-free visitor for [`Self::range_boxes`], used on hot paint and hit paths.
+    /// Allocation-free (for single-box lines) visitor for [`Self::range_boxes`], used on hot
+    /// paint and hit paths. Clamps vertical overlap between consecutive lines that horizontally
+    /// overlap so stacked PDF/positioned lines never double-blend at their shared seam.
     #[doc(hidden)]
     pub fn for_each_range_box(&self, a: usize, b: usize, mut f: impl FnMut([f32; 4])) {
         let len = self.inner.text.len();
@@ -160,12 +212,16 @@ impl PositionedText {
         let (lines, rects, char_bytes) = (&self.inner.lines, &self.inner.rects, &self.inner.char_bytes);
         let first_line = lines.partition_point(|l| (l.byte_end as usize) <= a);
 
+        let mut prev = LineBoxes::default();
+        let mut curr = LineBoxes::default();
+
         for line in &lines[first_line..] {
             if (line.byte_start as usize) >= b { break; }
             let (ls, lve) = (line.byte_start as usize, line.vis_byte_end as usize);
             if line.visual_count == 0 || a >= lve || b <= ls { continue; }
             let c_start = if a <= ls { line.first_visual as usize } else { self.char_at_byte(a).clamp(line.first_visual as usize, line.last_visual as usize + 1) };
             let c_end = if b >= lve { line.last_visual as usize + 1 } else { self.char_at_byte(b).min(line.last_visual as usize + 1) };
+            curr.clear();
             let mut cur: Option<[f32; 4]> = None;
             for ci in c_start..c_end {
                 let (cs, ce) = (char_bytes[ci] as usize, char_bytes[ci + 1] as usize);
@@ -181,16 +237,23 @@ impl PositionedText {
                         if v_overlap && h_gap <= max_h * 2.0 {
                             cur = Some([cx0.min(rx0), cy0.min(ry0), cx1.max(rx1), cy1.max(ry1)]);
                         } else {
-                            f([cx0, cy0, (cx1 - cx0).max(0.0), (cy1 - cy0).max(0.0)]);
+                            curr.push([cx0, cy0, (cx1 - cx0).max(0.0), (cy1 - cy0).max(0.0)]);
                             cur = Some([rx0, ry0, rx1, ry1]);
                         }
                     }
                 }
             }
             if let Some([cx0, cy0, cx1, cy1]) = cur {
-                f([cx0, cy0, (cx1 - cx0).max(0.0), (cy1 - cy0).max(0.0)]);
+                curr.push([cx0, cy0, (cx1 - cx0).max(0.0), (cy1 - cy0).max(0.0)]);
             }
+            if curr.is_empty() { continue; }
+            if !prev.is_empty() {
+                clamp_line_boxes(&mut prev, &mut curr);
+                prev.drain(&mut f);
+            }
+            std::mem::swap(&mut prev, &mut curr);
         }
+        prev.drain(&mut f);
     }
 
     /// Caret vertical bar `[x, y, 0.0, h]` in source coordinates at UTF-8 byte offset `byte`,

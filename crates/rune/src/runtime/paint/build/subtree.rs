@@ -252,6 +252,7 @@ impl RuntimeCore {
         // Save all mutable paint outputs touched during the isolated walk so the live frame stays
         // byte-for-byte untouched.
         let saved_instances = std::mem::take(&mut self.instances);
+        let saved_selection_rects = std::mem::take(&mut self.paint.selection_rect_indices);
         let saved_surfaces = std::mem::take(&mut self.surfaces);
         let saved_marks = std::mem::take(&mut self.marks);
         let saved_track_marks = std::mem::replace(&mut self.track_marks, false);
@@ -261,6 +262,7 @@ impl RuntimeCore {
         let walk_res = self.run_isolated_paint_walk(&order, IsolatedScaleMode::LiveNative, scope);
 
         let mut instances = std::mem::replace(&mut self.instances, saved_instances);
+        self.paint.selection_rect_indices = saved_selection_rects;
         let has_surfaces = !self.surfaces.is_empty();
         self.surfaces = saved_surfaces;
         self.marks = saved_marks;

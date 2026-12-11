@@ -86,7 +86,10 @@ impl state::PaintState {
             let before = instances.len();
             let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
-            if instances.len() < before { self.keep.cycles.layer_folded(start, opacity); }
+            if instances.len() < before {
+                self.keep.cycles.layer_folded(start, opacity);
+                self.shift_selection_rect_indices_signed(start + 1, -1);
+            }
             return;
         }
         // Fold snapped-origin subpixel phase for every tile-eligible layer (including `<= 4096 px`
@@ -113,7 +116,10 @@ impl state::PaintState {
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
             commit_gen, has_screen_units: ac.has_screen_units, materials: cached_materials,
         });
-        if is_resident && surfaces.len() == surface_start { instances.truncate(start + 1); }
+        if is_resident && surfaces.len() == surface_start {
+            instances.truncate(start + 1);
+            self.truncate_selection_rects(start + 1);
+        }
         Self::seal_cache_marker(instances, marks, track_marks, start, [b0, b1, bw, bh], ac.node_id, sig);
     }
 

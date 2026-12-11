@@ -15,6 +15,7 @@ impl RuntimeCore {
                 self.keep_swap();
             }
             self.instances.clear();
+            self.paint.selection_rect_indices.clear();
             if !retry {
                 // Quads a text hasn't drawn with for a while go, with the layouts they hold.
                 self.paint.text_quads.begin_frame();

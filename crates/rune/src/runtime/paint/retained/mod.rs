@@ -598,6 +598,7 @@ impl RuntimeCore {
                 (key, inst_arc, marks)
             }
         };
+        self.paint.truncate_selection_rects(inst_start);
         self.record_and_rebase_retained_keep(
             &cap,
             content_idx,

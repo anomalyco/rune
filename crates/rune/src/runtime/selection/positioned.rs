@@ -137,11 +137,16 @@ impl RuntimeCore {
         if !mark_ranges.is_empty() {
             let highlight = spec.cold.selection_style.map_or(spec.cold.selection, |st| st.pick(true).0);
             let fill = premul(highlight, b.o, srgb);
+            let (instances, sel_rects) = (&mut self.instances, &mut self.paint.selection_rect_indices);
             for &(_, a, end) in mark_ranges.iter().filter(|m| m.0 == i) {
                 pt.for_each_range_box(a, end, |r| {
-                    let pr = tf.pixel_rect(r);
+                    let mut pr = tf.pixel_rect(r);
                     if !super::visibility::rect_in_clip(pr, b.clip) { return; }
-                    self.instances.push(rect_inst(pr, fill, 0.0, b.clip, b.fade));
+                    selectable::clamp_vertical_overlap(instances, sel_rects, &mut pr, fill, b.clip);
+                    if pr[3] <= 0.0 { return; }
+                    let idx = instances.len();
+                    instances.push(rect_inst(pr, fill, 0.0, b.clip, b.fade));
+                    sel_rects.push(idx);
                 });
             }
         }
@@ -150,10 +155,15 @@ impl RuntimeCore {
             let (highlight, _) = spec.cold.selection_style.map_or((spec.cold.selection, None), |st| st.pick(focused));
             let fill = premul(highlight, b.o, srgb);
             let radius = 2.0 * s * tk;
+            let (instances, sel_rects) = (&mut self.instances, &mut self.paint.selection_rect_indices);
             pt.for_each_range_box(a, end, |r| {
-                let pr = tf.pixel_rect(r);
+                let mut pr = tf.pixel_rect(r);
                 if !super::visibility::rect_in_clip(pr, b.clip) { return; }
-                self.instances.push(rect_inst(pr, fill, radius, b.clip, b.fade));
+                selectable::clamp_vertical_overlap(instances, sel_rects, &mut pr, fill, b.clip);
+                if pr[3] <= 0.0 { return; }
+                let idx = instances.len();
+                instances.push(rect_inst(pr, fill, radius, b.clip, b.fade));
+                sel_rects.push(idx);
             });
         } else if let Some((byte, aff)) = collapsed
             && let Some([cx_s, cy_s, _, ch_s]) = pt.caret(byte)

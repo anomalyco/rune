@@ -5,6 +5,59 @@ use super::{
     is_hidden_size, range_boxes,
 };
 
+/// Clamps vertical overlap between consecutive distinct lines across adjacent paragraphs
+/// (including newline boxes and negative half-leading across `\n`).
+fn clamp_paragraph_line_overlaps(
+    out: &mut [(parley::BoundingBox, f32, usize)],
+    line_tops: &[f64],
+) {
+    if out.len() < 2 {
+        return;
+    }
+    let mut prev_start = 0usize;
+    let mut prev_end = 1usize;
+    while prev_end < out.len() && out[prev_end].2 == out[prev_start].2 {
+        prev_end += 1;
+    }
+    while prev_end < out.len() {
+        let curr_start = prev_end;
+        let curr_li = out[curr_start].2;
+        let mut curr_end = curr_start + 1;
+        while curr_end < out.len() && out[curr_end].2 == curr_li {
+            curr_end += 1;
+        }
+        let prev_li = out[prev_start].2;
+        if curr_li > prev_li {
+            let (mut prev_min_y0, mut prev_max_y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (bb, _, _) in &out[prev_start..prev_end] {
+                prev_min_y0 = prev_min_y0.min(bb.y0);
+                prev_max_y1 = prev_max_y1.max(bb.y1);
+            }
+            let (mut curr_min_y0, mut curr_max_y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (bb, _, _) in &out[curr_start..curr_end] {
+                curr_min_y0 = curr_min_y0.min(bb.y0);
+                curr_max_y1 = curr_max_y1.max(bb.y1);
+            }
+            if prev_max_y1 > curr_min_y0 {
+                let top = line_tops[curr_start];
+                let split = if top.is_finite() && top > prev_min_y0 && top < curr_max_y1 {
+                    top
+                } else {
+                    0.5 * (prev_max_y1 + curr_min_y0)
+                };
+                for (bb, _, _) in &mut out[prev_start..prev_end] {
+                    bb.y1 = bb.y1.min(split).max(bb.y0);
+                }
+                for (bb, _, _) in &mut out[curr_start..curr_end] {
+                    bb.y0 = bb.y0.max(split).min(bb.y1);
+                }
+            }
+        }
+        prev_start = curr_start;
+        prev_end = curr_end;
+    }
+}
+
 impl TextFlow<'_> {
     /// Extends `p`'s trailing box or appends a newline box when `a..b` crosses `p`'s line break.
     pub(crate) fn push_newline_box(self, pl: &ParagraphLayout, p: &Piece<'_>, a: usize, b: usize, boxes: &mut Vec<(parley::BoundingBox, usize)>) {
@@ -52,7 +105,15 @@ impl TextFlow<'_> {
             TextFlow::Single(l) => return range_boxes(l, a, b, pill_boxes).into_iter().map(|(bb, i)| (bb, baseline(l, i), i)).collect(),
             TextFlow::Columns(cl) => {
                 if a >= b { return Vec::new(); }
-                let boxes = range_boxes(&cl.layout, a, b, pill_boxes);
+                let mut boxes = cursor::range_boxes_unclamped(&cl.layout, a, b, pill_boxes);
+                cursor::clamp_adjacent_line_overlaps_by(
+                    &mut boxes,
+                    |prev_li, curr_li| {
+                        cl.column_for_line(prev_li).map(|c| c.lines.start)
+                            == cl.column_for_line(curr_li).map(|c| c.lines.start)
+                    },
+                    |_, curr_li| cl.layout.get(curr_li).map(|l| l.metrics().block_min_coord as f64),
+                );
                 let mut out = Vec::with_capacity(boxes.len());
                 for (mut bb, i) in boxes {
                     let Some(col) = cl.column_for_line(i) else { continue };
@@ -65,18 +126,28 @@ impl TextFlow<'_> {
             TextFlow::Paragraphs(pl) => pl,
         };
         let mut out = Vec::new();
+        let mut line_tops: Vec<f64> = Vec::new();
         if a >= b { return out; }
         for p in pl.paragraph_window(a, b) {
             let (x, y, base_line) = (p.x as f64, p.y as f64, pl.paragraph_line_offset(p.index));
             let mut boxes = p.clip(a, b).map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, pill_boxes));
             self.push_newline_box(pl, &p, a, b, &mut boxes);
             let blank = p.is_blank();
-            out.extend(boxes.into_iter().map(|(mut bb, i)| {
+            for (mut bb, i) in boxes {
                 bb.x0 += x; bb.x1 += x; bb.y0 += y; bb.y1 += y;
-                let base = if blank { pl.blank_box[0] } else { p.layout.get(i).map_or(pl.blank_box[0], |line| line.metrics().baseline) };
-                (bb, base + p.y, base_line + i)
-            }));
+                let (base, top) = if blank {
+                    (pl.blank_box[0], y)
+                } else {
+                    p.layout.get(i).map_or((pl.blank_box[0], y), |line| {
+                        let m = line.metrics();
+                        (m.baseline, y + f64::from(m.block_min_coord))
+                    })
+                };
+                out.push((bb, base + p.y, base_line + i));
+                line_tops.push(top);
+            }
         }
+        clamp_paragraph_line_overlaps(&mut out, &line_tops);
         out
     }
 

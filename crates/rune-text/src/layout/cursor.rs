@@ -7,7 +7,10 @@ mod selection;
 
 #[cfg(test)]
 pub(crate) use selection::take_range_box_line_visits;
-pub(crate) use selection::{for_each_pill_box, for_each_pill_box_with_lookup};
+pub(crate) use selection::{
+    clamp_adjacent_line_overlaps_by, for_each_pill_box, for_each_pill_box_with_lookup,
+    range_boxes_unclamped,
+};
 #[doc(hidden)]
 pub use selection::{range_boxes, space_ahead, visual_step};
 
@@ -461,6 +464,9 @@ pub(crate) fn newline_width(line: &parley::Line<'_, Ink>, fallback: f32) -> f64 
     line.runs().last().map_or(fallback as f64, |r| font_newline_width(r.font_metrics()))
 }
 
+#[cfg(test)]
+#[path = "cursor/overlap_tests.rs"]
+mod overlap_tests;
 #[cfg(test)]
 #[path = "cursor_tests.rs"]
 mod tests;

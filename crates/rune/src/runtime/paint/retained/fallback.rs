@@ -290,6 +290,7 @@ impl RuntimeCore {
         let clip_empty = eff_clip_px[2] <= eff_clip_px[0] || eff_clip_px[3] <= eff_clip_px[1];
         if pose.opacity <= 0.0 || clip_empty {
             self.instances.truncate(inst_start);
+            self.paint.truncate_selection_rects(inst_start);
             if self.track_marks && self.marks.len() > inst_start {
                 self.marks.truncate(inst_start);
             }
@@ -378,6 +379,7 @@ impl RuntimeCore {
                 );
                 self.instances.insert(inst_start, begin);
                 self.instances.push(Instance::end_layer());
+                self.paint.shift_selection_rect_indices_from(inst_start, 1);
                 if self.track_marks && self.marks.len() >= inst_start {
                     let root_mark = self.marks.get(inst_start).copied().unwrap_or(0);
                     self.marks.insert(inst_start, root_mark);

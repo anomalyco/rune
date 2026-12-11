@@ -6,6 +6,107 @@ use super::{RunDeco, emit_layout_runs};
 use super::super::*;
 use super::super::super::*;
 
+/// Trims `rect_pt`'s vertical extent against recent same-scope `PaintCommand::Fill` selection or
+/// highlight rects with matching `role` and `color` on a different visual line (mirroring
+/// `selectable::clamp_vertical_overlap` for `Runtime::frame_snapshot`).
+fn clamp_snapshot_selection_overlap(
+    commands: &[PaintCommand],
+    rect_pt: &mut [f32; 4],
+    role: &'static str,
+    color: Color,
+) {
+    let mut closed_scopes = 0usize;
+    for cmd in commands.iter().rev() {
+        if rect_pt[3] <= 0.0 {
+            return;
+        }
+        match cmd {
+            PaintCommand::Pop => closed_scopes += 1,
+            PaintCommand::PushTransform(_)
+            | PaintCommand::PushClip(_)
+            | PaintCommand::PushOpacityGroup(_) => {
+                if closed_scopes > 0 {
+                    closed_scopes -= 1;
+                } else {
+                    break;
+                }
+            }
+            PaintCommand::Fill {
+                role: prev_role,
+                shape,
+                color: prev_color,
+                ..
+            } if closed_scopes == 0
+                && *prev_role == role
+                && *prev_color == color
+                && shape.rect[3] > 0.0 =>
+            {
+                let (r_x0, r_y0, r_x1, r_y1, r_h) = (
+                    rect_pt[0],
+                    rect_pt[1],
+                    rect_pt[0] + rect_pt[2],
+                    rect_pt[1] + rect_pt[3],
+                    rect_pt[3],
+                );
+                let (i_x0, i_y0, i_x1, i_y1, i_h) = (
+                    shape.rect[0],
+                    shape.rect[1],
+                    shape.rect[0] + shape.rect[2],
+                    shape.rect[1] + shape.rect[3],
+                    shape.rect[3],
+                );
+                if !(i_x0 < r_x1 && i_x1 > r_x0) {
+                    continue;
+                }
+                if (r_y0 - i_y0).abs() < 0.5 * i_h.min(r_h) {
+                    continue;
+                }
+                if i_y0 < r_y0 && i_y1 > r_y0 {
+                    rect_pt[1] = i_y1;
+                    rect_pt[3] = (r_y1 - i_y1).max(0.0);
+                } else if i_y0 > r_y0 && i_y0 < r_y1 {
+                    rect_pt[3] = (i_y0 - r_y0).max(0.0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_snapshot_selection_box(
+    rec: &mut SnapshotRecorder,
+    rect: [f32; 4],
+    radii_px: [f32; 4],
+    inv_s: f32,
+    clip: [f32; 4],
+    element_index: Option<usize>,
+    key: &Option<Arc<str>>,
+    role: &'static str,
+    color: Color,
+    line_idx: usize,
+) {
+    if !selection::visibility::rect_in_clip(rect, clip) {
+        return;
+    }
+    let mut shape = rounded_box_pt(rect, radii_px, inv_s);
+    clamp_snapshot_selection_overlap(&rec.commands, &mut shape.rect, role, color);
+    if shape.rect[3] <= 0.0 {
+        return;
+    }
+    let half = shape.rect[2].min(shape.rect[3]) * 0.5;
+    shape.radii = shape.radii.map(|v| v.min(half));
+    rec.push(PaintCommand::Fill {
+        element_index,
+        key: key.clone(),
+        role,
+        shape,
+        color,
+        text_line_index: Some(line_idx),
+        decoration_style: None,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_snapshot_selection_boxes(
     rec: &mut SnapshotRecorder, flow: crate::text::TextFlow<'_>, a: usize, b: usize,
@@ -14,17 +115,7 @@ fn emit_snapshot_selection_boxes(
 ) {
     for (bb, _, line_idx) in flow.range_boxes_with_lines(a, b, true) {
         let rect = selection::text_marks::pixel_rect(origin, bb, tk);
-        if selection::visibility::rect_in_clip(rect, clip) {
-            rec.push(PaintCommand::Fill {
-                element_index,
-                key: key.clone(),
-                role: "selection",
-                shape: rounded_box_pt(rect, [2.0 * s * tk; 4], inv_s),
-                color: hl_color,
-                text_line_index: Some(line_idx),
-                decoration_style: None,
-            });
-        }
+        push_snapshot_selection_box(rec, rect, [2.0 * s * tk; 4], inv_s, clip, element_index, key, "selection", hl_color, line_idx);
     }
 }
 
@@ -406,19 +497,9 @@ impl RuntimeCore {
                 for line in marked.split_inclusive('\n') {
                     let trimmed = at + line.trim_end_matches(['\n', '\r']).len();
                     let (from, to) = n.elided.map_or((at, trimmed), |e| e.range(at, trimmed));
-                    for (bb, _, line_idx) in flow.range_boxes_with_lines(from, to, false) {
+                    for (bb, _, line_idx) in flow.range_boxes_with_lines(from, to, true) {
                         let rect = selection::text_marks::pixel_rect(base_origin, bb, tk);
-                        if selection::visibility::rect_in_clip(rect, clip) {
-                            rec.push(PaintCommand::Fill {
-                                element_index: Some(i),
-                                key: key.clone(),
-                                role: "highlight",
-                                shape: rounded_box_pt(rect, [0.0; 4], inv_s),
-                                color: mark_hl,
-                                text_line_index: Some(line_idx),
-                                decoration_style: None,
-                            });
-                        }
+                        push_snapshot_selection_box(rec, rect, [0.0; 4], inv_s, clip, Some(i), key, "highlight", mark_hl, line_idx);
                     }
                     at += line.len();
                 }

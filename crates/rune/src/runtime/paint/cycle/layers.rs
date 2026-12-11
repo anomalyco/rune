@@ -67,6 +67,9 @@ impl paint_state::PaintState {
         let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
         let folded = instances.len() < before;
+        if folded {
+            self.shift_selection_rect_indices_signed(start + 1, -1);
+        }
         if is_cycle {
             self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
         } else if is_track {

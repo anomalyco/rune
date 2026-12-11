@@ -299,6 +299,7 @@ impl RuntimeCore {
                     for draw in &mut self.paint.backdrop_filters {
                         if draw.instance as usize >= p.abs_end { draw.instance = shift_u32(draw.instance, delta); }
                     }
+                    self.paint.shift_selection_rect_indices_signed(p.abs_end, delta);
                     if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
                         slot.rel_inst[1] = shift_u32(slot.rel_inst[1], delta);
                     }

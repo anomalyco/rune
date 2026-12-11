@@ -573,7 +573,11 @@ impl RuntimeCore {
         });
 
         if wrap_layer {
+            let before = self.instances.len();
             crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, outer_start, outer_surfaces);
+            if self.instances.len() < before {
+                self.paint.shift_selection_rect_indices_signed(outer_start + 1, -1);
+            }
         }
 
         (self.paint.row_mask, self.paint.row_h, self.paint.row_dy) = (saved_row_mask, saved_row_h, saved_row_dy);
