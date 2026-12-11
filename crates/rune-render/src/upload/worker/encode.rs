@@ -117,10 +117,11 @@ fn flush_staged_batch(
         return;
     }
     let device_key = worker.device_key();
-    let buf_size = align_up(staging.len().max(4), 4) as u64;
+    let buf_len = align_up(staging.len().max(4), 4);
+    staging.resize(buf_len, 0);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("rune image batch staging"),
-        size: buf_size,
+        size: buf_len as u64,
         usage: wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: true,
     });
@@ -136,7 +137,7 @@ fn flush_staged_batch(
             }
             return;
         };
-        view[..staging.len()].copy_from_slice(staging);
+        view.copy_from_slice(staging);
     }
     buffer.unmap();
 
