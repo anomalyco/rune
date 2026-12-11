@@ -170,14 +170,6 @@ impl<S: 'static> Runtime<S> {
         core pub fn popup_menu(&self) -> Option<&PopupMenu>;
     }
 
-    /// Maps a logical window point `(x, y)` through the installed pointer map or zoom.
-    #[cfg(any(target_os = "ios", test))]
-    #[inline(always)]
-    pub(crate) fn map_window_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
-        let (core, app) = self.split();
-        core.map_window_point(&app, x, y)
-    }
-
     /// Hit-tests a live `El::drag_out` element at logical window point `(x, y)` and initiates an
     /// OS drag session for iOS `UIDragInteractionDelegate`.
     #[cfg(any(target_os = "ios", test))]

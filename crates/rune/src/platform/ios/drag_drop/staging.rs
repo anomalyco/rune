@@ -87,10 +87,11 @@ pub(crate) fn sanitize_drop_file_name(
         .as_deref()
         .and_then(|n| Path::new(n).extension())
         .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty());
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
     let clean_suggested = suggested.map(sanitize_leaf_name).filter(|s| !s.is_empty());
 
-    match (clean_suggested, url_ext.or(fallback_ext)) {
+    match (clean_suggested, url_ext.as_deref().or(fallback_ext)) {
         (Some(name), Some(ext)) => {
             if let Some(existing_ext) = Path::new(&name).extension().and_then(|e| e.to_str())
                 && !existing_ext.is_empty()
