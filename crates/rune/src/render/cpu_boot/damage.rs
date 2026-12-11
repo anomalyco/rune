@@ -149,10 +149,24 @@ pub(super) fn hashes(
     }
 }
 
-/// Tile `t`'s hash again, after instances in it changed (`each` already holds theirs).
-pub(super) fn rehash(scene: &Scene<'_>, bins: &Bins, each: &[u64], t: usize) -> u64 {
-    let flats: Vec<(u32, Flat)> = bins.tile(t).iter().filter_map(|&n| flat(&scene.instances[n as usize]).map(|f| (n, f))).collect();
-    tile(scene, bins, each, t, base_hash(scene), !flats.is_empty(), |n| flats.iter().find(|f| f.0 == n).map(|f| &f.1))
+/// Tile `t`'s hash again, after instances in it changed (`each` already holds theirs), reusing
+/// `flats` as scratch across dirty tiles.
+pub(super) fn rehash(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    each: &[u64],
+    flats: &mut Vec<(u32, Flat)>,
+    t: usize,
+) -> u64 {
+    flats.clear();
+    for &n in bins.tile(t) {
+        if let Some(f) = flat(&scene.instances[n as usize]) {
+            flats.push((n, f));
+        }
+    }
+    tile(scene, bins, each, t, base_hash(scene), !flats.is_empty(), |n| {
+        flats.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flats[k].1)
+    })
 }
 
 /// Common non-image instance inputs: its 128 bytes, clipped bounds, layer plan, or glyph resets.
@@ -271,47 +285,152 @@ fn bounds_cover(b: [i32; 4], r: [f32; 4]) -> bool {
 
 fn inside(r: [f32; 4], o: [f32; 4]) -> bool { r[0] >= o[0] && r[1] >= o[1] && r[2] <= o[2] && r[3] <= o[3] }
 
-/// Adds `r` to `rects`, merging the closest pair while there are more than `max`.
-pub(super) fn add(rects: &mut Vec<[u32; 4]>, r: [u32; 4], max: usize) {
-    rects.push(r);
-    merge(rects, max);
+/// Rectangles a frame's damage is merged into at most.
+pub(super) const MAX_RECTS: usize = 8;
+
+/// Stack-backed list of up to [`MAX_RECTS`] damage rectangles (`[x0, y0, x1, y1)`), avoiding
+/// per-frame heap allocation when tracking or merging damage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RectList {
+    items: [[u32; 4]; MAX_RECTS],
+    len: u8,
 }
 
-/// Dirty tiles as at most `max` rectangles of pixels `[x0, y0, x1, y1)`: runs along each tile row,
-/// stacked where consecutive rows have the same run, then merged into their bounding boxes
-/// pairwise (the closest first) until few enough.
-pub(super) fn rects(dirty: &[u32], cols: u32, size: (u32, u32), max: usize) -> Vec<[u32; 4]> {
-    let mut runs: Vec<[u32; 4]> = Vec::new();
+impl RectList {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[[u32; 4]] {
+        &self.items[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(super) fn to_vec(self) -> Vec<[u32; 4]> {
+        if self.len == 0 {
+            Vec::new()
+        } else {
+            self.as_slice().to_vec()
+        }
+    }
+
+    /// Adds `r`, merging the least-wasteful pair inline on the stack when full.
+    pub(super) fn add_merged(&mut self, r: [u32; 4]) {
+        let len = usize::from(self.len);
+        if len < MAX_RECTS {
+            self.items[len] = r;
+            self.len += 1;
+            return;
+        }
+        let mut buf = [[0u32; 4]; MAX_RECTS + 1];
+        buf[..MAX_RECTS].copy_from_slice(&self.items);
+        buf[MAX_RECTS] = r;
+        let mut count = MAX_RECTS + 1;
+        merge_slice(&mut buf, &mut count, MAX_RECTS);
+        self.items.copy_from_slice(&buf[..MAX_RECTS]);
+        self.len = count as u8;
+    }
+}
+
+impl std::ops::Deref for RectList {
+    type Target = [[u32; 4]];
+
+    #[inline]
+    fn deref(&self) -> &[[u32; 4]] {
+        self.as_slice()
+    }
+}
+
+/// Dirty tiles as at most [`MAX_RECTS`] pixel rectangles `[x0, y0, x1, y1)` written into `out`:
+/// runs along each tile row, stacked where consecutive rows have the same run, staying inline on
+/// the stack for `<= MAX_RECTS` runs and spilling into reusable `runs` scratch only when merging
+/// is required.
+pub(super) fn rects_into(
+    dirty: &[u32],
+    cols: u32,
+    size: (u32, u32),
+    runs: &mut Vec<[u32; 4]>,
+    out: &mut RectList,
+) {
+    out.clear();
+    if dirty.is_empty() {
+        return;
+    }
+    let mut spilled = false;
     let mut k = 0;
     while k < dirty.len() {
         let (t0, row) = (dirty[k], dirty[k] / cols);
         let mut t1 = t0;
-        while k + 1 < dirty.len() && dirty[k + 1] == t1 + 1 && dirty[k + 1] / cols == row { k += 1; t1 += 1; }
+        while k + 1 < dirty.len() && dirty[k + 1] == t1 + 1 && dirty[k + 1] / cols == row {
+            k += 1;
+            t1 += 1;
+        }
         k += 1;
-        let r = [(t0 % cols) * TILE_W, row * TILE_H, ((t1 % cols + 1) * TILE_W).min(size.0), ((row + 1) * TILE_H).min(size.1)];
-        match runs.iter_mut().find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1]) {
-            Some(p) => p[3] = r[3],
-            None => runs.push(r),
+        let r = [
+            (t0 % cols) * TILE_W,
+            row * TILE_H,
+            ((t1 % cols + 1) * TILE_W).min(size.0),
+            ((row + 1) * TILE_H).min(size.1),
+        ];
+        if !spilled {
+            let len = usize::from(out.len);
+            if let Some(p) =
+                out.items[..len].iter_mut().find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1])
+            {
+                p[3] = r[3];
+            } else if len < MAX_RECTS {
+                out.items[len] = r;
+                out.len += 1;
+            } else {
+                runs.clear();
+                runs.extend_from_slice(&out.items);
+                runs.push(r);
+                spilled = true;
+            }
+        } else if let Some(p) =
+            runs.iter_mut().find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1])
+        {
+            p[3] = r[3];
+        } else {
+            runs.push(r);
         }
     }
-    merge(&mut runs, max);
-    runs
+    if spilled {
+        let mut len = runs.len();
+        merge_slice(runs, &mut len, MAX_RECTS);
+        runs.truncate(len);
+        out.items[..len].copy_from_slice(&runs[..len]);
+        out.len = len as u8;
+    }
 }
 
 /// Merges rectangles into their bounding boxes pairwise, the pair that wastes least first, until
 /// at most `max` are left.
-fn merge(runs: &mut Vec<[u32; 4]>, max: usize) {
-    while runs.len() > max {
+fn merge_slice(runs: &mut [[u32; 4]], len: &mut usize, max: usize) {
+    while *len > max {
         let area = |r: &[u32; 4]| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]);
-        let union = |a: &[u32; 4], b: &[u32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        let union = |a: &[u32; 4], b: &[u32; 4]| {
+            [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+        };
         let mut best = (0, 1, u64::MAX);
-        for a in 0..runs.len() {
-            for b in a + 1..runs.len() {
-                let waste = area(&union(&runs[a], &runs[b])).saturating_sub(area(&runs[a]) + area(&runs[b]));
-                if waste < best.2 { best = (a, b, waste); }
+        for a in 0..*len {
+            for b in a + 1..*len {
+                let waste = area(&union(&runs[a], &runs[b]))
+                    .saturating_sub(area(&runs[a]) + area(&runs[b]));
+                if waste < best.2 {
+                    best = (a, b, waste);
+                }
             }
         }
-        let b = runs.swap_remove(best.1);
+        *len -= 1;
+        let b = runs[best.1];
+        runs[best.1] = runs[*len];
         runs[best.0] = union(&runs[best.0], &b);
     }
 }
+
+#[cfg(test)]
+#[path = "damage_tests.rs"]
+mod tests;
