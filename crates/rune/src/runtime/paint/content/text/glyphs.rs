@@ -96,7 +96,7 @@ impl RuntimeCore {
             let glide_key = if glide[0].to_bits() == 0 && glide[1].to_bits() == 0 {
                 Some(quads::GlideKey::REST)
             } else if !direct {
-                quads::quantize_glide(glide, origin[1])
+                quads::quantize_glide(glide)
             } else {
                 None
             };

@@ -499,7 +499,9 @@ pub(crate) fn place(at: [f32; 2], ppem: f32, glide: [f32; 2], skia: bool) -> ([f
     let gx = rx * coretext_match::PHASES + r_subpx as f32 + (glide[0] * n).round() * (coretext_match::PHASES / n);
     let fx = (gx / coretext_match::PHASES).floor();
     let subpx = ((gx - fx * coretext_match::PHASES) as u8).min(GlyphKey::MAX_SUBPX);
-    let y = at[1].round() * n + (glide[1] * n).round();
+    // Canonicalize `-0.0` to `+0.0` so negative sub-half pens (`-0.25`) under `-0.05` vs `0.0`
+    // glides emit bit-identical `+0.0` coordinates across fresh and cached paths.
+    let y = (at[1].round() * n + (glide[1] * n).round()) + 0.0;
     let fy = (y / n).floor();
     let subpy = ((y - fy * n) as u8).min(GlyphKey::MAX_SUBPY);
     ([fx, fy], [subpx, subpy])
@@ -519,7 +521,7 @@ pub(crate) fn atlas_quad(a: AtlasGlyph, fx: f32, gy: f32, ink: u32, byte: u32) -
     // A subpixel mask is three texels a pixel.
     let w = if a.lcd { u32::from(a.w) / 3 } else { u32::from(a.w) };
     GlyphQuad {
-        rect: [fx + f32::from(a.left), gy.round() - f32::from(a.top), w as f32, f32::from(a.h)],
+        rect: [fx + f32::from(a.left), (gy.round() - f32::from(a.top)) + 0.0, w as f32, f32::from(a.h)],
         uv: [f32::from(a.x), (u32::from(a.page) * ATLAS_SIZE + u32::from(a.y)) as f32],
         ink,
         byte,

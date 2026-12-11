@@ -275,9 +275,65 @@ impl Atlas {
         self.fills.iter().any(|q| !q.is_empty())
     }
 
+    /// Flushes any queued CPU-only fills (currently `COVERAGE_LCD_BGR`, which GPU `FillPass` does
+    /// not render) into their atlas pages and marks touched pages dirty for upload. Returns `true`
+    /// when any mask was flushed.
+    #[doc(hidden)]
+    pub fn flush_cpu_only_fills(&mut self) -> bool {
+        if !self.has_pending_fills() {
+            return false;
+        }
+        let mut cpu_bgr = Vec::new();
+        let (fills, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
+        for (page, keys) in fills.iter_mut().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            keys.retain(|&key| {
+                let Some(entry) = map.get_mut(&key) else {
+                    return true;
+                };
+                if let Residency::Pending(g, fill) = *entry
+                    && usize::from(g.page) == page
+                    && fill.is_lcd_bgr()
+                {
+                    let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
+                    let mut bytes = Vec::with_capacity(g.texels() as usize);
+                    crate::outline::fill_mask(
+                        outlines,
+                        &fill,
+                        [rect[0], rect[1]],
+                        rect[2],
+                        rect[3],
+                        &mut bytes,
+                    );
+                    for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
+                    cpu_bgr.push((page, rect, bytes));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if cpu_bgr.is_empty() {
+            return false;
+        }
+        for (page, rect, bytes) in cpu_bgr {
+            self.write_cpu_fill(page, rect, &bytes);
+        }
+        if !self.has_pending_fills() {
+            self.fills.clear();
+            self.step_outline_epoch(OutlineEpochEvent::FillsDrained {
+                has_records: self.outlines.has_records(),
+            });
+        }
+        true
+    }
+
     /// Each page's queued fills, stepped as run: the renderer draws them before the frame.
     #[doc(hidden)]
     pub fn take_fills(&mut self) -> Vec<(usize, Vec<QueuedFill>)> {
+        self.flush_cpu_only_fills();
         self.take_fills_as(ResidencyEvent::FillRan)
     }
 
@@ -294,31 +350,19 @@ impl Atlas {
         }
         let pending = std::mem::take(&mut self.fills);
         let mut out = Vec::with_capacity(pending.len());
-        let mut cpu_bgr = Vec::new();
         for (page, keys) in pending.into_iter().enumerate() {
             let mut fills = Vec::with_capacity(keys.len());
             for key in keys {
                 // A key whose page went since may live on another page now, queued there.
                 let Some(entry) = self.map.get_mut(&key) else { continue };
                 if let Residency::Pending(g, fill) = *entry && usize::from(g.page) == page {
+                    debug_assert!(!matches!(ran, ResidencyEvent::FillRan) || !fill.is_lcd_bgr());
                     let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
-                    if matches!(ran, ResidencyEvent::FillRan) && fill.is_lcd_bgr() {
-                        // GPU `FillPass` only knows mode 3 (RGB); flush any CPU-queued BGR fill
-                        // on CPU so it uploads as `Residency::Uploaded` rather than reaching GPU.
-                        let mut bytes = Vec::with_capacity(g.texels() as usize);
-                        crate::outline::fill_mask(&self.outlines, &fill, [rect[0], rect[1]], rect[2], rect[3], &mut bytes);
-                        for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
-                        cpu_bgr.push((page, rect, bytes));
-                        continue;
-                    }
                     fills.push(QueuedFill { rect, fill });
                     for _ in entry.step(ran) {}
                 }
             }
             if !fills.is_empty() { out.push((page, fills)); }
-        }
-        for (page, rect, bytes) in cpu_bgr {
-            self.write_cpu_fill(page, rect, &bytes);
         }
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
         super::fill_bench::record(&self.outlines, &out);

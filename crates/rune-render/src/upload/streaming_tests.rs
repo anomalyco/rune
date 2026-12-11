@@ -396,3 +396,110 @@ fn occlusion_streaming_tail_fast_path_matches_full_rebuild() {
     with_layer.push(layer_end());
     assert!(!tricky_occ.try_keep_empty_tail(&tricky_prev, &with_layer, tricky_prev.len()));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    if let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        && let Ok(pair) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    {
+        return Some(pair);
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop.enable = true;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        None
+    }
+}
+
+/// Verifies `Renderer::prepare` flushes pending CPU-only `COVERAGE_LCD_BGR` fills strictly before
+/// uploading glyph atlas pages so frame 1 after CPU-to-GPU handover uploads the flushed BGR masks
+/// immediately instead of leaving page 0 dirty until frame 2.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prepare_flushes_pending_bgr_masks_before_gpu_atlas_upload() {
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let Ok(mut renderer) =
+        crate::Renderer::try_new(&device, wgpu::TextureFormat::Bgra8UnormSrgb)
+    else {
+        return;
+    };
+
+    rune_text::note_dual_source(true);
+    let style = rune_core::TextStyle::new(15.0, 400.0);
+    let sample = "Hemp Quick Brown";
+
+    let mut text = rune_text::TextSystem::default();
+    let _c1 = text.set_respect_user_font_smoothing(false);
+    text.atlas
+        .outlines
+        .set_support(rune_text::outline::Support::MasksOnly);
+    text.set_font_smoothing(rune_text::FontSmoothing::WindfoilRgb);
+    assert!(text.set_subpixel_order(rune_text::SubpixelOrder::Bgr));
+    let mut quads = Vec::new();
+    text.glyphs(sample, style, 1.0, [10.0, 20.0], &mut quads);
+    assert!(!quads.is_empty());
+    assert!(text.atlas.has_pending_fills());
+    assert!(!text.atlas.page_needs_upload(0));
+
+    let mut sync_ref = rune_text::TextSystem::default();
+    let _c2 = sync_ref.set_respect_user_font_smoothing(false);
+    sync_ref
+        .atlas
+        .outlines
+        .set_support(rune_text::outline::Support::Drawn);
+    sync_ref.set_font_smoothing(rune_text::FontSmoothing::WindfoilRgb);
+    assert!(sync_ref.set_subpixel_order(rune_text::SubpixelOrder::Bgr));
+    let mut ref_quads = Vec::new();
+    sync_ref.glyphs(sample, style, 1.0, [10.0, 20.0], &mut ref_quads);
+    assert_eq!(quads.len(), ref_quads.len());
+
+    let gen_before = renderer.layers.atlas_content_gen;
+    renderer.prepare(&device, &queue, &mut text.atlas, &[], (320, 200));
+
+    assert!(
+        !text.atlas.has_pending_fills(),
+        "prepare must drain all pending BGR fills"
+    );
+    assert!(
+        !text.atlas.page_needs_upload(0),
+        "flushed BGR masks must be uploaded during frame-1 prepare, not left dirty for frame 2"
+    );
+    assert!(
+        renderer.layers.atlas_content_gen > gen_before,
+        "frame-1 upload of flushed BGR masks must advance atlas_content_gen"
+    );
+
+    let got_alpha = text.atlas.read_page_alpha(0);
+    let ref_alpha = sync_ref.atlas.read_page_alpha(0);
+    let stride = rune_text::ATLAS_SIZE as usize;
+    for (q, rq) in quads.iter().zip(&ref_quads) {
+        let [ux, uy] = q.atlas_uv();
+        let [rx, ry] = rq.atlas_uv();
+        let w = q.rect[2].round() as u32 * 3;
+        let h = q.rect[3].round() as u32;
+        for row in 0..h {
+            let gs = (uy as u32 + row) as usize * stride + ux as usize;
+            let rs = (ry as u32 + row) as usize * stride + rx as usize;
+            assert_eq!(
+                &got_alpha[gs..gs + w as usize],
+                &ref_alpha[rs..rs + w as usize],
+                "flushed BGR mask bytes must match synchronous Drawn BGR bit-for-bit"
+            );
+        }
+    }
+}

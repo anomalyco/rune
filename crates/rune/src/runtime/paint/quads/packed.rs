@@ -98,6 +98,8 @@ impl CachedQuads<'_> {
         }
         if dy != 0.0 {
             rect[1] += dy;
+        } else {
+            rect[1] += 0.0;
         }
         let sidx = (q.meta & STYLE_IDX_MASK) as usize;
         let style = if sidx == 0 {
@@ -194,12 +196,9 @@ pub(super) const GLIDE_PHASE_SLOTS: u8 = 25;
 
 /// Quantizes an `Emit::Atlas` subpixel glide (device px) into its `GLIDE_PHASES` phase bucket
 /// and whole-pixel carry, matching `rune_text::atlas::glyph_emit::place`. Returns `None` on
-/// non-finite, out-of-range, or negative-zero `y` boundary inputs.
+/// non-finite or out-of-range inputs.
 #[inline]
-pub(in crate::runtime::paint) fn quantize_glide(
-    glide: [f32; 2],
-    origin_y: f32,
-) -> Option<GlideKey> {
+pub(in crate::runtime::paint) fn quantize_glide(glide: [f32; 2]) -> Option<GlideKey> {
     if !glide[0].is_finite() || !glide[1].is_finite() {
         return None;
     }
@@ -209,10 +208,6 @@ pub(in crate::runtime::paint) fn quantize_glide(
         return None;
     }
     let (qx, qy) = (qx_f as i32, qy_f as i32);
-    // Guard `(-0.0) * 4.0 + (-0.0) == -0.0` sign preservation in `place()` when `origin_y < 0`.
-    if qy == 0 && glide[1].is_sign_negative() && origin_y < 0.0 {
-        return None;
-    }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let steps = i32::from(crate::text::GLIDE_PHASES);

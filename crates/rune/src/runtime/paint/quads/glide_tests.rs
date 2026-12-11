@@ -224,15 +224,14 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     note_dual_source(true);
 
     // 1. Unit checks on `quantize_glide` and `TextQuads` glide-phase lifecycle.
-    assert_eq!(quantize_glide([0.0, 0.0], 10.0), Some(GlideKey::REST));
-    assert_eq!(quantize_glide([f32::NAN, 0.0], 10.0), None);
-    assert_eq!(quantize_glide([0.0, f32::INFINITY], 10.0), None);
-    assert_eq!(quantize_glide([0.0, -0.05], -10.0), None, "negative-zero y guard when origin_y < 0");
-    assert_eq!(quantize_glide([0.0, -0.05], 10.0), Some(GlideKey::REST));
+    assert_eq!(quantize_glide([0.0, 0.0]), Some(GlideKey::REST));
+    assert_eq!(quantize_glide([f32::NAN, 0.0]), None);
+    assert_eq!(quantize_glide([0.0, f32::INFINITY]), None);
+    assert_eq!(quantize_glide([0.0, -0.05]), Some(GlideKey::REST));
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let pos_half = quantize_glide([0.5, 0.0], 10.0).expect("+0.5 glide");
-        let neg_half = quantize_glide([-0.5, 0.0], 10.0).expect("-0.5 glide");
+        let pos_half = quantize_glide([0.5, 0.0]).expect("+0.5 glide");
+        let neg_half = quantize_glide([-0.5, 0.0]).expect("-0.5 glide");
         assert_eq!(pos_half.phase, neg_half.phase, "+2 and -2 share phase bucket 2");
         assert_eq!(pos_half.carry, [0, 0]);
         assert_eq!(neg_half.carry, [-1, 0]);
@@ -390,4 +389,115 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     }
     cached.rest();
     assert_eq!(cached.paint.text_quads.glide_len(), 0, "Runtime::rest() drops glide-phase entries");
+}
+
+/// Regression test: nonnegative piece origin (`[0.0, 0.0]`), glyph pen Y `-0.25` (with zero top
+/// bearing), and Y glides `0.0` vs `-0.05` share `GlideKey::REST` and must emit bit-for-bit
+/// identical `+0.0` `Instance::rect[1]` bits across both fresh and cached `TextQuads` paths.
+#[test]
+fn signed_zero_negative_pen_y_with_nonnegative_origin_and_neg_glide_matches_fresh() {
+    use crate::text::{RichLayoutOptions, SpanStyle, TextSystem};
+
+    let origin = [0.0f32, 0.0];
+    let clip = [-64.0, -64.0, 400.0, 400.0];
+    let fade = [0u32; 4];
+
+    let g_rest = quantize_glide([0.0, 0.0]).expect("0.0 glide");
+    let g_neg = quantize_glide([0.0, -0.05]).expect("-0.05 glide");
+    assert_eq!(g_rest, GlideKey::REST);
+    assert_eq!(g_neg, GlideKey::REST);
+
+    // 1. Cached path canonicalizes even a synthetic `-0.0` rect[1] to `+0.0` under `dy == 0.0`.
+    let neg_zero_inst = Instance {
+        rect: [0.0, -0.0, 8.0, 10.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        uv: [4.0, 8.0, 0.0, 0.0],
+        clip,
+        fade,
+    };
+    let meta = QuadMeta {
+        key: 91,
+        origin,
+        cull: [8.0, 10.0, 0.0, 0.0],
+        bounds: [0.0, 0.0, 8.0, 10.0],
+        margin: 32.0,
+        lead: [0.0, 0.0],
+        min_half_dist: [0.2, 0.2],
+        dyadic_pens: [true, true],
+        ltr_unindented: true,
+    };
+    let lid = LayoutId::default();
+    let mut tq = TextQuads::new();
+    tq.begin_frame();
+    tq.insert_glided(NodeId(9), 0, g_rest, lid, meta, true, &[neg_zero_inst], &[(0, 80)]);
+    let hit = tq
+        .get_glided(NodeId(9), 0, g_neg, lid, 91, origin, clip, 1.0, 1.0)
+        .expect("0.0 and -0.05 share GlideKey::REST");
+    let mut cached_out = Vec::new();
+    let mut cycles = crate::runtime::paint::keep::cycle::CyclePaint::default();
+    assert_eq!(hit.emit_into(&mut cached_out, &mut cycles, clip, fade), 1);
+    assert_eq!(cached_out[0].rect[1].to_bits(), 0.0f32.to_bits());
+
+    // 2. Real `TextSystem` layout with nonnegative origin `[0.0, 0.0]` and baseline shifted to
+    //    `-0.25`: fresh `glide = [0.0, 0.0]` vs fresh `glide = [0.0, -0.05]` vs cached `TextQuads`
+    //    must produce bit-for-bit identical `Instance`s with zero `-0.0` rect bits.
+    let style = TextStyle::new(14.0, 400.0);
+    let mut ts = TextSystem::default();
+    let base = ts.layout_rich("_,.g", &[], style, 1.0, None);
+    let b0 = base
+        .get(0)
+        .and_then(|line| {
+            line.items().find_map(|item| match item {
+                parley::PositionedLayoutItem::GlyphRun(run) => Some(run.baseline()),
+                _ => None,
+            })
+        })
+        .expect("shaped glyph run baseline");
+    let shifted = ts.layout_rich_styled(
+        "_,.g",
+        &[],
+        &[SpanStyle::new(0, 4).baseline_offset(b0 + 0.25)],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+
+    let mut quads_rest = Vec::new();
+    ts.set_glide([0.0, 0.0]);
+    ts.glyphs_in_lines_cached(&shifted, 0..shifted.len(), origin, 1.0, false, &mut quads_rest);
+    let mut quads_neg = Vec::new();
+    ts.set_glide([0.0, -0.05]);
+    ts.glyphs_in_lines_cached(&shifted, 0..shifted.len(), origin, 1.0, false, &mut quads_neg);
+    ts.set_glide([0.0, 0.0]);
+
+    assert!(!quads_rest.is_empty());
+    assert_eq!(quads_rest.len(), quads_neg.len());
+    let to_inst = |q: &crate::text::GlyphQuad| {
+        crate::runtime::paint::blend::glyph(q, [1.0; 4], clip, [0.0; 4])
+    };
+    let inst_rest: Vec<Instance> = quads_rest.iter().map(to_inst).collect();
+    let inst_neg: Vec<Instance> = quads_neg.iter().map(to_inst).collect();
+
+    tq.insert_glided(NodeId(10), 0, g_rest, lid, meta, true, &inst_rest, &[(0, 80)]);
+    let hit = tq
+        .get_glided(NodeId(10), 0, g_neg, lid, 91, origin, clip, 1.0, 1.0)
+        .expect("nonnegative origin + -0.05 glide hits cached REST entry");
+    cached_out.clear();
+    assert_eq!(hit.emit_into(&mut cached_out, &mut cycles, clip, fade), inst_neg.len());
+    for (idx, (cached_i, fresh_i)) in cached_out.iter().zip(&inst_neg).enumerate() {
+        assert_eq!(
+            cached_i.rect.map(f32::to_bits),
+            fresh_i.rect.map(f32::to_bits),
+            "glyph[{idx}]: cached vs fresh rect bits mismatch for pen_y=-0.25 + glide=-0.05"
+        );
+        assert_ne!(
+            fresh_i.rect[1].to_bits(),
+            (-0.0f32).to_bits(),
+            "glyph[{idx}]: fresh rect[1] must never emit -0.0"
+        );
+    }
 }
