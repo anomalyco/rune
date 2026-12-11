@@ -116,13 +116,37 @@ impl Gpu {
                 (instance, surface)
             }
         };
+        Self::finish_surface_setup_on(
+            instance,
+            initial_surface,
+            allow_fallback,
+            true,
+            wanted,
+            translucent,
+            make_surface,
+            setup,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_surface_setup_on<'w, T>(
+        instance: wgpu::Instance,
+        initial_surface: wgpu::Surface<'w>,
+        allow_fallback: bool,
+        allow_stale_refresh: bool,
+        wanted: wgpu::Features,
+        translucent: bool,
+        make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
         gpu_events::starting();
         let fallback = Self::instance_fallback(&instance);
         let policy_override = (!allow_fallback).then_some(crate::gpu::fallback::Policy::Pinned);
-        let (gpu, surface, value) = Self::try_setup_on_with_fallback(
+        let (gpu, surface, value) = Self::try_setup_on_with_fallback_inner(
             instance,
             initial_surface,
             policy_override,
+            !allow_stale_refresh,
             wanted,
             translucent,
             make_surface,
@@ -139,9 +163,36 @@ impl Gpu {
     /// (Linux direct-driver Vulkan widening or Apple native Metal -> wgpu backend fallback).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::render) fn try_setup_on_with_fallback<S, T>(
+        instance: wgpu::Instance,
+        surface: S,
+        policy_override: Option<crate::gpu::fallback::Policy>,
+        wanted: wgpu::Features,
+        translucent: bool,
+        make_surface: impl FnMut(&wgpu::Instance) -> Result<S, String>,
+        fallback_instance: impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback>,
+        surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
+        setup: impl FnMut(&Gpu, &S) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, S, T), SurfaceSetupError> {
+        Self::try_setup_on_with_fallback_inner(
+            instance,
+            surface,
+            policy_override,
+            false,
+            wanted,
+            translucent,
+            make_surface,
+            fallback_instance,
+            surface_ref,
+            setup,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_setup_on_with_fallback_inner<S, T>(
         mut instance: wgpu::Instance,
         mut surface: S,
         policy_override: Option<crate::gpu::fallback::Policy>,
+        mut refreshed_stale: bool,
         wanted: wgpu::Features,
         translucent: bool,
         mut make_surface: impl FnMut(&wgpu::Instance) -> Result<S, String>,
@@ -151,7 +202,6 @@ impl Gpu {
     ) -> Result<(Gpu, S, T), SurfaceSetupError> {
         use crate::gpu::fallback::{self, Effect, Event, Failure, Policy, State};
         let mut widened = false;
-        let mut refreshed_stale = false;
         let mut tried_linux_gl = false;
         loop {
             let mut slot = Some(surface);

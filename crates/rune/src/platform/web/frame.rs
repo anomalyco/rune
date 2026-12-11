@@ -717,7 +717,7 @@ impl Browser {
         if handover_completed {
             self.arm_lose_gpu_harness();
         }
-        if self.start == Start::CpuFirst {
+        if self.start.is_cpu_first() {
             if let Some(at) = cpu_needs_gpu_at {
                 self.on_cpu_needs_gpu(at);
             } else if let Some(at) = first_presented_at {

@@ -212,6 +212,27 @@ impl Gpu {
         Self::for_surface_setup_from_policy(early, latch.is_none(), wanted, translucent, make_surface, setup)
     }
 
+    /// Like [`Self::for_surface_setup`], on a caller-supplied `wgpu::Instance` (such as
+    /// `Gpu::wgpu_dx12_hwnd_instance` when Windows DirectComposition initialization fails and
+    /// handover falls back to a plain HWND swap chain while keeping hardware-first adapter
+    /// selection and the normal fallback chain). Never takes a prewarmed GPU from another
+    /// instance and never replaces the caller's instance with `Self::instance_for`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn for_surface_setup_on<'w, T>(
+        instance: wgpu::Instance,
+        wanted: wgpu::Features,
+        translucent: bool,
+        mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        let initial_surface = make_surface(&instance).map_err(|message| SurfaceSetupError {
+            kind: crate::gpu::fallback::Failure::SurfaceCreate,
+            message,
+        })?;
+        Self::finish_surface_setup_on(instance, initial_surface, true, false, wanted, translucent, make_surface, setup)
+    }
+
     /// Picks a headless GPU and runs `setup` (typically building a `Renderer`), walking remaining
     /// adapters (other hardware first, software/WARP last) when `setup` fails with a
     /// fallback-eligible failure such as `Failure::ShaderRejected`.

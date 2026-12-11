@@ -129,10 +129,11 @@ enum Wake {
 }
 
 /// How a page's frames start (`crate::window::WebStart`): on the CPU until WebGPU/WebGL2 takes
-/// over (a full-window app under `CpuFirst::Auto`, the default), on the CPU only
-/// (`CpuFirst::Only`), or on the GPU from the first frame (`CpuFirst::Off`, or a document or
-/// inline canvas). `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides
-/// `App::cpu_first` without a rebuild.
+/// over (a full-window app under `CpuFirst::Auto`, the default, or `CpuFirst::Gpu`, which also
+/// accepts software/fallback adapters), on the CPU only (`CpuFirst::Only`), or on the GPU from
+/// the first frame (`CpuFirst::Off`, or a document or inline canvas). `globalThis.RUNE_CPU_FIRST`
+/// (`"0"`/`"off"`, `"only"`, `"auto"`, `"gpu"`/`"prefer-gpu"`) overrides `App::cpu_first` without
+/// a rebuild.
 type Start = crate::window::WebStart;
 
 fn cpu_first_asked() -> Option<String> {

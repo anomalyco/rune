@@ -202,8 +202,9 @@ impl Pick {
 }
 
 /// Whether an idle hand-over leaves a software GPU (`wgpu::DeviceType::Cpu`) alone: under
-/// `CpuFirst::Auto` with the adapter Rune's own choice. A named adapter (`Policy::Pinned`) is
-/// what was asked for, and `Only` starts no idle hand-over at all.
+/// `CpuFirst::Auto` with the adapter Rune's own choice. `CpuFirst::Gpu` always hands over to
+/// software adapters once ready, a named adapter (`Policy::Pinned`) is what was asked for, and
+/// `Only` starts no idle hand-over at all.
 pub(super) fn defers_software(mode: CpuFirst, policy: Policy) -> bool {
     mode == CpuFirst::Auto && policy == Policy::Automatic
 }

@@ -577,7 +577,8 @@ pub(in crate::window) fn backoff_to_refresh(win: &mut Win) {
 /// Initial window-scoped [`RenderTier`](crate::RenderTier) when opening a window on
 /// `CpuPainter`: settled [`RenderTier::SoftwareCpu`](crate::RenderTier::SoftwareCpu) when no
 /// background GPU handover will run (`!handover_possible`, `CpuFirst::Only`, or permanent GPU
-/// startup failure), and `None` (pending) while `CpuFirst::Auto` awaits its idle handover probe.
+/// startup failure), and `None` (pending) while `CpuFirst::Auto` or `CpuFirst::Gpu` awaits its
+/// background GPU handover.
 #[inline]
 pub(in crate::window) const fn initial_cpu_render_tier(
     mode: crate::CpuFirst,

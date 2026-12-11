@@ -33,12 +33,16 @@ fn macos_prewarm_guard_skips_when_cpu_only_or_no_metal_device() {
     assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Auto, None, Policy::Pinned, || { probes += 1; false }));
     assert_eq!(probes, 0);
 
-    // Auto + Automatic (and RUNE_CPU_FIRST=auto overriding CpuFirst::Only) probes Metal.
+    // Auto / Gpu + Automatic (and RUNE_CPU_FIRST=auto/gpu overriding CpuFirst::Only) probes Metal.
     assert!(super::device::should_skip_macos_prewarm(CpuFirst::Auto, None, Policy::Automatic, || { probes += 1; false }));
     assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Auto, Some("auto"), Policy::Automatic, || { probes += 1; true }));
     assert!(super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("auto"), Policy::Automatic, || { probes += 1; false }));
     assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("auto"), Policy::Automatic, || { probes += 1; true }));
-    assert_eq!(probes, 4);
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Gpu, None, Policy::Automatic, || { probes += 1; true }));
+    assert!(super::device::should_skip_macos_prewarm(CpuFirst::Gpu, None, Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("gpu"), Policy::Automatic, || { probes += 1; true }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("prefer-gpu"), Policy::Automatic, || { probes += 1; true }));
+    assert_eq!(probes, 8);
 }
 
 static PREWARM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
