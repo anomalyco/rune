@@ -57,7 +57,8 @@ impl LocalTime {
     }
 }
 
-/// Snapshot of `/etc/localtime` metadata used to detect system time zone changes without
+/// Snapshot of `/etc/localtime` metadata (including nanosecond `mtime_nsec` and `ctime_nsec`
+/// timestamps for sub-second in-place edits) used to detect system time zone changes without
 /// calling `tzset` on every lookup.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +92,9 @@ fn localtime_stat_at(path: &std::path::Path) -> Option<LocaltimeStat> {
 /// POSIX does not require `localtime_r` to call `tzset`, and glibc skips re-reading `TZ` and
 /// `/etc/localtime` after the first call. Tracking the current source lets us call `tzset`
 /// immediately whenever `TZ`, `TZDIR`, or `/etc/localtime` changes while avoiding `tzset`'s
-/// repeated `/etc/localtime` open/fstat/close overhead in hot loops.
+/// repeated `/etc/localtime` open/fstat/close overhead in hot loops. Note that glibc's `tzset`
+/// returns early when `TZ` itself is unchanged, so changing `TZDIR` alone will not make glibc
+/// reload a tzfile even though we still call `tzset` for libcs that do observe `TZDIR`.
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum TzKey {
@@ -107,6 +110,14 @@ impl TzKey {
             None => Self::Localtime(localtime_stat_at(std::path::Path::new("/etc/localtime"))),
         }
     }
+}
+
+// `libc` 0.2 only exposes `libc::tzset` on Windows, not Unix; POSIX `<time.h>` declares
+// `void tzset(void)` in the linked C library on all Unix targets.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn tzset();
 }
 
 /// The OS time zone's offset east of UTC, in seconds, at `secs` since the Unix epoch.
@@ -129,7 +140,7 @@ fn offset_at(secs: i64) -> Option<i32> {
     // does not fit `tm`.
     let ok = unsafe {
         if needs_refresh {
-            libc::tzset();
+            tzset();
         }
         !libc::localtime_r(&secs, &mut tm).is_null()
     };
