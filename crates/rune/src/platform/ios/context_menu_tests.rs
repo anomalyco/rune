@@ -22,14 +22,14 @@ fn approx(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-3
 }
 
-fn node_epoch<S: 'static>(rt: &Runtime<S>, key: &str) -> u64 {
+fn node_epoch<S: 'static>(rt: &Runtime<S>, key: &str) -> u32 {
     rt.core()
         .tree
         .nodes
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("expected keyed node")
-        .epoch
+        .epoch()
 }
 
 // ── Planner, attributes, submenus, SF Symbols, preview geometry, registry ────────────────────
