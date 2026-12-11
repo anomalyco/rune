@@ -166,3 +166,37 @@ fn web_tracker_zero_capacity_immediately_evicts() {
     assert_eq!(out.evicted, vec!["h0"]);
     assert!(tracker.is_empty());
 }
+
+#[test]
+fn web_tracker_retire_closes_evicted_257th_and_keeps_replaced_open() {
+    let mut tracker = WebTracker::new(MAX_TRACKED_NOTIFICATIONS);
+    let mut retired = Vec::new();
+
+    for i in 1..=MAX_TRACKED_NOTIFICATIONS {
+        let seq = tracker.alloc_seq();
+        let outcome = tracker.insert(seq, format!("note-{i}"), i);
+        outcome.retire_with(|handle, close| retired.push((handle, close)));
+    }
+    assert!(retired.is_empty());
+    assert_eq!(tracker.len(), MAX_TRACKED_NOTIFICATIONS);
+
+    // Replacing an existing id detaches without closing (`close = false`) so the browser's
+    // in-place `tag` replacement stays visible.
+    let replace_seq = tracker.alloc_seq();
+    let replace_outcome = tracker.insert(replace_seq, "note-2".into(), 10_002);
+    replace_outcome.retire_with(|handle, close| retired.push((handle, close)));
+    assert_eq!(retired, vec![(2, false)]);
+    assert_eq!(tracker.len(), MAX_TRACKED_NOTIFICATIONS);
+    retired.clear();
+
+    // Inserting the 257th distinct notification evicts the oldest entry (`note-1`) and retires it
+    // with `close = true` so its browser notification is closed rather than left orphaned on screen.
+    let next = MAX_TRACKED_NOTIFICATIONS + 1;
+    let overflow_seq = tracker.alloc_seq();
+    let overflow_outcome = tracker.insert(overflow_seq, format!("note-{next}"), next);
+    overflow_outcome.retire_with(|handle, close| retired.push((handle, close)));
+    assert_eq!(retired, vec![(1, true)]);
+    assert_eq!(tracker.len(), MAX_TRACKED_NOTIFICATIONS);
+    assert!(!tracker.contains_id("note-1"));
+    assert!(tracker.contains_id(&format!("note-{next}")));
+}

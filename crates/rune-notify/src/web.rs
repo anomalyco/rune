@@ -260,14 +260,10 @@ pub(super) fn post(n: &Notification) -> bool {
     };
 
     let outcome = TRACKED.with(|tracked| tracked.borrow_mut().insert(seq, n.id.clone(), handle));
-    for replaced in outcome.replaced {
-        // The browser replaces notifications sharing `tag` in place; detach the superseded
-        // closures without calling `close()` so the newly shown notification stays visible.
-        retire_handle(replaced, false);
-    }
-    for evicted in outcome.evicted {
-        retire_handle(evicted, false);
-    }
+    // Replaced same-tag handles detach only (`close = false`) so the browser's replacement stays
+    // visible; capacity-evicted handles detach and call `handle.close()` (`close = true`) so they
+    // do not stay orphaned and unclosable on screen.
+    outcome.retire_with(retire_handle);
     true
 }
 

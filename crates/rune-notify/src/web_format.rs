@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use super::{Click, Notification, Permission};
 
 /// Maximum number of active browser `Notification` handles kept alive for `onclick` dispatch and
-/// `remove` lookup before evicting and detaching the oldest entry.
+/// `remove` lookup before evicting, detaching, and closing the oldest entry.
 pub(crate) const MAX_TRACKED_NOTIFICATIONS: usize = 256;
 
 /// Returns whether the browser environment supports page-level `new Notification(...)`:
@@ -95,6 +95,24 @@ pub(crate) struct InsertOutcome<H> {
     pub(crate) replaced: Vec<H>,
     /// Oldest handles evicted to enforce the tracker's retention cap.
     pub(crate) evicted: Vec<H>,
+}
+
+impl<H> InsertOutcome<H> {
+    /// Retires handles displaced by [`WebTracker::insert`], passing `(handle, close)` to `retire`.
+    ///
+    /// - `replaced` handles were superseded in place by a new browser `Notification` sharing the
+    ///   same `tag`, so callers detach their JS closures without calling `close()` (`close = false`).
+    /// - `evicted` handles exceeded the tracker's retention cap, so callers detach their JS
+    ///   closures and call `close()` (`close = true`) so they do not remain orphaned and unclosable
+    ///   on screen.
+    pub(crate) fn retire_with(self, mut retire: impl FnMut(H, bool)) {
+        for replaced in self.replaced {
+            retire(replaced, false);
+        }
+        for evicted in self.evicted {
+            retire(evicted, true);
+        }
+    }
 }
 
 /// Bounded FIFO tracker for live browser `Notification` handles and their JS event closures.

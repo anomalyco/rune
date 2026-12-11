@@ -18,8 +18,8 @@ impl BadgeOp {
     /// Maps an optional app-wide badge count to the browser Badging API call.
     pub(crate) const fn from_count(count: Option<u32>) -> Self {
         match count {
-            Some(n) if n > 0 => Self::Set(n),
             None | Some(0) => Self::Clear,
+            Some(n) => Self::Set(n),
         }
     }
 
