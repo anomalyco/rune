@@ -312,11 +312,13 @@ impl CopySourceOwner {
 
 impl Markdown {
     /// Creates a `Markdown` builder backed by a shared `Arc<str>` without copying the source.
+    #[track_caller]
     pub fn from_shared(src: Arc<str>) -> Markdown {
         Self::from_source(MarkdownSource::Shared(src))
     }
 
     /// Creates a `Markdown` builder from a [`MarkdownSource`] (`String`, `Arc<str>`, or `Rc<str>`).
+    #[track_caller]
     pub fn from_source(src: impl Into<MarkdownSource>) -> Markdown {
         let mut md = Markdown::new(String::new());
         md.src = src.into();
@@ -325,12 +327,14 @@ impl Markdown {
 
     /// Creates a zero-copy `Markdown` builder ready to borrow `&str` in [`Self::build_str`] or
     /// [`Self::render_str`] without allocating a `String` per frame.
+    #[track_caller]
     pub fn borrowed() -> Markdown {
         Markdown::new(String::new())
     }
 
     /// Creates a zero-copy streaming `Markdown` builder bound to `key`, ready to borrow `&str` in
     /// [`Self::build_str`] or [`Self::render_str`].
+    #[track_caller]
     pub fn for_stream(key: StreamSourceKey) -> Markdown {
         Markdown::borrowed().streaming(true).stream_key(key)
     }
@@ -343,13 +347,15 @@ impl Markdown {
     }
 
     /// Builds with `k` while borrowing `src` directly (zero `String` copy into the builder).
+    #[track_caller]
     pub fn build_str(mut self, k: &Kit, src: &str) -> El {
         let style = self.style.take().unwrap_or_else(|| MarkdownStyle::from_kit(k));
-        self.render_str(&style, src)
+        self.render_inner(&style, Some(src), std::panic::Location::caller())
     }
 
     /// Builds with `style` while borrowing `src` directly (zero `String` copy into the builder).
+    #[track_caller]
     pub fn render_str(self, style: &MarkdownStyle, src: &str) -> El {
-        self.render_inner(style, Some(src))
+        self.render_inner(style, Some(src), std::panic::Location::caller())
     }
 }

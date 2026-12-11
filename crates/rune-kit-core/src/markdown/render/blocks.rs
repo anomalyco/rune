@@ -166,8 +166,11 @@ impl Renderer<'_> {
         }
     }
 
-    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool) -> El {
+    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool, block_key: &str) -> El {
         let s = &self.s;
+        if open_tail && self.streaming && !matches!(b, Block::Para(_)) {
+            super::inline::clear_streamed_greedy_doc(self.doc_id);
+        }
         // The width a code block or equation actually gets: the text width, less the prose
         // measure where a block is capped by it (top-level under `prose_center`, or inside a
         // top-level quote or list, which `prose_width` always caps).
@@ -188,7 +191,7 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map, &inl.text)),
+            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, block_key, inl_map, &inl.text)),
             Block::Heading(l, inl) => self
                 .para(
                     InlineBlockKind::Heading(*l),

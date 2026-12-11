@@ -704,3 +704,96 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
         "fresh static runtime must remain unaffected by another runtime's streamed greedy paragraphs",
     );
 }
+
+#[test]
+fn same_runtime_unrelated_static_markdown_never_inherits_greedy_wrapping() {
+    struct DualState {
+        stream_src: String,
+        static_src: String,
+        streaming: bool,
+        show_late_static: bool,
+        stream_buf: AppendableSource,
+    }
+    // Shared helper gives keyed docs the same call site so isolation relies on document key identity.
+    fn keyed_md(key: &str, src: &str, streaming: bool, style: &MarkdownStyle) -> El {
+        Markdown::new(src).key(key).streaming(streaming).justify(true).render(style)
+    }
+    let view = |s: &DualState, _: &mut Cx<DualState>| {
+        let style = MarkdownStyle::neutral(true);
+        let mut root = col()
+            .w(240.0)
+            .child(keyed_md("stream-doc", &s.stream_src, s.streaming, &style))
+            .child(keyed_md("static-doc", &s.static_src, false, &style))
+            .child(
+                Markdown::for_stream(s.stream_buf.stream_key())
+                    .streaming(s.streaming)
+                    .justify(true)
+                    .render_str(&style, s.stream_buf.as_str())
+                    .key("keyed-stream"),
+            )
+            .child(Markdown::new(s.static_src.as_str()).justify(true).render(&style).key("unkeyed-static"));
+        if s.show_late_static {
+            root = root.child(keyed_md("late-static", &s.static_src, false, &style));
+        }
+        root
+    };
+    let mut rt = Runtime::new(
+        DualState {
+            stream_src: PARA.to_owned(),
+            static_src: PARA.to_owned(),
+            streaming: true,
+            show_late_static: false,
+            stream_buf: AppendableSource::with_text(9001, PARA),
+        },
+        view,
+        (280.0, 2000.0),
+        Env::new(true, 1.0),
+    );
+    let (drew0, log0) = capture_para_justifies(|| rt.frame(0.0));
+    assert!(drew0);
+    assert_eq!(
+        log0,
+        vec![
+            (PARA.to_owned(), ParaJustify::Greedy),
+            (PARA.to_owned(), ParaJustify::TotalFit),
+            (PARA.to_owned(), ParaJustify::Greedy),
+            (PARA.to_owned(), ParaJustify::TotalFit),
+        ],
+        "same-runtime static Markdown docs with identical text must render TotalFit alongside active streams",
+    );
+    assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("stream-doc")));
+
+    // Settling keeps Greedy only for streamed docs; unrelated static docs stay TotalFit.
+    rt.update(|s, tx| {
+        s.streaming = false;
+        s.show_late_static = true;
+        tx.instant();
+    });
+    let (drew1, log1) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    assert!(drew1);
+    assert_eq!(
+        log1,
+        vec![
+            (PARA.to_owned(), ParaJustify::Greedy),
+            (PARA.to_owned(), ParaJustify::Greedy),
+            (PARA.to_owned(), ParaJustify::TotalFit),
+        ],
+        "settled streams keep Greedy while unrelated static docs in the same runtime stay TotalFit",
+    );
+
+    // Replacing the settled stream doc's text clears its stale greedy record.
+    rt.update(|s, tx| {
+        s.stream_src = SETTLED_PARA.to_owned();
+        tx.instant();
+    });
+    let (drew2, log2) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    assert!(drew2);
+    assert_eq!(
+        log2,
+        vec![
+            (SETTLED_PARA.to_owned(), ParaJustify::TotalFit),
+            (PARA.to_owned(), ParaJustify::Greedy),
+        ],
+        "replacing a settled document's text must clear its stale greedy record",
+    );
+}

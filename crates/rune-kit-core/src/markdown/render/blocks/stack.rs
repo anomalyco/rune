@@ -167,7 +167,7 @@ impl Renderer<'_> {
                     None,
                 )
             }
-            _ => self.leaf_block(b, pb, map, top_level, false),
+            _ => self.leaf_block(b, pb, map, top_level, false, ""),
         }
     }
 
@@ -217,6 +217,9 @@ impl Renderer<'_> {
                         };
                         *prev_mb = mb;
                         *after_heading = matches!(b, Block::Heading(..));
+                        if *top_level {
+                            self.current_top_block.set(abs_i);
+                        }
                         let key = if names.is_empty() { format!("b{abs_i}") } else { std::mem::take(&mut names[i]) };
                         if *top_level && self.on_task.is_some() && !self.tasks_read_only {
                             self.current_block_key.replace(key.clone().into());
@@ -292,7 +295,7 @@ impl Renderer<'_> {
                                 break;
                             }
                             _ => {
-                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail);
+                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail, &key);
                                 if let (true, Block::Para(_), Some(lines)) = (child_open_tail, b, self.reveal_lines) {
                                     child_el = self.revealing(child_el, lines);
                                 }

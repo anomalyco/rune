@@ -414,13 +414,14 @@ mod tests {
     #[test]
     fn cpu_boot_outline_bgr_matches_swapped_rgb_and_bgr_atlas() {
         use super::super::super::{CpuPainter, Scene, Target};
+        use crate::TextStyle;
         use crate::pixels::ImageAtlas;
         use crate::render::{KIND_GLYPH, NO_CLIP};
-        use crate::text::{FontSmoothing, SubpixelOrder, TextStyle, TextSystem, note_dual_source, outline};
+        use crate::text::{FontSmoothing, SubpixelOrder, TextSystem, note_dual_source, outline};
 
         note_dual_source(true);
         let mut text = TextSystem::default();
-        let _ = text.set_respect_user_font_smoothing(false);
+        text.set_respect_user_font_smoothing(false);
         text.atlas.outlines.set_support(outline::Support::Drawn);
         text.set_font_smoothing(FontSmoothing::WindfoilRgb);
         text.set_emit(outline::Emit::Outline);
@@ -453,7 +454,7 @@ mod tests {
                         params: [0.0, KIND_GLYPH, 0.0, 1.0],
                         uv: [0.0; 4],
                         clip: NO_CLIP,
-                        fade: [0.0; 4],
+                        fade: [0; 4],
                     }
                 })
                 .collect()
@@ -471,7 +472,7 @@ mod tests {
                         params: [0.0, KIND_GLYPH, q.atlas_page() as f32, 1.0],
                         uv: [uv[0], uv[1], 0.0, 0.0],
                         clip: NO_CLIP,
-                        fade: [0.0; 4],
+                        fade: [0; 4],
                     }
                 })
                 .collect()

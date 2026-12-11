@@ -46,11 +46,11 @@ pub(in crate::markdown) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -
 fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
         cfg, src: _, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
-        current_block_key: _, code_frame: _, trailing_last_line: _, flow: _,
+        current_block_key: _, current_top_block: _, doc_id: _, code_frame: _, trailing_last_line: _, flow: _,
         settled_greedy_tail: _,
     } = r;
     let Markdown {
-        src: _, stream_key: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion,
+        src: _, key: _, caller: _, stream_key: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion,
         on_link: _, on_link_secondary: _, on_link_hover: _, link_keys: _, link_menu, link_look: _, link_help: _,
         on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, inline_text: _, inline_text_key: _, selectable, copy_source: _,
         scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
