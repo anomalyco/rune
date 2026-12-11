@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
 
-use super::{ACTION, Action, Click, Notification, Permission, TOKEN};
+use super::{ACTION, Action, Click, DeliveredNotification, Notification, Permission, TOKEN, Urgency};
 
 /// The action key invoked for a click on the notification itself (both FDO and portal).
 pub(crate) const DEFAULT_ACTION: &str = "default";
@@ -329,18 +329,76 @@ pub(crate) enum FdoSound {
     Name(&'static str),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fdo_sound(sound: bool) -> FdoSound {
     if sound { FdoSound::Name(FDO_SOUND_NAME) } else { FdoSound::Suppress }
+}
+
+/// Sound hint for `org.freedesktop.Notifications`, forcing silent delivery for [`Urgency::Low`].
+pub(crate) const fn fdo_sound_for(sound: bool, urgency: Urgency) -> FdoSound {
+    if matches!(urgency, Urgency::Low) || !sound {
+        FdoSound::Suppress
+    } else {
+        FdoSound::Name(FDO_SOUND_NAME)
+    }
+}
+
+/// Maps [`Urgency`] to the freedesktop.org Desktop Notifications Specification `urgency` hint
+/// byte (`0` = low, `1` = normal, `2` = critical).
+pub(crate) const fn fdo_urgency(urgency: Urgency) -> u8 {
+    match urgency {
+        Urgency::Low => 0,
+        Urgency::Normal => 1,
+        Urgency::TimeSensitive | Urgency::Critical => 2,
+    }
+}
+
+/// Maps [`Urgency`] to `org.freedesktop.portal.Notification.AddNotification`'s `priority` key
+/// (`"low"`, `"normal"`, `"high"`, or `"urgent"`), supported from portal v1 onward.
+pub(crate) const fn portal_priority(urgency: Urgency) -> &'static str {
+    match urgency {
+        Urgency::Low => "low",
+        Urgency::Normal => "normal",
+        Urgency::TimeSensitive => "high",
+        Urgency::Critical => "urgent",
+    }
 }
 
 /// `sound` entry for `org.freedesktop.portal.Notification.AddNotification`.
 ///
 /// Only emitted when the portal reports `version >= 2`: v1 portals reject unknown keys.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn portal_sound(version: u32, sound: bool) -> Option<&'static str> {
     if version < PORTAL_V2 {
         return None;
     }
     Some(if sound { PORTAL_SOUND_DEFAULT } else { PORTAL_SOUND_SILENT })
+}
+
+/// `sound` entry for `org.freedesktop.portal.Notification.AddNotification` gated on `version >= 2`,
+/// forcing silent delivery for [`Urgency::Low`].
+pub(crate) const fn portal_sound_for(
+    version: u32,
+    sound: bool,
+    urgency: Urgency,
+) -> Option<&'static str> {
+    if version < PORTAL_V2 {
+        return None;
+    }
+    Some(if matches!(urgency, Urgency::Low) || !sound {
+        PORTAL_SOUND_SILENT
+    } else {
+        PORTAL_SOUND_DEFAULT
+    })
+}
+
+/// `category` entry for `org.freedesktop.portal.Notification.AddNotification`, gated on portal
+/// `version >= 2` because v1 portals reject unknown keys.
+pub(crate) fn portal_category(version: u32, group: Option<&str>) -> Option<&str> {
+    if version < PORTAL_V2 {
+        return None;
+    }
+    group.filter(|g| !g.is_empty())
 }
 
 /// Wire action name for a portal button: keeps ids that do not start with `app.` verbatim, and
@@ -372,9 +430,11 @@ pub(crate) struct PortalPayload<'a> {
     pub(crate) id: &'a str,
     pub(crate) title: &'a str,
     pub(crate) body: Option<&'a str>,
+    pub(crate) priority: &'static str,
     pub(crate) default_action: &'static str,
     pub(crate) buttons: Vec<PortalButton<'a>>,
     pub(crate) sound: Option<&'static str>,
+    pub(crate) category: Option<&'a str>,
 }
 
 /// Builds the portal `AddNotification` payload for `n` at portal interface `version`.
@@ -397,9 +457,11 @@ pub(crate) fn portal_payload(n: &Notification, version: u32) -> PortalPayload<'_
         id: &n.id,
         title: &n.title,
         body: (!n.body.is_empty()).then_some(n.body.as_str()),
+        priority: portal_priority(n.urgency),
         default_action: DEFAULT_ACTION,
         buttons,
-        sound: portal_sound(version, n.sound),
+        sound: portal_sound_for(version, n.sound, n.urgency),
+        category: portal_category(version, n.group.as_deref()),
     }
 }
 
@@ -451,11 +513,19 @@ pub(crate) fn click_for(id: &str, info: &[(String, String)], key: &str, token: O
     Click { id: id.to_owned(), info: out }
 }
 
-/// Bounded map from posted portal notification id to its user info. The portal has no
+#[derive(Debug, PartialEq, Eq)]
+struct PortalShownEntry {
+    id: String,
+    group: Option<String>,
+    title: String,
+    info: Vec<(String, String)>,
+}
+
+/// Bounded map from posted portal notification id to its metadata and user info. The portal has no
 /// `NotificationClosed` signal, so entries are capped to prevent unbounded growth.
 #[derive(Debug)]
 pub(crate) struct PortalShown {
-    entries: VecDeque<(String, Vec<(String, String)>)>,
+    entries: VecDeque<PortalShownEntry>,
     cap: usize,
 }
 
@@ -469,27 +539,60 @@ impl PortalShown {
         Self { entries: VecDeque::new(), cap }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record(&mut self, id: String, info: Vec<(String, String)>) {
+        self.record_with_meta(id, None, String::new(), info);
+    }
+
+    pub(crate) fn record_with_meta(
+        &mut self,
+        id: String,
+        group: Option<String>,
+        title: String,
+        info: Vec<(String, String)>,
+    ) {
         if self.cap == 0 {
             return;
         }
-        self.entries.retain(|(k, _)| k != &id);
+        self.entries.retain(|e| e.id != id);
         if self.entries.len() >= self.cap {
             self.entries.pop_front();
         }
-        self.entries.push_back((id, info));
+        self.entries.push_back(PortalShownEntry { id, group, title, info });
     }
 
     pub(crate) fn remove(&mut self, id: &str) {
-        self.entries.retain(|(k, _)| k != id);
+        self.entries.retain(|e| e.id != id);
+    }
+
+    /// Returns the ids of all tracked notifications belonging to `group` without removing them
+    /// (callers remove each id via [`Self::remove`] only after the portal confirms removal).
+    pub(crate) fn group_ids(&self, group: &str) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.group.as_deref() == Some(group))
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    /// Lists currently tracked active portal notifications.
+    pub(crate) fn delivered(&self) -> Vec<DeliveredNotification> {
+        self.entries
+            .iter()
+            .map(|e| DeliveredNotification {
+                id: e.id.clone(),
+                group: e.group.clone(),
+                title: e.title.clone(),
+            })
+            .collect()
     }
 
     pub(crate) fn info(&self, id: &str) -> &[(String, String)] {
         self.entries
             .iter()
             .rev()
-            .find(|(k, _)| k == id)
-            .map_or(&[], |(_, info)| info.as_slice())
+            .find(|e| e.id == id)
+            .map_or(&[], |e| e.info.as_slice())
     }
 }
 
@@ -497,6 +600,8 @@ impl PortalShown {
 struct FdoShownEntry {
     id: String,
     server: u32,
+    group: Option<String>,
+    title: String,
     info: Vec<(String, String)>,
     token: Option<String>,
 }
@@ -531,7 +636,20 @@ impl FdoShown {
 
     /// Records a posted notification, refreshing recency on `id` replacement, deduplicating any
     /// recycled non-zero `server` id, and evicting the oldest entry if already at capacity.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record(&mut self, id: String, server: u32, info: Vec<(String, String)>) {
+        self.record_with_meta(id, server, None, String::new(), info);
+    }
+
+    /// Records a posted notification with its optional group key and title.
+    pub(crate) fn record_with_meta(
+        &mut self,
+        id: String,
+        server: u32,
+        group: Option<String>,
+        title: String,
+        info: Vec<(String, String)>,
+    ) {
         if self.cap == 0 {
             return;
         }
@@ -540,13 +658,42 @@ impl FdoShown {
         while self.entries.len() >= self.cap {
             self.entries.pop_front();
         }
-        self.entries.push_back(FdoShownEntry { id, server, info, token: None });
+        self.entries.push_back(FdoShownEntry { id, server, group, title, info, token: None });
     }
 
     /// Removes `id` (for `CloseNotification`), returning its server id if tracked.
     pub(crate) fn remove_by_id(&mut self, id: &str) -> Option<u32> {
         let pos = self.entries.iter().rposition(|e| e.id == id)?;
         self.entries.remove(pos).map(|e| e.server)
+    }
+
+    /// Returns `(id, server)` pairs for all tracked notifications belonging to `group` without
+    /// removing them (callers remove each entry via [`Self::remove_entry`] only after D-Bus
+    /// `CloseNotification` succeeds).
+    pub(crate) fn group_members(&self, group: &str) -> Vec<(String, u32)> {
+        self.entries
+            .iter()
+            .filter(|e| e.group.as_deref() == Some(group))
+            .map(|e| (e.id.clone(), e.server))
+            .collect()
+    }
+
+    /// Removes the tracked entry matching both `id` and `server` (used after D-Bus
+    /// `CloseNotification` succeeds so failed or unattempted group removals stay tracked).
+    pub(crate) fn remove_entry(&mut self, id: &str, server: u32) {
+        self.entries.retain(|e| !(e.id == id && e.server == server));
+    }
+
+    /// Lists currently tracked active FDO notifications.
+    pub(crate) fn delivered(&self) -> Vec<DeliveredNotification> {
+        self.entries
+            .iter()
+            .map(|e| DeliveredNotification {
+                id: e.id.clone(),
+                group: e.group.clone(),
+                title: e.title.clone(),
+            })
+            .collect()
     }
 
     /// Removes entries associated with `server` (on `NotificationClosed`).

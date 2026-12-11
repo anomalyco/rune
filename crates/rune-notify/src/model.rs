@@ -1,6 +1,62 @@
-//! The value types of the API: [`Notification`], [`Click`] and [`Identity`].
+//! The value types of the API: [`Notification`], [`Urgency`], [`DeliveredNotification`],
+//! [`Click`] and [`Identity`].
 
 use std::path::PathBuf;
+
+/// How urgently a notification should interrupt the user (Focus / Do Not Disturb, heads-up
+/// display, and persistence). Defaults to [`Urgency::Normal`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Urgency {
+    /// Low-priority / passive notification: added to the list quietly without interrupting Focus
+    /// (macOS/iOS `UNNotificationInterruptionLevelPassive`, Linux FDO urgency `0` / portal
+    /// `"low"`, Windows silent audio, Android `IMPORTANCE_LOW` / `PRIORITY_LOW`, Web
+    /// `silent: true`).
+    Low,
+    /// Standard notification (the default): normal system presentation (macOS/iOS
+    /// `UNNotificationInterruptionLevelActive`, Linux FDO urgency `1` / portal `"normal"`,
+    /// Windows default scenario, Android `IMPORTANCE_LOW`/`IMPORTANCE_DEFAULT` per `sound`, Web
+    /// `requireInteraction: false`).
+    #[default]
+    Normal,
+    /// Time-sensitive notification that may break through Focus / Scheduled Summary (macOS/iOS
+    /// `UNNotificationInterruptionLevelTimeSensitive`, Linux FDO urgency `2` / portal `"high"`,
+    /// Windows `scenario="urgent"`, Android `IMPORTANCE_HIGH` / `PRIORITY_HIGH`, Web
+    /// `requireInteraction: true`).
+    TimeSensitive,
+    /// Critical alert (macOS/iOS `UNNotificationInterruptionLevelCritical`, Linux FDO urgency `2`
+    /// / portal `"urgent"`, Windows `scenario="urgent"`, Android `IMPORTANCE_HIGH` /
+    /// `PRIORITY_HIGH`, Web `requireInteraction: true`).
+    ///
+    /// Note: Apple requires the Critical Alerts entitlement for `Critical` to break through
+    /// Mute / Do Not Disturb; prefer [`Urgency::TimeSensitive`] unless your app holds that
+    /// entitlement.
+    Critical,
+}
+
+/// Maps [`Urgency`] to Apple's `UNNotificationInterruptionLevel` (`NSUInteger`, macOS 12+ /
+/// iOS 15+).
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+pub(crate) const fn un_interruption_level(urgency: Urgency) -> usize {
+    match urgency {
+        Urgency::Low => 0,
+        Urgency::Normal => 1,
+        Urgency::TimeSensitive => 2,
+        Urgency::Critical => 3,
+    }
+}
+
+/// Metadata for a notification currently delivered in the system's notification center, returned
+/// by [`delivered`](crate::delivered).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeliveredNotification {
+    /// The notification's identifier (`Notification::new(id, ...)`).
+    pub id: String,
+    /// The notification's group / thread identifier (`Notification::group`), if set.
+    pub group: Option<String>,
+    /// The notification's title, when reported by the platform.
+    pub title: String,
+}
 
 /// One notification to post, built with `Notification::new(id, title)`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -13,6 +69,10 @@ pub struct Notification {
     pub(crate) actions: Vec<Action>,
     #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
     pub(crate) sound: bool,
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+    pub(crate) group: Option<String>,
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+    pub(crate) urgency: Urgency,
 }
 
 /// A button on a notification, or a text box with its send button.
@@ -76,6 +136,29 @@ impl Notification {
     ///   default notification sound.
     pub fn sound(mut self, enabled: bool) -> Self {
         self.sound = enabled;
+        self
+    }
+
+    /// Groups this notification with others sharing the same `group` key so the system stacks or
+    /// organizes them together and [`remove_group`](crate::remove_group) can dismiss them as a
+    /// unit. Passing an empty string clears the group.
+    ///
+    /// - **macOS & iOS:** sets `UNMutableNotificationContent.threadIdentifier`.
+    /// - **Windows:** sets `ToastNotification.Group` (hashed when longer than 64 characters).
+    /// - **Android:** sets `Notification.Builder.setGroup(String)` (API 20+).
+    /// - **Linux:** sets the FDO `category` and `x-canonical-private-synchronous` hints (and
+    ///   portal v2 `category` inside Flatpak).
+    /// - **Web:** maps to `NotificationOptions.tag` (falling back to `id` when unset).
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        let group = group.into();
+        self.group = (!group.is_empty()).then_some(group);
+        self
+    }
+
+    /// Sets how urgently this notification interrupts the user (Focus / Do Not Disturb, heads-up
+    /// presentation, and persistence). Defaults to [`Urgency::Normal`].
+    pub fn urgency(mut self, urgency: Urgency) -> Self {
+        self.urgency = urgency;
         self
     }
 }

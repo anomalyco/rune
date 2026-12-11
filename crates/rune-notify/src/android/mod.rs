@@ -24,6 +24,7 @@
 
 #![allow(unsafe_code)]
 
+mod delivered;
 mod host;
 mod jni;
 mod notify;
@@ -44,14 +45,16 @@ use self::permissions::notification_manager;
 use super::android_format::{self, IntentTapInput, NOTIFICATION_TAG_ID, TapInbox};
 use super::{Click, Notification};
 
+pub(super) use self::delivered::{delivered, remove_group};
 pub(super) use self::host::app_focused;
 pub use self::requests::on_request_permissions_result;
 pub(super) use self::requests::{permission, request_permission};
 
 pub use super::android_format::{
-    ACTION_NOTIFICATION_CLICK, CHANNEL_ID_DEFAULT, CHANNEL_ID_SILENT, EXTRA_NOTIFICATION_ACTION,
-    EXTRA_NOTIFICATION_ID, EXTRA_NOTIFICATION_NONCE, EXTRA_NOTIFICATION_PAYLOAD,
-    POST_NOTIFICATIONS_PERMISSION, REQUEST_CODE_POST_NOTIFICATIONS,
+    ACTION_NOTIFICATION_CLICK, CHANNEL_ID_DEFAULT, CHANNEL_ID_SILENT, CHANNEL_ID_URGENT,
+    CHANNEL_ID_URGENT_SILENT, EXTRA_NOTIFICATION_ACTION, EXTRA_NOTIFICATION_ID,
+    EXTRA_NOTIFICATION_NONCE, EXTRA_NOTIFICATION_PAYLOAD, POST_NOTIFICATIONS_PERMISSION,
+    REQUEST_CODE_POST_NOTIFICATIONS,
 };
 
 static JAVA_VM: AtomicPtr<JavaVM> = AtomicPtr::new(ptr::null_mut());

@@ -27,6 +27,26 @@ impl<'a> Env<'a> {
         self.ok(val)
     }
 
+    /// Reads an instance object field from `obj`.
+    ///
+    /// # Safety
+    /// `field` must be a valid object-typed instance field ID belonging to `obj`'s runtime class
+    /// (or a superclass/interface thereof).
+    pub(in super::super) unsafe fn get_object_field(
+        self,
+        obj: &LocalRef<'a>,
+        field: jfieldID,
+    ) -> Option<LocalRef<'a>> {
+        if field.is_null() {
+            return None;
+        }
+        let get = self.table.GetObjectField?;
+        // SAFETY: `self` is attached with no pending exception, `obj` is live, `field` is a
+        // matching object field ID per caller contract, and `GetObjectField` returns null or a
+        // fresh local reference.
+        unsafe { LocalRef::adopt_checked(self, get(self.as_ptr(), obj.obj(), field)) }
+    }
+
     /// Reads a static `int` (`I`) field from `cls`.
     ///
     /// # Safety
@@ -230,5 +250,36 @@ impl<'a> Env<'a> {
                 make(self.as_ptr(), len, element_cls.as_raw(), init_raw),
             )
         }
+    }
+
+    /// Returns the length of a Java array object.
+    ///
+    /// # Safety
+    /// `array` must refer to a Java array instance.
+    pub(in super::super) unsafe fn get_array_length(self, array: &LocalRef<'a>) -> Option<jsize> {
+        let get_len = self.table.GetArrayLength?;
+        // SAFETY: `self` is attached with no pending exception and `array` is a Java array per
+        // caller contract.
+        let len = unsafe { get_len(self.as_ptr(), array.obj()) };
+        self.ok(len)
+    }
+
+    /// Reads element `index` from a Java object array.
+    ///
+    /// # Safety
+    /// `array` must refer to a Java object array instance (`Object[]`).
+    pub(in super::super) unsafe fn get_object_array_element(
+        self,
+        array: &LocalRef<'a>,
+        index: jsize,
+    ) -> Option<LocalRef<'a>> {
+        if index < 0 {
+            return None;
+        }
+        let get = self.table.GetObjectArrayElement?;
+        // SAFETY: `self` is attached with no pending exception, `array` is a Java object array
+        // per caller contract, and `GetObjectArrayElement` checks bounds (throwing on OOB, which
+        // `adopt_checked` clears).
+        unsafe { LocalRef::adopt_checked(self, get(self.as_ptr(), array.obj(), index)) }
     }
 }

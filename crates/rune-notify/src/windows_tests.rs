@@ -463,3 +463,143 @@ fn event_token_detaches_exactly_once_across_replace_remove_and_evict() {
     }
     assert_eq!(*detached.borrow(), vec![101, 102, 104]);
 }
+
+#[test]
+fn toast_key_preserves_short_ids_and_matches_legacy_default_hasher_for_overlong_ids() {
+    use std::hash::{Hash, Hasher};
+
+    assert_eq!(toast_key("short-id"), "short-id");
+
+    let exact_64 = "a".repeat(TOAST_KEY_MAX);
+    assert_eq!(toast_key(&exact_64), exact_64);
+
+    let multibyte_64 = "é".repeat(TOAST_KEY_MAX);
+    assert_eq!(toast_key(&multibyte_64), multibyte_64);
+
+    let over_64 = "b".repeat(TOAST_KEY_MAX + 1);
+    let mut legacy = std::collections::hash_map::DefaultHasher::new();
+    over_64.as_str().hash(&mut legacy);
+    let expected = format!("{:016x}", legacy.finish());
+
+    let hashed = toast_key(&over_64);
+    assert_eq!(hashed.len(), 16);
+    assert_eq!(hashed, expected);
+    assert_eq!(hashed, toast_key(&over_64));
+}
+
+#[test]
+fn toast_group_namespaces_user_groups_without_colliding_with_default_group() {
+    assert_eq!(toast_group(None), DEFAULT_GROUP);
+    assert_eq!(toast_group(Some("")), DEFAULT_GROUP);
+
+    let user_rune = toast_group(Some(DEFAULT_GROUP));
+    assert_ne!(user_rune, DEFAULT_GROUP);
+    assert_eq!(user_rune, format!("{USER_GROUP_PREFIX}{DEFAULT_GROUP}"));
+    assert_eq!(group_from_toast(&user_rune), Some(DEFAULT_GROUP.to_owned()));
+
+    let chat = toast_group(Some("chat-42"));
+    assert_eq!(chat, "g:chat-42");
+    assert_eq!(group_from_toast(&chat), Some("chat-42".to_owned()));
+
+    let nested = toast_group(Some("g:nested"));
+    assert_eq!(nested, "g:g:nested");
+    assert_eq!(group_from_toast(&nested), Some("g:nested".to_owned()));
+
+    assert_eq!(group_from_toast(""), None);
+    assert_eq!(group_from_toast(DEFAULT_GROUP), None);
+    assert_eq!(group_from_toast(USER_GROUP_PREFIX), None);
+    assert_eq!(group_from_toast("legacy-group"), Some("legacy-group".to_owned()));
+
+    let exact_62 = "a".repeat(TOAST_KEY_MAX - USER_GROUP_PREFIX.len());
+    let encoded_62 = toast_group(Some(&exact_62));
+    assert_eq!(encoded_62.len(), TOAST_KEY_MAX);
+    assert_eq!(group_from_toast(&encoded_62), Some(exact_62));
+
+    let over_62 = "c".repeat(TOAST_KEY_MAX - USER_GROUP_PREFIX.len() + 1);
+    let encoded_over_62 = toast_group(Some(&over_62));
+    assert!(encoded_over_62.starts_with(USER_GROUP_PREFIX));
+    assert!(encoded_over_62.len() <= TOAST_KEY_MAX);
+    assert_eq!(
+        group_from_toast(&encoded_over_62),
+        Some(encoded_over_62.strip_prefix(USER_GROUP_PREFIX).unwrap().to_owned())
+    );
+
+    let over_64 = "b".repeat(TOAST_KEY_MAX + 1);
+    let encoded_over_64 = toast_group(Some(&over_64));
+    assert_eq!(encoded_over_64, format!("{USER_GROUP_PREFIX}{}", toast_key(&over_64)));
+    assert_eq!(group_from_toast(&encoded_over_64), Some(toast_key(&over_64)));
+}
+
+#[test]
+fn format_toast_xml_maps_urgency_scenario_audio_actions_and_xml_escaping() {
+    let normal_silent = Notification::new("n-1", "Normal & <Quiet>").body("Line\u{FFFE}1");
+    let xml = format_toast_xml(&normal_silent, None, false);
+    assert!(!xml.contains("scenario="));
+    assert!(xml.contains("<audio silent=\"true\"/>"));
+    assert!(xml.contains("<text>Normal &amp; &lt;Quiet&gt;</text>"));
+    assert!(xml.contains("<text>Line1</text>"));
+
+    let normal_sound = Notification::new("n-2", "Normal Sound").sound(true);
+    let xml = format_toast_xml(&normal_sound, None, false);
+    assert!(!xml.contains("scenario="));
+    assert!(!xml.contains("<audio silent=\"true\"/>"));
+
+    let low_sound = Notification::new("n-3", "Low Priority")
+        .sound(true)
+        .urgency(Urgency::Low);
+    let xml = format_toast_xml(&low_sound, None, false);
+    assert!(!xml.contains("scenario="));
+    assert!(xml.contains("<audio silent=\"true\"/>"));
+
+    let urgent = Notification::new("n-4", "Deadline")
+        .urgency(Urgency::TimeSensitive)
+        .sound(true)
+        .action("open", "Open")
+        .reply("msg", "Type reply", "Send");
+    let xml = format_toast_xml(&urgent, Some("myapp"), false);
+    assert!(xml.starts_with("<toast scenario=\"urgent\" activationType=\"protocol\" "));
+    assert!(!xml.contains("<audio silent=\"true\"/>"));
+    assert!(xml.contains("<input id=\"msg\" type=\"text\" placeHolderContent=\"Type reply\"/>"));
+    assert!(xml.contains("<action content=\"Open\" "));
+    assert!(xml.contains("<action content=\"Send\" "));
+    assert!(xml.contains("activationType=\"foreground\""));
+    assert!(xml.contains("hint-inputId=\"msg\"/>"));
+
+    let critical_silent = Notification::new("n-5", "Critical")
+        .urgency(Urgency::Critical)
+        .action("ack", "Ack");
+    let xml = format_toast_xml(&critical_silent, None, true);
+    assert!(xml.starts_with("<toast scenario=\"urgent\" launch=\""));
+    assert!(xml.contains("activationType=\"background\"/>"));
+    assert!(xml.contains("<audio silent=\"true\"/>"));
+}
+
+#[test]
+fn posted_tracker_tracks_groups_and_isolates_user_rune_group_from_ungrouped() {
+    let mut tracker = PostedTracker::new();
+    let ungrouped = toast_group(None);
+    let named_rune = toast_group(Some(DEFAULT_GROUP));
+    let grp_a = toast_group(Some("grp-a"));
+
+    tracker.insert_grouped("id-ungrouped".into(), "t0".into(), ungrouped, 0i64);
+    tracker.insert_grouped("id-rune".into(), "t1".into(), named_rune.clone(), 1i64);
+    tracker.insert_grouped("id-a1".into(), "t2".into(), grp_a.clone(), 2i64);
+    tracker.insert_grouped("id-a2".into(), "t3".into(), grp_a.clone(), 3i64);
+    assert_eq!(tracker.len(), 4);
+
+    let removed_rune = tracker.remove_group(&named_rune);
+    assert_eq!(
+        removed_rune.iter().map(|e| e.handle).collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(tracker.id_for_tag("t0"), Some("id-ungrouped"));
+
+    let removed_a = tracker.remove_group(&grp_a);
+    assert_eq!(
+        removed_a.iter().map(|e| e.handle).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert_eq!(tracker.len(), 1);
+    assert_eq!(tracker.id_for_tag("t0"), Some("id-ungrouped"));
+    assert!(tracker.remove_group("missing").is_empty());
+}

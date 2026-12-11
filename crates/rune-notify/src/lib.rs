@@ -68,7 +68,7 @@ mod windows;
 mod windows_format;
 
 mod permission;
-pub use model::{Click, Identity, Notification};
+pub use model::{Click, DeliveredNotification, Identity, Notification, Urgency};
 // Shared with the platform backends and tests, each of which uses a subset.
 #[allow(unused_imports)]
 pub(crate) use model::{ACTION, Action, INPUT, TOKEN};
@@ -240,6 +240,71 @@ pub fn remove(ids: &[&str]) {
     web::remove(ids);
     #[cfg(target_os = "windows")]
     windows::remove(ids);
+}
+
+/// Lists the app's notifications currently delivered in the system's notification center and
+/// passes their metadata to `cb`.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it). Reports an empty list when not [`available`].
+///
+/// - **macOS & iOS:** queries `UNUserNotificationCenter::getDeliveredNotificationsWithCompletionHandler:`.
+/// - **Windows:** queries `ToastNotificationManager::History()::GetHistoryWithId`.
+/// - **Android:** queries `NotificationManager.getActiveNotifications()` (API 23+).
+/// - **Linux:** returns the active notifications tracked in-process (neither
+///   `org.freedesktop.Notifications` nor `org.freedesktop.portal.Notification` exposes a D-Bus
+///   listing query).
+/// - **Web:** returns tracked page `Notification` handles, merged with
+///   `ServiceWorkerRegistration.getNotifications()` when a service worker registration is active.
+/// - **Elsewhere:** reports an empty list.
+pub fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
+    if !available() {
+        cb(Vec::new());
+        return;
+    }
+    #[cfg(target_os = "android")]
+    android::delivered(cb);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    apple::delivered(cb);
+    #[cfg(target_os = "linux")]
+    linux::delivered(cb);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web::delivered(cb);
+    #[cfg(target_os = "windows")]
+    cb(windows::delivered());
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
+    cb(Vec::new());
+}
+
+/// Takes all of the app's delivered notifications belonging to `group` (`Notification::group`)
+/// out of the system's notification center. Does nothing when `group` is empty or the app is not
+/// [`available`].
+///
+/// - **macOS & iOS:** queries delivered and pending notifications matching `threadIdentifier`
+///   and removes them by identifier.
+/// - **Windows:** calls `ToastNotificationHistory::RemoveGroupWithId` and detaches tracked
+///   in-process `Activated` handlers for that group.
+/// - **Android:** cancels every active notification whose `Notification.getGroup()` matches
+///   `group` (API 23+).
+/// - **Linux:** closes/removes all in-process tracked notifications posted with `group`.
+/// - **Web:** closes tracked page notifications in `group` (and any matching
+///   `ServiceWorkerRegistration` notifications when available).
+pub fn remove_group(group: &str) {
+    if group.is_empty() || !available() {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    android::remove_group(group);
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    apple::remove_group(group);
+    #[cfg(target_os = "linux")]
+    linux::remove_group(group);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web::remove_group(group);
+    #[cfg(target_os = "windows")]
+    windows::remove_group(group);
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
+    drop(group);
 }
 
 /// The click a notification link stands for, when `url` is one of this app's

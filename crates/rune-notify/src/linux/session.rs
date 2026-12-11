@@ -1,13 +1,14 @@
 //! Observes D-Bus owners and dispatches notifications for the lifetime of a session bus.
 
 use super::backend::{
-    ActiveBackend, FDO_NAME, PORTAL_NAME, handle_post, handle_remove, probe_backend, probe_fdo,
+    ActiveBackend, FDO_NAME, PORTAL_NAME, handle_delivered, handle_post, handle_remove,
+    handle_remove_group, probe_backend, probe_fdo,
 };
 use super::{
     Command, PROBE_TIMEOUT, WorkerGuard, classify_zbus_error, portal_activation_token,
     publish_status, timeout,
 };
-use crate::deliver;
+use crate::{caught, deliver};
 use crate::linux_format::{
     BackendStatus, OwnerChange, classify_owner_change, click_for, in_flatpak, next_backoff,
     portal_action_unwire, status_from_error_kind,
@@ -41,6 +42,9 @@ async fn wait_or_closed(commands: &Receiver<Command>, delay: Duration) -> bool {
         match step {
             Wait::Tick => return true,
             Wait::Command(None) => return false,
+            Wait::Command(Some(Command::Delivered(cb))) => {
+                caught("a delivered-notifications callback", (), || cb(Vec::new()));
+            }
             Wait::Command(Some(_)) => {}
         }
     }
@@ -175,6 +179,8 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
             | SessionEvent::FdoSignal(None) => return true,
             SessionEvent::Command(Some(Command::Post(post))) => Box::pin(handle_post(&mut active, post)).await,
             SessionEvent::Command(Some(Command::Remove(ids))) => Box::pin(handle_remove(&mut active, ids)).await,
+            SessionEvent::Command(Some(Command::RemoveGroup(group))) => Box::pin(handle_remove_group(&mut active, group)).await,
+            SessionEvent::Command(Some(Command::Delivered(cb))) => handle_delivered(&active, cb),
             SessionEvent::FdoOwner(Some(message)) => {
                 let Ok((name, old_owner, new_owner)) =
                     message.body().deserialize::<(String, String, String)>()

@@ -6,7 +6,7 @@
 //! runtime permission rules, payload roundtrips, and FIFO deduplication are deterministically
 //! verified without an Android device or emulator.
 
-use super::Permission;
+use super::{Permission, Urgency};
 
 mod payload;
 mod tap;
@@ -18,8 +18,13 @@ pub(crate) use self::payload::encode_payload;
 pub(crate) use self::tap::tap_dedup_key;
 pub(crate) use self::tap::{IntentTapInput, TapInbox, extract_tap};
 
-/// Android 6.0 (Marshmallow): `PendingIntent.FLAG_IMMUTABLE` introduced.
+/// Android 4.4W (API 20): `Notification.Builder.setGroup(String)` introduced.
+pub(crate) const API_NOTIFICATION_GROUPS: i32 = 20;
+/// Android 6.0 (Marshmallow): `PendingIntent.FLAG_IMMUTABLE` and
+/// `NotificationManager.getActiveNotifications()` introduced.
 pub(crate) const API_PENDING_INTENT_IMMUTABLE: i32 = 23;
+/// Android 6.0 (Marshmallow): `NotificationManager.getActiveNotifications()` introduced.
+pub(crate) const API_ACTIVE_NOTIFICATIONS: i32 = 23;
 /// Android 7.0 (Nougat): `NotificationManager.areNotificationsEnabled()` introduced.
 pub(crate) const API_ARE_NOTIFICATIONS_ENABLED: i32 = 24;
 /// Android 8.0 (Oreo): `NotificationChannel` required for posting notifications.
@@ -44,6 +49,10 @@ pub const REQUEST_CODE_POST_NOTIFICATIONS: i32 = 0x5257;
 pub const CHANNEL_ID_SILENT: &str = "rune.notifications.silent";
 /// Stable channel ID for audible notifications (`Notification::sound(true)`).
 pub const CHANNEL_ID_DEFAULT: &str = "rune.notifications.default";
+/// Stable channel ID for urgent / time-sensitive audible notifications (`IMPORTANCE_HIGH`).
+pub const CHANNEL_ID_URGENT: &str = "rune.notifications.urgent";
+/// Stable channel ID for urgent / time-sensitive silent notifications (`IMPORTANCE_HIGH`, muted).
+pub const CHANNEL_ID_URGENT_SILENT: &str = "rune.notifications.urgent.silent";
 /// Default user-visible notification channel label when `register` has not provided an app name.
 pub(crate) const DEFAULT_CHANNEL_NAME: &str = "Notifications";
 
@@ -143,6 +152,15 @@ impl ChannelPriority {
         if sound { Self::Default } else { Self::Low }
     }
 
+    /// Selects the channel/legacy priority from both `sound` and [`Urgency`].
+    pub(crate) const fn from_sound_and_urgency(sound: bool, urgency: Urgency) -> Self {
+        match urgency {
+            Urgency::Low => Self::Low,
+            Urgency::Normal => Self::from_sound(sound),
+            Urgency::TimeSensitive | Urgency::Critical => Self::High,
+        }
+    }
+
     /// Maps to `android.app.NotificationManager.IMPORTANCE_*` (API 26+).
     pub(crate) const fn importance(self) -> i32 {
         match self {
@@ -187,8 +205,30 @@ pub(crate) struct ChannelConfig {
 /// Channel IDs stay constant even if `register` updates the app's display name so calling
 /// `createNotificationChannel` again renames the existing channel in-place instead of stranding
 /// orphan channels in Android Settings.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const fn default_channel_id(sound: bool) -> &'static str {
     if sound { CHANNEL_ID_DEFAULT } else { CHANNEL_ID_SILENT }
+}
+
+/// Returns the stable Android notification channel ID for `sound` and [`Urgency`].
+pub(crate) const fn channel_id_for(sound: bool, urgency: Urgency) -> &'static str {
+    match urgency {
+        Urgency::Low => CHANNEL_ID_SILENT,
+        Urgency::Normal => {
+            if sound {
+                CHANNEL_ID_DEFAULT
+            } else {
+                CHANNEL_ID_SILENT
+            }
+        }
+        Urgency::TimeSensitive | Urgency::Critical => {
+            if sound {
+                CHANNEL_ID_URGENT
+            } else {
+                CHANNEL_ID_URGENT_SILENT
+            }
+        }
+    }
 }
 
 /// Sanitizes an optional app display name for use in Android notification channel labels.
@@ -213,8 +253,9 @@ pub(crate) fn sanitize_channel_name(raw: Option<&str>) -> String {
     if cleaned.is_empty() { DEFAULT_CHANNEL_NAME.to_owned() } else { cleaned }
 }
 
-/// Builds the two default notification channel specs (silent + sound) registered on API 26+.
-pub(crate) fn default_channels(app_name: Option<&str>) -> [ChannelConfig; 2] {
+/// Builds the default notification channel specs (silent, default, urgent, urgent-silent)
+/// registered on API 26+.
+pub(crate) fn default_channels(app_name: Option<&str>) -> [ChannelConfig; 4] {
     let base = sanitize_channel_name(app_name);
     [
         ChannelConfig {
@@ -228,14 +269,42 @@ pub(crate) fn default_channels(app_name: Option<&str>) -> [ChannelConfig; 2] {
         },
         ChannelConfig {
             id: CHANNEL_ID_DEFAULT,
-            name: base,
+            name: base.clone(),
             description: "Notifications with default sound",
             priority: ChannelPriority::from_sound(true),
             sound: true,
             vibration: true,
             show_badge: true,
         },
+        ChannelConfig {
+            id: CHANNEL_ID_URGENT,
+            name: format!("{base} (Urgent)"),
+            description: "Time-sensitive and critical notifications",
+            priority: ChannelPriority::High,
+            sound: true,
+            vibration: true,
+            show_badge: true,
+        },
+        ChannelConfig {
+            id: CHANNEL_ID_URGENT_SILENT,
+            name: format!("{base} (Urgent, Silent)"),
+            description: "Silent time-sensitive and critical notifications",
+            priority: ChannelPriority::High,
+            sound: false,
+            vibration: false,
+            show_badge: true,
+        },
     ]
+}
+
+/// Whether `Notification.Builder.setGroup(String)` is available (API 20+).
+pub(crate) const fn supports_notification_groups(api_level: i32) -> bool {
+    api_level >= API_NOTIFICATION_GROUPS
+}
+
+/// Whether `NotificationManager.getActiveNotifications()` is available (API 23+).
+pub(crate) const fn supports_active_notifications(api_level: i32) -> bool {
+    api_level >= API_ACTIVE_NOTIFICATIONS
 }
 
 /// Whether `NotificationChannel` creation and `Notification.Builder(Context, String)` apply.
@@ -276,6 +345,15 @@ pub(crate) const fn tap_intent_flags(from_activity: bool) -> i32 {
 /// Computes pre-API 26 `Notification.Builder.setDefaults` flags.
 pub(crate) const fn legacy_defaults(sound: bool) -> i32 {
     if sound { DEFAULT_SOUND } else { DEFAULT_NONE }
+}
+
+/// Computes pre-API 26 `Notification.Builder.setDefaults` flags honoring [`Urgency::Low`].
+pub(crate) const fn legacy_defaults_for(sound: bool, urgency: Urgency) -> i32 {
+    if matches!(urgency, Urgency::Low) {
+        DEFAULT_NONE
+    } else {
+        legacy_defaults(sound)
+    }
 }
 
 /// Picks the first valid (`> 0`) Android drawable resource ID for `setSmallIcon`, falling back to
