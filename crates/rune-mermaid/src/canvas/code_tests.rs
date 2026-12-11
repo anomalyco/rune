@@ -1,8 +1,13 @@
+use rune::{Color, TextStyle};
+
 use super::*;
 
 fn code_of(s: &str) -> Vec<String> {
     let (text, code) = split(s);
-    code.ranges.iter().map(|r| text[r.clone()].to_owned()).collect()
+    code.ranges
+        .iter()
+        .map(|r| text[r.clone()].to_owned())
+        .collect()
 }
 
 #[test]
@@ -50,7 +55,10 @@ fn prose_stays_prose() {
 #[test]
 fn paths_and_identifiers_inside_prose_are_code() {
     assert_eq!(code_of("environment.ts (available)"), ["environment.ts"]);
-    assert_eq!(code_of("local.ts + files.ts (stream, realpath)"), ["local.ts", "files.ts"]);
+    assert_eq!(
+        code_of("local.ts + files.ts (stream, realpath)"),
+        ["local.ts", "files.ts"]
+    );
     assert_eq!(code_of("host.ts ★"), ["host.ts"]);
     assert_eq!(code_of("Call fetch()"), ["fetch()"]);
     assert_eq!(code_of("GET /api/users"), ["/api/users"]);
@@ -62,7 +70,13 @@ fn paths_and_identifiers_inside_prose_are_code() {
 fn backticks_mark_code_and_are_taken_out() {
     let (text, code) = split("reads `config.toml` then `init()`");
     assert_eq!(text, "reads config.toml then init()");
-    assert_eq!(code.ranges.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(), ["config.toml", "init()"]);
+    assert_eq!(
+        code.ranges
+            .iter()
+            .map(|r| &text[r.clone()])
+            .collect::<Vec<_>>(),
+        ["config.toml", "init()"]
+    );
     assert!(!code.whole);
     let (text, code) = split("`Plain words`");
     assert_eq!(text, "Plain words");
@@ -85,5 +99,11 @@ fn spans_are_mono_with_a_pill_only_inside_prose() {
 fn non_ascii_whitespace_keeps_valid_utf8_span_offsets() {
     let (text, code) = split("Billing\u{202f}API.ts");
     assert_eq!(text, "Billing\u{202f}API.ts");
-    assert_eq!(code.ranges.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(), ["API.ts"]);
+    assert_eq!(
+        code.ranges
+            .iter()
+            .map(|r| &text[r.clone()])
+            .collect::<Vec<_>>(),
+        ["API.ts"]
+    );
 }

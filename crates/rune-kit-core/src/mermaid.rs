@@ -24,8 +24,9 @@ use crate::markdown::{DiagramPaint, MarkdownStyle};
 
 pub use rune_mermaid::{
     DiagramStyle, Drawing, DrawingModel, Hover, MermaidError, may_draw, render_svg,
-    render_svg_bare, supported, supported_with, try_prepare_drawing, try_render_drawing,
-    try_render_svg, try_render_svg_bare, try_render_with_hover,
+    render_svg_bare, set_web_mermaid_url, set_web_waker, supported, supported_with,
+    try_prepare_drawing, try_render_drawing, try_render_svg, try_render_svg_bare,
+    try_render_with_hover, web_ready_generation,
 };
 
 /// Prepare the drawn label runs for a viewer that searches and highlights a diagram.

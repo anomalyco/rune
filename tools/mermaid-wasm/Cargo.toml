@@ -1,0 +1,23 @@
+[workspace]
+members = [".", "rune-shim"]
+
+[package]
+name = "mermaid-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Standalone wasm32-unknown-unknown Mermaid parser, layout, and SVG engine for rune-mermaid"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rune = { path = "rune-shim", package = "mermaid-rune-shim" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

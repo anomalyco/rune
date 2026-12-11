@@ -6,42 +6,7 @@
 
 use std::ops::Range;
 
-use rune::{Color, Span, TextStyle};
-
-/// The byte ranges of a label's shown text that are code. `whole`: all of it is.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Code {
-    pub ranges: Vec<Range<usize>>,
-    pub whole: bool,
-}
-
-impl Code {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
-    }
-
-    /// The spans that set the code in `font`'s size, monospaced; code inside prose sits on a
-    /// `pill` when one is given, as inline code does in Markdown.
-    pub(crate) fn spans(&self, font: TextStyle, pill: Option<Color>) -> Vec<Span> {
-        let size = mono_size(font);
-        self.ranges
-            .iter()
-            .map(|r| {
-                let mut s = Span::new(r.start, r.end).mono().size(size);
-                if let Some(bg) = pill.filter(|_| !self.whole) {
-                    s.bg = Some(bg);
-                    s.bg_pad = 2.5;
-                }
-                s
-            })
-            .collect()
-    }
-}
-
-/// Monospace runs a point smaller than the text around them, so they match its x-height.
-pub(crate) fn mono_size(font: TextStyle) -> f32 {
-    (font.size - 1.0).max(font.size * 0.88)
-}
+pub(crate) use super::model::{Code, mono_size};
 
 /// `s` without the backticks that mark its code spans, and where its code is.
 pub(crate) fn split(s: &str) -> (String, Code) {
@@ -54,7 +19,13 @@ pub(crate) fn split(s: &str) -> (String, Code) {
         }
     }
     if reads_as_code(s) {
-        return (s.to_owned(), Code { ranges: vec![0..s.len()], whole: !s.is_empty() });
+        return (
+            s.to_owned(),
+            Code {
+                ranges: vec![0..s.len()],
+                whole: !s.is_empty(),
+            },
+        );
     }
     let ranges = code_words(s);
     let whole = ranges.len() == 1 && ranges[0] == (0..s.len());
@@ -67,7 +38,9 @@ fn ticked(s: &str) -> (String, Vec<Range<usize>>) {
     let mut ranges = Vec::new();
     let mut rest = s;
     while let Some(open) = rest.find('`') {
-        let Some(len) = rest[open + 1..].find('`') else { break };
+        let Some(len) = rest[open + 1..].find('`') else {
+            break;
+        };
         out.push_str(&rest[..open]);
         let start = out.len();
         out.push_str(&rest[open + 1..open + 1 + len]);
@@ -104,8 +77,15 @@ pub(crate) fn reads_as_code(s: &str) -> bool {
 /// A call (`name(`), an arrow, an assignment, a spread, an index or a type's brackets.
 fn has_mark(t: &str) -> bool {
     let b = t.as_bytes();
-    let call = b.windows(2).any(|w| w[1] == b'(' && (w[0].is_ascii_alphanumeric() || w[0] == b'_' || w[0] == b'$'));
-    call || t.contains("=>") || t.contains(" = ") || t.contains("...") || t.contains("[]") || t.contains("::") || t.contains("{ ")
+    let call = b
+        .windows(2)
+        .any(|w| w[1] == b'(' && (w[0].is_ascii_alphanumeric() || w[0] == b'_' || w[0] == b'$'));
+    call || t.contains("=>")
+        || t.contains(" = ")
+        || t.contains("...")
+        || t.contains("[]")
+        || t.contains("::")
+        || t.contains("{ ")
 }
 
 /// The words of prose `s` that are code on their own: file paths and identifiers.
@@ -156,28 +136,42 @@ fn code_word(w: &str) -> bool {
 }
 
 fn ident(w: &str) -> bool {
-    !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') && !w.starts_with(|c: char| c.is_ascii_digit())
+    !w.is_empty()
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && !w.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// `lowerCamel`: two lower-case letters, then an upper-case one followed by a lower-case one.
 fn camel(w: &str) -> bool {
     let b = w.as_bytes();
-    b.len() >= 5 && b[0].is_ascii_lowercase() && b[1].is_ascii_lowercase() && b.windows(2).any(|p| p[0].is_ascii_uppercase() && p[1].is_ascii_lowercase())
+    b.len() >= 5
+        && b[0].is_ascii_lowercase()
+        && b[1].is_ascii_lowercase()
+        && b.windows(2)
+            .any(|p| p[0].is_ascii_uppercase() && p[1].is_ascii_lowercase())
 }
 
 fn snake(w: &str) -> bool {
     let b = w.as_bytes();
-    b.windows(3).any(|p| p[0].is_ascii_alphanumeric() && p[1] == b'_' && p[2].is_ascii_alphanumeric())
+    b.windows(3)
+        .any(|p| p[0].is_ascii_alphanumeric() && p[1] == b'_' && p[2].is_ascii_alphanumeric())
 }
 
 fn path(w: &str) -> bool {
-    if !w.chars().all(|c| c.is_ascii_alphanumeric() || "._-/@~$*".contains(c)) {
+    if !w
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._-/@~$*".contains(c))
+    {
         return false;
     }
     let file = w.rsplit('/').next().unwrap_or(w);
     let named = file.rsplit_once('.').is_some_and(|(stem, ext)| {
         let stem = stem.rsplit('.').next().unwrap_or(stem);
-        (stem.len() >= 2 || stem.starts_with(['_', '.'])) && (1..=6).contains(&ext.len()) && ext.starts_with(|c: char| c.is_ascii_alphabetic()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        (stem.len() >= 2 || stem.starts_with(['_', '.']))
+            && (1..=6).contains(&ext.len())
+            && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
     });
     let slashes = w.matches('/').count();
     let rooted = w.starts_with(['/', '~', '@']) || w.starts_with("./") || w.starts_with("../");

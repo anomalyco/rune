@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 
 use super::canvas::{Canvas, Op, dist, smooth};
 use super::*;

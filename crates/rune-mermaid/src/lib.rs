@@ -2,7 +2,9 @@
 //! entity-relationship diagrams, gantt and pie charts, mindmaps, timelines, user journeys, git
 //! graphs, quadrant and XY charts, sankey, block, requirement and C4 diagrams, parsed and laid out
 //! in Rust and drawn with [`rune::Shape`]s and text, so they theme with the app and stay crisp at
-//! any scale. No JavaScript, web view or network.
+//! any scale. No JavaScript, web view or network on native targets; on browser
+//! `wasm32-unknown-unknown`, diagram parsing, layout, and SVG export run inside a lazily-fetched
+//! `mermaid.wasm` WebAssembly module so the main web bundle stays small.
 //!
 //! **Flowcharts** (`graph` or `flowchart`, directions `TD`/`TB`/`BT`/`LR`/`RL`): node shapes
 //! `[rect]`, `(rounded)`, `([stadium])`, `[[subroutine]]`, `[(cylinder)]`, `((circle))`,
@@ -107,83 +109,62 @@
 #![forbid(unsafe_code)]
 
 mod canvas;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod chart;
 mod error;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod graph;
+mod header;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod layout;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod parser;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sequence;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sheet;
+mod steady_mem;
+mod style;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod syntax;
-
-use std::hash::{Hash, Hasher};
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod tests;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod wasm_host;
+mod web_state;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+mod wire;
 
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
 
-use canvas::{Scene, scenes};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use canvas::Scene;
+use canvas::scenes;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use parser::{Diagram, parse, parse_with, try_parse_with};
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use parser::{Parsed, cleaned, guarded};
 
-pub(crate) use sheet::{EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec, parse_edge_style_props, parse_px, parse_style_props};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use sheet::{
+    EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec,
+    parse_edge_style_props, parse_px, parse_style_props,
+};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use style::MAX_DEPTH;
+pub(crate) use style::{MAX_ITEMS, MAX_ITEMS_CEILING};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use syntax::{Cur, clean, clean_quoted, keyword, parse_title_rest, statements, word};
 
 pub use canvas::drawing::DrawingModel;
 pub use canvas::drawing::prepare_drawing;
 pub use canvas::drawing::try_prepare_drawing;
-pub use canvas::hover::Hover;
+pub use canvas::model::Hover;
 pub use error::MermaidError;
-pub use parser::may_draw;
-
-/// Colours and type a diagram draws with.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DiagramStyle {
-    pub text: Color,
-    pub muted: Color,
-    pub surface: Color,
-    pub surface_border: Color,
-    pub node_fill: Color,
-    pub node_border: Color,
-    pub line: Color,
-    pub cluster_fill: Color,
-    pub note_fill: Color,
-    pub note_border: Color,
-    pub font: TextStyle,
-    pub max_width: f32,
-    /// Set with [`Self::min_scale`].
-    min_scale: f32,
-    /// Set with [`Self::max_items`].
-    max_items: usize,
-    /// Set with [`Self::analytic_fills`].
-    analytic_fills: bool,
-    /// Set with [`Self::path_budget`].
-    path_budget: rune::shape::PathBudget,
-}
-
-impl Hash for DiagramStyle {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        [
-            self.text,
-            self.muted,
-            self.surface,
-            self.surface_border,
-            self.node_fill,
-            self.node_border,
-            self.line,
-            self.cluster_fill,
-            self.note_fill,
-            self.note_border,
-        ]
-        .hash(state);
-        self.font.hash(state);
-        let bits = if self.max_width == 0.0 { 0 } else if self.max_width.is_nan() { f32::NAN.to_bits() } else { self.max_width.to_bits() };
-        bits.hash(state);
-        self.min_scale.to_bits().hash(state);
-        self.max_items.hash(state);
-        self.analytic_fills.hash(state);
-        self.path_budget.hash(state);
-    }
-}
+pub use style::DiagramStyle;
+pub use web_state::set_web_mermaid_url;
+pub use web_state::set_web_waker;
+pub use web_state::web_ready_generation;
 
 impl DiagramStyle {
     /// Neutral light or dark colours derived from Rune's core tokens.
@@ -208,43 +189,6 @@ impl DiagramStyle {
             path_budget: rune::shape::PathBudget::DEFAULT,
         }
     }
-
-    /// The least a diagram wider than [`Self::max_width`] shrinks to (0.75 by default, so its
-    /// text stays readable). Past it,
-    /// the card shows the middle and fades out at its sides. `0.0` always fits the whole
-    /// diagram in.
-    pub fn min_scale(mut self, k: f32) -> Self {
-        self.min_scale = k.clamp(0.0, 1.0);
-        self
-    }
-
-    /// Maximum parsed items (such as nodes, edges and subgraphs) before rendering falls back to
-    /// `None` (400 by default, clamped to `1..=1_500`). Diagram directives cannot raise this cap.
-    ///
-    /// ```no_run
-    /// # use rune_mermaid::DiagramStyle;
-    /// let style = DiagramStyle::neutral(false).max_items(1_000);
-    /// # let _ = style;
-    /// ```
-    pub fn max_items(mut self, limit: usize) -> Self {
-        self.max_items = limit.clamp(1, MAX_ITEMS_CEILING);
-        self
-    }
-
-    /// Enables opt-in analytic curve fills for eligible closed monochrome node shapes (default:
-    /// `false`, using sampled triangulated fills). Shapes exceeding [`Self::path_budget`] or using
-    /// unsupported constructs fall back automatically to triangulation before draw.
-    pub fn analytic_fills(mut self, enabled: bool) -> Self {
-        self.analytic_fills = enabled;
-        self
-    }
-
-    /// Sets the complexity, projected-area and outline-store budget used when
-    /// [`Self::analytic_fills`] is enabled.
-    pub fn path_budget(mut self, budget: rune::shape::PathBudget) -> Self {
-        self.path_budget = budget;
-        self
-    }
 }
 
 /// `src` drawn as a diagram card in `style`, or `None` when it is outside the supported subset.
@@ -260,13 +204,23 @@ pub fn try_render(src: &str, style: &DiagramStyle) -> Result<El, MermaidError> {
 /// [`render`], with `hover` lighting up in `color` while the pointer is over a flowchart, state
 /// or class diagram node; an edge, or its label, lights itself and its label whatever `hover` is
 /// short of [`Hover::Off`].
-pub fn render_with_hover(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<El> {
+pub fn render_with_hover(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+) -> Option<El> {
     try_render_with_hover(src, style, hover, color).ok()
 }
 
 /// Like [`render_with_hover`], returning a [`MermaidError`] explaining why `src` produced no
 /// diagram.
-pub fn try_render_with_hover(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Result<El, MermaidError> {
+pub fn try_render_with_hover(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+) -> Result<El, MermaidError> {
     render_inner(src, style, hover, color, Mode::Still)
 }
 
@@ -295,39 +249,98 @@ pub struct Drawing {
     /// The fill and border of the card it would draw in, for the viewer's frame.
     pub surface: Color,
     pub surface_border: Color,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     scene: std::rc::Rc<Scene>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    src: std::rc::Rc<str>,
     style: DiagramStyle,
 }
 
 impl Drawing {
-    pub(crate) fn new(el: El, size: [f32; 2], scene: std::rc::Rc<Scene>, style: DiagramStyle) -> Self {
-        Self { el, size, surface: style.surface, surface_border: style.surface_border, scene, style }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn new(
+        el: El,
+        size: [f32; 2],
+        scene: std::rc::Rc<Scene>,
+        style: DiagramStyle,
+    ) -> Self {
+        Self {
+            el,
+            size,
+            surface: style.surface,
+            surface_border: style.surface_border,
+            scene,
+            style,
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn new(el: El, size: [f32; 2], style: DiagramStyle, src: std::rc::Rc<str>) -> Self {
+        Self {
+            el,
+            size,
+            surface: style.surface,
+            surface_border: style.surface_border,
+            src,
+            style,
+        }
     }
 
     /// Serializes this already-laid-out diagram (including its fitted scale, title, paths, and
     /// measured `<text>` labels) as a static, self-contained framed-card SVG document.
     pub fn to_svg(&self) -> String {
-        canvas::svg::render(&self.scene, &self.style, true)
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            canvas::svg::render(&self.scene, &self.style, true)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            wasm_host::render_svg(&self.src, &self.style, true).unwrap_or_default()
+        }
     }
 
     /// Like [`Self::to_svg`], without the surrounding surface card frame or card padding.
     pub fn to_svg_bare(&self) -> String {
-        canvas::svg::render(&self.scene, &self.style, false)
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            canvas::svg::render(&self.scene, &self.style, false)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            wasm_host::render_svg(&self.src, &self.style, false).unwrap_or_default()
+        }
     }
 }
 
 /// [`render_with_hover`]'s title and drawing alone, laid out and fitted for `style.max_width`
 /// as its card would be.
-pub fn render_drawing(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<Drawing> {
+pub fn render_drawing(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+) -> Option<Drawing> {
     try_render_drawing(src, style, hover, color).ok()
 }
 
 /// Like [`render_drawing`], returning a [`MermaidError`] explaining why `src` produced no diagram.
-pub fn try_render_drawing(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Result<Drawing, MermaidError> {
+pub fn try_render_drawing(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+) -> Result<Drawing, MermaidError> {
     let hover = (hover != Hover::Off).then_some((hover, color));
     let scene = scenes::built(src, style, hover, None).0?;
     let (el, size) = scene.drawing(style, None);
-    Ok(Drawing::new(el, size, scene, *style))
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        Ok(Drawing::new(el, size, scene, *style))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        Ok(Drawing::new(el, size, *style, std::rc::Rc::from(src)))
+    }
 }
 
 /// Renders `src` in `style` as a static, self-contained framed-card SVG document (surface fill,
@@ -340,8 +353,15 @@ pub fn render_svg(src: &str, style: &DiagramStyle) -> Option<String> {
 
 /// Like [`render_svg`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_render_svg(src: &str, style: &DiagramStyle) -> Result<String, MermaidError> {
-    let scene = scenes::built(src, style, None, None).0?;
-    Ok(canvas::svg::render(&scene, style, true))
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let scene = scenes::built(src, style, None, None).0?;
+        Ok(canvas::svg::render(&scene, style, true))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        render_svg_web(src, style, true)
+    }
 }
 
 /// Like [`render_svg`], emitting only the title and fitted diagram without the card frame or
@@ -353,8 +373,26 @@ pub fn render_svg_bare(src: &str, style: &DiagramStyle) -> Option<String> {
 /// Like [`render_svg_bare`], returning a [`MermaidError`] explaining why `src` produced no
 /// diagram.
 pub fn try_render_svg_bare(src: &str, style: &DiagramStyle) -> Result<String, MermaidError> {
-    let scene = scenes::built(src, style, None, None).0?;
-    Ok(canvas::svg::render(&scene, style, false))
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let scene = scenes::built(src, style, None, None).0?;
+        Ok(canvas::svg::render(&scene, style, false))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        render_svg_web(src, style, false)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn render_svg_web(src: &str, style: &DiagramStyle, framed: bool) -> Result<String, MermaidError> {
+    match header::classify_header(src) {
+        header::HeaderKind::Empty => Err(MermaidError::Empty),
+        header::HeaderKind::Unsupported(header) => Err(MermaidError::UnsupportedDiagram {
+            header: header.to_owned(),
+        }),
+        header::HeaderKind::Supported(_) => wasm_host::render_svg(src, style, framed),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -363,19 +401,51 @@ enum Mode {
     Still,
     /// Laid out afresh; what's new comes in on its own.
     Settled,
-    /// Held to the build one line shorter ([`layout::steady`]); what's new comes in on its own.
+    /// Held to the build one line shorter; what's new comes in on its own.
     Growing,
 }
 
-fn render_inner(src: &str, style: &DiagramStyle, hover: Hover, color: Color, mode: Mode) -> Result<El, MermaidError> {
+fn render_inner(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+    mode: Mode,
+) -> Result<El, MermaidError> {
     let hover = (hover != Hover::Off).then_some((hover, color));
-    let scene = if mode == Mode::Growing { scenes::growing(src, style, hover) } else { scenes::built(src, style, hover, None).0 };
+    let scene = if mode == Mode::Growing {
+        scenes::growing(src, style, hover)
+    } else {
+        scenes::built(src, style, hover, None).0
+    };
     scene.map(|s| s.el(style, mode != Mode::Still))
+}
+
+/// Whether `src`, the complete lines of a diagram still arriving, may draw once more arrive: it
+/// has no header yet (only blank lines, comments or front matter), or its header names a type
+/// this crate draws. On browser `wasm32`, returns `false` once `mermaid.wasm` fails to load so
+/// open streaming fences fall back to showing source instead of holding a blank placeholder.
+pub fn may_draw(src: &str) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    if wasm_host::is_failed() {
+        return false;
+    }
+    header::may_draw(src)
 }
 
 /// Whether `src` parses as a supported diagram under the default item limit (400).
 pub fn supported(src: &str) -> bool {
-    parse(src).is_some()
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        parse(src).is_some()
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        matches!(
+            header::classify_header(src),
+            header::HeaderKind::Supported(_)
+        ) && wasm_host::is_supported(src, MAX_ITEMS)
+    }
 }
 
 /// Whether `src` parses as a supported diagram under `style`'s settings (such as
@@ -387,27 +457,34 @@ pub fn supported(src: &str) -> bool {
 /// let _ok = supported_with("flowchart TD\n  A --> B", &style);
 /// ```
 pub fn supported_with(src: &str, style: &DiagramStyle) -> bool {
-    parse_with(src, style.max_items).is_some()
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        parse_with(src, style.max_items).is_some()
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        matches!(
+            header::classify_header(src),
+            header::HeaderKind::Supported(_)
+        ) && wasm_host::is_supported(src, style.max_items)
+    }
 }
 
-/// Default item cap: diagrams bigger than this are left as source unless a caller opts in via
-/// [`DiagramStyle::max_items`].
-pub(crate) const MAX_ITEMS: usize = 400;
-
-/// Hard upper bound for [`DiagramStyle::max_items`] so synchronous UI-thread layout stays bounded
-/// (chosen from `--profile perf` measurements of chains, dense DAGs, long chords and nested
-/// subgraphs alongside [`MAX_DEPTH`] and `MAX_DUMMIES`).
-pub(crate) const MAX_ITEMS_CEILING: usize = 1_500;
-
-/// How deep subgraphs, composite states, frames and other blocks may nest.
-pub(crate) const MAX_DEPTH: usize = 8;
-
-#[cfg(test)]
-pub(crate) fn scene(src: &str, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn scene(
+    src: &str,
+    paint: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+) -> Option<Scene> {
     try_scene(src, paint, hover).ok()
 }
 
-pub(crate) fn try_scene(src: &str, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Result<Scene, MermaidError> {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn try_scene(
+    src: &str,
+    paint: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+) -> Result<Scene, MermaidError> {
     let parsed = try_parse_with(src, paint.max_items)?;
     let layered = matches!(
         parsed.diagram,
@@ -439,13 +516,16 @@ pub(crate) fn try_scene(src: &str, paint: &DiagramStyle, hover: Option<(Hover, C
     };
     let Some(s) = drawn else {
         return Err(if layered {
-            MermaidError::LayoutLimitExceeded { diagram: parsed.kind }
+            MermaidError::LayoutLimitExceeded {
+                diagram: parsed.kind,
+            }
         } else {
-            MermaidError::NoItems { diagram: parsed.kind, line: None, statement: None }
+            MermaidError::NoItems {
+                diagram: parsed.kind,
+                line: None,
+                statement: None,
+            }
         });
     };
     Ok(s.with_title(parsed.title))
 }
-
-#[cfg(test)]
-mod tests;

@@ -173,14 +173,14 @@ fn each_text<'a>(
     sources: &'a [Source],
     next_source: &mut usize,
     maps: &'a [BlockMap],
-    f: &mut impl FnMut(&'a str, &'a SpanMap),
+    f: &mut impl FnMut(&'a str, &'a SpanMap, bool),
 ) {
     let empty = &BlockMap::None;
     for (b, map) in blocks.iter().zip(maps.iter().chain(std::iter::repeat(empty))) {
         match (b, map) {
-            (Block::Para(inl) | Block::Heading(_, inl), BlockMap::Inline(m)) => f(&inl.text, m),
-            (Block::Para(inl), BlockMap::DeepTail { map, .. }) => f(&inl.text, map),
-            (Block::Image { alt, .. }, BlockMap::Inline(m)) => f(alt, m),
+            (Block::Para(inl) | Block::Heading(_, inl), BlockMap::Inline(m)) => f(&inl.text, m, false),
+            (Block::Para(inl), BlockMap::DeepTail { map, .. }) => f(&inl.text, map, false),
+            (Block::Image { alt, .. }, BlockMap::Inline(m)) => f(alt, m, false),
             (Block::Code(code), BlockMap::Code(m)) => {
                 let n = *next_source;
                 *next_source += 1;
@@ -192,22 +192,22 @@ fn each_text<'a>(
                     continue;
                 }
                 let _ = (sources, n);
-                f(code, m);
+                f(code, m, false);
             }
-            (Block::Diff(code), BlockMap::Diff { map: m, .. } | BlockMap::Code(m)) => f(code, m),
+            (Block::Diff(code), BlockMap::Diff { map: m, .. } | BlockMap::Code(m)) => f(code, m, false),
             (Block::Mermaid(code), BlockMap::Code(m)) => {
                 *next_source += 1;
                 #[cfg(feature = "mermaid")]
                 if mermaid_supported(code) { continue; }
-                f(code, m);
+                f(code, m, true);
             }
             (Block::Table(t), BlockMap::Table(tm)) => {
                 for (cell, map) in t.head.iter().zip(&tm.head) {
-                    f(&cell.text, map);
+                    f(&cell.text, map, false);
                 }
                 for (row, rmaps) in t.rows.iter().zip(&tm.rows) {
                     for (cell, map) in row.iter().zip(rmaps) {
-                        f(&cell.text, map);
+                        f(&cell.text, map, false);
                     }
                 }
             }
@@ -229,7 +229,7 @@ fn find_in_blocks(src: &str, blocks: &[Block], sources: &[Source], maps: &[Block
     let mut next_source = 0usize;
     // One buffer for every block's lowercased text, reused across a search.
     let mut lower = String::new();
-    each_text(blocks, sources, &mut next_source, maps, &mut |text, map| find_in_text(src, text, map, needle, &mut lower, out));
+    each_text(blocks, sources, &mut next_source, maps, &mut |text, map, _| find_in_text(src, text, map, needle, &mut lower, out));
 }
 
 #[derive(Clone, Debug)]
@@ -293,9 +293,19 @@ fn find_in_text(src: &str, text: &str, map: &SpanMap, needle: &Needle<'_>, lower
 /// It owns its text and is `Send`, so a search over many documents can make one per document
 /// once and run every query over them with [`Rendered::find`], on any thread, without parsing
 /// again. `Rendered::find(src, q, case)` returns what [`find`]`(src, q, case)` does.
+#[derive(Clone, Debug)]
+struct RenderedBlock {
+    text: String,
+    segments: Vec<Seg>,
+    #[cfg(feature = "mermaid")]
+    is_mermaid: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Rendered {
-    blocks: Vec<(String, Vec<Seg>)>,
+    blocks: Vec<RenderedBlock>,
+    #[cfg(feature = "mermaid")]
+    mermaid_gen: u64,
 }
 
 impl Rendered {
@@ -316,30 +326,43 @@ impl Rendered {
     }
 
     fn new_impl(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> Self {
+        #[cfg(feature = "mermaid")]
+        let mermaid_gen = crate::mermaid::web_ready_generation();
         let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
         let mut out = Vec::new();
         let mut next_source = 0usize;
-        each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map| {
+        each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map, is_mermaid| {
+            #[cfg(not(feature = "mermaid"))]
+            let _ = is_mermaid;
             if let Some((vis, segments)) = visible(src, text, map) {
-                out.push((vis.into_owned(), segments));
+                out.push(RenderedBlock {
+                    text: vis.into_owned(),
+                    segments,
+                    #[cfg(feature = "mermaid")]
+                    is_mermaid,
+                });
             }
         });
-        Rendered { blocks: out }
+        Rendered {
+            blocks: out,
+            #[cfg(feature = "mermaid")]
+            mermaid_gen,
+        }
     }
 
     /// Each block's visible text, in document order (matches never cross from one to the next).
     pub fn texts(&self) -> impl Iterator<Item = &str> {
-        self.blocks.iter().map(|(text, _)| text.as_str())
+        self.blocks.iter().map(|b| b.text.as_str())
     }
 
     /// The source byte ranges `range` of block `block`'s visible text covers, merged where they
     /// touch; empty when they name nothing in `src`. `src` is the source this was made from.
     pub fn source_ranges(&self, src: &str, block: usize, range: Range<usize>) -> Vec<Range<usize>> {
-        let Some((text, segments)) = self.blocks.get(block) else { return Vec::new() };
-        if range.start >= range.end || range.end > text.len() {
+        let Some(entry) = self.blocks.get(block) else { return Vec::new() };
+        if range.start >= range.end || range.end > entry.text.len() {
             return Vec::new();
         }
-        map_vis_range(src, segments, &mut 0, range)
+        map_vis_range(src, &entry.segments, &mut 0, range)
     }
 
     /// [`find`] over these blocks: `src` is the source this was made from.
@@ -347,12 +370,18 @@ impl Rendered {
         if src.is_empty() || query.is_empty() {
             return Vec::new();
         }
+        #[cfg(feature = "mermaid")]
+        let recheck_mermaid = self.mermaid_gen != crate::mermaid::web_ready_generation();
         let needle = Needle::new(query, case);
         let mut out = Vec::new();
         // One buffer for every block's lowercased text, reused across a search.
         let mut lower = String::new();
-        for (vis, segments) in &self.blocks {
-            find_in_visible(src, vis, segments, &needle, &mut lower, &mut out);
+        for entry in &self.blocks {
+            #[cfg(feature = "mermaid")]
+            if recheck_mermaid && entry.is_mermaid && mermaid_supported(&entry.text) {
+                continue;
+            }
+            find_in_visible(src, &entry.text, &entry.segments, &needle, &mut lower, &mut out);
         }
         out
     }
