@@ -1,5 +1,5 @@
-//! Unit and pixel-equivalence tests for the plain `Rgba8Unorm` image-atlas view fast path
-//! (`images_plain` @ binding 6) across sRGB-blend, linear-blend, Display P3, straight vs
+//! Unit and pixel-equivalence tests for the straight-alpha plain `Rgba8Unorm` image-atlas view
+//! fast path (`images_plain` @ binding 6) across sRGB-blend, linear-blend, Display P3, straight vs
 //! premultiplied alpha, tinting, filtering, wrap modes, `image_fast.wgsl`, isolated layers, and
 //! `cpu_boot`.
 
@@ -373,21 +373,19 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         }
     }
 
-    // Opaque straight & premultiplied photos match exact f64 bilinear mix of encoded bytes <= 1 LSB.
-    for (label, region) in [("straight photo", r_str_photo), ("premul photo", r_pm_photo)] {
-        for y in 0..region[3] {
-            for x in 0..region[2] {
-                let want = exact_srgb_bilinear(&photo_raw, 24, 16, region[2], region[3], x, y);
-                let at = (((region[1] + y) * w + (region[0] + x)) * 4) as usize;
-                for c in 0..3 {
-                    let diff = (srgb_on[at + c] as f64 - want[c]).abs();
-                    assert!(
-                        diff <= 1.0 + 1e-3,
-                        "{label} at ({x},{y}) ch {c}: got {}, exact {:.3}",
-                        srgb_on[at + c],
-                        want[c]
-                    );
-                }
+    // Opaque straight-alpha photo matches exact f64 bilinear mix of encoded bytes <= 1 LSB.
+    for y in 0..r_str_photo[3] {
+        for x in 0..r_str_photo[2] {
+            let want = exact_srgb_bilinear(&photo_raw, 24, 16, r_str_photo[2], r_str_photo[3], x, y);
+            let at = (((r_str_photo[1] + y) * w + (r_str_photo[0] + x)) * 4) as usize;
+            for c in 0..3 {
+                let diff = (srgb_on[at + c] as f64 - want[c]).abs();
+                assert!(
+                    diff <= 1.0 + 1e-3,
+                    "straight photo at ({x},{y}) ch {c}: got {}, exact {:.3}",
+                    srgb_on[at + c],
+                    want[c]
+                );
             }
         }
     }
@@ -405,14 +403,23 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         }
     }
 
-    // Display P3 and tinted mask must stay bit-identical (0 LSB) when plain view is enabled.
-    assert_eq!(region_max_diff(&srgb_on, &srgb_off, w, r_p3), 0, "Display P3 must be 0-LSB identical");
-    assert_eq!(region_max_diff(&srgb_on, &srgb_off, w, r_tint), 0, "tinted mask must be 0-LSB identical");
+    // Premultiplied images, Display P3, and tinted masks stay bit-identical (0 LSB) to fallback.
+    for (label, region) in [
+        ("premul photo", r_pm_photo),
+        ("premul disc", r_pm_disc),
+        ("Display P3", r_p3),
+        ("tinted mask", r_tint),
+    ] {
+        assert_eq!(
+            region_max_diff(&srgb_on, &srgb_off, w, region),
+            0,
+            "{label} must stay 0-LSB identical when plain view is enabled"
+        );
+    }
 
-    // Translucent discs, Repeat wrap, and isolated layer stay within <= 1 LSB of fallback.
+    // Straight-alpha translucent disc, Repeat wrap, and isolated layer stay <= 1 LSB of fallback.
     for (label, region) in [
         ("straight disc", r_str_disc),
-        ("premul disc", r_pm_disc),
         ("repeat wrap", r_str_repeat),
         ("isolated layer", r_layer),
     ] {

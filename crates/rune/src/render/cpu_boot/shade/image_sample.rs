@@ -5,7 +5,7 @@
 //! interior eligibility once per instance instead of repeating them per pixel, keeping exact
 //! bit-for-bit equivalence with [`super::image`].
 
-use super::image::{decode_texel_bytes, srgb_decode_table, wrap_texel};
+use super::image::{decode_texel_bytes, srgb_tables, wrap_texel};
 use super::super::bin::Solid;
 use super::{clamp01, mix4, scale4, sd_rounded};
 use crate::render::Instance;
@@ -52,7 +52,7 @@ pub(in crate::render::cpu_boot) struct PreparedImage<'p> {
     display_p3: bool,
     wrap: u32,
     fill_finite: bool,
-    decoded: &'static [f32; 256],
+    tables: &'static ([f32; 256], [f32; 256]),
     direct_1to1: Option<Direct1to1>,
     interior: Option<Solid>,
 }
@@ -199,7 +199,7 @@ impl<'p> PreparedImage<'p> {
             display_p3,
             wrap,
             fill_finite: i.fill.iter().all(|v| v.is_finite()),
-            decoded: srgb_decode_table(),
+            tables: srgb_tables(),
             direct_1to1,
             interior,
         })
@@ -232,7 +232,7 @@ impl<'p> PreparedImage<'p> {
         &self.page_data[off..off + len]
     }
 
-    /// Exact sRGB decode of one translucent (`0 < px[3] < 255`) texel using the hoisted table.
+    /// Exact sRGB decode of one translucent (`0 < px[3] < 255`) texel using the hoisted tables.
     #[inline]
     pub(in crate::render::cpu_boot) fn decode_srgb_translucent(&self, px: [u8; 4]) -> [f32; 4] {
         let a = px[3] as f32 / 255.0;
@@ -244,7 +244,7 @@ impl<'p> PreparedImage<'p> {
                 a,
             ];
         }
-        let decoded = self.decoded;
+        let (decoded, _) = self.tables;
         let e = |v: u8| crate::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
         [e(px[0]), e(px[1]), e(px[2]), a]
     }
@@ -278,7 +278,7 @@ impl<'p> PreparedImage<'p> {
             [c[0], c[1], c[2], c[3]],
             self.premultiplied,
             self.display_p3,
-            self.decoded,
+            self.tables,
         )
     }
 

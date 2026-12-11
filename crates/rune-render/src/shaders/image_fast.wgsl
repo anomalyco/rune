@@ -18,8 +18,6 @@ struct Globals {
 @group(0) @binding(2) var images: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
 @group(0) @binding(4) var image_sampler: sampler;
-// Plain `Rgba8Unorm` alias of the image atlas (active when `g.pad.x > 0.5`).
-@group(0) @binding(6) var images_plain: texture_2d<f32>;
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -131,11 +129,6 @@ fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn image_texel_srgb(t: vec2<i32>) -> vec4<f32> {
-    if (g.pad.x > 0.5) {
-        let e = textureLoad(images_plain, t, 0);
-        if (e.a <= 0.0) { return vec4<f32>(0.0); }
-        if (e.a >= 1.0) { return vec4<f32>(e.rgb, 1.0); }
-    }
     let c = textureLoad(images, t, 0);
     if (c.a <= 0.0) {
         return vec4<f32>(0.0);
@@ -164,29 +157,20 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let uv_pos = (screen - i.rect_half.xy) * i.uv_xform.zw;
     var col: vec4<f32>;
     if (g.flags.x > 0.5) {
-        // sRGB-blend frame: where every contributing texel is opaque, one hardware tap of the
-        // plain `Rgba8Unorm` view yields the exact premultiplied sRGB mix with zero `pow`s.
-        var tapped = false;
-        if (g.pad.x > 0.5) {
-            let tex_dim = vec2<f32>(textureDimensions(images_plain, 0));
-            let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
-            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
-            tapped = col.a >= 1.0;
-        }
-        if (!tapped) {
-            let lo = vec2<i32>(i.uv_xform.xy);
-            let hi = vec2<i32>(i.uv_bounds.zw - vec2<f32>(0.5));
-            let local = uv_pos - vec2<f32>(0.5);
-            let base = floor(local);
-            let f = local - base;
-            let t0 = clamp(lo + vec2<i32>(base), lo, hi);
-            let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
-            col = mix(
-                mix(image_texel_srgb(t0), image_texel_srgb(vec2<i32>(t1.x, t0.y)), f.x),
-                mix(image_texel_srgb(vec2<i32>(t0.x, t1.y)), image_texel_srgb(t1), f.x),
-                f.y,
-            );
-        }
+        // sRGB-blend frame: filter in premultiplied sRGB encoding so scaled images match vector
+        // anti-aliasing in the same frame, clamped to the slot's own texels.
+        let lo = vec2<i32>(i.uv_xform.xy);
+        let hi = vec2<i32>(i.uv_bounds.zw - vec2<f32>(0.5));
+        let local = uv_pos - vec2<f32>(0.5);
+        let base = floor(local);
+        let f = local - base;
+        let t0 = clamp(lo + vec2<i32>(base), lo, hi);
+        let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
+        col = mix(
+            mix(image_texel_srgb(t0), image_texel_srgb(vec2<i32>(t1.x, t0.y)), f.x),
+            mix(image_texel_srgb(vec2<i32>(t0.x, t1.y)), image_texel_srgb(t1), f.x),
+            f.y,
+        );
     } else {
         let tex_dim = vec2<f32>(textureDimensions(images, 0));
         let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
