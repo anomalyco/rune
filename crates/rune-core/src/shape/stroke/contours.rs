@@ -164,6 +164,23 @@ pub(super) fn expand_piece_contours(
     join: LineJoin,
     miter_limit: f64,
 ) -> Vec<Vec<[f64; 2]>> {
+    expand_piece_contours_capped(points, closed, dot_dir, hw, cap, cap, None, None, join, miter_limit)
+}
+
+/// Expands one polyline piece with independent start/end caps and optional exact `(right, left)`
+/// butt-cut vertices for hybrid local patches so cut edges match adjacent direct runs bit-for-bit.
+pub(super) fn expand_piece_contours_capped(
+    points: &[[f64; 2]],
+    closed: bool,
+    dot_dir: [f64; 2],
+    hw: f64,
+    start_cap: LineCap,
+    end_cap: LineCap,
+    start_cut_rl: Option<([f64; 2], [f64; 2])>,
+    end_cut_rl: Option<([f64; 2], [f64; 2])>,
+    join: LineJoin,
+    miter_limit: f64,
+) -> Vec<Vec<[f64; 2]>> {
     let mut clean: Vec<[f64; 2]> = Vec::with_capacity(points.len());
     for &p in points {
         if clean.last().is_none_or(|&prev| dist2_sq(prev, p) > GEOM_EPS * GEOM_EPS) {
@@ -180,7 +197,7 @@ pub(super) fn expand_piece_contours(
         return Vec::new();
     }
     if clean.len() == 1 {
-        return expand_dot(clean[0], dot_dir, hw, cap);
+        return expand_dot(clean[0], dot_dir, hw, start_cap);
     }
 
     let n_pts = clean.len();
@@ -207,7 +224,7 @@ pub(super) fn expand_piece_contours(
     }
     let m = dirs.len();
     if m == 0 {
-        return expand_dot(clean[0], dot_dir, hw, cap);
+        return expand_dot(clean[0], dot_dir, hw, start_cap);
     }
 
     let push_right = |out: &mut Vec<[f64; 2]>, prev: usize, cur: usize, p: [f64; 2]| {
@@ -251,23 +268,35 @@ pub(super) fn expand_piece_contours(
     } else {
         let mut poly = Vec::with_capacity(m * 4 + 8);
         let (p0, pm, last) = (clean[0], clean[n_pts - 1], m - 1);
-        let ext = |n: [f64; 2], d: [f64; 2], s: f64| {
-            if cap == LineCap::Square { [n[0] + d[0] * s, n[1] + d[1] * s] } else { n }
+        let ext = |n: [f64; 2], d: [f64; 2], s: f64, c: LineCap| {
+            if c == LineCap::Square { [n[0] + d[0] * s, n[1] + d[1] * s] } else { n }
         };
-        poly.push(offset_pt(p0, ext(right_n[0], dirs[0], -1.0), hw));
+        let (r0, l0) = start_cut_rl.unwrap_or_else(|| {
+            (
+                offset_pt(p0, ext(right_n[0], dirs[0], -1.0, start_cap), hw),
+                offset_pt(p0, ext(left_n[0], dirs[0], -1.0, start_cap), hw),
+            )
+        });
+        let (r1, l1) = end_cut_rl.unwrap_or_else(|| {
+            (
+                offset_pt(pm, ext(right_n[last], dirs[last], 1.0, end_cap), hw),
+                offset_pt(pm, ext(left_n[last], dirs[last], 1.0, end_cap), hw),
+            )
+        });
+        poly.push(r0);
         for (i, &start) in starts.iter().enumerate().skip(1) {
             push_right(&mut poly, i - 1, i, start);
         }
-        poly.push(offset_pt(pm, ext(right_n[last], dirs[last], 1.0), hw));
-        if cap == LineCap::Round {
+        poly.push(r1);
+        if end_cap == LineCap::Round && end_cut_rl.is_none() {
             push_ccw_arc(&mut poly, pm, right_n[last], PI, hw);
         }
-        poly.push(offset_pt(pm, ext(left_n[last], dirs[last], 1.0), hw));
+        poly.push(l1);
         for i in (1..m).rev() {
             push_left(&mut poly, i - 1, i, starts[i]);
         }
-        poly.push(offset_pt(p0, ext(left_n[0], dirs[0], -1.0), hw));
-        if cap == LineCap::Round {
+        poly.push(l0);
+        if start_cap == LineCap::Round && start_cut_rl.is_none() {
             push_ccw_arc(&mut poly, p0, left_n[0], PI, hw);
         }
         vec![poly]

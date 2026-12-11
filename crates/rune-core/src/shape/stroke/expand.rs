@@ -1,18 +1,31 @@
-//! Chooses direct ribbon expansion or contour triangulation for each dash group.
+//! Chooses direct ribbon expansion, localized hybrid patching, or full contour triangulation for
+//! each dash group.
 
 use std::f64::consts::SQRT_2;
 
 use super::contours::triangulate_snapped_contours;
 use super::dash::{DashOutcome, dash_polyline_into};
+use super::hybrid::try_expand_hybrid_ribbon;
 use super::joins::{cluster_aabbs_into, f32_ulp_at};
-use super::ribbon::{try_expand_direct_ribbon, with_stroke_scratch};
+use super::ribbon::{DirectOutcome, try_expand_direct_ribbon, with_stroke_scratch};
 use super::{
     LineCap, LineJoin, MAX_MITER_LIMIT, MAX_STROKE_COORD, MAX_STROKE_SPAN, MAX_STROKE_WIDTH,
     StrokeStyle, expand_piece_contours,
 };
 
-/// Core stroke expansion implementation. Returns `true` iff at least one stroke piece ran and
-/// every emitted piece took the direct ribbon fast path without falling back to planar arrangement.
+/// Which expansion path handled a stroke (used by tests to verify direct/hybrid fast paths).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpandMode {
+    /// Every emitted piece stayed on the pure `O(N)` direct ribbon path with zero planar calls.
+    Direct,
+    /// Clean segment runs emitted directly in `O(N)` while only tiny local patches ran planar.
+    Hybrid { direct_segs: usize, patch_segs: usize },
+    /// At least one piece fell back to full-polyline contour + planar arrangement.
+    Planar,
+}
+
+/// Core stroke expansion implementation.
 pub(super) fn expand_stroke_into_impl(
     points: &[[f32; 2]],
     closed: bool,
@@ -20,17 +33,17 @@ pub(super) fn expand_stroke_into_impl(
     style: &StrokeStyle,
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
-) -> bool {
+) -> ExpandMode {
     out_verts.clear();
     out_tris.clear();
     if points.len() < 2 || !width.is_finite() || width <= 0.0 || width > MAX_STROKE_WIDTH {
-        return false;
+        return ExpandMode::Planar;
     }
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
     for &[x, y] in points {
         if !x.is_finite() || !y.is_finite() || x.abs() > MAX_STROKE_COORD || y.abs() > MAX_STROKE_COORD {
-            return false;
+            return ExpandMode::Planar;
         }
         let (fx, fy) = (f64::from(x), f64::from(y));
         min_x = min_x.min(fx);
@@ -40,7 +53,7 @@ pub(super) fn expand_stroke_into_impl(
     }
     let span = (max_x - min_x).max(max_y - min_y);
     if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
-        return false;
+        return ExpandMode::Planar;
     }
     // Re-center in `f64` around the bounding-box midpoint so downstream `f32` triangulation keeps
     // full mantissa precision even when strokes sit far from the origin.
@@ -73,39 +86,73 @@ pub(super) fn expand_stroke_into_impl(
         };
 
         match dashed {
-            DashOutcome::Empty => false,
+            DashOutcome::Empty => ExpandMode::Planar,
             DashOutcome::Solid => {
-                if try_expand_direct_ribbon(
+                match try_expand_direct_ribbon(
                     &scratch.local, closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
                 ) {
-                    append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
-                    return true;
+                    DirectOutcome::Done => {
+                        append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
+                        return ExpandMode::Direct;
+                    }
+                    DirectOutcome::NeedHybrid { failed_seg } => {
+                        if let Some(res) = try_expand_hybrid_ribbon(
+                            closed, anchor, hw, style.cap, style.join, miter_limit, failed_seg, &mut scratch.ribbon,
+                        ) {
+                            append_direct_world_mesh(
+                                &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
+                            );
+                            return ExpandMode::Hybrid {
+                                direct_segs: res.direct_segs,
+                                patch_segs: res.patch_segs,
+                            };
+                        }
+                    }
+                    DirectOutcome::Fallback => {}
                 }
                 let raw = expand_piece_contours(
                     &scratch.local, closed, [1.0, 0.0], hw, style.cap, style.join, miter_limit,
                 );
-                if !raw.is_empty() {
-                    let _ = triangulate_snapped_contours(&raw, anchor, out_verts, out_tris);
+                if !raw.is_empty() && !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
+                    return ExpandMode::Planar;
                 }
-                false
+                ExpandMode::Planar
             }
             DashOutcome::Pieces => {
                 if scratch.dash.pieces.len() == 1 {
                     let p = scratch.dash.pieces[0];
                     let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
-                    if try_expand_direct_ribbon(
+                    match try_expand_direct_ribbon(
                         pts, p.closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
                     ) {
-                        append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
-                        return true;
+                        DirectOutcome::Done => {
+                            append_direct_world_mesh(
+                                &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
+                            );
+                            return ExpandMode::Direct;
+                        }
+                        DirectOutcome::NeedHybrid { failed_seg } => {
+                            if let Some(res) = try_expand_hybrid_ribbon(
+                                p.closed, anchor, hw, style.cap, style.join, miter_limit, failed_seg, &mut scratch.ribbon,
+                            ) {
+                                append_direct_world_mesh(
+                                    &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
+                                );
+                                return ExpandMode::Hybrid {
+                                    direct_segs: res.direct_segs,
+                                    patch_segs: res.patch_segs,
+                                };
+                            }
+                        }
+                        DirectOutcome::Fallback => {}
                     }
                     let raw = expand_piece_contours(
                         pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit,
                     );
-                    if !raw.is_empty() {
-                        let _ = triangulate_snapped_contours(&raw, anchor, out_verts, out_tris);
+                    if !raw.is_empty() && !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
+                        return ExpandMode::Planar;
                     }
-                    return false;
+                    return ExpandMode::Planar;
                 }
 
                 // Conservative bound for every piece's expanded silhouette so disjoint dashes stay
@@ -126,22 +173,42 @@ pub(super) fn expand_stroke_into_impl(
                 }
                 cluster_aabbs_into(&mut scratch.dash, 2.0 * coord_ulp);
                 let mut all_direct = !scratch.dash.group_ranges.is_empty();
+                let mut any_planar = false;
+                let mut hybrid_direct = 0usize;
+                let mut hybrid_patch = 0usize;
                 for gi in 0..scratch.dash.group_ranges.len() {
                     let (g_start, g_len) = scratch.dash.group_ranges[gi];
                     if g_len == 1 {
                         let idx = scratch.dash.group_members[g_start as usize];
                         let p = scratch.dash.pieces[idx];
                         let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
-                        if try_expand_direct_ribbon(
+                        match try_expand_direct_ribbon(
                             pts, p.closed, anchor, hw, style.cap, style.join, miter_limit, &mut scratch.ribbon,
                         ) {
-                            append_direct_world_mesh(
-                                &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
-                            );
-                            continue;
+                            DirectOutcome::Done => {
+                                append_direct_world_mesh(
+                                    &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
+                                );
+                                continue;
+                            }
+                            DirectOutcome::NeedHybrid { failed_seg } => {
+                                if let Some(res) = try_expand_hybrid_ribbon(
+                                    p.closed, anchor, hw, style.cap, style.join, miter_limit, failed_seg, &mut scratch.ribbon,
+                                ) {
+                                    all_direct = false;
+                                    hybrid_direct += res.direct_segs;
+                                    hybrid_patch += res.patch_segs;
+                                    append_direct_world_mesh(
+                                        &scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris,
+                                    );
+                                    continue;
+                                }
+                            }
+                            DirectOutcome::Fallback => {}
                         }
                     }
                     all_direct = false;
+                    any_planar = true;
                     let mut raw = Vec::new();
                     for m_off in g_start as usize..(g_start + g_len) as usize {
                         let idx = scratch.dash.group_members[m_off];
@@ -155,10 +222,16 @@ pub(super) fn expand_stroke_into_impl(
                         continue;
                     }
                     if !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
-                        return false;
+                        return ExpandMode::Planar;
                     }
                 }
-                all_direct
+                if all_direct {
+                    ExpandMode::Direct
+                } else if !any_planar && hybrid_direct > 0 {
+                    ExpandMode::Hybrid { direct_segs: hybrid_direct, patch_segs: hybrid_patch }
+                } else {
+                    ExpandMode::Planar
+                }
             }
         }
     })

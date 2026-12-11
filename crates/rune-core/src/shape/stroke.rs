@@ -10,12 +10,15 @@
 mod contours;
 mod dash;
 mod expand;
+mod hybrid;
 mod joins;
 mod ribbon;
 mod simple;
 
 use contours::expand_piece_contours;
 use dash::normalize_dash_array;
+#[cfg(test)]
+pub(crate) use expand::ExpandMode;
 use expand::expand_stroke_into_impl;
 
 use crate::color::Color;
@@ -275,7 +278,7 @@ pub fn expand_stroke_into(
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
 ) {
-    let _ = expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
+    expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
 }
 
 #[cfg(test)]
@@ -285,10 +288,21 @@ pub(crate) fn expand_stroke_with_mode(
     width: f32,
     style: &StrokeStyle,
 ) -> (Vec<[f32; 2]>, Vec<([usize; 3], u32)>, bool) {
+    let (verts, tris, mode) = expand_stroke_with_stats(points, closed, width, style);
+    (verts, tris, matches!(mode, ExpandMode::Direct))
+}
+
+#[cfg(test)]
+pub(crate) fn expand_stroke_with_stats(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+) -> (Vec<[f32; 2]>, Vec<([usize; 3], u32)>, ExpandMode) {
     let mut verts = Vec::new();
     let mut tris = Vec::new();
-    let used_direct = expand_stroke_into_impl(points, closed, width, style, &mut verts, &mut tris);
-    (verts, tris, used_direct)
+    let mode = expand_stroke_into_impl(points, closed, width, style, &mut verts, &mut tris);
+    (verts, tris, mode)
 }
 
 #[inline]
