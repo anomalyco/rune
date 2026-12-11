@@ -16,8 +16,9 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
 - **Text input & editing**:
   - `RuneTextInput` (`crates/rune/src/platform/ios/text/`) conforms to `UITextInput`, `UIKeyInput`, and `UITextInputTraits`, backed by a synchronous shadow document (`doc.rs`) supporting `insertText:`, `deleteBackward`, `setMarkedText:`, `unmarkText`, and `replaceRange:withText:` for autocorrect, predictive bar, dictation, floating cursor (`input/navigation.rs`), and shake / three-finger undo (`undo.rs`).
   - Native selection handle overlays (`SelectionHandlesOverlay` in `crates/rune/src/platform/ios/field_touch.rs`) and `UIEditMenuInteraction` / `UIMenuController` (`edit_menu.rs`, coordinated in `view/selection.rs`).
-- **Clipboard & haptics**:
+- **Clipboard, drag and drop & haptics**:
   - `UIPasteboard` clipboard backend (`crates/rune-transfer/src/clipboard/ios.rs`) handling plain text, HTML, RTF, PNG, custom MIME offers, metadata-only iOS 16+ change-count/type checks, and local-only expiring secrets.
+  - System drag and drop via `UIDragInteraction` and `UIDropInteraction` on `RuneView` (`crates/rune/src/platform/ios/drag_drop.rs` and `view/drag_drop.rs`), routing external file, photo/image, sanitized URL, and plain-text drops into `El::on_drop_files` / `El::on_drop_file_handles` / `El::on_drop_text` with bounded async `NSItemProvider` staging, and exporting `El::drag_out` (`DragItem`) payloads out of the app.
   - `UIFeedbackGenerator` haptics dispatch (`crates/rune/src/platform/ios/haptics.rs`, flushed in `view/step.rs`) mapping semantic `Haptic` variants onto `UIImpactFeedbackGenerator`, `UISelectionFeedbackGenerator`, and `UINotificationFeedbackGenerator`.
 - Exposes Rune's AccessKit tree to VoiceOver, Switch Control, and Voice Control via `UIAccessibilityElement`s (`crates/rune/src/a11y/ios.rs` + `crates/rune/src/platform/ios/accessibility.rs`) with 100 ms scroll-throttled updates, custom actions, adjustable increment/decrement, three-finger page scrolling, escape dismissal, and `UIAccessibilityPostNotification` announcements.
 - **State machine (`crates/rune/src/platform/ios/machine.rs`)**:

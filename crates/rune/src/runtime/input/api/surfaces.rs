@@ -37,6 +37,12 @@ impl<S: 'static> Runtime<S> {
         core pub fn drop_hovered(&self) -> Option<String>;
         core pub fn drop_rejected_hovered(&self) -> Option<String>;
         core pub fn drop_feedback(&self) -> Option<&crate::DropFeedback>;
+        #[cfg(any(target_os = "ios", test))]
+        core pub(crate) fn has_drop_targets(&self) -> bool;
+        #[cfg(any(target_os = "ios", test))]
+        split pub(crate) fn evaluate_drop_operation(&self) -> Option<crate::DragOperation>;
+        #[cfg(any(target_os = "ios", test))]
+        core_mut pub(crate) fn finish_drag_out(&mut self, path: String, outcome: crate::DragOutcome);
         /// Whether an in-app typed payload drag session is currently active in this process.
         core pub fn is_app_dragging(&self) -> bool;
         /// Snapshot of the active in-app typed payload drag session, if any.
@@ -162,6 +168,29 @@ impl<S: 'static> Runtime<S> {
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core_mut pub(crate) fn take_titlebar_changed(&mut self) -> bool;
         core pub fn popup_menu(&self) -> Option<&PopupMenu>;
+    }
+
+    /// Maps a logical window point `(x, y)` through the installed pointer map or zoom.
+    #[cfg(any(target_os = "ios", test))]
+    #[inline(always)]
+    pub(crate) fn map_window_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (core, app) = self.split();
+        core.map_window_point(&app, x, y)
+    }
+
+    /// Hit-tests a live `El::drag_out` element at logical window point `(x, y)` and initiates an
+    /// OS drag session for iOS `UIDragInteractionDelegate`.
+    #[cfg(any(target_os = "ios", test))]
+    #[inline(always)]
+    pub(crate) fn begin_drag_out_at_window(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> Option<crate::drag_out::DragOutStart> {
+        self.with_scoped_driver(|core, app| {
+            let (vx, vy) = core.map_window_point(app, x, y)?;
+            core.begin_drag_out_at(app, vx, vy)
+        })
     }
 
     #[inline(always)]

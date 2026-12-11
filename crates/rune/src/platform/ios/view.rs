@@ -4,8 +4,11 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+
+use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
@@ -20,6 +23,7 @@ use crate::tooling::AppSpec;
 #[cfg(feature = "accessibility")]
 use super::accessibility::{self, IosAccessibilityHost};
 use super::display_link::{DisplayLink, WakeSlot};
+use super::drag_drop::DropSessionKind;
 use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::EditAction;
 use super::edit_menu::EditMenuState;
@@ -37,6 +41,7 @@ use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManag
 use super::text::undo::UndoGestureState;
 
 mod context_menu;
+mod drag_drop;
 mod lifecycle;
 mod pointer;
 mod scale;
@@ -89,6 +94,7 @@ struct ViewCell {
     selection_host: RefCell<selection::SelectionUiHost>,
     pointer_host: RefCell<pointer::PointerHost>,
     context_menu_host: RefCell<context_menu::ContextMenuHost>,
+    drag_drop_host: RefCell<drag_drop::DragDropHost>,
 }
 
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
@@ -248,6 +254,169 @@ pub(super) unsafe fn dispatch_system_context_menu_action(
     };
     if handled && cell_ref.slot.is_alive() {
         // SAFETY: `view` is strongly retained on the main thread and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+}
+
+/// Resolves the live `ViewCell` reference for a strongly retained `RuneView` on the main thread.
+///
+/// # Safety
+/// `view` must be a strongly retained live `RuneView` on UIKit's main thread.
+unsafe fn live_view_cell(view: &Retained<AnyObject>) -> Option<&ViewCell> {
+    // SAFETY: `view` is a strongly retained live `RuneView` on UIKit's main thread; its `_runeState`
+    // ivar points to a `ViewCell` that remains valid while `view` is retained.
+    let cell_ref = unsafe {
+        let cell = cell_ptr(&**view);
+        if cell.is_null() {
+            return None;
+        }
+        &*cell
+    };
+    cell_ref.slot.is_alive().then_some(cell_ref)
+}
+
+pub(super) unsafe fn query_has_drop_targets(view: &Retained<AnyObject>) -> bool {
+    // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+    let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+        return false;
+    };
+    let Ok(guard) = cell_ref.inner.try_borrow() else {
+        return false;
+    };
+    guard.as_ref().is_some_and(|inner| inner.app.has_drop_targets())
+}
+
+pub(super) unsafe fn dispatch_drop_enter(
+    view: &Retained<AnyObject>,
+    kind: &DropSessionKind,
+    at: (f32, f32),
+    allowed: DragOperations,
+) -> Option<DragOperation> {
+    let op = {
+        // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+        let cell_ref = unsafe { live_view_cell(view) }?;
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return None;
+        };
+        guard
+            .as_mut()
+            .and_then(|inner| inner.app.drop_hover_enter(kind, at, allowed))
+    };
+    // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+    unsafe { step_view_retained(view, Event::Wake) };
+    op
+}
+
+pub(super) unsafe fn dispatch_drop_move(
+    view: &Retained<AnyObject>,
+    at: (f32, f32),
+    allowed: DragOperations,
+) -> Option<DragOperation> {
+    let (queued, op) = {
+        // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+        let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+            return None;
+        };
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return None;
+        };
+        guard
+            .as_mut()
+            .map_or((false, None), |inner| inner.app.drop_hover_move(at, allowed))
+    };
+    if queued {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+    op
+}
+
+pub(super) unsafe fn dispatch_drop_leave(view: &Retained<AnyObject>) {
+    let ran = {
+        // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+        let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+            return;
+        };
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return;
+        };
+        if let Some(inner) = guard.as_mut() {
+            inner.app.drop_hover_leave();
+            true
+        } else {
+            false
+        }
+    };
+    if ran {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+}
+
+pub(super) unsafe fn deliver_ios_drop(
+    view: &Retained<AnyObject>,
+    paths: Vec<PathBuf>,
+    text: Option<String>,
+    at: (f32, f32),
+    allowed: DragOperations,
+    operation: Option<DragOperation>,
+) {
+    let delivered = {
+        // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+        let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+            return;
+        };
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return;
+        };
+        if let Some(inner) = guard.as_mut() {
+            inner.app.deliver_drop(paths, text, at, allowed, operation);
+            true
+        } else {
+            false
+        }
+    };
+    if delivered {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+}
+
+pub(super) unsafe fn query_begin_drag_out(
+    view: &Retained<AnyObject>,
+    x: f32,
+    y: f32,
+) -> Option<DragOutStart> {
+    // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+    let cell_ref = unsafe { live_view_cell(view) }?;
+    let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+        return None;
+    };
+    guard.as_mut()?.app.begin_drag_out_at(x, y)
+}
+
+pub(super) unsafe fn dispatch_finish_drag_out(
+    view: &Retained<AnyObject>,
+    path: String,
+    outcome: DragOutcome,
+) {
+    let delivered = {
+        // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+        let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+            return;
+        };
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return;
+        };
+        if let Some(inner) = guard.as_mut() {
+            inner.app.finish_drag_out(path, outcome);
+            true
+        } else {
+            false
+        }
+    };
+    if delivered {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
         unsafe { step_view_retained(view, Event::Wake) };
     }
 }
@@ -465,6 +634,9 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup attaching `UIContextMenuInteraction` (iOS 13+).
     let context_menu_host =
         unsafe { context_menu::ContextMenuHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching `UIDragInteraction` and `UIDropInteraction`
+    // when available on the running OS.
+    let drag_drop_host = unsafe { drag_drop::DragDropHost::attach(&*view, Arc::clone(&slot)) };
     let native_views = {
         let nv = crate::native_view::ios::NativeViews::default();
         let wake_nv = waker.clone();
@@ -498,6 +670,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         selection_host: RefCell::new(selection::SelectionUiHost::default()),
         pointer_host: RefCell::new(pointer_host),
         context_menu_host: RefCell::new(context_menu_host),
+        drag_drop_host: RefCell::new(drag_drop_host),
     }));
     // SAFETY: `view` is the freshly initialized `RuneView`; `set_cell_ptr` writes `_runeState`
     // through `Ivar::load_ptr` without forming `&mut AnyObject` while `WakeSlot` and observers
