@@ -99,6 +99,8 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         selection_style: None,
         input_mode: InputMode::Text,
         autofill: None,
+        substitutions_override: None,
+        text_replacements: None,
         geometry: None,
     }));
     e.sync_input_pills();
@@ -319,6 +321,52 @@ impl El {
         ///     .autofill(Autofill::NewPassword);
         /// ```
         [input(i)] autofill(hint: Autofill) => i.autofill = Some(hint);
+        /// Configure automatic text substitutions (Smart Quotes, Smart Dashes, and system Text
+        /// Replacement) for this [`text_input`]. Off by default ([`TextSubstitutions::NONE`]);
+        /// automatically suppressed on [`El::secure`] password fields and non-prose
+        /// [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+        [input(i)] text_substitutions(subs: crate::edit::TextSubstitutions) => {
+            i.substitutions_override = Some(subs);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(subs);
+            }
+        };
+        /// Enable or disable Smart Quotes (`“`/`”`, `‘`/`’`) on this [`text_input`].
+        /// Automatically suppressed on secure and non-prose fields.
+        [input(i)] smart_quotes(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_quotes(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Enable or disable Smart Dashes (`--` -> `–`, `---` -> `—`) on this [`text_input`].
+        /// Automatically suppressed on secure and non-prose fields.
+        [input(i)] smart_dashes(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_dashes(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Enable or disable system Text Replacement (e.g. macOS System Settings shortcuts such
+        /// as `omw` -> `On my way!`) on this [`text_input`]. Automatically suppressed on secure
+        /// and non-prose fields.
+        [input(i)] text_replacement(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_text_replacement(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Supply custom per-field text replacements (`replace` -> `with`) applied alongside
+        /// system text replacements when [`El::text_replacement`] is enabled.
+        [input(i)] text_replacements(
+            replacements: impl IntoIterator<Item = crate::edit::TextReplacement>,
+        ) => {
+            let list: std::sync::Arc<[crate::edit::TextReplacement]> = replacements.into_iter().collect();
+            i.text_replacements = (!list.is_empty()).then_some(list);
+        };
     }
 
     /// On the root or around text fields: the app's spell checking setting, `on`, which the
@@ -351,6 +399,8 @@ impl El {
             .and_then(|c| c.input.as_deref_mut())
         {
             input.edit.set_secure(true);
+            input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
+            input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
             input.concealed_override = None;
             input.replacements_override = None;
             let single = input.single_line;

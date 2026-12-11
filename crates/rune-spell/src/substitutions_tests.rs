@@ -1,0 +1,69 @@
+use super::*;
+
+#[test]
+fn merge_replacement_pairs_respects_disabled_dedup_and_precedence() {
+    let defaults = vec![
+        ("omw".into(), "On my way!".into(), true),
+        ("brb".into(), "Be right back".into(), false),
+        ("".into(), "ignored".into(), true),
+        ("same".into(), "same".into(), true),
+        ("omw".into(), "Duplicate".into(), true),
+    ];
+    let checker = vec![
+        ("omw".into(), "Older value".into()),
+        ("brb".into(), "Stale enabled".into()),
+        ("ty".into(), "Thank you!".into()),
+        ("noop".into(), "noop".into()),
+    ];
+    assert_eq!(
+        merge_replacement_pairs(defaults, checker),
+        vec![
+            ("omw".into(), "On my way!".into()),
+            ("ty".into(), "Thank you!".into()),
+        ]
+    );
+}
+
+#[test]
+fn test_override_guards_restore_previous_state_on_drop() {
+    let before_prefs = system_substitution_prefs();
+    {
+        let _g = with_test_substitution_prefs(SystemSubstitutionPrefs {
+            smart_quotes: true,
+            smart_dashes: true,
+            text_replacement: true,
+        });
+        assert_eq!(
+            system_substitution_prefs(),
+            SystemSubstitutionPrefs {
+                smart_quotes: true,
+                smart_dashes: true,
+                text_replacement: true,
+            }
+        );
+    }
+    assert_eq!(system_substitution_prefs(), before_prefs);
+
+    {
+        let _g = with_test_replacements(vec![("omw".into(), "On my way!".into())]);
+        assert_eq!(user_replacements(), vec![("omw".into(), "On my way!".into())]);
+    }
+
+    {
+        let _g = with_test_quotes([
+            "\u{00AB}".into(),
+            "\u{00BB}".into(),
+            "\u{2039}".into(),
+            "\u{203A}".into(),
+        ]);
+        assert_eq!(
+            user_quotes("fr"),
+            Some([
+                "\u{00AB}".into(),
+                "\u{00BB}".into(),
+                "\u{2039}".into(),
+                "\u{203A}".into(),
+            ])
+        );
+    }
+}

@@ -182,6 +182,7 @@ impl CodeEditor {
             .line_home_end(self.line_home_end)
             .reveal_caret_on_focus(self.reveal_caret_on_focus)
             .spellcheck(self.spellcheck)
+            .text_substitutions(rune::TextSubstitutions::NONE)
             .trailing_space_on_double_click(self.trailing_space_on_double_click)
             .invalid(self.invalid)
             .read_only(self.read_only);

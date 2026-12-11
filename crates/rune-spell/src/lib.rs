@@ -25,8 +25,18 @@ mod linux;
 #[doc(hidden)]
 pub mod pause;
 mod revision;
+mod substitutions;
 #[doc(hidden)]
 pub use revision::{TestOverrideGuard, revision, thread_learn_count, with_test_misspelled};
+pub use substitutions::{
+    SystemSubstitutionPrefs, refresh_user_replacements, system_substitution_prefs, user_quotes,
+    user_replacements,
+};
+#[doc(hidden)]
+pub use substitutions::{
+    TestQuotesGuard, TestReplacementsGuard, TestSubstitutionPrefsGuard, with_test_quotes,
+    with_test_replacements, with_test_substitution_prefs,
+};
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;

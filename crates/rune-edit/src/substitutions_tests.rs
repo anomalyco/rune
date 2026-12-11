@@ -1,0 +1,212 @@
+use super::*;
+
+fn key_text(s: &str) -> KeyEvent {
+    KeyEvent {
+        key: Key::Text(s.into()),
+        mods: Mods::default(),
+    }
+}
+
+fn type_str(edit: &mut TextEdit, s: &str) {
+    for ch in s.chars() {
+        let mut buf = [0u8; 4];
+        let slice = ch.encode_utf8(&mut buf);
+        edit.key(&key_text(slice), None);
+    }
+}
+
+fn cmd_z() -> KeyEvent {
+    KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods { cmd: true, ..Mods::default() },
+    }
+}
+
+fn cmd_shift_z() -> KeyEvent {
+    KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods { cmd: true, shift: true, ..Mods::default() },
+    }
+}
+
+#[test]
+fn substitutions_are_off_by_default() {
+    let mut edit = TextEdit::default();
+    assert_eq!(edit.substitutions(), TextSubstitutions::NONE);
+    type_str(&mut edit, "\"hello\" don't -- --- omw ");
+    assert_eq!(edit.text, "\"hello\" don't -- --- omw ");
+}
+
+#[test]
+fn smart_quotes_handles_opening_closing_contractions_and_nesting() {
+    let mut edit = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_smart_quotes(true));
+    type_str(&mut edit, "He said, \"I don't think 'yes' works\" (\"ok\").");
+    assert_eq!(
+        edit.text,
+        "He said, \u{201C}I don\u{2019}t think \u{2018}yes\u{2019} works\u{201D} (\u{201C}ok\u{201D})."
+    );
+
+    let mut nested = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_smart_quotes(true));
+    type_str(&mut nested, "\"'nested'\"");
+    assert_eq!(nested.text, "\u{201C}\u{2018}nested\u{2019}\u{201D}");
+
+    // Custom locale quote pair (e.g. German „…“ / ‚…‘).
+    let mut de = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_smart_quotes(true));
+    de.set_quote_style(Some(Arc::new(QuoteStyle::from_quad([
+        "\u{201E}".into(),
+        "\u{201C}".into(),
+        "\u{201A}".into(),
+        "\u{2018}".into(),
+    ]))));
+    type_str(&mut de, "\"Hallo\" 'Welt'");
+    assert_eq!(de.text, "\u{201E}Hallo\u{201C} \u{201A}Welt\u{2018}");
+}
+
+#[test]
+fn smart_quotes_cmd_z_reverts_only_the_substitution() {
+    let mut edit = TextEdit::new("hello ")
+        .with_substitutions(TextSubstitutions::NONE.with_smart_quotes(true));
+    edit.set_caret(edit.text.len());
+    edit.key(&key_text("\""), None);
+    assert_eq!(edit.text, "hello \u{201C}");
+
+    // Single Undo reverts only `“` -> `"`, keeping the typed straight quote.
+    edit.key_in_on(&cmd_z(), None, KeyPlatform::Mac);
+    assert_eq!(edit.text, "hello \"");
+    assert_eq!(edit.focus, "hello \"".len());
+
+    // Redo restores the curly quote.
+    edit.key_in_on(&cmd_shift_z(), None, KeyPlatform::Mac);
+    assert_eq!(edit.text, "hello \u{201C}");
+
+    // Contraction apostrophe undo keeps straight `'`.
+    let mut c = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_smart_quotes(true));
+    type_str(&mut c, "don'");
+    assert_eq!(c.text, "don\u{2019}");
+    c.key_in_on(&cmd_z(), None, KeyPlatform::Mac);
+    assert_eq!(c.text, "don'");
+}
+
+#[test]
+fn smart_dashes_converts_en_and_em_dash_with_single_step_undo() {
+    let mut edit = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_smart_dashes(true));
+    type_str(&mut edit, "a-");
+    assert_eq!(edit.text, "a-");
+
+    // `--` -> en-dash `–`
+    edit.key(&key_text("-"), None);
+    assert_eq!(edit.text, "a\u{2013}");
+
+    // Single Cmd+Z reverts `–` back to `--` without deleting the second `-`.
+    edit.key_in_on(&cmd_z(), None, KeyPlatform::Mac);
+    assert_eq!(edit.text, "a--");
+    assert_eq!(edit.focus, 3);
+
+    // Typing a third `-` after `--` produces em-dash `—`.
+    edit.key(&key_text("-"), None);
+    assert_eq!(edit.text, "a\u{2014}");
+    edit.key_in_on(&cmd_z(), None, KeyPlatform::Mac);
+    assert_eq!(edit.text, "a---");
+
+    // Typing three `-` directly: `--` -> `–`, then `-` -> `—`.
+    let mut direct = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_smart_dashes(true));
+    type_str(&mut direct, "wait---");
+    assert_eq!(direct.text, "wait\u{2014}");
+
+    // A fourth `-` after an em-dash stays a plain `-`.
+    direct.key(&key_text("-"), None);
+    assert_eq!(direct.text, "wait\u{2014}-");
+}
+
+#[test]
+fn text_replacement_triggers_on_word_boundaries_and_reverts_cleanly() {
+    let mut edit = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_text_replacement(true))
+        .with_text_replacements([
+            TextReplacement::new("omw", "On my way!"),
+            TextReplacement::new("(c)", "\u{00A9}"),
+        ]);
+
+    // Trigger on space; caret stays after the space.
+    type_str(&mut edit, "omw ");
+    assert_eq!(edit.text, "On my way! ");
+    assert_eq!(edit.focus, edit.text.len());
+
+    // Single Cmd+Z reverts the expansion while preserving `omw `.
+    edit.key_in_on(&cmd_z(), None, KeyPlatform::Mac);
+    assert_eq!(edit.text, "omw ");
+    assert_eq!(edit.focus, 4);
+
+    // Must not falsely expand inside a longer word (`fromw `).
+    let mut partial = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_text_replacement(true))
+        .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    type_str(&mut partial, "fromw ");
+    assert_eq!(partial.text, "fromw ");
+
+    // Trigger on punctuation (`.`) and punctuation shortcut `(c) `.
+    let mut punct = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_text_replacement(true))
+        .with_text_replacements([
+            TextReplacement::new("omw", "On my way!"),
+            TextReplacement::new("(c)", "\u{00A9}"),
+        ]);
+    type_str(&mut punct, "(c) omw.");
+    assert_eq!(punct.text, "\u{00A9} On my way!.");
+    punct.key_in_on(&cmd_z(), None, KeyPlatform::Mac);
+    assert_eq!(punct.text, "\u{00A9} omw.");
+
+    // Trigger on Enter inserting a newline in a multi-line field.
+    let mut multi = TextEdit::default()
+        .with_return_inserts_newline(true)
+        .with_substitutions(TextSubstitutions::NONE.with_text_replacement(true))
+        .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    type_str(&mut multi, "omw");
+    multi.key(&KeyEvent { key: Key::Enter, mods: Mods::default() }, None);
+    assert_eq!(multi.text, "On my way!\n");
+    assert_eq!(multi.focus, multi.text.len());
+    multi.key_in_on(&cmd_z(), None, KeyPlatform::Mac);
+    assert_eq!(multi.text, "omw\n");
+    assert_eq!(multi.focus, 4);
+}
+
+#[test]
+fn substitutions_suppressed_on_secure_code_and_paste() {
+    // Secure field never substitutes.
+    let mut sec = TextEdit::default()
+        .secure()
+        .with_substitutions(TextSubstitutions::PROSE)
+        .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    type_str(&mut sec, "\"omw\" -- ");
+    assert_eq!(sec.text, "\"omw\" -- ");
+
+    // Rich code block never substitutes.
+    let mut code_blk = TextEdit::new("")
+        .rich()
+        .with_substitutions(TextSubstitutions::PROSE)
+        .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    code_blk.set_block(Block::Code);
+    type_str(&mut code_blk, "\"omw\" -- ");
+    assert_eq!(code_blk.text, "\"omw\" -- ");
+
+    // Paste never substitutes.
+    let mut pasted = TextEdit::default()
+        .with_substitutions(TextSubstitutions::PROSE)
+        .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    pasted.paste("\"omw\" -- ");
+    assert_eq!(pasted.text, "\"omw\" -- ");
+
+    // Input budget is respected: skip expansion instead of truncating it.
+    let mut budgeted = TextEdit::default()
+        .with_substitutions(TextSubstitutions::NONE.with_text_replacement(true))
+        .with_text_replacements([TextReplacement::new("omw", "On my way!")]);
+    budgeted.set_input_budget(Some(InputBudget::chars(5)));
+    type_str(&mut budgeted, "omw ");
+    assert_eq!(budgeted.text, "omw ");
+}

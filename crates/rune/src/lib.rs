@@ -104,8 +104,8 @@ pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutco
 pub use edit::{
     Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, Ime, InputBudget,
     Key, KeyEvent, KeyModifierState, KeySide, LengthUnit, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark,
-    MarkRange, MediaKey, Modifier, Mods, ParagraphInfo, RichStyle, SecretInput, SecretString,
-    SecretVisibility, TextEdit,
+    MarkRange, MediaKey, Modifier, Mods, ParagraphInfo, QuoteStyle, RichStyle, SecretInput,
+    SecretString, SecretVisibility, TextEdit, TextReplacement, TextSubstitutions,
 };
 #[doc(hidden)]
 pub use el::PathBind;
@@ -212,7 +212,7 @@ pub use memo::{
 pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
 };
-pub use native_menu::{AboutPanel, MenuError, MenuItem};
+pub use native_menu::{AboutPanel, MenuError, MenuItem, StandardEditAction};
 pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};

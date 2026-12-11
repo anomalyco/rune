@@ -19,6 +19,7 @@ use crate::{App, AppHandle, Shortcut, Tx, app::Shared};
 mod about_panel;
 #[cfg(any(test, target_os = "macos"))]
 mod bar_wait;
+mod edit_actions;
 mod guard;
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) mod ios;
@@ -42,6 +43,7 @@ mod repeat_macos;
 pub(crate) mod win32;
 
 pub use about_panel::AboutPanel;
+pub use edit_actions::StandardEditAction;
 
 const NATIVE_SUPPORTED: bool =
     cfg!(any(target_os = "macos", target_os = "windows", target_os = "ios"));

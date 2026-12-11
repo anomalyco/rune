@@ -214,6 +214,19 @@ macro_rules! common_field_setters {
             [vis] revealed(revealed: bool);
             /// Mark misspelled words and offer their suggestions in the field's menu (`El::spellcheck`).
             [vis] spellcheck(on: bool);
+            /// Configure automatic text substitutions (Smart Quotes, Smart Dashes, and system
+            /// Text Replacement) for this field ([`El::text_substitutions`](rune::El::text_substitutions)).
+            /// Off by default; automatically suppressed on secure, URL, email, and numeric fields.
+            [vis] text_substitutions(subs: rune::TextSubstitutions);
+            /// Enable or disable Smart Quotes (`“`/`”`, `‘`/`’`) on this field
+            /// ([`El::smart_quotes`](rune::El::smart_quotes)).
+            [vis] smart_quotes(on: bool);
+            /// Enable or disable Smart Dashes (`--` -> `–`, `---` -> `—`) on this field
+            /// ([`El::smart_dashes`](rune::El::smart_dashes)).
+            [vis] smart_dashes(on: bool);
+            /// Enable or disable system Text Replacement on this field
+            /// ([`El::text_replacement`](rune::El::text_replacement)).
+            [vis] text_replacement(on: bool);
             [edit_unit] animate_edit_layout => animate_edit_layout;
             [edit S] on_change(f: impl Fn(&mut S, &mut Tx) + 'static) => change;
             [edit S] on_key(f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static) => key;

@@ -38,6 +38,7 @@ mod replace;
 mod rules;
 mod secret;
 mod secure;
+mod substitutions;
 mod typing;
 
 pub use budget::{BudgetScope, InputBudget, LengthUnit};
@@ -69,6 +70,7 @@ pub use replace::{next_char, prev_backspace, prev_char};
 pub use secret::{SecretInput, SecretString, SecretVisibility};
 #[doc(hidden)]
 pub use secure::{MULTILINE_SECURE_MASK, Masking};
+pub use substitutions::{QuoteStyle, TextReplacement, TextSubstitutions};
 
 use blocks::{BlockStore, SharedSlice, SparseBlocks};
 use budget::EditOrigin;
@@ -141,6 +143,12 @@ pub struct TextEdit {
     plain_map: PlainMapCache,
     /// Strict left-to-right byte-order drawing, bypassing UAX #9 bidi reordering.
     byte_order: bool,
+    /// Automatic text substitutions (`smart_quotes`, `smart_dashes`, `text_replacement`).
+    substitutions: TextSubstitutions,
+    /// User-defined text replacements consulted when `substitutions.text_replacement` is on.
+    text_replacements: Option<Arc<[TextReplacement]>>,
+    /// Optional locale/user typographic quote pair used by Smart Quotes.
+    quote_style: Option<Arc<QuoteStyle>>,
 }
 
 impl std::fmt::Debug for TextEdit {

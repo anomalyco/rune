@@ -42,6 +42,9 @@ impl TextEdit {
             replacements: Vec::new(),
             plain_map: PlainMapCache::default(),
             byte_order: false,
+            substitutions: TextSubstitutions::NONE,
+            text_replacements: None,
+            quote_style: None,
         }
     }
 

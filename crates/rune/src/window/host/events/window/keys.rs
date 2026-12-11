@@ -73,6 +73,9 @@ impl Host {
         if let Some(w) = &self.win { crate::file_dialog::window_focus(&w.window, focused && self.life.shown()); }
         #[cfg(target_os = "macos")]
         {
+            if focused {
+                crate::spell::refresh_user_replacements();
+            }
             self.pacing_config.focused = focused;
             if let Some(w) = &mut self.win
                 && let Some(pacing) = &mut w.native.pacing

@@ -27,6 +27,12 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::NoMatches), "No matches");
     assert_eq!(label(Label::MatchCount(3, 12)), "3 of 12");
     assert_eq!(label(Label::Key("Ctrl")), "Ctrl");
+    assert_eq!(label(Label::SpellingAndGrammar), "Spelling and Grammar");
+    assert_eq!(label(Label::CheckSpellingWhileTyping), "Check Spelling While Typing");
+    assert_eq!(label(Label::Substitutions), "Substitutions");
+    assert_eq!(label(Label::SmartQuotes), "Smart Quotes");
+    assert_eq!(label(Label::SmartDashes), "Smart Dashes");
+    assert_eq!(label(Label::TextReplacement), "Text Replacement");
 
     set_labels(|l| match l {
         Label::Clear => Some("Leeren".into()),

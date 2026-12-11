@@ -67,9 +67,21 @@ pub enum Label<'a> {
     Close,
     /// The Window menu's Bring All to Front item (macOS).
     BringAllToFront,
-    /// The Edit menu's system items (macOS).
+    /// The Edit menu's system and text-substitution items (macOS).
     StartDictation,
     EmojiAndSymbols,
+    /// The Edit menu's Spelling and Grammar submenu title (English: `"Spelling and Grammar"`).
+    SpellingAndGrammar,
+    /// The Spelling and Grammar toggle item (English: `"Check Spelling While Typing"`).
+    CheckSpellingWhileTyping,
+    /// The Edit menu's Substitutions submenu title (English: `"Substitutions"`).
+    Substitutions,
+    /// The Substitutions Smart Quotes toggle item (English: `"Smart Quotes"`).
+    SmartQuotes,
+    /// The Substitutions Smart Dashes toggle item (English: `"Smart Dashes"`).
+    SmartDashes,
+    /// The Substitutions Text Replacement toggle item (English: `"Text Replacement"`).
+    TextReplacement,
     /// The app menu's items; some carry the app's name.
     About(&'a str),
     Services,
@@ -262,6 +274,12 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::BringAllToFront => "Bring All to Front".into(),
         Label::StartDictation => "Start Dictation…".into(),
         Label::EmojiAndSymbols => "Emoji & Symbols".into(),
+        Label::SpellingAndGrammar => "Spelling and Grammar".into(),
+        Label::CheckSpellingWhileTyping => "Check Spelling While Typing".into(),
+        Label::Substitutions => "Substitutions".into(),
+        Label::SmartQuotes => "Smart Quotes".into(),
+        Label::SmartDashes => "Smart Dashes".into(),
+        Label::TextReplacement => "Text Replacement".into(),
         Label::About(app) => ["About ", app].concat(),
         Label::Services => "Services".into(),
         Label::Hide(app) => ["Hide ", app].concat(),
