@@ -503,3 +503,85 @@ fn erased_handlers_wire_on_fully_visible_rows_and_on_visible_rows_detail() {
     assert_eq!(rt.state.fully, 1..3);
     assert_eq!(rt.state.detail, VisibleRows { overlapping: 0..4, fully_visible: 1..3 });
 }
+
+#[test]
+fn top_overscroll_excludes_bottom_clipped_row_from_fully_visible() {
+    struct S {
+        legacy: Range<usize>,
+        fully: Range<usize>,
+        detail: VisibleRows,
+    }
+
+    // Two 50 pt rows ([0, 50] and [50, 100]) inside a 100 pt viewport.
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("scroll")
+            .size(300.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        2,
+                        50.0,
+                        |_: &S, i| Cow::Owned(format!("r{i}")),
+                        |_: &S, _| el().w_full().h(50.0),
+                    )
+                    .virtual_rows_version(0u32)
+                    .on_visible_rows(|s: &mut S, r| {
+                        s.legacy = r;
+                        false
+                    })
+                    .on_fully_visible_rows(|s: &mut S, r| {
+                        s.fully = r;
+                        false
+                    })
+                    .on_visible_rows_detail(|s: &mut S, d| {
+                        s.detail = d;
+                        false
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S { legacy: 0..0, fully: 0..0, detail: VisibleRows::default() },
+        view,
+        (300.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_wheel_glide(false);
+    settle(&mut rt);
+
+    // At scroll = 0.0, viewport [0, 100] wholly contains both 50 pt rows.
+    assert_eq!(rt.state.legacy, 0..2);
+    assert_eq!(rt.state.fully, 0..2);
+    assert_eq!(rt.state.detail, VisibleRows { overlapping: 0..2, fully_visible: 0..2 });
+
+    // Top rubber-band overscroll of -20 pt shifts the viewport to content [-20, 80]:
+    // row 0 ([0, 50]) stays wholly visible while row 1 ([50, 100]) is clipped at 80.
+    let scroll_id = rt.node("scroll").expect("scroll node").id;
+    let rows_path = rt.node("rows").expect("rows node").path.as_str().to_owned();
+    assert_eq!(
+        rt.core().commit.virtuals[rows_path.as_str()]
+            .visible_rows_with_inset(-20.0, false, 0.0, 0.0),
+        VisibleRows { overlapping: 0..2, fully_visible: 0..1 },
+        "visible_rows_with_inset must preserve negative overscroll when checking containment"
+    );
+
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = -20.0;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.legacy, 0..2, "legacy on_visible_rows stays backwards-compatible");
+    assert_eq!(rt.state.fully, 0..1, "only row 0 is wholly inside [-20, 80]");
+    assert_eq!(
+        rt.state.detail,
+        VisibleRows { overlapping: 0..2, fully_visible: 0..1 },
+        "detail reports row 1 as overlapping but clipped out of fully_visible"
+    );
+
+    // Once the viewport returns to 0.0 on the following frame, both rows are fully visible again.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.fully, 0..2);
+    assert_eq!(rt.state.detail, VisibleRows { overlapping: 0..2, fully_visible: 0..2 });
+}

@@ -42,7 +42,9 @@ impl VirtualList {
             return crate::el::VisibleRows::default();
         }
         let top = f64::from(self.top);
-        let scroll = if scroll_offset.is_finite() { scroll_offset.max(0.0) } else { 0.0 };
+        // Preserve negative top rubber-band overscroll offsets so `[vis_start, vis_end]` tracks
+        // the true visible content window instead of over-reporting clipped trailing rows.
+        let scroll = if scroll_offset.is_finite() { scroll_offset } else { 0.0 };
         let raw_list_start = if self.nested {
             if pinned {
                 self.extent() + f64::from(self.tail) - vp
