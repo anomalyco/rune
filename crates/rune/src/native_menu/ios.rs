@@ -629,7 +629,7 @@ impl MenuStore {
 /// Synchronizes `guard_id`'s validated menu snapshot into a mutex-protected [`MenuStore`],
 /// building the [`MenuPlan`] (and invoking `label_menu`) BEFORE locking `store` for commit so
 /// reentrant UIKit validation or menu queries can never deadlock.
-pub(crate) fn sync_store(
+fn sync_store(
     store: &Mutex<MenuStore>,
     guard_id: u64,
     descriptions: &[Description],
