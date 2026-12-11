@@ -1,0 +1,202 @@
+//! Budgeted GPU head texture control (`ManagedHeadTexture` -> `MTLPurgeableState` + release) and
+//! fixed-size block-compressed tail shelf page upload for [`Renderer`].
+
+use std::sync::{Arc, Mutex, Weak};
+
+use rune_image::pixels::ImageAtlas;
+use rune_image::{BlockFormat, GpuHeadControl, GpuResidentSlot};
+
+use crate::Renderer;
+use crate::upload::compressed::block_wgpu_format;
+
+/// Concrete [`GpuHeadControl`] owning a budgeted standalone head `wgpu::Texture` so the
+/// process-wide residency coordinator can transition it between `NonVolatile`, `Volatile` (Metal
+/// `MTLPurgeableState.volatile`), and `Empty`/released across windows and devices.
+pub(crate) struct ManagedHeadTexture {
+    texture: Mutex<Option<wgpu::Texture>>,
+    slot: Option<Weak<GpuResidentSlot>>,
+    device_key: u64,
+    supports_purgeable: bool,
+}
+
+impl ManagedHeadTexture {
+    pub(crate) fn new(
+        texture: wgpu::Texture,
+        slot: Option<Weak<GpuResidentSlot>>,
+        device_key: u64,
+        supports_purgeable: bool,
+    ) -> Arc<dyn GpuHeadControl> {
+        Arc::new(Self {
+            texture: Mutex::new(Some(texture)),
+            slot,
+            device_key,
+            supports_purgeable,
+        })
+    }
+}
+
+impl GpuHeadControl for ManagedHeadTexture {
+    fn set_volatile(&self) -> bool {
+        if !self.supports_purgeable {
+            return false;
+        }
+        let guard = self.texture.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tex) = guard.as_ref() else {
+            return false;
+        };
+        rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::Volatile).is_some()
+    }
+
+    fn make_non_volatile(&self) -> bool {
+        let mut evicted_tex = None;
+        let intact = {
+            let mut guard = self.texture.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tex) = guard.as_ref() else {
+                return false;
+            };
+            if !self.supports_purgeable {
+                return true;
+            }
+            match rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::NonVolatile) {
+                Some(rune_gpu::PurgeableState::Empty) => {
+                    evicted_tex = guard.take();
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if let Some(tex) = evicted_tex {
+            tex.destroy();
+            drop(tex);
+            if let Some(slot) = self.slot.as_ref().and_then(Weak::upgrade) {
+                slot.evict_device(self.device_key);
+            }
+        }
+        intact
+    }
+
+    fn purge_empty_for_test(&self) -> bool {
+        if !self.supports_purgeable {
+            return false;
+        }
+        let guard = self.texture.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tex) = guard.as_ref() else {
+            return false;
+        };
+        rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::Empty).is_some()
+    }
+
+    fn release(&self) {
+        let tex = self.texture.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tex) = tex {
+            if self.supports_purgeable {
+                let _prev = rune_gpu::set_texture_purgeable(&tex, rune_gpu::PurgeableState::Empty);
+            }
+            tex.destroy();
+            drop(tex);
+        }
+        if let Some(slot) = self.slot.as_ref().and_then(Weak::upgrade) {
+            slot.evict_device(self.device_key);
+        }
+    }
+}
+
+impl Renderer {
+    /// Uploads pending `<= 64 px` block-compressed tails into a fixed-size shared compressed
+    /// texture (or a shared RGBA8 fallback texture when the GPU lacks ASTC/BC7).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_block_tail_page(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &mut ImageAtlas,
+        index: usize,
+        format: BlockFormat,
+        srgb: bool,
+        dropped_or_replaced: &mut bool,
+    ) {
+        if self.uploads.block_images.keys[index].take().is_some() {
+            let prev = self.images[index].take();
+            *dropped_or_replaced |= prev.is_some();
+            self.uploads.block_images.mip_levels[index] = 0;
+        }
+        let (width, height) = {
+            let page = &images.pages[index];
+            (page.width, page.height)
+        };
+        let (bw, bh) = format.block_dimensions();
+        let native_ok = self.supports_block_format_pub(device, format)
+            && width.is_multiple_of(bw)
+            && height.is_multiple_of(bh)
+            && width.max(height) <= self.max_texture_dim;
+        let target_format = if native_ok {
+            block_wgpu_format(format, srgb)
+        } else if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
+            t.width() != width
+                || t.height() != height
+                || t.format() != target_format
+                || t.mip_level_count() != 1
+        });
+        if recreated {
+            let prev = self.images[index].take();
+            *dropped_or_replaced |= prev.is_some();
+            let texture = if native_ok {
+                Self::block_image_texture(device, target_format, width, height, 1)
+            } else if srgb {
+                Self::image_texture(device, width, height)
+            } else {
+                Self::standalone_image_texture(device, wgpu::TextureFormat::Rgba8Unorm, width, height, 1)
+            };
+            let bind = Self::image_bind_group_mip(
+                device,
+                &self.bind_layout,
+                &self.globals,
+                self.uber.outlines(),
+                &self.atlas,
+                &texture,
+                &self.image_sampler,
+                None,
+                0,
+            );
+            self.images[index] = Some((texture, bind));
+            self.uploads.block_images.mip_levels[index] = 0;
+            self.layers.bump_image_version(index);
+        }
+        let texture = &self.images[index].as_ref().unwrap().0;
+        let uploaded = images.drain_block_tail_uploads(index, recreated, native_ok, |x, y, w, h, bytes| {
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::upload::worker::note_texture_write();
+            let (bytes_per_row, rows_per_image) = if native_ok {
+                ((w / bw) * 16, h / bh)
+            } else {
+                (w * 4, h)
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(rows_per_image),
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        });
+        if recreated || uploaded {
+            self.layers.sync_uploaded_image_slots(index, images);
+            self.layers.invalidate_caches_for_image_page(index);
+            self.layers.bump_image_page_content(index);
+        }
+    }
+}

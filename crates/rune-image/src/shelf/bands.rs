@@ -165,7 +165,19 @@ impl Shelves {
     }
 
     pub(crate) fn alloc_shelf(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if w == 0 || h == 0 || w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE {
+        self.alloc_shelf_bounded(w, h, IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE)
+    }
+
+    /// Allocates `(w, h)` within a fixed `page_w × page_h` shelf surface (used for both standard
+    /// `IMAGE_ATLAS_SIZE` shelf pages and fixed-size budgeted tail pages).
+    pub(crate) fn alloc_shelf_bounded(
+        &mut self,
+        w: u32,
+        h: u32,
+        page_w: u32,
+        page_h: u32,
+    ) -> Option<(u32, u32)> {
+        if w == 0 || h == 0 || w > page_w || h > page_h {
             return None;
         }
         // 1. Best-height active band within a tight height envelope so small icons don't fragment tall shelves.
@@ -179,27 +191,31 @@ impl Shelves {
             .min_by_key(|(_, b)| b.h)
             .map(|(i, _)| i)
         {
-            return Some(self.split_empty_band(bi, w, h));
+            return Some(self.split_empty_band_bounded(bi, w, h, page_w));
         }
-        // 3. Append a new band below `used_rows` if it fits inside `IMAGE_ATLAS_SIZE`.
-        if self.used_rows.saturating_add(h) <= IMAGE_ATLAS_SIZE {
+        // 3. Append a new band below `used_rows` if it fits inside `page_h`.
+        if self.used_rows.saturating_add(h) <= page_h {
             let y = self.used_rows;
             let mut free = Vec::new();
-            if w < IMAGE_ATLAS_SIZE {
-                free.push((w, IMAGE_ATLAS_SIZE));
+            if w < page_w {
+                free.push((w, page_w));
             }
             self.bands.push(Band { y, h, free, live: 1 });
             self.used_rows = y + h;
             return Some((0, y));
         }
         // 4. Fallback: any active band tall enough when the page has no vertical room left.
-        if let Some((bi, fi)) = self.find_active_band(w, h, IMAGE_ATLAS_SIZE) {
+        if let Some((bi, fi)) = self.find_active_band(w, h, page_h) {
             return Some(self.take_from_band(bi, fi, w));
         }
         None
     }
 
     pub(super) fn free(&mut self, is_shelf: bool, x: u32, y: u32, w: u32) {
+        self.free_bounded(is_shelf, x, y, w, IMAGE_ATLAS_SIZE);
+    }
+
+    pub(super) fn free_bounded(&mut self, is_shelf: bool, x: u32, y: u32, w: u32, page_w: u32) {
         if !is_shelf {
             self.used_rows = 0;
             return;
@@ -209,7 +225,7 @@ impl Shelves {
         band.live = band.live.saturating_sub(1);
         if band.live == 0 {
             band.free.clear();
-            band.free.push((0, IMAGE_ATLAS_SIZE));
+            band.free.push((0, page_w));
             if idx + 1 < self.bands.len() && self.bands[idx + 1].live == 0 {
                 self.bands[idx].h += self.bands[idx + 1].h;
                 self.bands.remove(idx + 1);
@@ -240,19 +256,23 @@ impl Shelves {
     }
 
     fn split_empty_band(&mut self, bi: usize, w: u32, h: u32) -> (u32, u32) {
+        self.split_empty_band_bounded(bi, w, h, IMAGE_ATLAS_SIZE)
+    }
+
+    fn split_empty_band_bounded(&mut self, bi: usize, w: u32, h: u32, page_w: u32) -> (u32, u32) {
         let y = self.bands[bi].y;
         let rem = self.bands[bi].h - h;
         self.bands[bi].h = h;
         self.bands[bi].live = 1;
         self.bands[bi].free.clear();
-        if w < IMAGE_ATLAS_SIZE {
-            self.bands[bi].free.push((w, IMAGE_ATLAS_SIZE));
+        if w < page_w {
+            self.bands[bi].free.push((w, page_w));
         }
         if rem > 0 {
             self.bands.insert(bi + 1, Band {
                 y: y + h,
                 h: rem,
-                free: vec![(0, IMAGE_ATLAS_SIZE)],
+                free: vec![(0, page_w)],
                 live: 0,
             });
         }

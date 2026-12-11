@@ -104,6 +104,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn supports_block_format_pub(&self, device: &wgpu::Device, format: BlockFormat) -> bool {
+        self.supports_block_format(device, format)
+    }
+
+    #[inline]
     fn supports_block_format(&self, device: &wgpu::Device, format: BlockFormat) -> bool {
         let feats = self.effective_compression_features(device);
         match format {
@@ -233,7 +238,11 @@ impl Renderer {
                 images.request_standalone_reload(index);
                 return;
             };
-            let total_mips = upload.mip_count();
+            let total_mips = if rune_image::gpu_budget_active() {
+                upload.mip_count().min(meta.mip_count as usize)
+            } else {
+                upload.mip_count()
+            };
             let mut base_mip = 0usize;
             let mut base_dims = (0u32, 0u32);
             while base_mip < total_mips {
@@ -280,6 +289,23 @@ impl Renderer {
                         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                     );
                 }
+            }
+            if rune_image::gpu_budget_active() {
+                let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+                let logical_bytes = crate::residency::texture_logical_bytes(&texture);
+                let control = crate::upload::head_control::ManagedHeadTexture::new(
+                    texture.clone(),
+                    None,
+                    self.device_key.as_u64(),
+                    supports_purgeable,
+                );
+                images.attach_budget_head_control(
+                    meta.source_id,
+                    meta.generation,
+                    logical_bytes,
+                    control,
+                    supports_purgeable,
+                );
             }
             self.uploads.block_images.standalone_textures.insert(
                 meta.source_id,
@@ -471,6 +497,23 @@ impl Renderer {
                         );
                     }
                 }
+                if rune_image::gpu_budget_active() {
+                    let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+                    let logical_bytes = crate::residency::texture_logical_bytes(&texture);
+                    let control = crate::upload::head_control::ManagedHeadTexture::new(
+                        texture.clone(),
+                        None,
+                        self.device_key.as_u64(),
+                        supports_purgeable,
+                    );
+                    images.attach_budget_head_control(
+                        meta.source_id,
+                        meta.generation,
+                        logical_bytes,
+                        control,
+                        supports_purgeable,
+                    );
+                }
                 self.uploads.block_images.textures.insert(
                     meta.source_id,
                     BlockGpuTexture {
@@ -564,6 +607,23 @@ impl Renderer {
                     depth_or_array_layers: 1,
                 },
             );
+            if rune_image::gpu_budget_active() {
+                let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+                let logical_bytes = crate::residency::texture_logical_bytes(&texture);
+                let control = crate::upload::head_control::ManagedHeadTexture::new(
+                    texture.clone(),
+                    None,
+                    self.device_key.as_u64(),
+                    supports_purgeable,
+                );
+                images.attach_budget_head_control(
+                    meta.source_id,
+                    meta.generation,
+                    logical_bytes,
+                    control,
+                    supports_purgeable,
+                );
+            }
             let bind = Self::image_bind_group_mip(
                 device,
                 &self.bind_layout,

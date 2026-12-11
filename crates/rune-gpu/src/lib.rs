@@ -43,6 +43,7 @@ mod pace_state;
 pub mod pick;
 pub mod power;
 pub mod present_policy;
+pub mod purgeable;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod query_check;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
@@ -62,6 +63,7 @@ pub use compact_wide_color::{
 };
 pub use memory::GpuMemoryPolicy;
 pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
+pub use purgeable::{PurgeableState, set_texture_purgeable, supports_purgeable_textures};
 
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one

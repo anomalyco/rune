@@ -434,7 +434,11 @@ impl Renderer {
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
             self.layers.release_blur_pool();
-            self.clear_images();
+            if rune_image::gpu_budget_active() {
+                self.prune_images(images);
+            } else {
+                self.clear_images();
+            }
             #[cfg(not(target_arch = "wasm32"))]
             self.cancel_lcd_build();
             self.uploads.give_back_rect();

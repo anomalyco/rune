@@ -116,6 +116,7 @@ impl Default for ImageAtlas {
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
             gpu_device_key: None,
+            atlas_id: crate::residency::next_atlas_id(),
             layout_gen: 0,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(debug_assertions)]
@@ -130,6 +131,7 @@ impl Default for ImageAtlas {
 
 impl Drop for ImageAtlas {
     fn drop(&mut self) {
+        crate::residency::unregister_atlas(self.atlas_id);
         for (_, track) in self.starts.drain() {
             track.trim();
         }

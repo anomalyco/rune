@@ -86,7 +86,9 @@ impl OverlayCore {
             app.rt_mut().rest();
         } else {
             self.rest_step(app, crate::window::RestEvent::Unseen, crate::time::now());
-            app.rt_mut().drop_images();
+            if !rune_image::gpu_budget_active() {
+                app.rt_mut().drop_images();
+            }
         }
     }
 
@@ -126,9 +128,15 @@ impl OverlayCore {
 
     fn give_back(&mut self, app: &mut dyn OverlayApp, all: bool, now: Instant) {
         if all {
-            app.rt_mut().drop_images();
+            if rune_image::gpu_budget_active() {
+                app.rt_mut().rest_unseen();
+            } else {
+                app.rt_mut().drop_images();
+                app.rt_mut().rest();
+            }
+        } else {
+            app.rt_mut().rest();
         }
-        app.rt_mut().rest();
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
             self.retire.give_back(
                 gpu,

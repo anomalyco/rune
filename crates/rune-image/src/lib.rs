@@ -53,6 +53,9 @@ pub mod pixels;
 pub mod place;
 mod probe;
 mod readback;
+mod residency;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod residency_tests;
 mod scaled;
 #[cfg(test)]
 mod scaled_tests;
@@ -105,6 +108,21 @@ pub use probe::{RasterInfo, probe_raster};
 #[doc(hidden)]
 pub use readback::CopyPixels;
 pub use readback::FrameRgba;
+pub use residency::{BUDGET_HEAD_THRESHOLD, GpuBudget, GpuStats};
+#[doc(hidden)]
+pub use residency::{
+    GpuHeadControl, HeadLookup, HeadRegistration, HeadState, block_head_bytes, device_scope,
+    evict_device as evict_budget_device, first_tail_level, gpu_budget_active, head_mip_count,
+    is_budget_head_level, is_budget_tail_level, rgba_head_bytes,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use residency::{
+    head_state_for_test, purge_all_volatile_for_test, reset_residency_for_test,
+    set_mock_purgeable_for_test,
+};
+#[doc(hidden)]
+pub use shelf::TailPageMeta;
 pub use svg::sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };

@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,10 +44,19 @@ unsafe extern "C" {
 }
 
 static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
+static CURRENT_LEVEL: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_GENERATION: Mutex<u64> = Mutex::new(0);
 
 pub(super) fn low_memory() -> bool {
     LOW_MEMORY.load(Ordering::Acquire)
+}
+
+pub(super) fn current_level() -> super::MemoryPressure {
+    match CURRENT_LEVEL.load(Ordering::Acquire) {
+        2 => super::MemoryPressure::Critical,
+        1 => super::MemoryPressure::Warning,
+        _ => super::MemoryPressure::Normal,
+    }
 }
 
 struct SourceContext {
@@ -74,15 +83,17 @@ extern "C" fn on_memory_pressure(raw: *mut c_void) {
             return;
         };
         let now = crate::time::now();
-        let outcome = {
+        let (outcome, effective_level) = {
             let mut gate = ctx.gate.lock().unwrap_or_else(|e| e.into_inner());
-            gate.observe(level, now)
+            let o = gate.observe(level, now);
+            (o, gate.level())
         };
         let active = ACTIVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
         if *active != ctx.generation {
             return;
         }
         LOW_MEMORY.store(outcome.low_memory, Ordering::Release);
+        CURRENT_LEVEL.store(effective_level as u8, Ordering::Release);
         if outcome.fire_warning {
             (ctx.emit)();
         }
@@ -141,6 +152,7 @@ impl MacMemoryPressureWatch {
             let mut active = ACTIVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
             *active = active.wrapping_add(1);
             LOW_MEMORY.store(false, Ordering::Release);
+            CURRENT_LEVEL.store(0, Ordering::Release);
             *active
         };
         let ctx = Box::into_raw(Box::new(SourceContext {
@@ -168,6 +180,7 @@ impl Drop for MacMemoryPressureWatch {
             let mut active = ACTIVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
             *active = active.wrapping_add(1);
             LOW_MEMORY.store(false, Ordering::Release);
+            CURRENT_LEVEL.store(0, Ordering::Release);
         }
         // SAFETY: `self.source` was resumed in `new`; cancelling triggers `on_cancel` to free
         // `SourceContext` after any in-flight handler completes, and `dispatch_release` drops our

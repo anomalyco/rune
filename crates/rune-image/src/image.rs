@@ -194,6 +194,7 @@ impl Image {
     /// failed decodes.
     pub fn warm(&self) {
         self.0.gpu.mark_warm_requested();
+        crate::residency::touch_warm_source(self.1.id);
         if self.is_resident() {
             return;
         }

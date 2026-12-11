@@ -151,6 +151,27 @@ impl ImageCache {
         Self { entries: Mutex::new(CacheEntries::new()), waker }
     }
 
+    /// Sets or clears the process-wide GPU texture residency budget for all images loaded through
+    /// any [`ImageCache`] across every window and device.
+    ///
+    /// Pass `None` to restore Rune's default draw-only texture lifetime. Pass `Some(budget)` to
+    /// retain off-screen image textures in global least-recently-used order up to
+    /// `budget.resident` bytes and purgeable (`MTLPurgeableState.volatile` on Metal) up to
+    /// `budget.volatile` bytes.
+    pub fn set_gpu_budget(budget: Option<crate::GpuBudget>) {
+        crate::residency::set_gpu_budget(budget);
+    }
+
+    /// Returns the currently configured process-wide GPU texture residency budget, if any.
+    pub fn gpu_budget() -> Option<crate::GpuBudget> {
+        crate::residency::gpu_budget()
+    }
+
+    /// Returns a process-wide GPU image texture residency snapshot across all caches and windows.
+    pub fn gpu_stats() -> crate::GpuStats {
+        crate::residency::gpu_stats()
+    }
+
     /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
     #[inline]
     pub fn rgba(&self, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Image {

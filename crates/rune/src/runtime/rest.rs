@@ -351,18 +351,41 @@ impl RuntimeCore {
     /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call
     /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
     pub(crate) fn rest(&mut self) {
+        self.rest_inner(false);
+    }
+
+    /// Unseen rest (`GiveBackAll`) while a GPU image budget is active: demotes all image heads to
+    /// `Volatile` (keeping shared tails resident) instead of dropping every image handle and atlas
+    /// page, so re-showing the window draws visible images immediately with zero reload.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn rest_unseen(&mut self) {
+        self.rest_inner(true);
+    }
+
+    /// Trims budgeted GPU image residency in response to OS memory pressure (`Warning` demotes
+    /// offscreen heads to volatile; `Critical` frees volatile and offscreen heads immediately).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
+        self.images.on_memory_pressure(critical, unseen);
+    }
+
+    fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(true, !self.commit.memo.is_empty());
         self.commit.rest();
         self.touch_visible_glyph_cache();
         self.text.rest();
-        let moved = self.images.rest_with_moves();
-        if !moved.is_empty() {
-            self.remap_compacted_image_uvs(&moved);
-            self.paint.keep.cycles.bump_paint();
-            self.paint.keep.invalidate();
-            self.paint.fast.invalidate_idle();
+        if unseen_budgeted {
+            self.images.rest_unseen();
+        } else {
+            let moved = self.images.rest_with_moves();
+            if !moved.is_empty() {
+                self.remap_compacted_image_uvs(&moved);
+                self.paint.keep.cycles.bump_paint();
+                self.paint.keep.invalidate();
+                self.paint.fast.invalidate_idle();
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rewind) = self.motion.rewind() {

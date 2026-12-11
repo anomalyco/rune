@@ -14,6 +14,7 @@ use super::*;
 
 pub mod block_hash;
 mod compressed;
+mod head_control;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;

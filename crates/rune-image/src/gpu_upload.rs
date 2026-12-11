@@ -80,6 +80,31 @@ enum PendingReload {
     All,
 }
 
+/// Single `<= 64 px` primary tail mip snapshot captured before `with_gpu_only(true)` releases
+/// CPU pixels during an off-thread `Image::warm()` under a GPU budget, so first draw populates
+/// the shared tail page with zero reload.
+pub(crate) enum TailSnapshot {
+    Rgba {
+        level: usize,
+        w: u32,
+        h: u32,
+        generation: u64,
+        gamut: ColorGamut,
+        bytes: Arc<[u8]>,
+    },
+    Block {
+        level: usize,
+        w: u32,
+        h: u32,
+        generation: u64,
+        format: BlockFormat,
+        srgb: bool,
+        premultiplied: bool,
+        gamut: ColorGamut,
+        bytes: Arc<[u8]>,
+    },
+}
+
 #[derive(Default)]
 struct GpuResidentInner {
     entries: Vec<ResidentEntry>,
@@ -87,6 +112,8 @@ struct GpuResidentInner {
     in_flight: Vec<(u64, u64)>,
     /// Target device awaiting an async `with_gpu_only(true)` reload before GPU upload.
     pending_reload: PendingReload,
+    /// Optional primary `<= 64 px` tail snapshot for warmed `gpu_only` images under a budget.
+    tail_snapshot: Option<TailSnapshot>,
 }
 
 /// Per-image off-UI-thread GPU residency slot, shared by [`State`] and [`crate::Pixels`].
@@ -136,6 +163,21 @@ impl GpuResidentSlot {
             PendingReload::All => Some(None),
             PendingReload::Device(k) => Some(Some(k)),
         }
+    }
+
+    pub(crate) fn store_tail_snapshot(&self, snapshot: TailSnapshot) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tail_snapshot = Some(snapshot);
+    }
+
+    pub(crate) fn take_tail_snapshot(&self, generation: u64) -> Option<TailSnapshot> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = match inner.tail_snapshot.as_ref() {
+            Some(TailSnapshot::Rgba { generation: g, .. }) => *g == generation,
+            Some(TailSnapshot::Block { generation: g, .. }) => *g == generation,
+            None => false,
+        };
+        if matches { inner.tail_snapshot.take() } else { None }
     }
 
     /// Prunes entries whose owning device is lost or dropped, returning dead handles to drop
@@ -444,11 +486,33 @@ impl GpuUploadPayload {
         alive: Weak<AtomicBool>,
         handle: GpuImageHandle,
     ) -> Option<Weak<GpuResidentSlot>> {
+        self.publish_with_budget(device_key, alive, handle, None)
+    }
+
+    /// Like [`Self::publish`], also atomically registering the uploaded head texture with the
+    /// process-wide GPU residency coordinator BEFORE clearing `in_flight` and waking windows so
+    /// observers of `is_resident()` always see up-to-date `ImageCache::gpu_stats()`.
+    pub fn publish_with_budget(
+        &self,
+        device_key: u64,
+        alive: Weak<AtomicBool>,
+        handle: GpuImageHandle,
+        budget_head: Option<(u64, Arc<dyn crate::residency::GpuHeadControl>, bool)>,
+    ) -> Option<Weak<GpuResidentSlot>> {
         let slot = self.slot.upgrade()?;
         if !slot.publish_entry(device_key, self.generation, alive, handle) {
+            if let Some((_, ctrl, _)) = budget_head {
+                ctrl.release();
+            }
             return None;
         }
+        if let Some((bytes, ctrl, supports_purgeable)) = budget_head {
+            self.register_budget_head(device_key, bytes, ctrl, supports_purgeable);
+        }
         if let Some(gpu_only) = &self.gpu_only {
+            if crate::residency::gpu_budget_active() {
+                self.capture_tail_snapshot(&slot);
+            }
             gpu_only.release_cpu(&self.decoded);
         }
         slot.finish_in_flight(device_key, self.generation);
@@ -459,6 +523,78 @@ impl GpuUploadPayload {
             let _res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker()));
         }
         Some(Arc::downgrade(&slot))
+    }
+
+    /// Weak handle to this payload's [`GpuResidentSlot`], used to construct a [`crate::GpuHeadControl`]
+    /// before calling [`Self::publish_with_budget`].
+    #[inline]
+    pub fn slot_weak(&self) -> Weak<GpuResidentSlot> {
+        Weak::clone(&self.slot)
+    }
+
+    fn capture_tail_snapshot(&self, slot: &GpuResidentSlot) {
+        if let Some(blocks) = self.decoded.blocks.as_deref() {
+            if let Some((lv, tw, th)) =
+                crate::residency::first_tail_level(blocks.size, blocks.mip_count())
+                && let Some(bytes) = blocks.level_bytes(lv)
+            {
+                slot.store_tail_snapshot(TailSnapshot::Block {
+                    level: lv,
+                    w: tw,
+                    h: th,
+                    generation: self.generation,
+                    format: blocks.format,
+                    srgb: blocks.srgb,
+                    premultiplied: blocks.premultiplied,
+                    gamut: self.gamut,
+                    bytes: Arc::from(bytes),
+                });
+            }
+            return;
+        }
+        if let Some(base) = self.decoded.size()
+            && let Some((lv, tw, th)) =
+                crate::residency::first_tail_level(base, self.decoded.mip_count())
+            && let Some(mip) = self.decoded.mips.get(lv)
+        {
+            slot.store_tail_snapshot(TailSnapshot::Rgba {
+                level: lv,
+                w: tw,
+                h: th,
+                generation: self.generation,
+                gamut: self.gamut,
+                bytes: Arc::clone(&mip.pixels),
+            });
+        }
+    }
+
+    /// Registers the newly uploaded off-UI-thread head texture with the process-wide GPU
+    /// residency coordinator (when a budget is active), enforcing the global LRU budget.
+    pub fn register_budget_head(
+        &self,
+        device_key: u64,
+        bytes: u64,
+        control: Arc<dyn crate::residency::GpuHeadControl>,
+        supports_purgeable: bool,
+    ) {
+        if !crate::residency::gpu_budget_active() {
+            return;
+        }
+        let Some(state) = self.state.upgrade() else {
+            control.release();
+            return;
+        };
+        crate::residency::register_head(crate::residency::HeadRegistration {
+            scope: crate::residency::device_scope(device_key),
+            source_id: self.source_id,
+            generation: self.generation,
+            bytes,
+            live: Arc::downgrade(&state.pixels.inner),
+            atlas_id: None,
+            control: Some(control),
+            supports_purgeable,
+            pending_first_draw: true,
+        });
     }
 
     /// Clears the in-flight marker after a cancelled or failed upload so a future draw can retry.

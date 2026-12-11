@@ -61,7 +61,7 @@ impl Renderer {
         self.uploads.block_images.keys.resize(images.pages.len(), None);
         self.layers.resize_image_versions(images.pages.len());
         for index in 0..images.pages.len() {
-            let (active, width, height, block_meta, standalone_meta) = {
+            let (active, width, height, block_meta, standalone_meta, tail_meta) = {
                 let page = &images.pages[index];
                 (
                     page.is_active(),
@@ -69,6 +69,7 @@ impl Renderer {
                     page.height,
                     page.block_meta(),
                     page.standalone_meta(),
+                    page.tail_meta(),
                 )
             };
             // A page past the device's largest texture (placed before this renderer said its limit)
@@ -107,6 +108,18 @@ impl Renderer {
                     meta,
                     #[cfg(not(target_arch = "wasm32"))]
                     uploader_key,
+                    &mut dropped_or_replaced,
+                );
+                continue;
+            }
+            if let Some(rune_image::TailPageMeta::Block { format, srgb, .. }) = tail_meta {
+                self.upload_block_tail_page(
+                    device,
+                    queue,
+                    images,
+                    index,
+                    format,
+                    srgb,
                     &mut dropped_or_replaced,
                 );
                 continue;
