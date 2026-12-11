@@ -78,9 +78,10 @@ impl RuntimeCore {
                     continue;
                 };
                 let h0 = g.h;
-                let run_row = in_runs.iter().find(|&&(rid, _)| rid == *id).copied();
+                let run_row = in_runs.iter().find(|r| r.id == *id).copied();
                 let in_run = run_row.is_some();
-                let started_zero = run_row.map_or(h0 <= 1e-4, |(_, z)| z);
+                let started_zero = run_row.map_or(h0 <= 1e-4, |r| r.started_zero);
+                let run_held = run_row.is_some_and(|r| r.held);
                 if let Some(&at) = stack.closing.get(id)
                     && now >= at
                 {
@@ -93,18 +94,21 @@ impl RuntimeCore {
                 // A newly mounted row starting from zero height waits behind any superseded
                 // streaming row above it that is still revealing its lower lines, keeping one
                 // causal top-to-bottom reveal front instead of opening below half-clipped text.
-                // Any row below that held row also holds downward retargets (such as a live tail
-                // shrinking its bottom rhythm for the incoming row) until the held row releases,
-                // preventing the stack from contracting and reversing scroll ahead of the opening.
+                // Any row below that held row (including a held grouped fold run) also holds
+                // downward retargets (such as a live tail shrinking its bottom rhythm for the
+                // incoming row) until the held row releases, preventing the stack from contracting
+                // and reversing scroll ahead of the opening.
                 let pending_target = stack.pending_heights.get(id).copied();
-                let mut held_zero = !in_run
-                    && !is_closing
-                    && paced_unrevealed_above
-                    && h0 <= 1e-4
-                    && (g.target > 0.0 || pending_target.is_some_and(|h| h > 0.0));
-                let mut hold_behind_paced = !in_run
-                    && !is_closing
-                    && (held_zero || (held_row_above && g.target < h0 - 1e-4));
+                let mut held_zero = !is_closing
+                    && (run_held
+                        || (!in_run
+                            && paced_unrevealed_above
+                            && h0 <= 1e-4
+                            && (g.target > 0.0 || pending_target.is_some_and(|h| h > 0.0))));
+                let mut hold_behind_paced = !is_closing
+                    && (run_held
+                        || (!in_run
+                            && (held_zero || (held_row_above && g.target < h0 - 1e-4))));
                 // A row above the tail (the last row) carries it.
                 let carrying = k + 2 == n_rows;
                 let superseded = !g.streaming && has_waiting_successor;

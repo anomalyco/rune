@@ -399,14 +399,17 @@ impl GrowTrack {
             self.span = (target - self.h).abs();
             self.stage = Stage::Free;
             self.give = None;
-            if let Motion::Fold { limit, shut, .. } = &mut self.motion {
-                *shut = target < self.h;
+            let fold_limit = match &mut self.motion {
+                Motion::Fold { limit, shut, .. } => { *shut = target < self.h; Some(*limit) }
+                Motion::Spring => None,
+            };
+            if let Some(limit) = fold_limit {
                 // Only what shows of a long fold moves: shutting, the part below the window goes
                 // first; opening, it lands once the spring has carried the row to the window's edge.
-                if target < self.h && self.h > *limit {
-                    self.set_exact_h(f64::from((*limit).max(target)));
-                } else if target > self.h && target > *limit {
-                    self.stage = Stage::StopAt((*limit).max(self.h));
+                if target < self.h && self.h > limit {
+                    self.set_exact_h(f64::from(limit.max(target)));
+                } else if target > self.h && target > limit {
+                    self.stage = Stage::StopAt(limit.max(self.h));
                 }
                 self.span = (target - self.h).abs();
             }
@@ -454,7 +457,8 @@ impl GrowTrack {
     pub fn hide_above(&mut self, above: f32) -> f32 {
         let pinned = self.lift() + self.h;
         let cut = above.min(self.h - self.target).max(0.0);
-        self.set_exact_h(self.exact_h() - f64::from(cut));
+        let next_h = self.exact_h() - f64::from(cut);
+        self.set_exact_h(next_h);
         self.span = (self.target - self.h).abs();
         self.lift = Lift::Riding { pinned };
         cut
@@ -786,7 +790,7 @@ impl GrowTrack {
                 self.lift = Lift::None;
                 self.stage = Stage::Free;
             }
-            self.set_exact_h(f64::from(self.target));
+            self.set_exact_h(target64);
             self.v = 0.0;
             self.a = 0.0;
             // A glide that shut keeps its contents lifted until what it folded away has left.
