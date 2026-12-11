@@ -104,6 +104,7 @@ pub struct CompactGlyphGpu {
     pub(super) style_bgl: wgpu::BindGroupLayout,
     style_block_stride: u64,
     style_capacity_blocks: u32,
+    pub(super) pipeline_format: wgpu::TextureFormat,
     pub pipeline: wgpu::RenderPipeline,
     pub(super) extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     gauge: procwatch::Lease,
@@ -165,6 +166,7 @@ impl CompactGlyphGpu {
     pub(super) fn from_parts(
         device: &wgpu::Device,
         style_bgl: wgpu::BindGroupLayout,
+        pipeline_format: wgpu::TextureFormat,
         pipeline: wgpu::RenderPipeline,
         extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     ) -> Self {
@@ -201,6 +203,7 @@ impl CompactGlyphGpu {
             style_bgl,
             style_block_stride,
             style_capacity_blocks,
+            pipeline_format,
             pipeline,
             extra_pipelines,
             gauge: procwatch::Lease::empty(&crate::upload::UPLOADS_GAUGE),
@@ -230,6 +233,7 @@ impl CompactGlyphGpu {
         Some(Self::from_parts(
             device,
             base.style_bgl,
+            format,
             pipeline,
             extra_pipelines,
         ))
@@ -275,12 +279,8 @@ impl CompactGlyphGpu {
     }
 
     #[inline]
-    pub fn pipeline_for(
-        &self,
-        format: wgpu::TextureFormat,
-        primary: wgpu::TextureFormat,
-    ) -> Option<&wgpu::RenderPipeline> {
-        if format == primary {
+    pub fn pipeline_for(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+        if format == self.pipeline_format {
             Some(&self.pipeline)
         } else {
             self.extra_pipelines
@@ -290,16 +290,16 @@ impl CompactGlyphGpu {
         }
     }
 
-    /// Ensures a cached compact pipeline exists in `extra_pipelines` for `format`.
+    /// Ensures a cached compact pipeline exists for `format`.
     pub fn ensure_extra_format(
         &mut self,
         device: &wgpu::Device,
         uber_key: UberKey,
         uber_bgl: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
-        primary: wgpu::TextureFormat,
     ) -> bool {
-        if format == primary || self.extra_pipelines.iter().any(|(f, _)| *f == format) {
+        if format == self.pipeline_format || self.extra_pipelines.iter().any(|(f, _)| *f == format)
+        {
             return true;
         }
         let mut base = get_or_build_base(device, uber_key, uber_bgl);
@@ -311,16 +311,15 @@ impl CompactGlyphGpu {
     }
 
     /// Promotes `new_primary` to `self.pipeline` (removing any duplicate from `extra_pipelines`)
-    /// and stashes the old primary under `old_primary` in `extra_pipelines`.
+    /// and stashes the previous primary in `extra_pipelines`.
     pub fn promote_format(
         &mut self,
         device: &wgpu::Device,
         uber_key: UberKey,
         uber_bgl: &wgpu::BindGroupLayout,
-        old_primary: wgpu::TextureFormat,
         new_primary: wgpu::TextureFormat,
     ) -> bool {
-        if old_primary == new_primary {
+        if self.pipeline_format == new_primary {
             return true;
         }
         let next = match self
@@ -338,6 +337,7 @@ impl CompactGlyphGpu {
                 p
             }
         };
+        let old_primary = std::mem::replace(&mut self.pipeline_format, new_primary);
         let old = std::mem::replace(&mut self.pipeline, next);
         if !self.extra_pipelines.iter().any(|(f, _)| *f == old_primary) {
             self.extra_pipelines.push((old_primary, old));
@@ -345,8 +345,8 @@ impl CompactGlyphGpu {
         true
     }
 
-    /// Ensures every format present in `extra` (including formats inserted by `breaker` or
-    /// `effect_warm`) has a compact pipeline before wide writes are skipped.
+    /// Ensures `primary` and every format present in `extra` (including formats inserted by
+    /// `breaker` or `effect_warm`) have compact pipelines before wide writes are skipped.
     pub fn reconcile_extra_formats(
         &mut self,
         device: &wgpu::Device,
@@ -355,8 +355,11 @@ impl CompactGlyphGpu {
         primary: wgpu::TextureFormat,
         extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
     ) -> bool {
+        if !self.promote_format(device, uber_key, uber_bgl, primary) {
+            return false;
+        }
         for &(fmt, _) in extra {
-            if !self.ensure_extra_format(device, uber_key, uber_bgl, fmt, primary) {
+            if !self.ensure_extra_format(device, uber_key, uber_bgl, fmt) {
                 return false;
             }
         }
@@ -389,6 +392,7 @@ impl CompactGlyphGpu {
         }
         self.style_bgl = base.style_bgl;
         self.style_bind_group = Self::style_bind(device, &self.style_bgl, &self.style_buffer);
+        self.pipeline_format = primary;
         self.pipeline = primary_pipe;
         self.extra_pipelines = next_extra;
         true

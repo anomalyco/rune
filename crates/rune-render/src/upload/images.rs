@@ -140,9 +140,7 @@ impl Renderer {
     pub fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
         self.count = 0;
-        if self.compact_glyphs.reset_to_inactive() {
-            self.forget_instances();
-        }
+        self.reset_compact_glyphs_to_inactive();
         self.image_batches.clear();
         self.effects.clear();
         let shrunk = self.shrink_instance_buffer_if_oversized(0);

@@ -62,7 +62,8 @@ impl Renderer {
                     && (effective || (cg.plan.is_empty() && cg.wide_skipped.is_empty()))
             }
             #[cfg(not(target_arch = "wasm32"))]
-            draw::compact_glyph::CompactGlyphState::Building(_) => !effective,
+            draw::compact_glyph::CompactGlyphState::Building(_)
+            | draw::compact_glyph::CompactGlyphState::ActiveBuilding { .. } => !effective,
             draw::compact_glyph::CompactGlyphState::Inactive(_)
             | draw::compact_glyph::CompactGlyphState::Unsupported => true,
         }
@@ -161,12 +162,7 @@ impl Renderer {
         flushed_ranges.clear();
 
         if let Some(event) = outcome.deferred_event {
-            let effect = self.compact_glyphs.step(event);
-            debug_assert_eq!(
-                effect,
-                draw::compact_glyph::CompactLifecycleEffect::None,
-                "wide_skipped must be repaired before applying deferred compact transition"
-            );
+            self.apply_compact_lifecycle_deferred(event);
         } else if let Some(cg) = self.compact_glyphs.active_mut() {
             prev_skipped.clear();
             cg.wide_skipped = new_skipped;

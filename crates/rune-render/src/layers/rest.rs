@@ -355,6 +355,7 @@ impl Renderer {
             }
             self.layers.scroll_fade_blur.release_targets();
             self.clear_images();
+            self.cancel_lcd_build();
             self.uploads.give_back_rect();
             self.uploads.give_back_instances();
         } else {
@@ -385,6 +386,8 @@ impl Renderer {
             self.uploads.trim_oversized();
         }
         self.disarm_pose();
+        self.reap_lcd_workers();
+        self.reap_compact_glyph_workers();
         self.drop_shader_modules();
         self.release_pipeline_cache();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
@@ -481,6 +484,8 @@ impl Renderer {
         self.disarm_pose();
         self.uploads.trim_oversized();
         if self.uploads.trim_unused_shadow(rune_core::time::now()) { self.clear_damage_loop_units(); }
+        self.reap_lcd_workers();
+        self.reap_compact_glyph_workers();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }

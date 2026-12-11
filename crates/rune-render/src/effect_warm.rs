@@ -35,8 +35,7 @@ use super::{Renderer, backdrop_blur, breaker};
 #[cfg(not(target_arch = "wasm32"))]
 use super::{Blend, BlendMode, dxbc, layer_blur, layers};
 
-/// Warmed pipelines for isolated layers (`breaker::Feature::Isolation`), including lazy affine
-/// and linear-mask composite pipelines for `BlendMode::Normal`.
+/// Warmed pipelines for isolated layers (`breaker::Feature::Isolation`).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct WarmedIsolation {
     /// Uber pipeline targeting `Renderer::layer_format()`.
@@ -44,31 +43,24 @@ pub struct WarmedIsolation {
     /// Layer composite pipelines using the `"vs"` vertex entry; empty when `vertex_entry == "vs"`
     /// because the renderer clones its main / `extra` pipelines instead of compiling duplicates.
     pub composites: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    /// Lazy affine/perspective composite pipelines prewarmed for `format` and `layer_format`.
-    pub affine: Option<layers::affine::AffinePipelines>,
-    /// Lazy linear-mask composite pipelines prewarmed for `format` and `layer_format`.
-    pub mask: Option<layers::mask::MaskPipelines>,
-}
-
-/// Warmed pipelines for blurred layers (`breaker::Feature::LayerBlur`), including progressive
-/// `ScrollFade::blur` strip pipelines for `BlendMode::Normal`.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct WarmedLayerBlur {
-    pub blur: layer_blur::Pipeline,
-    pub scroll_fade_blur: Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
 }
 
 /// Pipelines the background worker has handed over so far, held aside until first use. The
-/// worker sends one of these per effect; the renderer merges them as they arrive.
+/// worker sends each primary effect immediately, then optional secondary passes separately so
+/// `warmed_for` never stalls an ordinary opacity or blur frame on affine/mask/scroll-fade compiles.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct WarmedEffects {
-    /// Effects the worker has answered for, built or failed.
+    /// Primary effects the worker has answered for, built or failed.
     pub reported: PrewarmEffects,
     pub isolation: Option<Result<WarmedIsolation, String>>,
     pub plus_lighter: Option<Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String>>,
-    pub layer_blur: Option<Result<WarmedLayerBlur, String>>,
+    pub layer_blur: Option<Result<layer_blur::Pipeline, String>>,
     pub backdrop_blur: Option<backdrop_blur::WarmedBackdropBlur>,
+    /// Optional secondary pipelines built after primary `ISOLATION` / `LAYER_BLUR` are published.
+    pub affine: Option<layers::affine::AffinePipelines>,
+    pub mask: Option<layers::mask::MaskPipelines>,
+    pub scroll_fade_blur: Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub refused: Option<breaker::Feature>,
 }
@@ -80,25 +72,34 @@ impl WarmedEffects {
             && self.plus_lighter.is_none()
             && self.layer_blur.is_none()
             && self.backdrop_blur.is_none()
+            && self.affine.is_none()
+            && self.mask.is_none()
+            && self.scroll_fade_blur.is_none()
     }
 
-    /// Takes in what the worker handed over for one more effect.
+    /// Takes in what the worker handed over for one more effect or secondary pass.
     fn merge(&mut self, part: WarmedEffects) {
         self.reported |= part.reported;
         if part.isolation.is_some() { self.isolation = part.isolation; }
         if part.plus_lighter.is_some() { self.plus_lighter = part.plus_lighter; }
         if part.layer_blur.is_some() { self.layer_blur = part.layer_blur; }
         if part.backdrop_blur.is_some() { self.backdrop_blur = part.backdrop_blur; }
+        if part.affine.is_some() { self.affine = part.affine; }
+        if part.mask.is_some() { self.mask = part.mask; }
+        if part.scroll_fade_blur.is_some() { self.scroll_fade_blur = part.scroll_fade_blur; }
         #[cfg(any(test, feature = "test-hooks"))]
         if part.refused.is_some() { self.refused = part.refused; }
     }
 
     /// Drops what the renderer built itself meanwhile.
-    fn prune(&mut self, built: PrewarmEffects) {
+    fn prune(&mut self, built: PrewarmEffects, affine: bool, mask: bool, scroll_fade_blur: bool) {
         if built.contains(PrewarmEffects::ISOLATION) { self.isolation = None; }
         if built.contains(PrewarmEffects::PLUS_LIGHTER) { self.plus_lighter = None; }
         if built.contains(PrewarmEffects::LAYER_BLUR) { self.layer_blur = None; }
         if built.contains(PrewarmEffects::BACKDROP_BLUR) { self.backdrop_blur = None; }
+        if affine { self.affine = None; }
+        if mask { self.mask = None; }
+        if scroll_fade_blur { self.scroll_fade_blur = None; }
     }
 }
 

@@ -16,6 +16,7 @@ pub mod build;
 pub mod gpu;
 pub mod pipeline;
 mod plan;
+mod prepare;
 #[cfg(test)]
 mod tests;
 
@@ -29,7 +30,7 @@ use super::classify::{
 use crate::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use build::CompactGlyphBuilding;
+pub use build::{CompactGlyphBuilding, WorkerDrain};
 pub use build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
 pub use gpu::{CompactGlyphGpu, CompactGpuSync, CompactSyncEffect, CompactSyncEvent};
 pub use pipeline::supports_compact_glyphs;
@@ -338,39 +339,55 @@ pub const WIDE_COALESCE_MIN_SPAN: usize = 512;
 /// large dirty span before coalescing into a single contiguous wide write.
 pub const WIDE_COALESCE_MIN_HOLES: usize = 4;
 
-/// Returns `true` when `span` is large (`>= WIDE_COALESCE_MIN_SPAN`) and sorted, disjoint
-/// `excluded` ranges intersect it at least [`WIDE_COALESCE_MIN_HOLES`] times while splitting
-/// it into at least [`WIDE_COALESCE_MIN_HOLES`] non-empty wide fragments.
+/// Maximum skipped compact-glyph slots allowed to be redundantly written inside a coalesced wide
+/// dirty span (`256 * 128 B = 32 KiB`), further capped to 25% of `span.len()`.
+pub const WIDE_COALESCE_MAX_SKIPPED: usize = 256;
+
+/// Returns `true` when `span` is large (`>= WIDE_COALESCE_MIN_SPAN`), sorted disjoint `excluded`
+/// ranges intersect it at least [`WIDE_COALESCE_MIN_HOLES`] times while splitting it into at least
+/// [`WIDE_COALESCE_MIN_HOLES`] non-empty wide fragments, and the total redundant wide slots
+/// covered by `excluded` inside `span` stay within both [`WIDE_COALESCE_MAX_SKIPPED`] (`32 KiB`)
+/// and 25% of `span.len()`.
 ///
-/// Stops early once both thresholds are reached. Adjacent excluded runs with zero wide slots
-/// between them (e.g. consecutive 64-style compact blocks) produce zero wide fragments and
-/// return `false`, avoiding unnecessary wide uploads on pure-glyph spans.
+/// Stops early with `false` as soon as skipped slots exceed the waste cap. Adjacent excluded runs
+/// or glyph-heavy spans fail the waste/fragment caps and stay on [`for_each_excluding`].
 #[inline]
 pub fn should_coalesce_wide_span(span: &Range<usize>, excluded: &[Range<u32>]) -> bool {
-    if span.len() < WIDE_COALESCE_MIN_SPAN || excluded.len() < WIDE_COALESCE_MIN_HOLES {
+    let span_len = span.len();
+    if span_len < WIDE_COALESCE_MIN_SPAN || excluded.len() < WIDE_COALESCE_MIN_HOLES {
         return false;
     }
-    let start_u32 = span.start as u32;
+    let Ok(start_u32) = u32::try_from(span.start) else {
+        return false;
+    };
+    let max_skipped = WIDE_COALESCE_MAX_SKIPPED.min(span_len / 4);
     let mut idx = excluded.partition_point(|r| r.end <= start_u32);
     let mut cursor = span.start;
     let mut holes = 0usize;
     let mut fragments = 0usize;
+    let mut skipped_instances = 0usize;
     while let Some(ex) = excluded.get(idx)
         && (ex.start as usize) < span.end
     {
         let ex_start = ex.start as usize;
         let ex_end = ex.end as usize;
-        if ex_start > cursor {
+        idx += 1;
+        if ex_start >= ex_end {
+            continue;
+        }
+        let clamped_start = ex_start.max(cursor);
+        let clamped_end = ex_end.min(span.end);
+        if clamped_start > cursor {
             fragments += 1;
         }
-        if ex_end > cursor {
+        if clamped_end > clamped_start {
             holes += 1;
-            cursor = cursor.max(ex_end.min(span.end));
+            skipped_instances += clamped_end - clamped_start;
+            if skipped_instances > max_skipped {
+                return false;
+            }
+            cursor = clamped_end;
         }
-        if holes >= WIDE_COALESCE_MIN_HOLES && fragments >= WIDE_COALESCE_MIN_HOLES {
-            return true;
-        }
-        idx += 1;
     }
     if cursor < span.end {
         fragments += 1;

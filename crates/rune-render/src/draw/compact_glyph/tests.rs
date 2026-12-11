@@ -10,10 +10,10 @@ use bytemuck::Zeroable as _;
 
 use super::gpu::diff_and_sync_glyph_shadow;
 use super::{
-    COMPACT_MAX_STYLES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphState,
-    CompactLifecycleEffect, CompactLifecycleEvent, MIN_COMPACT_GLYPH_RUN, WIDE_COALESCE_MIN_HOLES,
-    WIDE_COALESCE_MIN_SPAN, affects_compact_plan, can_bypass_compact_for_shadow_spans,
-    should_coalesce_wide_span, span_overlaps_ranges,
+    COMPACT_MAX_STYLES, CompactGlyphInstance, CompactGlyphPlan, MIN_COMPACT_GLYPH_RUN,
+    WIDE_COALESCE_MAX_SKIPPED, WIDE_COALESCE_MIN_HOLES, WIDE_COALESCE_MIN_SPAN,
+    affects_compact_plan, can_bypass_compact_for_shadow_spans, should_coalesce_wide_span,
+    span_overlaps_ranges,
 };
 use crate::upload::block_hash::diff_shadow_with;
 use crate::{Instance, KIND_GLYPH, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP, shader_consts};
@@ -592,36 +592,48 @@ fn upload_delta_prefix_skip_and_shadow_sync() {
 }
 
 #[test]
-fn should_coalesce_wide_span_enforces_span_holes_and_fragment_thresholds() {
+fn should_coalesce_wide_span_enforces_span_holes_fragments_and_waste_caps() {
     assert_eq!(WIDE_COALESCE_MIN_SPAN, 512);
     assert_eq!(WIDE_COALESCE_MIN_HOLES, 4);
+    assert_eq!(WIDE_COALESCE_MAX_SKIPPED, 256);
 
-    // 1. Small span (< 512) never coalesces even with many holes.
-    let small_holes = [10u32..30, 40..60, 70..90, 100..120, 130..150];
+    // 1. Small span (< 512) never coalesces even with many small holes.
+    let small_holes = [10u32..20, 40..50, 70..80, 100..110, 130..140];
     assert!(!should_coalesce_wide_span(&(0..511), &small_holes));
 
     // 2. Large span with < 4 holes does not coalesce.
-    let three_holes = [10u32..60, 100..160, 200..260];
+    let three_holes = [10u32..30, 100..120, 200..220];
     assert!(!should_coalesce_wide_span(&(0..600), &three_holes));
 
-    // 3. Large span covered by >= 4 adjacent holes (0 wide slots, e.g. 64-style blocks) must NOT
-    //    coalesce so pure-glyph spans keep writing 0 wide bytes.
+    // 3. Large span covered by >= 4 adjacent holes (0 wide slots) must NOT coalesce.
     let adjacent = [0u32..150, 150..300, 300..450, 450..600];
     assert!(!should_coalesce_wide_span(&(0..600), &adjacent));
 
     // 4. Large span with >= 4 adjacent holes and only 2 wide fragments does not coalesce.
-    let two_frags = [10u32..150, 150..300, 300..450, 450..590];
+    let two_frags = [10u32..30, 30..50, 50..70, 70..90];
     assert!(!should_coalesce_wide_span(&(0..600), &two_frags));
 
-    // 5. Large span with >= 4 intersecting holes and >= 4 wide fragments coalesces.
-    let fragmented = [10u32..60, 80..140, 160..220, 240..300];
-    assert!(should_coalesce_wide_span(&(0..512), &fragmented));
+    // 5. Exact 25% waste boundary on 512-slot span: 128 skipped coalesces, 129 does NOT.
+    let at_25_pct = [10u32..42, 100..132, 200..232, 300..332]; // 4 * 32 = 128
+    assert!(should_coalesce_wide_span(&(0..512), &at_25_pct));
+    let over_25_pct = [10u32..43, 100..132, 200..232, 300..332]; // 129 > 512 / 4
+    assert!(!should_coalesce_wide_span(&(0..512), &over_25_pct));
+
+    // 6. Strict 256-slot (32 KiB) cap on huge 65,536-instance span: 256 coalesces, 257 does NOT.
+    let at_32kib = [10u32..74, 200..264, 400..464, 600..664]; // 4 * 64 = 256
+    assert!(should_coalesce_wide_span(&(0..65_536), &at_32kib));
+    let over_32kib = [10u32..75, 200..264, 400..464, 600..664]; // 257 > 256
+    assert!(!should_coalesce_wide_span(&(0..65_536), &over_32kib));
+
+    // 7. Leading overlap clamped at span.start counts only inside-span skipped slots.
     assert!(should_coalesce_wide_span(
         &(10..600),
-        &[0u32..20, 30..100, 110..200, 210..300]
+        &[0u32..20, 40..60, 80..100, 120..140]
     ));
 
-    // 6. Holes outside the span are ignored.
+    // 8. Empty ranges and out-of-span holes are ignored.
+    let empties = [10u32..10, 40..40, 80..80, 120..120];
+    assert!(!should_coalesce_wide_span(&(0..600), &empties));
     let outside = [0u32..20, 30..50, 60..80, 90..110, 800..850];
     assert!(!should_coalesce_wide_span(&(200..750), &outside));
 }
@@ -634,7 +646,7 @@ fn compact_lifecycle_state_machine_transitions_and_cancels_in_flight_builds() {
         atomic::{AtomicBool, Ordering},
     };
 
-    use super::CompactGlyphBuilding;
+    use super::{CompactGlyphBuilding, CompactGlyphState, CompactLifecycleEvent, WorkerDrain};
 
     let mut state = CompactGlyphState::default();
     assert!(!state.is_active() && !state.is_building() && !state.is_unsupported());
@@ -645,9 +657,10 @@ fn compact_lifecycle_state_machine_transitions_and_cancels_in_flight_builds() {
         CompactGlyphPlan::default(),
         Arc::clone(&cancel1),
     ));
-    assert_eq!(
-        state.step(CompactLifecycleEvent::BuildStarted(job1)),
-        CompactLifecycleEffect::None
+    assert!(
+        state
+            .step(CompactLifecycleEvent::BuildStarted(job1))
+            .is_empty()
     );
     assert!(state.is_building() && !cancel1.load(Ordering::Acquire));
     assert!(!state.reset_to_inactive());
@@ -663,13 +676,15 @@ fn compact_lifecycle_state_machine_transitions_and_cancels_in_flight_builds() {
         CompactGlyphPlan::default(),
         Arc::clone(&cancel2),
     ));
-    assert_eq!(
-        state.step(CompactLifecycleEvent::BuildStarted(job2)),
-        CompactLifecycleEffect::None
+    assert!(
+        state
+            .step(CompactLifecycleEvent::BuildStarted(job2))
+            .is_empty()
     );
-    assert_eq!(
-        state.step(CompactLifecycleEvent::UberChanged { supported: true }),
-        CompactLifecycleEffect::None
+    assert!(
+        state
+            .step(CompactLifecycleEvent::UberChanged { supported: true })
+            .is_empty()
     );
     assert!(cancel2.load(Ordering::Acquire));
     assert!(!state.is_building() && !state.is_unsupported());
@@ -681,14 +696,12 @@ fn compact_lifecycle_state_machine_transitions_and_cancels_in_flight_builds() {
         CompactGlyphPlan::default(),
         Arc::clone(&cancel3),
     ));
-    assert_eq!(
-        state.step(CompactLifecycleEvent::BuildStarted(job3)),
-        CompactLifecycleEffect::None
+    assert!(
+        state
+            .step(CompactLifecycleEvent::BuildStarted(job3))
+            .is_empty()
     );
-    assert_eq!(
-        state.step(CompactLifecycleEvent::Failed),
-        CompactLifecycleEffect::None
-    );
+    assert!(state.step(CompactLifecycleEvent::Failed).is_empty());
     assert!(cancel3.load(Ordering::Acquire));
     assert!(state.is_unsupported());
     assert!(!state.reset_to_inactive());
@@ -699,19 +712,35 @@ fn compact_lifecycle_state_machine_transitions_and_cancels_in_flight_builds() {
         CompactGlyphPlan::default(),
         Arc::clone(&cancel4),
     ));
-    assert_eq!(
-        state.step(CompactLifecycleEvent::BuildStarted(job4)),
-        CompactLifecycleEffect::None
+    assert!(
+        state
+            .step(CompactLifecycleEvent::BuildStarted(job4))
+            .is_empty()
     );
     assert!(
         cancel4.load(Ordering::Acquire),
-        "ignored BuildStarted in Unsupported drops job"
+        "ignored BuildStarted in Unsupported cancels job"
     );
     assert!(state.is_unsupported());
 
-    assert_eq!(
-        state.step(CompactLifecycleEvent::UberChanged { supported: true }),
-        CompactLifecycleEffect::None
+    assert!(
+        state
+            .step(CompactLifecycleEvent::UberChanged { supported: true })
+            .is_empty()
     );
     assert!(!state.is_unsupported() && !state.is_building() && !state.is_active());
+
+    // WorkerDrain joins every queued handle on Drop.
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_t = Arc::clone(&ran);
+    let handle = std::thread::spawn(move || {
+        ran_t.store(true, Ordering::Release);
+    });
+    let mut drain = WorkerDrain::default();
+    drain.push_and_reap(handle);
+    drop(drain);
+    assert!(
+        ran.load(Ordering::Acquire),
+        "WorkerDrain::drop must join queued threads"
+    );
 }

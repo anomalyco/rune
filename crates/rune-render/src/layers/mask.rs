@@ -539,7 +539,13 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
-        let cache = self.layers.mask.get_or_insert_with(|| MaskPipelines::new(device, &self.bind_layout));
+        #[cfg(not(target_arch = "wasm32"))]
+        let warmed = if self.layers.mask.is_none() { self.harvest_warmed_mask() } else { None };
+        #[cfg(target_arch = "wasm32")]
+        let warmed: Option<MaskPipelines> = None;
+        let cache = self.layers.mask.get_or_insert_with(|| {
+            warmed.unwrap_or_else(|| MaskPipelines::new(device, &self.bind_layout))
+        });
         for &mode in &modes[..len] {
             cache.ensure(device, main_fmt, mode);
             cache.ensure(device, layer_fmt, mode);

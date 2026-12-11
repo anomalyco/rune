@@ -219,7 +219,7 @@ impl Renderer {
                     && !cg.plan.is_empty()
                     && cg.sync.is_synced()
             })
-            .and_then(|cg| cg.pipeline_for(format, self.format).map(|pipe| (cg, pipe)));
+            .and_then(|cg| cg.pipeline_for(format).map(|pipe| (cg, pipe)));
         let compact_runs = compact_active.map_or(&[][..], |(cg, _)| &cg.plan.runs[..]);
         let wide_skipped_guard: &[std::ops::Range<u32>] = match (compact_active, compact_gpu) {
             (None, Some(cg)) if target.is_none() && !cg.wide_skipped.is_empty() => {

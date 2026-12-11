@@ -3,7 +3,117 @@
 //! on a background thread (including shipped DXBC PSO creation on Windows) while subpixel text
 //! draws grayscale.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::JoinHandle;
+
 use super::*;
+
+/// Owned state of an in-flight native `rune-subpixel-shader` worker thread.
+///
+/// UI-thread transitions retire `thread` into `Renderer::lcd_draining` via [`Self::retire`] so
+/// the UI thread never blocks; dropping directly (e.g. `Renderer::drop`) cancels and joins
+/// `thread` ahead of GPU handles.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LcdBuilding {
+    cancel: Arc<AtomicBool>,
+    done: mpsc::Receiver<Result<wgpu::RenderPipeline, String>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LcdBuilding {
+    fn retire(&mut self) -> Option<JoinHandle<()>> {
+        self.cancel.store(true, Ordering::Release);
+        self.thread.take()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LcdBuilding {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LcdBuildJob {
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    entry: &'static str,
+    device_cache: Option<crate::pipelines::cache::CacheHandle>,
+    lcd_key: crate::pipelines::cache::LcdPipelineKey,
+    #[cfg(target_os = "windows")]
+    use_dxbc: bool,
+    cancel: Arc<AtomicBool>,
+    sent: mpsc::Sender<Result<wgpu::RenderPipeline, String>>,
+    wake: Option<Arc<rune_core::live::Wake>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_lcd_worker(job: LcdBuildJob) {
+    use crate::pipelines::cache;
+    if job.cancel.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if job.use_dxbc
+        && let Some((_shaders, pipeline)) = dxbc::uber_dual(&job.device, |shader| {
+            lcd_pipeline(&job.device, &job.layout, job.format, job.entry, shader)
+        })
+    {
+        if job.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(c) = &job.device_cache {
+            c.put_lcd_pipeline(job.lcd_key, pipeline.clone());
+        }
+        job.sent.send(Ok(pipeline)).ok();
+        if let Some(wake) = job.wake {
+            wake.notify();
+        }
+        return;
+    }
+    let built = if let Some(shaders) = job.device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
+        crate::shader_check::checked_sync(&job.device, || {
+            lcd_pipeline(&job.device, &job.layout, job.format, job.entry, &shaders)
+        })
+        .map(|pipeline| (shaders, pipeline))
+        .map_err(String::from)
+    } else {
+        match dual_wgsl() {
+            Some(wgsl) => compile(&job.device, &wgsl, |shader| {
+                lcd_pipeline(&job.device, &job.layout, job.format, job.entry, shader)
+            }),
+            None => Err("shader.wgsl's fragment entry moved".into()),
+        }
+    };
+    if job.cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let pipeline = built.map(|(shaders, pipeline)| {
+        if let Some(c) = &job.device_cache {
+            c.put_lcd_shader(false, shaders);
+            c.put_lcd_pipeline(job.lcd_key, pipeline.clone());
+        }
+        cache::flush_pipeline_cache_async(&job.device);
+        pipeline
+    });
+    // A renderer dropped meanwhile has no receiver: nothing to tell.
+    job.sent.send(pipeline).ok();
+    if let Some(wake) = job.wake {
+        wake.notify();
+    }
+}
 
 /// Windfoil's subpixel pipeline for the window, built the first frame text draws subpixel masks
 /// (`FontSmoothing::WindfoilRgb`, `ClearType`) on a Windfoil renderer whose device blends by a
@@ -14,13 +124,48 @@ pub enum Lcd {
     /// the UI thread never stalls inside `FrameStage::GlyphAtlas`; subpixel text draws grayscale
     /// meanwhile and switches as soon as `frame_wake` triggers the next frame.
     #[cfg(not(target_arch = "wasm32"))]
-    Building(std::sync::mpsc::Receiver<Result<wgpu::RenderPipeline, String>>),
+    Building(Box<LcdBuilding>),
     Built(wgpu::RenderPipeline),
     /// It can't be built here: subpixel text draws grayscale from now on.
     Refused,
 }
 
 impl Renderer {
+    /// Replaces `self.lcd` with `next`, retiring any in-flight native `Lcd::Building` worker into
+    /// `self.lcd_draining` without blocking the UI thread.
+    fn replace_lcd(&mut self, next: Lcd) {
+        let prev = std::mem::replace(&mut self.lcd, next);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Lcd::Building(mut job) = prev
+            && let Some(thread) = job.retire()
+        {
+            self.lcd_draining.push_and_reap(thread);
+        }
+        #[cfg(target_arch = "wasm32")]
+        drop(prev);
+    }
+
+    /// Resets `self.lcd` to `Lcd::Unbuilt` (format switch / shader swap), retiring any active
+    /// background worker non-blockingly.
+    pub(crate) fn reset_lcd(&mut self) {
+        self.replace_lcd(Lcd::Unbuilt);
+    }
+
+    /// Cancels and retires an in-flight `Lcd::Building` worker (for hidden rest / park) without
+    /// discarding an already-built `Lcd::Built` pipeline or blocking the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel_lcd_build(&mut self) {
+        if matches!(self.lcd, Lcd::Building(_)) {
+            self.replace_lcd(Lcd::Unbuilt);
+        }
+    }
+
+    /// Non-blockingly reaps any finished `rune-subpixel-shader` worker threads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reap_lcd_workers(&mut self) {
+        self.lcd_draining.reap_finished();
+    }
+
     /// Whether this frame's subpixel text can blend by channel, starting the pipeline the first
     /// time it's asked: taken from `DevicePipelineCache` in O(1) when already cached, else built on
     /// a background thread (even when DXBC matches on Windows) which notifies `frame_wake` when
@@ -28,23 +173,39 @@ impl Renderer {
     /// masks. A compile already running is collected either way, since text draws grayscale while
     /// it runs.
     pub fn lcd_ready(&mut self, device: &wgpu::Device, want: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.lcd_draining.reap_finished();
         if want && matches!(self.lcd, Lcd::Unbuilt) && self.uber.outlines().is_some() {
-            self.lcd = match self.start_lcd(device) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.is_host_lost_or_terminal_failed() {
+                return false;
+            }
+            let next = match self.start_lcd(device) {
                 Ok(lcd) => lcd,
                 Err(why) => Self::refuse_lcd(&why),
             };
+            self.replace_lcd(next);
             if matches!(self.lcd, Lcd::Built(_)) { self.lcd_built(); }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Lcd::Building(done) = &self.lcd {
-            match done.try_recv() {
-                Ok(Ok(pipeline)) => {
-                    self.lcd = Lcd::Built(pipeline);
+        let polled = if let Lcd::Building(job) = &self.lcd {
+            match job.done.try_recv() {
+                Ok(Ok(pipeline)) => Some(Ok(pipeline)),
+                Ok(Err(why)) => Some(Err(why)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("its compile ended without a pipeline".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(res) = polled {
+            match res {
+                Ok(pipeline) => {
+                    self.replace_lcd(Lcd::Built(pipeline));
                     self.lcd_built();
                 }
-                Ok(Err(why)) => self.lcd = Self::refuse_lcd(&why),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lcd = Self::refuse_lcd("its compile ended without a pipeline"),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(why) => self.replace_lcd(Self::refuse_lcd(&why)),
             }
         }
         want && matches!(self.lcd, Lcd::Built(_))
@@ -112,46 +273,37 @@ impl Renderer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (sent, done) = std::sync::mpsc::channel();
-            let (device, wake) = (device.clone(), self.frame_wake.clone());
-            std::thread::Builder::new()
+            let (sent, done) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            #[cfg(target_os = "windows")]
+            let use_dxbc = dxbc::enabled();
+            let job = LcdBuildJob {
+                device: device.clone(),
+                layout,
+                format,
+                entry,
+                device_cache,
+                lcd_key,
+                #[cfg(target_os = "windows")]
+                use_dxbc,
+                cancel: Arc::clone(&cancel),
+                sent,
+                wake: self.frame_wake.clone(),
+            };
+            let thread = std::thread::Builder::new()
                 .name("rune-subpixel-shader".into())
                 .spawn(move || {
-                    #[cfg(target_os = "windows")]
-                    if let Some((_shaders, pipeline)) = dxbc::uber_dual(&device, |shader| {
-                        lcd_pipeline(&device, &layout, format, entry, shader)
-                    }) {
-                        if let Some(c) = &device_cache {
-                            c.put_lcd_pipeline(lcd_key, pipeline.clone());
-                        }
-                        sent.send(Ok(pipeline)).ok();
-                        if let Some(wake) = wake { wake.notify(); }
-                        return;
-                    }
-                    let built = if let Some(shaders) = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
-                        crate::shader_check::checked_sync(&device, || lcd_pipeline(&device, &layout, format, entry, &shaders))
-                            .map(|pipeline| (shaders, pipeline))
-                            .map_err(String::from)
-                    } else {
-                        match dual_wgsl() {
-                            Some(wgsl) => compile(&device, &wgsl, |shader| lcd_pipeline(&device, &layout, format, entry, shader)),
-                            None => Err("shader.wgsl's fragment entry moved".into()),
-                        }
-                    };
-                    let pipeline = built.map(|(shaders, pipeline)| {
-                        if let Some(c) = &device_cache {
-                            c.put_lcd_shader(false, shaders);
-                            c.put_lcd_pipeline(lcd_key, pipeline.clone());
-                        }
-                        cache::flush_pipeline_cache_async(&device);
-                        pipeline
-                    });
-                    // A renderer dropped meanwhile has no receiver: nothing to tell.
-                    sent.send(pipeline).ok();
-                    if let Some(wake) = wake { wake.notify(); }
+                    #[cfg(target_vendor = "apple")]
+                    objc2::rc::autoreleasepool(|_| run_lcd_worker(job));
+                    #[cfg(not(target_vendor = "apple"))]
+                    run_lcd_worker(job);
                 })
                 .map_err(|e| format!("no thread to compile it on: {e}"))?;
-            Ok(Lcd::Building(done))
+            Ok(Lcd::Building(Box::new(LcdBuilding {
+                cancel,
+                done,
+                thread: Some(thread),
+            })))
         }
     }
 
@@ -175,7 +327,7 @@ impl Renderer {
         let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
         let (_, pipeline) = compile(device, &wgsl, |shader| lcd_pipeline(device, &layout, format, entry, shader))?;
-        self.lcd = Lcd::Built(pipeline);
+        self.replace_lcd(Lcd::Built(pipeline));
         Ok(())
     }
 }
