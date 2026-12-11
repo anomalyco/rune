@@ -4,8 +4,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::{
-    Cx, El, Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, ScrollPos, ScrollSource,
-    ScrollSpec, col, el, text,
+    Cx, Direction, El, Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, ScrollPos,
+    ScrollSource, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input,
 };
 
 struct PlainState {
@@ -305,4 +305,402 @@ fn physical_keyboard_scroll_does_not_trigger_unhandled_fallback() {
     assert!(!app_close_ran.load(std::sync::atomic::Ordering::SeqCst), "unhandled fallback must not run when built-in scroll consumed the key");
     assert!(scroll_offset(&rt, "scroll") > 200.0, "physical PageDown must scroll");
     assert_eq!(rt.state.builds.get() - builds_before, 0, "physical PageDown scroll must not rebuild view");
+}
+
+fn scroll_x_offset<S>(rt: &Runtime<S>, key: &str) -> f64 {
+    let id = rt.tree.nodes.iter().find(|n| n.named(key)).expect("scroll node").id;
+    rt.scroll.scrolls[&id].x.offset
+}
+
+fn content_left<S>(rt: &Runtime<S>, key: &str) -> f32 {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect("content element").rect[0]
+}
+
+fn focused_element_key<S>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
+#[test]
+fn keyboard_horizontal_scroll_x_moves_without_rebuilding_view() {
+    crate::tooling::perf_warn::take_log();
+    fn view(s: &PlainState, _: &mut Cx<PlainState>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        let offsets = s.offsets.clone();
+        row()
+            .key("wide")
+            .focusable(true)
+            .size(300.0, 120.0)
+            .scroll_x()
+            .on_scroll_offset(move |pos: ScrollPos| {
+                offsets.borrow_mut().push((pos.offset[0], pos.source));
+            })
+            .child(el().key("content").size(1200.0, 120.0).min_w(1200.0))
+    }
+
+    for use_physical in [false, true] {
+        let offsets = Rc::new(RefCell::new(Vec::new()));
+        let mut rt = Runtime::new(
+            PlainState { builds: Cell::new(0), offsets: offsets.clone(), count: 0 },
+            view,
+            (300.0, 120.0),
+            Env::default(),
+        );
+        rt.frame(0.016);
+        rt.update(|_, tx| tx.focus("wide", false));
+        rt.frame(0.016);
+
+        let builds_before = rt.state.builds.get();
+        let commits_before = rt.stats.commits;
+        let live_skips_before = rt.live_only_events();
+        offsets.borrow_mut().clear();
+
+        let send = |rt: &mut Runtime<PlainState>, code: PhysicalKeyCode, key: Key, mods: Mods| {
+            rt.core_mut().take_key_consumed();
+            if use_physical {
+                let ev = PhysicalInput::Key {
+                    key: code,
+                    mods,
+                    pressed: true,
+                    repeat: false,
+                    text: None,
+                    consumed_mods: Default::default(),
+                };
+                rt.physical_with_fallback(ev, Some(KeyEvent { key, mods }));
+            } else {
+                rt.key(KeyEvent { key, mods });
+            }
+            rt.frame(0.02);
+            rt.core_mut().take_key_consumed()
+        };
+
+        let plain = Mods::default();
+        // Line steps, page steps, Home/End, and clamped edge consumption.
+        let steps = [
+            (PhysicalKeyCode::ArrowRight, Key::Right, 40.0),
+            (PhysicalKeyCode::ArrowRight, Key::Right, 80.0),
+            (PhysicalKeyCode::ArrowLeft, Key::Left, 40.0),
+            (PhysicalKeyCode::PageDown, Key::PageDown, 310.0),
+            (PhysicalKeyCode::PageUp, Key::PageUp, 40.0),
+            (PhysicalKeyCode::End, Key::End, 900.0),
+            // At right edge: clamped and still consumed.
+            (PhysicalKeyCode::ArrowRight, Key::Right, 900.0),
+            (PhysicalKeyCode::Home, Key::Home, 0.0),
+            // At left edge: clamped and still consumed.
+            (PhysicalKeyCode::ArrowLeft, Key::Left, 0.0),
+            (PhysicalKeyCode::PageDown, Key::PageDown, 270.0),
+        ];
+        for (code, key, expected_x) in steps {
+            let consumed = send(&mut rt, code, key, plain);
+            assert!(consumed, "horizontal scroll key {code:?} (physical={use_physical}) must be consumed");
+            assert!(
+                (scroll_x_offset(&rt, "wide") - expected_x).abs() < 1e-4,
+                "after {code:?} (physical={use_physical}), expected x={expected_x}, got {}",
+                scroll_x_offset(&rt, "wide")
+            );
+        }
+
+        // Unrelated vertical or modified keys do not scroll x.
+        assert!(!send(&mut rt, PhysicalKeyCode::ArrowDown, Key::Down, plain));
+        assert!(!send(&mut rt, PhysicalKeyCode::ArrowUp, Key::Up, plain));
+        assert!(!send(&mut rt, PhysicalKeyCode::ArrowRight, Key::Right, Mods { shift: true, ..plain }));
+        assert!(!send(&mut rt, PhysicalKeyCode::ArrowRight, Key::Right, Mods { ctrl: true, ..plain }));
+        assert!((scroll_x_offset(&rt, "wide") - 270.0).abs() < 1e-4);
+
+        assert!(
+            content_left(&rt, "content") < -200.0,
+            "painted content rect must follow horizontal scroll offset (physical={use_physical}), got {}",
+            content_left(&rt, "content")
+        );
+        assert_eq!(rt.state.builds.get() - builds_before, 0, "horizontal keyboard scroll must not rebuild view");
+        assert_eq!(rt.stats.commits - commits_before, 0, "horizontal keyboard scroll must not run commits");
+        assert_eq!(rt.live_only_events() - live_skips_before, 0);
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(
+            offsets.borrow().iter().any(|&(x, src)| x > 200.0 && src == ScrollSource::Direct),
+            "on_scroll_offset must fire with ScrollSource::Direct (physical={use_physical}): {:?}",
+            offsets.borrow()
+        );
+    }
+
+    let scroll_warns: Vec<_> = crate::tooling::perf_warn::take_log()
+        .into_iter()
+        .filter(|l| l.contains("of a scroll"))
+        .collect();
+    assert!(scroll_warns.is_empty(), "horizontal keyboard scroll must not trip scroll-commit warnings: {scroll_warns:?}");
+}
+
+#[test]
+fn keyboard_horizontal_scroll_x_rtl_follows_visual_arrows_and_logical_home_end() {
+    fn view(s: &PlainState, _: &mut Cx<PlainState>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        col()
+            .key("wide")
+            .focusable(true)
+            .dir(Direction::Rtl)
+            .size(300.0, 120.0)
+            .scroll_x()
+            .child(el().key("content").size(1200.0, 120.0).min_w(1200.0))
+    }
+
+    let mut rt = Runtime::new(
+        PlainState { builds: Cell::new(0), offsets: Rc::new(RefCell::new(Vec::new())), count: 0 },
+        view,
+        (300.0, 120.0),
+        Env::default(),
+    );
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("wide", false));
+    rt.frame(0.016);
+    let builds_before = rt.state.builds.get();
+
+    // RTL starts at right edge (offset 0): Left reveals content to the left, Right returns toward start.
+    for (key, expected_x) in [
+        (Key::Left, 40.0),
+        (Key::Right, 0.0),
+        (Key::Right, 0.0),
+        (Key::PageDown, 270.0),
+        (Key::PageUp, 0.0),
+        (Key::End, 900.0),
+        (Key::Left, 900.0),
+        (Key::Home, 0.0),
+    ] {
+        rt.core_mut().take_key_consumed();
+        rt.key(key_ev(key.clone(), false));
+        rt.frame(0.016);
+        assert!(rt.core_mut().take_key_consumed(), "RTL scroll key {key:?} must be consumed");
+        assert!(
+            (scroll_x_offset(&rt, "wide") - expected_x).abs() < 1e-4,
+            "RTL after {key:?}: expected x={expected_x}, got {}",
+            scroll_x_offset(&rt, "wide")
+        );
+    }
+    assert_eq!(rt.state.builds.get() - builds_before, 0, "RTL horizontal keyboard scroll must not rebuild view");
+}
+
+#[test]
+fn keyboard_scroll_xy_moves_both_axes_and_scroll_y_ignores_left_right() {
+    struct AxisCase {
+        scroll_xy_mode: bool,
+        content_w: f32,
+        content_h: f32,
+        builds: Cell<usize>,
+    }
+    fn view(s: &AxisCase, _: &mut Cx<AxisCase>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        let vp = col().key("vp").focusable(true).size(300.0, 200.0);
+        let vp = if s.scroll_xy_mode {
+            vp.scroll_xy()
+        } else {
+            vp.scroll(ScrollSpec { stick_bottom: false })
+        };
+        vp.child(el().size(s.content_w, s.content_h).min_w(s.content_w).min_h(s.content_h))
+    }
+
+    // 1. scroll_xy overflowing on both axes: arrows scroll their own axis; Page/Home/End scroll y.
+    let mut rt = Runtime::new(
+        AxisCase { scroll_xy_mode: true, content_w: 1200.0, content_h: 1000.0, builds: Cell::new(0) },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("vp", false));
+    rt.frame(0.016);
+    let builds_before = rt.state.builds.get();
+
+    for (key, want_x, want_y) in [
+        (Key::Right, 40.0, 0.0),
+        (Key::Down, 40.0, 40.0),
+        (Key::Left, 0.0, 40.0),
+        (Key::Up, 0.0, 0.0),
+        (Key::PageDown, 0.0, 180.0),
+        (Key::End, 0.0, 800.0),
+        (Key::Home, 0.0, 0.0),
+    ] {
+        rt.key(key_ev(key.clone(), false));
+        rt.frame(0.016);
+        assert!(
+            (scroll_x_offset(&rt, "vp") - want_x).abs() < 1e-4 && (scroll_offset(&rt, "vp") - want_y).abs() < 1e-4,
+            "scroll_xy both axes after {key:?}: want ({want_x}, {want_y}), got ({}, {})",
+            scroll_x_offset(&rt, "vp"),
+            scroll_offset(&rt, "vp")
+        );
+    }
+    assert_eq!(rt.state.builds.get() - builds_before, 0);
+
+    // 2. scroll_xy overflowing only horizontally: Page/Home/End act on x; Down is ignored.
+    let mut rt_x_only = Runtime::new(
+        AxisCase { scroll_xy_mode: true, content_w: 1200.0, content_h: 100.0, builds: Cell::new(0) },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    rt_x_only.frame(0.016);
+    rt_x_only.update(|_, tx| tx.focus("vp", false));
+    rt_x_only.frame(0.016);
+    for (key, want_x) in [(Key::Right, 40.0), (Key::PageDown, 310.0), (Key::End, 900.0), (Key::Home, 0.0)] {
+        rt_x_only.key(key_ev(key, false));
+        rt_x_only.frame(0.016);
+        assert!((scroll_x_offset(&rt_x_only, "vp") - want_x).abs() < 1e-4);
+    }
+    rt_x_only.core_mut().take_key_consumed();
+    rt_x_only.key(key_ev(Key::Down, false));
+    rt_x_only.frame(0.016);
+    assert!(!rt_x_only.core_mut().take_key_consumed());
+
+    // 3. scroll_y unchanged: Left and Right are ignored; Down scrolls vertically.
+    let mut rt_y = Runtime::new(
+        AxisCase { scroll_xy_mode: false, content_w: 300.0, content_h: 1000.0, builds: Cell::new(0) },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    rt_y.frame(0.016);
+    rt_y.update(|_, tx| tx.focus("vp", false));
+    rt_y.frame(0.016);
+    for key in [Key::Left, Key::Right] {
+        rt_y.core_mut().take_key_consumed();
+        rt_y.key(key_ev(key, false));
+        rt_y.frame(0.016);
+        assert!(!rt_y.core_mut().take_key_consumed(), "scroll_y must ignore Left/Right");
+    }
+    rt_y.key(key_ev(Key::Down, false));
+    rt_y.frame(0.016);
+    assert_eq!(scroll_offset(&rt_y, "vp"), 40.0);
+    assert_eq!(scroll_x_offset(&rt_y, "vp"), 0.0);
+}
+
+#[test]
+fn keyboard_horizontal_scroll_preserves_child_text_input_and_on_key_precedence() {
+    struct State {
+        edit: TextEdit,
+        intercept_right: bool,
+        custom_right: usize,
+        builds: Cell<usize>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        let field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .key("field")
+            .size(200.0, 40.0)
+            .on_edit(|s: &mut State| &mut s.edit);
+        row()
+            .key("wide")
+            .focusable(true)
+            .size(300.0, 80.0)
+            .scroll_x()
+            .on_key(|s: &mut State, ev, _| {
+                if s.intercept_right && ev.key == Key::Right {
+                    s.custom_right += 1;
+                    return true;
+                }
+                false
+            })
+            .child(
+                row()
+                    .w(1200.0)
+                    .min_w(1200.0)
+                    .h(80.0)
+                    .child(field)
+                    .child(el().size(1000.0, 40.0)),
+            )
+    }
+
+    let mut edit = TextEdit::new("hello");
+    edit.set_caret(3);
+    let mut rt = Runtime::new(
+        State { edit, intercept_right: false, custom_right: 0, builds: Cell::new(0) },
+        view,
+        (300.0, 80.0),
+        Env::default(),
+    );
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.016);
+
+    // Focused text input keeps Left, Right, Home, and End (and ancestor scroll_x does not take PageDown).
+    for (key, want_caret) in [
+        (Key::Left, (2, 2)),
+        (Key::Right, (3, 3)),
+        (Key::Home, (0, 0)),
+        (Key::End, (5, 5)),
+    ] {
+        rt.key(key_ev(key.clone(), false));
+        rt.frame(0.016);
+        assert_eq!(rt.state.edit.range(), want_caret, "child text input must handle {key:?}");
+        assert_eq!(scroll_x_offset(&rt, "wide"), 0.0, "child text input {key:?} must not scroll ancestor scroll_x");
+    }
+
+    rt.key(key_ev(Key::PageDown, false));
+    rt.frame(0.016);
+    assert_eq!(scroll_x_offset(&rt, "wide"), 0.0, "PageDown in child input must not scroll ancestor scroll_x");
+
+    // Focused scroll_x itself: custom on_key intercepts Right, declined End/Left scroll x without rebuilds.
+    rt.update(|s, tx| {
+        s.intercept_right = true;
+        tx.focus("wide", false);
+    });
+    rt.frame(0.016);
+    rt.key(key_ev(Key::Right, false));
+    rt.frame(0.016);
+    assert_eq!(rt.state.custom_right, 1);
+    assert_eq!(scroll_x_offset(&rt, "wide"), 0.0, "consumed on_key must prevent built-in horizontal scroll");
+
+    let builds_before = rt.state.builds.get();
+    rt.key(key_ev(Key::End, false));
+    rt.frame(0.016);
+    assert!((scroll_x_offset(&rt, "wide") - 900.0).abs() < 1e-4);
+    rt.key(key_ev(Key::Left, false));
+    rt.frame(0.016);
+    assert!((scroll_x_offset(&rt, "wide") - 860.0).abs() < 1e-4);
+    assert_eq!(rt.state.builds.get() - builds_before, 0);
+}
+
+#[test]
+fn keyboard_horizontal_scroll_in_directional_focus_and_outer_vertical_scroll() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("outer")
+            .size(300.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .directional_focus()
+            .child(
+                row()
+                    .key("wide")
+                    .focusable(true)
+                    .size(300.0, 80.0)
+                    .min_h(80.0)
+                    .scroll_x()
+                    .child(el().size(1200.0, 80.0).min_w(1200.0)),
+            )
+            .child(el().key("below").focusable(true).size(300.0, 80.0).min_h(80.0))
+            .child(el().size(300.0, 1000.0).min_h(1000.0))
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::default());
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("wide", false));
+    rt.frame(0.016);
+
+    // Focused scroll_x keeps Right and End on x rather than yielding to directional focus or outer scroll_y.
+    rt.key(key_ev(Key::Right, false));
+    rt.frame(0.016);
+    assert_eq!(focused_element_key(&rt).as_deref(), Some("wide"));
+    assert!((scroll_x_offset(&rt, "wide") - 40.0).abs() < 1e-4);
+
+    rt.key(key_ev(Key::End, false));
+    rt.frame(0.016);
+    assert!((scroll_x_offset(&rt, "wide") - 900.0).abs() < 1e-4);
+    assert_eq!(scroll_offset(&rt, "outer"), 0.0);
+
+    // Down is not owned by x-only scroll_x, so directional focus moves to the sibling below.
+    rt.key(key_ev(Key::Down, false));
+    rt.frame(0.016);
+    assert_eq!(focused_element_key(&rt).as_deref(), Some("below"));
+
+    // Once focus leaves scroll_x, PageDown scrolls the enclosing vertical viewport.
+    rt.key(key_ev(Key::PageDown, false));
+    rt.frame(0.016);
+    assert!(scroll_offset(&rt, "outer") > 100.0);
+    assert!((scroll_x_offset(&rt, "wide") - 900.0).abs() < 1e-4);
 }
