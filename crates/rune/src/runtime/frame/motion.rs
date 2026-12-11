@@ -365,8 +365,8 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn has_immediate_wake_pending(&self) -> bool {
-        self.frame.pending.has_immediate_wake(self.clock)
-            || self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock)
+        self.frame.pending.has_immediate_wake_at(self.clock, self.frame.wall_now_ns(self.clock))
+            || self.frame.next_wake_deadline(self.clock).is_some_and(|t| t <= self.clock)
     }
 
     /// Latches any `Live<T>`, `LiveShape`, `Pixels`, or live-size publication that arrived while a

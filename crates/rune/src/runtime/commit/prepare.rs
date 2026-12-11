@@ -134,6 +134,7 @@ impl RuntimeCore {
             edr_headroom_read: false,
             shader_status_reads: Vec::new(),
             network_status_read: false,
+            view_wall_wake: None,
             app_drag_pointer: None,
             app_drag_read: 0,
             // The rects the window last laid out, as its next frame reads them, so a view that

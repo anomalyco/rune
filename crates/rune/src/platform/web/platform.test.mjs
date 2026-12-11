@@ -2493,3 +2493,80 @@ test('pngBytes downscales >4 MP images, retries once at 0.5x on oversize PNG, an
         Object.defineProperty(globalThis, 'OffscreenCanvas', { value: origOffscreen, configurable: true });
     }
 });
+
+test('viewport emits clock_change on visibilitychange resume after timezone change or coarse wall-clock drift', async () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    let fakeWallMs = 1_768_435_200_000;
+    let fakeMonoMs = 1_000;
+    let fakeTzOffset = 0;
+
+    const origDateNow = Date.now;
+    const origGetTzOffset = Date.prototype.getTimezoneOffset;
+    const origPerfNow = performance.now.bind(performance);
+    Date.now = () => fakeWallMs;
+    Date.prototype.getTimezoneOffset = () => fakeTzOffset;
+    performance.now = () => fakeMonoMs;
+
+    try {
+        const events = [];
+        const dispose = viewport(doc.createElement('canvas'), (raw) => events.push(JSON.parse(raw)), false);
+        await Promise.resolve();
+        events.length = 0;
+
+        // Hide tab at t=0.
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        events.length = 0;
+
+        // Small sub-threshold jitter (100 ms) must not emit clock_change.
+        fakeWallMs += 500;
+        fakeMonoMs += 400;
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        assert.equal(events.some((e) => e.kind === 'clock_change'), false);
+
+        // Background sleep: wall clock advances 120 s while monotonic performance.now() barely moves.
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        events.length = 0;
+        fakeWallMs += 120_000;
+        fakeMonoMs += 50;
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        assert.deepEqual(
+            events.filter((e) => e.kind === 'clock_change'),
+            [{ kind: 'clock_change', change: 'significant_time' }],
+        );
+
+        // Backward wall-clock jump reports system_clock.
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        events.length = 0;
+        fakeWallMs -= 10_000;
+        fakeMonoMs += 100;
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        assert.deepEqual(
+            events.filter((e) => e.kind === 'clock_change'),
+            [{ kind: 'clock_change', change: 'system_clock' }],
+        );
+
+        // Time zone offset shift reports time_zone.
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        events.length = 0;
+        fakeTzOffset = -600;
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        assert.deepEqual(
+            events.filter((e) => e.kind === 'clock_change'),
+            [{ kind: 'clock_change', change: 'time_zone' }],
+        );
+
+        dispose();
+    } finally {
+        Date.now = origDateNow;
+        Date.prototype.getTimezoneOffset = origGetTzOffset;
+        performance.now = origPerfNow;
+    }
+});

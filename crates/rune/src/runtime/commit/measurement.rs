@@ -30,6 +30,8 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
     pub(in crate::runtime) shader_statuses: cx::shader_status::ShaderStatusCell,
     pub(in crate::runtime) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    pub(in crate::runtime) clock_generation: Rc<std::cell::Cell<u64>>,
+    pub(in crate::runtime) wall_now_ns: Rc<std::cell::Cell<i128>>,
     pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(in crate::runtime) maximized: bool,
     pub(in crate::runtime) full_screen: bool,
@@ -109,6 +111,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) edr_headroom_read: bool,
     pub(in crate::runtime) shader_status_reads: Vec<u64>,
     pub(in crate::runtime) network_status_read: bool,
+    pub(in crate::runtime) view_wall_wake: Option<i128>,
     pub(in crate::runtime) app_drag_pointer: Option<[f32; 2]>,
     pub(in crate::runtime) app_drag_read: u8,
     /// `Rc`-shared snapshot of the last commit's read layout rects, anchor placements, and

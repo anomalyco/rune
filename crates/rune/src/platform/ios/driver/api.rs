@@ -57,6 +57,7 @@ pub(in crate::platform::ios) trait IosApp {
     /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
     /// true). Returns `true` when the runtime is stale and should redraw once visible.
     fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool;
+    fn notify_clock_change(&mut self, kind: crate::ClockChangeKind);
     /// Scrolls the focused or primary vertical scrollable container to the top.
     fn scroll_to_top(&mut self) -> bool;
     fn will_terminate(&mut self);

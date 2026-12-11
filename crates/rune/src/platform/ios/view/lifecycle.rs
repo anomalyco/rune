@@ -123,6 +123,15 @@ unsafe fn deliver_notification(view: &Retained<AnyObject>, kind: LifecycleNotifi
                 let scale = read_view_text_scale(&**view);
                 step_view_retained(view, Event::TextScaleChanged(scale));
             }
+            LifecycleNotification::TimeZoneChanged => {
+                step_view_retained(view, Event::ClockChanged(crate::ClockChangeKind::TimeZoneChanged));
+            }
+            LifecycleNotification::SystemClockChanged => {
+                step_view_retained(view, Event::ClockChanged(crate::ClockChangeKind::SystemClockAdjusted));
+            }
+            LifecycleNotification::SignificantTimeChange => {
+                step_view_retained(view, Event::ClockChanged(crate::ClockChangeKind::SignificantTimeChange));
+            }
         }
     }
 }

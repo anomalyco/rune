@@ -240,6 +240,7 @@ impl RuntimeCore {
         let (reads, caret_read) = (self.commit.layout_seen.reads.clone(), self.edit.caret_watch);
         let (window_size_read, edr_headroom_read, network_status_read) = (self.commit.reuse.window_size_read, self.host.edr_headroom_read, self.host.network_status_read);
         let shader_status_reads = if view_reads { self.host.shader_status_reads.clone() } else { Vec::new() };
+        let view_wall_wake = self.frame.view_wall_wake();
         let (mut m, text) = self.measurement(app, true);
         m.layout_reads = reads;
         m.caret_read = caret_read;
@@ -248,6 +249,7 @@ impl RuntimeCore {
             m.edr_headroom_read = edr_headroom_read;
             m.shader_status_reads = shader_status_reads;
             m.network_status_read = network_status_read;
+            m.view_wall_wake = view_wall_wake;
         }
         (m, text)
     }

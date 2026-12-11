@@ -155,7 +155,7 @@ impl RuntimeCore {
             caret, caret_read: false, window_size_read: false,
             wm_state: self.host.wm_state, wm_state_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
@@ -252,6 +252,9 @@ impl Measurement<'_> {
             shader_status_reads: Default::default(),
             network_status: self.network_status.clone(),
             network_status_read: std::cell::Cell::new(false),
+            clock_generation: self.clock_generation.clone(),
+            wall_now_ns: self.wall_now_ns.clone(),
+            wall_wake: std::cell::Cell::new(None),
             display_features: self.display_features.clone(),
             layout: self.layout_seen.clone(),
             layout_reads: Default::default(),
@@ -492,6 +495,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
@@ -596,6 +600,10 @@ impl Measurement<'_> {
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
             self.network_status_read = cx.network_status_read.get() || replayed.network_status;
+            self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.app_drag_read = cx.app_drag_read.get();
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
@@ -711,6 +719,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
     pub(in crate::runtime) network_status_read: Option<bool>,
+    pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
     pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
     pub(in crate::runtime) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,

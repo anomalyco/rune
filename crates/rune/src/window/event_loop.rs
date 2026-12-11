@@ -309,6 +309,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         clipboard_watch: crate::clipboard::watch::ClipboardWatch::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
         network_watch: crate::platform::network::NetworkWatch::default(),
+        clock_watch: crate::clock::ClockWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),
         free_overlay_slots: Vec::new(),

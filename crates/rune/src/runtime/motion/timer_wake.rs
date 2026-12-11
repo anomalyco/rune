@@ -4,7 +4,9 @@
 use super::*;
 
 mod deadlines;
+mod wall;
 use deadlines::KeyedWakeDeadline;
+use wall::WallWakeState;
 
 /// Frame loop, timer wake deadlines, action queue, pending transaction, live value latch,
 /// tracing and hot-reload session state owned by [`RuntimeCore`]. Under `#[repr(C)]`, the
@@ -60,6 +62,7 @@ pub(crate) struct FrameState {
     pub(super) live_only_check: bool,
     wake_deadlines: Vec<f64>,
     keyed_wakes: Vec<KeyedWakeDeadline>,
+    wall_wakes: WallWakeState,
     #[cfg(test)]
     keyed_wake_mutations: u64,
     timer_wake: TimerWake,
@@ -82,6 +85,7 @@ impl FrameState {
             pending: Tx::default(),
             wake_deadlines: Vec::new(),
             keyed_wakes: Vec::new(),
+            wall_wakes: WallWakeState::default(),
             #[cfg(test)]
             keyed_wake_mutations: 0,
             timer_wake: Default::default(),
@@ -407,7 +411,7 @@ impl RuntimeCore {
     /// its drawable: its timers count from it, and nothing polls again unless another came due.
     pub(crate) fn poll_hidden(&mut self, app: &mut dyn AppDriver) -> bool {
         let now = self.now_clock();
-        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline().is_none_or(|t| t > now) {
+        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline(now).is_none_or(|t| t > now) {
             self.cancel_timer_frame();
             return self.needs_commit();
         }
@@ -421,7 +425,7 @@ impl RuntimeCore {
     /// `(stale, true)`. Otherwise schedules the poll's wakes and reports `(stale, false)`.
     pub(crate) fn poll_hidden_or_arm_follow_up(&mut self, app: &mut dyn AppDriver) -> (bool, bool) {
         let now = self.now_clock();
-        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline().is_none_or(|t| t > now) {
+        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline(now).is_none_or(|t| t > now) {
             self.cancel_timer_frame();
             return (self.needs_commit(), self.has_pending_input() || self.drag_ends_pending());
         }
@@ -443,13 +447,16 @@ impl RuntimeCore {
         self.frame.schedule_pending_wakes_from(self.clock);
         // Due timers are spent with or without a poll, as a frame spends them; one left due
         // would wake the host again every frame interval.
-        self.frame.drain_due_wakes_at(self.clock);
+        let view_wall_due = self.frame.drain_due_wakes_at(self.clock);
+        if view_wall_due {
+            self.commit.dirty = true;
+        }
         // A glyph mask cache write that came due while nothing draws (`mask_cache`).
-        let _ = self.text.mask_cache_frame(false);
+        drop(self.text.mask_cache_frame(false));
         let patched = self.patch_pending();
         let has_poll = app.has_poll() && !self.is_panicked();
         let has_playground = app.playground().is_some_and(|p| p.polls());
-        if !has_poll && !has_playground { return patched; }
+        if !has_poll && !has_playground { return patched || view_wall_due; }
         let queued = self.frame.queue.len();
         let mut one = self.transaction(app);
         let mut shared_changed = false;
@@ -499,7 +506,7 @@ impl RuntimeCore {
         } else {
             false
         };
-        let stale = changed || (!dirty_before && self.commit.dirty) || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before || one.frame_work() || patched || asks_frame || recheck_armed || self.frame.queue.len() > queued;
+        let stale = changed || view_wall_due || (!dirty_before && self.commit.dirty) || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before || one.frame_work() || patched || asks_frame || recheck_armed || self.frame.queue.len() > queued;
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
@@ -517,7 +524,7 @@ impl RuntimeCore {
     pub(crate) fn resting_wake(&mut self, app: &mut dyn AppDriver) -> Option<bool> {
         if !self.rests() { return None; }
         let stale = self.poll_alone(app);
-        let steps = self.frame.pending.has_immediate_wake(self.clock);
+        let steps = self.frame.pending.has_immediate_wake_at(self.clock, self.frame.wall_now_ns(self.clock));
         // A starved fill's wake draws the frame that resumes it; the poll alone never does.
         Some(stale || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
     }
@@ -584,7 +591,7 @@ impl RuntimeCore {
     /// The last poll asked for the next frame (`wake_after(ZERO)`, due at once): it steps
     /// something every frame.
     fn steps_frames(&self) -> bool {
-        self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock)
+        self.frame.next_wake_deadline(self.clock).is_some_and(|t| t <= self.clock)
     }
 }
 

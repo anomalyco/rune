@@ -222,6 +222,10 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.notify_url_change(app, url))
     }
 
+    pub(super) fn apply_clock_change(&mut self, event: &serde_json::Value) -> bool {
+        self.driver(|rt, app| super::web_math::platform_events::apply_clock_change(rt, app, event))
+    }
+
     pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
         self.driver(|rt, app| rt.resolve_popup(app, picked))
     }

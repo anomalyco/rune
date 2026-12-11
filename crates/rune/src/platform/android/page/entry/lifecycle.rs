@@ -540,6 +540,12 @@ impl<S: 'static> TypedPage<S> {
         stale || rt.core().stale()
     }
 
+    pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
+        if let Some(rt) = &mut self.rt {
+            rt.notify_clock_change(kind);
+        }
+    }
+
     pub(in super::super) fn take_shell_action_inner(&mut self) -> PageShellAction {
         let Some(rt) = &mut self.rt else {
             return PageShellAction::None;

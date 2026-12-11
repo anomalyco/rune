@@ -212,6 +212,9 @@ tx_cold_fields! {
             recheck_held_drag: Vec<String>,
             /// `Tx::announce`: screen-reader announcements queued during this handler, in call order.
             announcements: Vec<(String, crate::LiveRegion)>,
+            /// Unkeyed wall-clock wake deadlines (nanoseconds since `UNIX_EPOCH`) queued via
+            /// `Tx::wake_at_wall_time` or `Tx::wake_at_unix`.
+            wall_wakes: Vec<i128>,
         }
 
         or {

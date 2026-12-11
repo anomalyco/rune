@@ -411,6 +411,12 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         host.runtime().stale()
     }
 
+    fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().notify_clock_change(kind);
+        }
+    }
+
     fn scroll_to_top(&mut self) -> bool {
         self.host
             .as_mut()

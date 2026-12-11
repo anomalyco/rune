@@ -30,6 +30,9 @@ pub(crate) enum Event {
     Backgrounded,
     /// `UIApplicationDidReceiveMemoryWarningNotification` (or `didReceiveMemoryWarning`).
     MemoryWarning,
+    /// `NSSystemTimeZoneDidChangeNotification`, `NSSystemClockDidChangeNotification`, or
+    /// `UIApplicationSignificantTimeChangeNotification`.
+    ClockChanged(crate::ClockChangeKind),
     /// `UIApplicationWillTerminateNotification`.
     WillTerminate,
     /// `layoutSubviews` reported bounds and scale in points.
@@ -175,6 +178,7 @@ pub(crate) enum Effect {
         secs: f64,
     },
     KeysLost,
+    ClockChanged(crate::ClockChangeKind),
     DrawFrame { target_timestamp: Option<f64> },
     Shutdown,
 }

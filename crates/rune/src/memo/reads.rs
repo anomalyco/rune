@@ -15,10 +15,10 @@ mod api;
 mod dep_scratch;
 
 pub(crate) use api::{
-    read_anchor_placement, read_caret, read_edr_headroom, read_field_selection,
-    read_keyboard_resizes_viewport, read_layout, read_layout_with, read_network_status,
-    read_popup_open, read_selection, read_shader_status, read_unoccluded_viewport_size,
-    read_visible_viewport, read_window_size,
+    read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
+    read_network_status, read_popup_open, read_selection, read_shader_status,
+    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_size,
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -57,6 +57,12 @@ pub(super) enum Read {
     ShaderStatus(crate::runtime::ShaderStatusCell, u64, crate::ShaderStatus),
     /// A `Cx::network_status` read: its live shared cell and the sanitized status it returned.
     NetworkStatus(Rc<Cell<crate::NetworkStatus>>, crate::NetworkStatus),
+    /// A `Cx::clock_generation` read: its live shared generation cell and the value it returned.
+    ClockGeneration(Rc<Cell<u64>>, u64),
+    /// A `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request: the live wall-time cell and the
+    /// armed wall-clock deadline (nanoseconds since `UNIX_EPOCH`). Holds until wall time reaches
+    /// the deadline, and replays the deadline toward the enclosing view on memo reuse.
+    WallWake(Rc<Cell<i128>>, i128),
 }
 
 impl PartialEq for Read {
@@ -75,6 +81,8 @@ impl PartialEq for Read {
             (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
             (Read::NetworkStatus(a, x), Read::NetworkStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ClockGeneration(a, x), Read::ClockGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -105,6 +113,8 @@ impl Seen {
             Read::EdrHeadroom(cell, value) => cell.get() == *value,
             Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
             Read::NetworkStatus(cell, value) => cell.get() == *value,
+            Read::ClockGeneration(cell, generation) => cell.get() == *generation,
+            Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
         }
     }
 }
@@ -136,6 +146,13 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
             Read::NetworkStatus(..) => replayed.network_status = true,
+            Read::ClockGeneration(..) => {}
+            Read::WallWake(_, deadline_ns) => {
+                replayed.wall_wake = Some(match replayed.wall_wake {
+                    Some(cur) => cur.min(*deadline_ns),
+                    None => *deadline_ns,
+                });
+            }
         }
     }
 }
@@ -186,6 +203,7 @@ pub(crate) struct Replayed {
     pub(crate) edr_headroom: bool,
     pub(crate) shader_statuses: Vec<u64>,
     pub(crate) network_status: bool,
+    pub(crate) wall_wake: Option<i128>,
     pub(crate) retained_seen: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }

@@ -432,6 +432,9 @@ impl<S: 'static> WindowSpec<S> {
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
         /// Runs when the system sleeps, wakes, locks/unlocks the screen, or changes the active user session, like [`App::on_power`].
         on_power(f: fn(&mut S, crate::PowerEvent, &mut crate::Tx));
+        /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
+        /// [`App::on_clock_change`].
+        on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut crate::Tx));
         /// Runs when the OS clipboard changes, like [`App::on_clipboard_change`].
         on_clipboard_change(f: fn(&mut S, &mut crate::Tx));
         /// Receives links opened with the app, like `App::on_open_url`.

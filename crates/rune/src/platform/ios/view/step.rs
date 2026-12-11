@@ -440,6 +440,12 @@ unsafe fn run_event(
                         queue.push_back(Event::Wake);
                     }
                 }
+                Effect::ClockChanged(kind) => {
+                    inner.app.notify_clock_change(kind);
+                    if inner.state.can_draw() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
                 Effect::ScrollToTop => {
                     if inner.app.scroll_to_top() {
                         queue.push_back(Event::Wake);

@@ -268,6 +268,9 @@ impl<T: 'static> OverlaySpec<T> {
 
     overlay_setters! { @opt
         on_focus(f: fn(&mut T, bool, &mut crate::Tx)) => runtime.on_focus;
+        /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
+        /// [`App::on_clock_change`](crate::App::on_clock_change).
+        on_clock_change(f: fn(&mut T, crate::ClockChangeKind, &mut crate::Tx)) => runtime.on_clock_change;
         /// Fallback handler for text-field menus when native pop-ups are unavailable, like
         /// [`App::on_field_menu`](crate::App::on_field_menu).
         ///

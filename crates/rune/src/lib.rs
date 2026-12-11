@@ -36,6 +36,7 @@ mod window;
 pub mod a11y;
 pub mod app_drag;
 pub mod clipboard;
+pub mod clock;
 pub mod compose;
 pub mod credentials;
 pub mod drag_out;
@@ -286,6 +287,7 @@ pub use popup_menu::{
     FieldMenuContext, FieldMenuRequest, PopupAnchor, PopupEntry, PopupItem, PopupMenu,
     PopupMenuError, PopupMenuRequest, PopupMenuStyle, popup_menu_supported,
 };
+pub use clock::ClockChangeKind;
 pub use power::{PowerEvent, system_idle_time};
 #[cfg(not(target_arch = "wasm32"))]
 pub use present::ThreadedPresenter;

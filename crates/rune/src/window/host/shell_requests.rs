@@ -259,6 +259,23 @@ impl Host {
         self.flush_rest_side_effects(event_loop);
     }
 
+    /// Delivers a desktop OS wall-clock, time-zone, or sleep/wake notification inside this host's
+    /// turn scope, re-evaluating wall-clock deadlines and draining any resulting state changes.
+    pub(in crate::window) fn clock_change_in_turn(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        kind: crate::ClockChangeKind,
+    ) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        self.app.with_driver(&mut |core, driver| {
+            core.notify_clock_change_with_driver(driver, kind);
+        });
+        self.drain(event_loop, false);
+        self.publish();
+    }
+
     /// Windows: runs [`Self::look`] and flushes `Tx` side effects if covering the window invoked
     /// `App::on_rest`. Returns `true` if shell dispatch finished the host or began exiting.
     #[cfg(target_os = "windows")]

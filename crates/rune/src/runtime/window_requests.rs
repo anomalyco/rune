@@ -196,6 +196,11 @@ pub(crate) struct HostState {
     pub(crate) network_status_read: bool,
     /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
     pub(crate) has_on_network_change: bool,
+    /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
+    pub(crate) clock_generation: Rc<std::cell::Cell<u64>>,
+    /// Current wall-clock timestamp (nanoseconds since `UNIX_EPOCH`) refreshed before every view measure
+    /// so `Cx::wall_time` and `Read::WallWake` stay consistent across views and memos.
+    pub(crate) wall_now_ns: Rc<std::cell::Cell<i128>>,
     /// Shared `PopupMenuRequest::is_open` flag for the currently open fallback pop-up menu.
     pub(in crate::runtime) popup_fallback_request_open: Option<Rc<std::cell::Cell<bool>>>,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
@@ -387,6 +392,8 @@ impl HostState {
             network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
             network_status_read: false,
             has_on_network_change: false,
+            clock_generation: Rc::new(std::cell::Cell::new(0)),
+            wall_now_ns: Rc::new(std::cell::Cell::new(0)),
             popup_fallback_request_open: None,
             #[cfg(test)]
             force_popup_menu_fallback: false,

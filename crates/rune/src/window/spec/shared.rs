@@ -32,6 +32,7 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    pub(crate) on_clock_change: Option<crate::clock::OnClockChange<S>>,
     #[allow(clippy::type_complexity)]
     pub(crate) on_frame_landed: Option<std::sync::Arc<dyn Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
@@ -165,7 +166,7 @@ impl<S: 'static> SharedWindowSpec<S> {
         Self {
             key, title, size, min_size: None, view,
             poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
-            on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_frame_landed: None, on_ime: None,
+            on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_clock_change: None, on_frame_landed: None, on_ime: None,
             on_back_gesture: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_event: None,
@@ -237,6 +238,9 @@ impl<S: 'static> SharedWindowSpec<S> {
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
         /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
         on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => on_network_change;
+        /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
+        /// [`App::on_clock_change`](crate::App::on_clock_change).
+        on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => on_clock_change;
         /// Handles IME events for a custom editor in this window.
         on_ime(f: fn(&mut S, &Ime, &mut Tx) -> bool) => on_ime;
         /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).

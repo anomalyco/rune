@@ -13,7 +13,7 @@ impl RuntimeCore {
         if !self.rests_but_motion() { return None; }
         let stale = self.poll_alone(app);
         let frame = stale || self.stale() || self.host.window_frame.is_some() || self.host.window_opacity.is_some()
-            || self.frame.pending.has_immediate_wake(self.clock)
+            || self.frame.pending.has_immediate_wake_at(self.clock, self.frame.wall_now_ns(self.clock))
             || self.commit.virtual_fill.resuming(self.clock)
             || self.commit.virtual_items.fill_resuming(self.clock);
         self.resting_wake_frame(frame);

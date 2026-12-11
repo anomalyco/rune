@@ -5,11 +5,13 @@ import android.app.Activity
 import android.app.LocaleManager
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ClipDescription
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
@@ -132,6 +134,7 @@ open class RuneView @JvmOverloads constructor(
     @Volatile
     private var destroyed = false
     private var componentCallbacks: ComponentCallbacks2? = null
+    private var clockReceiver: BroadcastReceiver? = null
     private var crossWindowBlurListener: Consumer<Boolean>? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -324,6 +327,7 @@ open class RuneView @JvmOverloads constructor(
         registerAccessibilityObservers()
         registerNetworkCallback()
         registerComponentCallbacks()
+        registerClockReceiver()
         syncSystemAppearance()
         syncSystemAccessibility()
         syncTextScale()
@@ -334,6 +338,7 @@ open class RuneView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         cancelActiveImeAnimations()
+        unregisterClockReceiver()
         unregisterComponentCallbacks()
         unregisterNetworkCallback()
         unregisterAccessibilityObservers()
@@ -1296,6 +1301,60 @@ open class RuneView @JvmOverloads constructor(
         val scale = density()
         repeat(count) {
             nativeImeAnimationEnd(-1, scale)
+        }
+    }
+
+    private fun registerClockReceiver() {
+        if (detached || destroyed || clockReceiver != null) return
+        val appCtx = context.applicationContext ?: return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val code = when (action) {
+                    Intent.ACTION_TIMEZONE_CHANGED -> CLOCK_CHANGE_TIME_ZONE
+                    Intent.ACTION_TIME_CHANGED -> CLOCK_CHANGE_SYSTEM_CLOCK
+                    Intent.ACTION_DATE_CHANGED -> CLOCK_CHANGE_SIGNIFICANT_TIME
+                    else -> return
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    if (!detached && !destroyed && isAttachedToWindow) {
+                        nativeClockChanged(code)
+                    }
+                } else {
+                    mainHandler.post {
+                        if (!detached && !destroyed && isAttachedToWindow) {
+                            nativeClockChanged(code)
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_DATE_CHANGED)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                appCtx.registerReceiver(receiver, filter)
+            }
+            clockReceiver = receiver
+        } catch (_: Throwable) {
+            // Ignore host environments whose application context rejects dynamic broadcast receivers.
+        }
+    }
+
+    private fun unregisterClockReceiver() {
+        val receiver = clockReceiver ?: return
+        clockReceiver = null
+        val appCtx = context.applicationContext ?: return
+        try {
+            appCtx.unregisterReceiver(receiver)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
         }
     }
 
@@ -2440,6 +2499,7 @@ open class RuneView @JvmOverloads constructor(
 
     private fun teardownViewCallbacks() {
         detached = true
+        unregisterClockReceiver()
         unregisterComponentCallbacks()
         mousePrimaryPressed = false
         imeEnabled = false
@@ -2593,6 +2653,7 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeDetachForConfigChange(): Long
     private external fun nativeReattach(token: Long): Boolean
     private external fun nativeTrimMemory(level: Int)
+    private external fun nativeClockChanged(kind: Int)
     private external fun nativeDestroy()
     private external fun nativeFilePickResult(
         requestId: Long,
@@ -2713,6 +2774,9 @@ open class RuneView @JvmOverloads constructor(
             return bytes
         }
 
+        private const val CLOCK_CHANGE_TIME_ZONE = 0
+        private const val CLOCK_CHANGE_SYSTEM_CLOCK = 1
+        private const val CLOCK_CHANGE_SIGNIFICANT_TIME = 2
         /** Refresh-rate floor above standard 60 Hz panels (accounts for 60.02 Hz reports). */
         private const val BASE_REFRESH_HZ: Float = 60.5f
         /** Bounded timeout before an unclaimed config-change parked host is torn down. */

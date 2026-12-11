@@ -615,6 +615,62 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_on_popup_menu(&mut self, f: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>) { self.hooks.on_popup_menu = f; }
 
+    /// Installs or clears [`App::on_clock_change`](crate::App::on_clock_change) directly on this
+    /// runtime (useful in headless tests or embedded hosts).
+    #[inline(always)]
+    pub fn set_on_clock_change(&mut self, f: Option<fn(&mut S, crate::ClockChangeKind, &mut Tx)>) {
+        self.hooks.on_clock_change = f;
+    }
+
+    /// Builder-style helper installing [`App::on_clock_change`](crate::App::on_clock_change) on
+    /// this runtime.
+    #[inline(always)]
+    pub fn on_clock_change(&mut self, f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) {
+        self.hooks.on_clock_change = Some(f);
+    }
+
+    /// Current reactive clock/time-zone generation reported by
+    /// [`Cx::clock_generation`](crate::Cx::clock_generation).
+    #[inline(always)]
+    pub fn clock_generation(&self) -> u64 {
+        self.core().host.clock_generation.get()
+    }
+
+    /// Delivers a system wall-clock, time-zone, or sleep/wake notification to this runtime:
+    /// increments [`Cx::clock_generation`](crate::Cx::clock_generation), invalidates views and
+    /// memos, invokes `on_clock_change` if registered, and immediately re-evaluates all armed
+    /// wall-clock deadlines.
+    pub fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
+        let (core, mut app) = self.split_mut();
+        core.notify_clock_change_with_driver(&mut app, kind);
+    }
+
+    /// Pins this runtime's virtual wall clock to `at` at its current logical clock, advancing
+    /// lock-step with future [`Self::frame`] steps, for deterministic headless testing of
+    /// wall-clock deadlines and clock jumps.
+    #[inline(always)]
+    pub fn set_wall_time(&mut self, at: crate::time::SystemTime) {
+        let clock = self.core().clock;
+        self.core_mut().frame.set_virtual_wall_time(at, clock);
+    }
+
+    /// Advances this runtime's virtual wall clock by `by` without advancing the logical clock
+    /// (simulating sleep/wake or a forward NTP step).
+    #[inline(always)]
+    pub fn advance_wall_time(&mut self, by: std::time::Duration) {
+        let clock = self.core().clock;
+        self.core_mut().frame.advance_virtual_wall_time(by, clock);
+    }
+
+    /// Returns the runtime's current wall-clock time (virtual when set via
+    /// [`Self::set_wall_time`] / [`Self::advance_wall_time`], or
+    /// [`rune::time::system_now`](crate::time::system_now) live).
+    #[inline(always)]
+    pub fn wall_time(&self) -> crate::time::SystemTime {
+        let clock = self.core().clock;
+        self.core().frame.wall_now(clock)
+    }
+
     /// Sets the host caret blink `(on, off)` durations in seconds, or `None` when the OS
     /// disables caret blinking (steady caret). Non-positive or non-finite values disable blinking.
     #[inline(always)]

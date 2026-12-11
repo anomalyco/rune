@@ -394,6 +394,29 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_power(f: fn(&mut S, crate::PowerEvent, &mut Tx)) => on_power;
+        /// Runs on the UI thread when the system time zone, wall clock, or sleep/wake boundary
+        /// changes ([`ClockChangeKind`](crate::ClockChangeKind)).
+        ///
+        /// Rune also increments [`Cx::clock_generation`](crate::Cx::clock_generation), invalidates
+        /// views/memos, and automatically re-evaluates all armed wall-clock deadlines
+        /// ([`Cx::wake_at_wall_time`](crate::Cx::wake_at_wall_time),
+        /// [`Tx::wake_at_wall_time`](crate::Tx::wake_at_wall_time),
+        /// [`Tx::wake_at_unix`](crate::Tx::wake_at_unix)) without polling.
+        ///
+        /// - **macOS:** `NSSystemTimeZoneDidChangeNotification`,
+        ///   `NSSystemClockDidChangeNotification`, and `NSWorkspaceDidWakeNotification`.
+        /// - **iOS:** `NSSystemTimeZoneDidChangeNotification`,
+        ///   `NSSystemClockDidChangeNotification`, and
+        ///   `UIApplicationSignificantTimeChangeNotification`.
+        /// - **Windows:** `WM_TIMECHANGE`, `WM_SETTINGCHANGE`, and
+        ///   `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC`).
+        /// - **Linux:** `timerfd_create(CLOCK_REALTIME)` with `TFD_TIMER_CANCEL_ON_SET` plus
+        ///   `/etc/localtime` / `TZ` change checks.
+        /// - **Android:** `ACTION_TIMEZONE_CHANGED`, `ACTION_TIME_CHANGED`, and
+        ///   `ACTION_DATE_CHANGED`.
+        /// - **Web:** `visibilitychange` foreground resume with `Date.getTimezoneOffset()` and
+        ///   coarse wall-clock drift detection.
+        on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => runtime.on_clock_change;
         /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
         /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
         /// `NSPasteboard.changeCount` poll, Linux Wayland data-control / focused `wl_data_device`
