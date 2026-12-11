@@ -319,6 +319,82 @@ fn span_box_mixed_direction_uses_fragment_range_and_bidi_direction() {
 }
 
 #[test]
+fn span_box_wrapped_rtl_with_ascii_digits_in_ltr_paragraph_keeps_visual_outer_edges() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let box_style = SpanBox::new().bg(KEY_BG).pad(4.0).corners([2.0, 5.0, 6.0, 3.0]).border(RING, 1.0);
+
+    // Wrapped RTL Arabic span containing embedded LTR ASCII digits inside an LTR paragraph.
+    // Both first and last wrapped fragments mix RTL and LTR runs, so open/closed edges must
+    // follow the fragment's visual boundary clusters rather than falling back to LTR paragraph dir.
+    let src = "prefix مرحبا 123 بالعالم الجميل 456 الرائع suffix";
+    let start = src.find("مرحبا").unwrap();
+    let end = src.find("الرائع").unwrap() + "الرائع".len();
+    let d1 = src.find("123").unwrap();
+    let d2 = src.find("456").unwrap();
+    let boxes = [SpanBoxRun { start: start as u32, end: end as u32, style: box_style }];
+
+    let flat = layout_with_boxes(&mut ts, src, &boxes, style, 1.0, None, TextDir::Fixed(Flow::Ltr));
+    let mut w = flat.full_width() - 4.0;
+    let wrapped = loop {
+        assert!(w > 20.0, "expected RTL+digits span to wrap with digits on both first and last fragments");
+        let cand = layout_with_boxes(&mut ts, src, &boxes, style, 1.0, Some(w), TextDir::Fixed(Flow::Ltr));
+        let first_has_d1 = cand.lines().any(|l| {
+            let r = l.text_range();
+            r.start <= start && d1 + 3 <= r.end && r.end < end
+        });
+        let last_has_d2 = cand.lines().any(|l| {
+            let r = l.text_range();
+            start < r.start && r.start <= d2 && end <= r.end
+        });
+        if cand.len() >= 2 && first_has_d1 && last_has_d2 {
+            break cand;
+        }
+        w -= 4.0;
+    };
+    assert!(!wrapped.is_rtl(), "outer paragraph must stay LTR");
+
+    // Confirm both the first and last span-bearing lines actually contain mixed LTR + RTL runs.
+    let span_lines: Vec<_> = wrapped
+        .lines()
+        .filter(|l| {
+            let r = l.text_range();
+            r.start < end && start < r.end
+        })
+        .collect();
+    assert!(span_lines.len() >= 2);
+    for line in [span_lines.first().unwrap(), span_lines.last().unwrap()] {
+        let mut saw_ltr = false;
+        let mut saw_rtl = false;
+        for run in line.runs() {
+            let r = run.text_range();
+            if r.start < end && start < r.end && run.advance() > 0.0 {
+                if run.is_rtl() {
+                    saw_rtl = true;
+                } else {
+                    saw_ltr = true;
+                }
+            }
+        }
+        assert!(saw_ltr && saw_rtl, "expected mixed LTR+RTL runs inside span on wrapped line {:?}", line.text_range());
+    }
+
+    let mut out = Vec::new();
+    span_box_decorations(&wrapped, &boxes, style.size, 1.0, [0.0, 0.0], &mut out);
+    assert!(out.len() >= 2, "expected >= 2 wrapped fragments, got {}", out.len());
+    // First fragment (RTL flow): visual-right corners closed, visual-left border open.
+    assert_eq!(out.first().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(out.first().unwrap().ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    for mid in &out[1..out.len() - 1] {
+        assert_eq!(mid.corners, Some([0.0; 4]));
+        assert_eq!(mid.ring_sides, Some([1.0, 0.0, 1.0, 0.0]));
+    }
+    // Last fragment (RTL flow): visual-left corners closed, visual-right border open.
+    assert_eq!(out.last().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(out.last().unwrap().ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+}
+
+#[test]
 fn span_box_wrapped_border_omits_broken_vertical_edges_on_two_and_three_lines() {
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0).lh(20.0);

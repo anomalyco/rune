@@ -66,7 +66,8 @@ pub fn span_box_decorations_in_lines(
             let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
             let (mut any_min_y, mut any_max_y) = (f32::INFINITY, f32::NEG_INFINITY);
             let (mut frag_start, mut frag_end) = (usize::MAX, 0usize);
-            let (mut has_ltr, mut has_rtl) = (false, false);
+            let mut left_cl: Option<(f32, usize, bool)> = None;
+            let mut right_cl: Option<(f32, usize)> = None;
             for item in line.items() {
                 match item {
                     PositionedLayoutItem::InlineBox(ib) if ib.id == lead_id => lead_box = Some(ib),
@@ -97,13 +98,17 @@ pub fn span_box_decorations_in_lines(
                                             cx >= gx0 - 0.25 && cx <= gx1 + 0.25
                                         };
                                         if cr.start < b && a < cr.end && hit {
-                                            frag_start = frag_start.min(cr.start.max(a));
-                                            frag_end = frag_end.max(cr.end.min(b));
+                                            let cs = cr.start.max(a);
+                                            let ce = cr.end.min(b);
+                                            frag_start = frag_start.min(cs);
+                                            frag_end = frag_end.max(ce);
                                             if adv > 0.0 {
-                                                if run_rtl {
-                                                    has_rtl = true;
-                                                } else {
-                                                    has_ltr = true;
+                                                if left_cl.is_none_or(|(lx, _, _)| cx < lx) {
+                                                    left_cl = Some((cx, cs, run_rtl));
+                                                }
+                                                let cx1 = cx + adv;
+                                                if right_cl.is_none_or(|(rx, _)| cx1 >= rx) {
+                                                    right_cl = Some((cx1, cs));
                                                 }
                                             }
                                         }
@@ -154,9 +159,12 @@ pub fn span_box_decorations_in_lines(
             };
             let has_start = !sb.style.is_open_start() && fs <= a && a < fe;
             let has_end = !sb.style.is_open_end() && fs < b && b <= fe;
-            let frag_rtl = match (has_ltr, has_rtl) {
-                (true, false) => false,
-                (false, true) => true,
+            let frag_rtl = match (left_cl, right_cl) {
+                (Some((_, lb, l_rtl)), Some((_, rb))) => match lb.cmp(&rb) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => l_rtl,
+                },
                 _ => layout.is_rtl(),
             };
             let (keep_left, keep_right) = if has_start && has_end {
