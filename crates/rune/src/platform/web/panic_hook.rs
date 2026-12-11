@@ -133,12 +133,12 @@ fn handle_panic(
 
     let phase = PHASE.with(Cell::get);
     let panic_info = web_math::panic::WebPanicInfo::from_hook_info(info, phase);
-    let console_msg = panic_info.console_message();
 
     // Always report the panic and JS stack trace to `console.error`.
     console_error_panic_hook::hook(info);
 
-    if status == web_math::panic::PanicEnterStatus::First {
+    let runnings = if status == web_math::panic::PanicEnterStatus::First {
+        let console_msg = panic_info.console_message();
         let targets = REGISTRY.with(|reg| {
             let Ok(reg) = reg.try_borrow() else {
                 return Vec::new();
@@ -172,21 +172,28 @@ fn handle_panic(
             panic_info.phase.as_str(),
         );
 
-        for (_, _, _, weak_running) in &targets {
-            let Some(rc) = weak_running.upgrade() else {
-                continue;
-            };
-            let Ok(mut slot) = rc.try_borrow_mut() else {
-                continue;
-            };
-            let Some(r) = slot.as_mut() else {
-                continue;
-            };
-            let clock = r.app.rt().now_clock();
-            let report = panic_info.into_report(clock);
-            r.app.try_invoke_on_panic(&report);
-        }
-    }
+        targets.into_iter().map(|(_, _, _, running)| running).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
 
+    // Invoke the chained previous panic hook before `App::on_panic` so browser console errors,
+    // `data-rune-panicked`, `runepanic`, and any prior hook have all fired even if `App::on_panic`
+    // triggers a nested borrow panic (for example in `APP_DRAG` or app code) and aborts wasm.
     prev(info);
+
+    for weak_running in &runnings {
+        let Some(rc) = weak_running.upgrade() else {
+            continue;
+        };
+        let Ok(mut slot) = rc.try_borrow_mut() else {
+            continue;
+        };
+        let Some(r) = slot.as_mut() else {
+            continue;
+        };
+        let clock = r.app.rt().now_clock();
+        let report = panic_info.into_report(clock);
+        r.app.try_invoke_on_panic(&report);
+    }
 }

@@ -199,7 +199,8 @@ fn shared_island_try_invoke_on_panic_runs_when_unborrowed_and_skips_when_borrowe
     // When state is already borrowed on the stack (e.g. panic inside `view`), try_invoke_on_panic
     // returns false cleanly instead of triggering a nested BorrowMutError panic.
     {
-        let _active_borrow = island.state.state.borrow();
+        let shared_state = Rc::clone(&island.state);
+        let _active_borrow = shared_state.state.borrow();
         assert!(!island.try_invoke_on_panic(&report));
     }
     assert!(seen_log.borrow().is_empty());
