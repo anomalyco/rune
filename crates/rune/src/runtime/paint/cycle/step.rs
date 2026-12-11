@@ -214,9 +214,9 @@ impl RuntimeCore {
         };
         // No poll: as on a window resting without a loop, the app's poll runs when its timers,
         // wakes or input ask, each of which takes an ordinary frame.
+        let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
-        self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
         let spliced_shape = shape_plan.is_some();
@@ -237,12 +237,7 @@ impl RuntimeCore {
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
-        if let Some(bridge) = self.paint.present.as_deref_mut()
-            && bridge.has_active_layers()
-            && !bridge.sync_base_instances_from_composited(&self.instances, &patched)
-        {
-            self.paint.keep.off_once = true;
-        }
+        self.sync_loop_step_upload_prefix(&patched, spliced_shape.then_some((pre_paint, pre_len)));
         if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) {
             self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
         }
@@ -414,7 +409,6 @@ impl RuntimeCore {
         self.t = t;
         self.scene.set_time(t);
         let _ = self.text.mask_cache_frame(false);
-        self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
         self.apply_rotations(&turns, &mut patched);
@@ -442,12 +436,7 @@ impl RuntimeCore {
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
-        if let Some(bridge) = self.paint.present.as_deref_mut()
-            && bridge.has_active_layers()
-            && !bridge.sync_base_instances_from_composited(&self.instances, &patched)
-        {
-            self.paint.keep.off_once = true;
-        }
+        self.sync_loop_step_upload_prefix(&patched, None);
         Ok(patched)
     }
 

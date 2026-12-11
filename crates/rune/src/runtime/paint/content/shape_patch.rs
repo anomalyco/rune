@@ -84,19 +84,39 @@ pub(in crate::runtime::paint) struct PendingShapeSlot {
 static NEXT_UPLOAD_STREAM_GEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-/// Per-runtime stream generation and last certified same-offset prefix proof emitted by `build()`.
-#[derive(Clone, Copy, Default)]
+/// Per-runtime stream generation and last certified same-offset prefix/suffix proof emitted by
+/// `build()` or synchronized across in-place `loop_step` and shape-splice mutations.
+#[derive(Clone, Copy)]
 pub(in crate::runtime) struct UploadPrefixTracker {
     pub(in crate::runtime) active_stream_gen: u64,
     pub(in crate::runtime) active_len: usize,
     pub(in crate::runtime) prev_paint: u64,
     pub(in crate::runtime) prev_stream_gen: u64,
     pub(in crate::runtime) prev_len: usize,
+    pub(in crate::runtime) loop_dirty_min_inst: usize,
+    pub(in crate::runtime) loop_dirty_max_end: usize,
+    pub(in crate::runtime) prev_loop_dirty_min: usize,
+    pub(in crate::runtime) prev_loop_dirty_max_end: usize,
+    pub(in crate::runtime) hold_build_frame: Option<u64>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) check_mismatches_before: usize,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) verify_mismatches_before: usize,
     pub(in crate::runtime) last_proof: Option<crate::render::UploadPrefixProof>,
+}
+
+impl Default for UploadPrefixTracker {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            active_stream_gen: 0, active_len: 0, prev_paint: 0, prev_stream_gen: 0, prev_len: 0,
+            loop_dirty_min_inst: usize::MAX, loop_dirty_max_end: 0,
+            prev_loop_dirty_min: usize::MAX, prev_loop_dirty_max_end: 0, hold_build_frame: None,
+            #[cfg(debug_assertions)] check_mismatches_before: 0,
+            #[cfg(debug_assertions)] verify_mismatches_before: 0,
+            last_proof: None,
+        }
+    }
 }
 
 impl UploadPrefixTracker {
@@ -109,11 +129,7 @@ impl UploadPrefixTracker {
 
     #[inline]
     pub(in crate::runtime) fn invalidate(&mut self) {
-        self.active_stream_gen = 0;
-        self.active_len = 0;
-        self.prev_stream_gen = 0;
-        self.prev_len = 0;
-        self.last_proof = None;
+        *self = Self::default();
     }
 }
 
@@ -192,6 +208,11 @@ impl PaintFastState {
     pub(in crate::runtime) fn invalidate_idle(&mut self) {
         self.idle_stamp = None;
         self.upload_prefix.invalidate();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_idle_stamp(&mut self) {
+        self.idle_stamp = None;
     }
 
     #[inline]
@@ -356,27 +377,11 @@ impl ShapeEmitArgs {
 impl Default for ShapeEmitArgs {
     fn default() -> Self {
         Self {
-            r: [0.0; 4],
-            r_exact: [0.0; 4],
-            origin_pt: [0.0; 2],
-            shape_size: [0.0; 2],
-            direct_turn: None,
-            rigid: [0.0; 2],
-            rigid_shift: [0.0; 2],
-            snaps: false,
-            sc: 1.0,
-            stroke_sc: 1.0,
-            o: 1.0,
-            draw: 1.0,
-            clip: [0.0; 4],
-            fade: [0.0; 4],
-            cover_is_none: true,
-            scale_motion: ScaleMotion::Still,
-            still_exact: None,
-            moving_to_one: false,
-            gliding: false,
-            pos_gliding: false,
-            trim: None,
+            r: [0.0; 4], r_exact: [0.0; 4], origin_pt: [0.0; 2], shape_size: [0.0; 2],
+            direct_turn: None, rigid: [0.0; 2], rigid_shift: [0.0; 2], snaps: false,
+            sc: 1.0, stroke_sc: 1.0, o: 1.0, draw: 1.0, clip: [0.0; 4], fade: [0.0; 4],
+            cover_is_none: true, scale_motion: ScaleMotion::Still, still_exact: None,
+            moving_to_one: false, gliding: false, pos_gliding: false, trim: None,
         }
     }
 }
@@ -758,8 +763,8 @@ impl RuntimeCore {
             // Keep `cycles.paint` unchanged so `Renderer::arm_loop_inline` keeps matching
             // `held_paint` instead of falling back to full `Damage::plan`; missed-drawable safety
             // is preserved by re-including `cycles.spliced_shape_ranges` in `patched` until the
-            // next full paint or `bump_paint`.
-            self.paint.fast.invalidate_idle();
+            // next full paint or `bump_paint`. Preserve `upload_prefix` for the enclosing loop step.
+            self.paint.fast.clear_idle_stamp();
         }
         plan.scratch.clear();
         self.paint.fast.splice_scratch = plan.scratch;

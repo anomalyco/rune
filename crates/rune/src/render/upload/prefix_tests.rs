@@ -454,13 +454,18 @@ impl<'a> ParityRig<'a> {
             && stats.prefix_hits > 0
         {
             assert_eq!(
-                stats.skipped_prefix_instances, p.prefix_len as u64,
+                stats.skipped_prefix_instances,
+                (p.prefix_len + p.suffix_len) as u64,
                 "{label}: skipped"
             );
             assert!(same(
                 &shadow[..p.prefix_len],
                 &self.rt_fast.instances[..p.prefix_len]
             ));
+            if p.suffix_len > 0 {
+                let s0 = shadow.len() - p.suffix_len;
+                assert!(same(&shadow[s0..], &self.rt_fast.instances[s0..]));
+            }
         }
 
         let mut enc_fast = device.create_command_encoder(&Default::default());
@@ -586,10 +591,13 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
             let p = proof.expect("proof emitted");
             assert!(p.prefix_len >= 4 * BLOCK);
             assert_eq!((stats.prefix_hits, stats.prefix_fallbacks), (1, 0));
-            assert_eq!(stats.skipped_prefix_instances, p.prefix_len as u64);
+            assert_eq!(
+                stats.skipped_prefix_instances,
+                (p.prefix_len + p.suffix_len) as u64
+            );
             assert_eq!(
                 stats.scanned_instances,
-                (rig.rt_fast.instances.len() - p.prefix_len) as u64
+                (rig.rt_fast.instances.len() - p.prefix_len - p.suffix_len) as u64
             );
             assert!(stats.uploaded_bytes < stats.skipped_prefix_bytes);
             assert!(stats.compared_instances < (rig.rt_fast.instances.len() as u64) / 2);
@@ -829,6 +837,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         base_len: patched_insts.len(),
         next_stream_gen: before_stamp.stream_gen,
         prefix_len: 4 * BLOCK,
+        suffix_len: 0,
         prefix_has_layers: false,
         scale_bits: before_stamp.scale_bits,
         paint_vp_bits: before_stamp.paint_vp_bits,
@@ -876,6 +885,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         base_len: next_insts.len(),
         next_stream_gen: after_stamp.stream_gen.wrapping_add(1),
         prefix_len: 4 * BLOCK,
+        suffix_len: 0,
         prefix_has_layers: false,
         scale_bits: after_stamp.scale_bits,
         paint_vp_bits: after_stamp.paint_vp_bits,
@@ -905,6 +915,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         base_len: next_insts.len(),
         next_stream_gen: cur_stamp.stream_gen.wrapping_add(1),
         prefix_len: 4 * BLOCK,
+        suffix_len: 0,
         prefix_has_layers: false,
         scale_bits: cur_stamp.scale_bits,
         paint_vp_bits: cur_stamp.paint_vp_bits,
@@ -925,4 +936,40 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
     let stale_stats = rig.fast.upload_prefix_stats();
     assert_eq!(stale_stats.prefix_hits, 0);
     assert_eq!(stale_stats.reject_reasons.stream_or_paint_mismatch, 1);
+
+    // 4. Synchronized bit-63 loop proof carries its exact next_stream_gen into shadow_stamp.
+    let sync_before = rig.fast.uploads.shadow_stamp.expect("stamp before sync");
+    let sync_gen = crate::render::upload::prefix::next_patched_stream_gen();
+    let sync_proof = UploadPrefixProof {
+        base_paint: paint + 2,
+        base_stream_gen: sync_before.stream_gen,
+        base_len: next_insts.len(),
+        next_stream_gen: sync_gen,
+        prefix_len: 0,
+        suffix_len: 0,
+        prefix_has_layers: false,
+        scale_bits: sync_before.scale_bits,
+        paint_vp_bits: sync_before.paint_vp_bits,
+        text_emit_key: sync_before.text_emit_key,
+        proof_compared_instances: 0,
+        strict_verify: true,
+    };
+    next_insts[tail_slot as usize].fill[2] = 0.66;
+    rig.fast.next_instances_with_prefix(
+        paint + 2,
+        Some(vec![tail_slot]),
+        Some(sync_proof),
+        &next_insts,
+    );
+    rig.fast.prepare_ui(
+        &gpu.device,
+        &gpu.queue,
+        &mut rig.rt_fast.text.atlas,
+        &next_insts,
+        rig.size,
+    );
+    assert_eq!(
+        rig.fast.uploads.shadow_stamp.expect("synced stamp").stream_gen,
+        sync_gen
+    );
 }

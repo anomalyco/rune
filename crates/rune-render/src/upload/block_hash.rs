@@ -246,7 +246,7 @@ pub fn diff_with_shadow_from_with(
     occ_valid: bool, layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
     mut write_span: impl FnMut(u64, &[u8]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, &mut |span, scan| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, &mut |span, scan| {
         image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, &mut write_span);
     })
 }
@@ -258,7 +258,20 @@ pub fn diff_shadow_with(
     layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
     mut emit_span: impl FnMut(usize, &[Instance]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, &mut |span, _| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, &mut |span, _| {
+        emit_span(span.start, &instances[span]);
+    })
+}
+
+/// Like [`diff_shadow_with`], also skipping a certified unchanged same-offset trailing suffix
+/// `[len - skip_suffix .. len)` when `instances.len() == held.len()`.
+#[allow(clippy::too_many_arguments)]
+pub fn diff_shadow_with_edges(
+    held: &mut Vec<Instance>, instances: &[Instance], occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize, skip_suffix: usize,
+    mut emit_span: impl FnMut(usize, &[Instance]),
+) -> (DiffOutcome, u64) {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, skip_suffix, &mut |span, _| {
         emit_span(span.start, &instances[span]);
     })
 }
@@ -278,10 +291,10 @@ pub fn diff_with_shadow_from(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn diff_with_shadow_from_occ_spans(
     held: &mut Vec<Instance>, instances: &[Instance], occ_valid: bool, occ_empty_valid: bool,
-    layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
+    layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize, skip_suffix: usize,
     mut flush_span: impl FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, &mut flush_span)
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, skip_suffix, &mut flush_span)
 }
 
 /// Diffs `instances` against a live `Baseline::Shadow` with zero block hashing, writing exact
@@ -315,12 +328,19 @@ fn diff_shadow_spans_from(
     occ_empty_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
+    skip_suffix: usize,
     flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
     let prev_len = held.len();
     let shared = instances.len().min(prev_len);
     let prefix = skip_prefix.min(shared);
     let same_len = instances.len() == prev_len;
+    let suffix = if same_len {
+        skip_suffix.min(shared - prefix)
+    } else {
+        0
+    };
+    let scan_end = shared - suffix;
     let mut outcome = DiffOutcome {
         rebatch: !same_len,
         layer_structure_changed: !same_len || layer_scopes.is_none(),
@@ -360,16 +380,18 @@ fn diff_shadow_spans_from(
         join_shadow_span(held, instances, &mut open, first..last, scopes, &mut outcome, compared, flush_span);
     };
 
-    let aligned_block = (prefix / BLOCK) * BLOCK;
-    let first_full_block = if prefix > aligned_block {
-        let block_end = (aligned_block + BLOCK).min(shared);
-        scan_subblock(prefix, block_end, &mut compared);
-        aligned_block + BLOCK
-    } else {
-        aligned_block
-    };
-    for start in (first_full_block..shared).step_by(BLOCK) {
-        scan_subblock(start, (start + BLOCK).min(shared), &mut compared);
+    if prefix < scan_end {
+        let aligned_block = (prefix / BLOCK) * BLOCK;
+        let first_full_block = if prefix > aligned_block {
+            let block_end = (aligned_block + BLOCK).min(scan_end);
+            scan_subblock(prefix, block_end, &mut compared);
+            aligned_block + BLOCK
+        } else {
+            aligned_block
+        };
+        for start in (first_full_block..scan_end).step_by(BLOCK) {
+            scan_subblock(start, (start + BLOCK).min(scan_end), &mut compared);
+        }
     }
     if !same_len {
         note_first_changed(shared, prev_len, held, instances, &mut outcome, &mut keep_empty_occ);
@@ -505,5 +527,5 @@ pub(super) fn diff_shadow_with_occ(
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, &mut |_, _| {})
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, 0, &mut |_, _| {})
 }

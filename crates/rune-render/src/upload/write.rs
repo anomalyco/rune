@@ -298,21 +298,42 @@ impl Renderer {
             };
             self.uploads.patched = true;
             let installed_proof = if is_ui {
-                self.uploads
-                    .shadow_stamp
-                    .map(|prev| prefix::UploadPrefixProof {
+                self.uploads.shadow_stamp.map(|prev| {
+                    let synced_gen = next_prefix.as_ref().and_then(|p| {
+                        let valid_patched_gen = (p.next_stream_gen & (1u64 << 63)) != 0
+                            && p.next_stream_gen != prev.stream_gen
+                            && p.base_stream_gen == prev.stream_gen
+                            && p.base_paint == *paint
+                            && p.base_len == prev_len
+                            && p.prefix_len == 0
+                            && p.suffix_len == 0
+                            && p.scale_bits == prev.scale_bits
+                            && p.paint_vp_bits == prev.paint_vp_bits
+                            && p.text_emit_key == prev.text_emit_key;
+                        valid_patched_gen.then_some(p.next_stream_gen)
+                    });
+                    let next_stream_gen = synced_gen.unwrap_or_else(|| {
+                        if patched.is_empty() && diff.uploaded_instances == 0 {
+                            prev.stream_gen
+                        } else {
+                            prefix::next_patched_stream_gen()
+                        }
+                    });
+                    prefix::UploadPrefixProof {
                         base_paint: *paint,
                         base_stream_gen: prev.stream_gen,
                         base_len: prev_len,
-                        next_stream_gen: prefix::next_patched_stream_gen(),
+                        next_stream_gen,
                         prefix_len: 0,
+                        suffix_len: 0,
                         prefix_has_layers: false,
                         scale_bits: prev.scale_bits,
                         paint_vp_bits: prev.paint_vp_bits,
                         text_emit_key: prev.text_emit_key,
                         proof_compared_instances: 0,
                         strict_verify: false,
-                    })
+                    }
+                })
             } else {
                 None
             };
@@ -407,9 +428,13 @@ impl Renderer {
             }
             None => prefix::PrefixDecision::NoCandidate,
         };
-        let skip_prefix = match decision {
-            prefix::PrefixDecision::Admitted { prefix_len, .. } => prefix_len,
-            _ => 0,
+        let (skip_prefix, skip_suffix) = match decision {
+            prefix::PrefixDecision::Admitted {
+                prefix_len,
+                suffix_len,
+                ..
+            } => (prefix_len, suffix_len),
+            _ => (0, 0),
         };
         let proof_compared = next_prefix
             .as_ref()
@@ -453,6 +478,7 @@ impl Renderer {
                     occ_empty_valid,
                     layer_scopes,
                     skip_prefix,
+                    skip_suffix,
                     |span, scan| dirty_spans.push((span, scan)),
                 );
                 let wide_skipped = self
