@@ -114,7 +114,10 @@ fn apple_tbdr_bypasses_retained_damage_above_32_mib_and_keeps_small_overlays_fas
     let mut non_apple = RetainedState::Cold;
     let full_5k = u64::from(retina_5k.size.0) * u64::from(retina_5k.size.1);
     assert_eq!(non_apple.step_with_apple_tbdr(arm_px(retina_5k, full_5k), false).0, RetainedEffect::PrimeDirect);
-    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, false).0, RetainedEffect::None);
+    assert_eq!(
+        non_apple.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, false).0,
+        RetainedEffect::None
+    );
     assert_eq!(non_apple.step_with_apple_tbdr(arm_px(retina_5k, full_5k), false).0, RetainedEffect::Allocate);
 }
 
@@ -394,7 +397,10 @@ fn sparse_boot_and_whole_frame_bursts_never_allocate_retained_damage_texture() {
 
     // Alternating single partial frame + whole frame (sparse updates / scroll bursts): never allocates.
     for cycle in 0..3u8 {
-        rt.update(|p, tx| { *p = cycle; tx.instant(); });
+        rt.update(|p, tx| {
+            *p = cycle;
+            tx.instant();
+        });
         rt.frame(0.0);
         assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
         assert!(!renderer.has_retained_damage(), "cycle {cycle}: single eligible frame must not allocate");
@@ -445,7 +451,12 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
     let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("dx12-shader-cache-test-pso"),
         layout: Some(&layout),
-        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
@@ -516,7 +527,12 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
     let _pipeline2 = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("dx12-shader-cache-test-pso-2"),
         layout: Some(&layout),
-        vertex: wgpu::VertexState { module: &module2, entry_point: Some("vs2"), compilation_options: Default::default(), buffers: &[] },
+        vertex: wgpu::VertexState {
+            module: &module2,
+            entry_point: Some("vs2"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
         fragment: Some(wgpu::FragmentState {
             module: &module2,
             entry_point: Some("fs2"),
@@ -652,9 +668,12 @@ fn retained_state_machine_idle_and_active_trim_retire_allocated_textures() {
 fn give_back_false_releases_retained_damage_on_all_platforms_and_keeps_psos_warm() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     fn view(_: &u8, _: &mut Cx<u8>) -> El {
-        el().w_full()
-            .h_full()
-            .child(el().absolute(8.0, 8.0).size(24.0, 24.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }))
+        el().w_full().h_full().child(el().absolute(8.0, 8.0).size(24.0, 24.0).fill(Color {
+            r: 0.2,
+            g: 0.6,
+            b: 0.9,
+            a: 1.0,
+        }))
     }
     let size = (64u32, 64u32);
     let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
@@ -794,10 +813,7 @@ fn trim_unused_expires_current_after_360_non_partial_frames_and_keeps_active_par
         assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
     }
     assert!(lock(&renderer.damage).retained.is_current());
-    assert_eq!(
-        lock(&renderer.damage).retained.frames_since_partial(),
-        Some(ACTIVE_TRIM_RELEASE_FRAMES - 2),
-    );
+    assert_eq!(lock(&renderer.damage).retained.frames_since_partial(), Some(ACTIVE_TRIM_RELEASE_FRAMES - 2),);
     {
         let core = rt.core_mut();
         renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
@@ -809,10 +825,7 @@ fn trim_unused_expires_current_after_360_non_partial_frames_and_keeps_active_par
     assert_eq!(draw_once(&mut renderer, &mut rt, false), Err("not armed"));
     assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
     assert!(lock(&renderer.damage).retained.is_current());
-    assert_eq!(
-        lock(&renderer.damage).retained.frames_since_partial(),
-        Some(ACTIVE_TRIM_RELEASE_FRAMES),
-    );
+    assert_eq!(lock(&renderer.damage).retained.frames_since_partial(), Some(ACTIVE_TRIM_RELEASE_FRAMES),);
     {
         let core = rt.core_mut();
         renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
@@ -854,7 +867,9 @@ fn apple_tbdr_large_viewport_gates_on_8_small_area_frames_and_resets_on_large_or
         assert_eq!(st.step_with_apple_tbdr(arm_px(air, exact_20_pct), true).0, RetainedEffect::PrimeDirect);
         assert_eq!(st.priming_spec(), Some(air));
         assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
-        assert!(matches!(st, RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: s, streak }) if s == air && streak == expected));
+        assert!(
+            matches!(st, RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: s, streak }) if s == air && streak == expected)
+        );
     }
     assert_eq!(st.step_with_apple_tbdr(arm_px(air, over_20_pct), true).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Cold));
@@ -869,27 +884,31 @@ fn apple_tbdr_large_viewport_gates_on_8_small_area_frames_and_resets_on_large_or
     for expected in 1..=APPLE_TBDR_SMALL_AREA_FRAMES {
         assert_eq!(st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::PrimeDirect);
         assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
-        assert!(matches!(st, RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: s, streak }) if s == air && streak == expected));
+        assert!(
+            matches!(st, RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: s, streak }) if s == air && streak == expected)
+        );
     }
     assert_eq!(st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::Allocate);
 
     // Non-TBDR (Windows/Linux/Android) allocates the same > 8 MiB viewport in 2 frames even at > 20%.
     let mut desktop = RetainedState::Cold;
     assert_eq!(desktop.step_with_apple_tbdr(arm_px(air, over_20_pct), false).0, RetainedEffect::PrimeDirect);
-    assert_eq!(desktop.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, false).0, RetainedEffect::None);
+    assert_eq!(
+        desktop.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, false).0,
+        RetainedEffect::None
+    );
     assert_eq!(desktop.step_with_apple_tbdr(arm_px(air, over_20_pct), false).0, RetainedEffect::Allocate);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn apple_tbdr_large_behind_releases_after_30_frames_while_non_tbdr_keeps_360() {
+fn retained_behind_threshold_depends_on_viewport_bytes_and_policy() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    // 2048 × 1025 × 4 B = 8.01 MiB (> APPLE_TBDR_GATE_MIN_BYTES, <= 2048 dim limit).
-    let size = (2048u32, 1025u32);
-    let make_large = || {
+    for (height, tbdr, limit) in [(1024, false, 360), (1024, true, 360), (1025, false, 45), (1025, true, 30)] {
+        // At four bytes per pixel, 2048 x 1024 is exactly 8 MiB.
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("apple-tbdr-behind-30-test"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            label: Some("behind-release-threshold"),
+            size: wgpu::Extent3d { width: 2048, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -898,50 +917,25 @@ fn apple_tbdr_large_behind_releases_after_30_frames_while_non_tbdr_keeps_360() {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        Retained { texture, view, view_format: OFFSCREEN_FORMAT, blit_bind: None, hazards: RetainedHazards::default(), scroll_back: None }
-    };
-
-    // Apple TBDR releases > 8 MiB Behind after APPLE_TBDR_BEHIND_RELEASE_FRAMES (30) whole frames.
-    let mut tbdr = RetainedState::Cold;
-    tbdr.install(make_large());
-    tbdr.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true);
-    for expected in 1..APPLE_TBDR_BEHIND_RELEASE_FRAMES {
-        let (_, retired) = tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true);
-        assert!(retired.is_none() && tbdr.behind_frames() == Some(expected));
+        let mut state = RetainedState::Cold;
+        state.install(Retained {
+            texture,
+            view,
+            view_format: OFFSCREEN_FORMAT,
+            blit_bind: None,
+            hazards: RetainedHazards::default(),
+            scroll_back: None,
+        });
+        state.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, tbdr);
+        for frame in 1..limit {
+            let (_, retired) = state.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, tbdr);
+            assert!(retired.is_none(), "height={height}, tbdr={tbdr}, frame={frame}");
+            assert_eq!(state.behind_frames(), Some(frame));
+        }
+        let (_, retired) = state.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, tbdr);
+        assert!(
+            retired.is_some() && matches!(state, RetainedState::Cold),
+            "height={height}, tbdr={tbdr}, limit={limit}"
+        );
     }
-    let (_, retired) = tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true);
-    assert!(retired.is_some() && matches!(tbdr, RetainedState::Cold));
-
-    // Small <= 8 MiB Apple TBDR overlays keep the standard 360-frame Behind release.
-    let small_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("apple-tbdr-small-behind-360-test"),
-        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let small_view = small_tex.create_view(&Default::default());
-    let mut small_tbdr = RetainedState::Cold;
-    small_tbdr.install(Retained { texture: small_tex, view: small_view, view_format: OFFSCREEN_FORMAT, blit_bind: None, hazards: RetainedHazards::default(), scroll_back: None });
-    small_tbdr.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true);
-    for expected in 1..BEHIND_RELEASE_FRAMES {
-        let (_, retired) = small_tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true);
-        assert!(retired.is_none() && small_tbdr.behind_frames() == Some(expected));
-    }
-    let (_, retired) = small_tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true);
-    assert!(retired.is_some() && matches!(small_tbdr, RetainedState::Cold));
-
-    // Non-TBDR keeps the same > 8 MiB texture allocated across 30 frames and retires at 360.
-    let mut non_tbdr = RetainedState::Cold;
-    non_tbdr.install(make_large());
-    non_tbdr.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, false);
-    for expected in 1..BEHIND_RELEASE_FRAMES {
-        let (_, retired) = non_tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, false);
-        assert!(retired.is_none() && non_tbdr.behind_frames() == Some(expected));
-    }
-    let (_, retired) = non_tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, false);
-    assert!(retired.is_some() && matches!(non_tbdr, RetainedState::Cold));
 }

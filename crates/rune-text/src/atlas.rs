@@ -10,9 +10,9 @@ pub(crate) mod path_emit;
 pub mod mask_cache;
 mod shelf;
 mod sparse;
-mod trim;
 #[cfg(test)]
 mod tests;
+mod trim;
 
 use super::*;
 use fill::Residency;
@@ -86,13 +86,26 @@ const _: () = assert!(size_of::<Residency>() == 44);
 impl AtlasGlyph {
     #[inline]
     pub(super) fn new(page: usize, x: u32, y: u32, w: u32, h: u32, left: i32, top: i32, lcd: bool) -> Self {
-        debug_assert!(page <= usize::from(u8::MAX) && x <= ATLAS_SIZE && y <= ATLAS_SIZE && w <= ATLAS_SIZE && h <= ATLAS_SIZE);
+        debug_assert!(
+            page <= usize::from(u8::MAX) && x <= ATLAS_SIZE && y <= ATLAS_SIZE && w <= ATLAS_SIZE && h <= ATLAS_SIZE
+        );
         let clamp = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        Self { x: x as u16, y: y as u16, w: w as u16, h: h as u16, left: clamp(left), top: clamp(top), page: page as u8, lcd }
+        Self {
+            x: x as u16,
+            y: y as u16,
+            w: w as u16,
+            h: h as u16,
+            left: clamp(left),
+            top: clamp(top),
+            page: page as u8,
+            lcd,
+        }
     }
 
     #[inline]
-    pub(super) fn texels(self) -> u32 { u32::from(self.w) * u32::from(self.h) }
+    pub(super) fn texels(self) -> u32 {
+        u32::from(self.w) * u32::from(self.h)
+    }
 }
 
 /// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction).
@@ -177,7 +190,9 @@ pub struct GlyphQuad {
 
 impl GlyphQuad {
     /// Alpha atlas page. Placements remain valid until the next frame begins.
-    pub fn atlas_page(&self) -> usize { self.uv[1] as usize / ATLAS_SIZE as usize }
+    pub fn atlas_page(&self) -> usize {
+        self.uv[1] as usize / ATLAS_SIZE as usize
+    }
 
     /// Pixel origin within [`Self::atlas_page`], without the packed page index.
     pub fn atlas_uv(&self) -> [f32; 2] {
@@ -347,13 +362,11 @@ impl Atlas {
     /// widened outside the atlas.
     #[doc(hidden)]
     pub fn mark_dirty_rect(&mut self, page: usize, rect: (u32, u32, u32, u32)) {
-        let (x0, y0, x1, y1) = (
-            rect.0.min(ATLAS_SIZE),
-            rect.1.min(ATLAS_SIZE),
-            rect.2.min(ATLAS_SIZE),
-            rect.3.min(ATLAS_SIZE),
-        );
-        if x1 <= x0 || y1 <= y0 { return; }
+        let (x0, y0, x1, y1) =
+            (rect.0.min(ATLAS_SIZE), rect.1.min(ATLAS_SIZE), rect.2.min(ATLAS_SIZE), rect.3.min(ATLAS_SIZE));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
         let (dirty, dirty_rect) = if page == 0 {
             (&mut self.dirty, &mut self.dirty_rect)
         } else {
@@ -439,16 +452,22 @@ impl Atlas {
     /// Number of capacity-overflow glyph/icon placements (`Unplaced`) since creation.
     #[doc(hidden)]
     #[inline]
-    pub fn missed(&self) -> u64 { self.missed }
+    pub fn missed(&self) -> u64 {
+        self.missed
+    }
 
     /// Whether any glyph/icon placement overflowed (`Unplaced`) in the current frame.
     #[doc(hidden)]
     #[inline]
-    pub fn missed_this_frame(&self) -> bool { self.missed_this_frame }
+    pub fn missed_this_frame(&self) -> bool {
+        self.missed_this_frame
+    }
 
     /// Rasterized glyph entries, for tests that bound the atlas.
     #[doc(hidden)]
-    pub fn glyph_entries(&self) -> usize { self.map.len() }
+    pub fn glyph_entries(&self) -> usize {
+        self.map.len()
+    }
 
     #[doc(hidden)]
     pub fn new() -> Self {
@@ -524,7 +543,6 @@ impl Atlas {
         }
         self.bump_page_rev(page);
         self.rasterized += 1;
-        self.touch(page as u16, w * h);
         Some(AtlasGlyph::new(page, ax, ay, w, h, left, top, false))
     }
 
@@ -545,12 +563,14 @@ impl Atlas {
             && !self.sparse(page).is_some_and(|s| s.external_data)
             && self.page_data(page).is_none_or(<[u8]>::is_empty));
         if record_cpu {
-            if page == 0 { self.sparse.record_cpu_slot(ax, ay, px, px, true); }
-            else { self.pages[page - 1].sparse.record_cpu_slot(ax, ay, px, px, true); }
+            if page == 0 {
+                self.sparse.record_cpu_slot(ax, ay, px, px, true);
+            } else {
+                self.pages[page - 1].sparse.record_cpu_slot(ax, ay, px, px, true);
+            }
             self.sync_gauge();
         }
         self.write_bordered_pixels(slot, px, cov);
-        self.touch(u16::from(slot.page), side * side);
         self.rasterized += 1;
         Some((slot, epoch))
     }
@@ -558,11 +578,12 @@ impl Atlas {
     /// Rewrites an existing `(px + 2) × (px + 2)` bordered icon slot in place if its page has not
     /// been evicted since allocation. Marks only the slot's row band dirty on the glyph atlas.
     pub(super) fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if u32::from(slot.w) != px + 2 || u32::from(slot.h) != px + 2 || self.page_gen(u16::from(slot.page)) != page_gen {
+        if u32::from(slot.w) != px + 2 || u32::from(slot.h) != px + 2 || self.page_gen(u16::from(slot.page)) != page_gen
+        {
             return false;
         }
         self.write_bordered_pixels(slot, px, cov);
-        self.touch(u16::from(slot.page), slot.texels());
+        self.touch_mask(slot);
         true
     }
 
@@ -577,10 +598,17 @@ impl Atlas {
 pub(super) struct InPlaceAtlas<'a>(&'a mut Atlas);
 
 impl InPlaceAtlas<'_> {
-    pub(super) fn page_gen(&self, page: u16) -> u64 { self.0.page_gen(page) }
-    pub(super) fn upload_gen(&self) -> u64 { self.0.upload_gen }
+    pub(super) fn page_gen(&self, page: u16) -> u64 {
+        self.0.page_gen(page)
+    }
+    pub(super) fn upload_gen(&self) -> u64 {
+        self.0.upload_gen
+    }
     pub(super) fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if u32::from(slot.w) != px + 2 || u32::from(slot.h) != px + 2 || self.0.page_gen(u16::from(slot.page)) != page_gen {
+        if u32::from(slot.w) != px + 2
+            || u32::from(slot.h) != px + 2
+            || self.0.page_gen(u16::from(slot.page)) != page_gen
+        {
             return false;
         }
         self.0.write_bordered_pixels(slot, px, cov);
