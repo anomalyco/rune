@@ -36,7 +36,7 @@ use crate::window::WakeEvent;
 #[cfg(target_os = "windows")]
 use crate::window::host::{CompositorFrame, Host};
 #[cfg(target_os = "windows")]
-use crate::window::surface::{Win, acquire, configure_checked, drawable_size, effective_srgb_blend_for_config, is_wide_color_config, max_surface_dim, reblend_core, rebuild_renderer_core, surface_config_with_blend};
+use crate::window::surface::{FRAME_LATENCY, Win, acquire, configure_checked, drawable_size, effective_srgb_blend_for_config, is_wide_color_config, max_surface_dim, reblend_core, rebuild_renderer_core, surface_config_with_latency};
 #[cfg_attr(not(any(target_os = "windows", test)), allow(unused_imports))]
 use waiting::{WaitingTurn, waiting_turn};
 #[path = "handover/waiting.rs"]

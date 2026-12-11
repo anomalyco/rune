@@ -191,23 +191,18 @@ mod win32 {
     }
 
     #[test]
-    fn slot_drains_surplus_semaphore_counts_on_owed_take() {
-        let sem = Semaphore::new(5, 64);
+    fn slot_preserves_multi_frame_permits_and_handles_manual_event() {
+        // Legitimate FRAME_LATENCY=2 permits (count 2) are NOT blindly drained on frame 1.
+        let sem = Semaphore::new(2, 64);
         let mut slot = Slot::default();
-
-        // Surplus semaphore counts (e.g. left after a reset or a fallback probe) are drained when
-        // `Slot::Owed` polls a signalled object, so later frames wait for the compositor again.
-        slot.presented();
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
-        slot.presented();
-        assert_eq!(
-            slot.take(Some(sem.0), || {}),
-            Take::Later,
-            "surplus semaphore counts must be drained so the next frame waits for the compositor"
-        );
+        slot.presented_handle(Some(sem.0));
+        assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw, "2nd in-flight permit must stay available");
+        slot.presented_handle(Some(sem.0));
+        assert_eq!(slot.take(Some(sem.0), || {}), Take::Later, "3rd frame must block until one retires");
         assert!(slot.waiting());
 
-        // The drain loop is bounded, so a manual-reset event that stays signalled terminates cleanly.
+        // A manual-reset event that stays signalled terminates cleanly without looping.
         let manual = Event::new(true);
         slot.reset();
         slot.presented();
@@ -360,9 +355,9 @@ mod win32 {
         assert_eq!(run_timeout_wait(&mut slot, sem.0, 0), CameBack::Probe);
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
 
-        // Once the semaphore signals, the backoff resets back to `timeout_budget(0)`.
+        // Once the semaphore repays the 2 unpaid probe draws plus 1 permit, backoff resets to `timeout_budget(0)`.
         slot.presented();
-        sem.release(1);
+        sem.release(3);
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
 
         slot.presented();
@@ -383,9 +378,10 @@ mod win32 {
 
     #[test]
     fn came_back_policy_drains_input_only_on_timeout_and_skips_stale_redraw() {
-        assert!(CameBack::Ready.should_redraw());
-        assert!(!CameBack::Ready.should_drain_input());
-        assert!(CameBack::Ready.preserves_quiet_timer());
+        assert!(CameBack::Ready.should_redraw() && CameBack::Ready.is_compositor_signal());
+        assert!(!CameBack::Ready.should_drain_input() && CameBack::Ready.preserves_quiet_timer());
+        assert!(CameBack::DebtPaid.should_redraw() && CameBack::DebtPaid.is_compositor_signal());
+        assert!(!CameBack::DebtPaid.should_drain_input() && CameBack::DebtPaid.preserves_quiet_timer());
 
         assert!(CameBack::TimedOut.should_redraw());
         assert!(CameBack::TimedOut.should_drain_input());

@@ -160,7 +160,10 @@ impl AnyHost for OverlayHost {
             // swap-chain and GPU liveness on the next `about_to_wait` turn after a timeout. It
             // waited from a turn `frame::turn` said had a frame to draw, and that turn left
             // `dirty` and `idle` as they were, so the gate still does.
-            let _ = live.slot.came_back(ticket);
+            let outcome = live.slot.came_back(ticket);
+            if outcome == crate::window::win32::slot::CameBack::RecreateSurface {
+                self.core.recreate_stalled_surface(&mut *self.app);
+            }
         }
         #[cfg(target_os = "macos")]
         if matches!(event, WakeEvent::DisplayTick(_)) {

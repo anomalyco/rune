@@ -543,12 +543,12 @@ impl<S: 'static> WindowSpec<S> {
         /// .unfocused_fps(30.0);
         /// ```
         unfocused_fps(fps: f32);
-        /// Cap the swap chain's frame latency on macOS and desktop Unix/Linux (`1` = 2 drawables /
-        /// swapchain images, `2` = 3; clamped to `1..=2`; steady default `2` across all refresh
-        /// rates, with explicit `.frame_latency(1)` opt-in for auxiliary or rarely-presenting
-        /// surfaces), like [`App::frame_latency`]. On Wayland frame-callback-paced surfaces with
-        /// vsync enabled, `.frame_latency(1)` pairs with `PresentMode::Fifo` instead of `Mailbox`.
-        /// Ignored on Windows, mobile, and the web.
+        /// Cap the swap chain's frame latency on desktop platforms — macOS, Windows, and desktop
+        /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady
+        /// default `2` across all refresh rates, with explicit `.frame_latency(1)` opt-in for
+        /// auxiliary or rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
+        /// frame-callback-paced surfaces with vsync enabled, `.frame_latency(1)` pairs with
+        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on mobile and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely

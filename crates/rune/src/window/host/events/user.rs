@@ -192,13 +192,16 @@ impl Host {
                 let Some(outcome) = self.win.as_mut().map(|w| {
                     let outcome = w.native.slot.came_back(ticket);
                     outcome.apply_quiet_timer(&mut w.timer_frame);
-                    if matches!(outcome, crate::window::win32::slot::CameBack::Ready) {
+                    if outcome.is_compositor_signal() {
                         let _ = w.note_settle_pace_compositor_feedback();
                     }
                     outcome
                 }) else {
                     return;
                 };
+                if outcome == crate::window::win32::slot::CameBack::RecreateSurface {
+                    let _ = self.recreate_surface_same_device();
+                }
                 if outcome.should_drain_input() && self.run_immediate_dispatch(event_loop) {
                     // Never park a pending slot liveness re-check behind `Tx::hold_frame`.
                     self.reset_frame_hold();

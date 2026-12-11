@@ -266,6 +266,97 @@ fn wayland_vulkan_surface_config_honours_explicit_frame_latency_one_and_preserve
     assert_eq!(x11_cfg.present_mode, AutoVsync);
 }
 
+#[test]
+fn windows_dx12_surface_config_defaults_to_latency_two_and_honours_opt_in_one() {
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, Immediate};
+    use wgpu::TextureFormat as F;
+
+    let caps = wgpu::SurfaceCapabilities {
+        formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
+        format_capabilities: vec![
+            wgpu::SurfaceFormatCapabilities {
+                format: F::Bgra8UnormSrgb,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+            wgpu::SurfaceFormatCapabilities {
+                format: F::Bgra8Unorm,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+        ],
+        present_modes: vec![Fifo, Immediate],
+        alpha_modes: vec![
+            wgpu::CompositeAlphaMode::Opaque,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+        ],
+        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+    };
+
+    // Unset (default) on Windows DX12: latency 2 (BufferCount = 3 in wgpu-hal) and AutoVsync.
+    let default_latency = effective_frame_latency(None, true, super::FRAME_LATENCY, None);
+    assert_eq!(default_latency, 2);
+    let default_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Dx12,
+        (1920, 1080),
+        true,
+        false,
+        false,
+        WideColorBlend::Linear,
+        true,
+        default_latency,
+    )
+    .expect("default Windows DX12 config");
+    assert_eq!(default_cfg.desired_maximum_frame_latency, 2);
+    assert_eq!(default_cfg.present_mode, AutoVsync);
+
+    // Explicit `.frame_latency(1)` on Windows DX12: latency 1 (BufferCount = 2) and AutoVsync.
+    let opt_in_one = effective_frame_latency(Some(1), true, super::FRAME_LATENCY, None);
+    assert_eq!(opt_in_one, 1);
+    let one_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Dx12,
+        (1920, 1080),
+        true,
+        false,
+        false,
+        WideColorBlend::Linear,
+        true,
+        opt_in_one,
+    )
+    .expect("frame_latency(1) Windows DX12 config");
+    assert_eq!(one_cfg.desired_maximum_frame_latency, 1);
+    assert_eq!(one_cfg.present_mode, AutoVsync);
+
+    // Explicit `vsync(false)` keeps AutoNoVsync alongside the requested latency on desktop hosts.
+    let no_vsync_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Dx12,
+        (1920, 1080),
+        true,
+        false,
+        false,
+        WideColorBlend::Linear,
+        false,
+        default_latency,
+    )
+    .expect("vsync(false) Windows DX12 config");
+    assert_eq!(no_vsync_cfg.desired_maximum_frame_latency, 2);
+    if ALLOW_NO_VSYNC {
+        assert_eq!(no_vsync_cfg.present_mode, AutoNoVsync);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(super::FRAME_LATENCY, 2);
+        assert!(super::ALLOW_FRAME_LATENCY);
+        assert_eq!(super::frame_latency(None), 2);
+        assert_eq!(super::frame_latency(Some(1)), 1);
+        assert_eq!(super::frame_latency(Some(2)), 2);
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn wayland_animation_redraw_loop_rearms_each_frame_without_dropping() {
