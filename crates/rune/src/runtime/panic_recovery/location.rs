@@ -184,8 +184,12 @@ pub(crate) fn record_location_into_active_slot_for_test(location: Option<&Locati
 
 /// Formats optional window key and view/element key or path into a concise context label for
 /// [`super::PanicReport::context`].
+///
+/// Omits the implicit default primary window key (`"main"`) so single-window default fallback
+/// details stay concise, while preserving explicit named window keys (such as secondary
+/// windows or embedded `LayerHost` keys).
 pub(crate) fn format_panic_context(window_key: Option<&str>, element: Option<&str>) -> Option<String> {
-    let win = window_key.filter(|s| !s.is_empty());
+    let win = window_key.filter(|s| !s.is_empty() && *s != "main");
     let elem = element.filter(|s| !s.is_empty());
     match (win, elem) {
         (Some(w), Some(e)) => Some(format!("window={w}, element={e}")),

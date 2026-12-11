@@ -96,10 +96,6 @@ pub struct PanicReport {
 const _: () = assert!(std::mem::size_of::<PanicReport>() <= 32);
 
 impl PanicReport {
-    pub(crate) fn new(phase: PanicPhase, message: String, count: u32, repeat: bool, clock: f64) -> Self {
-        Self::with_meta(phase, message, count, repeat, clock, None, None)
-    }
-
     pub(crate) fn with_meta(
         phase: PanicPhase,
         message: String,
@@ -143,8 +139,8 @@ impl PanicReport {
     }
 
     /// Optional window, view, or element key/path context where the panic was caught when known
-    /// (for example `"window=main"`, `"element=save-btn"`, or
-    /// `"window=main, element=toolbar/save-btn"`).
+    /// (for example `"window=editor"`, `"element=save-btn"`, or
+    /// `"window=editor, element=toolbar/save-btn"`).
     pub fn context(&self) -> Option<&str> {
         self.details.context.as_deref()
     }
