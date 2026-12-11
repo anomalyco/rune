@@ -641,8 +641,8 @@ fn rest_compacts_crossfade_later_shelf_and_shrinks_page_preserving_pixels() {
         assert!(atlas.pages[0].full_upload);
         assert_eq!(atlas.pages[0].dirty, Some((0, 512)));
         if backing == Backing::Cpu {
-            assert_eq!(atlas.pages[0].data.len(), IMAGE_ATLAS_SIZE as usize * 512 * 4);
-            assert_eq!(&atlas.pages[0].data[..4], &[35, 215, 65, 255]);
+            assert_eq!(atlas.pages[0].data().len(), IMAGE_ATLAS_SIZE as usize * 512 * 4);
+            assert_eq!(&atlas.pages[0].data()[..4], &[35, 215, 65, 255]);
         }
 
         let rgba = atlas.read_page_rgba(0);
