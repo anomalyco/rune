@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canDivert, compilesAsync, divert, settle } from './pipelines.js';
+import { beginReplay, canDivert, compilesAsync, divert, endReplay, settle } from './pipelines.js';
 
 function withGlobals(overrides, fn) {
     const saved = new Map();
@@ -91,5 +91,128 @@ test('canDivert and divert/settle redirect createRenderPipeline to createRenderP
         const settled = await settle(diverted);
         assert.deepEqual(settled, [{ asyncPipeline: 'uber' }, { asyncPipeline: 'fill' }]);
         assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
+        assert.equal(Object.hasOwn(device, 'createShaderModule'), false);
+    });
+});
+
+test('beginReplay/endReplay returns cached shader modules, layouts, and async pipelines by descriptor key', async () => {
+    const counts = { bgl: 0, layout: 0, shader: 0, syncPipe: 0, asyncPipe: 0 };
+    class FakeGpuDevice {
+        createBindGroupLayout(desc) {
+            counts.bgl += 1;
+            return { kind: 'bgl', id: counts.bgl, desc };
+        }
+        createPipelineLayout(desc) {
+            counts.layout += 1;
+            return { kind: 'layout', id: counts.layout, desc };
+        }
+        createShaderModule(desc) {
+            counts.shader += 1;
+            return { kind: 'shader', id: counts.shader, code: desc.code };
+        }
+        createRenderPipeline(desc) {
+            counts.syncPipe += 1;
+            return { kind: 'sync', id: counts.syncPipe, label: desc.label };
+        }
+        createRenderPipelineAsync(desc) {
+            counts.asyncPipe += 1;
+            return Promise.resolve({ kind: 'async', id: counts.asyncPipe, label: desc.label, format: desc.fragment?.targets?.[0]?.format });
+        }
+    }
+
+    await withGlobals({ GPUDevice: FakeGpuDevice }, async () => {
+        const device = new FakeGpuDevice();
+        const bglDesc = { entries: [{ binding: 0, visibility: 3, buffer: { type: 'uniform' } }] };
+        const wgsl = '@vertex fn vs() -> @builtin(position) vec4f { return vec4f(); }';
+
+        // Pass 1 (diverted)
+        const diverted = divert(device);
+        const bgl1 = device.createBindGroupLayout(bglDesc);
+        const layout1 = device.createPipelineLayout({ bindGroupLayouts: [bgl1] });
+        const mod1 = device.createShaderModule({ label: 'uber', code: wgsl });
+        const fillDesc = {
+            label: 'windfoil fill',
+            layout: layout1,
+            vertex: { module: mod1, entryPoint: 'vs_fill', buffers: [] },
+            fragment: { module: mod1, entryPoint: 'fs_fill', targets: [{ format: 'r8unorm' }] },
+        };
+        const uberDesc = {
+            label: 'uber',
+            layout: layout1,
+            vertex: { module: mod1, entryPoint: 'vs', buffers: [] },
+            fragment: { module: mod1, entryPoint: 'fs', targets: [{ format: 'bgra8unorm' }] },
+        };
+        device.createRenderPipeline(fillDesc);
+        device.createRenderPipeline(uberDesc);
+
+        const settled = await settle(diverted);
+        assert.equal(counts.bgl, 1);
+        assert.equal(counts.layout, 1);
+        assert.equal(counts.shader, 2); // uber + stand-in
+        assert.equal(counts.syncPipe, 1); // stand-in only
+        assert.equal(counts.asyncPipe, 2);
+
+        // Pass 2 (replay): exact identity reuse, even when queried in reverse order, with zero new GPU calls.
+        assert.equal(beginReplay(diverted, settled), true);
+        const bgl2 = device.createBindGroupLayout(bglDesc);
+        const layout2 = device.createPipelineLayout({ bindGroupLayouts: [bgl2] });
+        const mod2 = device.createShaderModule({ label: 'uber', code: wgsl });
+        const replayedUber = device.createRenderPipeline({
+            label: 'uber',
+            layout: layout2,
+            vertex: { module: mod2, entryPoint: 'vs', buffers: [] },
+            fragment: { module: mod2, entryPoint: 'fs', targets: [{ format: 'bgra8unorm' }] },
+        });
+        const replayedFill = device.createRenderPipeline({
+            label: 'windfoil fill',
+            layout: layout2,
+            vertex: { module: mod2, entryPoint: 'vs_fill', buffers: [] },
+            fragment: { module: mod2, entryPoint: 'fs_fill', targets: [{ format: 'r8unorm' }] },
+        });
+        assert.equal(bgl2, bgl1);
+        assert.equal(layout2, layout1);
+        assert.equal(mod2, mod1);
+        assert.equal(replayedUber, settled[1]);
+        assert.equal(replayedFill, settled[0]);
+        assert.equal(counts.syncPipe, 1, 'replayed pipelines must not invoke synchronous createRenderPipeline');
+        assert.equal(counts.shader, 2, 'replayed shader module must not invoke createShaderModule again');
+
+        // Different target format falls through safely to synchronous prototype creation.
+        const srgbPipe = device.createRenderPipeline({
+            label: 'uber',
+            layout: layout2,
+            vertex: { module: mod2, entryPoint: 'vs', buffers: [] },
+            fragment: { module: mod2, entryPoint: 'fs', targets: [{ format: 'bgra8unorm-srgb' }] },
+        });
+        assert.equal(srgbPipe.kind, 'sync');
+        assert.equal(counts.syncPipe, 2);
+
+        endReplay(diverted);
+        assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
+        assert.equal(Object.hasOwn(device, 'createShaderModule'), false);
+        assert.equal(Object.hasOwn(device, 'createBindGroupLayout'), false);
+        assert.equal(Object.hasOwn(device, 'createPipelineLayout'), false);
+    });
+});
+
+test('beginReplay refuses partial/failed async compilations and leaves device unpatched', async () => {
+    class FakeGpuDevice {
+        createShaderModule(desc) { return { code: desc.code }; }
+        createRenderPipeline() { return { standIn: true }; }
+        createRenderPipelineAsync(desc) {
+            return desc.label === 'broken' ? Promise.reject(new Error('compile error')) : Promise.resolve({ ok: true });
+        }
+    }
+
+    await withGlobals({ GPUDevice: FakeGpuDevice }, async () => {
+        const device = new FakeGpuDevice();
+        const diverted = divert(device);
+        device.createRenderPipeline({ label: 'ok' });
+        device.createRenderPipeline({ label: 'broken' });
+        const settled = await settle(diverted);
+        assert.deepEqual(settled, [{ ok: true }, null]);
+        assert.equal(beginReplay(diverted, settled), false);
+        assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
+        assert.equal(beginReplay(diverted, []), false);
     });
 });

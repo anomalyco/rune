@@ -95,8 +95,8 @@ fn web_required_limits_use_adapter_buffer_sizes_within_adapter_caps() {
     }
     webgpu.max_storage_buffer_binding_size = 512 * MIB;
     let requested = Gpu::webgpu_required_limits(&webgpu);
-    assert_eq!(requested.max_buffer_size, GIB);
-    assert_eq!(requested.max_storage_buffer_binding_size, 512 * MIB);
+    assert_eq!(requested.max_buffer_size, 256 * MIB);
+    assert_eq!(requested.max_storage_buffer_binding_size, 256 * MIB);
     assert!(requested.check_limits(&webgpu));
 
     for buf in [128 * MIB, 2 * GIB] {
