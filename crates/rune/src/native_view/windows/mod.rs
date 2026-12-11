@@ -171,6 +171,19 @@ mod host {
             })
         }
 
+        fn has_pending_clip_region(&self) -> bool {
+            self.shown.iter().any(|s| {
+                self.tracked
+                    .iter()
+                    .find(|t| t.id == s.view_id)
+                    .and_then(|t| t.weak.upgrade())
+                    .is_some_and(|inner| {
+                        inner.backend.is_backed()
+                            && !inner.backend.clip_region_matches(s.clip_region.as_ref())
+                    })
+            })
+        }
+
         /// Synchronizes hosted Win32 child `HWND`s inside `parent` to match `draws` in physical
         /// pixels, batching clip placement, show, and Z-order updates via `DeferWindowPos`.
         pub(crate) fn sync(&mut self, parent: HWND, draws: &[NativeViewDraw]) {
@@ -188,6 +201,7 @@ mod host {
             if self.parent == Some(parent)
                 && shown_matches_win_draws(&self.shown, draws)
                 && !self.needs_reparent_or_prune(parent, draws)
+                && !self.has_pending_clip_region()
             {
                 return;
             }
@@ -259,7 +273,9 @@ mod host {
                     // Apply cutout region before `SWP_SHOWWINDOW` so newly shown views never flash
                     // unoccluded above a non-modal overlay.
                     inner.backend.apply_clip_region(state.clip_region.as_ref(), false);
-                } else if diff.clip_region_changed {
+                } else if diff.clip_region_changed
+                    || !inner.backend.clip_region_matches(state.clip_region.as_ref())
+                {
                     post_clip_regions.push((Rc::clone(&inner), state.clip_region.clone()));
                 }
                 if went_inert {

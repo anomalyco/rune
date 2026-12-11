@@ -47,6 +47,8 @@ pub(crate) mod windows;
 #[cfg(test)]
 mod focus_tests;
 #[cfg(all(test, target_os = "macos"))]
+mod macos_occlusion_tests;
+#[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
 #[cfg(test)]
 mod occlusion_tests;

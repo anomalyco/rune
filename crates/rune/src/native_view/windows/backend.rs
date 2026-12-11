@@ -369,9 +369,17 @@ impl Backend {
         }
     }
 
+    /// Whether `clip_hwnd`'s last successfully applied occlusion region matches `spec`.
+    pub(super) fn clip_region_matches(&self, spec: Option<&WinClipRegion>) -> bool {
+        self.last_clip_region.borrow().as_ref() == spec
+    }
+
     /// Applies or clears the non-modal occlusion cutout `HRGN` on `clip_hwnd` (`SetWindowRgn`),
     /// subtracting each occluding overlay with `CombineRgn(..., RGN_DIFF)` so both painting and
     /// mouse hit-testing pass through the cutout to Rune's parent window.
+    ///
+    /// On any GDI allocation or combination failure, cleans up temporary regions and leaves
+    /// `last_clip_region` unchanged so an incomplete region is never installed or cached.
     pub(super) fn apply_clip_region(&self, spec: Option<&WinClipRegion>, redraw: bool) {
         if !self.is_backed() {
             return;
@@ -384,8 +392,9 @@ impl Backend {
             Some(r) => {
                 // SAFETY: allocates GDI `HRGN`s in `clip_hwnd`-local physical pixels and subtracts
                 // each occluder via `CombineRgn(..., RGN_DIFF)`. Temporary hole regions are always
-                // freed with `DeleteObject`; Windows assumes ownership of `base` on `SetWindowRgn`
-                // success (`!= 0`), and we delete `base` on failure (`0`) to avoid GDI leaks.
+                // freed with `DeleteObject`; on any allocation or combine error we free `base` and
+                // bail out without updating `last_clip_region`. Windows assumes ownership of `base`
+                // on `SetWindowRgn` success (`!= 0`), and we delete `base` on failure (`0`).
                 unsafe {
                     let base = CreateRectRgn(0, 0, r.width, r.height);
                     if base.is_null() {
@@ -404,13 +413,15 @@ impl Backend {
                         } else {
                             CreateRectRgn(c.left, c.top, c.right, c.bottom)
                         };
-                        if !hole.is_null() {
-                            let res = CombineRgn(base, base, hole, RGN_DIFF);
-                            DeleteObject(hole as HGDIOBJ);
-                            if res == RGN_ERROR {
-                                DeleteObject(base as HGDIOBJ);
-                                return;
-                            }
+                        if hole.is_null() {
+                            DeleteObject(base as HGDIOBJ);
+                            return;
+                        }
+                        let res = CombineRgn(base, base, hole, RGN_DIFF);
+                        DeleteObject(hole as HGDIOBJ);
+                        if res == RGN_ERROR {
+                            DeleteObject(base as HGDIOBJ);
+                            return;
                         }
                     }
                     if SetWindowRgn(self.clip_hwnd, base, redraw_flag) == 0 {
@@ -423,10 +434,10 @@ impl Backend {
             None => {
                 // SAFETY: passing null `HRGN` resets `clip_hwnd` back to its full rectangular
                 // region; Windows frees any previously owned region automatically.
-                unsafe {
-                    SetWindowRgn(self.clip_hwnd, ptr::null_mut(), redraw_flag);
+                let ok = unsafe { SetWindowRgn(self.clip_hwnd, ptr::null_mut(), redraw_flag) != 0 };
+                if ok {
+                    *self.last_clip_region.borrow_mut() = None;
                 }
-                *self.last_clip_region.borrow_mut() = None;
             }
         }
     }

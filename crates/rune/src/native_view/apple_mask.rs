@@ -14,7 +14,7 @@ use objc2::runtime::Bool;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 
-use super::cutout::{ClipCutout, MaskPlan, plan_mask};
+use super::cutout::{ClipMask, MaskPlan};
 
 #[repr(C)]
 struct CGPath {
@@ -166,7 +166,7 @@ fn add_rounded_rect(path: &OwnedCgPath, rect: [f64; 4], radii: [f64; 4]) {
     }
 }
 
-/// Applies or clears `clip_layer.mask` using a `CAShapeLayer` matching `cutouts` in
+/// Applies or clears `clip_layer.mask` using a `CAShapeLayer` matching `mask` in
 /// `clip_layer`-local window points `(0..clip_w, 0..clip_h)`.
 ///
 /// # Safety
@@ -175,9 +175,9 @@ pub(super) unsafe fn apply_clip_mask(
     clip_layer: &AnyObject,
     clip_w: f64,
     clip_h: f64,
-    cutouts: &[ClipCutout],
+    mask: &ClipMask,
 ) {
-    let plan = plan_mask(clip_w, clip_h, cutouts);
+    let plan = &mask.plan;
     if matches!(plan, MaskPlan::None) {
         let nil: *const AnyObject = ptr::null();
         // SAFETY: caller guarantees main thread and live `CALayer`; `nil` clears the mask.
@@ -192,7 +192,7 @@ pub(super) unsafe fn apply_clip_mask(
     let Some(shape_cls) = AnyClass::get(c"CAShapeLayer") else {
         return;
     };
-    match &plan {
+    match plan {
         MaskPlan::None => return,
         MaskPlan::FullyOccluded => {}
         MaskPlan::EvenOddCutouts => {
@@ -204,7 +204,7 @@ pub(super) unsafe fn apply_clip_mask(
                     cg_rect([0.0, 0.0, clip_w, clip_h]),
                 );
             }
-            for c in cutouts {
+            for c in &mask.cutouts {
                 add_rounded_rect(&path, c.rect, c.radii);
             }
         }
@@ -236,7 +236,7 @@ pub(super) unsafe fn apply_clip_mask(
             let _: () = msg_send![&*shape, setContentsScale: scale];
         }
         let _: () = msg_send![&*shape, setFrame: cg_rect([0.0, 0.0, clip_w, clip_h])];
-        let fill_rule: &AnyObject = match &plan {
+        let fill_rule: &AnyObject = match plan {
             MaskPlan::EvenOddCutouts => kCAFillRuleEvenOdd,
             _ => kCAFillRuleNonZero,
         };

@@ -24,7 +24,7 @@ use winit::raw_window_handle::{HandleError, RawWindowHandle, UiKitWindowHandle, 
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use super::cutout::{ClipCutout, point_in_cutouts};
+use super::cutout::{ClipMask, MaskPlan};
 use super::focus::{FocusDir, FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::{
     AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices,
@@ -182,28 +182,28 @@ fn host_class() -> Option<&'static AnyClass> {
 }
 
 thread_local! {
-    static IOS_CLIP_CUTOUTS: RefCell<FxHashMap<usize, Vec<ClipCutout>>> =
+    static IOS_CLIP_MASKS: RefCell<FxHashMap<usize, ClipMask>> =
         const { RefCell::new(FxHashMap::with_hasher(FxBuildHasher)) };
 }
 
-fn set_ios_clip_cutouts(clip_ptr: usize, cutouts: &[ClipCutout]) {
-    IOS_CLIP_CUTOUTS.with(|m| {
+fn set_ios_clip_mask(clip_ptr: usize, mask: ClipMask) {
+    IOS_CLIP_MASKS.with(|m| {
         let mut map = m.borrow_mut();
-        if cutouts.is_empty() {
+        if matches!(mask.plan, MaskPlan::None) {
             map.remove(&clip_ptr);
         } else {
-            map.insert(clip_ptr, cutouts.to_vec());
+            map.insert(clip_ptr, mask);
         }
     });
 }
 
-fn clear_ios_clip_cutouts(clip_ptr: usize) {
-    drop(IOS_CLIP_CUTOUTS.try_with(|m| m.borrow_mut().remove(&clip_ptr)));
+fn clear_ios_clip_mask(clip_ptr: usize) {
+    drop(IOS_CLIP_MASKS.try_with(|m| m.borrow_mut().remove(&clip_ptr)));
 }
 
 fn point_in_ios_clip_cutout(clip_ptr: usize, x: f64, y: f64) -> bool {
-    IOS_CLIP_CUTOUTS
-        .try_with(|m| m.borrow().get(&clip_ptr).is_some_and(|c| point_in_cutouts(x, y, c)))
+    IOS_CLIP_MASKS
+        .try_with(|m| m.borrow().get(&clip_ptr).is_some_and(|mask| mask.occludes_point(x, y)))
         .unwrap_or(false)
 }
 
@@ -396,15 +396,15 @@ impl Backend {
             return;
         };
         let cutouts_changed = prev.is_none_or(|p| p.cutouts != next.cutouts);
-        if cutouts_changed {
-            set_ios_clip_cutouts(Retained::as_ptr(clip) as usize, &next.cutouts);
-        }
         let mask_changed = cutouts_changed
             || (!next.cutouts.is_empty()
                 && prev.is_none_or(|p| {
                     p.clip_frame[2] != next.clip_frame[2]
                         || p.clip_frame[3] != next.clip_frame[3]
                 }));
+        let next_mask = mask_changed.then(|| {
+            ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone())
+        });
         // SAFETY: main-thread `UIView` and `CALayer` setters on our live owned views.
         unsafe {
             if prev.is_none() {
@@ -421,14 +421,14 @@ impl Backend {
             if prev.is_none_or(|p| p.clip_frame != next.clip_frame) {
                 let _: () = msg_send![&**clip, setFrame: cg_rect(next.clip_frame)];
             }
-            if mask_changed {
+            if let Some(mask) = next_mask.as_ref() {
                 let clip_layer: *mut AnyObject = msg_send![&**clip, layer];
                 if let Some(layer) = clip_layer.as_ref() {
                     super::apple_mask::apply_clip_mask(
                         layer,
                         next.clip_frame[2],
                         next.clip_frame[3],
-                        &next.cutouts,
+                        mask,
                     );
                 }
             }
@@ -449,6 +449,9 @@ impl Backend {
                     let _: () = msg_send![layer, setMasksToBounds: next.radius > 0.0];
                 }
             }
+        }
+        if let Some(mask) = next_mask {
+            set_ios_clip_mask(Retained::as_ptr(clip) as usize, mask);
         }
     }
 
@@ -483,7 +486,7 @@ impl Drop for Backend {
         self.alive.set(false);
         *self.inbox.borrow_mut() = None;
         if let Some(clip) = self.clip.as_ref() {
-            clear_ios_clip_cutouts(Retained::as_ptr(clip) as usize);
+            clear_ios_clip_mask(Retained::as_ptr(clip) as usize);
         }
         if let Some(container) = self.container.as_ref() {
             unregister_container(Retained::as_ptr(container) as usize);

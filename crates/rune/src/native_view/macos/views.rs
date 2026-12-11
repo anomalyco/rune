@@ -16,7 +16,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject};
 
 use super::super::NativeViewId;
-use super::super::cutout::{ClipCutout, point_in_cutouts};
+use super::super::cutout::ClipMask;
 use super::super::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 use super::focus::{is_guard_active, is_responder_inside_container, link_key_views_for_container};
 use super::watch::FirstResponderWatch;
@@ -189,7 +189,7 @@ define_class!(
 pub(super) struct ClipIvars {
     pub(super) hit_enabled: Rc<Cell<bool>>,
     pub(super) container: ObjcWeak<NSView>,
-    pub(super) cutouts: Rc<RefCell<Vec<ClipCutout>>>,
+    pub(super) mask: Rc<RefCell<ClipMask>>,
 }
 
 define_class!(
@@ -218,7 +218,7 @@ define_class!(
                 let frame = self.frame();
                 let lx = f64::from(point.x - frame.origin.x);
                 let ly = f64::from(point.y - frame.origin.y);
-                if point_in_cutouts(lx, ly, &self.ivars().cutouts.borrow()) {
+                if self.ivars().mask.borrow().occludes_point(lx, ly) {
                     return ptr::null_mut();
                 }
                 // SAFETY: `ClipView` inherits `NSView::hitTest:` on the main thread.

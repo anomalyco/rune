@@ -15,6 +15,7 @@ use objc2_app_kit::{NSResponder, NSView, NSWindow};
 use objc2_foundation::NSObjectProtocol;
 use winit::raw_window_handle::{AppKitWindowHandle, HandleError, RawWindowHandle, WindowHandle};
 
+use super::super::cutout::ClipMask;
 use super::super::focus::{FocusDir, FocusInbox};
 use super::super::{AppliedState, NativeViewId};
 use super::focus::{
@@ -65,7 +66,7 @@ impl Backend {
                 super(mtm.alloc::<ClipView>().set_ivars(ClipIvars {
                     hit_enabled: Rc::clone(&hit_enabled),
                     container: ObjcWeak::from_retained(&container_view),
-                    cutouts: Rc::new(RefCell::new(Vec::new())),
+                    mask: Rc::new(RefCell::new(ClipMask::default())),
                 })),
                 initWithFrame: zero
             ];
@@ -238,9 +239,6 @@ impl Backend {
             clip.setFrame(cg_rect(next.clip_frame));
         }
         let cutouts_changed = prev.is_none_or(|p| p.cutouts != next.cutouts);
-        if cutouts_changed {
-            *clip.ivars().cutouts.borrow_mut() = next.cutouts.clone();
-        }
         let mask_changed = cutouts_changed
             || (!next.cutouts.is_empty()
                 && prev.is_none_or(|p| {
@@ -248,6 +246,7 @@ impl Backend {
                         || p.clip_frame[3] != next.clip_frame[3]
                 }));
         if mask_changed {
+            let mask = ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone());
             // SAFETY: main-thread `CALayer` mask update on our layer-backed `ClipView`.
             unsafe {
                 let clip_layer: *mut AnyObject = msg_send![&**clip, layer];
@@ -256,10 +255,11 @@ impl Backend {
                         layer,
                         next.clip_frame[2],
                         next.clip_frame[3],
-                        &next.cutouts,
+                        &mask,
                     );
                 }
             }
+            *clip.ivars().mask.borrow_mut() = mask;
         }
         let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
         if inner_changed {

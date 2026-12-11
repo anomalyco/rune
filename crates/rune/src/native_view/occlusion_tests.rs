@@ -6,8 +6,8 @@
 use crate::{Align, Color, Cx, El, Env, NativeView, Occluder, Runtime, Side, el};
 
 use super::cutout::{
-    ClipCutout, MaskPlan, clip_cutouts_from_draw, plan_mask, point_in_cutout, point_in_cutouts,
-    subtract_rects,
+    ClipCutout, ClipMask, MAX_SUBTRACT_RECTS, MaskPlan, clip_cutouts_from_draw, plan_mask,
+    point_in_cutout, point_in_cutouts, point_occluded_by_mask, subtract_rects,
 };
 use super::{AppliedState, shown_matches_draws};
 use super::windows::plan::{
@@ -274,10 +274,10 @@ fn help_tooltip_overlapping_native_view_occludes_and_dismissal_restores() {
     // Hover button long enough for built-in tooltip to open over the native view below it.
     rt.pointer_move(70.0, 22.0);
     rt.frame(1.0 / 60.0);
-    let delay = rt.core().help_delay;
+    let delay = rt.help_delay;
     rt.frame(delay + 0.5);
     rt.frame(0.5);
-    assert!(rt.core().pointer.help_tooltip().is_some(), "tooltip must be open");
+    assert!(rt.help_tooltip().is_some(), "tooltip must be open");
     assert_eq!(
         rt.native_views()[0].occluders.len(),
         1,
@@ -430,4 +430,103 @@ fn cutout_geometry_hit_testing_and_overlapping_boolean_subtraction() {
     let right_half = ClipCutout { rect: [40.0, 0.0, 60.0, 80.0], radii: [0.0; 4] };
     assert!(subtract_rects([0.0, 0.0, 100.0, 80.0], &[left_half, right_half]).is_empty());
     assert_eq!(plan_mask(100.0, 80.0, &[left_half, right_half]), MaskPlan::FullyOccluded);
+}
+
+#[test]
+fn overlapping_rounded_cutouts_align_hit_test_with_disjoint_mask_bounds() {
+    let a = ClipCutout { rect: [10.0, 10.0, 50.0, 50.0], radii: [12.0; 4] };
+    let b = ClipCutout { rect: [40.0, 20.0, 50.0, 50.0], radii: [12.0; 4] };
+
+    // Single non-overlapping rounded cutout keeps its outer rounded corner clickable.
+    let single_mask = ClipMask::new(100.0, 80.0, vec![a]);
+    assert_eq!(single_mask.plan, MaskPlan::EvenOddCutouts);
+    assert!(
+        !single_mask.occludes_point(10.5, 10.5),
+        "single rounded cutout leaves outer rounded corner visible and clickable"
+    );
+    assert!(single_mask.occludes_point(20.0, 20.0));
+
+    // Overlapping rounded cutouts fall back to square-subtracted DisjointVisibleRects; the
+    // masked-out outer corner (10.5, 10.5) must ALSO be occluded in hit-testing.
+    let overlap_mask = ClipMask::new(100.0, 80.0, vec![a, b]);
+    assert!(matches!(overlap_mask.plan, MaskPlan::DisjointVisibleRects(_)));
+    assert!(
+        !point_in_cutouts(10.5, 10.5, &[a, b]),
+        "sanity check: (10.5, 10.5) lies outside the rounded corner arc"
+    );
+    assert!(
+        overlap_mask.occludes_point(10.5, 10.5),
+        "masked-out corner of overlapping rounded cutout must never be clickable"
+    );
+    assert!(
+        overlap_mask.occludes_point(89.5, 69.5),
+        "masked-out bottom-right corner of second overlapping cutout must never be clickable"
+    );
+    assert!(overlap_mask.occludes_point(50.0, 35.0), "overlap intersection must be occluded");
+    assert!(
+        !overlap_mask.occludes_point(5.0, 5.0),
+        "uncovered point outside both cutouts must remain clickable"
+    );
+    assert!(
+        !overlap_mask.occludes_point(5.0, 10.0),
+        "shared seam between adjacent visible strips must remain clickable"
+    );
+
+    // Overlapping rounded cutouts whose bounding boxes cover the whole clip rect collapse to
+    // FullyOccluded and must block outer corners too.
+    let full_a = ClipCutout { rect: [0.0, 0.0, 60.0, 80.0], radii: [12.0; 4] };
+    let full_b = ClipCutout { rect: [40.0, 0.0, 60.0, 80.0], radii: [12.0; 4] };
+    let full_mask = ClipMask::new(100.0, 80.0, vec![full_a, full_b]);
+    assert_eq!(full_mask.plan, MaskPlan::FullyOccluded);
+    assert!(full_mask.occludes_point(0.5, 0.5));
+    assert!(point_occluded_by_mask(0.5, 0.5, &full_mask.cutouts, &full_mask.plan));
+}
+
+#[test]
+fn subtract_rects_enforces_strict_1024_rect_cap_without_uncovering_holes() {
+    // 32 vertical strips crossed by 32 horizontal strips split from 995 (< 1024) rects to 1027
+    // (> 1024) rects on a single strip without a strict pre-push / fallback cap.
+    for strips in [32usize, 36usize] {
+        let mut holes = Vec::with_capacity(strips * 2);
+        for i in 0..strips {
+            let offset = 10.0 + (i as f64) * 20.0;
+            holes.push(ClipCutout { rect: [offset, 10.0, 10.0, 980.0], radii: [0.0; 4] });
+        }
+        for j in 0..strips {
+            let offset = 10.0 + (j as f64) * 20.0;
+            holes.push(ClipCutout { rect: [10.0, offset, 980.0, 10.0], radii: [0.0; 4] });
+        }
+
+        let mask = ClipMask::new(1000.0, 1000.0, holes.clone());
+        let MaskPlan::DisjointVisibleRects(ref vis) = mask.plan else {
+            panic!("strip grid with uncovered 10pt border must yield DisjointVisibleRects");
+        };
+        assert!(
+            vis.len() <= MAX_SUBTRACT_RECTS,
+            "strips={strips}: DisjointVisibleRects must never exceed {MAX_SUBTRACT_RECTS}, got {}",
+            vis.len()
+        );
+        assert!(
+            !mask.occludes_point(5.0, 5.0),
+            "strips={strips}: outer uncovered margin must stay visible and clickable"
+        );
+        for hole in &holes {
+            let cx = hole.rect[0] + hole.rect[2] * 0.5;
+            let cy = hole.rect[1] + hole.rect[3] * 0.5;
+            assert!(
+                mask.occludes_point(cx, cy),
+                "strips={strips}: hole center ({cx}, {cy}) must stay occluded under strict cap"
+            );
+        }
+        for i in 0..vis.len() {
+            for j in (i + 1)..vis.len() {
+                let (p, q) = (vis[i], vis[j]);
+                let overlap = p[0] < q[0] + q[2]
+                    && p[0] + p[2] > q[0]
+                    && p[1] < q[1] + q[3]
+                    && p[1] + p[3] > q[1];
+                assert!(!overlap, "visible rects {p:?} and {q:?} must remain pairwise disjoint");
+            }
+        }
+    }
 }

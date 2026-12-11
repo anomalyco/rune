@@ -764,101 +764,6 @@ fn keyboard_nstextfield_field_editor_entry_and_reclaim_on_main(mtm: MainThreadMa
     host.detach_all();
 }
 
-#[test]
-fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through() {
-    crate::testing::on_main();
-}
-
-fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: MainThreadMarker) {
-    struct State {
-        slot: NativeView,
-        popover_open: bool,
-    }
-    fn view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
-        let mut root = el()
-            .size(240.0, 180.0)
-            .child(el().key("host").absolute(10.0, 10.0).size(180.0, 120.0).native_view(&s.slot));
-        if s.popover_open {
-            root = root.child(
-                el().key("popover")
-                    .absolute(30.0, 30.0)
-                    .size(80.0, 60.0)
-                    .radius(8.0)
-                    .fill(crate::Color { r: 0.2, g: 0.2, b: 0.24, a: 1.0 }),
-            );
-        }
-        root
-    }
-
-    let slot = NativeView::new();
-    let container = ns_view(&slot);
-    let child = make_offscreen_nsview(mtm, 20.0, 20.0);
-    container.addSubview(&child);
-    let clip = slot.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip view"));
-
-    let root = make_offscreen_nsview(mtm, 240.0, 180.0);
-    let mut rt = Runtime::new(
-        State { slot: slot.clone(), popover_open: false },
-        view,
-        (240.0, 180.0),
-        Env::new(true, 1.0),
-    );
-    rt.frame(0.0);
-    let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
-    host.sync_into_view(&root, rt.native_views(), 1.0);
-
-    // Unoccluded: no mask layer; both points inside the native view hit the child NSView.
-    // SAFETY: main-thread `CALayer` property query on live `ClipView`.
-    let mask_before: *mut AnyObject = unsafe {
-        let layer: *mut AnyObject = msg_send![&*clip, layer];
-        msg_send![layer, mask]
-    };
-    assert!(mask_before.is_null(), "unoccluded clip layer must have no mask");
-    assert_eq!(
-        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).as_deref().map(ptr::from_ref),
-        Some(ptr::from_ref(&*child))
-    );
-
-    // Open popover at [30, 30, 80, 60]: installs CAShapeLayer mask and passes hits in [30..110, 30..90] through.
-    rt.state.popover_open = true;
-    rt.invalidate();
-    rt.frame(0.016);
-    host.sync_into_view(&root, rt.native_views(), 1.0);
-    // SAFETY: main-thread `CALayer` property query on live `ClipView`.
-    let mask_open: *mut AnyObject = unsafe {
-        let layer: *mut AnyObject = msg_send![&*clip, layer];
-        msg_send![layer, mask]
-    };
-    assert!(!mask_open.is_null(), "occluded clip layer must install a CAShapeLayer mask");
-    assert!(
-        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).is_none(),
-        "click inside overlapping popover must pass through ClipView"
-    );
-    assert_eq!(
-        clip.hitTest(CGPoint { x: 150.0, y: 100.0 }).as_deref().map(ptr::from_ref),
-        Some(ptr::from_ref(&*child)),
-        "click outside overlapping popover must still hit hosted subview"
-    );
-
-    // Close popover: clears mask and restores hit-testing immediately.
-    rt.state.popover_open = false;
-    rt.invalidate();
-    rt.frame(0.032);
-    host.sync_into_view(&root, rt.native_views(), 1.0);
-    // SAFETY: main-thread `CALayer` property query on live `ClipView`.
-    let mask_after: *mut AnyObject = unsafe {
-        let layer: *mut AnyObject = msg_send![&*clip, layer];
-        msg_send![layer, mask]
-    };
-    assert!(mask_after.is_null(), "closing popover must clear the clip layer mask");
-    assert_eq!(
-        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).as_deref().map(ptr::from_ref),
-        Some(ptr::from_ref(&*child))
-    );
-
-    host.detach_all();
-}
-
 crate::testing::register_main_thread_tests! {
     container_creation_clone_sharing_and_child_autosize => container_creation_clone_sharing_and_child_autosize_on_main,
     scroll_clip_keeps_full_child_size_and_shifts_inner_origin => scroll_clip_keeps_full_child_size_and_shifts_inner_origin_on_main,
@@ -867,5 +772,4 @@ crate::testing::register_main_thread_tests! {
     keyboard_tab_forward_reverse_internal_and_exit_back_to_rune => keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main,
     keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal => keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main,
     keyboard_nstextfield_field_editor_entry_and_reclaim => keyboard_nstextfield_field_editor_entry_and_reclaim_on_main,
-    non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through => non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main,
 }
