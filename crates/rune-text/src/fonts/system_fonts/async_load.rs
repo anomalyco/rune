@@ -422,20 +422,42 @@ static FALLBACK_WORKER: super::worker::OnDemandWorker<WorkItem> =
     super::worker::OnDemandWorker::new("rune-font-fallback");
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_work_item(item: WorkItem) {
-    if !system_fonts_enabled() {
-        return;
-    }
-    let result = run_job(item.job);
-    if let Some(inbox) = item.inbox.upgrade() {
+fn notify_inbox(inbox: &Weak<Inbox>, waker: &AsyncWaker, result: FallbackResult) {
+    if let Some(inbox) = inbox.upgrade() {
         inbox.push(result);
-        (item.waker)();
+        waker();
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn abort_work_item(item: WorkItem) {
+    notify_inbox(&item.inbox, &item.waker, super::dispatch::empty_fallback_result(&item.job));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_work_item(item: WorkItem) {
+    let WorkItem { job, inbox, waker } = item;
+    if !system_fonts_enabled() {
+        notify_inbox(&inbox, &waker, super::dispatch::empty_fallback_result(&job));
+        return;
+    }
+    struct PanicAbort<'a>(&'a Weak<Inbox>, &'a AsyncWaker, Option<FallbackResult>);
+    impl Drop for PanicAbort<'_> {
+        fn drop(&mut self) {
+            if let Some(res) = self.2.take() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify_inbox(self.0, self.1, res)));
+            }
+        }
+    }
+    let mut guard = PanicAbort(&inbox, &waker, Some(super::dispatch::empty_fallback_result(&job)));
+    let result = run_job(job);
+    guard.2 = None;
+    notify_inbox(&inbox, &waker, result);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn dispatch_job(item: WorkItem) -> bool {
-    FALLBACK_WORKER.enqueue(item, run_work_item)
+    FALLBACK_WORKER.enqueue(item, run_work_item, abort_work_item)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

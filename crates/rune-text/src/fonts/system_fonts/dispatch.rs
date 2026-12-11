@@ -15,7 +15,7 @@ use crate::TextSystem;
 use crate::fonts::fallback;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::async_load::{CjkJob, FallbackJob, MissingCharsJob};
+use super::async_load::{CjkJob, CjkResult, FallbackJob, FallbackResult, MissingCharsJob, MissingCharsResult};
 use super::async_load::{FallbackSlot, PreloadedFont};
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 use super::async_load::WINDOWS_TEXT_SYMBOLS;
@@ -27,6 +27,54 @@ use super::windows_fast_path::{
 use super::{FontSource, SYMBOL_FAMILIES, SYSTEM_MONO_FAMILIES};
 #[cfg(not(target_arch = "wasm32"))]
 use super::{blobs, platform};
+
+/// Builds an empty completion result for an aborted or panicked async fallback job so every
+/// acknowledged request settles its pending slot/script/Windows fast-path state.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn empty_fallback_result(job: &FallbackJob) -> FallbackResult {
+    match job {
+        #[cfg(not(windows))]
+        FallbackJob::Symbols { .. } => FallbackResult::Symbols {
+            entries: Vec::new(),
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            emoji: None,
+        },
+        #[cfg(any(windows, target_vendor = "apple"))]
+        FallbackJob::Emoji => FallbackResult::Emoji { entries: Vec::new() },
+        FallbackJob::Math => FallbackResult::Math { entries: Vec::new() },
+        FallbackJob::Script { index, also_mono_scripts, .. } => FallbackResult::Script {
+            index: *index,
+            entries: Vec::new(),
+            mono_entries: also_mono_scripts.then(|| Vec::new().into_boxed_slice()),
+        },
+        FallbackJob::Cjk(job) => {
+            let _ = job;
+            FallbackResult::Cjk(Box::new(CjkResult {
+                entries: Vec::new(),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                msyh_entries: Vec::new(),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                msyh_weights: job.msyh_weights,
+            }))
+        }
+        FallbackJob::MissingChars(job) => {
+            let _ = job;
+            FallbackResult::MissingChars(Box::new(MissingCharsResult {
+                entries: Vec::new(),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_text_entries: None,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_text_symbols_checked: false,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_segoe_entries: Vec::new(),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_segoe_styles: job.windows_segoe_styles,
+            }))
+        }
+        FallbackJob::SystemMono => FallbackResult::SystemMono { preferred_family: None, entries: Vec::new() },
+        FallbackJob::InstalledFamily { name } => FallbackResult::InstalledFamily { name: name.clone(), entries: Vec::new() },
+    }
+}
 
 #[cfg(not(windows))]
 pub(super) fn symbol_query_names(skip_slot_prefix: bool) -> &'static [&'static str] {

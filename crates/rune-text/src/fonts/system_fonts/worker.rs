@@ -17,8 +17,9 @@ struct WorkerState<T> {
 /// Enqueueing pushes a job and spawns the worker thread if none is running. When the worker finds
 /// the queue empty it clears `running` and returns under the same lock, so a job queued at the
 /// same instant either joins the running worker or spawns the next one. If a job panics, a drop
-/// guard clears `running` (or spawns a replacement worker if more jobs are already queued) so
-/// future work never stalls.
+/// guard clears `running` or spawns a replacement worker if more jobs are already queued; if
+/// spawning the replacement fails, the guard drains all remaining queued jobs and invokes
+/// `on_abort` for each so no acknowledged job can remain permanently pending.
 pub(super) struct OnDemandWorker<T> {
     name: &'static str,
     state: Mutex<WorkerState<T>>,
@@ -27,11 +28,12 @@ pub(super) struct OnDemandWorker<T> {
 struct SpawnTask<T: Send + 'static> {
     worker: &'static OnDemandWorker<T>,
     run: fn(T),
+    on_abort: fn(T),
 }
 
 impl<T: Send + 'static> SpawnTask<T> {
     fn run(self) {
-        self.worker.worker_loop(self.run);
+        self.worker.worker_loop(self.run, self.on_abort);
     }
 }
 
@@ -53,14 +55,15 @@ impl<T: Send + 'static> OnDemandWorker<T> {
         }
     }
 
-    pub(super) fn enqueue(&'static self, item: T, run: fn(T)) -> bool {
-        self.enqueue_with(item, run, spawn_os_thread)
+    pub(super) fn enqueue(&'static self, item: T, run: fn(T), on_abort: fn(T)) -> bool {
+        self.enqueue_with(item, run, on_abort, spawn_os_thread)
     }
 
     fn enqueue_with(
         &'static self,
         item: T,
         run: fn(T),
+        on_abort: fn(T),
         spawn: impl FnOnce(&'static str, SpawnTask<T>) -> bool,
     ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -70,7 +73,7 @@ impl<T: Send + 'static> OnDemandWorker<T> {
         }
         // Hold `state` until the worker thread has spawned so no concurrent caller can observe
         // `running == true`, receive `true`, and have its queued job dropped on startup failure.
-        if !spawn(self.name, SpawnTask { worker: self, run }) {
+        if !spawn(self.name, SpawnTask { worker: self, run, on_abort }) {
             return false;
         }
         state.running = true;
@@ -83,10 +86,21 @@ impl<T: Send + 'static> OnDemandWorker<T> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).running
     }
 
-    fn worker_loop(&'static self, run: fn(T)) {
+    fn worker_loop(&'static self, run: fn(T), on_abort: fn(T)) {
+        self.worker_loop_with(run, on_abort, spawn_os_thread);
+    }
+
+    fn worker_loop_with(
+        &'static self,
+        run: fn(T),
+        on_abort: fn(T),
+        respawn: fn(&'static str, SpawnTask<T>) -> bool,
+    ) {
         struct RunningGuard<T: Send + 'static> {
             worker: &'static OnDemandWorker<T>,
             run: fn(T),
+            on_abort: fn(T),
+            respawn: fn(&'static str, SpawnTask<T>) -> bool,
             armed: bool,
         }
 
@@ -95,19 +109,34 @@ impl<T: Send + 'static> OnDemandWorker<T> {
                 if !self.armed {
                     return;
                 }
-                let mut state = self.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.jobs.is_empty()
-                    || !spawn_os_thread(
+                let abandoned = {
+                    let mut state = self.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.jobs.is_empty() {
+                        state.running = false;
+                        return;
+                    }
+                    if (self.respawn)(
                         self.worker.name,
-                        SpawnTask { worker: self.worker, run: self.run },
-                    )
-                {
+                        SpawnTask {
+                            worker: self.worker,
+                            run: self.run,
+                            on_abort: self.on_abort,
+                        },
+                    ) {
+                        return;
+                    }
                     state.running = false;
+                    std::mem::take(&mut state.jobs)
+                };
+                for item in abandoned {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (self.on_abort)(item);
+                    }));
                 }
             }
         }
 
-        let mut guard = RunningGuard { worker: self, run, armed: true };
+        let mut guard = RunningGuard { worker: self, run, on_abort, respawn, armed: true };
         loop {
             let item = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,6 +177,7 @@ mod tests {
             WORKER.enqueue_with(
                 Box::new(|| unreachable!("failed startup job must never run")),
                 run_boxed,
+                drop,
                 move |_, _task| {
                     in_spawn_tx.send(()).ok();
                     release_rx.recv_timeout(Duration::from_secs(2)).ok();
@@ -166,6 +196,7 @@ mod tests {
                     ran_tx.send(()).ok();
                 }),
                 run_boxed,
+                drop,
             )
         });
 
@@ -196,6 +227,7 @@ mod tests {
             WORKER.enqueue_with(
                 Box::new(|| unreachable!("first failed job must never run")),
                 run_boxed,
+                drop,
                 move |_, _task| {
                     in_spawn_tx.send(()).ok();
                     release_rx.recv_timeout(Duration::from_secs(2)).ok();
@@ -212,6 +244,7 @@ mod tests {
             WORKER.enqueue_with(
                 Box::new(|| unreachable!("second failed job must never run")),
                 run_boxed,
+                drop,
                 |_, _task| false,
             )
         });
@@ -222,5 +255,98 @@ mod tests {
         assert!(!first.join().expect("first thread must not panic"));
         assert!(!second.join().expect("second thread must not panic"));
         assert!(!WORKER.is_running());
+    }
+
+    #[test]
+    fn panic_with_failed_respawn_drains_and_notifies_all_queued_jobs() {
+        struct Job {
+            id: usize,
+            run: Box<dyn FnOnce() + Send>,
+            on_abort: mpsc::Sender<usize>,
+        }
+
+        fn run_job(job: Job) {
+            (job.run)();
+        }
+
+        fn abort_job(job: Job) {
+            job.on_abort.send(job.id).ok();
+        }
+
+        static WORKER: OnDemandWorker<Job> = OnDemandWorker::new("rune-fb-respawn-fail");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (aborted_tx, aborted_rx) = mpsc::channel();
+        let (after_tx, after_rx) = mpsc::channel();
+
+        assert!(WORKER.enqueue_with(
+            Job {
+                id: 1,
+                run: Box::new(move || {
+                    started_tx.send(()).ok();
+                    release_rx.recv_timeout(Duration::from_secs(2)).ok();
+                    panic!("simulated panic before failed respawn");
+                }),
+                on_abort: aborted_tx.clone(),
+            },
+            run_job,
+            abort_job,
+            |name, task| {
+                std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || {
+                        task.worker.worker_loop_with(task.run, task.on_abort, |_, _| false);
+                    })
+                    .is_ok()
+            },
+        ));
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first job must start");
+
+        for id in [2usize, 3usize] {
+            assert!(WORKER.enqueue(
+                Job {
+                    id,
+                    run: Box::new(|| unreachable!("abandoned queued job must not execute")),
+                    on_abort: aborted_tx.clone(),
+                },
+                run_job,
+                abort_job,
+            ));
+        }
+        release_tx.send(()).ok();
+
+        let first_aborted = aborted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first queued job must receive abort notification");
+        let second_aborted = aborted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second queued job must receive abort notification");
+        assert_eq!([first_aborted, second_aborted], [2, 3]);
+        assert!(
+            aborted_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "only queued jobs behind the panicking job must be aborted"
+        );
+        assert!(!WORKER.is_running());
+
+        assert!(WORKER.enqueue(
+            Job {
+                id: 4,
+                run: Box::new(move || {
+                    after_tx.send(4usize).ok();
+                }),
+                on_abort: aborted_tx,
+            },
+            run_job,
+            abort_job,
+        ));
+        assert_eq!(
+            after_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("new job after drain must run"),
+            4
+        );
     }
 }
