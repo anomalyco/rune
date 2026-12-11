@@ -1,8 +1,10 @@
 //! Parity tests verifying styled [`Collapsible`] and [`Accordion`] consume
 //! [`crate::headless::Disclosure`] as their single source of truth for disclosure semantics.
 
+use std::f32::consts::FRAC_PI_2;
+
 use rune::accesskit::{Action, Node, NodeId};
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
+use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, PaintCommand, Runtime, Spring, col, row, text};
 use serde_json::{Value, json};
 
 use super::Collapsible;
@@ -440,4 +442,314 @@ fn disclosure_custom_keys_override_defaults_and_blank_falls_back() {
     let fb_trig = req_a11y(fallback, "fallback-trigger");
     assert_eq!(fb_trig["controls"], json!(["fallback-content"]));
     assert_eq!(req_a11y(fallback, "fallback-content")["role"], "region");
+}
+
+struct ArrowSnap {
+    name: String,
+    rect: [f32; 4],
+    rotation: f32,
+    mirror_tx: Option<[f32; 6]>,
+}
+
+fn arrow_icon_in_snapshot<S: 'static>(rt: &mut Runtime<S>, dt: f64, suffix: &str) -> ArrowSnap {
+    let out = rt.frame_snapshot(dt);
+    let els = rt.elements();
+    let idx = els.iter().position(|e| e.path.ends_with(suffix)).unwrap_or_else(|| {
+        let paths: Vec<&str> = els.iter().map(|e| e.path.as_str()).collect();
+        panic!("missing element ending with {suffix:?} in {paths:?}");
+    });
+    let mut stack: Vec<Option<[f32; 6]>> = Vec::new();
+    for cmd in &out.snapshot.commands {
+        match cmd {
+            PaintCommand::PushTransform(m) => stack.push(Some(*m)),
+            PaintCommand::PushClip(_) | PaintCommand::PushOpacityGroup(_) => stack.push(None),
+            PaintCommand::Pop => {
+                stack.pop();
+            }
+            PaintCommand::Icon { element_index: Some(ei), rect, name, rotation, .. } if *ei == idx => {
+                let mirror_tx = stack.iter().rev().find_map(|m| *m);
+                return ArrowSnap {
+                    name: name.as_ref().to_owned(),
+                    rect: *rect,
+                    rotation: *rotation,
+                    mirror_tx,
+                };
+            }
+            _ => {}
+        }
+    }
+    panic!("missing PaintCommand::Icon for element {idx} ({suffix:?})");
+}
+
+fn assert_mirror_transform(snap: &ArrowSnap, expected_mirrored: bool) {
+    if expected_mirrored {
+        let cx = snap.rect[0] + snap.rect[2] * 0.5;
+        let m = snap.mirror_tx.expect("RTL disclosure glyph must push a horizontal mirror transform");
+        assert!(
+            (m[0] + 1.0).abs() < 1e-5
+                && m[1].abs() < 1e-5
+                && m[2].abs() < 1e-5
+                && (m[3] - 1.0).abs() < 1e-5
+                && (m[4] - 2.0 * cx).abs() < 1e-3
+                && m[5].abs() < 1e-5,
+            "expected horizontal mirror around cx={cx}, got {m:?}",
+        );
+    } else {
+        assert!(
+            snap.mirror_tx.is_none(),
+            "LTR disclosure glyph must not push a mirror transform, got {:?}",
+            snap.mirror_tx,
+        );
+    }
+}
+
+#[test]
+fn collapsible_disclosure_glyph_rotates_mirrors_in_rtl_and_snaps_under_reduced_motion() {
+    struct App {
+        open: bool,
+        dir: Direction,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .dir(s.dir)
+            .size(320.0, 160.0)
+            .child(
+                Collapsible::new("Details", s.open)
+                    .arrow_always()
+                    .child(text("Body"))
+                    .build(&k)
+                    .key("item"),
+            )
+    }
+
+    let suffix = "/item/trigger/#0/arrow/#0";
+    for (dir, reduced) in [
+        (Direction::Ltr, false),
+        (Direction::Ltr, true),
+        (Direction::Rtl, false),
+        (Direction::Rtl, true),
+    ] {
+        let rtl = dir == Direction::Rtl;
+        let mut rt = Runtime::new(App { open: false, dir }, view, (320.0, 160.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(reduced);
+
+        let closed = arrow_icon_in_snapshot(&mut rt, 0.0, suffix);
+        assert_eq!(closed.name, "kit-triangle-right");
+        assert_mirror_transform(&closed, rtl);
+        assert!(
+            closed.rotation.abs() < 1e-4 && !closed.rotation.is_sign_negative(),
+            "closed glyph starts at +0.0 in {dir:?}, got {}",
+            closed.rotation,
+        );
+
+        // Expand: smooth rotation on k.motion.disclosure, or immediate snap under reduced motion.
+        rt.update(|s, _| s.open = true);
+        let f1 = arrow_icon_in_snapshot(&mut rt, 1.0 / 60.0, suffix);
+        assert_eq!(f1.name, "kit-triangle-right");
+        assert_mirror_transform(&f1, rtl);
+        if reduced {
+            assert!(
+                (f1.rotation - FRAC_PI_2).abs() < 1e-4,
+                "reduced motion opens at once in {dir:?}: {}",
+                f1.rotation,
+            );
+        } else {
+            let mid = arrow_icon_in_snapshot(&mut rt, 2.0 / 60.0, suffix);
+            assert_eq!(mid.name, "kit-triangle-right");
+            assert_mirror_transform(&mid, rtl);
+            assert!(
+                mid.rotation > 0.05 && mid.rotation < FRAC_PI_2 - 0.05,
+                "mid-open rotation should be intermediate in {dir:?}: {}",
+                mid.rotation,
+            );
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            let settled = arrow_icon_in_snapshot(&mut rt, 1.0 / 60.0, suffix);
+            assert_eq!(settled.name, "kit-triangle-right");
+            assert_mirror_transform(&settled, rtl);
+            assert!(
+                (settled.rotation - FRAC_PI_2).abs() < 1e-3,
+                "open rotation settles to 90deg in {dir:?}: {}",
+                settled.rotation,
+            );
+        }
+
+        // Collapse: smooth return to 0deg, or immediate snap under reduced motion.
+        rt.update(|s, _| s.open = false);
+        let f1_close = arrow_icon_in_snapshot(&mut rt, 1.0 / 60.0, suffix);
+        assert_eq!(f1_close.name, "kit-triangle-right");
+        assert_mirror_transform(&f1_close, rtl);
+        if reduced {
+            assert!(
+                f1_close.rotation.abs() < 1e-4,
+                "reduced motion closes at once in {dir:?}: {}",
+                f1_close.rotation,
+            );
+        } else {
+            let mid_close = arrow_icon_in_snapshot(&mut rt, 2.0 / 60.0, suffix);
+            assert_eq!(mid_close.name, "kit-triangle-right");
+            assert_mirror_transform(&mid_close, rtl);
+            assert!(
+                mid_close.rotation > 0.05 && mid_close.rotation < FRAC_PI_2 - 0.05,
+                "mid-close rotation should be intermediate in {dir:?}: {}",
+                mid_close.rotation,
+            );
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            let settled = arrow_icon_in_snapshot(&mut rt, 1.0 / 60.0, suffix);
+            assert_eq!(settled.name, "kit-triangle-right");
+            assert_mirror_transform(&settled, rtl);
+            assert!(
+                settled.rotation.abs() < 1e-3,
+                "closed rotation settles to 0deg in {dir:?}: {}",
+                settled.rotation,
+            );
+        }
+    }
+}
+
+#[test]
+fn collapsible_disclosure_rotation_uses_kit_motion_disclosure() {
+    struct App {
+        open: bool,
+        spring: Spring,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut k = Kit::neutral(true);
+        k.motion.disclosure = s.spring;
+        col().size(280.0, 120.0).child(
+            Collapsible::new("Motion", s.open)
+                .arrow_always()
+                .child(text("Body"))
+                .build(&k)
+                .key("item"),
+        )
+    }
+
+    let suffix = "/item/trigger/#0/arrow/#0";
+
+    // `Spring::NONE` in `k.motion.disclosure` snaps on the first frame even without reduced motion.
+    let mut instant_rt =
+        Runtime::new(App { open: false, spring: Spring::NONE }, view, (280.0, 120.0), Env::new(true, 1.0));
+    instant_rt.frame(0.0);
+    instant_rt.update(|s, _| s.open = true);
+    let instant_snap = arrow_icon_in_snapshot(&mut instant_rt, 1.0 / 60.0, suffix);
+    assert!(
+        (instant_snap.rotation - FRAC_PI_2).abs() < 1e-4,
+        "Spring::NONE disclosure token must snap immediately: {}",
+        instant_snap.rotation,
+    );
+
+    // A faster `k.motion.disclosure` spring advances farther than a slower one over the same frames.
+    let sample_mid = |spring: Spring| -> f32 {
+        let mut rt = Runtime::new(App { open: false, spring }, view, (280.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| s.open = true);
+        rt.frame(1.0 / 60.0);
+        arrow_icon_in_snapshot(&mut rt, 2.0 / 60.0, suffix).rotation
+    };
+    let fast = sample_mid(Spring::new(0.15, 0.0));
+    let slow = sample_mid(Spring::new(0.8, 0.0));
+    assert!(
+        fast > slow + 0.1 && slow > 0.01 && fast < FRAC_PI_2 - 0.05,
+        "k.motion.disclosure must control rotation pacing: fast={fast}, slow={slow}",
+    );
+}
+
+#[test]
+fn collapsible_a11y_label_overrides_title_and_blank_falls_back() {
+    #[derive(Default)]
+    struct App {
+        open: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .gap(8.0)
+            .child(Collapsible::new("Details", s.open).child(text("Default body")).build(&k).key("default"))
+            .child(
+                Collapsible::new("Transform", s.open)
+                    .a11y_label("Expand transform controls")
+                    .child(text("Custom body"))
+                    .build(&k)
+                    .key("custom"),
+            )
+            .child(
+                Collapsible::new("", s.open)
+                    .a11y_label("Read lib.rs, 42 lines")
+                    .title_with(|font, ink| {
+                        row()
+                            .key("rich-title")
+                            .gap(4.0)
+                            .child(text("lib.rs").font(font).color(ink))
+                            .child(text("42 lines").font(font).color(ink))
+                    })
+                    .child(text("Rich body"))
+                    .build(&k)
+                    .key("rich"),
+            )
+            .child(
+                Collapsible::new("Fallback", s.open)
+                    .a11y_label("   ")
+                    .child(text("Blank body"))
+                    .build(&k)
+                    .key("blank"),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (360.0, 320.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Closed: default keeps title, a11y_label overrides both plain and title_with, blank falls back.
+    let closed_tree = rt.accessibility_json();
+    assert_eq!(req_a11y(req_a11y(&closed_tree, "default"), "trigger")["name"], "Details");
+    assert_eq!(req_a11y(req_a11y(&closed_tree, "custom"), "trigger")["name"], "Expand transform controls");
+    assert_eq!(req_a11y(req_a11y(&closed_tree, "rich"), "trigger")["name"], "Read lib.rs, 42 lines");
+    assert_eq!(req_a11y(req_a11y(&closed_tree, "blank"), "trigger")["name"], "Fallback");
+
+    // Visual plain title stays independent of a11y_label.
+    let snap = rt.frame_snapshot(0.0);
+    let els = rt.elements();
+    let custom_title_idx = els
+        .iter()
+        .position(|e| e.path.ends_with("/custom/trigger/#0/title"))
+        .expect("custom visible title element");
+    let custom_title_drawn: String = snap
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCommand::Text(run) if run.element_index == Some(custom_title_idx) => {
+                Some(&run.display[run.bytes.clone()])
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(custom_title_drawn, "Transform");
+
+    // Open: opened content regions inherit the same accessible name as their triggers.
+    rt.update(|s, _| s.open = true);
+    settle(&mut rt);
+    let open_tree = rt.accessibility_json();
+    for (key, expected) in [
+        ("default", "Details"),
+        ("custom", "Expand transform controls"),
+        ("rich", "Read lib.rs, 42 lines"),
+        ("blank", "Fallback"),
+    ] {
+        let root = req_a11y(&open_tree, key);
+        assert_eq!(req_a11y(root, "trigger")["name"], expected, "{key} trigger label");
+        assert_eq!(req_a11y(root, "content")["role"], "region", "{key} content role");
+        assert_eq!(req_a11y(root, "content")["name"], expected, "{key} content region label");
+    }
+    assert!(
+        !open_tree.to_string().contains("\"42 lines\""),
+        "title_with children must remain a11y_hidden: {open_tree}",
+    );
 }
