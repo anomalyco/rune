@@ -193,7 +193,7 @@ impl RuntimeCore {
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
             || keep.slots.len() != keep.drawn_loops.len() || keep.dot_cycles.len() != keep.dot_cycle_count
             || self.time_scale <= 0.0
-            || !self.live_visible() || !self.rests_except_loop() || self.tracing()
+            || !self.live_visible() || self.animating || self.waiting_work_for_loop_step(false).is_some() || self.tracing()
             || self.scene.store().running()
             || !self.motion.rewind_can_record_unchanged(self.viewport)
             || self.motion.rewind().is_some_and(|r| !r.is_paused() && keep.has_inexact_rewind_cycle)
@@ -308,10 +308,7 @@ impl RuntimeCore {
         } else {
             crate::frame::clock::MAX_GAP
         };
-        let waiting = match self.waiting_work() {
-            Some("a live value") if has_live && has_live_slots => self.waiting_work_after_live(),
-            other => other,
-        };
+        let waiting = self.waiting_work_for_loop_step(has_live && has_live_slots);
         debug_assert!(keep.generation != self.commit.commits || (loops <= drawn_loops && keep.dot_cycles.len() <= keep.dot_cycle_count));
         let why = if keep.generation != self.commit.commits { "other motion or a commit" }
             else if !has_loops && !has_dot_cycles && !has_icons && !has_tracks && !live_src && !has_scroll && !has_caret_pulse { "no loop" }

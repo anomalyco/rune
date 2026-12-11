@@ -118,9 +118,12 @@ fn same_element_shader(
 
 /// Conservative, fail-closed runtime guard for resting producer-only app invalidations
 /// (`QuietOrigin::App`). Checked both before stepping (when selecting `Gate::QuietTimer`) and
-/// after stepping (inside `WindowFrame::is_unchanged`). Any native surface/material/view/video,
-/// shader/mask/motion-blur, retained output, pending input/live/callback/capture, or dirty
-/// passive/active versioned shape immediately fails closed so the frame draws normally.
+/// after stepping (inside `WindowFrame::is_unchanged`). Any pull-driven video surface, native
+/// material/view, shader/mask/motion-blur, retained output, pending input/live/callback/capture,
+/// or dirty passive/active versioned shape immediately fails closed so the frame draws normally.
+/// Push-driven non-video `NativeSurface`s stay eligible because `Presented::same_shown_surface`
+/// compares `SurfaceDraw::stamp()` (including live `SurfaceStamp::revision`), so a newly pushed
+/// surface frame never falsely reports unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
@@ -146,7 +149,7 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && !rt.has_busy_retained_layers()
         && !rt.has_uncomposited_retained_frame()
         && !rt.paint.has_presenter()
-        && rt.surfaces.is_empty()
+        && !rt.has_pull_video_surface()
         && rt.system_materials().is_empty()
         && rt.native_views().is_empty()
         && rt.paint.host_dot_cycles().is_empty()

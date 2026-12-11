@@ -93,7 +93,7 @@ pub struct UploadPrefixRejectReasons {
     pub atlas_epoch_changed: u64,
     /// Image atlas `image_content_gen` changed (upload, refresh, resize, or prune).
     pub image_epoch_changed: u64,
-    /// Viewport, scale, sRGB/fade mode, native surfaces, or custom layer draws changed.
+    /// Viewport, scale, sRGB/fade mode, or custom layer draws changed.
     pub surface_or_env_changed: u64,
     /// Effect/BackdropBlur, unbalanced layers, or half-open layer crossing prefix/suffix boundary.
     pub layer_or_effect_active: u64,
@@ -419,7 +419,6 @@ pub fn validate_prefix_proof_with_mode(
         || proof.paint_vp_bits != stamp.paint_vp_bits
         || proof.scale_bits != stamp.scale_bits
         || env.srgb_mode != stamp.srgb_mode
-        || env.has_surfaces
         || env.first_custom_layer_draw < proof.prefix_len
         || (proof.suffix_len > 0 && env.last_custom_layer_draw_end > suffix_start)
     {
@@ -762,7 +761,6 @@ impl Renderer {
         let nonlayered = !self.uploads.has_layers
             && !has_effect_or_backdrop
             && self.layers.plan_is_empty()
-            && !self.has_any_surfaces()
             && self.layers.pending_shaders.is_empty()
             && self.layers.pending_masks.is_empty()
             && self.layers.pending_motion_blurs.is_empty()

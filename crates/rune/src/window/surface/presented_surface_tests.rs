@@ -600,21 +600,39 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
     });
     assert!(!resting_app_runtime_eligible(clean.core()));
 
-    // Native surface, native view, system material, shader, mask, motion blur, retained layer, compositor mark -> all ineligible.
+    // Push-driven non-video NativeSurface stays eligible; pull-driven video surface fails closed.
     #[cfg(feature = "media")]
     {
         let surf = NativeSurface::new();
         surf.push_bytes(synthetic(8, 8, 1), 1).unwrap();
-        assert!(!resting_app_runtime_eligible(
-            make(
-                St {
-                    surface: Some(surf),
-                    ..base()
-                },
-                false
-            )
-            .core()
-        ));
+        assert!(
+            resting_app_runtime_eligible(
+                make(
+                    St {
+                        surface: Some(surf),
+                        ..base()
+                    },
+                    false
+                )
+                .core()
+            ),
+            "push-driven non-video NativeSurface must stay resting_app_runtime_eligible"
+        );
+
+        let player = crate::Player::file("missing.mp4");
+        assert!(
+            !resting_app_runtime_eligible(
+                make(
+                    St {
+                        surface: Some(player.surface().clone()),
+                        ..base()
+                    },
+                    false
+                )
+                .core()
+            ),
+            "pull-driven video NativeSurface must fail closed"
+        );
     }
     assert!(!resting_app_runtime_eligible(
         make(
@@ -719,4 +737,72 @@ fn active_desktop_backend_records_moving_presentations() {
         false,
         Presented::records_active_ticks(true)
     ));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+#[test]
+fn presented_surface_revision_bump_never_reports_unchanged_after_idle_build_skip() {
+    use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
+
+    fn view(surf: &NativeSurface, _: &mut Cx<NativeSurface>) -> El {
+        col()
+            .key("root")
+            .size(160.0, 100.0)
+            .fill(Color::BLACK)
+            .child(
+                el().key("surf")
+                    .size(80.0, 60.0)
+                    .native_surface(surf, SurfaceFit::Fit),
+            )
+    }
+
+    let surf = NativeSurface::new();
+    surf.push_bytes(synthetic(8, 8, 1), 1).unwrap();
+    let mut rt = Runtime::new(surf.clone(), view, (160.0, 100.0), Env::new(true, 1.0));
+    rt.set_live_visible(true);
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 1);
+    assert!(resting_app_runtime_eligible(rt.core()));
+
+    let cfg = config();
+    let mut presented = None;
+    Presented::record_core(&mut presented, rt.core(), &cfg, false);
+
+    // Quiet frame skips full build() AND stays unchanged while surface revision is constant.
+    let paints0 = rt.core().paint_count();
+    let skips0 = rt.core().idle_skip_counts().0;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().paint_count(), paints0);
+    assert_eq!(rt.core().idle_skip_counts().0, skips0 + 1);
+    let p = presented.as_ref().unwrap();
+    assert!(p.same(&rt, &cfg));
+    assert!(p.unchanged_core(rt.core(), &cfg, false, None));
+    assert!(p.unchanged_tick_core(rt.core(), &cfg));
+
+    // Pushing a new frame bumps SurfaceStamp::revision: even if idle paint skips build(),
+    // Presented must report changed so the new browser/office frame is presented.
+    surf.push_bytes(synthetic(8, 8, 9), 2).unwrap();
+    rt.frame(1.0 / 60.0);
+    let p = presented.as_ref().unwrap();
+    assert!(
+        !p.same(&rt, &cfg),
+        "surface revision bump must invalidate Presented::same"
+    );
+    assert!(
+        !p.unchanged_core(rt.core(), &cfg, false, None),
+        "surface revision bump must never report Presented::unchanged"
+    );
+    assert!(
+        !p.unchanged_tick_core(rt.core(), &cfg),
+        "surface revision bump must never report Presented::unchanged_tick"
+    );
+
+    // After presenting and re-recording revision 2, subsequent quiet frames report unchanged again.
+    Presented::record_core(&mut presented, rt.core(), &cfg, false);
+    assert!(
+        presented
+            .as_ref()
+            .unwrap()
+            .unchanged_core(rt.core(), &cfg, false, None)
+    );
 }

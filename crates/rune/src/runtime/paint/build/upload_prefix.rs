@@ -187,8 +187,6 @@ impl RuntimeCore {
             && !self.paint.has_active_retained_layers()
             && !self.paint.has_busy_retained_layers()
             && self.paint.eligible_retained_capture_count() == 0
-            && self.surfaces.is_empty()
-            && !self.paint.fast.had_any_surface
             && !self.paint.has_compositor_markers
             && !self.paint.keep.has_marks
             && crate::app_drag::peek_global().is_none()

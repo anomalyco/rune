@@ -35,6 +35,9 @@ pub(in crate::runtime) struct CyclePaint {
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
     track_slots: Vec<fast::OpacityTrackSlot>,
     scrolls: Vec<scroll::ScrollSlot>,
+    /// Recycled `ScrollSlot` allocations kept across `begin()` frames so non-power-of-two DPI
+    /// builds reuse inner `Vec` capacities without per-frame heap churn; released on `rest()`.
+    scroll_pool: Vec<scroll::ScrollSlot>,
     scroll_base_inh_clips_len: usize,
     scroll_base_inh_cold_len: usize,
     scroll_base_sticky_frames_len: usize,
@@ -433,6 +436,8 @@ impl CyclePaint {
     pub(in crate::runtime::paint) fn retained_bytes(&self) -> usize {
         self.scrolls.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
             + self.scrolls.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
+            + self.scroll_pool.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
+            + self.scroll_pool.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
@@ -449,6 +454,8 @@ impl CyclePaint {
         shrink_vec(&mut self.spliced_shape_ranges, 8);
         shrink_vec(&mut self.icons, 16);
         shrink_vec(&mut self.track_slots, 16);
+        self.scroll_pool.clear();
+        self.scroll_pool.shrink_to_fit();
         shrink_vec(&mut self.scrolls, 8);
         if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
         shrink_vec(&mut self.rewind_changed, 16);
@@ -474,7 +481,10 @@ impl CyclePaint {
         self.spliced_shape_ranges.clear();
         self.icons.clear();
         self.track_slots.clear();
-        self.scrolls.clear();
+        for mut sl in self.scrolls.drain(..) {
+            sl.clear_for_reuse();
+            self.scroll_pool.push(sl);
+        }
         self.scroll_base_inh_clips_len = 0;
         self.scroll_base_inh_cold_len = 0;
         self.scroll_base_sticky_frames_len = 0;
