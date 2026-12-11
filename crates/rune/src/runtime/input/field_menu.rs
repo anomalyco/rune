@@ -98,7 +98,7 @@ impl RuntimeCore {
         }
         let access = input.access.clone()?;
         let custom_hook = input.field_menu.clone();
-        let secure = input.edit.is_secure();
+        let secure = input.edit.is_secure() || self.tree.node_is_secure(i);
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
         let toggle = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
@@ -198,7 +198,7 @@ impl RuntimeCore {
         let selection_change = input.selection_change.clone();
         let Some(access) = input.access.clone() else { return false };
         let has_custom_menu = !input.field_menu_disabled && input.field_menu.is_some();
-        let (single, secure) = (input.single_line, input.edit.is_secure());
+        let (single, secure) = (input.single_line, input.edit.is_secure() || self.tree.node_is_secure(i));
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
         let layout = self.tree.nodes[i].text_layout().cloned();

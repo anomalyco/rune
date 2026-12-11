@@ -15,7 +15,7 @@ pub(super) fn field_display_misspelled(
     content: &str,
 ) -> Vec<(usize, usize)> {
     let n = &view.nodes()[i];
-    if n.is_secure() {
+    if n.is_secure() || view.node_is_secure(i) {
         return Vec::new();
     }
     let Some(input) = n.input.as_deref() else {

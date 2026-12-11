@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::runs;
 use crate::a11y::dump;
-use crate::{Cx, El, Env, Key, KeyEvent, PaintCommand, Runtime, TextEdit, TextStyle, col, text, text_input};
+use crate::{Cx, El, Env, Key, KeyEvent, PaintCommand, PopupEntry, Runtime, TextEdit, TextStyle, col, text, text_input};
 
 fn style() -> TextStyle {
     TextStyle::new(14.0, 400.0).lh(20.0)
@@ -68,7 +68,8 @@ fn find_json<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 fn spelling_fill_count(snap: &crate::SnapshotFrame, key: &str) -> usize {
-    snap.commands
+    snap.snapshot
+        .commands
         .iter()
         .filter(|c| {
             matches!(
@@ -390,6 +391,97 @@ fn spellcheck_secure_field_never_leaks_marks_or_a11y_spelling() {
         assert!(!dumped.contains("spellingErrors"), "secure dump leaked spellingErrors: {dumped}");
         assert!(!dumped.contains("spelling-error"), "secure dump leaked spelling-error: {dumped}");
     }
+}
+
+#[test]
+fn spellcheck_inside_secure_container_never_emits_marks_or_menu_suggestions() {
+    let _guard = crate::spell::with_test_misspelled(fake_checker);
+
+    struct State {
+        edit: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(400.0, 120.0).secure().child(
+            text_input(&s.edit, style())
+                .key("nested-sec")
+                .label("Nested Secret")
+                .w(360.0)
+                .h(60.0)
+                .spellcheck(true)
+                .on_edit(|s: &mut State| &mut s.edit),
+        )
+    }
+
+    let mut edit = TextEdit::new("wrnog secretword");
+    edit.focused = true;
+    edit.set_selection(0, "wrnog".len());
+    let mut rt = Runtime::new(State { edit }, view, (400.0, 120.0), Env::new(true, 1.0));
+    rt.a11y_activate("Test");
+    let snap = rt.frame_snapshot(0.0);
+
+    // Zero spelling underline fills in paint / `frame_snapshot`.
+    assert_eq!(
+        spelling_fill_count(&snap, "nested-sec"),
+        0,
+        "spellchecked field inside col().secure() must draw zero spelling marks"
+    );
+
+    // Zero spelling ranges in a11y helper or emitted AccessKit nodes.
+    let idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("nested-sec"))
+        .expect("nested-sec node");
+    assert!(
+        super::spelling::field_display_misspelled(
+            rt.core().semantic_view(),
+            idx,
+            "wrnog secretword"
+        )
+        .is_empty(),
+        "field_display_misspelled must return empty inside col().secure()"
+    );
+    let tree = rt.accessibility_tree();
+    assert!(
+        tree.nodes.iter().all(|(_, n)| !n.is_spelling_error()),
+        "spellchecked field inside col().secure() must never emit is_spelling_error"
+    );
+    let json_text = rt.accessibility_json().to_string();
+    assert!(
+        !json_text.contains("spellingErrors"),
+        "secure container dump leaked spellingErrors: {json_text}"
+    );
+
+    // Field context menu on the selected misspelled word offers zero spelling items or suggestions.
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(1.0 / 60.0);
+    let menu = rt.popup_menu().expect("field menu opens inside secure container");
+    let ids: Vec<&str> = menu
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            PopupEntry::Item(it) => Some(it.id()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !ids.contains(&"learn-spelling"),
+        "secure container must not offer Learn Spelling: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"no-guesses"),
+        "secure container must not offer No Guesses: {ids:?}"
+    );
+    assert!(
+        !ids.iter().any(|id| id.starts_with("suggestion-")),
+        "secure container must not offer spelling suggestions: {ids:?}"
+    );
+    assert!(
+        menu.find("copy").is_some_and(|it| !it.is_enabled()),
+        "Copy must stay disabled inside secure container: {ids:?}"
+    );
+    rt.resolve_popup(None).expect("dismiss secure container field menu");
 }
 
 #[test]

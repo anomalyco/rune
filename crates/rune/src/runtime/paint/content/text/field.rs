@@ -118,7 +118,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let inp = n.input.as_ref()?;
         let e = &inp.edit;
-        if !inp.spellcheck || e.is_secure() || read_only || e.preedit().is_some() || departing { return None; }
+        if !inp.spellcheck || e.is_secure() || self.tree.node_is_secure(i) || read_only || e.preedit().is_some() || departing { return None; }
         // Windows, Linux and the web check word by word, so the paragraphs shown are
         // checked alone: a 20,000-line draft hashes and walks only what's on screen.
         // macOS finds each text's language from the whole of it.
