@@ -90,6 +90,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(selection_jni::native_methods());
         methods.extend(super::insets::native_methods());
         methods.extend(super::back::native_methods());
+        methods.extend(super::saved_state::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
@@ -202,14 +203,14 @@ unsafe extern "system" fn native_init(
             PENDING_SPECS.with(|pending| {
                 let specs = pending.borrow_mut().take();
                 if let Some(specs) = specs {
-                    host.stack.set_initial(specs);
-                    host.has_initial = true;
+                    host.install_specs(specs);
                 }
             });
             let prev = slot.borrow_mut().replace(host);
             drop(prev);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
+        crate::app::saved_state::clear_pending();
         let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {

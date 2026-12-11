@@ -85,8 +85,9 @@ pub(crate) use window::titlebar;
 pub use a11y::AccessibilityLink;
 pub use accesskit;
 pub use app::{
-    App, AppHandle, CloseResponse, GpuFallback, GpuFallbackStage, IslandHandle, QuitResponse,
-    RemoteNotificationCompletion, RemoteNotificationFetchResult, ServiceInput, WebIsland,
+    App, AppHandle, CloseResponse, GpuFallback, GpuFallbackStage, IslandHandle,
+    MAX_SAVED_STATE_BYTES, QuitResponse, RemoteNotificationCompletion,
+    RemoteNotificationFetchResult, SavedState, SavedStateRuntime, ServiceInput, WebIsland,
 };
 pub use app_drag::{
     ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,

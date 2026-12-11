@@ -72,9 +72,86 @@ impl<S: 'static> TypedPage<S> {
         self.shared.connect(wake);
     }
 
+    pub(in super::super) fn save_state_inner(&mut self) -> crate::app::saved_state::SaveOutcome {
+        if let Some(rt) = &mut self.rt {
+            let hooks = &mut self.saved_state;
+            return rt.with_scoped_state_ref(|s| hooks.save(s));
+        }
+        match &self.pending {
+            Some(PendingPage::Owned { state, .. }) => self.saved_state.save(state),
+            Some(PendingPage::PrimaryShared { shared_state, .. }) => {
+                let state = shared_state.borrow();
+                self.saved_state.save(&state)
+            }
+            Some(PendingPage::SharedSecondary { .. }) | None => {
+                crate::app::saved_state::SaveOutcome::Empty
+            }
+        }
+    }
+
+    pub(in super::super) fn apply_saved_state_inner(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty()
+            || bytes.len() > crate::app::MAX_SAVED_STATE_BYTES
+            || self.saved_state_delivered
+        {
+            return false;
+        }
+        if let Some(pending) = &mut self.pending {
+            let applied = match pending {
+                PendingPage::Owned { state, .. } => self.saved_state.restore(state, bytes),
+                PendingPage::PrimaryShared { shared_state, .. } => {
+                    let mut state = shared_state.borrow_mut();
+                    self.saved_state.restore(&mut state, bytes)
+                }
+                PendingPage::SharedSecondary { .. } => false,
+            };
+            if applied {
+                let discarded = self.saved_state.take_initial();
+                drop(discarded);
+                self.saved_state_delivered = true;
+            }
+            return applied;
+        }
+        if let Some(rt) = &mut self.rt {
+            if !self.saved_state.has_restore() {
+                return false;
+            }
+            let hooks = &mut self.saved_state;
+            let mut applied = false;
+            rt.update(|state, _| {
+                applied = hooks.restore(state, bytes);
+            });
+            if applied {
+                let discarded = self.saved_state.take_initial();
+                drop(discarded);
+                self.saved_state_delivered = true;
+            }
+            return applied;
+        }
+        false
+    }
+
+    pub(in super::super) fn deliver_initial_saved_state_inner(&mut self) -> bool {
+        if self.saved_state_delivered {
+            return false;
+        }
+        let Some(bytes) = self.saved_state.take_initial() else {
+            return false;
+        };
+        self.apply_saved_state_inner(&bytes)
+    }
+
+    pub(in super::super) fn clear_staged_initial_saved_state_inner(&mut self) {
+        self.saved_state.clear_staged_initial();
+    }
+
     pub(in super::super) fn ensure_runtime_inner(&mut self, env: StackEnv, wake: &Waker) {
         if self.rt.is_some() {
             return;
+        }
+        if !self.saved_state_delivered {
+            let delivered = self.deliver_initial_saved_state_inner();
+            drop(delivered);
         }
         let Some(pending) = self.pending.take() else {
             return;

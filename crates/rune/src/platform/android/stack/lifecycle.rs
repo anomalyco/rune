@@ -19,10 +19,10 @@ impl PageStack {
         self.slots.iter().flatten().any(|p| p.key() == key)
     }
 
-    pub(super) fn add_spec(&mut self, spec: AnyWindowSpec, force_root: bool) -> bool {
+    pub(super) fn register_spec(&mut self, spec: AnyWindowSpec, force_root: bool) -> Option<(usize, bool)> {
         if self.key_is_open(spec.key()) {
             eprintln!("rune: a window keyed {:?} is already open", spec.key());
-            return false;
+            return None;
         }
         let PageEntry(mut page) = spec.into_android_page();
         let slot = self.slots.len();
@@ -37,7 +37,19 @@ impl PageStack {
             slot,
         );
         page.connect_shared(self.waker.clone());
+        if let Some(bytes) = self.pending_saved_states.remove(page.key()) {
+            page.clear_staged_initial_saved_state();
+            let applied = page.apply_saved_state(&bytes);
+            drop(applied);
+        }
         self.slots.push(Some(page));
+        Some((slot, start_visible))
+    }
+
+    pub(super) fn add_spec(&mut self, spec: AnyWindowSpec, force_root: bool) -> bool {
+        let Some((slot, start_visible)) = self.register_spec(spec, force_root) else {
+            return false;
+        };
         if start_visible {
             self.push_visible(slot);
             return true;
@@ -45,7 +57,7 @@ impl PageStack {
         false
     }
 
-    fn push_visible(&mut self, slot: usize) {
+    pub(super) fn push_visible(&mut self, slot: usize) {
         let prev_top = self.visible_stack.last().copied();
         if prev_top == Some(slot) {
             return;
@@ -198,7 +210,7 @@ impl PageStack {
         self.visible_stack.contains(&slot)
     }
 
-    fn drain_opened(&mut self) -> bool {
+    pub(super) fn drain_opened(&mut self) -> bool {
         let mut raw = crate::windows::take_opened();
         for page in self.slots.iter_mut().flatten() {
             if page.has_pending_shared_windows() {

@@ -103,6 +103,7 @@ impl PageEntry {
         let on_rest = app.on_rest;
         let on_memory_warning = app.on_memory_warning;
         let on_share = app.on_share.take();
+        let saved_state = std::mem::take(&mut app.saved_state);
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         let shared_state = app.shared_state.take();
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
@@ -144,6 +145,8 @@ impl PageEntry {
             on_rest,
             on_memory_warning,
             on_share,
+            saved_state,
+            saved_state_delivered: false,
             pending: Some(pending),
             rt: None,
             #[cfg(target_os = "android")]
@@ -209,6 +212,8 @@ impl PageEntry {
             on_rest: None,
             on_memory_warning: None,
             on_share: None,
+            saved_state: crate::app::SavedStateHooks::default(),
+            saved_state_delivered: false,
             pending: Some(PendingPage::SharedSecondary {
                 spec: Box::new(crate::SharedWindowSpec {
                     on_created: None,
@@ -279,6 +284,8 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_share: Option<crate::share::incoming::OnShare<S>>,
+    pub(super) saved_state: crate::app::SavedStateHooks<S>,
+    pub(super) saved_state_delivered: bool,
     pending: Option<PendingPage<S>>,
     pub(super) rt: Option<HostRuntime<S>>,
     #[cfg(target_os = "android")]

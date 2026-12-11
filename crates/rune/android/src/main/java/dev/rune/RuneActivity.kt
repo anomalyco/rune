@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
@@ -99,6 +100,9 @@ open class RuneActivity : Activity() {
         val retained = takeRetainedInstance()
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
+        RuneView.stageSavedState(
+            if (hostToken == 0L) savedInstanceState?.getByteArray(KEY_SAVED_STATE) else null,
+        )
         runeView = RuneView(this, nativeLibraryName(), hostToken)
         runeView.autoRegisterMemoryCallbacks = false
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
@@ -223,6 +227,23 @@ open class RuneActivity : Activity() {
         runeView.onStop()
         displayFeatures.stop()
         super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::runeView.isInitialized) {
+            val bytes = runeView.saveInstanceState()
+            if (bytes != null) {
+                if (bytes.size <= RuneView.MAX_SAVED_STATE_BYTES) {
+                    outState.putByteArray(KEY_SAVED_STATE, bytes)
+                } else {
+                    Log.w(
+                        TAG,
+                        "Dropping saved state (${bytes.size} bytes exceeds ${RuneView.MAX_SAVED_STATE_BYTES}-byte limit)",
+                    )
+                }
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -452,6 +473,8 @@ open class RuneActivity : Activity() {
     companion object {
         const val META_LIB_NAME: String = "dev.rune.lib_name"
         const val DEFAULT_LIB_NAME: String = "rune_app"
+        const val KEY_SAVED_STATE: String = "dev.rune.saved_state"
+        private const val TAG: String = "RuneActivity"
         private const val REQUEST_CODE_DOCUMENT_PICK: Int = 0x5255
         private const val REQUEST_CODE_USER_PRESENCE: Int = 0x5256
     }
