@@ -31,6 +31,8 @@ pub(super) mod modifier_keys;
 pub(crate) mod paste;
 pub(super) mod physical;
 pub(super) mod pointer;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use pointer::PointerTarget;
 pub(super) mod pointer_lock;
 pub(super) mod popup;
 pub(super) mod popup_fallback;

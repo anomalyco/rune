@@ -2,6 +2,7 @@
 use crate::machine::Attempt;
 use crate::{KeyModifierState, Mods, SystemAccent, TouchPhase};
 
+use super::super::hover;
 use super::super::keys::{MappedKey, RawUiKey};
 use super::super::touch;
 
@@ -75,6 +76,15 @@ pub(crate) enum Event {
         time_secs: f64,
         telemetry: touch::RawUiTouchTelemetry,
     },
+    /// One `UIHoverGestureRecognizer` event in view points (iPadOS trackpad, mouse, or Pencil).
+    Hover {
+        raw_state: isize,
+        x: f32,
+        y: f32,
+        telemetry: hover::RawUiHoverTelemetry,
+    },
+    /// `UIHoverGestureRecognizer` ended or was cancelled (hovering pointer left the view).
+    HoverLeave,
     /// Hardware keyboard press began (`pressesBegan:withEvent:`).
     KeyDown(RawUiKey),
     /// Hardware keyboard press changed (`pressesChanged:withEvent:`).
@@ -124,6 +134,12 @@ pub(crate) enum Effect {
         time_secs: f64,
         telemetry: crate::el::PointerTelemetry,
     },
+    PointerHover {
+        x: f32,
+        y: f32,
+        telemetry: crate::el::PointerTelemetry,
+    },
+    PointerLeave,
     StartDisplayLink,
     StopDisplayLink,
     ScheduleWakeAfter {

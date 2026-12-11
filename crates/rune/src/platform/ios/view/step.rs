@@ -27,7 +27,9 @@ use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
-use super::{ViewCell, ViewInner, cell_ptr, lifecycle, retain_live_view, selection, share, uiview};
+use super::{
+    ViewCell, ViewInner, cell_ptr, lifecycle, pointer, retain_live_view, selection, share, uiview,
+};
 
 pub(super) enum ActiveModalPicker {
     Document(ActivePicker),
@@ -212,6 +214,10 @@ unsafe fn step_view_inner(
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
     let mut pending_selection_ui = selection::PendingSelectionUi::default();
+    let mut pending_pointer = pointer::PendingPointerUi {
+        sync_target: None,
+        teardown: matches!(event, Event::Destroy),
+    };
     let mut pending = PendingModal::default();
     cell.pump.dispatch(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
@@ -230,6 +236,7 @@ unsafe fn step_view_inner(
                 next_event,
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
+                &mut pending_pointer,
                 &mut pending_notifications,
             )
         };
@@ -242,6 +249,7 @@ unsafe fn step_view_inner(
                 next_event,
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
+                &mut pending_pointer,
             )
         };
         if let Some(p) = pick.pick
@@ -255,6 +263,13 @@ unsafe fn step_view_inner(
             pending.share = Some(s);
         }
     });
+    if !pending_pointer.is_empty() {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UIPointerInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            pointer::flush_ui(&cell.pointer_host, view, pending_pointer, cell.slot.is_alive());
+        }
+    }
     if !pending_selection_ui.is_empty() {
         // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
         // `UIEditMenuInteraction` / alert callbacks cannot double-borrow `ViewCell`.
@@ -299,6 +314,7 @@ unsafe fn run_event(
     initial: Event,
     text_effects: &mut Vec<SessionEffect>,
     selection_ui: &mut selection::PendingSelectionUi,
+    pending_pointer: &mut pointer::PendingPointerUi,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) -> PendingModal {
     let mut pending = PendingModal::default();
@@ -417,6 +433,21 @@ unsafe fn run_event(
                     let _input = crate::input::time::scope(Some(arrived));
                     inner.app.touch(id, phase, x, y, time_secs, telemetry);
                 }
+                Effect::PointerHover { x, y, telemetry } => {
+                    let now = crate::time::now();
+                    crate::input::time::record_last(now);
+                    let _input = crate::input::time::scope(Some(now));
+                    if inner.app.pointer_hover(x, y, telemetry) {
+                        queue.push_back(Event::Wake);
+                    }
+                    pending_pointer.sync_target = Some(inner.app.pointer_target_at(x, y));
+                }
+                Effect::PointerLeave => {
+                    if inner.app.pointer_leave() {
+                        queue.push_back(Event::Wake);
+                    }
+                    pending_pointer.sync_target = Some(crate::runtime::PointerTarget::default());
+                }
                 Effect::StartDisplayLink => {
                     // SAFETY: main-thread display-link control.
                     unsafe { inner.display_link.set_paused(slot, false) };
@@ -496,6 +527,9 @@ unsafe fn run_event(
                             text_effects.extend(sync.effects);
                         }
                         selection::sync_after_frame(inner, selection_ui);
+                        if inner.state.hovering {
+                            pending_pointer.sync_target = Some(inner.app.current_pointer_target());
+                        }
                         if inner.active_picker.is_none()
                             && pending.pick.is_none()
                             && let Some(req) = inner.app.take_file_dialog()
@@ -521,6 +555,7 @@ unsafe fn run_event(
                 }
                 Effect::Shutdown => {
                     slot.mark_destroying();
+                    pending_pointer.teardown = true;
                     selection::cancel_all(inner, selection_ui, true);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {
