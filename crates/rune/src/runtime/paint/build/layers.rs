@@ -347,10 +347,6 @@ impl RuntimeCore {
         {
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], mf.outer_clip, Default::default());
             marker.fade = crate::render::pack_fade(mf.outer_fade, mf.outer_origin, mf.outer_clip);
-            if let Some((mask, radii)) = *rounded && mask == mf.outer_clip {
-                marker.round_clip_corners(radii);
-                *rounded = None;
-            }
             layers.push((i, self.instances.len(), self.surfaces.len()));
             self.instances.push(marker);
             *clip = mf.inner_clip;

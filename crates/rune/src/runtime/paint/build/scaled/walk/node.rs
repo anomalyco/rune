@@ -343,8 +343,8 @@ impl RuntimeCore {
             let allow_sfb = allow_layer && !in_cache;
             self.apply_child_clip_fade(
                 i, [r[0], r[1], w, h], axes, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3],
-                false, allow_layer, allow_sfb,
-                (&mut clip, &mut fade, &mut fade_origin, &mut rounded), &mut pass.layers,
+                false, allow_layer, allow_sfb, rounded,
+                (&mut clip, &mut fade, &mut fade_origin), &mut pass.layers,
             );
         } else if n.collapsing() {
             clip = intersect(r, clip);
@@ -362,17 +362,15 @@ impl RuntimeCore {
             }
             let fea = [0.0, 0.0, 0.0, self.growth_feather(i)];
             let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
-            if self.maybe_isolate_mixed_fade_layer(
+            let isolated = self.maybe_isolate_mixed_fade_layer(
                 i, [r[0], r[1], w, h], allow_layer, next_clip, r, fea,
-                (&mut clip, &mut fade, &mut fade_origin, &mut rounded), &mut pass.layers,
-            ) {
-                clip = [NO_CLIP[0], lift_top.unwrap_or(NO_CLIP[1]), NO_CLIP[2], r[3]];
-                fade = fea;
-                fade_origin = r;
-            } else {
-                clip = next_clip;
-                inherit_fade(&mut fade, &mut fade_origin, clip, r, fea);
+                (&mut clip, &mut fade, &mut fade_origin), &mut pass.layers,
+            );
+            clip = next_clip;
+            if (isolated & (1u8 << 3)) != 0 {
+                clip[3] = r[3];
             }
+            inherit_fade(&mut fade, &mut fade_origin, clip, r, fea);
         }
 
         let n = &self.tree.nodes[i];

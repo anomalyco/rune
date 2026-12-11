@@ -97,20 +97,22 @@ pub(in crate::runtime) fn inherit_fade(
     }
 }
 
-/// Whether `own` (anchored at `rect`) and an inherited `width` (anchored at `origin`) have
-/// overlapping active soft ramps with different curve tags (smoothstep, linear, or explicit
-/// stops) inside `clip`. When true, a single packed fade slot cannot represent both curves
-/// continuously across the `d_out == w` / `d_in == o` handoff, so the paint pass isolates the
-/// outer fade onto an enclosing `KIND_LAYER` so both ramps evaluate independently as
-/// `alpha_outer * alpha_inner`.
+/// Bitmask (`1 << edge` for `edge in 0..4`: left, top, right, bottom) of edges where `own`
+/// (anchored at `rect`) and an inherited `width` (anchored at `origin`) have overlapping active
+/// soft ramps with different curve tags (smoothstep, linear, or explicit stops) inside `clip`.
+///
+/// Only the conflicting edges in this mask are isolated onto an enclosing `KIND_LAYER`;
+/// non-conflicting edges stay in the inner `(clip, fade, fade_origin)` state so same-curve ramps
+/// compose once via [`inherit_fade`] instead of applying twice.
 #[inline]
-pub(in crate::runtime) fn mixed_fade_overlap(
+pub(in crate::runtime) fn mixed_fade_overlap_mask(
     width: [f32; 4],
     origin: [f32; 4],
     clip: [f32; 4],
     rect: [f32; 4],
     own: [f32; 4],
-) -> bool {
+) -> u8 {
+    let mut mask = 0u8;
     for edge in 0..4 {
         let o = fade_extent(own[edge]);
         if o <= 0.0 || !o.is_finite() {
@@ -121,15 +123,29 @@ pub(in crate::runtime) fn mixed_fade_overlap(
             continue;
         }
         let d_out = if edge < 2 { clip[edge] - origin[edge] } else { origin[edge] - clip[edge] };
-        if d_out >= w {
+        if !d_out.is_finite() || d_out >= w {
             continue;
         }
         let d_in = if edge < 2 { clip[edge] - rect[edge] } else { rect[edge] - clip[edge] };
         if d_in < o {
-            return true;
+            mask |= 1u8 << edge;
         }
     }
-    false
+    mask
+}
+
+/// Whether `own` (anchored at `rect`) and an inherited `width` (anchored at `origin`) have
+/// overlapping active soft ramps with different curve tags (smoothstep, linear, or explicit
+/// stops) inside `clip`.
+#[inline]
+pub(in crate::runtime) fn mixed_fade_overlap(
+    width: [f32; 4],
+    origin: [f32; 4],
+    clip: [f32; 4],
+    rect: [f32; 4],
+    own: [f32; 4],
+) -> bool {
+    mixed_fade_overlap_mask(width, origin, clip, rect, own) != 0
 }
 
 /// Whether `r` (x0, y0, x1, y1) reaches into a soft edge of `clip`: one fading over `width`
@@ -145,3 +161,7 @@ pub(in crate::runtime) fn in_fade(r: [f32; 4], clip: [f32; 4], width: [f32; 4], 
 #[cfg(test)]
 #[path = "soft_edges_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "soft_edges_layer_tests.rs"]
+mod layer_tests;

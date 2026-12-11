@@ -110,7 +110,7 @@ impl RuntimeCore {
             surface_start, faded_slot, text_start, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
             screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
-            direct_shape_turn, mut clip, mut fade, mut fade_origin, mut rounded, layer_round, mut hit_clip,
+            direct_shape_turn, mut clip, mut fade, mut fade_origin, rounded, layer_round, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
@@ -194,8 +194,8 @@ impl RuntimeCore {
                 let bounds = [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)];
                 own_child_fade = self.apply_child_clip_fade(
                     i, bounds, axes, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3],
-                    skip_retained_root_scroll_clip, allow_layer, allow_sfb,
-                    (&mut clip, &mut fade, &mut fade_origin, &mut rounded), layers,
+                    skip_retained_root_scroll_clip, allow_layer, allow_sfb, rounded,
+                    (&mut clip, &mut fade, &mut fade_origin), layers,
                 );
                 if loop_drawn {
                     let root_inh = self.root_inh();
