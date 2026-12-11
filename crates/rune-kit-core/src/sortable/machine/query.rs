@@ -1,11 +1,16 @@
 //! Read-only accessors and presentation geometry of [`SortableState`].
 
-use super::{AutoScrollConfig, SortablePhase, SortableState, SortableTarget};
+use super::{AutoScrollConfig, SortableCancelXPolicy, SortablePhase, SortableState, SortableTarget};
 
 impl SortableState {
     /// Current auto-scroll configuration.
     pub fn auto_scroll_config(&self) -> &AutoScrollConfig {
         &self.auto_scroll
+    }
+
+    /// Current horizontal cancel policy, if configured.
+    pub fn cancel_x_policy(&self) -> Option<SortableCancelXPolicy> {
+        self.cancel_x
     }
 
     /// Current state-machine phase.
@@ -160,6 +165,20 @@ impl SortableState {
         let x = pointer[0] - grab_offset[0];
         let y = pointer[1] - grab_offset[1];
         Some([if x.is_finite() { x } else { 0.0 }, if y.is_finite() { y } else { 0.0 }])
+    }
+
+    /// Locked horizontal window origin `x` for the floating ghost when horizontal axis lock is
+    /// enabled: the dragged item's left edge, falling back to `start_point[0] - grab_offset[0]`.
+    pub(crate) fn ghost_locked_x(&self) -> Option<f32> {
+        let SortablePhase::PointerDragging { start_point, grab_offset, .. } = &self.phase else {
+            return None;
+        };
+        let x = self
+            .dragged_rect
+            .filter(|r| r[0].is_finite() && r[2].is_finite() && r[2] > 0.0)
+            .map(|r| r[0])
+            .unwrap_or(start_point[0] - grab_offset[0]);
+        Some(if x.is_finite() { x } else { 0.0 })
     }
 
     /// Vertical displacement in points for the item at `(group, index)` during a

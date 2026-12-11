@@ -12,6 +12,7 @@
 
 mod announce;
 mod auto_scroll;
+mod ghost;
 mod handlers;
 mod items;
 mod keyboard;
@@ -33,6 +34,8 @@ mod drop_indicator_tests;
 mod drop_onto_tests;
 #[cfg(test)]
 mod focus_and_return_tests;
+#[cfg(test)]
+mod ghost_and_bounds_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]
@@ -63,7 +66,7 @@ pub use list::{
     item_key, scroll_viewport_key,
 };
 pub use machine::{
-    SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove, SortableMultiMove,
-    SortablePhase, SortableReveal, SortableState, SortableTarget,
+    SortableCancelXPolicy, SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove,
+    SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget,
 };
-pub use measure::watch_scroll_viewport;
+pub use measure::{watch_ghost_host, watch_scroll_viewport};

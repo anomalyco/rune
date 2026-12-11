@@ -19,6 +19,23 @@ pub enum SortableKeyboardMode {
     Disabled,
 }
 
+/// Horizontal cancel policy controlling how far the pointer may drift horizontally before an
+/// active pointer drag clears its drop target and cancels on release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum SortableCancelXPolicy {
+    /// Cancels while `(pointer_x - start_point_x).abs() > max_dx`, measuring symmetrically around
+    /// the press point (the default [`SortableState::cancel_outside_x`](super::SortableState::cancel_outside_x)
+    /// behaviour).
+    StartDelta(f32),
+    /// Cancels while `pointer_x` lies outside `[left - margin, right + margin]` of the list or
+    /// scroll viewport's visible horizontal bounds. Prefer this with edge-aligned drag handles
+    /// ([`SortableItem::with_handle`](super::SortableItem::with_handle)) so dragging across the
+    /// list width never cancels prematurely while leaving either container edge cancels
+    /// symmetrically.
+    ContainerBounds(f32),
+}
+
 /// A committed reorder within one list/group or across two groups.
 ///
 /// `to_index` is the post-removal destination index in `to_group`, matching:
