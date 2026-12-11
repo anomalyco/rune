@@ -9766,7 +9766,7 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
     }
 });
 
-test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches safely, handles stopImmediatePropagation, and preserves forwarded wheelDelta', () => {
+test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches safely, evicts capture-stopped entries, and preserves forwarded wheelDelta', async () => {
     const { win, canvas, h } = setup();
     const out = new Float64Array(5);
     const seen = [];
@@ -9914,7 +9914,7 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
         assert.deepEqual([...out], [0, 0, 120, 0, -120]);
         assert.equal(bridge.takeWheelMeta(h, 0, -50, out), false, 'older unmatched event1 ahead of match must be discarded');
 
-        //    4b. When winit queues an event and calls stopImmediatePropagation(), the entry remains consumable.
+        //    4b. When winit queues an event and calls stopImmediatePropagation(), the entry remains consumable synchronously.
         const winitStopAndQueue = event => { event.stopImmediatePropagation(); };
         canvasWheels.unshift(winitStopAndQueue);
         canvas.dispatchEvent({
@@ -9930,6 +9930,128 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
         canvasWheels.shift();
         assert.equal(bridge.takeWheelMeta(h, 0, -66.67, out), true);
         assert.deepEqual([...out], [0, 0, 66.67, 0, -120]);
+
+        //    4c. Capture-phase stopImmediatePropagation() before winit:
+        //        A 100 px / -120 notch stopped in capture must be evicted on microtask flush so a
+        //        subsequent equal-delta 100 px / -300 trackpad event receives -300 (never stale -120),
+        //        while a legitimately queued winit event (runner.rs busy) that reaches bubble survives
+        //        microtask flush and returns its exact metadata.
+        let stopInCapture = true;
+        const captureStopper = event => {
+            if (stopInCapture) {
+                stopInCapture = false;
+                event.stopImmediatePropagation();
+            }
+        };
+        canvas.addEventListener('wheel', captureStopper, { capture: true });
+        try {
+            // Stopped 100 px / -120 notch in capture (after bridge capture, before winit bubble).
+            canvas.dispatchEvent({
+                type: 'wheel',
+                target: canvas,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: 100,
+                wheelDeltaX: 0,
+                wheelDeltaY: -120,
+                preventDefault() {},
+            });
+            await Promise.resolve();
+            assert.equal(bridge.takeWheelMeta(h, 0, -100, out), false, 'capture-stopped 100 px / -120 notch must be evicted on microtask flush');
+
+            // Subsequent equal-delta 100 px / -300 trackpad event (queued while runner.rs is busy)
+            // reaches bubble, survives microtask flush, and returns -300 (never stale -120).
+            canvas.dispatchEvent({
+                type: 'wheel',
+                target: canvas,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: 100,
+                wheelDeltaX: 0,
+                wheelDeltaY: -300,
+                preventDefault() {},
+            });
+            await Promise.resolve();
+            assert.equal(bridge.takeWheelMeta(h, 0, -100, out), true, 'legitimately queued wheel reaching bubble must survive microtask flush');
+            assert.deepEqual([...out], [0, 0, 100, 0, -300], 'subsequent equal-delta trackpad event must return -300, never stale -120');
+
+            // Same sequence with synchronous winit consume and no intervening microtask flush:
+            // capture-stopped 100 px / -120 is still evicted before the 100 px / -300 event consumes.
+            stopInCapture = true;
+            canvasWheels.unshift(syncWinitConsumer);
+            seen.length = 0;
+            try {
+                canvas.dispatchEvent({
+                    type: 'wheel',
+                    target: canvas,
+                    deltaMode: 0,
+                    deltaX: 0,
+                    deltaY: 100,
+                    wheelDeltaX: 0,
+                    wheelDeltaY: -120,
+                    preventDefault() {},
+                });
+                assert.equal(seen.length, 0, 'capture-stopped event must not reach winit');
+                canvas.dispatchEvent({
+                    type: 'wheel',
+                    target: canvas,
+                    deltaMode: 0,
+                    deltaX: 0,
+                    deltaY: 100,
+                    wheelDeltaX: 0,
+                    wheelDeltaY: -300,
+                    preventDefault() {},
+                });
+                assert.equal(seen.length, 1);
+                assert.equal(seen[0].ok, true);
+                assert.deepEqual(seen[0].vals, [0, 0, 100, 0, -300], 'synchronous equal-delta trackpad event after capture-stopped notch must return -300');
+            } finally {
+                canvasWheels.shift();
+            }
+
+            // Real-browser per-listener microtask checkpoint (eventPhase === 2 between capture and
+            // bubble on trusted events): must NOT prematurely evict before winit/bubble runs.
+            const trustedEvent = {
+                type: 'wheel',
+                target: canvas,
+                eventPhase: 2,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: 100,
+                wheelDeltaX: 0,
+                wheelDeltaY: -120,
+                preventDefault() {},
+            };
+            const allWheel = [...(canvas.listeners.get('wheel') ?? [])];
+            const capSet = canvas._captureListeners.get('wheel');
+            for (const fn of allWheel) if (capSet?.has(fn)) fn(trustedEvent);
+            await Promise.resolve(); // per-listener microtask checkpoint before bubble
+            for (const fn of allWheel) if (!capSet?.has(fn)) fn(trustedEvent);
+            trustedEvent.eventPhase = 0;
+            await Promise.resolve();
+            assert.equal(bridge.takeWheelMeta(h, 0, -100, out), true, 'trusted event must survive per-listener microtask checkpoint between capture and bubble');
+            assert.deepEqual([...out], [0, 0, 100, 0, -120]);
+
+            // Trusted event stopped in capture (eventPhase transitions to 0 without bubble running):
+            // must be ignored/evicted even before any timer fires.
+            const stoppedTrusted = {
+                type: 'wheel',
+                target: canvas,
+                eventPhase: 2,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: 100,
+                wheelDeltaX: 0,
+                wheelDeltaY: -120,
+                preventDefault() {},
+            };
+            for (const fn of allWheel) if (capSet?.has(fn)) fn(stoppedTrusted);
+            await Promise.resolve();
+            stoppedTrusted.eventPhase = 0; // dispatch ended via stopImmediatePropagation before bubble
+            assert.equal(bridge.takeWheelMeta(h, 0, -100, out), false, 'finished capture-stopped trusted event must not be consumed');
+        } finally {
+            canvas.removeEventListener('wheel', captureStopper, { capture: true });
+        }
 
         // 5. Bounded FIFO cap (64): pushing 70 events drops the oldest 6 and retains the newest 64.
         for (let i = 1; i <= 70; i++) {
@@ -10008,9 +10130,54 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
                 wheelDeltaY: 0,
                 preventDefault() {},
             });
-            assert.equal(bridge.takeWheelMeta(h, -100, 0, out), true, 'forwarded nativeViews wheel must survive queued delivery');
+            await Promise.resolve();
+            assert.equal(bridge.takeWheelMeta(h, -100, 0, out), true, 'forwarded nativeViews wheel must survive queued delivery and microtask flush');
             assert.deepEqual([...out], [0, 100, 0, -120, 0], 'nativeViews forwarded wheel must preserve original wheelDeltaX');
             assert.equal(bridge.takeWheelMeta(h, -100, 0, out), false, 'forwarded nativeViews wheel must not double-push');
+
+            // 6c. Forwarded wheel stopped in capture on canvas is evicted on microtask flush so
+            //     a subsequent equal-delta forwarded wheel receives its own wheelDeltaY.
+            let stopForwarded = true;
+            const stopForwardedCapture = event => {
+                if (stopForwarded) {
+                    stopForwarded = false;
+                    event.stopImmediatePropagation();
+                }
+            };
+            canvas.addEventListener('wheel', stopForwardedCapture, { capture: true });
+            try {
+                h.a11y.dispatchEvent({
+                    type: 'wheel',
+                    target: h.a11y,
+                    deltaMode: 0,
+                    deltaX: 0,
+                    deltaY: 100,
+                    wheelDeltaX: 0,
+                    wheelDeltaY: -120,
+                    clientX: 40,
+                    clientY: 20,
+                    preventDefault() {},
+                });
+                await Promise.resolve();
+                assert.equal(bridge.takeWheelMeta(h, 0, -100, out), false, 'capture-stopped forwarded wheel must be evicted on microtask flush');
+                h.a11y.dispatchEvent({
+                    type: 'wheel',
+                    target: h.a11y,
+                    deltaMode: 0,
+                    deltaX: 0,
+                    deltaY: 100,
+                    wheelDeltaX: 0,
+                    wheelDeltaY: -300,
+                    clientX: 40,
+                    clientY: 20,
+                    preventDefault() {},
+                });
+                await Promise.resolve();
+                assert.equal(bridge.takeWheelMeta(h, 0, -100, out), true, 'subsequent forwarded wheel reaching bubble must survive microtask flush');
+                assert.deepEqual([...out], [0, 0, 100, 0, -300]);
+            } finally {
+                canvas.removeEventListener('wheel', stopForwardedCapture, { capture: true });
+            }
         } finally {
             Object.defineProperty(globalThis, 'WheelEvent', { value: savedWheelEvent, configurable: true, writable: true });
         }
@@ -10018,7 +10185,8 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
         bridge.destroy(h);
     }
 
-    // 7. fitHeight mode retains queued wheel metadata until consumed, and destroy clears queue & listeners.
+    // 7. fitHeight mode marks bubble reachability so queued wheel survives microtask flush,
+    //    evicts capture-stopped entries, and destroy clears queue & listeners.
     const fit = setup({ fitHeight: true });
     try {
         fit.canvas.dispatchEvent({
@@ -10031,8 +10199,47 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
             wheelDeltaY: -120,
             preventDefault() {},
         });
-        assert.equal(bridge.takeWheelMeta(fit.h, 0, -100, out), true, 'fitHeight must retain queued wheel metadata');
+        await Promise.resolve();
+        assert.equal(bridge.takeWheelMeta(fit.h, 0, -100, out), true, 'fitHeight must mark bubble reachability and retain queued wheel metadata across microtask flush');
         assert.deepEqual([...out], [0, 0, 100, 0, -120]);
+
+        let stopFit = true;
+        const fitCaptureStopper = event => {
+            if (stopFit) {
+                stopFit = false;
+                event.stopImmediatePropagation();
+            }
+        };
+        fit.canvas.addEventListener('wheel', fitCaptureStopper, { capture: true });
+        try {
+            fit.canvas.dispatchEvent({
+                type: 'wheel',
+                target: fit.canvas,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: 100,
+                wheelDeltaX: 0,
+                wheelDeltaY: -120,
+                preventDefault() {},
+            });
+            await Promise.resolve();
+            assert.equal(bridge.takeWheelMeta(fit.h, 0, -100, out), false, 'fitHeight capture-stopped notch must be evicted on microtask flush');
+            fit.canvas.dispatchEvent({
+                type: 'wheel',
+                target: fit.canvas,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: 100,
+                wheelDeltaX: 0,
+                wheelDeltaY: -300,
+                preventDefault() {},
+            });
+            await Promise.resolve();
+            assert.equal(bridge.takeWheelMeta(fit.h, 0, -100, out), true);
+            assert.deepEqual([...out], [0, 0, 100, 0, -300]);
+        } finally {
+            fit.canvas.removeEventListener('wheel', fitCaptureStopper, { capture: true });
+        }
 
         fit.canvas.dispatchEvent({
             type: 'wheel',
