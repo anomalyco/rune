@@ -115,13 +115,14 @@ impl AndroidSurface {
         if offload && let Some(worker) = &mut self.present {
             let mut encoder = prepared.encoder;
             renderer.before_submit(&mut encoder);
-            renderer.note_plain_submit();
+            let submit_pins = renderer.note_plain_submit();
             let queue = self.gpu.queue.clone();
             let frame = prepared.frame;
             let submit_nanos = Arc::clone(&self.last_submit_nanos);
             worker.run(move || {
                 let t0 = crate::time::now();
                 queue.submit([encoder.finish()]);
+                drop(submit_pins);
                 submit_nanos.store(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Release);
                 queue.present(frame);
             });

@@ -35,22 +35,39 @@ pub(in crate::window) fn trim_unused_app(app: &mut dyn WindowApp) -> bool {
 /// a still-visible window (`!all`) became stale and needs a redraw.
 pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
     if all && !launcher {
-        app.rt_mut().drop_images();
+        if rune_image::gpu_budget_active() {
+            app.rt_mut().rest_unseen();
+        } else {
+            app.rt_mut().drop_images();
+            app.rt_mut().rest();
+        }
+    } else {
+        app.rt_mut().rest();
     }
-    app.rt_mut().rest();
     let stale = app.run_on_rest();
     !all && stale
 }
 
 /// Runs the runtime and app half of a desktop OS memory-pressure warning: drops images on unseen
-/// non-launcher windows, trims Rune's rest caches, invokes `on_rest` (if any) followed by
-/// `on_memory_warning` (if any), and returns whether a still-visible window (`!all`) became stale
-/// and needs a redraw.
+/// non-launcher windows (or demotes/evicts budgeted heads according to severity), trims Rune's
+/// rest caches, invokes `on_rest` (if any) followed by `on_memory_warning` (if any), and returns
+/// whether a still-visible window (`!all`) became stale and needs a redraw.
 pub(crate) fn memory_warning_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
-    if all && !launcher {
-        app.rt_mut().drop_images();
+    let critical =
+        crate::platform::memory_pressure::current_level() == crate::platform::memory_pressure::MemoryPressure::Critical;
+    if rune_image::gpu_budget_active() {
+        app.rt_mut().on_memory_pressure(critical, all && !launcher);
+        if all && !launcher {
+            app.rt_mut().rest_unseen();
+        } else {
+            app.rt_mut().rest();
+        }
+    } else {
+        if all && !launcher {
+            app.rt_mut().drop_images();
+        }
+        app.rt_mut().rest();
     }
-    app.rt_mut().rest();
     let rest_stale = app.run_on_rest();
     let warn_stale = app.run_on_memory_warning();
     !all && (rest_stale || warn_stale)

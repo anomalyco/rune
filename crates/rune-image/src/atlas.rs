@@ -11,8 +11,10 @@ use crate::slots::{Slot, Slots};
 
 mod allocate;
 mod blocks;
+mod budget;
 mod lifecycle;
 mod standalone;
+mod tail;
 mod upload;
 
 pub use blocks::BlockUpload;
@@ -115,19 +117,21 @@ pub struct ImageAtlas {
     /// Window-level pause clock gate for animated images drawn through this atlas.
     anim_clock: AnimClock,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
-    frame: u64,
+    pub(super) frame: u64,
     /// Strictly monotonic counter bumped on every slot pixel write (lossless upload identity).
     pub(super) next_upload_rev: u64,
     /// Rects of touched slots replaced by a mid-frame resize, held until the frame finishes drawing.
-    deferred_this_frame: Vec<(usize, u32, u32, u32)>,
+    pub(super) deferred_this_frame: Vec<(usize, u32, u32, u32)>,
     /// Deferred rects from the previous frame, released on the next `end_frame` or `rest`.
-    deferred_prev_frame: Vec<(usize, u32, u32, u32)>,
+    pub(super) deferred_prev_frame: Vec<(usize, u32, u32, u32)>,
     /// Page-backing mode: `Backing::Cpu` keeps `ImagePage::data`; `Backing::Gpu` drops it and
     /// uploads dirty rectangles directly from `Pixels`.
-    backing: Backing,
+    pub(super) backing: Backing,
     /// Active GPU upload-worker device key when running on a live GPU renderer with off-UI-thread
     /// image uploads enabled (`None` on CPU-only/headless frame-0 or `wasm32`).
-    gpu_device_key: Option<u64>,
+    pub(super) gpu_device_key: Option<u64>,
+    /// Process-unique atlas identity for global GPU residency budgeting.
+    pub(super) atlas_id: u64,
     /// Monotonic counter incremented whenever at-rest shelf compaction relocates live slots.
     layout_gen: u64,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
@@ -171,7 +175,12 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn set_gpu_device_key(&mut self, key: Option<u64>) {
+        let old_scope = self.budget_scope();
         self.gpu_device_key = key;
+        let new_scope = self.budget_scope();
+        if old_scope != new_scope && crate::residency::gpu_budget_active() {
+            crate::residency::migrate_scope(old_scope, new_scope);
+        }
     }
 
     /// Active off-UI-thread GPU upload worker device key associated with this atlas, if any.
@@ -318,6 +327,13 @@ impl ImageAtlas {
             Some(key) => g.get_handle(key, generation).is_some(),
             None => g.get_any_live_handle(generation).is_some(),
         });
+        if crate::residency::gpu_budget_active()
+            && pixels.gpu_slot().is_some()
+            && let Some(placed) =
+                self.try_place_budgeted(pixels, drawn, filter, limit, generation, &data, pre_uploaded)
+        {
+            return placed;
+        }
         if let Some(dispatch) = block_dispatch {
             let mut block_pre_uploaded = pre_uploaded;
             if !block_pre_uploaded
@@ -696,6 +712,7 @@ impl ImageAtlas {
             && slot.generation == held.generation
             && slot.frame == 0
             && !slot.relocate
+            && self.is_held_budget_valid(held.id, slot.page, held.generation)
             && slot.live.upgrade().is_some_and(|i| i.generation.load(Ordering::Acquire) == held.generation)
     }
 
@@ -706,7 +723,9 @@ impl ImageAtlas {
         let Some(slot) = self.slots.get_mut(&(held.id, held.level)) else { return false; };
         slot.touched = true;
         slot.last_frame = self.frame;
-        self.pages[slot.page].touched = true;
+        let page = slot.page;
+        self.pages[page].touched = true;
+        self.touch_held_budget_head(held.id, page, held.generation);
         true
     }
 
@@ -718,7 +737,9 @@ impl ImageAtlas {
             if let Some(slot) = self.slots.get_mut(&(h.id, h.level)) {
                 slot.touched = true;
                 slot.last_frame = self.frame;
-                self.pages[slot.page].touched = true;
+                let page = slot.page;
+                self.pages[page].touched = true;
+                self.touch_held_budget_head(h.id, page, h.generation);
             }
         }
         true
@@ -764,8 +785,16 @@ impl ImageAtlas {
         self.starts = HashMap::new();
         self.deferred_this_frame = Vec::new();
         self.deferred_prev_frame = Vec::new();
+        crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         had
+    }
+
+    /// Process-unique identifier for this `ImageAtlas` (used to pin drawn heads through GPU submit).
+    #[doc(hidden)]
+    #[inline]
+    pub fn atlas_id(&self) -> u64 {
+        self.atlas_id
     }
 }
 

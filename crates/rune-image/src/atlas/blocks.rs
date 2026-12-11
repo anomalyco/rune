@@ -58,6 +58,113 @@ impl ImageAtlas {
             .any(|&(p, ..)| p == page)
     }
 
+    /// Allocates or updates a standalone block head mip-view slot under a GPU residency budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_budgeted_block_head_slot(
+        &mut self,
+        pixels: &Pixels,
+        level: usize,
+        mw: u32,
+        mh: u32,
+        limit: u32,
+        generation: u64,
+        meta: BlockPageMeta,
+        gamut: ColorGamut,
+        data: Option<FrameData>,
+        pre_uploaded: bool,
+    ) -> Option<(Placed, Option<f64>, Option<Held>)> {
+        let key = (pixels.id, level);
+        if self.slots.get(&key).is_some_and(|s| {
+            s.w != mw || s.h != mh || !self.pages.get(s.page).is_some_and(ImagePage::is_block)
+        }) && let Some(old) = self.slots.remove(&mut self.pages, &key)
+        {
+            if old.touched {
+                self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
+            } else {
+                self.pages[old.page].free_rect(old.x, old.y, old.w);
+            }
+        }
+        if !self.slots.contains_key(&key) {
+            let page = self.allocate_block_page(mw, mh, meta);
+            self.slots.insert(
+                &mut self.pages,
+                key,
+                Slot {
+                    page,
+                    x: 0,
+                    y: 0,
+                    w: mw,
+                    h: mh,
+                    generation: 0,
+                    upload_rev: 0,
+                    frame: 0,
+                    live: Arc::downgrade(&pixels.inner),
+                    shown: false,
+                    touched: false,
+                    last_frame: self.frame,
+                    relocate: false,
+                    gamut,
+                    static_rgba: false,
+                },
+            );
+        }
+        let slot = self.slots.get_mut(&key).unwrap();
+        slot.touched = true;
+        slot.last_frame = self.frame;
+        let page_idx = slot.page;
+        let page = &mut self.pages[page_idx];
+        page.touched = true;
+        let meta_changed = page.block_meta() != Some(meta);
+        if slot.generation != generation || meta_changed {
+            self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
+            slot.upload_rev = self.next_upload_rev;
+            slot.generation = generation;
+            slot.frame = 0;
+            slot.gamut = gamut;
+            slot.static_rgba = false;
+            #[cfg(debug_assertions)]
+            {
+                self.copies += 1;
+            }
+            if !page.data().is_empty() {
+                page.drop_cpu_data();
+            }
+            page.set_block_meta(meta);
+            if pre_uploaded {
+                page.full_upload = false;
+                page.dirty = None;
+                page.gpu_uploaded = true;
+                page.pending.clear();
+            } else if let Some(frame_data) = data {
+                page.full_upload = true;
+                page.queue_pending(PendingWrite {
+                    x: 0,
+                    y: 0,
+                    w: mw,
+                    h: mh,
+                    slot_x: 0,
+                    slot_y: 0,
+                    slot_w: mw,
+                    slot_h: mh,
+                    level,
+                    frame: 0,
+                    data: PendingData::Frame(frame_data),
+                });
+                page.mark_dirty_rows(0, mh);
+            }
+        }
+        let placed = Placed {
+            rect: [0, 0, mw, mh],
+            page: page_idx,
+            premultiplied: meta.premultiplied,
+            gamut,
+            linear: !meta.srgb,
+        };
+        let held = Some(Held { id: pixels.id, level, generation, limit, placed });
+        self.sync_gauge();
+        Some((placed, None, held))
+    }
+
     pub(super) fn has_uploaded_block_sibling(&self, source_id: u64, generation: u64) -> bool {
         self.pages.iter().any(|p| {
             p.is_active()

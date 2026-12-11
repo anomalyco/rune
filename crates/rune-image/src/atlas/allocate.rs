@@ -24,7 +24,13 @@ impl ImageAtlas {
         }
         if !reclaim_stale { return None; }
         // At or past the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
-        if let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| !p.shown && !p.touched && !self.page_pinned(i)) {
+        let budget_active = crate::residency::gpu_budget_active();
+        if let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
+            !p.shown
+                && !p.touched
+                && !(budget_active && (p.is_standalone_image() || p.is_tail_page()))
+                && !self.page_pinned(i)
+        }) {
             self.slots.drop_page(&mut self.pages, i);
             self.pages[i] = ImagePage::new(w, h, retain_cpu);
             let (x, y) = self.pages[i].allocate(w, h).unwrap();

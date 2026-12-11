@@ -24,9 +24,19 @@ pub(super) fn upload_payload(
         payload.cancel(device_key);
         return;
     }
+    let budgeted = rune_image::gpu_budget_active();
+    let effective_mips = if budgeted {
+        rune_image::head_mip_count(payload.size(), total_mips)
+    } else {
+        total_mips
+    };
+    if effective_mips == 0 {
+        payload.cancel(device_key);
+        return;
+    }
     let mut base_mip = 0usize;
     let mut base_dims = (0u32, 0u32);
-    while base_mip < total_mips {
+    while base_mip < effective_mips {
         if let Some((w, h, _)) = payload.rgba_mip(base_mip)
             && w > 0
             && h > 0
@@ -41,7 +51,7 @@ pub(super) fn upload_payload(
         payload.cancel(device_key);
         return;
     }
-    let gpu_mips = (total_mips - base_mip) as u32;
+    let gpu_mips = (effective_mips - base_mip) as u32;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let texture =
         Renderer::standalone_image_texture(device, format, base_dims.0, base_dims.1, gpu_mips);
@@ -81,6 +91,16 @@ pub(super) fn upload_payload(
         return;
     }
     let logical_bytes = crate::residency::texture_logical_bytes(&texture);
+    let budget_head = budgeted.then(|| {
+        let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+        let control = crate::upload::head_control::ManagedHeadTexture::new(
+            texture.clone(),
+            Some(payload.slot_weak()),
+            device_key,
+            supports_purgeable,
+        );
+        (logical_bytes, control, supports_purgeable)
+    });
     let uploaded = Arc::new(UploadedImageTexture {
         texture,
         device_key,
@@ -90,7 +110,9 @@ pub(super) fn upload_payload(
         mip_count: gpu_mips,
         is_block_native: false,
     });
-    if let Some(slot) = payload.publish(device_key, worker.alive_weak(), uploaded) {
+    if let Some(slot) =
+        payload.publish_with_budget(device_key, worker.alive_weak(), uploaded, budget_head)
+    {
         worker.record_resident(slot, logical_bytes);
     }
 }
@@ -145,14 +167,24 @@ fn upload_block_payload(
         }
     };
     let target_format = block_wgpu_format(info.format, info.srgb);
+    let budgeted = rune_image::gpu_budget_active();
+    let effective_mips = if budgeted {
+        rune_image::head_mip_count(info.base_size, info.mip_count as usize) as u32
+    } else {
+        info.mip_count
+    };
+    if effective_mips == 0 {
+        payload.cancel(device_key);
+        return;
+    }
     let multi_mip_ok = native_ok
         && phys_base_w.max(phys_base_h) <= worker.max_texture_dim()
         && ((info.base_size[0].is_multiple_of(bw) && info.base_size[1].is_multiple_of(bh))
-            || info.mip_count <= 1
+            || effective_mips <= 1
             || all_mip_block_grids_match(
                 info.base_size,
                 [phys_base_w, phys_base_h],
-                info.mip_count,
+                effective_mips,
                 bw,
                 bh,
             ));
@@ -162,9 +194,9 @@ fn upload_block_payload(
             target_format,
             phys_base_w,
             phys_base_h,
-            info.mip_count,
+            effective_mips,
         );
-        for lv in 0..info.mip_count {
+        for lv in 0..effective_mips {
             if !worker.is_live() || !payload.is_alive() {
                 payload.cancel(device_key);
                 return;
@@ -200,23 +232,35 @@ fn upload_block_payload(
             return;
         }
         let logical_bytes = crate::residency::texture_logical_bytes(&texture);
+        let budget_head = budgeted.then(|| {
+            let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+            let control = crate::upload::head_control::ManagedHeadTexture::new(
+                texture.clone(),
+                Some(payload.slot_weak()),
+                device_key,
+                supports_purgeable,
+            );
+            (logical_bytes, control, supports_purgeable)
+        });
         let uploaded = Arc::new(UploadedImageTexture {
             texture,
             device_key,
             generation: payload.generation,
             format: target_format,
             base_mip: 0,
-            mip_count: info.mip_count,
+            mip_count: effective_mips,
             is_block_native: true,
         });
-        if let Some(slot) = payload.publish(device_key, worker.alive_weak(), uploaded) {
+        if let Some(slot) =
+            payload.publish_with_budget(device_key, worker.alive_weak(), uploaded, budget_head)
+        {
             worker.record_resident(slot, logical_bytes);
         }
         return;
     }
 
     let mut base_mip = 0usize;
-    let total_mips = info.mip_count as usize;
+    let total_mips = effective_mips as usize;
     let mut decoded_levels = Vec::new();
     for lv in 0..total_mips {
         if !worker.is_live() || !payload.is_alive() {
@@ -255,6 +299,16 @@ fn upload_block_payload(
         write_rgba_region(queue, &texture, i as u32, 0, *w, *h, rgba);
     }
     let logical_bytes = crate::residency::texture_logical_bytes(&texture);
+    let budget_head = budgeted.then(|| {
+        let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
+        let control = crate::upload::head_control::ManagedHeadTexture::new(
+            texture.clone(),
+            Some(payload.slot_weak()),
+            device_key,
+            supports_purgeable,
+        );
+        (logical_bytes, control, supports_purgeable)
+    });
     let uploaded = Arc::new(UploadedImageTexture {
         texture,
         device_key,
@@ -264,7 +318,9 @@ fn upload_block_payload(
         mip_count: gpu_mips,
         is_block_native: false,
     });
-    if let Some(slot) = payload.publish(device_key, worker.alive_weak(), uploaded) {
+    if let Some(slot) =
+        payload.publish_with_budget(device_key, worker.alive_weak(), uploaded, budget_head)
+    {
         worker.record_resident(slot, logical_bytes);
     }
 }

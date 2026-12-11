@@ -297,7 +297,6 @@ impl PressureGate {
         self.level.is_low()
     }
 
-    #[cfg(test)]
     pub(crate) const fn level(&self) -> MemoryPressure {
         self.level
     }
@@ -344,6 +343,30 @@ impl PressureGate {
                 }
             }
         }
+    }
+}
+
+/// Current normalized desktop OS memory-pressure severity (`Normal`, `Warning`, or `Critical`).
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) fn current_level() -> MemoryPressure {
+    #[cfg(target_os = "macos")]
+    {
+        macos::current_level()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::current_level()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32::current_level()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        MemoryPressure::Normal
     }
 }
 

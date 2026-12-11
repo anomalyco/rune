@@ -32,15 +32,17 @@ fn next_page_id() -> u64 {
 /// Explicit hysteresis state machine governing active shelf-page shrinking during `trim_unused`.
 mod bands;
 mod pending;
+mod tail;
 
 pub(crate) use bands::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState, Shelves};
 pub(crate) use pending::{DeferredGpuOnlyRelease, PendingData, PendingWrite};
+pub use tail::TailPageMeta;
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
 /// to whole-frame image damage.
 const MAX_PAGE_DIRTY_RECTS: usize = 64;
 
-/// One stable shelf page, or an exact-size standalone page for a large image.
+/// One stable shelf page, fixed tail page, or an exact-size standalone page for a large image.
 pub struct ImagePage {
     pub width: u32,
     pub height: u32,
@@ -92,6 +94,8 @@ pub struct ImagePage {
     block: Option<crate::blocks::BlockPageMeta>,
     /// Metadata when this page is a standalone per-image multi-mip RGBA8 view.
     standalone: Option<crate::gpu_upload::StandalonePageMeta>,
+    /// Metadata when this page is a fixed-size shared tail shelf page (budgeted `<= 64 px` tails).
+    tail: Option<TailPageMeta>,
 }
 
 impl ImagePage {
@@ -207,7 +211,9 @@ impl ImagePage {
         if !self.active {
             return 0;
         }
-        if let Some(meta) = self.block {
+        if self.tail.is_some() {
+            self.tail_page_bytes() as usize
+        } else if let Some(meta) = self.block {
             meta.level_bytes
         } else if let Some(meta) = self.standalone {
             meta.level_bytes
@@ -264,12 +270,12 @@ impl ImagePage {
     }
 
     pub(crate) fn is_shelf(&self) -> bool {
-        !self.is_standalone_image() && self.active && self.width == IMAGE_ATLAS_SIZE && self.height <= IMAGE_ATLAS_SIZE
+        !self.is_standalone_image() && !self.is_tail_page() && self.active && self.width == IMAGE_ATLAS_SIZE && self.height <= IMAGE_ATLAS_SIZE
     }
 
     /// Whether this page might accept a relocated slot without evicting a currently shown page.
     pub(crate) fn has_free_space(&self) -> bool {
-        !self.active || (!self.is_standalone_image() && (!self.shown || (self.is_shelf() && self.shelves.has_free_space())))
+        !self.active || (!self.is_standalone_image() && !self.is_tail_page() && (!self.shown || (self.is_shelf() && self.shelves.has_free_space())))
     }
 
     /// A shelf page starts with the rows its first image needs (at least
@@ -302,6 +308,7 @@ impl ImagePage {
             content_gen: u64::from(page_id != 0),
             block: None,
             standalone: None,
+            tail: None,
         }
     }
 
@@ -334,6 +341,7 @@ impl ImagePage {
             content_gen: u64::from(page_id != 0),
             block: Some(meta),
             standalone: None,
+            tail: None,
         }
     }
 
@@ -369,6 +377,7 @@ impl ImagePage {
             content_gen: u64::from(page_id != 0),
             block: None,
             standalone: Some(meta),
+            tail: None,
         }
     }
 
@@ -493,7 +502,14 @@ impl ImagePage {
 
     pub(crate) fn free_rect(&mut self, x: u32, y: u32, w: u32) {
         if self.active {
-            self.shelves.free(self.is_shelf(), x, y, w);
+            match self.tail {
+                Some(TailPageMeta::Rgba8) => self.shelves.free_bounded(true, x, y, w, self.width),
+                Some(TailPageMeta::Block { format, .. }) => {
+                    let (bw, _) = format.block_dimensions();
+                    self.shelves.free_bounded(true, x, y, w.next_multiple_of(bw), self.width);
+                }
+                None => self.shelves.free(self.is_shelf(), x, y, w),
+            }
             self.pending.retain(|p| !p.same_slot(x, y, w));
             self.deferred_gpu_only_releases
                 .retain(|e| e.uploaded || !(e.x == x && e.y == y && e.w == w));
@@ -532,6 +548,7 @@ impl ImagePage {
         self.data = Vec::new();
         self.block = None;
         self.standalone = None;
+        self.tail = None;
         self.bump_content_gen();
     }
 
@@ -674,7 +691,7 @@ impl ImagePage {
     }
 
     pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if !self.active || self.is_standalone_image() { return None; }
+        if !self.active || self.is_standalone_image() || self.is_tail_page() { return None; }
         if !self.is_shelf() {
             return self.shelves.alloc_standalone(self.width, self.height, w, h);
         }

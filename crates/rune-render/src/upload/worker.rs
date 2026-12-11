@@ -327,6 +327,7 @@ impl ImageUploadWorker {
     }
 
     pub(super) fn record_resident(&self, slot: Weak<GpuResidentSlot>, bytes: u64) {
+        let budgeted = rune_image::gpu_budget_active();
         let evicted = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed || !self.is_live() {
@@ -334,7 +335,22 @@ impl ImageUploadWorker {
             } else {
                 st.lru.push_back(ResidentRecord { slot, bytes });
                 st.resident_bytes = st.resident_bytes.saturating_add(bytes);
-                self.pop_over_budget_locked(&mut st)
+                if budgeted {
+                    // Process-wide GPU residency budget owns LRU eviction; only prune dead slots here.
+                    let mut i = 0;
+                    while i < st.lru.len() {
+                        if st.lru[i].slot.strong_count() == 0
+                            && let Some(dead) = st.lru.remove(i)
+                        {
+                            st.resident_bytes = st.resident_bytes.saturating_sub(dead.bytes);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    Vec::new()
+                } else {
+                    self.pop_over_budget_locked(&mut st)
+                }
             }
         };
         for old in evicted {
@@ -347,6 +363,7 @@ impl ImageUploadWorker {
     fn evict_without_join(&self) {
         self.alive.store(false, Ordering::Release);
         rune_image::unregister_gpu_uploader(self.device_key);
+        rune_image::evict_budget_device(self.device_key);
         let (pending, slots) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;

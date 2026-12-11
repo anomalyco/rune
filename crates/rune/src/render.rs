@@ -93,6 +93,8 @@ mod image_plain_view_tests;
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
+mod image_residency_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_upload_offthread_tests;
 #[cfg(all(test, feature = "media"))]

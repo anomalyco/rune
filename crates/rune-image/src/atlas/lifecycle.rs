@@ -14,6 +14,10 @@ impl ImageAtlas {
     /// unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`,
     /// freeing their shelf spans and emptying pages left with zero slots.
     pub fn end_frame(&mut self) {
+        if crate::residency::gpu_budget_active() {
+            self.end_frame_budgeted();
+            return;
+        }
         let frame = self.frame;
         self.frame = self.frame.saturating_add(1);
         if !self.deferred_prev_frame.is_empty() {
@@ -78,6 +82,9 @@ impl ImageAtlas {
     /// callers can remap already-built image instances in place before the next `build()`.
     #[doc(hidden)]
     pub fn rest_with_moves(&mut self) -> Vec<RelocatedSlot> {
+        if crate::residency::gpu_budget_active() {
+            return self.rest_budgeted();
+        }
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
             if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
         }
@@ -113,7 +120,7 @@ impl ImageAtlas {
     /// it already achieves the minimum power-of-two height (leaving untouched upper bands in
     /// place), and falls back to deterministic height-sorted shelf repacking when coalescing
     /// fragmented bands achieves a smaller height.
-    fn compact_shelf_pages_at_rest(&mut self) -> Vec<RelocatedSlot> {
+    pub(super) fn compact_shelf_pages_at_rest(&mut self) -> Vec<RelocatedSlot> {
         let mut candidates = Vec::new();
         for (i, page) in self.pages.iter().enumerate() {
             if page.is_shelf() && page.live_slots > 0 && page.height > IMAGE_PAGE_START_ROWS {
@@ -255,6 +262,10 @@ impl ImageAtlas {
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
     /// `deferred_this_frame` rects, and applies hysteresis before shrinking live shelf pages.
     pub fn trim_unused(&mut self) {
+        if crate::residency::gpu_budget_active() {
+            self.trim_unused_budgeted();
+            return;
+        }
         let mut unrecoverable: Vec<bool> = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
@@ -301,7 +312,7 @@ impl ImageAtlas {
     }
 
     /// Per page, whether either deferred-free list still references a rect on it.
-    fn all_deferred_pages(&self) -> Vec<bool> {
+    pub(super) fn all_deferred_pages(&self) -> Vec<bool> {
         if self.deferred_this_frame.is_empty() && self.deferred_prev_frame.is_empty() {
             return Vec::new();
         }
@@ -313,7 +324,7 @@ impl ImageAtlas {
     }
 
     /// Forgets the animation start (trimming its stream) of every image left without a slot.
-    fn retain_starts(&mut self) {
+    pub(super) fn retain_starts(&mut self) {
         if self.starts.is_empty() { return; }
         let starts = &self.starts;
         let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
@@ -335,7 +346,7 @@ impl ImageAtlas {
 
     /// Per page, whether a rect replaced mid-frame still holds it until the frame finishes drawing.
     /// Empty, without allocating, when no rect was replaced (every frame that resizes nothing).
-    fn deferred_pages(&self) -> Vec<bool> {
+    pub(super) fn deferred_pages(&self) -> Vec<bool> {
         if self.deferred_this_frame.is_empty() { return Vec::new(); }
         let mut deferred = vec![false; self.pages.len()];
         for &(p, ..) in &self.deferred_this_frame {
@@ -450,7 +461,7 @@ impl ImageAtlas {
         }
     }
 
-    fn shrink_sparse_tables(&mut self) {
+    pub(super) fn shrink_sparse_tables(&mut self) {
         let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
         if self.pages.capacity() > pages_cap {
             self.pages.shrink_to(pages_cap);

@@ -705,7 +705,7 @@ impl Host {
             self.app.rt_mut().cancel_timer_frame();
             self.edr_watch.reset_armed();
             self.rest_step(RestEvent::Unseen);
-            if !self.launcher() {
+            if !self.launcher() && !rune_image::gpu_budget_active() {
                 self.app.rt_mut().drop_images();
             }
             return;

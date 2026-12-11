@@ -14,6 +14,7 @@ use super::*;
 
 pub mod block_hash;
 mod compressed;
+mod head_control;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;
@@ -30,6 +31,8 @@ pub use block_hash::{
     Baseline, DiffOutcome, diff_shadow_with, diff_with_hashes, diff_with_shadow,
     diff_with_shadow_from, same, write_patched_slots,
 };
+#[cfg(any(target_os = "macos", target_os = "android"))]
+pub use head_control::PlainSubmitPinGuard;
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};

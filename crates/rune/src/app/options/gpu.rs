@@ -134,4 +134,28 @@ impl<S: 'static> App<S> {
         crate::render::set_pipeline_cache(enabled);
         self
     }
+
+    /// Sets or clears the process-wide GPU texture residency budget for images loaded through
+    /// [`crate::ImageCache`] (forwarding to [`crate::ImageCache::set_gpu_budget`]).
+    ///
+    /// Passing `Some(budget)` retains off-screen image textures in global least-recently-used
+    /// order across all caches and windows up to `budget.resident` bytes, demoting older heads to
+    /// purgeable (`MTLPurgeableState.volatile` on Metal) up to `budget.volatile` bytes while
+    /// keeping `<= 64 px` tails resident on shared fixed-size pages. Passing `None` restores
+    /// Rune's default draw-only texture lifetime.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, GpuBudget, el};
+    ///
+    /// App::new(AppSpec::new("Photos", (960.0, 640.0), || (), |_, _| el()))
+    ///     .image_gpu_budget(Some(GpuBudget {
+    ///         resident: 48 * 1024 * 1024,
+    ///         volatile: 96 * 1024 * 1024,
+    ///     }))
+    ///     .run();
+    /// ```
+    pub fn image_gpu_budget(self, budget: Option<crate::GpuBudget>) -> Self {
+        crate::ImageCache::set_gpu_budget(budget);
+        self
+    }
 }

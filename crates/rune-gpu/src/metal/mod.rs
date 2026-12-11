@@ -198,6 +198,19 @@ pub(crate) fn texture_is_valid(texture: &wgpu::Texture) -> bool {
     clear::texture_is_valid(texture)
 }
 
+/// Applies `-[MTLResource setPurgeableState:]` to `texture` when it belongs to Rune's native
+/// Metal backend, returning the previous purgeable state (or `None` for non-native/invalid
+/// textures).
+pub(crate) fn set_texture_purgeable(
+    texture: &wgpu::Texture,
+    state: crate::PurgeableState,
+) -> Option<crate::PurgeableState> {
+    let tex = texture.as_custom::<resource::MetalTexture>()?;
+    let raw = tex.raw.raw.as_ref()?;
+    let prev = objc2_metal::MTLResource::setPurgeableState(&**raw, state.to_mtl());
+    Some(crate::PurgeableState::from_mtl(prev))
+}
+
 /// A texture over `raw`, made on `raw_device`'s device and matching `desc`, which `owner` keeps valid.
 pub fn texture_from_raw(raw: Obj<dyn objc2_metal::MTLTexture>, desc: &wgpu::TextureDescriptor<'_>, owner: Owner) -> wgpu::Texture {
     wgpu::Texture::from_custom(resource::MetalTexture::from_raw(raw, desc, owner), desc)

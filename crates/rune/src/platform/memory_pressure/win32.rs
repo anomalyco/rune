@@ -73,6 +73,13 @@ pub(super) fn low_memory() -> bool {
     state.gate.is_low()
 }
 
+pub(super) fn current_level() -> MemoryPressure {
+    let now = crate::time::now();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.refresh(now);
+    state.gate.level()
+}
+
 pub(super) fn take_pending_warning(now: Instant) -> bool {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.refresh(now);
