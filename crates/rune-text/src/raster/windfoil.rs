@@ -258,95 +258,23 @@ impl TextSystem {
     /// a settled `Residency::GpuMask(g)` entry whose `OutlineStore` record was already released,
     /// using the retained font blob (`masks.fonts`) and variation coordinates (`outline_coords`).
     pub(crate) fn reconstruct_gpu_mask(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph) -> Option<Vec<u8>> {
-        let smoothing = smoothing_from_key_tag(key.apple())?;
-        let look = smoothing.look()?;
         let blob = self.mask_font_blob(key.font)?;
-        let index = key.index();
-        let glyph = key.glyph();
-        let skew = key.skew();
-        let font_ref = skrifa::FontRef::from_index(blob.as_ref(), index).ok()?;
-        let kind = face_kind(&font_ref);
-        if kind == FaceKind::Color {
-            return None;
-        }
-        let ppem = f32::from_bits(key.size);
         let coords: &[i16] = self
             .outline_coords
-            .get(&(key.font, index, key.coords))
+            .get(&(key.font, key.index(), key.coords))
             .map_or(&[], |c| c.as_ref());
-        let hinting = if look.hint == coretext_match::OutlineHint::Auto {
-            outline::Hinting::Auto(ppem)
-        } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
-            outline::Hinting::TrueType(ppem)
-        } else if cfg!(not(target_os = "macos"))
-            && look.hint == coretext_match::OutlineHint::DirectWrite
-            && kind == FaceKind::Hinted
-            && gasp_grid_fits(&font_ref, ppem)
-        {
-            outline::Hinting::Vertical(ppem)
-        } else {
-            outline::Hinting::None
-        };
-        let tt_hinted = matches!(hinting, outline::Hinting::TrueType(_));
-        let built = outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)?;
-        let (bbox, upem) = (built.bbox, built.upem);
-        let mut store = outline::OutlineStore::default();
-        let okey = outline::Key {
-            font: key.font,
-            index,
-            glyph,
-            coords: key.coords,
-            skew,
-            hinted: hinting.key(),
-        };
-        let record = match store.glyph(okey, || Some(built)) {
-            outline::Found::Outline(og) => og.record,
-            _ => return None,
-        };
-        let dilated = f64::from(f32::from_bits(key.dilation));
-        let base_dilate = if smoothing == FontSmoothing::Windfoil && tt_hinted {
-            dilated * (CJK_WEIGHT / outline::TEXT_WEIGHT)
-        } else {
-            dilated
-        };
-        let bold = if key.bold() { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
-        let radius = base_dilate + bold;
-        let hint_rec = if skew != 0 || tt_hinted || look.hint != coretext_match::OutlineHint::CoreGraphics {
-            0
-        } else {
-            self.apple
-                .hint_readonly(&font_ref, (key.font, index, key.coords), coords, ppem as f64, radius)
-                .map_or(0, |t| store.hint(t.values))
-        };
-        let (phase_x, _) = pen_phase(tt_hinted || look.whole_pens, key.subpx());
-        let shift_y = key.subpy() as f32 / GLIDE_PHASES as f32;
-        let o = Outline {
-            pen: [phase_x, 0.0],
-            scale: ppem / upem,
-            zoom: 1.0,
-            record,
-            hint: hint_rec,
-            radius: radius as f32,
-            coverage: look.coverage as u32,
-        };
-        let [left, top, _, _] = mask_box(&o, bbox);
-        let mut fill = Fill {
-            record,
-            hint: hint_rec,
-            scale: o.scale,
-            radius: o.radius,
-            pen: [phase_x - left, shift_y - top],
-            coverage: o.coverage,
-        };
-        if g.lcd {
-            fill.pen[0] *= 3.0;
-            fill.coverage = 3;
-        }
-        let (raw_w, h) = (u32::from(g.w), u32::from(g.h));
-        let need = (raw_w as usize).checked_mul(h as usize)?;
-        let mut bytes = Vec::with_capacity(need);
-        outline::fill_mask(&store, &fill, [0, 0], raw_w, h, &mut bytes);
-        (bytes.len() == need).then_some(bytes)
+        let mut scratch = GpuMaskScratch::default();
+        reconstruct_gpu_mask_inner(
+            &mut scratch,
+            key,
+            u32::from(g.w),
+            u32::from(g.h),
+            g.lcd,
+            blob.as_ref(),
+            coords,
+            CgHintSource::Live(&self.apple),
+        )
+        .then_some(scratch.bytes)
     }
 
     /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
@@ -422,6 +350,233 @@ impl TextSystem {
             cov
         }
     }
+}
+
+/// Reusable scratch state for batch `Residency::GpuMask` reconstruction on the mask-cache worker
+/// thread: shares one bounded [`outline::OutlineStore`], one coverage `Vec<u8>`, and small
+/// per-face caches across all reconstructed masks.
+pub(crate) struct GpuMaskScratch {
+    store: outline::OutlineStore,
+    face_kinds: FxHashMap<(u64, u32), FaceKind>,
+    hint_metrics: FxHashMap<(u64, u32, u64), Option<super::macos::smoothing::HintMetrics>>,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl Default for GpuMaskScratch {
+    fn default() -> Self {
+        let mut store = outline::OutlineStore::default();
+        // Cap scratch texels at 64 rows (1 MiB) and reset in place via `begin_frame(false)` if
+        // filled so steady allocation stays bounded while reusing its buffer across glyphs.
+        store.limit_rows(64);
+        Self {
+            store,
+            face_kinds: FxHashMap::default(),
+            hint_metrics: FxHashMap::default(),
+            bytes: Vec::new(),
+        }
+    }
+}
+
+/// Whether a Windfoil `GlyphKey::apple` tag uses CoreGraphics' small-size y autohint.
+pub(crate) fn gpu_mask_needs_cg_hint(tag: u8) -> bool {
+    smoothing_from_key_tag(tag)
+        .and_then(FontSmoothing::look)
+        .is_some_and(|l| l.hint == coretext_match::OutlineHint::CoreGraphics)
+}
+
+enum CgHintSource<'a> {
+    Live(&'a super::macos::smoothing::Smoothing),
+    OffThread(Option<ApplePipeline>),
+}
+
+/// Reconstructs raw `raw_w × h` coverage bytes (`raw_w` = 3× pixel width when `lcd`) for a
+/// settled `Residency::GpuMask` entry into `scratch.bytes`, reusing `scratch.store`,
+/// `scratch.bytes`, and per-face metadata caches across calls.
+///
+/// Returns `true` when `scratch.bytes` holds the exact `raw_w * h` mask bytes; returns `false`
+/// when the glyph cannot be reconstructed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconstruct_gpu_mask_with_scratch(
+    scratch: &mut GpuMaskScratch,
+    key: &GlyphKey,
+    raw_w: u32,
+    h: u32,
+    lcd: bool,
+    blob: &[u8],
+    coords: &[i16],
+    apple_pipeline: Option<ApplePipeline>,
+) -> bool {
+    reconstruct_gpu_mask_inner(
+        scratch,
+        key,
+        raw_w,
+        h,
+        lcd,
+        blob,
+        coords,
+        CgHintSource::OffThread(apple_pipeline),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_gpu_mask_inner(
+    scratch: &mut GpuMaskScratch,
+    key: &GlyphKey,
+    raw_w: u32,
+    h: u32,
+    lcd: bool,
+    blob: &[u8],
+    coords: &[i16],
+    cg_hint: CgHintSource<'_>,
+) -> bool {
+    let Some(smoothing) = smoothing_from_key_tag(key.apple()) else {
+        return false;
+    };
+    let Some(look) = smoothing.look() else {
+        return false;
+    };
+    let Some(need) = (raw_w as usize).checked_mul(h as usize) else {
+        return false;
+    };
+    let index = key.index();
+    let glyph = key.glyph();
+    let skew = key.skew();
+    let Ok(font_ref) = skrifa::FontRef::from_index(blob, index) else {
+        return false;
+    };
+    let kind = *scratch
+        .face_kinds
+        .entry((key.font, index))
+        .or_insert_with(|| face_kind(&font_ref));
+    if kind == FaceKind::Color {
+        return false;
+    }
+    let ppem = f32::from_bits(key.size);
+    let hinting = if look.hint == coretext_match::OutlineHint::Auto {
+        outline::Hinting::Auto(ppem)
+    } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
+        outline::Hinting::TrueType(ppem)
+    } else if cfg!(not(target_os = "macos"))
+        && look.hint == coretext_match::OutlineHint::DirectWrite
+        && kind == FaceKind::Hinted
+        && gasp_grid_fits(&font_ref, ppem)
+    {
+        outline::Hinting::Vertical(ppem)
+    } else {
+        outline::Hinting::None
+    };
+    let tt_hinted = matches!(hinting, outline::Hinting::TrueType(_));
+    let okey = outline::Key {
+        font: key.font,
+        index,
+        glyph,
+        coords: key.coords,
+        skew,
+        hinted: hinting.key(),
+    };
+    let og = match scratch.store.glyph(okey, || {
+        outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)
+    }) {
+        outline::Found::Outline(og) => og,
+        outline::Found::Empty => return false,
+        outline::Found::Full => {
+            scratch.store.begin_frame(false);
+            match scratch.store.glyph(okey, || {
+                outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)
+            }) {
+                outline::Found::Outline(og) => og,
+                outline::Found::Empty | outline::Found::Full => return false,
+            }
+        }
+    };
+    let dilated = f64::from(f32::from_bits(key.dilation));
+    let base_dilate = if smoothing == FontSmoothing::Windfoil && tt_hinted {
+        dilated * (CJK_WEIGHT / outline::TEXT_WEIGHT)
+    } else {
+        dilated
+    };
+    let bold = if key.bold() {
+        f64::from(synthetic_bold::stroke(ppem)) / 2.0
+    } else {
+        0.0
+    };
+    let radius = base_dilate + bold;
+    let hint_values = if skew != 0 || tt_hinted || look.hint != coretext_match::OutlineHint::CoreGraphics {
+        None
+    } else {
+        match cg_hint {
+            CgHintSource::Live(apple) => apple
+                .hint_readonly(&font_ref, (key.font, index, key.coords), coords, f64::from(ppem), radius)
+                .map(|t| t.values),
+            CgHintSource::OffThread(Some(pipeline)) => {
+                let ppem_f64 = f64::from(ppem);
+                if pipeline.hint && (7.0..=18.0).contains(&ppem_f64) && ppem_f64.fract() == 0.0 {
+                    let metrics = *scratch
+                        .hint_metrics
+                        .entry((key.font, index, key.coords))
+                        .or_insert_with(|| super::macos::smoothing::truetype_metrics(&font_ref, coords));
+                    metrics.and_then(|m| {
+                        super::macos::smoothing::autohint(
+                            m,
+                            ppem_f64,
+                            if pipeline.dilate { radius } else { 0.0 },
+                        )
+                        .map(|t| t.values)
+                    })
+                } else {
+                    None
+                }
+            }
+            CgHintSource::OffThread(None) => None,
+        }
+    };
+    let (og, hint_rec) = match hint_values {
+        None => (og, 0),
+        Some(values) => {
+            let h_rec = scratch.store.hint(values);
+            if h_rec != 0 {
+                (og, h_rec)
+            } else {
+                scratch.store.begin_frame(false);
+                let og = match scratch.store.glyph(okey, || {
+                    outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)
+                }) {
+                    outline::Found::Outline(og) => og,
+                    outline::Found::Empty | outline::Found::Full => return false,
+                };
+                let h_rec = scratch.store.hint(values);
+                (og, h_rec)
+            }
+        }
+    };
+    let (phase_x, _) = pen_phase(tt_hinted || look.whole_pens, key.subpx());
+    let shift_y = key.subpy() as f32 / GLIDE_PHASES as f32;
+    let o = Outline {
+        pen: [phase_x, 0.0],
+        scale: ppem / og.upem,
+        zoom: 1.0,
+        record: og.record,
+        hint: hint_rec,
+        radius: radius as f32,
+        coverage: look.coverage as u32,
+    };
+    let [left, top, _, _] = mask_box(&o, og.bbox);
+    let mut fill = Fill {
+        record: og.record,
+        hint: hint_rec,
+        scale: o.scale,
+        radius: o.radius,
+        pen: [phase_x - left, shift_y - top],
+        coverage: o.coverage,
+    };
+    if lcd {
+        fill.pen[0] *= 3.0;
+        fill.coverage = 3;
+    }
+    scratch.bytes.clear();
+    scratch.bytes.reserve(need);
+    outline::fill_mask(&scratch.store, &fill, [0, 0], raw_w, h, &mut scratch.bytes);
+    scratch.bytes.len() == need
 }
 
 /// Recovers the Windfoil [`FontSmoothing`] mode from `GlyphKey::apple`.
