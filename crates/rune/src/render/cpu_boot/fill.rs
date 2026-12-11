@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::text::{Atlas, QueuedFill, outline};
 
-/// Tells the text system its masks will be filled from outlines, as a Windfoil renderer's
-/// `attach_text` does, so the first frame's glyphs queue fills for [`fill_masks`] instead of
-/// filling them one by one on the thread that lays the frame out.
+/// Tells the text system its masks will be filled in batch by [`fill_masks`]
+/// (`Support::MasksOnly`), so glyphs queue fills instead of filling one by one on the layout
+/// thread, while moving text keeps cached atlas masks and fast scroll shifts instead of falling
+/// back to per-pixel CPU outline rasterization.
 pub fn attach_text(atlas: &mut Atlas) {
-    atlas.outlines.set_support(outline::Support::Drawn);
+    atlas.outlines.set_support(outline::Support::MasksOnly);
 }
 
 /// How a `fill_masks` went.

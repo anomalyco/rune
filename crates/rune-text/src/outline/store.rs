@@ -59,17 +59,37 @@ pub(crate) struct Glyph {
 }
 
 /// What the renderer can do with outlines: its shader machine (render/variant.rs) as text sees
-/// it, set at each upload.
+/// it, set at each upload, or `MasksOnly` when the CPU painter fills queued atlas masks.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Support {
     /// No renderer has said: its shader may still become one that draws outlines.
     #[default]
     Untried,
-    /// The renderer draws outline glyphs.
+    /// The renderer fills queued outline masks in batch (`cpu_boot::fill_masks`) and samples
+    /// cached atlas masks for both resting and moving text instead of emitting per-pixel
+    /// `Emit::Outline` primitives.
+    MasksOnly,
+    /// The renderer draws outline glyphs directly and fills queued outline masks.
     Drawn,
     /// It can't: text draws from the atlas alone.
     Unavailable,
+}
+
+impl Support {
+    /// Whether moving text may emit per-pixel `Emit::Outline` primitives (the GPU Windfoil
+    /// shader is built, or untried so it may still adopt one).
+    #[inline]
+    pub const fn draws_outlines(self) -> bool {
+        matches!(self, Self::Untried | Self::Drawn)
+    }
+
+    /// Whether resting outline glyphs queue fills for a batch mask filler (GPU `atlas_fill` or
+    /// CPU `cpu_boot::fill_masks`) rather than filling one by one on the layout thread.
+    #[inline]
+    pub const fn queues_fills(self) -> bool {
+        matches!(self, Self::MasksOnly | Self::Drawn)
+    }
 }
 
 /// What [`OutlineStore::glyph`] found.
