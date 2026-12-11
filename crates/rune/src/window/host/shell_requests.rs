@@ -4,6 +4,7 @@
 use winit::event_loop::ActiveEventLoop;
 
 use super::Host;
+use crate::window::driver_bridge::DriverBridge;
 use crate::window::state::{Rest, RestEvent};
 use crate::window::surface::Redraw;
 

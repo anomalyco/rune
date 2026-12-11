@@ -67,6 +67,7 @@ pub(crate) const fn pack_status(status: Option<NetworkStatus>) -> u32 {
         NetworkKind::Cellular => 3u32,
         NetworkKind::Wired => 4u32,
         NetworkKind::Other => 5u32,
+        _ => 0u32,
     };
     let mut bits = PACK_PRESENT | (kind_bits << PACK_KIND_SHIFT);
     if clean.online {
