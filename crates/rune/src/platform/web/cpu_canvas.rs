@@ -223,7 +223,7 @@ impl CpuCanvas {
                     sync_caches,
                 ),
             };
-        let mut scene = Scene::new(instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
+        let mut scene = Scene::new(instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color_for([w as f32, h as f32]))
             .srgb_blend(srgb_blend)
             .fade_stops(fade_stops)
             .backdrop_filters(backdrop_filters)

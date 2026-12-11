@@ -414,7 +414,7 @@ fn headless_core(
             renderer.set_backdrop_filters(core.backdrop_filters());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            renderer.draw(&mut enc, &target.view, core.clear_color());
+            renderer.draw(&mut enc, &target.view, core.clear_color_for([w as f32, h as f32]));
             target.copy(&mut enc);
             gpu.queue.submit([enc.finish()]);
             let pixels = target.read(&gpu.device);

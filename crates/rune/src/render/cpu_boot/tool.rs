@@ -42,7 +42,7 @@ impl Tool {
     pub(crate) fn frame(&mut self, rt: &mut RuntimeCore, size: (u32, u32), k: usize, update_ns: u64, snap: bool) {
         let started = crate::time::now();
         let fills = self.painter.fill_masks(&mut rt.text.atlas);
-        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color())
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color_for([size.0 as f32, size.1 as f32]))
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())

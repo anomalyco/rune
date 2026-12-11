@@ -228,7 +228,7 @@ fn run_drag_frame_inner<S: DragSeam>(
         })
     } else {
         let rt = consumers.app.rt_mut();
-        let clear = rt.clear_color();
+        let clear = rt.clear_color_for([target.wgpu_texture.width() as f32, target.wgpu_texture.height() as f32]);
         draw_ui(renderer, gpu, &mut encoder, &target.view, rt, size, clear);
         false
     };

@@ -207,7 +207,7 @@ impl<S: 'static> Frame<'_, S> {
     /// The default frame: every instance into the target, cleared to the window colour.
     #[inline]
     pub fn draw_ui(&mut self) {
-        let clear = self.rt.clear_color();
+        let clear = self.rt.core().clear_color_for([self.size.0 as f32, self.size.1 as f32]);
         draw_default_ui(
             self.ui,
             self.device,

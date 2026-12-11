@@ -34,6 +34,10 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
     let (clip, fade) = (cast.clip, crate::render::pack_fade(cast.fade, cast.clip, cast.clip));
     let fill = premul(c, cast.opacity, cast.srgb);
     let ring = sh.x == 0.0 && sh.y == 0.0;
+    // Computing from `(-dx, -dy)` rather than `cast.rect - rect` avoids f32 cancellation against
+    // `x`/`y`'s exponent, keeping band and cutout `uv`s position-invariant across scroll and
+    // cached-layer hashing.
+    let caster_rel = [0.0 - dx, 0.0 - dy, w, h];
     // A crisp offset copy over a hole draws as the sharpest blurred shadow, which can leave one.
     if sh.blur <= 0.0 && (ring || cast.hole.is_none()) {
         // A crisp shadow: a ring when it sits exactly around the box, else a solid
@@ -41,7 +45,7 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
         if ring && sp <= 0.0 {
             return;
         }
-        out.push(Instance {
+        let inst = Instance {
             rect,
             radii: sradii,
             fill: if ring { [0.0; 4] } else { fill },
@@ -50,14 +54,18 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
             uv: [0.0; 4],
             clip,
             fade,
-        });
+        };
+        if ring {
+            bands::push_ring(out, inst);
+        } else if cast.opaque {
+            bands::push_shadow_rel(out, inst, caster_rel, cast.shape);
+        } else {
+            out.push(inst);
+        }
         return;
     }
     // Over a native material, backdrop blur or dimmed box, the shadow leaves the interior clear:
-    // `uv` holds the hole relative to the shadow's rect, `radii[3]` its radius. Computing from
-    // `(-dx, -dy)` rather than `cast.rect - rect` avoids f32 cancellation against `x`/`y`'s
-    // exponent, keeping `uv` position-invariant across scroll and cached-layer hashing.
-    let caster_rel = [0.0 - dx, 0.0 - dy, w, h];
+    // `uv` holds the hole relative to the shadow's rect, `radii[3]` its radius.
     let (radii, uv) = match cast.hole {
         Some(hole) => ([sradii[0], sradii[1], sradii[2], hole], caster_rel),
         None => (sradii, [0.0; 4]),

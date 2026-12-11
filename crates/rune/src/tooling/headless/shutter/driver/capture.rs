@@ -142,7 +142,7 @@ pub(super) fn run_shuttered_frame(
             } else {
                 let opacity = win.app.overlay_opacity();
                 let rt = win.app.rt_mut();
-                let clear = rt.clear_color();
+                let clear = rt.clear_color_for([state.wp as f32, state.hp as f32]);
                 #[cfg(not(target_arch = "wasm32"))]
                 if opacity < 1.0 - 1e-4 {
                     crate::overlay::headless::draw_ui_faded(&mut state.renderer, state.gpu, &mut encoder, view, rt, (state.wp, state.hp), clear, opacity);

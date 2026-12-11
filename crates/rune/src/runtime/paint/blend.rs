@@ -195,6 +195,13 @@ impl RuntimeCore {
     }
 
     pub fn clear_color(&self) -> [f32; 4] {
+        self.clear_color_for([self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale])
+    }
+
+    /// Like [`Self::clear_color`], but validates any ground-rect derivation against an explicit
+    /// render target size `[width, height]` in device pixels so drawing into a target larger than
+    /// `self.instances[0]` keeps uncovered pixels at the root clear colour.
+    pub(crate) fn clear_color_for(&self, target: [f32; 2]) -> [f32; 4] {
         if self.transparent {
             if !self.host.backdrop_opaque_fallback {
                 return [0.0; 4];
@@ -219,7 +226,11 @@ impl RuntimeCore {
         }
         self.tree.nodes.get(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
             let c = self.color(n.id, P_FILL, n.vis.fill);
-            if self.paint.srgb_blend {
+            if c.a <= 0.0
+                && let Some(fill) = self.first_opaque_ground_fill(target)
+            {
+                fill
+            } else if self.paint.srgb_blend {
                 [
                     crate::color::extended_srgb_encode(c.r),
                     crate::color::extended_srgb_encode(c.g),
@@ -230,6 +241,26 @@ impl RuntimeCore {
                 [c.r, c.g, c.b, 1.0]
             }
         })
+    }
+
+    /// Derives the pass clear colour from `self.instances[0]` when it is a plain, opaque,
+    /// unclipped `KIND_RECT` covering all of `target` (device pixels) per
+    /// [`rune_render::draw::ground::ground_of`], so transparent-root shells (such as zoom wrappers
+    /// whose first child paints the window background) match `cleared_ground_range` and skip
+    /// shading `instances[0]`.
+    #[inline]
+    fn first_opaque_ground_fill(&self, target: [f32; 2]) -> Option<[f32; 4]> {
+        if self.paint.keep.built_srgb_blend != Some(self.paint.srgb_blend) {
+            return None;
+        }
+        let w = target[0].round();
+        let h = target[1].round();
+        if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && w <= 1e6 && h <= 1e6) {
+            return None;
+        }
+        let viewport = (w as u32, h as u32);
+        rune_render::draw::ground::ground_of(self.instances.first(), viewport, self.paint.srgb_blend)
+            .map(|g| g.fill)
     }
 }
 

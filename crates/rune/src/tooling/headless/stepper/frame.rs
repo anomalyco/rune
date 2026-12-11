@@ -178,7 +178,7 @@ impl<S: 'static> HeadlessStepper<S> {
                 );
             } else {
                 let rt_core = self.rt.core_mut();
-                let clear = rt_core.clear_color();
+                let clear = rt_core.clear_color_for([self.wp as f32, self.hp as f32]);
                 self.renderer.set_fade_stops(rt_core.fade_stops());
                 self.renderer.set_element_shaders(rt_core.element_shaders());
                 self.renderer.set_layer_masks(rt_core.layer_masks());

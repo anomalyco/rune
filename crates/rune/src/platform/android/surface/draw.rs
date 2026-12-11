@@ -194,7 +194,7 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
             comp.render(&mut f);
             comp.animating() || f.rt.core().frame.compositor_redraw_requested()
         } else {
-            let clear = self.rt.core().clear_color();
+            let clear = self.rt.core().clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]);
             host_step::draw_ui(
                 self.renderer,
                 &self.surface.gpu,

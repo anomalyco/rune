@@ -415,7 +415,7 @@ impl Presented {
         resting: bool,
     ) {
         let (clear, fade_stops, size, srgb, scale, window_scale, transparent) = (
-            rt.clear_color(),
+            rt.clear_color_for([config.width as f32, config.height as f32]),
             fade_stops_bits(rt.fade_stops()),
             (config.width, config.height),
             rt.srgb_blend(),
@@ -649,7 +649,7 @@ impl Presented {
             && self.srgb == rt.srgb_blend()
             && self.scale == rt.env.scale
             && self.window_scale == rt.window_scale()
-            && self.clear == rt.clear_color()
+            && self.clear == rt.clear_color_for([config.width as f32, config.height as f32])
             && self.fade_stops == fade_stops_bits(rt.fade_stops())
             && self.transparent == rt.transparent
             && !rt.paint.shader_clocks_active()

@@ -150,6 +150,8 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) recording: bool,
     has_lifted: bool,
     pub(in crate::runtime::paint) in_lifted: bool,
+    /// Blend space (`srgb_blend`) that the current `RuntimeCore::instances` stream was painted in.
+    pub(in crate::runtime::paint) built_srgb_blend: Option<bool>,
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.
     pub(in crate::runtime) frame: u64,
     painted: u64,
