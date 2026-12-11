@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{
     INITIAL_RETRY, MAX_RETRY, Retire, RetireEffect, RetireEvent, RetireSet, dedup_shared_arcs,
-    drain_host_gpus_for_drop, should_poll_dropped_gpu,
+    drain_host_gpus_for_drop, gpu_resources_dropped, should_poll_dropped_gpu,
 };
 use crate::render::loss_latch::{GpuLossLatch, GpuLossPolicy, TerminalLoss};
 use crate::render::residency::ResidencyDetail;

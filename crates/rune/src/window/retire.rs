@@ -213,8 +213,14 @@ impl Retire<Weak<Gpu>> {
         detail: ResidencyDetail,
     ) -> Option<LayerSurfacePools> {
         let wid = rt.residency_window_id();
-        let before = (!all && cfg!(target_os = "windows"))
-            .then(|| renderer.gpu_resource_usage_for(wid));
+        let watch_resource_drop = !all
+            && !gpu.is_lost()
+            && crate::window::rest::should_poll_after_resource_drop(
+                gpu.backend(),
+                gpu.vendor(),
+                true,
+            );
+        let before = watch_resource_drop.then(|| renderer.gpu_resource_usage_for(wid));
         // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
         // buffers, drawables, and `Keep` texture/buffer references at zero GPU-wait cost) or
         // when recyclable oversized chunks are in flight; ordinary Windows/Linux surfaces skip
@@ -241,12 +247,14 @@ impl Retire<Weak<Gpu>> {
             self.retire_now(gpu, now);
         } else if !gpu.is_lost()
             && crate::window::rest::should_poll_after_resource_drop(
-                cfg!(target_os = "windows"),
+                gpu.backend(),
+                gpu.vendor(),
                 dropped_resources,
             )
         {
-            // Dropping spare layers, backdrops, staging chunks, or atlas textures on Windows runs
-            // one non-blocking poll so wgpu-core triages deferred DX12 destructions immediately.
+            // Dropping spare layers, backdrops, staging chunks, or atlas textures on Intel DX12
+            // (where `EncoderPoll::Periodic` skips per-frame polling between ticks) runs one
+            // non-blocking poll so wgpu-core triages deferred destructions immediately.
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         republish_residency(renderer, rt, detail, after)
@@ -255,8 +263,9 @@ impl Retire<Weak<Gpu>> {
     /// Periodic soft give-back during sustained active drawing (`RestEffect::TrimUnused`): uses
     /// the same non-blocking poll guard as visible idle rest and keeps the warm 1 MiB SDR / 2 MiB HDR (4-target) spare layer
     /// pool and recently-closed `El::cache` targets resident without blocking the UI thread.
-    /// On Windows, issues one post-trim non-blocking `PollType::Poll` when GPU resources or
-    /// buffers were actually dropped so DX12 deferred destructions retire promptly.
+    /// On Intel DX12 (where `EncoderPoll::Periodic` leaves drops unpolled between periodic ticks),
+    /// issues one post-trim non-blocking `PollType::Poll` when GPU resources or buffers were
+    /// actually dropped so deferred destructions retire promptly.
     /// Returns the `LayerSurfaces` breakdown at `detail`, as [`Self::give_back`] does.
     pub(crate) fn trim_unused(
         &mut self,
@@ -266,7 +275,13 @@ impl Retire<Weak<Gpu>> {
         detail: ResidencyDetail,
     ) -> Option<LayerSurfacePools> {
         let wid = rt.residency_window_id();
-        let before = cfg!(target_os = "windows").then(|| renderer.gpu_resource_usage_for(wid));
+        let watch_resource_drop = !gpu.is_lost()
+            && crate::window::rest::should_poll_after_resource_drop(
+                gpu.backend(),
+                gpu.vendor(),
+                true,
+            );
+        let before = watch_resource_drop.then(|| renderer.gpu_resource_usage_for(wid));
         if !gpu.is_lost()
             && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight())
         {
@@ -280,7 +295,8 @@ impl Retire<Weak<Gpu>> {
             .is_some_and(|b| gpu_resources_dropped(b, &after));
         if !gpu.is_lost()
             && crate::window::rest::should_poll_after_resource_drop(
-                cfg!(target_os = "windows"),
+                gpu.backend(),
+                gpu.vendor(),
                 dropped_resources,
             )
         {

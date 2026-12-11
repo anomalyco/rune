@@ -21,6 +21,8 @@ impl Gpu {
         let info = adapter.get_info();
         let backend = info.backend;
         #[cfg(not(target_arch = "wasm32"))]
+        let vendor = info.vendor;
+        #[cfg(not(target_arch = "wasm32"))]
         let whole_frames_reason = rune_gpu::present_policy::whole_frames_reason(&info);
         let outline_gliding = rune_gpu::present_policy::outline_gliding_for_adapter(&info);
         crate::render::gpu_events::record_ready(draws_surfaces, backend);
@@ -49,6 +51,8 @@ impl Gpu {
             #[cfg(not(target_arch = "wasm32"))]
             backend,
             #[cfg(not(target_arch = "wasm32"))]
+            vendor,
+            #[cfg(not(target_arch = "wasm32"))]
             whole_frames_reason,
             outline_gliding,
             callbacks,
@@ -65,6 +69,13 @@ impl Gpu {
     #[inline]
     pub(crate) fn backend(&self) -> wgpu::Backend {
         self.backend
+    }
+
+    /// Cached adapter PCI vendor ID for this device (avoids `adapter.get_info()` allocations).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn vendor(&self) -> u32 {
+        self.vendor
     }
 
     /// Per-device monotonic frame counter for periodic encoder polling (`EncoderPoll::Periodic`).

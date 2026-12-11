@@ -55,14 +55,44 @@ pub const fn is_intel_pre_xe_integrated_device_id(device_id: u32) -> bool {
     )
 }
 
+/// Whether `lower` contains standalone `"hd graphics"` (not the substring inside `"uhd graphics"`).
+fn has_standalone_hd_graphics(lower: &str) -> bool {
+    let needle = "hd graphics";
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(needle) {
+        let start = offset + rel;
+        let preceded_by_alnum = start > 0 && bytes[start - 1].is_ascii_alphanumeric();
+        if !preceded_by_alnum {
+            return true;
+        }
+        offset = start + needle.len();
+    }
+    false
+}
+
+/// Parses the Intel UHD model number following `"uhd graphics"` (supporting optional `P` prefix,
+/// e.g. `"uhd graphics 630"` -> `Some(630)`, `"uhd graphics p630"` -> `Some(630)`,
+/// `"uhd graphics 770"` -> `Some(770)`, unnumbered `"uhd graphics"` -> `None`).
+fn parse_intel_uhd_model(lower: &str) -> Option<u32> {
+    let after = lower.split_once("uhd graphics")?.1.trim_start();
+    let token = after
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()?;
+    let digits = token.strip_prefix('p').unwrap_or(token);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
 fn is_intel_pre_xe_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower.contains("arc") || lower.contains("xe") {
         return false;
     }
-    lower.contains("hd graphics")
-        || lower.contains("uhd graphics 6")
-        || lower.contains("uhd graphics p6")
+    has_standalone_hd_graphics(&lower)
+        || parse_intel_uhd_model(&lower).is_some_and(|model| (600..=699).contains(&model))
         || lower.contains("iris")
 }
 

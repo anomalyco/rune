@@ -181,13 +181,17 @@ pub(crate) const fn should_poll_on_idle_rest(is_macos: bool, oversized_in_flight
 
 /// Whether `give_back(false)` or `trim_unused` should issue one non-blocking
 /// `Device::poll(Poll)` *after* trimming renderer caches so dropped GPU textures and buffers
-/// enter `wgpu-core`'s `LifetimeTracker::triage_submissions` immediately on Windows DX12
-/// without paying any poll cost on empty rests or no-op trims.
+/// enter `wgpu-core`'s `LifetimeTracker::triage_submissions` immediately on Intel DX12 (where
+/// `EncoderPoll::Periodic` leaves drops unpolled between periodic ticks) without adding polls
+/// on Vulkan, non-Intel DX12, or empty rests / no-op trims.
 pub(crate) const fn should_poll_after_resource_drop(
-    is_windows: bool,
+    backend: wgpu::Backend,
+    vendor: u32,
     dropped_resources: bool,
 ) -> bool {
-    is_windows && dropped_resources
+    matches!(backend, wgpu::Backend::Dx12)
+        && vendor == rune_gpu::present_policy::INTEL_VENDOR_ID
+        && dropped_resources
 }
 
 pub(crate) use super::heap_trim::{
@@ -462,11 +466,23 @@ mod tests {
     }
 
     #[test]
-    fn should_poll_after_resource_drop_polls_only_when_windows_dropped_gpu_resources() {
+    fn should_poll_after_resource_drop_polls_only_when_intel_dx12_dropped_gpu_resources() {
         use super::should_poll_after_resource_drop;
-        assert!(should_poll_after_resource_drop(true, true));
-        assert!(!should_poll_after_resource_drop(true, false));
-        assert!(!should_poll_after_resource_drop(false, true));
-        assert!(!should_poll_after_resource_drop(false, false));
+        let intel = rune_gpu::present_policy::INTEL_VENDOR_ID;
+        assert!(should_poll_after_resource_drop(wgpu::Backend::Dx12, intel, true));
+        assert!(!should_poll_after_resource_drop(wgpu::Backend::Dx12, intel, false));
+        for vendor in [0x10DE_u32, 0x1002, 0x1414, 0] {
+            assert!(!should_poll_after_resource_drop(wgpu::Backend::Dx12, vendor, true));
+        }
+        for backend in [
+            wgpu::Backend::Vulkan,
+            wgpu::Backend::Metal,
+            wgpu::Backend::Gl,
+            wgpu::Backend::BrowserWebGpu,
+            wgpu::Backend::Noop,
+        ] {
+            assert!(!should_poll_after_resource_drop(backend, intel, true));
+            assert!(!should_poll_after_resource_drop(backend, 0x10DE, true));
+        }
     }
 }
