@@ -205,9 +205,14 @@ impl RuntimeCore {
         let raw_bottom = cold.anchor_to[1] + (top + shift + height - cold.anchor[1]) * inh.scale;
         let bottom = if !inh.snap_off() && !n.vis_flags.no_pixel_snap() && inh.turn == 0 && p.transform.rotate == 0.0 && presented_rotate_y(&self.scene, n) == 0.0 && !n.vis.has_layer_affine() && (inh.scale - 1.0).abs() <= 1e-5 {
             // Snap to the same device-pixel edge the stuck header box itself draws at (`pixel_snap::snap`),
-            // applying the header's sticky shift so `rigid[1]` cancels the viewport scroll offset.
+            // rebasing `rigid[1]` to the viewport's pre-scroll rigid offset while pinned to the edge
+            // so `round(edge + h)` matches `apply_sticky_inh_active` even for non-flush headers.
             let mut rigid = inh.rigid;
-            rigid[1] += shift;
+            if pushed {
+                rigid[1] += shift;
+            } else {
+                rigid[1] = self.sticky_pinned_base_y(viewport).0;
+            }
             let exact = [0.0, grid(raw_top, s) * s, 0.0, grid(raw_bottom, s) * s];
             paint::pixel_snap::snap(exact, [0.0; 4], rigid.map(|v| v * s), None, |_, c| c).0[3]
         } else {
