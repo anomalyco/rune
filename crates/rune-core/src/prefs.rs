@@ -689,3 +689,7 @@ fn config_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBu
 #[cfg(test)]
 #[path = "prefs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "prefs_storage_tests.rs"]
+mod storage_tests;
