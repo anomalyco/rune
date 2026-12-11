@@ -232,14 +232,10 @@ impl RuntimeCore {
         } else {
             self.focused_input().is_some_and(|i| i.edit.is_composing())
         };
-        match &ev {
-            Ime::Preedit(s, cur, ..) => {
-                self.edit.ime_empty_preedit = !composing && s.is_empty() && *cur == Some((0, 0));
-            }
-            Ime::Commit(_) | Ime::Disabled => {
-                self.edit.ime_empty_preedit = false;
-            }
-            Ime::Enabled | Ime::Select(_) => {}
+        // Generic `Runtime::ime` never interprets `Preedit("", Some((0, 0)))` as an X11 Start
+        // marker; only the explicit X11 host event path arms `ime_empty_preedit`.
+        if matches!(&ev, Ime::Preedit(..) | Ime::Commit(_) | Ime::Disabled) {
+            self.edit.ime_empty_preedit = false;
         }
         // An empty preedit or commit while the focused field has no open composition changes
         // nothing (`TextEdit::commit_composed` returns early on an empty string). Routing it
@@ -390,13 +386,9 @@ impl RuntimeCore {
         for action in self.frame.queue.iter() {
             match action {
                 Action::Ime(ev) | Action::KeyboardEdit { edit: KeyboardEdit::Ime(ev), .. } => match ev {
-                    Ime::Preedit(s, ..) if !s.is_empty() => {
-                        visible = true;
+                    Ime::Preedit(s, ..) => {
+                        visible = !s.is_empty();
                         empty_start = false;
-                    }
-                    Ime::Preedit(_, cur, ..) => {
-                        empty_start = !visible && *cur == Some((0, 0));
-                        visible = false;
                     }
                     Ime::Commit(_) | Ime::Disabled => {
                         visible = false;

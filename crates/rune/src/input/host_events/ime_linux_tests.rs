@@ -325,9 +325,8 @@ fn x11_preedit_start_before_first_nonempty_update_resets_on_field_switch_and_cle
         );
     }
 
-    // Direct runtime delivery of Start + window blur (`keys_lost`) also sets `ime_reset`.
-    rt.ime(start);
-    rt.frame(0.0);
+    // X11 Start + window blur (`keys_lost`) also sets `ime_reset` and clears `ime_empty_preedit`.
+    let _ = ime_event_core_for(rt.core_mut(), false, &mut ime, None, start, true);
     assert!(rt.core().edit.ime_empty_preedit);
     rt.keys_lost();
     assert!(rt.core().edit.ime_reset, "keys_lost after X11 Start must set ime_reset");
@@ -457,12 +456,15 @@ fn wayland_consecutive_empty_preedit_clears_stay_idle_while_x11_arms_start() {
 
     // Two consecutive Wayland `Preedit("", Some((0, 0)))` clears while already idle stay idle.
     for _ in 0..2 {
-        assert_eq!(
-            ime_event_core_for(rt.core_mut(), false, &mut ime, None, clear_zero.clone(), false),
-            ImeOutcome::default(),
-        );
+        assert_eq!(ime_event_core_for(rt.core_mut(), false, &mut ime, None, clear_zero.clone(), false), ImeOutcome::default());
     }
-    assert!(!rt.core().edit.ime_empty_preedit);
+    // Direct `Runtime::ime(Preedit("", Some((0, 0))))` while idle stays idle queued and committed.
+    rt.ime(clear_zero.clone());
+    assert!(!rt.core().has_active_or_queued_ime_composition());
+    rt.keys_lost();
+    assert!(!rt.core().edit.ime_reset);
+    rt.frame(0.0);
+    assert!(!rt.core().edit.ime_empty_preedit && !rt.core().edit.ime_reset);
 
     // Idle field switch after the consecutive Wayland clears emits ZERO redundant `ime_reset`.
     rt.update(|_, tx| tx.focus("second", false));
