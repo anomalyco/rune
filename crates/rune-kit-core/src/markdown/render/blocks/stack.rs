@@ -345,20 +345,28 @@ impl Renderer<'_> {
                     let real_n = list_real_count(n, item_maps);
                     if let Some(item_body) = ret.take() {
                         let (k, gap_mt, task, is_deep_tail) = pending_item.take().unwrap();
+                        let item_dir = (*pre_items)
+                            .and_then(|ps| ps.get(k))
+                            .map_or_else(|| dirs.of_slice(&items[k]), |p| p.dir);
                         if is_deep_tail {
-                            *list_col = std::mem::replace(list_col, el()).child(
+                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
                                 row().key(format!("i{k}")).w_full().mt(gap_mt).pl(*indent).child(item_body.shrink()),
-                            );
+                                item_dir,
+                            ));
                         } else if let Some((state, marker_offset)) = task {
-                            *list_col = std::mem::replace(list_col, el()).child(self.task_item_body((k, real_n), *indent, &items[k], item_body, marker_offset, state).mt(gap_mt));
+                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
+                                self.task_item_body((k, real_n), *indent, &items[k], item_body, marker_offset, state).mt(gap_mt),
+                                item_dir,
+                            ));
                         } else {
                             let marker = self.with_reveal(self.list_marker(*start, k, *indent, space));
                             let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
-                            *list_col = std::mem::replace(list_col, el()).child(
+                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
                                 row().key(format!("i{k}")).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
                                     .child(marker)
                                     .child(item_body.shrink()),
-                            );
+                                item_dir,
+                            ));
                         }
                         continue;
                     }
@@ -422,13 +430,15 @@ impl Renderer<'_> {
                                     self.next_source.set(src_at + src_n);
                                     self.next_diff.set(diff_at + diff_n);
                                     self.next_task.set(task_at + task_n);
+                                    let item_dir = ipre.map_or_else(|| dirs.of_slice(item), |p| p.dir);
                                     let marker = self.with_reveal(self.list_marker(st, k, ind, space));
                                     let marker = if st.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
-                                    *list_col = std::mem::replace(list_col, el()).child(
+                                    *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
                                         row().key(format!("i{k}")).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
                                             .child(marker)
                                             .child(body),
-                                    );
+                                        item_dir,
+                                    ));
                                     continue;
                                 }
                             }
