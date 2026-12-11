@@ -142,6 +142,18 @@ pub(crate) fn build_memory_rows(
             let value = format_bytes_mb(pm.secondary_bytes, false);
             rows.push(metric(pm.secondary_label, value, sec_help));
         }
+        if tier >= 4
+            && pm.kind == PrimaryMemoryKind::Rss
+            && let Some(shared) = pm.shared_bytes
+        {
+            rows.push(metric(
+                "Shared",
+                prefixed("≈ ", |s| write_bytes_mb(s, Some(shared), false)),
+                Some(Cow::Borrowed(
+                    "Approximate file-backed and shared resident memory (RSS − RssAnon): shared libraries, mapped files, and shmem",
+                )),
+            ));
+        }
         rows.push(metric("Heap live", heap_val, Some(heap_help)));
         if !has_gauges
             && tier >= 3
@@ -224,6 +236,7 @@ pub(crate) fn format_memory_tooltip(
             seg(&mut out, " · Peak ", pm.peak_bytes);
             seg(&mut out, " · Commit ", pm.commit_bytes);
             seg(&mut out, " · Anon RSS ", pm.anon_bytes);
+            seg(&mut out, " · Shared ", pm.shared_bytes);
             append_heap(&mut out);
         }
     }

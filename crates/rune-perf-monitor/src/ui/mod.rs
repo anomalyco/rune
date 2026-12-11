@@ -31,6 +31,8 @@ mod widgets;
 #[cfg(test)]
 mod fast_paths_tests;
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod render_tests;
 #[cfg(test)]
 mod ui_tests;

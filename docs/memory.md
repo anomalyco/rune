@@ -141,6 +141,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 
 ## Telemetry & Residency Ledger
 
+- **Process memory pairing (`rune-perf-monitor` UI):** Keep `PrimaryMemoryKind::Rss` as the non-Apple, non-Windows primary and derive Linux `Shared` only from a valid sample (`RSS − RssAnon`, omitted when `RssAnon > RSS`), surfacing it as an approximate row, tooltip segment and text-summary field at tier >= 4 (full panel height), matching Windows `Shared WS`, while macOS `Footprint` and Windows `Private WS` output stay unchanged.
 - **`procwatch::Gauge::heap` vs `Gauge::new`:** Report every Rust-heap engine cache with `procwatch::Gauge::heap` + `Lease` — never `Gauge::new` for Rust-heap bytes (`Gauge::new` is for external/off-heap allocations and is subtracted by `Snapshot::unaccounted()`).
 - **Heap accounting discipline:**
   - Count Rust heap only (never OS mmaps or GPU VRAM) and deduplicate shared `Arc`/`Rc` allocations once.
