@@ -260,6 +260,7 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+            slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);

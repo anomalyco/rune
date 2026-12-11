@@ -104,18 +104,18 @@ pub(in crate::runtime::paint) fn push_node_outer_shadows(
             let la = motion_tracks::shadow_loop_alpha_in(scene, motion, reduced_motion, n.id, k);
             if la != 1.0 { c = c.alpha(c.a * la); }
         }
-        if c.a <= 0.0 || sh.inset || (focus_flat && k < n_own) {
+        if c.a <= 0.0 || sh.inset || (k < n_own && (focus_flat || n.vis.shadow_is_alpha_cast(k))) {
             continue;
         }
         let sh = if k < n_own { motion_tracks::shadow_at_in(scene, motion, reduced_motion, n.id, k, sh) } else { *sh };
         push_shadow(out, &sh, c, cast);
     }
     if !focus_flat {
-        for &(slot, sh) in motion.retreating_shadows_of(n.id) {
-            if sh.inset { continue; }
-            let c = motion_tracks::scene_color(scene, n.id, P_SHADOWS[slot as usize], sh.color);
+        for &rs in motion.retreating_shadows_of(n.id) {
+            if rs.shadow.inset || rs.alpha_cast { continue; }
+            let c = motion_tracks::scene_color(scene, n.id, P_SHADOWS[rs.slot as usize], rs.shadow.color);
             if c.a > 0.0 {
-                push_shadow(out, &sh, c, cast);
+                push_shadow(out, &rs.shadow, c, cast);
             }
         }
     }
@@ -140,7 +140,7 @@ pub(in crate::runtime::paint) fn push_node_inset_shadows(
 ) {
     let n_own = n.vis.shadows.len();
     for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
-        if !sh.inset || (focus_flat && k < n_own) {
+        if !sh.inset || (k < n_own && (focus_flat || n.vis.shadow_is_alpha_cast(k))) {
             continue;
         }
         let mut c = if k >= n_own {
@@ -161,11 +161,11 @@ pub(in crate::runtime::paint) fn push_node_inset_shadows(
         out.push(border_paint::inset_shadow(&sh, premul(c, o, srgb), inner, k_px, clip, fade));
     }
     if !focus_flat {
-        for &(slot, sh) in motion.retreating_shadows_of(n.id) {
-            if !sh.inset { continue; }
-            let c = motion_tracks::scene_color(scene, n.id, P_SHADOWS[slot as usize], sh.color);
+        for &rs in motion.retreating_shadows_of(n.id) {
+            if !rs.shadow.inset || rs.alpha_cast { continue; }
+            let c = motion_tracks::scene_color(scene, n.id, P_SHADOWS[rs.slot as usize], rs.shadow.color);
             if c.a > 0.0 {
-                out.push(border_paint::inset_shadow(&sh, premul(c, o, srgb), inner, k_px, clip, fade));
+                out.push(border_paint::inset_shadow(&rs.shadow, premul(c, o, srgb), inner, k_px, clip, fade));
             }
         }
     }

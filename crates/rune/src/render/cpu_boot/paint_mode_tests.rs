@@ -37,6 +37,7 @@ fn needs_gpu_cosmetic_classification_and_hard_cause_never_mask_hard_blockers() {
         NeedsGpu::LayerBlur,
         NeedsGpu::LayerMotionBlur,
         NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
     ] {

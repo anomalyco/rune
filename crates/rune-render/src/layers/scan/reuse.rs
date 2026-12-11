@@ -45,6 +45,7 @@ impl Layers {
             t.invalidate_render_reuse();
         }
         self.scroll_fade_blur.invalidate_render_reuse();
+        self.drop_shadow.invalidate_render_reuse();
     }
 }
 
@@ -65,6 +66,7 @@ impl Renderer {
             || l.mask.is_some()
             || l.motion_blur.is_some()
             || l.scroll_fade_blur.is_some()
+            || l.drop_shadow.is_some()
             || !rect.iter().all(|v| v.is_finite())
         {
             return None;
@@ -98,6 +100,7 @@ impl Renderer {
                 || child.mask.is_some()
                 || child.motion_blur.is_some()
                 || child.scroll_fade_blur.is_some()
+                || child.drop_shadow.is_some()
             {
                 return None;
             }

@@ -171,6 +171,7 @@ fn linux_transparent_gpu_fallback_decision_matrix() {
         NeedsGpu::LayerBlur,
         NeedsGpu::LayerMotionBlur,
         NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
     ] {
@@ -281,6 +282,7 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
         NeedsGpu::LayerBlur,
         NeedsGpu::LayerMotionBlur,
         NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
     ];
@@ -491,6 +493,7 @@ fn needs_gpu_names_cover_all_variants() {
         (NeedsGpu::LayerMask, "LayerMask"),
         (NeedsGpu::LayerMotionBlur, "LayerMotionBlur"),
         (NeedsGpu::ScrollFadeBlur, "ScrollFadeBlur"),
+        (NeedsGpu::LayerDropShadow, "LayerDropShadow"),
         (NeedsGpu::TurnedLayer, "TurnedLayer"),
         (NeedsGpu::BackdropBlur, "BackdropBlur"),
         (NeedsGpu::Effect, "Effect"),

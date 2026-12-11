@@ -108,6 +108,7 @@ impl Renderer {
         active_count = active_count.saturating_add(
             tally.attribute(C::ScrollFadeBlur, |l| sfb.collect_residency(l, blur_out)),
         );
+        self.layers.drop_shadow.collect_residency(blur_out);
         let (proj_bytes, quad_bytes) = self.layers.slabs.buffer_bytes();
         let slab_bytes = proj_bytes.saturating_add(quad_bytes);
         let slab_allocs = u32::from(proj_bytes > 0) + u32::from(quad_bytes > 0);
@@ -176,5 +177,6 @@ impl Renderer {
         if let Some(mb) = &self.layers.motion_blur {
             out.kind_mut(K::UniformBuffers).add(mb.uniform_bytes(), 1);
         }
+        self.layers.drop_shadow.collect_gpu_resources(out);
     }
 }

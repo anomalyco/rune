@@ -179,6 +179,7 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
         NeedsGpu::LayerBlur,
         NeedsGpu::LayerMotionBlur,
         NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
     ];
@@ -357,6 +358,7 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         NeedsGpu::LayerMask,
         NeedsGpu::LayerMotionBlur,
         NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -372,6 +374,7 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         NeedsGpu::LayerMask,
         NeedsGpu::LayerMotionBlur,
         NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,

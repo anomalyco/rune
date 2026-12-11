@@ -259,6 +259,7 @@ impl RuntimeCore {
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
             layer_scroll_fade_blurs: Vec::new(),
+            layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
         }
     }
@@ -293,6 +294,7 @@ impl RuntimeCore {
                 layer_masks: self.paint.layer_masks.clone(),
                 layer_motion_blurs: self.paint.layer_motion_blurs.clone(),
                 layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
+                layer_drop_shadows: self.paint.layer_drop_shadows.clone(),
                 backdrop_filters: self.paint.backdrop_filters.clone(),
                 ..self.empty_scaled_paint_parts(size, scale)
             }));
@@ -357,6 +359,7 @@ impl RuntimeCore {
             layer_masks: out.layer_masks,
             layer_motion_blurs: out.layer_motion_blurs,
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+            layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
         }))
     }

@@ -456,6 +456,8 @@ fn in_place_rejects_active_element_shader_layers() {
         mask: None,
         motion_blur: None,
         motion_blur_reach: [0.0; 2],
+        drop_shadow: None,
+        drop_shadow_reach: [0.0; 4],
         scroll_fade_blur: None,
         support: 0.0,
         cache: None,

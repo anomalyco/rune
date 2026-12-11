@@ -144,6 +144,7 @@ pub(super) struct IsolatedWalkOutput {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
+    pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
     pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
 }
 
@@ -188,6 +189,7 @@ impl IsolatedWalkOutput {
         shift_draws!(self.layer_masks);
         shift_draws!(self.layer_motion_blurs);
         shift_draws!(self.layer_scroll_fade_blurs);
+        shift_draws!(self.layer_drop_shadows);
     }
 }
 
@@ -224,6 +226,7 @@ impl RuntimeCore {
                 rt.paint.layer_masks.len(),
                 rt.paint.layer_motion_blurs.len(),
                 rt.paint.layer_scroll_fade_blurs.len(),
+                rt.paint.layer_drop_shadows.len(),
                 rt.paint.backdrop_filters.len(),
             );
             let mut carry = rt.carry_paint(false);
@@ -235,7 +238,8 @@ impl RuntimeCore {
                 layer_masks: carry.paint.layer_masks.split_off(bases.1),
                 layer_motion_blurs: carry.paint.layer_motion_blurs.split_off(bases.2),
                 layer_scroll_fade_blurs: carry.paint.layer_scroll_fade_blurs.split_off(bases.3),
-                backdrop_filters: carry.paint.backdrop_filters.split_off(bases.4),
+                layer_drop_shadows: carry.paint.layer_drop_shadows.split_off(bases.4),
+                backdrop_filters: carry.paint.backdrop_filters.split_off(bases.5),
             })
         })
     }
@@ -281,6 +285,7 @@ impl RuntimeCore {
             layer_masks: out.layer_masks,
             layer_motion_blurs: out.layer_motion_blurs,
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+            layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
         })
     }

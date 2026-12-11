@@ -117,6 +117,7 @@ impl Renderer {
         masks: &[mask::LayerMaskDraw],
         motion_blurs: &[motion_blur::LayerMotionBlurDraw],
         scroll_fade_blurs: &[scroll_fade_blur::LayerScrollFadeBlurDraw],
+        drop_shadows: &[drop_shadow::LayerDropShadowDraw],
         backdrop_filters: &[backdrop_blur::BackdropFilterDraw],
     ) {
         if self.layers.pending_shaders.len() != shaders.len()
@@ -137,6 +138,9 @@ impl Renderer {
         }
         if self.layers.pending_scroll_fade_blurs.as_slice() != scroll_fade_blurs {
             self.set_layer_scroll_fade_blurs(scroll_fade_blurs);
+        }
+        if self.layers.pending_drop_shadows.as_slice() != drop_shadows {
+            self.set_layer_drop_shadows(drop_shadows);
         }
         if self.layers.pending_backdrop_filters.as_slice() != backdrop_filters {
             self.set_backdrop_filters(backdrop_filters);
@@ -295,6 +299,7 @@ impl Renderer {
             || layers.planner.dispositions.len() != layers.plan.len()
             || !layers.pending_shaders.is_empty()
             || !layers.pending_motion_blurs.is_empty()
+            || !layers.pending_drop_shadows.is_empty()
             || !layers.pending_masks.is_sorted_by_key(|m| m.layer_instance)
             || !layers
                 .pending_scroll_fade_blurs
@@ -318,6 +323,7 @@ impl Renderer {
         for (i, l) in layers.plan.iter().enumerate() {
             if l.shader.is_some()
                 || l.motion_blur.is_some()
+                || l.drop_shadow.is_some()
                 || (l.mask.is_some() && l.scroll_fade_blur.is_some())
             {
                 return false;
@@ -509,7 +515,8 @@ impl Renderer {
                 }
                 let grow = (3.0 * p.blur).ceil()
                     + p.motion_blur_reach[0].max(p.motion_blur_reach[1]).ceil();
-                [eff[0] - grow, eff[1] - grow, eff[2] + grow, eff[3] + grow]
+                let [dsl, dst, dsr, dsb] = p.drop_shadow_reach.map(f32::ceil);
+                [eff[0] - grow - dsr, eff[1] - grow - dsb, eff[2] + grow + dsl, eff[3] + grow + dst]
             });
             let blur = layer_blur::sigma(i.params[2]);
             let cache =
@@ -548,9 +555,20 @@ impl Renderer {
                         .ok()
                 })
                 .flatten();
+            let drop_shadow = (i.params[3] == LAYER_DROP_SHADOW_PARAM)
+                .then(|| {
+                    self.layers
+                        .pending_drop_shadows
+                        .binary_search_by_key(&(index as u32), |d| d.layer_instance)
+                        .ok()
+                })
+                .flatten();
             let motion_blur_reach = motion_blur
                 .and_then(|idx| self.layers.pending_motion_blurs.get(idx))
                 .map_or([0.0; 2], |d| d.reach_px);
+            let drop_shadow_reach = drop_shadow
+                .and_then(|idx| self.layers.pending_drop_shadows.get(idx))
+                .map_or([0.0; 4], |d| d.reach_px);
             let turn = i.layer_transform();
             let planned = if turn.is_some_and(LayerTransform::is_singular) {
                 Planned::Hidden
@@ -618,9 +636,12 @@ impl Renderer {
                 motion_blur,
                 motion_blur_reach,
                 scroll_fade_blur,
+                drop_shadow,
+                drop_shadow_reach,
                 support: parent.map_or(0.0, |p| self.layers.plan[p].support)
                     + (3.0 * blur).ceil()
-                    + motion_blur_reach[0].max(motion_blur_reach[1]).ceil(),
+                    + motion_blur_reach[0].max(motion_blur_reach[1]).ceil()
+                    + drop_shadow_reach[0].max(drop_shadow_reach[1]).max(drop_shadow_reach[2]).max(drop_shadow_reach[3]).ceil(),
                 cache,
                 cached_hit,
                 planned,
@@ -642,6 +663,7 @@ impl Renderer {
             let grow = (3.0 * l.blur).ceil();
             let rx = l.motion_blur_reach[0].ceil();
             let ry = l.motion_blur_reach[1].ceil();
+            let [dsl, dst, dsr, dsb] = l.drop_shadow_reach.map(f32::ceil);
             // Retain off-viewport sources that can contribute through this or an ancestor's
             // filter. Clipping to the destination viewport before filtering loses those taps.
             let e = l.edges;
@@ -652,12 +674,13 @@ impl Renderer {
                     [0.0; 4]
                 } else {
                     let clamped = [
-                        (e[0] - grow).max(l.frame[0] - grow - rx),
-                        (e[1] - grow).max(l.frame[1] - grow - ry),
-                        (e[2] + grow).min(l.frame[2] + grow + rx),
-                        (e[3] + grow).min(l.frame[3] + grow + ry),
+                        (e[0] - grow).max(l.frame[0] - grow - rx - dsr),
+                        (e[1] - grow).max(l.frame[1] - grow - ry - dsb),
+                        (e[2] + grow).min(l.frame[2] + grow + rx + dsl),
+                        (e[3] + grow).min(l.frame[3] + grow + ry + dst),
                     ];
-                    if clamped[2] > clamped[0] && clamped[3] > clamped[1] && grow == 0.0 && rx == 0.0 && ry == 0.0
+                    if clamped[2] > clamped[0] && clamped[3] > clamped[1]
+                        && grow == 0.0 && rx == 0.0 && ry == 0.0 && dsl == 0.0 && dst == 0.0 && dsr == 0.0 && dsb == 0.0
                         && e[0] >= 0.0 && e[1] >= 0.0 && e[2] <= viewport.0 as f32 && e[3] <= viewport.1 as f32
                     {
                         e
@@ -676,13 +699,13 @@ impl Renderer {
                     [0.0; 4]
                 } else {
                     [
-                        (e[0] - grow).max(c[0] - grow - rx).max(-l.support),
-                        (e[1] - grow).max(c[1] - grow - ry).max(-l.support),
+                        (e[0] - grow).max(c[0] - grow - rx - dsr).max(-l.support),
+                        (e[1] - grow).max(c[1] - grow - ry - dsb).max(-l.support),
                         (e[2] + grow)
-                            .min(c[2] + grow + rx)
+                            .min(c[2] + grow + rx + dsl)
                             .min(viewport.0 as f32 + l.support),
                         (e[3] + grow)
-                            .min(c[3] + grow + ry)
+                            .min(c[3] + grow + ry + dst)
                             .min(viewport.1 as f32 + l.support),
                     ]
                 }
@@ -720,8 +743,8 @@ impl Renderer {
                     _ => l.edges,
                 }
             };
-            if edges[2] > edges[0] && edges[3] > edges[1] && (rx > 0.0 || ry > 0.0) {
-                edges = [edges[0] - rx, edges[1] - ry, edges[2] + rx, edges[3] + ry];
+            if edges[2] > edges[0] && edges[3] > edges[1] && (rx > 0.0 || ry > 0.0 || dsl > 0.0 || dst > 0.0 || dsr > 0.0 || dsb > 0.0) {
+                edges = [edges[0] - rx - dsl, edges[1] - ry - dst, edges[2] + rx + dsr, edges[3] + ry + dsb];
             }
             if let Some(parent) = l.parent.filter(|&p| self.layers.plan[p].cache.is_none()) {
                 union(&mut self.layers.plan[parent].edges, edges);

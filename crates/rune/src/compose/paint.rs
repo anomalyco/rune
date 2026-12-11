@@ -94,6 +94,7 @@ fn try_consume_staged_pose_ui(
                             element_shaders: paint.element_shaders(),
                             layer_masks: paint.layer_masks(),
                             layer_motion_blurs: paint.layer_motion_blurs(),
+                            layer_drop_shadows: paint.layer_drop_shadows(),
                             viewport: size,
                             plan,
                             base_stream_rev,

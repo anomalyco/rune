@@ -388,7 +388,7 @@ fn cosmetic_needs_gpu_keeps_software_deferred_and_only_on_cpu_while_hardware_and
 
     // 1. Confirmed software-only (SoftwareDeferred) and explicit CpuFirst::Only:
     // cosmetic modifiers paint degraded on frame 1 and mid-session with ZERO lavapipe handover.
-    for reason in [NeedsGpu::TurnedLayer, NeedsGpu::LayerBlur, NeedsGpu::ScrollFadeBlur, NeedsGpu::LayerMotionBlur, NeedsGpu::BackdropBlur] {
+    for reason in [NeedsGpu::TurnedLayer, NeedsGpu::LayerBlur, NeedsGpu::ScrollFadeBlur, NeedsGpu::LayerMotionBlur, NeedsGpu::LayerDropShadow, NeedsGpu::BackdropBlur] {
         for ready in [false, true] {
             let expected = NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu };
             assert_eq!(CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, ready, reason), expected);

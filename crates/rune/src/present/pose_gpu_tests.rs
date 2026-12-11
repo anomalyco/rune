@@ -168,6 +168,7 @@ fn arm_gpu_on_commit(
         renderer.set_element_shaders(paint.element_shaders());
         renderer.set_layer_masks(paint.layer_masks());
         renderer.set_layer_motion_blurs(paint.layer_motion_blurs());
+        renderer.set_layer_drop_shadows(paint.layer_drop_shadows());
         assert!(renderer.arm_pose_ui(
             &gpu.device,
             &gpu.queue,

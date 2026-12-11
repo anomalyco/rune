@@ -1,0 +1,509 @@
+//! Unit, Naga WGSL validation, springs/fades/mixed-list, damage hazard, CPU fallback,
+//! and headless `Offscreen` GPU tests for alpha-cast drop shadows (`El::drop_shadow`).
+
+use std::sync::atomic::Ordering;
+
+use super::drop_shadow::{
+    ALPHA_BLUR_WGSL, DropShadowBlurUniforms, DropShadowCompositeUniforms, DropShadowEntry,
+    LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS, blur_dimensions,
+    composite_source,
+};
+use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
+use crate::render::{
+    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32,
+};
+use crate::runtime::{Node, same_visual};
+use crate::{Color, Cx, El, Env, Live, Pixels, Runtime, Shadow, Tx, el};
+use rune_render::damaged::{LayerHazards, hazards::check_patched_slots};
+
+fn pixel_at(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * width + x) * 4) as usize;
+    [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+}
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+/// Builds a `size x size` straight-alpha RGBA image of an opaque black disc (`radius` centred)
+/// on a transparent background.
+fn make_disc_pixels(size: u32, radius: f32) -> (Pixels, Vec<f32>) {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let mut alpha = vec![0.0f32; (size * size) as usize];
+    let c = size as f32 * 0.5;
+    let r2 = radius * radius;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 + 0.5) - c;
+            let dy = (y as f32 + 0.5) - c;
+            if dx * dx + dy * dy <= r2 {
+                let i = (y * size + x) as usize;
+                alpha[i] = 1.0;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+    }
+    let px = Pixels::new();
+    px.set(size, size, rgba);
+    (px, alpha)
+}
+
+/// Reference CPU 2D separable Gaussian convolution of `src_alpha` (`src_w x src_h`) placed at
+/// `(ox, oy)` inside a `canvas_w x canvas_h` frame, shifted by `(dx, dy)` with std dev `sigma`.
+fn cpu_gaussian_ref(
+    src_alpha: &[f32],
+    src_w: usize,
+    src_h: usize,
+    canvas_w: usize,
+    canvas_h: usize,
+    origin: (isize, isize),
+    offset: (isize, isize),
+    sigma: f32,
+) -> Vec<f32> {
+    let rad = (3.0 * sigma).ceil() as isize;
+    let mut k = vec![0.0f32; (2 * rad + 1) as usize];
+    let mut sum = 0.0f32;
+    for i in -rad..=rad {
+        let w = (-0.5 * (i as f32 / sigma).powi(2)).exp();
+        k[(i + rad) as usize] = w;
+        sum += w;
+    }
+    for v in &mut k {
+        *v /= sum;
+    }
+    // Convolve horizontally into a padded buffer spanning `[0..canvas_w, 0..canvas_h]`.
+    let mut tmp = vec![0.0f32; canvas_w * canvas_h];
+    for y in 0..canvas_h {
+        let sy = y as isize - origin.1 - offset.1;
+        if sy < 0 || sy >= src_h as isize {
+            continue;
+        }
+        let row = sy as usize * src_w;
+        for x in 0..canvas_w {
+            let mut acc = 0.0f32;
+            for i in -rad..=rad {
+                let sx = x as isize - origin.0 - offset.0 + i;
+                if sx >= 0 && sx < src_w as isize {
+                    acc += src_alpha[row + sx as usize] * k[(i + rad) as usize];
+                }
+            }
+            tmp[y * canvas_w + x] = acc;
+        }
+    }
+    let mut out = vec![0.0f32; canvas_w * canvas_h];
+    for y in 0..canvas_h {
+        for x in 0..canvas_w {
+            let mut acc = 0.0f32;
+            for i in -rad..=rad {
+                let ty = y as isize + i;
+                if ty >= 0 && ty < canvas_h as isize {
+                    acc += tmp[ty as usize * canvas_w + x] * k[(i + rad) as usize];
+                }
+            }
+            out[y * canvas_w + x] = acc;
+        }
+    }
+    out
+}
+
+#[test]
+fn size_invariants_and_uniform_abi_preserved() {
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
+    assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
+    assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
+    assert_eq!(std::mem::size_of::<DropShadowBlurUniforms>(), 2096);
+    assert_eq!(std::mem::size_of::<DropShadowCompositeUniforms>(), 672);
+    // Exhaustive public `Shadow` struct literal still compiles unchanged.
+    let sh = Shadow { x: 1.0, y: 2.0, blur: 4.0, spread: 0.0, color: Color::BLACK, inset: false };
+    assert_eq!(sh.x, 1.0);
+}
+
+#[test]
+fn drop_shadow_wgsl_validates_in_naga() {
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    let blur_mod = naga::front::wgsl::parse_str(ALPHA_BLUR_WGSL).expect("parse ALPHA_BLUR_WGSL");
+    validator.validate(&blur_mod).expect("validate ALPHA_BLUR_WGSL");
+
+    let comp_src = composite_source();
+    let comp_mod = naga::front::wgsl::parse_str(&comp_src).expect("parse drop shadow composite WGSL");
+    validator.validate(&comp_mod).expect("validate drop shadow composite WGSL");
+}
+
+#[test]
+fn draw_record_reach_dedup_translate_and_visual_diff() {
+    let e0 = DropShadowEntry { offset_px: [-4.0, 8.0], sigma_px: 8.0, color: [0.0, 0.0, 0.0, 0.5] };
+    let e1 = DropShadowEntry { offset_px: [6.0, -2.0], sigma_px: 8.0, color: [0.2, 0.0, 0.0, 0.4] };
+    let e2 = DropShadowEntry { offset_px: [0.0, 4.0], sigma_px: 0.0, color: [0.0, 0.0, 0.0, 0.3] };
+    let mut draw = LayerDropShadowDraw::new(3, [10.0, 20.0, 100.0, 80.0], &[e0, e1, e2])
+        .expect("visible entries build draw");
+    // pad = ceil(3 * 8) = 24; left = 4 + 24 = 28, top = 2 + 24 = 26, right = 6 + 24 = 30, bottom = 8 + 24 = 32.
+    assert_eq!(draw.reach_px, [28.0, 26.0, 30.0, 32.0]);
+    let (sigmas, distinct, map) = draw.resolve_sigma_slots();
+    assert_eq!(distinct, 1, "equal non-zero sigmas share one blur slot");
+    assert!(approx(sigmas[0], 8.0, 1e-6));
+    assert_eq!(map[0], 0);
+    assert_eq!(map[1], 0);
+    assert_eq!(map[2], -1, "sigma == 0 samples sharp alpha directly");
+
+    let hash_before = draw.state_hash;
+    draw.translate(-10.0, -20.0);
+    assert_eq!(draw.box_rect, [0.0, 0.0, 100.0, 80.0]);
+    assert_ne!(draw.state_hash, hash_before);
+
+    // Zero-alpha entries emit None.
+    assert!(LayerDropShadowDraw::new(0, [0.0, 0.0, 50.0, 50.0], &[DropShadowEntry::default()]).is_none());
+
+    // `same_visual` distinguishes box_shadow vs drop_shadow with identical Shadow fields.
+    let box_el = el().box_shadow(Shadow { x: 0.0, y: 8.0, blur: 16.0, spread: 0.0, color: Color::BLACK, inset: false });
+    let drop_el = el().drop_shadow(0.0, 8.0, 16.0, Color::BLACK);
+    assert!(!same_visual(&box_el.vis, &drop_el.vis));
+
+    // Blur dimensions match `layer_blur`'s reduced-resolution formula.
+    let (pad, padded, reduced) = blur_dimensions([200, 200], 8.0);
+    assert_eq!(pad, 24.0);
+    assert_eq!(padded, [248.0, 248.0]);
+    assert_eq!(reduced, [93.0, 93.0]);
+    assert!(MAX_DROP_SHADOWS == 16);
+}
+
+#[test]
+fn mixed_box_and_drop_shadow_list_springs_fades_and_slot_swap() {
+    #[derive(Clone, Copy)]
+    struct S {
+        box_y: f32,
+        drop_y: f32,
+        show_drop: bool,
+        swap_to_box: bool,
+    }
+    let build = |s: &S, _: &mut Cx<S>| {
+        let mut card = el()
+            .key("card")
+            .absolute(40.0, 40.0)
+            .size(100.0, 80.0)
+            .fill(Color::WHITE)
+            .box_shadow(Shadow { x: 0.0, y: s.box_y, blur: 8.0, spread: 0.0, color: Color::BLACK.alpha(0.4), inset: false });
+        if s.show_drop {
+            if s.swap_to_box {
+                card = card.box_shadow(Shadow { x: 0.0, y: s.drop_y, blur: 16.0, spread: 0.0, color: Color::BLACK.alpha(0.5), inset: false });
+            } else {
+                card = card.drop_shadow(0.0, s.drop_y, 16.0, Color::BLACK.alpha(0.5));
+            }
+        }
+        el().size(240.0, 200.0).child(card)
+    };
+
+    // Parallel pure box-shadow runtime to verify drop_shadow springs identically frame-by-frame.
+    let mut rt_box_ref = Runtime::new(
+        8.0f32,
+        |y, _: &mut Cx<f32>| {
+            el().size(240.0, 200.0).child(
+                el().key("card")
+                    .absolute(40.0, 40.0)
+                    .size(100.0, 80.0)
+                    .fill(Color::WHITE)
+                    .box_shadow(Shadow { x: 0.0, y: *y, blur: 16.0, spread: 0.0, color: Color::BLACK.alpha(0.5), inset: false }),
+            )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_drop_only = Runtime::new(
+        8.0f32,
+        |y, _: &mut Cx<f32>| {
+            el().size(240.0, 200.0).child(
+                el().key("card")
+                    .absolute(40.0, 40.0)
+                    .size(100.0, 80.0)
+                    .fill(Color::WHITE)
+                    .drop_shadow(0.0, *y, 16.0, Color::BLACK.alpha(0.5)),
+            )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_box_ref.frame(0.0);
+    rt_drop_only.frame(0.0);
+    rt_box_ref.update(|y, tx| { *y = 16.0; tx.animated(); });
+    rt_drop_only.update(|y, tx| { *y = 16.0; tx.animated(); });
+    for step in 0..8 {
+        let dt = 1.0 / 60.0;
+        rt_box_ref.frame(dt);
+        rt_drop_only.frame(dt);
+        let by = rt_box_ref.presented_pose("card").unwrap().shadows()[0].y;
+        let dy = rt_drop_only.presented_pose("card").unwrap().shadows()[0].y;
+        assert!(approx(by, dy, 1e-5), "frame {step}: box y={by} != drop y={dy}");
+        assert_eq!(rt_drop_only.core().layer_drop_shadows().len(), 1);
+        assert!(approx(rt_drop_only.core().layer_drop_shadows()[0].shadows[0].offset_px[1], dy, 1e-4));
+        // Pure drop_shadow emits zero KIND_SHADOW box quads.
+        assert_eq!(rt_drop_only.instances.iter().filter(|i| i.params[1] == KIND_SHADOW).count(), 0);
+    }
+
+    // Mixed list: slot 0 box_shadow + slot 1 drop_shadow both emit & spring on their own slots.
+    let mut rt = Runtime::new(
+        S { box_y: 4.0, drop_y: 8.0, show_drop: true, swap_to_box: false },
+        build,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_SHADOW), "slot 0 box_shadow emits KIND_SHADOW");
+    assert_eq!(rt.core().layer_drop_shadows().len(), 1, "slot 1 drop_shadow emits LayerDropShadowDraw");
+    assert_eq!(rt.core().layer_drop_shadows()[0].count, 1);
+
+    // Removing drop_shadow fades it out while keeping alpha_cast = true (retreating_shadows).
+    rt.update(|s, tx| { s.show_drop = false; tx.animated(); });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().layer_drop_shadows().len(), 1, "retreating drop_shadow stays alpha-cast");
+    let ret_a = rt.core().layer_drop_shadows()[0].shadows[0].color[3];
+    assert!(ret_a > 0.0 && ret_a < 0.5, "retreating drop_shadow fades alpha={ret_a}");
+    let mut settle = 0;
+    while settle < 360 && rt.frame(1.0 / 60.0) { settle += 1; }
+    assert!(settle < 360, "retreating drop_shadow must settle");
+    assert!(rt.core().layer_drop_shadows().is_empty(), "settled removal drops layer");
+    assert!(rt.motion.retreating_shadows.is_empty());
+
+    // Re-adding drop_shadow fades it in from alpha 0.
+    rt.update(|s, tx| { s.show_drop = true; tx.animated(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().layer_drop_shadows().len(), 1);
+    let enter_a = rt.core().layer_drop_shadows()[0].shadows[0].color[3];
+    assert!(enter_a > 0.0 && enter_a < 0.5, "added drop_shadow fades in alpha={enter_a}");
+    let mut enter_settle = 0;
+    while enter_settle < 360 && rt.frame(1.0 / 60.0) { enter_settle += 1; }
+    assert!(enter_settle < 360);
+
+    // Swapping slot 1 from drop_shadow to box_shadow lands immediately (no spring morph).
+    rt.update(|s, tx| { s.swap_to_box = true; s.drop_y = 20.0; tx.animated(); });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().layer_drop_shadows().is_empty(), "swapped slot is no longer alpha-cast");
+    assert_eq!(rt.presented_pose("card").unwrap().shadows()[1].y, 20.0, "slot swap lands at once");
+}
+
+#[test]
+fn cpu_needs_gpu_classification_damage_hazards_and_captures() {
+    let mut rt = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(160.0, 120.0).child(
+                el().key("item")
+                    .absolute(30.0, 20.0)
+                    .size(60.0, 50.0)
+                    .fill(Color::BLACK)
+                    .drop_shadow(4.0, 8.0, 12.0, Color::BLACK.alpha(0.5)),
+            )
+        },
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // CPU boot classifies LayerDropShadow as degradable + cosmetic modifier.
+    assert!(NeedsGpu::LayerDropShadow.is_degradable());
+    assert!(NeedsGpu::LayerDropShadow.is_cosmetic_modifier());
+    assert_eq!(NeedsGpu::LayerDropShadow.name(), "LayerDropShadow");
+    let mut painter = CpuPainter::new(1);
+    let mut pixels = vec![0u8; 160 * 120 * 4];
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (160, 120), [1.0; 4]);
+    assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerDropShadow));
+    assert_eq!(
+        painter.paint(&scene, &mut CpuTarget::new(&mut pixels, 160, 120)).unwrap_err(),
+        NeedsGpu::LayerDropShadow,
+    );
+    painter
+        .paint(&scene.degraded(true), &mut CpuTarget::new(&mut pixels, 160, 120))
+        .expect("degraded CpuPainter paints drop-shadow element sharp");
+
+    // Damage hazard rejects patching a LAYER_DROP_SHADOW_PARAM slot.
+    let mut marker = Instance::begin_layer([30.0, 20.0, 60.0, 50.0], [0.0, 0.0, 160.0, 120.0], LayerSpec::default());
+    marker.params[3] = LAYER_DROP_SHADOW_PARAM;
+    let insts = [marker, Instance::end_layer()];
+    assert_eq!(check_patched_slots(&[0], &insts, Some(&insts), &LayerHazards::default()), Err("layer"));
+
+    // ScaledPaint at 2x doubles offset and sigma.
+    let scaled = rt.paint_at_scale(2.0).expect("scaled paint 2x");
+    assert_eq!(scaled.layer_drop_shadows.len(), 1);
+    assert!(approx(scaled.layer_drop_shadows[0].shadows[0].offset_px[0], 8.0, 1e-4));
+    assert!(approx(scaled.layer_drop_shadows[0].shadows[0].offset_px[1], 16.0, 1e-4));
+    assert!(approx(scaled.layer_drop_shadows[0].shadows[0].sigma_px, 12.0, 1e-4));
+
+    // SubtreeCapture translates box_rect to origin without disturbing live state.
+    let live_before = rt.layer_drop_shadows().to_vec();
+    let cap = rt.core_mut().prepare_subtree_capture("item").expect("subtree capture");
+    assert_eq!(cap.layer_drop_shadows.len(), 1);
+    let cd = &cap.layer_drop_shadows[0];
+    assert!(approx(cd.box_rect[0], 0.0, 1e-3) && approx(cd.box_rect[1], 0.0, 1e-3));
+    assert_eq!(cap.instances[cd.layer_instance as usize].uv, pack_u64_f32(cd.state_hash));
+    assert_eq!(rt.layer_drop_shadows(), live_before.as_slice());
+}
+
+#[test]
+fn gpu_disc_silhouette_matches_gaussian_reference_and_scale_settles() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+
+    // 1. Shape check: 200x200 opaque black disc (radius 80, centred) on transparent ground,
+    //    over a white 320x320 ground, with drop_shadow(0, 8, 16, black@50%).
+    let (disc_px, disc_alpha) = make_disc_pixels(200, 80.0);
+    let (w, h) = (320u32, 320u32);
+    let (ox, oy) = (60.0f32, 50.0f32);
+    let mut rt = Runtime::new(
+        disc_px.clone(),
+        move |px, _: &mut Cx<Pixels>| {
+            el().size(w as f32, h as f32).fill(Color::WHITE).child(
+                el().absolute(ox, oy)
+                    .size(200.0, 200.0)
+                    .pixels(px)
+                    .drop_shadow(0.0, 8.0, 16.0, Color::BLACK.alpha(0.5)),
+            )
+        },
+        (w as f32, h as f32),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, w, h);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let rgba = target.read(&gpu.device);
+
+    // At (4, 4) inside the 200x200 image corner, where box_shadow() would draw, ground is untouched (255).
+    let corner = pixel_at(&rgba, w, ox as u32 + 4, oy as u32 + 4);
+    assert_eq!(corner[0], 255, "image corner must be untouched white: {corner:?}");
+    assert_eq!(corner[1], 255);
+    assert_eq!(corner[2], 255);
+
+    // Compare every pixel > 1 pt outside the disc edge against exact CPU Gaussian (sigma=8, offset=(0,8), 50% black on white).
+    let ref_blur = cpu_gaussian_ref(&disc_alpha, 200, 200, w as usize, h as usize, (ox as isize, oy as isize), (0, 8), 8.0);
+    let cx = ox + 100.0;
+    let cy = oy + 100.0;
+    let mut max_diff = 0i32;
+    let mut shadow_pixels_seen = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let dist = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+            if dist <= 81.0 {
+                continue;
+            }
+            let expected_a = ref_blur[(y as usize) * (w as usize) + (x as usize)] * 0.5;
+            let expected_rgb = ((1.0 - expected_a) * 255.0).round() as i32;
+            let got = pixel_at(&rgba, w, x, y);
+            if expected_a > 0.1 {
+                shadow_pixels_seen += 1;
+            }
+            for ch in 0..3 {
+                let d = (got[ch] as i32 - expected_rgb).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+        }
+    }
+    assert!(shadow_pixels_seen > 500, "expected substantial visible drop shadow below disc");
+    assert!(max_diff <= 3, "drop shadow must match Gaussian reference within 3/255, max_diff={max_diff}");
+
+    // 2. Live scale 2.0 doubles offset and sigma and settles after 0.5 s within 2/255.
+    struct ZoomState {
+        px: Pixels,
+        zoom: Live<f32>,
+    }
+    let zoom = Live::new(1.0f32);
+    let mut rt_z = Runtime::new(
+        ZoomState { px: disc_px, zoom: zoom.clone() },
+        |s, _: &mut Cx<ZoomState>| {
+            el().size(480.0, 480.0).fill(Color::WHITE).child(
+                el().absolute(40.0, 20.0)
+                    .size(200.0, 200.0)
+                    .origin(0.0, 0.0)
+                    .live_scale(&s.zoom)
+                    .pixels(&s.px)
+                    .drop_shadow(0.0, 8.0, 16.0, Color::BLACK.alpha(0.5)),
+            )
+        },
+        (480.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt_z.frame(0.0);
+    zoom.set(2.0);
+    rt_z.frame(1.0 / 60.0);
+    let ds_z = &rt_z.core().layer_drop_shadows()[0].shadows[0];
+    assert!(approx(ds_z.offset_px[1], 16.0, 1e-3), "offset doubled under live_scale(2.0)");
+    assert!(approx(ds_z.sigma_px, 16.0, 1e-3), "sigma doubled under live_scale(2.0)");
+
+    let target_z = Offscreen::new(&gpu.device, 480, 480);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_z, &mut rt_z);
+    let frame_at_2x = target_z.read(&gpu.device);
+
+    // Advance 0.5 s after zoom stops: frame must match within 2/255 (no pop on settle).
+    for _ in 0..30 {
+        rt_z.frame(1.0 / 60.0);
+    }
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_z, &mut rt_z);
+    let frame_settled = target_z.read(&gpu.device);
+    let max_settle_diff = frame_at_2x
+        .iter()
+        .zip(&frame_settled)
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(max_settle_diff <= 2, "live zoom settle diff={max_settle_diff} > 2/255");
+}
+
+#[test]
+fn gpu_board_idle_zero_frames_and_pan_reuses_blur_cache() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+
+    struct BoardState {
+        px: Pixels,
+        pan: Live<[f32; 2]>,
+    }
+    let (disc_px, _) = make_disc_pixels(64, 24.0);
+    let pan = Live::new([0.0f32, 0.0]);
+    let mut rt = Runtime::new(
+        BoardState { px: disc_px, pan: pan.clone() },
+        |s, _: &mut Cx<BoardState>| {
+            let mut board = el().size(800.0, 600.0).live_offset(&s.pan);
+            for i in 0..20usize {
+                let col = (i % 5) as f32;
+                let row = (i / 5) as f32;
+                board = board.child(
+                    el().absolute(20.0 + col * 140.0, 20.0 + row * 120.0)
+                        .size(80.0, 80.0)
+                        .pixels(&s.px)
+                        .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.45)),
+                );
+            }
+            el().size(800.0, 600.0).fill(Color::WHITE).child(board)
+        },
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 800, 600);
+
+    rt.frame(0.0);
+    assert!(!rt.animating(), "still board with drop shadows must request 0 frames");
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let passes_after_f1 = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+    assert!(passes_after_f1 > 0, "initial frame encodes alpha blur passes");
+
+    // Pan via live_offset (both integer and fractional): must re-blur 0 times!
+    for &(dx, dy) in &[(12.0, 8.0), (19.5, 14.25), (31.0, 22.0)] {
+        let misses_before = renderer.core.layers.drop_shadow.cache_misses;
+        let hits_before = renderer.core.layers.drop_shadow.cache_hits;
+        let passes_before = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        pan.set([dx, dy]);
+        rt.frame(1.0 / 60.0);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let misses_after = renderer.core.layers.drop_shadow.cache_misses;
+        let hits_after = renderer.core.layers.drop_shadow.cache_hits;
+        let passes_after = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        assert_eq!(misses_after, misses_before, "pan ({dx}, {dy}) must have 0 blur cache misses");
+        assert_eq!(passes_after, passes_before, "pan ({dx}, {dy}) must encode 0 blur passes");
+        assert_eq!(hits_after - hits_before, 20, "pan ({dx}, {dy}) must reuse all 20 cached blurs");
+    }
+}

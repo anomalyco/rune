@@ -122,6 +122,21 @@ impl El {
         /// Translucent fills leave the interior clear; unfilled boxes keep the full rect for glows
         /// unless [`Self::shadow_outside`] is set.
         [el(e)] box_shadow(s: Shadow) => e.vis.cold_mut().shadows.push(s);
+        /// A drop shadow cast from this element and its subtree's rendered alpha (CSS
+        /// `filter: drop-shadow(x y blur color)`), rather than its bounding rounded rect.
+        /// `blur` is the CSS blur radius (`σ = blur / 2`). Lives in the element's shadow list
+        /// alongside [`Self::box_shadow`]: the first four shadows spring on the element's layout
+        /// and colour springs, loop through `ShadowSequence`, scale with the element, and fade in
+        /// and out when added or removed. Swapping a slot between box shadow and drop shadow lands
+        /// immediately.
+        [el(e)] drop_shadow(x: f32, y: f32, blur: f32, color: Color) => {
+            let cold = e.vis.cold_mut();
+            let slot = cold.shadows.len();
+            if slot < 16 {
+                cold.alpha_cast |= 1u16 << slot;
+                cold.shadows.push(Shadow { x, y, blur, spread: 0.0, color, inset: false });
+            }
+        };
         /// Clip outer shadows ([`Self::shadow`], [`Self::box_shadow`], [`Self::stuck_shadow`]) to
         /// outside the border box even when unfilled (`alpha == 0`), matching CSS `box-shadow` (inset
         /// shadows are unaffected; translucent and dimmed fills already leave the interior clear).

@@ -217,6 +217,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn set_layer_drop_shadows(&mut self, shadows: &[LayerDropShadowDraw]) {
+        self.core.set_layer_drop_shadows(shadows);
+    }
+
+    #[inline]
     pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
         self.core.set_backdrop_filters(filters);
     }

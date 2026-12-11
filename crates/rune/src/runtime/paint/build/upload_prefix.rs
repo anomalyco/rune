@@ -272,6 +272,9 @@ impl RuntimeCore {
         for d in &self.paint.layer_scroll_fade_blurs {
             custom_limit = custom_limit.min(d.layer_instance as usize);
         }
+        for d in &self.paint.layer_drop_shadows {
+            custom_limit = custom_limit.min(d.layer_instance as usize);
+        }
         for d in &self.paint.backdrop_filters {
             custom_limit = custom_limit.min(d.instance as usize);
         }

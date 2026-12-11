@@ -500,6 +500,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
         || begin.params[3] == super::super::LAYER_MASK_PARAM
         || begin.params[3] == super::super::LAYER_MOTION_BLUR_PARAM
         || begin.params[3] == super::super::LAYER_SCROLL_FADE_BLUR_PARAM
+        || begin.params[3] == super::super::LAYER_DROP_SHADOW_PARAM
         || begin.is_affine_layer()
         || begin.is_perspective_layer()
         || begin.border[1] != 0.0
@@ -514,6 +515,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
                 || inst.params[3] == super::super::LAYER_MASK_PARAM
                 || inst.params[3] == super::super::LAYER_MOTION_BLUR_PARAM
                 || inst.params[3] == super::super::LAYER_SCROLL_FADE_BLUR_PARAM
+                || inst.params[3] == super::super::LAYER_DROP_SHADOW_PARAM
                 || inst.is_affine_layer()
                 || inst.is_perspective_layer()
                 || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
