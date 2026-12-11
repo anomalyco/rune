@@ -5,6 +5,7 @@ use std::path::Path;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use super::PeerRewrite;
+use crate::args::error_fmt;
 use crate::config::parse_toml;
 use crate::git_rev;
 use crate::pins::DEP_TABLES;
@@ -158,7 +159,7 @@ fn rewrite_patch_table(
             .and_then(Item::as_table_like)
             .is_some_and(|spec| spec.get("path").is_some())
         {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "[patch.crates-io].{name} points at a local path; Rune requires its own fork at this rev"
             )));
         }
