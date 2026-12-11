@@ -666,7 +666,11 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         && match (&a.reveal_caret, reveal_caret) { (None, None) => true, (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source), _ => false }
         && a.gestures.as_ref().map(|g| &g.buttons) == gestures.as_ref().map(|g| &g.buttons)
         && a.app_drag.as_ref().map(|d| &d.preview) == app_drag.as_ref().map(|d| &d.preview)
-        && a.app_drop.as_ref().map(|d| &d.required_type) == app_drop.as_ref().map(|d| &d.required_type);
+        && match (&a.app_drop, app_drop) {
+            (None, None) => true,
+            (Some(da), Some(db)) => da.drops.same_shape(&db.drops),
+            _ => false,
+        };
     if !same_options {
         return Some(diff(path, "handler options", None));
     }

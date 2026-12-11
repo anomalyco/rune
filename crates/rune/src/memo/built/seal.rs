@@ -99,7 +99,8 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             .saturating_add(opt_box_bytes(&r.keymap))
             .saturating_add(opt_box_bytes(&r.drop))
             .saturating_add(opt_box_bytes(&r.app_drag))
-            .saturating_add(opt_box_bytes(&r.app_drop));
+            .saturating_add(opt_box_bytes(&r.app_drop))
+            .saturating_add(r.app_drop.as_deref().map_or(0, |d| d.extra_heap_bytes()));
         closures += usize::from(r.on_a11y_action.is_some())
             + usize::from(r.on_magic_tap.is_some())
             + usize::from(r.on_paste.is_some())
