@@ -3,7 +3,8 @@
 //!
 //! Each dialog runs on its own STA thread so the winit event loop never blocks while the modal
 //! dialog is up. Using `IFileDialog` directly lets Rune map `FileDialogOptions::add_to_recent`
-//! to `FOS_DONTADDTORECENT`.
+//! to `FOS_DONTADDTORECENT`, `confirm_label` to `SetOkButtonLabel`, and `name_field_label` to
+//! `SetFileNameLabel`.
 
 #![allow(unsafe_code)]
 
@@ -149,6 +150,17 @@ pub(super) fn format_directory(path: &Path) -> Option<String> {
         return None;
     }
     Some(raw.replace('/', "\\"))
+}
+
+/// Encodes an optional dialog label as a NUL-terminated UTF-16 buffer for Win32
+/// `IFileDialog::SetOkButtonLabel` and `IFileDialog::SetFileNameLabel`. Returns `None` when
+/// unset, empty/whitespace-only, or containing an interior NUL so Windows keeps its localized
+/// default label.
+pub(super) fn encode_wide_label(label: Option<&str>) -> Option<Vec<u16>> {
+    let text = label.filter(|s| !s.trim().is_empty() && !s.contains('\0'))?;
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    Some(wide)
 }
 
 struct Slot {
@@ -371,6 +383,12 @@ unsafe fn configure_dialog(
 
         if !options.title.is_empty() && !options.title.contains('\0') {
             dialog.SetTitle(&HSTRING::from(&options.title)).map_err(com_error)?;
+        }
+        if let Some(ok_label) = encode_wide_label(options.confirm_label.as_deref()) {
+            dialog.SetOkButtonLabel(PCWSTR(ok_label.as_ptr())).map_err(com_error)?;
+        }
+        if let Some(name_label) = encode_wide_label(options.name_field_label.as_deref()) {
+            dialog.SetFileNameLabel(PCWSTR(name_label.as_ptr())).map_err(com_error)?;
         }
 
         if let Some(dir) = options.directory.as_deref().and_then(format_directory)

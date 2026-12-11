@@ -220,6 +220,105 @@ fn save_panel_config_formats_filters_skips_mime_only_and_defaults_label() {
 }
 
 #[test]
+fn custom_labels_and_message_enable_native_panels_and_ignore_blank_or_nul() {
+    let confirm = FileDialogOptions::new().confirm_label("Öffnen");
+    assert!(uses_native_open_panel(FileDialogKind::Open, &confirm));
+    assert!(uses_native_open_panel(FileDialogKind::Folder, &confirm));
+    assert!(!uses_native_open_panel(FileDialogKind::Save, &confirm));
+    assert!(uses_native_save_panel(FileDialogKind::Save, &confirm));
+
+    let msg = FileDialogOptions::new().message("Pick a workspace folder.");
+    assert!(uses_native_open_panel(FileDialogKind::Open, &msg));
+    assert!(uses_native_open_panel(FileDialogKind::Folder, &msg));
+    assert!(uses_native_save_panel(FileDialogKind::Save, &msg));
+
+    // name_field_label applies only to NSSavePanel, not NSOpenPanel.
+    let name_only = FileDialogOptions::new().name_field_label("Save as:");
+    assert!(!uses_native_open_panel(FileDialogKind::Open, &name_only));
+    assert!(!uses_native_open_panel(FileDialogKind::Folder, &name_only));
+    assert!(uses_native_save_panel(FileDialogKind::Save, &name_only));
+
+    for ignored in ["", "   \t\n", "bad\0label"] {
+        let opts = FileDialogOptions::new()
+            .confirm_label(ignored)
+            .name_field_label(ignored)
+            .message(ignored);
+        assert!(!uses_native_open_panel(FileDialogKind::Open, &opts));
+        assert!(!uses_native_open_panel(FileDialogKind::Folder, &opts));
+        assert!(!uses_native_save_panel(FileDialogKind::Save, &opts));
+
+        let open_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &opts);
+        assert_eq!(open_cfg.prompt, None);
+        assert_eq!(open_cfg.message, None);
+        assert!(!open_cfg.can_create_directories);
+
+        let save_cfg = SavePanelConfig::from_options(&opts);
+        assert_eq!(save_cfg.prompt, None);
+        assert_eq!(save_cfg.name_field_label, None);
+        assert_eq!(save_cfg.message, None);
+    }
+
+    let full = FileDialogOptions::new()
+        .confirm_label("Export")
+        .name_field_label("Filename:")
+        .message("Choose destination");
+    let folder_cfg = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &full);
+    assert!(!folder_cfg.can_choose_files);
+    assert!(folder_cfg.can_choose_directories);
+    assert!(folder_cfg.can_create_directories);
+    assert_eq!(folder_cfg.prompt.as_deref(), Some("Export"));
+    assert_eq!(folder_cfg.message.as_deref(), Some("Choose destination"));
+
+    let save_cfg = SavePanelConfig::from_options(&full);
+    assert_eq!(save_cfg.prompt.as_deref(), Some("Export"));
+    assert_eq!(save_cfg.name_field_label.as_deref(), Some("Filename:"));
+    assert_eq!(save_cfg.message.as_deref(), Some("Choose destination"));
+    assert!(save_cfg.filters.is_empty());
+}
+
+#[test]
+fn open_panel_config_preserves_file_name_with_confirm_label_and_message() {
+    let opts = FileDialogOptions {
+        title: "Open Draft".into(),
+        directory: Some(PathBuf::from("/work/notes")),
+        file_name: Some("draft.md".into()),
+        ..Default::default()
+    }
+    .confirm_label("Choose")
+    .message("Pick a draft file to open.");
+
+    assert!(uses_native_open_panel(FileDialogKind::Open, &opts));
+
+    let single = OpenPanelConfig::from_options(FileDialogKind::Open, false, &opts);
+    assert_eq!(single.title.as_deref(), Some("Open Draft"));
+    assert_eq!(single.directory, Some(PathBuf::from("/work/notes")));
+    assert_eq!(single.file_name.as_deref(), Some("draft.md"));
+    assert_eq!(single.prompt.as_deref(), Some("Choose"));
+    assert_eq!(single.message.as_deref(), Some("Pick a draft file to open."));
+    assert!(single.can_choose_files);
+    assert!(!single.can_choose_directories);
+    assert!(!single.allows_multiple_selection);
+
+    let multi = OpenPanelConfig::from_options(FileDialogKind::Open, true, &opts);
+    assert_eq!(multi.file_name.as_deref(), Some("draft.md"));
+    assert_eq!(multi.prompt.as_deref(), Some("Choose"));
+    assert_eq!(multi.message.as_deref(), Some("Pick a draft file to open."));
+    assert!(multi.allows_multiple_selection);
+
+    let empty_name = FileDialogOptions {
+        file_name: Some(String::new()),
+        ..opts.clone()
+    };
+    let empty_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &empty_name);
+    assert_eq!(empty_cfg.file_name, None);
+
+    let folder = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &opts);
+    assert_eq!(folder.file_name, None);
+    assert_eq!(folder.prompt.as_deref(), Some("Choose"));
+    assert_eq!(folder.message.as_deref(), Some("Pick a draft file to open."));
+}
+
+#[test]
 fn save_outcome_from_response_maps_selected_index_cancel_and_oob() {
     let options = FileDialogOptions::new()
         .filter("MIME only", &["image/*"])
@@ -294,9 +393,12 @@ mod appkit {
         let multi_opts = FileDialogOptions {
             title: "Attach".into(),
             directory: Some(PathBuf::from("/")),
+            file_name: Some("notes.md".into()),
             ..Default::default()
         }
         .allow_directories(true)
+        .confirm_label("Select")
+        .message("Choose files or folders to attach.")
         .filter("Media", &["image/*", ".png", "*.md"]);
         let multi_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, true, &multi_opts);
 
@@ -307,6 +409,9 @@ mod appkit {
         assert!(panel.canChooseDirectories());
         assert!(panel.allowsMultipleSelection());
         assert_eq!(panel.title().to_string(), "Attach");
+        assert_eq!(panel.nameFieldStringValue().to_string(), "notes.md");
+        assert_eq!(panel.prompt().to_string(), "Select");
+        assert_eq!(panel.message().to_string(), "Choose files or folders to attach.");
         assert_eq!(
             panel
                 .directoryURL()
@@ -329,6 +434,15 @@ mod appkit {
         assert!(single_panel.canChooseFiles());
         assert!(single_panel.canChooseDirectories());
         assert!(!single_panel.allowsMultipleSelection());
+
+        let folder_opts = FileDialogOptions::new().confirm_label("Use Folder");
+        let folder_cfg = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &folder_opts);
+        let folder_panel = NSOpenPanel::openPanel(mtm);
+        configure_panel(&folder_panel, &folder_cfg);
+        assert!(!folder_panel.canChooseFiles());
+        assert!(folder_panel.canChooseDirectories());
+        assert!(folder_panel.canCreateDirectories());
+        assert_eq!(folder_panel.prompt().to_string(), "Use Folder");
     }
 
     #[test]
@@ -351,7 +465,10 @@ mod appkit {
         .filter("Export", &["hrt"])
         .filter("Export", &["dxf"])
         .filter("All Files", &["*"])
-        .filter_label("Export format:");
+        .filter_label("Export format:")
+        .confirm_label("Export")
+        .name_field_label("Save as:")
+        .message("Choose an export file.");
         let cfg = SavePanelConfig::from_options(&opts);
         let panel = NSSavePanel::savePanel(mtm);
         let accessory = configure_save_panel(mtm, &panel, &cfg).expect("accessory attached");
@@ -359,6 +476,9 @@ mod appkit {
         assert!(panel.accessoryView().is_some());
         assert_eq!(panel.title().to_string(), "Export Plan");
         assert_eq!(panel.nameFieldStringValue().to_string(), "plan");
+        assert_eq!(panel.prompt().to_string(), "Export");
+        assert_eq!(panel.nameFieldLabel().to_string(), "Save as:");
+        assert_eq!(panel.message().to_string(), "Choose an export file.");
         assert_eq!(accessory.label.stringValue().to_string(), "Export format:");
         // Duplicate "Export" labels must not be collapsed by NSPopUpButton.
         assert_eq!(accessory.popup.numberOfItems(), 3);
@@ -405,5 +525,16 @@ mod appkit {
         assert!(panel.allowsOtherFileTypes());
 
         drop(accessory);
+
+        // Save panel with custom labels and no filters skips the accessory view cleanly.
+        let plain_opts = FileDialogOptions::new()
+            .confirm_label("Guardar")
+            .name_field_label("Guardar como:");
+        let plain_cfg = SavePanelConfig::from_options(&plain_opts);
+        let plain_panel = NSSavePanel::savePanel(mtm);
+        assert!(configure_save_panel(mtm, &plain_panel, &plain_cfg).is_none());
+        assert!(plain_panel.accessoryView().is_none());
+        assert_eq!(plain_panel.prompt().to_string(), "Guardar");
+        assert_eq!(plain_panel.nameFieldLabel().to_string(), "Guardar como:");
     }
 }

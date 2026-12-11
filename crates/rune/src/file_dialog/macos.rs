@@ -19,15 +19,29 @@ use super::{DialogAnswer, DialogOutcome, FileDialogKind, FileDialogOptions, Save
 /// [`FileDialogOptions::filter_label`] is `None` or blank.
 pub(super) const DEFAULT_SAVE_FILTER_LABEL: &str = "Format:";
 
-/// Returns `true` when macOS should present Rune's direct `NSOpenPanel` rather than `rfd`.
-pub(super) fn uses_native_open_panel(kind: FileDialogKind, options: &FileDialogOptions) -> bool {
-    kind == FileDialogKind::Open && options.allow_directories
+/// Returns `Some(s)` when `opt` is non-blank and free of interior NUL characters.
+pub(super) fn non_blank_label(opt: Option<&str>) -> Option<&str> {
+    opt.filter(|s| !s.trim().is_empty() && !s.contains('\0'))
 }
 
-/// Returns `true` when macOS should present Rune's direct `NSSavePanel` with a format pop-up menu
-/// rather than `rfd`.
+/// Returns `true` when macOS should present Rune's direct `NSOpenPanel` rather than `rfd`.
+pub(super) fn uses_native_open_panel(kind: FileDialogKind, options: &FileDialogOptions) -> bool {
+    let custom_text = non_blank_label(options.confirm_label.as_deref()).is_some()
+        || non_blank_label(options.message.as_deref()).is_some();
+    match kind {
+        FileDialogKind::Open => options.allow_directories || custom_text,
+        FileDialogKind::Folder => custom_text,
+        FileDialogKind::Save => false,
+    }
+}
+
+/// Returns `true` when macOS should present Rune's direct `NSSavePanel` rather than `rfd`.
 pub(super) fn uses_native_save_panel(kind: FileDialogKind, options: &FileDialogOptions) -> bool {
-    kind == FileDialogKind::Save && !format_save_filters(&options.filters).is_empty()
+    kind == FileDialogKind::Save
+        && (!format_save_filters(&options.filters).is_empty()
+            || non_blank_label(options.confirm_label.as_deref()).is_some()
+            || non_blank_label(options.name_field_label.as_deref()).is_some()
+            || non_blank_label(options.message.as_deref()).is_some())
 }
 
 /// Pure AppKit `NSOpenPanel` configuration derived from [`FileDialogKind`], multiplicity, and
@@ -36,9 +50,13 @@ pub(super) fn uses_native_save_panel(kind: FileDialogKind, options: &FileDialogO
 pub(super) struct OpenPanelConfig {
     pub(super) can_choose_files: bool,
     pub(super) can_choose_directories: bool,
+    pub(super) can_create_directories: bool,
     pub(super) allows_multiple_selection: bool,
     pub(super) title: Option<String>,
     pub(super) directory: Option<PathBuf>,
+    pub(super) file_name: Option<String>,
+    pub(super) prompt: Option<String>,
+    pub(super) message: Option<String>,
     pub(super) allowed_file_types: Option<Vec<String>>,
 }
 
@@ -52,13 +70,17 @@ impl OpenPanelConfig {
             can_choose_files: kind == FileDialogKind::Open,
             can_choose_directories: kind == FileDialogKind::Folder
                 || (kind == FileDialogKind::Open && options.allow_directories),
+            can_create_directories: kind == FileDialogKind::Folder,
             allows_multiple_selection: multiple && kind == FileDialogKind::Open,
             title: (!options.title.is_empty()).then(|| options.title.clone()),
-            directory: options
-                .directory
-                .as_ref()
-                .filter(|p| !p.as_os_str().is_empty())
-                .cloned(),
+            directory: options.directory.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned(),
+            file_name: if kind == FileDialogKind::Open {
+                options.file_name.as_ref().filter(|s| !s.is_empty()).cloned()
+            } else {
+                None
+            },
+            prompt: non_blank_label(options.confirm_label.as_deref()).map(ToOwned::to_owned),
+            message: non_blank_label(options.message.as_deref()).map(ToOwned::to_owned),
             allowed_file_types: collect_allowed_file_types(kind, &options.filters),
         }
     }
@@ -82,6 +104,9 @@ pub(super) struct SavePanelConfig {
     pub(super) title: Option<String>,
     pub(super) directory: Option<PathBuf>,
     pub(super) file_name: Option<String>,
+    pub(super) prompt: Option<String>,
+    pub(super) name_field_label: Option<String>,
+    pub(super) message: Option<String>,
     pub(super) filter_label: String,
     pub(super) filters: Vec<SaveFilterEntry>,
 }
@@ -90,20 +115,13 @@ impl SavePanelConfig {
     pub(super) fn from_options(options: &FileDialogOptions) -> Self {
         Self {
             title: (!options.title.is_empty()).then(|| options.title.clone()),
-            directory: options
-                .directory
-                .as_ref()
-                .filter(|p| !p.as_os_str().is_empty())
-                .cloned(),
-            file_name: options
-                .file_name
-                .as_ref()
-                .filter(|s| !s.is_empty())
-                .cloned(),
-            filter_label: options
-                .filter_label
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
+            directory: options.directory.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned(),
+            file_name: options.file_name.as_ref().filter(|s| !s.is_empty()).cloned(),
+            prompt: non_blank_label(options.confirm_label.as_deref()).map(ToOwned::to_owned),
+            name_field_label: non_blank_label(options.name_field_label.as_deref())
+                .map(ToOwned::to_owned),
+            message: non_blank_label(options.message.as_deref()).map(ToOwned::to_owned),
+            filter_label: non_blank_label(options.filter_label.as_deref())
                 .unwrap_or(DEFAULT_SAVE_FILTER_LABEL)
                 .to_owned(),
             filters: format_save_filters(&options.filters),
@@ -231,7 +249,7 @@ pub(super) fn save_outcome_from_response(
 pub(super) mod live {
     use std::cell::RefCell;
     use std::future::Future;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
@@ -373,21 +391,48 @@ pub(super) mod live {
         }
     }
 
+    fn apply_common_panel_fields(
+        panel: &NSSavePanel,
+        title: Option<&str>,
+        directory: Option<&Path>,
+        file_name: Option<&str>,
+        prompt: Option<&str>,
+        message: Option<&str>,
+    ) {
+        if let Some(title) = title {
+            panel.setTitle(Some(&NSString::from_str(title)));
+        }
+        if let Some(dir_str) = directory.and_then(|d| d.to_str()) {
+            let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir_str), true);
+            panel.setDirectoryURL(Some(&url));
+        }
+        if let Some(file_name) = file_name {
+            panel.setNameFieldStringValue(&NSString::from_str(file_name));
+        }
+        if let Some(prompt) = prompt {
+            panel.setPrompt(Some(&NSString::from_str(prompt)));
+        }
+        if let Some(message) = message {
+            panel.setMessage(Some(&NSString::from_str(message)));
+        }
+    }
+
     /// Applies [`OpenPanelConfig`] to a freshly created AppKit [`NSOpenPanel`].
     pub(super) fn configure_panel(panel: &NSOpenPanel, config: &OpenPanelConfig) {
         panel.setCanChooseFiles(config.can_choose_files);
         panel.setCanChooseDirectories(config.can_choose_directories);
+        if config.can_create_directories {
+            panel.setCanCreateDirectories(true);
+        }
         panel.setAllowsMultipleSelection(config.allows_multiple_selection);
-
-        if let Some(title) = &config.title {
-            panel.setTitle(Some(&NSString::from_str(title)));
-        }
-        if let Some(directory) = &config.directory
-            && let Some(dir_str) = directory.to_str()
-        {
-            let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir_str), true);
-            panel.setDirectoryURL(Some(&url));
-        }
+        apply_common_panel_fields(
+            panel,
+            config.title.as_deref(),
+            config.directory.as_deref(),
+            config.file_name.as_deref(),
+            config.prompt.as_deref(),
+            config.message.as_deref(),
+        );
         if let Some(exts) = &config.allowed_file_types {
             let ns_exts: Vec<Retained<NSString>> =
                 exts.iter().map(|ext| NSString::from_str(ext)).collect();
@@ -405,17 +450,16 @@ pub(super) mod live {
         config: &SavePanelConfig,
     ) -> Option<SavePanelAccessory> {
         panel.setCanCreateDirectories(true);
-        if let Some(title) = &config.title {
-            panel.setTitle(Some(&NSString::from_str(title)));
-        }
-        if let Some(directory) = &config.directory
-            && let Some(dir_str) = directory.to_str()
-        {
-            let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir_str), true);
-            panel.setDirectoryURL(Some(&url));
-        }
-        if let Some(file_name) = &config.file_name {
-            panel.setNameFieldStringValue(&NSString::from_str(file_name));
+        apply_common_panel_fields(
+            panel,
+            config.title.as_deref(),
+            config.directory.as_deref(),
+            config.file_name.as_deref(),
+            config.prompt.as_deref(),
+            config.message.as_deref(),
+        );
+        if let Some(name_field_label) = &config.name_field_label {
+            panel.setNameFieldLabel(Some(&NSString::from_str(name_field_label)));
         }
         let first = config.filters.first()?;
 
@@ -580,11 +624,12 @@ pub(super) mod live {
     }
 
     fn start(
+        kind: FileDialogKind,
         multiple: bool,
         options: FileDialogOptions,
         parent: Option<Retained<NSWindow>>,
     ) -> MacPanelFuture {
-        let config = OpenPanelConfig::from_options(FileDialogKind::Open, multiple, &options);
+        let config = OpenPanelConfig::from_options(kind, multiple, &options);
         let slot = Arc::new(Mutex::new(DialogSlot::default()));
         if let Some(mtm) = MainThreadMarker::new() {
             present_on_main(mtm, config, parent, Arc::clone(&slot));
@@ -679,7 +724,7 @@ pub(super) mod live {
         options: FileDialogOptions,
     ) -> FileDialogResult {
         if uses_native_open_panel(kind, &options) {
-            start(false, options, None).await.map(DialogAnswer::into_single)
+            start(kind, false, options, None).await.map(DialogAnswer::into_single)
         } else if uses_native_save_panel(kind, &options) {
             start_save(options, None).await.map(DialogAnswer::into_single)
         } else {
@@ -689,7 +734,7 @@ pub(super) mod live {
 
     pub(in super::super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesResult {
         if uses_native_open_panel(FileDialogKind::Open, &options) {
-            start(true, options, None).await.map(DialogAnswer::into_many)
+            start(FileDialogKind::Open, true, options, None).await.map(DialogAnswer::into_many)
         } else {
             rfd_show_files(rfd_dialog(options)).await
         }
@@ -715,7 +760,7 @@ pub(super) mod live {
     ) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
         if uses_native_open_panel(kind, &options) {
             let parent = crate::platform::macos::ns_window(window);
-            Box::pin(start(multiple, options, parent))
+            Box::pin(start(kind, multiple, options, parent))
         } else if uses_native_save_panel(kind, &options) {
             let parent = crate::platform::macos::ns_window(window);
             Box::pin(start_save(options, parent))
