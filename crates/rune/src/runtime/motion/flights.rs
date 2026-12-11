@@ -130,17 +130,18 @@ impl tracks::MotionState {
                 .and_then(|p| built.get(&tree.nodes[p].id).copied())
                 .and_then(|k| paint.inh_scratch.get(k))
                 .copied();
-            let (from_seen, from_clip_stops) = self.flight_clips.drawn_with_stops(from).unwrap_or_else(|| {
-                let seen = if self.launches.flying(from) {
-                    flight_clip::Seen::UNCLIPPED
-                } else {
-                    flight_clip::seen_of(from_parent_built, paint, scale)
-                };
-                (seen, None)
-            });
+            let (from_seen, from_override_stops, from_clip_stops) =
+                self.flight_clips.drawn_with_stops(from).unwrap_or_else(|| {
+                    let seen = if self.launches.flying(from) {
+                        flight_clip::Seen::UNCLIPPED
+                    } else {
+                        flight_clip::seen_of(from_parent_built, paint, scale)
+                    };
+                    (seen, None, None)
+                });
             let from_stops = if flight_clip::has_stop_fade(from_seen.fade) {
-                tree.has_fade_stops
-                    .then_some(tree.fade_stops)
+                from_override_stops
+                    .or_else(|| tree.has_fade_stops.then_some(tree.fade_stops))
                     .or(from_clip_stops)
                     .or_else(|| self.flight_clips.fade_stops())
             } else {
