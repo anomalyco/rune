@@ -678,3 +678,114 @@ fn macos_pointer_state_stays_in_window_points_and_delivers_view_points_at_zoom_0
     assert!(lost.1, "lost release must be cancelled");
     assert_point_near(Some((lost.2, lost.3)), (150.0, 70.0), "macos before_position view point");
 }
+
+#[test]
+fn overlay_whole_window_modal_preserves_native_input_regions_while_normal_overlays_stay_per_widget() {
+    #[derive(Clone, Copy, Default)]
+    struct ModalOverlayState {
+        zoom: f32,
+        open: bool,
+    }
+
+    fn modal_panel_view(s: &ModalOverlayState, cx: &mut Cx<ModalOverlayState>) -> El {
+        cx.zoom(s.zoom);
+        crate::col()
+            .key("panel")
+            .w_full()
+            .h_full()
+            .hit()
+            .children(s.open.then(|| {
+                crate::el()
+                    .key("dlg")
+                    .w(100.0)
+                    .h(50.0)
+                    .fill(crate::Color::BLACK)
+                    .transition(crate::Transition::none())
+                    .on_press(|_: &mut ModalOverlayState| {})
+                    .modal(true, |s: &mut ModalOverlayState| s.open = false)
+            }))
+    }
+
+    for zoom in [1.0_f32, 1.25] {
+        let initial = ModalOverlayState { zoom, open: false };
+        let app = AppSpec::new("modal-regions", (400.0, 300.0), ModalOverlayState::default, modal_panel_view);
+        let spec = OverlaySpec::new("modal-regions", app.size, modal_panel_view)
+            .options(OverlayOptions { input: OverlayInput::Regions, ..Default::default() });
+        let (mut overlay, _) = Overlay::new(spec, initial, &app);
+        overlay.presence = Presence::Shown { occluded: false };
+        overlay.rt.set_viewport(app.size, 1.0);
+        overlay.rt.frame(0.0);
+
+        assert_rects_eq(
+            &window_hit_regions(overlay.rt.core()),
+            &[[0.0, 0.0, 400.0, 300.0]],
+            "full-window panel before modal",
+        );
+
+        overlay.rt.update(|s, tx| {
+            s.open = true;
+            tx.instant();
+        });
+        overlay.rt.frame(0.0);
+
+        let while_open = window_hit_regions(overlay.rt.core());
+        assert_rects_eq(
+            &while_open,
+            &[[0.0, 0.0, 400.0, 300.0]],
+            "full-window native input region stays intact while whole-window modal is open",
+        );
+
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let wayland: Vec<[i32; 4]> = while_open
+                .iter()
+                .filter_map(crate::platform::layer_shell::wayland_input_rect)
+                .collect();
+            assert_eq!(wayland, vec![[0, 0, 400, 300]]);
+            #[cfg(x11)]
+            {
+                let x11: Vec<(i16, i16, u16, u16)> = while_open
+                    .iter()
+                    .filter_map(|r| crate::platform::x11::overlay::x11_input_rect(r, 1.0))
+                    .map(|r| (r.x, r.y, r.width, r.height))
+                    .collect();
+                assert_eq!(x11, vec![(0, 0, 400, 300)]);
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use crate::platform::win32::layered::{LayeredHitResult, layered_hit_test};
+            assert_eq!(
+                layered_hit_test(255, false, false, OverlayInput::Regions, &while_open, (50.0, 25.0)),
+                LayeredHitResult::Client,
+                "Windows layered hit test accepts modal hits",
+            );
+            assert_eq!(
+                layered_hit_test(255, false, false, OverlayInput::Regions, &while_open, (250.0, 150.0)),
+                LayeredHitResult::Client,
+                "Windows layered hit test accepts click-outside hits",
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let pointer = crate::platform::macos::PointerState::new(OverlayInput::Regions, false);
+            assert!(pointer.set_regions(&while_open, true, crate::time::now()));
+            assert!(pointer.hit(50.0, 25.0), "macOS PointerState accepts modal hits");
+            assert!(pointer.hit(250.0, 150.0), "macOS PointerState accepts click-outside hits");
+        }
+    }
+
+    // Normal click-through overlays without modals still emit exact per-widget `.hit()` rects.
+    let per_widget = make_overlay(1.0, true, 1.0);
+    assert_rects_eq(
+        &window_hit_regions(per_widget.rt.core()),
+        &[
+            [0.0, 0.0, 100.0, 20.0],
+            [10.0, 4.0, 30.0, 14.0],
+            [220.0, 8.0, 244.0, 24.0],
+        ],
+        "normal click-through overlay computes exact per-widget rects",
+    );
+}

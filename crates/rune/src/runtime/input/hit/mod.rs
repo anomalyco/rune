@@ -253,3 +253,6 @@ mod index_tests;
 
 #[cfg(test)]
 mod presented_cursor_tests;
+
+#[cfg(test)]
+mod register_tests;
