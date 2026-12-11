@@ -158,3 +158,177 @@ fn anchor_with_clamps_overflowing_overlay_inside_small_window() {
         "clamped HoverCard must stay inside window margins, got {hc:?}"
     );
 }
+
+#[test]
+fn popover_boundary_confines_placement_and_defaults_to_unbounded() {
+    struct State {
+        boundary: Option<&'static str>,
+        clear_after: bool,
+        split: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let make_popover = || {
+            let mut pop = Popover::new("pop")
+                .placement(Placement::RightStart)
+                .gutter(8.0)
+                .width(220.0)
+                .open(true)
+                .child(el().size(180.0, 40.0));
+            if let Some(b) = s.boundary {
+                pop = pop.boundary(b);
+            }
+            if s.clear_after {
+                pop = pop.boundary("");
+            }
+            pop
+        };
+        let trigger = if s.split {
+            make_popover().build_overlay(&k, &mut layer);
+            Popover::new("pop")
+                .trigger(el().size(80.0, 30.0))
+                .open(true)
+                .build_trigger(&k)
+        } else {
+            make_popover()
+                .trigger(el().size(80.0, 30.0))
+                .build(&k, &mut layer)
+        };
+        let pane = el()
+            .key("pane")
+            .absolute(100.0, 0.0)
+            .size(400.0, 600.0)
+            .child(el().absolute(300.0, 100.0).w(80.0).child(trigger));
+        let drawer = el().key("drawer").absolute(500.0, 0.0).size(300.0, 600.0);
+        root(el().size(800.0, 600.0).child(pane).child(drawer), layer)
+    }
+
+    // Default (unset boundary): sits right of trigger (x = 488), spilling into drawer [500, 800].
+    let mut rt = Runtime::new(
+        State { boundary: None, clear_after: false, split: false },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    let unbounded = find(&rt, "pop-content").target;
+    assert!(
+        unbounded[0] >= 480.0,
+        "unbounded Popover should sit right of trigger into window space, got {unbounded:?}"
+    );
+
+    // With boundary("pane"): flips left to stay within pane [108, 492] (left of trigger x = 400).
+    rt.update(|s, _| s.boundary = Some("pane"));
+    settle(&mut rt);
+    let bounded = find(&rt, "pop-content").target;
+    assert!(
+        bounded[0] >= 108.0 - 0.5 && bounded[0] + bounded[2] <= 492.0 + 0.5,
+        "bounded Popover must stay inside pane [108, 492], got {bounded:?}"
+    );
+    assert!(
+        bounded[0] + bounded[2] <= 400.0,
+        "bounded Popover must flip left of trigger (x = 400), got {bounded:?}"
+    );
+
+    // Split build_trigger + build_overlay applies the same boundary.
+    rt.update(|s, _| s.split = true);
+    settle(&mut rt);
+    let bounded_split = find(&rt, "pop-content").target;
+    assert_eq!(bounded_split, bounded, "split Popover::build_overlay must match Popover::build");
+
+    // Passing an empty string clears a previously configured boundary.
+    rt.update(|s, _| {
+        s.split = false;
+        s.clear_after = true;
+    });
+    settle(&mut rt);
+    let cleared = find(&rt, "pop-content").target;
+    assert_eq!(cleared, unbounded, "empty boundary must restore default window placement");
+
+    // Missing boundary key falls back to full-window placement.
+    rt.update(|s, _| {
+        s.clear_after = false;
+        s.boundary = Some("no-such-pane");
+    });
+    settle(&mut rt);
+    let missing = find(&rt, "pop-content").target;
+    assert_eq!(missing, unbounded, "missing boundary key must fall back to window placement");
+}
+
+#[test]
+fn hover_card_boundary_confines_placement_and_defaults_to_unbounded() {
+    struct State {
+        boundary: Option<&'static str>,
+        clear_after: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut card = HoverCard::new("hc")
+            .trigger(el().size(80.0, 30.0))
+            .placement(Placement::RightStart)
+            .gutter(8.0)
+            .width(220.0)
+            .open(true)
+            .child(el().size(180.0, 40.0));
+        if let Some(b) = s.boundary {
+            card = card.boundary(b);
+        }
+        if s.clear_after {
+            card = card.boundary("");
+        }
+        let trigger = card.build(&k, &mut layer);
+        let pane = el()
+            .key("pane")
+            .absolute(100.0, 0.0)
+            .size(400.0, 600.0)
+            .child(el().absolute(300.0, 100.0).w(80.0).child(trigger));
+        let drawer = el().key("drawer").absolute(500.0, 0.0).size(300.0, 600.0);
+        root(el().size(800.0, 600.0).child(pane).child(drawer), layer)
+    }
+
+    // Default (unset boundary): sits right of trigger (x = 488), spilling into drawer [500, 800].
+    let mut rt = Runtime::new(
+        State { boundary: None, clear_after: false },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    let unbounded = find(&rt, "hc-card").target;
+    assert!(
+        unbounded[0] >= 480.0,
+        "unbounded HoverCard should sit right of trigger into window space, got {unbounded:?}"
+    );
+
+    // With boundary("pane"): flips left to stay within pane [108, 492] (left of trigger x = 400).
+    rt.update(|s, _| s.boundary = Some("pane"));
+    settle(&mut rt);
+    let bounded = find(&rt, "hc-card").target;
+    assert!(
+        bounded[0] >= 108.0 - 0.5 && bounded[0] + bounded[2] <= 492.0 + 0.5,
+        "bounded HoverCard must stay inside pane [108, 492], got {bounded:?}"
+    );
+    assert!(
+        bounded[0] + bounded[2] <= 400.0,
+        "bounded HoverCard must flip left of trigger (x = 400), got {bounded:?}"
+    );
+
+    // Passing an empty string clears a previously configured boundary.
+    rt.update(|s, _| s.clear_after = true);
+    settle(&mut rt);
+    let cleared = find(&rt, "hc-card").target;
+    assert_eq!(cleared, unbounded, "empty boundary must restore default window placement");
+
+    // Missing boundary key falls back to full-window placement.
+    rt.update(|s, _| {
+        s.clear_after = false;
+        s.boundary = Some("no-such-pane");
+    });
+    settle(&mut rt);
+    let missing = find(&rt, "hc-card").target;
+    assert_eq!(missing, unbounded, "missing boundary key must fall back to window placement");
+}

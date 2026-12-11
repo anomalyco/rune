@@ -52,9 +52,17 @@ pub(crate) use builder_setters;
 /// Generates shared floating anchor, placement, and surface setters across overlay builders.
 macro_rules! floating_builder_setters {
     (placement: $($field:ident).+) => {
-        /// Preferred placement relative to the trigger (preserves the configured gap).
+        /// Preferred placement relative to the trigger (preserves the configured gap and boundary).
         pub fn placement(mut self, placement: $crate::Placement) -> Self {
-            self.$($field).+ = $crate::FloatingPlacement::new(placement).gap(self.$($field).+.gap_points());
+            self.$($field).+ = self.$($field).+.set_placement(placement);
+            self
+        }
+        /// Confines the floating surface to the element keyed `key` (intersected with the window)
+        /// via [`FloatingPlacement::boundary`](crate::FloatingPlacement::boundary) and
+        /// [`El::anchored_in`](rune::El::anchored_in). Passing an empty string clears any
+        /// previously configured boundary and returns to clamping against the full window.
+        pub fn boundary(mut self, key: impl Into<String>) -> Self {
+            self.$($field).+ = self.$($field).+.boundary(key);
             self
         }
         /// Full [`FloatingPlacement`](crate::FloatingPlacement) configuration.

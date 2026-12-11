@@ -17,6 +17,7 @@ pub struct HoverCard {
     open: bool,
     placement: Placement,
     gutter: f32,
+    boundary: Option<String>,
     min_width: f32,
     max_width: f32,
     width: Option<f32>,
@@ -40,6 +41,7 @@ impl HoverCard {
             open: false,
             placement: Placement::Bottom,
             gutter: 4.0,
+            boundary: None,
             min_width: 200.0,
             max_width: 320.0,
             width: None,
@@ -75,6 +77,27 @@ impl HoverCard {
     /// ```
     pub fn gutter(mut self, g: f32) -> Self {
         self.gutter = g;
+        self
+    }
+    /// Keeps the open hover card inside the element keyed `key` (intersected with the window) when
+    /// it flips, aligns, clamps, and fits ([`El::anchored_in`](rune::El::anchored_in)) — for
+    /// example a pane, split region, or safe area left free by system bars and an on-screen
+    /// keyboard.
+    ///
+    /// Passing an empty string clears any previously configured boundary and returns to clamping
+    /// against the full window (matching [`Menu::boundary`](crate::Menu::boundary) and
+    /// [`PopupList::boundary`](crate::PopupList::boundary)). Falls back to the window when no
+    /// element with `key` is mounted.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::HoverCard;
+    ///
+    /// let _card = HoverCard::new("preview").boundary("safe-area");
+    /// ```
+    pub fn boundary(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.boundary = (!key.is_empty()).then_some(key);
         self
     }
     /// Minimum width of the card surface in points (default 200). Overridden by [`Self::width`].
@@ -186,9 +209,13 @@ impl HoverCard {
     }
     /// Open on hover: the trigger reports entering (the app closes it on leaving or elsewhere).
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
+        let mut floating = crate::headless::FloatingPlacement::new(self.placement).gap(self.gutter);
+        if let Some(boundary) = self.boundary {
+            floating = floating.boundary(boundary);
+        }
         let mut card = crate::headless::HoverCard::new(self.key.as_str())
             .open(self.open)
-            .floating(crate::headless::FloatingPlacement::new(self.placement).gap(self.gutter));
+            .floating(floating);
         if let Some(t) = self.trigger {
             card = card.trigger(t);
         }
