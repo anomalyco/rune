@@ -483,7 +483,13 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
     if lang == Lang::AUTO {
         return Engine::Auto(AutoDoc::new(src));
     }
-    let mut wasm = Box::new(Wasm::new());
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let Some(wasm) = Wasm::try_new() else {
+        return Engine::Auto(AutoDoc::new(src));
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let wasm = Wasm::new();
+    let mut wasm = Box::new(wasm);
     let initialized = catch_unwind(AssertUnwindSafe(|| {
         let len = src.len() as i32;
         let ptr = wasm.live_stage(len) as u32 as usize;
