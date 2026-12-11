@@ -140,6 +140,28 @@ impl capture::PointerState {
         matches!(self.help.state, Tip::Waiting { since, open, .. } if clock + 1e-6 >= since + open)
     }
 
+    /// Whether a closed tooltip is currently fading out.
+    #[inline]
+    pub(in crate::runtime) fn help_leaving(&self) -> bool {
+        self.help.leaving.is_some()
+    }
+
+    /// Hashes paint-visible tooltip state into an `IdlePaintStamp` hasher.
+    #[inline]
+    pub(in crate::runtime) fn hash_help_paint_state(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        std::mem::discriminant(&self.help.state).hash(h);
+        self.help.drawn.is_some().hash(h);
+        self.help.leaving.is_some().hash(h);
+        if let Some(target) = self.help.state.target() {
+            h.write_u8(1);
+            target.path.hash(h);
+            target.link.hash(h);
+        } else {
+            h.write_u8(0);
+        }
+    }
+
     /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
     #[inline]
     pub(super) fn tooltip_waiting(&self, clock: f64, fade: [f64; 2]) -> bool {

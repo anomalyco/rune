@@ -146,8 +146,15 @@ impl PaintKeep {
         shrink_tight_clear(&mut self.own_at, node_floor);
         shrink_tight_clear(&mut self.open, 64);
         shrink_tight_clear(&mut self.open_starts, 64);
+        shrink_tight_clear(&mut self.clip_remap, clips_floor);
+        shrink_tight_clear(&mut self.cold_remap, cold_floor);
+        shrink_tight_clear(&mut self.sticky_remap, sticky_frames_floor);
         self.fits_stamp = None;
         self.base_cache = None;
+        self.cur_nodes_gen = None;
+        self.prev_nodes_gen = None;
+        self.old_identity_len = None;
+        self.end_nodes_gen = None;
         self.by_id.clear();
         shrink_tight_map(&mut self.by_id, if idle_rest { 0 } else { 64 });
         self.retained.rest(idle_rest);
@@ -176,6 +183,7 @@ impl PaintKeep {
             + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
             + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + self.sticky_frame.retained_bytes()
+            + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.sticky_remap)
             + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images)
             + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
             + vb(&self.moved) + self.prev_focus.as_ref().map_or(0, String::capacity)

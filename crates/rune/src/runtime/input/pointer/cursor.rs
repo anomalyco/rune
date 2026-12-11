@@ -111,7 +111,11 @@ impl RuntimeCore {
         self.pointer.pos = Some((x, y));
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.autoscroll_moved(x, y);
-        if self.in_viewport(x, y) { self.pointer.set_left(false); }
+        let in_vp = self.in_viewport(x, y);
+        if in_vp { self.pointer.set_left(false); }
+        if emit_move && !self.pointer.is_touch_input() && !was_left && in_vp {
+            self.pointer.moved_for_frame = true;
+        }
         let known_top = if emit_move {
             let top = self.top_hit(x, y);
             if let Some(t) = top {
@@ -383,6 +387,7 @@ impl RuntimeCore {
 
     pub fn pointer_leave(&mut self) {
         if self.pointer_position_locked() { return; }
+        self.pointer.moved_for_frame = false;
         self.pointer.cursor_override = None;
         self.pointer.hook_pointer = None;
         self.pointer.long_press.disarm_mouse();

@@ -42,6 +42,7 @@ fn with_fade_tag(template: f32, extent: f32) -> f32 {
 // never switch curve shape mid-fade.
 // Widths compare by size: a negative one is a linear ramp (`El::clip_fade_linear`), and one
 // above `STOP_FADE_BIAS` uses explicit stops (`ScrollFade::stops`).
+#[inline]
 pub(in crate::runtime) fn inherit_fade(
     width: &mut [f32; 4],
     origin: &mut [f32; 4],
@@ -49,6 +50,9 @@ pub(in crate::runtime) fn inherit_fade(
     rect: [f32; 4],
     own: [f32; 4],
 ) {
+    if own == [0.0; 4] {
+        return;
+    }
     for edge in 0..4 {
         let o = fade_extent(own[edge]);
         if o <= 0.0 || !o.is_finite() {
@@ -112,6 +116,9 @@ pub(in crate::runtime) fn mixed_fade_overlap_mask(
     rect: [f32; 4],
     own: [f32; 4],
 ) -> u8 {
+    if width == [0.0; 4] || own == [0.0; 4] {
+        return 0;
+    }
     let mut mask = 0u8;
     for edge in 0..4 {
         let o = fade_extent(own[edge]);

@@ -536,6 +536,9 @@ impl RuntimeCore {
             self.note_hand_scroll_step(id, now);
         }
         self.note_wheel_direct_snap(id, true, before, delta, phased);
+        if notch {
+            self.paint.pixel_snap.snap_rigid_x(id);
+        }
         self.wheel_input_begins();
         let new_offset = self
             .scroll

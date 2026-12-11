@@ -615,10 +615,9 @@ impl RuntimeCore {
             let radii = p.radius.0.map(|v| v * sc * s);
 
             let mut growth_bottom = pcold.growth_bottom;
-            let mut mixed_mask_fade = self.apply_node_mask_and_row_fade(
-                i, &p, r, sc * s, row_mask, growth_card_clamped, pcold.growth_bottom,
-                &mut growth_bottom, (&mut clip, &mut fade, &mut fade_origin),
-            );
+            let mut mixed_mask_fade = if !p.mask.is_none() || row_mask >= 0.0 || growth_card_clamped {
+                self.apply_node_mask_and_row_fade(i, &p, r, sc * s, row_mask, growth_card_clamped, pcold.growth_bottom, &mut growth_bottom, (&mut clip, &mut fade, &mut fade_origin))
+            } else { None };
             let m = filter_margin + 2.0;
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s);
             let eff_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
@@ -686,7 +685,7 @@ impl RuntimeCore {
                 fade_origin: &mut fade_origin,
                 rounded: &mut rounded,
                 isolate: &mut isolate,
-                mixed_mask_fade,
+                mixed_mask_fade: mixed_mask_fade.as_ref(),
                 layers: &mut layers,
                 active_cache: &mut active_cache,
             });

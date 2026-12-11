@@ -488,6 +488,43 @@ pub(in crate::runtime) fn resolve_inh_clips(
     }
 }
 
+/// Interns `(clip, paint_clip)` into `clips` without touching `InhCold`, returning `None`
+/// only when the frame has already reached the `65,534`-entry inline limit and must spill.
+#[inline]
+pub(in crate::runtime) fn store_inh_clips_inline(
+    clips: &mut Vec<([f32; 4], [f32; 4])>,
+    parent_clip_id: u16,
+    clip: [f32; 4],
+    paint_clip: [f32; 4],
+) -> Option<u16> {
+    let pair = (clip, paint_clip);
+    if clip_pair_bits_eq(pair, (NO_CLIP, NO_CLIP)) {
+        return Some(CLIP_DEFAULT);
+    }
+    if parent_clip_id != CLIP_DEFAULT
+        && parent_clip_id != CLIP_OVERFLOW
+        && clips
+            .get((parent_clip_id - 1) as usize)
+            .is_some_and(|&prev| clip_pair_bits_eq(prev, pair))
+    {
+        return Some(parent_clip_id);
+    }
+    let max_inline = CLIP_OVERFLOW as usize - 1;
+    let scan_from = clips.len().saturating_sub(32);
+    for (off, &entry) in clips[scan_from..].iter().enumerate() {
+        let idx = scan_from + off;
+        if idx < max_inline && clip_pair_bits_eq(entry, pair) {
+            return Some((idx + 1) as u16);
+        }
+    }
+    if clips.len() < max_inline {
+        clips.push(pair);
+        Some(clips.len() as u16)
+    } else {
+        None
+    }
+}
+
 /// Interns `(clip, paint_clip)` into `clips`, returning `CLIP_DEFAULT` for `(NO_CLIP, NO_CLIP)`,
 /// reusing `parent_clip_id` or recent entries, and spilling cleanly into `cold.clip_spill` if
 /// more than `65,534` distinct clip pairs occur in one frame.
@@ -500,32 +537,12 @@ pub(in crate::runtime) fn store_inh_clips_into(
     cold: &mut InhCold,
 ) -> u16 {
     cold.clip_spill = None;
-    let pair = (clip, paint_clip);
-    if clip_pair_bits_eq(pair, (NO_CLIP, NO_CLIP)) {
-        return CLIP_DEFAULT;
-    }
-    if parent_clip_id != CLIP_DEFAULT
-        && parent_clip_id != CLIP_OVERFLOW
-        && clips
-            .get((parent_clip_id - 1) as usize)
-            .is_some_and(|&prev| clip_pair_bits_eq(prev, pair))
-    {
-        return parent_clip_id;
-    }
-    let max_inline = CLIP_OVERFLOW as usize - 1;
-    let scan_from = clips.len().saturating_sub(32);
-    for (off, &entry) in clips[scan_from..].iter().enumerate() {
-        let idx = scan_from + off;
-        if idx < max_inline && clip_pair_bits_eq(entry, pair) {
-            return (idx + 1) as u16;
+    match store_inh_clips_inline(clips, parent_clip_id, clip, paint_clip) {
+        Some(cid) => cid,
+        None => {
+            cold.clip_spill = Some((clip, paint_clip));
+            CLIP_OVERFLOW
         }
-    }
-    if clips.len() < max_inline {
-        clips.push(pair);
-        clips.len() as u16
-    } else {
-        cold.clip_spill = Some(pair);
-        CLIP_OVERFLOW
     }
 }
 
@@ -544,7 +561,7 @@ pub(in crate::runtime) fn inh_keys(
     h.write_u32(p.turn);
     h.write_u8(p.scale_motion as u8);
     h.write_u8(p.flags);
-    if is_default_cold || c.is_default_sans_clip_spill() {
+    if is_default_cold || (c.clip_spill.is_some() && c.is_default_sans_clip_spill()) {
         h.write_u8(0);
     } else {
         h.write_u8(1);
@@ -698,6 +715,12 @@ impl state::PaintState {
         clip: [f32; 4],
         paint_clip: [f32; 4],
     ) {
+        if (inh.cold == 0 || self.inh_cold_of(inh).clip_spill.is_none())
+            && let Some(cid) = store_inh_clips_inline(&mut self.inh_clips, parent_clip_id, clip, paint_clip)
+        {
+            inh.clip_id = cid;
+            return;
+        }
         let mut cold = *self.inh_cold_of(inh);
         let had_spill = cold.clip_spill.is_some();
         let cid = self.store_inh_clips(parent_clip_id, clip, paint_clip, &mut cold);

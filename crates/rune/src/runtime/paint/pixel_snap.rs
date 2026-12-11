@@ -786,3 +786,7 @@ mod thin_sticky_tests;
 #[cfg(test)]
 #[path = "rigid_glide_tests.rs"]
 mod rigid_glide_tests;
+
+#[cfg(test)]
+#[path = "pixel_snap/rigid_wheel_tests.rs"]
+mod rigid_wheel_tests;

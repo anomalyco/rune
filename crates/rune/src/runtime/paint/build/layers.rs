@@ -95,7 +95,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) fade_origin: &'a mut [f32; 4],
     pub(super) rounded: &'a mut Option<([f32; 4], [f32; 4])>,
     pub(super) isolate: &'a mut bool,
-    pub(super) mixed_mask_fade: Option<MixedMaskFade>,
+    pub(super) mixed_mask_fade: Option<&'a MixedMaskFade>,
     pub(super) layers: &'a mut Vec<(usize, usize, usize)>,
     pub(super) active_cache: &'a mut Option<ActiveCache>,
 }
@@ -342,12 +342,14 @@ impl RuntimeCore {
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                 (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pinh.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
         let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
-        let frame_stops = if is_flight { self.fade_stops() } else { [0.0; 2] };
-        scroll_fade_blur::isolate_mixed_and_flight_fade(
-            i, n.id, is_flight, skip_paint, paint_visible_alpha, self.paint.is_snapshot(),
-            self.motion.flight_clips(), frame_stops, [r[0], r[1], w, h], mixed_mask_fade,
-            (clip, fade, fade_origin), &mut self.instances, layers, self.surfaces.len(),
-        );
+        if mixed_mask_fade.is_some() || is_flight {
+            let frame_stops = if is_flight { self.fade_stops() } else { [0.0; 2] };
+            scroll_fade_blur::isolate_mixed_and_flight_fade(
+                i, n.id, is_flight, skip_paint, paint_visible_alpha, self.paint.is_snapshot(),
+                self.motion.flight_clips(), frame_stops, [r[0], r[1], w, h], mixed_mask_fade,
+                (clip, fade, fade_origin), &mut self.instances, layers, self.surfaces.len(),
+            );
+        }
         // Drop a redundant ancestor rounded mask when a nested rounded clip is geometrically
         // contained inside it (or disjoint from it) before checking rectangular cuts or opening
         // an isolating layer.
@@ -502,6 +504,7 @@ impl RuntimeCore {
                 paints >= 2 || (paints == 1 && parent)
             };
         let text_fade_isolate = visible && effective_opacity > 0.001
+            && n.text().is_some_and(|t| t.truncate_fade)
             && fade.iter().any(|&f| f < 0.0 || f > crate::render::STOP_FADE_BIAS)
             && self.text_truncate_fade_mixed(i, (r, r_exact), sc, *clip, *fade, *fade_origin);
         *isolate |= soft_fade_isolate || text_fade_isolate;

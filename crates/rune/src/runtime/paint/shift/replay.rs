@@ -166,25 +166,30 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 }
                 (intersect(lc, pc), pc)
             };
-            let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[h.cold as usize - 1] };
-            let had_spill = cur_cold.clip_spill.is_some();
-            let cid = inh::store_inh_clips_into(&mut rt.paint.inh_clips, parent_cid, cur_c, cur_pc, &mut cur_cold);
-            h.clip_id = cid;
-            if had_spill || cid == inh::CLIP_OVERFLOW {
-                h.cold = intern_inh_cold(&rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, idx, cur_cold);
+            let has_spill = h.cold != 0 && rt.paint.inh_cold[h.cold as usize - 1].clip_spill.is_some();
+            if !has_spill && let Some(cid) = inh::store_inh_clips_inline(&mut rt.paint.inh_clips, parent_cid, cur_c, cur_pc) {
+                h.clip_id = cid;
+            } else {
+                let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[h.cold as usize - 1] };
+                let cid = inh::store_inh_clips_into(&mut rt.paint.inh_clips, parent_cid, cur_c, cur_pc, &mut cur_cold);
+                h.clip_id = cid;
+                if has_spill || cid == inh::CLIP_OVERFLOW {
+                    h.cold = intern_inh_cold(&rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, idx, cur_cold);
+                }
             }
         } else if old_h.clip_id != inh::CLIP_DEFAULT && old_h.clip_id != inh::CLIP_OVERFLOW {
             if old_h.clip_id == last_clip.0 {
                 h.clip_id = last_clip.1;
             } else {
                 let (c, pc) = k.inh_clips[(old_h.clip_id - 1) as usize];
-                let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[h.cold as usize - 1] };
-                let cid = inh::store_inh_clips_into(&mut rt.paint.inh_clips, parent_cid, c, pc, &mut cur_cold);
-                h.clip_id = cid;
-                if cid == inh::CLIP_OVERFLOW {
-                    h.cold = intern_inh_cold(&rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, idx, cur_cold);
-                } else {
+                if let Some(cid) = inh::store_inh_clips_inline(&mut rt.paint.inh_clips, parent_cid, c, pc) {
+                    h.clip_id = cid;
                     last_clip = (old_h.clip_id, cid);
+                } else {
+                    let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[h.cold as usize - 1] };
+                    let cid = inh::store_inh_clips_into(&mut rt.paint.inh_clips, parent_cid, c, pc, &mut cur_cold);
+                    h.clip_id = cid;
+                    h.cold = intern_inh_cold(&rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, idx, cur_cold);
                 }
             }
         }

@@ -42,10 +42,11 @@ pub(super) struct RigidTrack {
     corr: [f32; 2],
     phase: [RigidPhase; 2],
     pub(super) seen: u32,
-    /// Set by `snap_rigid` so instant jumps land at `Rest` when `!moving_hint[a]`, while
-    /// immediate motion from rest (`delta < RIGID_RELEASE_PX`) still continues from
-    /// `round(prev_raw) - raw` without a frame-1 jump across a half-pixel boundary.
-    snapped: bool,
+    /// Set per axis by `snap_rigid` / `snap_rigid_x` / `snap_rigid_y` so instant jumps land at
+    /// `Rest` when `!moving_hint[a]`, while immediate motion from rest (`delta < RIGID_RELEASE_PX`)
+    /// still continues from `round(prev_raw) - raw` without a frame-1 jump across a half-pixel
+    /// boundary.
+    snapped: [bool; 2],
 }
 
 /// Effective rigid translation (device px) on each axis: `rigid + rigid_corr` while a rigid
@@ -94,14 +95,14 @@ impl Glides {
                     tr.corr = rest_corr;
                     tr.phase = [RigidPhase::Rest; 2];
                     tr.seen = frame;
-                    tr.snapped = false;
+                    tr.snapped = [false; 2];
                 })
                 .or_insert(RigidTrack {
                     last_raw: raw,
                     corr: rest_corr,
                     phase: [RigidPhase::Rest; 2],
                     seen: frame,
-                    snapped: false,
+                    snapped: [false; 2],
                 });
             return ([0.0; 2], [false; 2]);
         }
@@ -121,7 +122,7 @@ impl Glides {
                     gliding[a] = true;
                 }
             }
-            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: false });
+            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: [false; 2] });
             return (out_corr, gliding);
         };
         tr.seen = frame;
@@ -133,7 +134,7 @@ impl Glides {
             let delta = (raw[a] - prev_raw).abs();
             tr.last_raw[a] = raw[a];
             let rc = rest_corr[a];
-            if was_snapped {
+            if was_snapped[a] {
                 if moving_hint[a] {
                     // Seed `from_corr = round(prev_rigid) - rigid_now` so motion crossing a
                     // half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) continues from
@@ -244,16 +245,40 @@ impl Glides {
         }
     }
 
-    /// Immediately lands `id`'s rigid glide at rest with zero follow-up frames (used by explicit
-    /// `stop_scroll`, `scroll_to_instant` jumps, and reduced-motion/opt-out cancellations), while
-    /// retaining `last_raw` so subsequent motion from rest stays continuous across half-pixel edges.
+    /// Immediately lands axis `axis` (`0` = X, `1` = Y) of `id`'s rigid glide at rest with zero
+    /// follow-up frames, leaving the orthogonal axis untouched while retaining `last_raw[axis]` so
+    /// subsequent motion from rest stays continuous across half-pixel edges.
+    #[inline]
+    fn snap_rigid_axis(&mut self, id: NodeId, axis: usize) {
+        if let Some(tr) = self.rigid_tracks.get_mut(&id) {
+            tr.phase[axis] = RigidPhase::Rest;
+            tr.corr[axis] = round(tr.last_raw[axis]) - tr.last_raw[axis];
+            tr.snapped[axis] = true;
+        }
+    }
+
+    /// Immediately lands the horizontal (X) axis of `id`'s rigid glide at rest without
+    /// interrupting an independent vertical glide on a `scroll_xy` viewport.
+    #[inline]
+    pub(in crate::runtime) fn snap_rigid_x(&mut self, id: NodeId) {
+        self.snap_rigid_axis(id, 0);
+    }
+
+    /// Immediately lands the vertical (Y) axis of `id`'s rigid glide at rest without
+    /// interrupting an independent horizontal glide on a `scroll_xy` viewport.
+    #[inline]
+    pub(in crate::runtime) fn snap_rigid_y(&mut self, id: NodeId) {
+        self.snap_rigid_axis(id, 1);
+    }
+
+    /// Immediately lands `id`'s rigid glide at rest on both axes with zero follow-up frames (used
+    /// by explicit `stop_scroll`, `scroll_to_instant` jumps, and reduced-motion/opt-out
+    /// cancellations), while retaining `last_raw` so subsequent motion from rest stays continuous
+    /// across half-pixel edges.
     #[inline]
     pub(in crate::runtime) fn snap_rigid(&mut self, id: NodeId) {
-        if let Some(tr) = self.rigid_tracks.get_mut(&id) {
-            tr.phase = [RigidPhase::Rest; 2];
-            tr.corr = [round(tr.last_raw[0]) - tr.last_raw[0], round(tr.last_raw[1]) - tr.last_raw[1]];
-            tr.snapped = true;
-        }
+        self.snap_rigid_x(id);
+        self.snap_rigid_y(id);
     }
 
     /// Keeps `id`'s recorded raw rigid position synced across `loop_step` fast-path scroll ticks
@@ -297,7 +322,7 @@ impl Glides {
             corr: [0.0; 2],
             phase: [RigidPhase::Moving { from_corr: 0.0, travel: RIGID_RELEASE_PX }; 2],
             seen: self.frame,
-            snapped: false,
+            snapped: [false; 2],
         });
     }
 }

@@ -466,7 +466,11 @@ impl RuntimeCore {
                     }
                     *self.pointer.touch_scroll_mut() = None;
                     if self.reduced_motion || self.settled || !self.scroll.trackpad_momentum() {
-                        self.paint.pixel_snap.snap_rigid(id);
+                        if horizontal {
+                            self.paint.pixel_snap.snap_rigid_x(id);
+                        } else {
+                            self.paint.pixel_snap.snap_rigid_y(id);
+                        }
                     } else {
                         self.paint.pixel_snap.settle_rigid(id);
                     }
