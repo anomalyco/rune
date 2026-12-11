@@ -730,15 +730,16 @@ fn gpu_reused_atlas_slot_is_transparent_until_uploaded() {
     ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &tgt, &mut rt);
     assert_rgba_near(pixel_at(&tgt.read(&gpu.device), 32, 20, 16), [0, 255, 0, 255], 2, "initial green");
 
-    // Frame 2: drop `green` and rest the atlas while `keep` keeps page 0 alive on GPU.
+    // Frame 2: drop `green` (settling immediately so it does not linger in an exit fade) and
+    // rest the atlas while `keep` keeps page 0 alive on GPU.
     rt.state.slot = None;
-    rt.invalidate();
+    rt.settle_all();
     rt.frame(1.0 / 60.0);
     rt.core_mut().images.rest();
 
-    // Frame 3: place `blue` reusing `green`'s freed atlas slot on page 0.
+    // Frame 3: place `blue` (settling enter fade) reusing `green`'s freed atlas slot on page 0.
     rt.state.slot = Some(blue);
-    rt.invalidate();
+    rt.settle_all();
     rt.frame(1.0 / 60.0);
     let d_blue = rt.core().element_shaders()[0].textures[0];
     assert_eq!(d_blue.page, d_green.page, "blue reuses page 0");
