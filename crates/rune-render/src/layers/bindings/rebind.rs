@@ -220,6 +220,15 @@ impl Renderer {
             debug_assert!(t.images.len() <= self.images.len());
             debug_assert!(t.glyphs.len() <= self.atlas_pages.len());
         }
+        if let Some(cache) = layers.element_shaders.as_ref() {
+            let staging = self.uploads.staging.as_ref();
+            let pending_shaders = &layers.pending_shaders;
+            for t in layers.targets.iter_mut().flatten() {
+                if let Some(sh) = &mut t.shader {
+                    sh.sync_image_bindings(device, cache, staging, pending_shaders, &self.images, pb);
+                }
+            }
+        }
         #[cfg(any(test, feature = "test-hooks"))]
         { layers.page_binds += page_binds; }
     }

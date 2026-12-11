@@ -143,6 +143,7 @@ mod element_shader_suite {
     use rune_render::element_shader::*;
     mod prewarm_pending_tests;
     mod tests;
+    mod textures_tests;
     #[cfg(not(target_arch = "wasm32"))]
     mod worker_tests;
 }

@@ -216,7 +216,7 @@ pub use rune_render::{
 };
 #[allow(unused_imports)]
 pub(crate) use rune_render::{
-    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, ElementShaderDraw, Globals, INSTANCE_WORDS, KeptDraw, LAYER_MASK_PARAM,
+    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, ElementShaderDraw, ElementShaderTexture, Globals, INSTANCE_WORDS, KeptDraw, LAYER_MASK_PARAM, MAX_SHADER_TEXTURES,
     LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerMaskDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,

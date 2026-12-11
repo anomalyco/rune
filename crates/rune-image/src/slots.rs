@@ -15,6 +15,8 @@ pub(crate) struct Slot {
     pub(crate) w: u32,
     pub(crate) h: u32,
     pub(crate) generation: u64,
+    /// Monotonic revision assigned on every slot pixel write so upload gating is lossless.
+    pub(crate) upload_rev: u64,
     /// The animation frame copied in.
     pub(crate) frame: usize,
     /// Weak reference to the `Pixels` backing storage; once dropped and not drawn this frame,

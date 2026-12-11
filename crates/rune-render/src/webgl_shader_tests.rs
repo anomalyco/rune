@@ -151,6 +151,16 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
             vec![("MODE", mode), ("ADDITIVE", additive)],
         ));
     }
+    let elem_single = format!(
+        "{}\n@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {{ return rune_sample(in.uv); }}",
+        ELEMENT_SHADER_PRELUDE_WGSL,
+    );
+    let elem_multi = format!(
+        "{}\n@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {{\n    let a = rune_sample(in.uv);\n    let b = rune_tex0(in.uv);\n    let c = rune_from_srgb(rune_tex1_srgb(in.uv));\n    let d = rune_tex2(in.uv) + rune_tex3(in.uv);\n    let s = rune_tex0_size() + rune_tex_size(2u);\n    let t = clamp(s.x * 0.0 + rune_param(0u), 0.0, 1.0);\n    return mix(mix(a, b, t), c + d * 0.0, 0.25);\n}}",
+        ELEMENT_SHADER_PRELUDE_WGSL,
+    );
+    cases.push(("element_shader_single".into(), elem_single, Vec::new()));
+    cases.push(("element_shader_multi_tex".into(), elem_multi, Vec::new()));
 
     for (label, source, constants) in &cases {
         check_webgl2_shader(label, source, constants).unwrap_or_else(|err| panic!("{err}"));

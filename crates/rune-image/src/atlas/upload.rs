@@ -111,6 +111,7 @@ impl Default for ImageAtlas {
             starts: HashMap::new(),
             anim_clock: AnimClock::default(),
             frame: 0,
+            next_upload_rev: 0,
             deferred_this_frame: Vec::new(),
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
@@ -346,6 +347,8 @@ impl ImageAtlas {
                 });
                 page.mark_dirty_rows(sy, sy + sh);
             }
+            self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
+            slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
             slot.last_frame = self.frame;
             #[cfg(debug_assertions)]
@@ -479,7 +482,12 @@ impl ImageAtlas {
                     continue;
                 }
                 let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
-                match Self::upload_live_slot(slot, level, |bytes| upload(sx, sy, sw, sh, bytes)) {
+                match Self::upload_live_slot(
+                    &mut self.next_upload_rev,
+                    slot,
+                    level,
+                    |bytes| upload(sx, sy, sw, sh, bytes),
+                ) {
                     UploadLiveOutcome::Ok => {}
                     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                     UploadLiveOutcome::StreamFallbackChanged => {
@@ -573,19 +581,34 @@ impl ImageAtlas {
         }
     }
 
-    fn upload_live_slot(slot: &mut Slot, level: usize, f: impl FnOnce(&[u8])) -> UploadLiveOutcome {
-        match Self::read_live_slot(slot, level, true, f) {
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_variables, unused_assignments))]
+    fn upload_live_slot(
+        next_upload_rev: &mut u64,
+        slot: &mut Slot,
+        level: usize,
+        f: impl FnOnce(&[u8]),
+    ) -> UploadLiveOutcome {
+        let mut wrote = false;
+        let result = Self::read_live_slot(slot, level, true, |bytes| {
+            f(bytes);
+            wrote = true;
+        });
+        match result {
             LiveSlotResult::None => UploadLiveOutcome::Ok,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            LiveSlotResult::StreamFallbackFrame(actual_frame) => {
+            LiveSlotResult::StreamFallbackFrame(actual_frame) if wrote => {
                 let changed = slot.frame != actual_frame;
                 slot.frame = actual_frame;
+                *next_upload_rev = next_upload_rev.wrapping_add(1).max(1);
+                slot.upload_rev = *next_upload_rev;
                 if changed {
                     UploadLiveOutcome::StreamFallbackChanged
                 } else {
                     UploadLiveOutcome::Ok
                 }
             }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            LiveSlotResult::StreamFallbackFrame(_) => UploadLiveOutcome::Ok,
             LiveSlotResult::GpuOnlyUploaded(handle, decoded, frame_gen) => {
                 if slot.generation == 0 {
                     slot.generation = frame_gen;
@@ -680,13 +703,19 @@ impl ImageAtlas {
                                 Some(slice) => slice.get(level),
                                 None => decoded.mips.get(level),
                             };
+                            let mut wrote = false;
                             if let Some(bytes) = check_mip_entry(mip, slot.w, slot.h, need) {
                                 f(bytes);
+                                wrote = true;
                             }
                             if notify_fallback {
                                 motion.notify_stream();
                             }
-                            LiveSlotResult::StreamFallbackFrame(actual_frame)
+                            if wrote {
+                                LiveSlotResult::StreamFallbackFrame(actual_frame)
+                            } else {
+                                LiveSlotResult::None
+                            }
                         }
                     }
                 }

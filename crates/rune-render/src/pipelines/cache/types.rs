@@ -271,12 +271,14 @@ pub struct ElementShaderPipelineKey {
     pub format: wgpu::TextureFormat,
 }
 
-/// Immutable bind-group layout, pipeline layout, and sampler for custom `El::shader` passes.
+/// Immutable bind-group layout, pipeline layout, sampler, and 1x1 transparent stand-in texture view
+/// for custom `El::shader` passes.
 #[derive(Clone)]
 pub struct ElementShaderBase {
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub sampler: wgpu::Sampler,
+    pub empty_view: wgpu::TextureView,
 }
 
 /// Immutable style bind-group layout, pipeline layout, and shader module for the 24 B compact
