@@ -214,7 +214,7 @@ impl Renderer {
             pose: None,
             layer_encode_passes: std::sync::atomic::AtomicU64::new(0),
             gpu_timer: None,
-            frame_draw_counters: gpu_timer::FrameDrawCounters::new(),
+            frame_draw_counters: crate::gpu_timer::FrameDrawCounters::new(),
         }
     }
 
