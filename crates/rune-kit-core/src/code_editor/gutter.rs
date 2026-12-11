@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
-use rune::{Align, Color, El, MotionIntent, Span, Spring, TextStyle, Tx, col, el, text};
+use rune::{Align, Color, Direction, El, MotionIntent, Span, Spring, TextStyle, Tx, col, el, text};
 
 pub(super) use self::plan::{GutterOptions, GutterPlan};
 pub(super) use self::wrap_rows::visual_rows_per_logical_line;
@@ -169,6 +169,7 @@ pub(super) fn build_gutter(
 ) -> El {
     let mut numbers = text(plan.gutter_text.clone())
         .key("gutter-numbers")
+        .dir(Direction::Ltr)
         .font(style)
         .align(Align::End)
         .color(k.c.text_faint)
@@ -181,6 +182,7 @@ pub(super) fn build_gutter(
 
     let mut gutter = col()
         .key("gutter")
+        .dir(Direction::Ltr)
         .w(plan.gutter_width)
         .min_w(plan.gutter_width)
         .min_h(min_inner_h + 2.0 * pad_y)

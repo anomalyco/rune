@@ -6,8 +6,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{
-    Color, El, KeyHandler, MotionIntent, ScrollPos, ScrollSpec, Spring, TextEdit, TextHighlight, TextStyle, col, el,
-    row,
+    Color, Direction, El, KeyHandler, MotionIntent, ScrollPos, ScrollSpec, Spring, TextEdit, TextHighlight, TextStyle,
+    col, el, row,
 };
 
 use super::anchor::{CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot};
@@ -166,6 +166,7 @@ impl CodeEditor {
         let min_inner = self.surface.min_inner(line_px, PAD_Y);
 
         let mut field = editor_input(k, &edit, style, ink, self.placeholder.clone(), hint)
+            .dir(Direction::Ltr)
             .w_full()
             .min_h(min_inner)
             .line_home_end(self.line_home_end)
@@ -294,7 +295,7 @@ impl CodeEditor {
             },
         );
 
-        let mut root = col().role("textbox").child(content);
+        let mut root = col().role("textbox").dir(Direction::Ltr).child(content);
         if !self.surface.plain {
             root = root.clip_rounded(k.field_metrics().radius);
         }
@@ -353,7 +354,7 @@ pub(super) struct SurfaceBody<'a> {
 /// Builds the shared code pane (with optional active-line band), optional horizontal scroll
 /// viewport, optional line-number gutter, and vertical scroll wrapper.
 pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: SurfaceBody<'_>) -> El {
-    let mut code_pane = col().key("code-pane").py(b.pad_y).px(b.pad_x);
+    let mut code_pane = col().key("code-pane").dir(Direction::Ltr).py(b.pad_y).px(b.pad_x);
     if !b.wrap {
         code_pane = code_pane.w_full();
     }
@@ -373,14 +374,14 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
     let code_slot = if b.wrap {
         code_pane.grow(1.0).shrink().min_w(0.0)
     } else {
-        let x_vp = col().key("scroll-x").grow(1.0).shrink().min_w(0.0).scroll_x().child(code_pane);
+        let x_vp = col().key("scroll-x").dir(Direction::Ltr).grow(1.0).shrink().min_w(0.0).scroll_x().child(code_pane);
         match bar_style {
             Some(s) => ScrollBar::scroll_bar_styled(x_vp, s.horizontal()),
             None => x_vp,
         }
     };
 
-    let mut body = row().key("body").w_full();
+    let mut body = row().key("body").dir(Direction::Ltr).w_full();
     body = if b.stretch_body { body.items_stretch() } else { body.items_start() };
     if surface.line_numbers {
         body = body.child(build_gutter(
@@ -423,10 +424,16 @@ fn wrap_scroll_content(
 ) -> El {
     let floor = line_px + 2.0 * pad_y;
     let vp = match (height, max_height) {
-        (Some(h), _) => col().key("scroll").w_full().h(h.max(floor)),
+        (Some(h), _) => col().key("scroll").dir(Direction::Ltr).w_full().h(h.max(floor)),
         (None, Some(h)) => {
             let max_h = h.max(floor);
-            col().key("scroll").w_full().shrink().min_h((min_inner + 2.0 * pad_y).min(max_h)).max_h(max_h)
+            col()
+                .key("scroll")
+                .dir(Direction::Ltr)
+                .w_full()
+                .shrink()
+                .min_h((min_inner + 2.0 * pad_y).min(max_h))
+                .max_h(max_h)
         }
         (None, None) => return body.min_h(min_inner + 2.0 * pad_y),
     };

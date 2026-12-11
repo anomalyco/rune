@@ -2,13 +2,13 @@ use std::borrow::Cow;
 
 use rune::text::{RichLayoutOptions, measure_lines, measure_lines_with};
 use rune::{
-    Color, Cursor, Cx, El, Env, GrowthSpec, Key, KeyEvent, LineFill, Mods, Runtime, ScrollSpec,
-    Span, TextEdit, TextHighlight, col, row,
+    Color, Cursor, Cx, Direction, El, Env, FrameSnapshot, GrowthSpec, Key, KeyEvent, LineFill, Mods,
+    PaintCommand, Runtime, ScrollSpec, Span, TextEdit, TextHighlight, col, el, row,
 };
 
 use super::gutter::{GutterOptions, GutterPlan, visual_rows_per_logical_line};
 use super::{
-    CodeEditor, CodeView, LineNumberGutter, PAD_X, PAD_Y, gutter_width_for_digits,
+    CodeEditor, CodeView, FoldRange, LineNumberGutter, PAD_X, PAD_Y, gutter_width_for_digits,
     gutter_width_for_lines,
 };
 use crate::Kit;
@@ -577,4 +577,208 @@ fn code_view_builtin_syntax_highlighting_builds_cleanly() {
     rt.frame(0.0);
     assert_eq!(find_text(&rt, "gutter-numbers"), "1\n2\n3");
     assert_eq!(find_text(&rt, "code"), "fn main() {\n    let x = 42;\n}");
+}
+
+fn visual_line_text_and_x(snap: &FrameSnapshot, key: &str, line_index: usize) -> (String, f32) {
+    let mut clusters: Vec<(f32, &str)> = Vec::new();
+    let mut min_x = f32::INFINITY;
+    for cmd in &snap.commands {
+        let PaintCommand::Text(run) = cmd else { continue };
+        if run.key.as_deref() != Some(key) || run.line_index != line_index {
+            continue;
+        }
+        assert!(
+            !run.rtl,
+            "element {key:?} line {line_index} must render LTR, got RTL run {:?}",
+            &run.display[run.bytes.clone()],
+        );
+        min_x = min_x.min(run.baseline_origin[0]);
+        for cl in &run.clusters {
+            clusters.push((run.baseline_origin[0] + cl.x, &run.display[cl.bytes.clone()]));
+        }
+    }
+    assert!(!clusters.is_empty(), "expected painted clusters for {key:?} line {line_index}");
+    clusters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let visual: String = clusters.into_iter().map(|(_, s)| s).collect();
+    (visual, min_x)
+}
+
+fn gutter_border_widths(snap: &FrameSnapshot, gutter_rect: [f32; 4]) -> [f32; 4] {
+    snap.commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            PaintCommand::Border { shape, widths, .. }
+                if (shape.rect[0] - gutter_rect[0]).abs() < 0.5
+                    && (shape.rect[1] - gutter_rect[1]).abs() < 0.5
+                    && (shape.rect[2] - gutter_rect[2]).abs() < 0.5 =>
+            {
+                Some(*widths)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing border command for gutter {gutter_rect:?}"))
+}
+
+#[test]
+fn code_editor_stays_ltr_isolated_under_rtl_root() {
+    const SRC: &str = "fn main() {\n    let x = 1;\n}";
+    struct S {
+        code: TextEdit,
+        dir: Direction,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let bar = row()
+            .key("ambient-bar")
+            .w(360.0)
+            .child(el().key("bar-lead").size(40.0, 20.0))
+            .child(el().key("bar-trail").size(40.0, 20.0));
+        let editor = CodeEditor::new(&s.code)
+            .width(Some(360.0))
+            .rows(4)
+            .folds(&[FoldRange::expanded(0, 2)])
+            .on_edit(|s: &mut S| &mut s.code)
+            .build(&k);
+        col().dir(s.dir).w(360.0).child(bar).child(editor)
+    }
+
+    let mut ltr_rt = Runtime::new(S { code: TextEdit::new(SRC), dir: Direction::Ltr }, view, (360.0, 220.0), Env::new(true, 1.0));
+    let mut rtl_rt = Runtime::new(S { code: TextEdit::new(SRC), dir: Direction::Rtl }, view, (360.0, 220.0), Env::new(true, 1.0));
+    let ltr_snap = ltr_rt.frame_snapshot(0.0).snapshot;
+    let rtl_snap = rtl_rt.frame_snapshot(0.0).snapshot;
+
+    // Sibling UI outside CodeEditor still follows ambient Direction::Rtl.
+    let rtl_lead = find(&rtl_rt, "bar-lead").expect("rtl bar-lead").rect;
+    let rtl_trail = find(&rtl_rt, "bar-trail").expect("rtl bar-trail").rect;
+    assert!(rtl_lead[0] > rtl_trail[0], "ambient sibling row must stay RTL: lead={rtl_lead:?} trail={rtl_trail:?}");
+
+    // Gutter stays on the left of the code pane and input, matching LTR geometry.
+    let ltr_gutter = find(&ltr_rt, "gutter").expect("ltr gutter").rect;
+    let rtl_gutter = find(&rtl_rt, "gutter").expect("rtl gutter").rect;
+    let rtl_pane = find(&rtl_rt, "code-pane").expect("rtl code-pane").rect;
+    let rtl_input = find(&rtl_rt, "input").expect("rtl input").rect;
+    let ltr_input = find(&ltr_rt, "input").expect("ltr input").rect;
+    let ltr_fold = find(&ltr_rt, "fold-0").expect("ltr fold-0").rect;
+    let rtl_fold = find(&rtl_rt, "fold-0").expect("rtl fold-0").rect;
+
+    assert!(
+        rtl_gutter[0] < rtl_pane[0] && rtl_gutter[0] + rtl_gutter[2] <= rtl_pane[0] + 0.5,
+        "RTL CodeEditor gutter must stay left of code-pane: gutter={rtl_gutter:?} pane={rtl_pane:?}",
+    );
+    assert!(
+        rtl_gutter[0] < rtl_input[0],
+        "RTL CodeEditor gutter must stay left of input: gutter={rtl_gutter:?} input={rtl_input:?}",
+    );
+    assert!((rtl_gutter[0] - ltr_gutter[0]).abs() < 0.5);
+    assert!((rtl_input[0] - ltr_input[0]).abs() < 0.5);
+    assert!((rtl_fold[0] - ltr_fold[0]).abs() < 0.5, "fold button must stay on gutter right edge");
+
+    let border = gutter_border_widths(&rtl_snap, rtl_gutter);
+    assert!(border[1] > 0.0 && border[3] == 0.0, "gutter divider must stay on right edge: {border:?}");
+
+    // Gutter numbers stay right-aligned inside the gutter (Align::End in LTR).
+    let (ltr_num, ltr_num_x) = visual_line_text_and_x(&ltr_snap, "gutter-numbers", 0);
+    let (rtl_num, rtl_num_x) = visual_line_text_and_x(&rtl_snap, "gutter-numbers", 0);
+    assert_eq!(ltr_num, "1");
+    assert_eq!(rtl_num, "1");
+    assert!((rtl_num_x - ltr_num_x).abs() < 0.5, "gutter number x drifted: ltr={ltr_num_x} rtl={rtl_num_x}");
+
+    // Source lines stay left-aligned and visually ordered left-to-right (trailing punctuation stays on right).
+    for (idx, expected) in [(0, "fn main() {"), (1, "    let x = 1;"), (2, "}")] {
+        let (ltr_vis, ltr_x) = visual_line_text_and_x(&ltr_snap, "input", idx);
+        let (rtl_vis, rtl_x) = visual_line_text_and_x(&rtl_snap, "input", idx);
+        assert_eq!(ltr_vis, expected);
+        assert_eq!(rtl_vis, expected, "CodeEditor line {idx} reordered under RTL");
+        assert!(
+            (rtl_x - ltr_x).abs() < 0.5 && (rtl_x - rtl_input[0]).abs() < 4.0,
+            "CodeEditor line {idx} must stay left-aligned: ltr_x={ltr_x} rtl_x={rtl_x} input={rtl_input:?}",
+        );
+    }
+}
+
+#[test]
+fn code_view_and_standalone_gutter_stay_ltr_isolated_under_rtl_root() {
+    const SRC: &str = "fn main() {\n    let x = 1;\n}";
+    fn code_view_root(dir: &Direction, _: &mut Cx<Direction>) -> El {
+        let k = Kit::neutral(true);
+        col().dir(*dir).w(360.0).child(
+            CodeView::new(SRC)
+                .width(Some(360.0))
+                .active_line(Some(1))
+                .folds(&[FoldRange::expanded(0, 2)])
+                .build(&k),
+        )
+    }
+
+    let mut ltr_rt = Runtime::new(Direction::Ltr, code_view_root, (360.0, 180.0), Env::new(true, 1.0));
+    let mut rtl_rt = Runtime::new(Direction::Rtl, code_view_root, (360.0, 180.0), Env::new(true, 1.0));
+    let ltr_snap = ltr_rt.frame_snapshot(0.0).snapshot;
+    let rtl_snap = rtl_rt.frame_snapshot(0.0).snapshot;
+
+    let ltr_gutter = find(&ltr_rt, "gutter").expect("ltr gutter").rect;
+    let rtl_gutter = find(&rtl_rt, "gutter").expect("rtl gutter").rect;
+    let rtl_pane = find(&rtl_rt, "code-pane").expect("rtl code-pane").rect;
+    let rtl_code = find(&rtl_rt, "code").expect("rtl code").rect;
+    let ltr_code = find(&ltr_rt, "code").expect("ltr code").rect;
+
+    assert!(
+        rtl_gutter[0] < rtl_pane[0] && rtl_gutter[0] + rtl_gutter[2] <= rtl_pane[0] + 0.5,
+        "RTL CodeView gutter must stay left of code-pane: gutter={rtl_gutter:?} pane={rtl_pane:?}",
+    );
+    assert!(
+        rtl_gutter[0] < rtl_code[0],
+        "RTL CodeView gutter must stay left of code text: gutter={rtl_gutter:?} code={rtl_code:?}",
+    );
+    assert!((rtl_gutter[0] - ltr_gutter[0]).abs() < 0.5);
+    assert!((rtl_code[0] - ltr_code[0]).abs() < 0.5);
+
+    let border = gutter_border_widths(&rtl_snap, rtl_gutter);
+    assert!(border[1] > 0.0 && border[3] == 0.0, "CodeView gutter divider must stay on right: {border:?}");
+
+    for (idx, expected) in [(0, "fn main() {"), (1, "    let x = 1;"), (2, "}")] {
+        let (ltr_vis, ltr_x) = visual_line_text_and_x(&ltr_snap, "code", idx);
+        let (rtl_vis, rtl_x) = visual_line_text_and_x(&rtl_snap, "code", idx);
+        assert_eq!(ltr_vis, expected);
+        assert_eq!(rtl_vis, expected, "CodeView line {idx} reordered under RTL");
+        assert!(
+            (rtl_x - ltr_x).abs() < 0.5 && (rtl_x - rtl_code[0]).abs() < 4.0,
+            "CodeView line {idx} must stay left-aligned: ltr_x={ltr_x} rtl_x={rtl_x} code={rtl_code:?}",
+        );
+    }
+
+    // Standalone LineNumberGutter mounted inside Direction::Rtl keeps right-aligned numbers,
+    // right-side divider, and right-pinned fold disclosure controls.
+    fn gutter_root(dir: &Direction, _: &mut Cx<Direction>) -> El {
+        let k = Kit::neutral(true);
+        col().dir(*dir).w(200.0).child(
+            LineNumberGutter::new(SRC)
+                .folds(&[FoldRange::expanded(0, 2)])
+                .build(&k),
+        )
+    }
+
+    let mut ltr_g = Runtime::new(Direction::Ltr, gutter_root, (200.0, 140.0), Env::new(true, 1.0));
+    let mut rtl_g = Runtime::new(Direction::Rtl, gutter_root, (200.0, 140.0), Env::new(true, 1.0));
+    let ltr_g_snap = ltr_g.frame_snapshot(0.0).snapshot;
+    let rtl_g_snap = rtl_g.frame_snapshot(0.0).snapshot;
+
+    let lg = find(&ltr_g, "gutter").expect("standalone ltr gutter").rect;
+    let rg = find(&rtl_g, "gutter").expect("standalone rtl gutter").rect;
+    let lfold = find(&ltr_g, "fold-0").expect("standalone ltr fold-0").rect;
+    let rfold = find(&rtl_g, "fold-0").expect("standalone rtl fold-0").rect;
+    let (_, lnum_x) = visual_line_text_and_x(&ltr_g_snap, "gutter-numbers", 0);
+    let (_, rnum_x) = visual_line_text_and_x(&rtl_g_snap, "gutter-numbers", 0);
+
+    assert!(
+        ((rnum_x - rg[0]) - (lnum_x - lg[0])).abs() < 0.5,
+        "standalone gutter numbers must stay right-aligned relative to gutter: ltr={} rtl={}",
+        lnum_x - lg[0],
+        rnum_x - rg[0],
+    );
+    assert!(
+        ((rfold[0] - rg[0]) - (lfold[0] - lg[0])).abs() < 0.5,
+        "standalone gutter fold button must stay on gutter right edge",
+    );
+    let g_border = gutter_border_widths(&rtl_g_snap, rg);
+    assert!(g_border[1] > 0.0 && g_border[3] == 0.0, "standalone gutter divider must stay on right: {g_border:?}");
 }
