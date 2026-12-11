@@ -127,7 +127,7 @@ fn build_compact_bar(s: &CompactApp, k: &Kit) -> Menubar {
 
     let mut bar = Menubar::new("compact-bar")
         .label("Application menu")
-        .control_size(ControlSize::Compact)
+        .control_size(ControlSize::Small)
         .open(s.open.as_deref())
         .non_blocking_dismiss(s.non_blocking)
         .alt_activation(s.alt_activation)
@@ -142,7 +142,7 @@ fn build_compact_bar(s: &CompactApp, k: &Kit) -> Menubar {
     if s.compact {
         let trigger = Button::new("Menu")
             .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Compact)
+            .control_size(ControlSize::Small)
             .expanded(s.open.is_some())
             .build(k)
             .key("compact-btn");
@@ -412,7 +412,7 @@ fn compact_trigger_rtl_swaps_cycling_and_submenu_arrows() {
 fn compact_trigger_accessibility_roles_controls_and_split_parity() {
     let mut rt = make_rt(CompactApp { compact: true, ..Default::default() });
 
-    // Closed state: menubar has one direct menu-item child controlling the first enabled menu.
+    // Closed state: menubar has one direct menu-item child; controls is omitted while unmounted.
     let closed_tree = rt.accessibility_json();
     let bar = find_a11y(&closed_tree, "compact-bar").expect("menubar node");
     assert_eq!(bar["role"], "menu-bar");
@@ -424,7 +424,7 @@ fn compact_trigger_accessibility_roles_controls_and_split_parity() {
     assert_eq!(children[0]["name"], "Menu");
     assert_eq!(children[0]["hasPopup"], "menu");
     assert!(!has_state(&children[0], "expanded"));
-    assert_eq!(children[0]["controls"], serde_json::json!(["file-menu"]));
+    assert!(children[0].get("controls").is_none());
 
     // Open File, then cycle Right to Edit: expanded stays true and controls follows active menu.
     click_key(&mut rt, "compact-bar-trigger");
