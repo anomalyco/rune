@@ -1,0 +1,199 @@
+//! Live macOS AppKit (`NSView` / `CAShapeLayer`) tests for non-modal overlay occlusion over hosted
+//! [`NativeView`]s.
+//!
+//! Runs on the process's real main thread via [`crate::testing::on_main`] against offscreen
+//! `NSView` parents without opening any visible GUI window.
+
+#![allow(unsafe_code)]
+
+use std::cell::Cell;
+use std::ptr;
+use std::rc::Rc;
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{MainThreadMarker, msg_send};
+use objc2_app_kit::NSView;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::system_material::PresentFlag;
+use crate::{Color, Cx, El, Env, NativeView, Runtime, el};
+
+use super::macos::NativeViews;
+
+fn make_offscreen_nsview(mtm: MainThreadMarker, w: f64, h: f64) -> Retained<NSView> {
+    let frame = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } };
+    let view = NSView::initWithFrame(mtm.alloc(), frame);
+    view.setWantsLayer(true);
+    view
+}
+
+fn ns_view(slot: &NativeView) -> Retained<NSView> {
+    let ptr = match slot.window_handle() {
+        Ok(h) => match h.as_raw() {
+            RawWindowHandle::AppKit(ak) => ak.ns_view.as_ptr().cast::<NSView>(),
+            other => panic!("expected AppKit window handle, got {other:?}"),
+        },
+        Err(err) => panic!("expected live AppKit window handle on main thread, got {err:?}"),
+    };
+    // SAFETY: `slot` owns a live `ContainerView` (`NSView`) on the main thread while borrowed.
+    unsafe { Retained::retain(ptr) }.unwrap_or_else(|| panic!("null AppKit NSView pointer"))
+}
+
+#[test]
+fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through() {
+    crate::testing::on_main();
+}
+
+fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: MainThreadMarker) {
+    struct State {
+        slot: NativeView,
+        popover_open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el()
+            .size(240.0, 180.0)
+            .child(el().key("host").absolute(10.0, 10.0).size(180.0, 120.0).native_view(&s.slot));
+        if s.popover_open {
+            root = root.child(
+                el().key("popover")
+                    .absolute(30.0, 30.0)
+                    .size(80.0, 60.0)
+                    .radius(8.0)
+                    .fill(Color { r: 0.2, g: 0.2, b: 0.24, a: 1.0 }),
+            );
+        }
+        root
+    }
+
+    let slot = NativeView::new();
+    let container = ns_view(&slot);
+    let child = make_offscreen_nsview(mtm, 20.0, 20.0);
+    container.addSubview(&child);
+    let clip = slot.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip view"));
+
+    let root = make_offscreen_nsview(mtm, 240.0, 180.0);
+    let mut rt = Runtime::new(
+        State { slot: slot.clone(), popover_open: false },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
+    host.sync_into_view(&root, rt.native_views(), 1.0);
+
+    // Unoccluded: no mask layer; both points inside the native view hit the child NSView.
+    // SAFETY: main-thread `CALayer` property query on live `ClipView`.
+    let mask_before: *mut AnyObject = unsafe {
+        let layer: *mut AnyObject = msg_send![&*clip, layer];
+        msg_send![layer, mask]
+    };
+    assert!(mask_before.is_null(), "unoccluded clip layer must have no mask");
+    assert_eq!(
+        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).as_deref().map(ptr::from_ref),
+        Some(ptr::from_ref(&*child))
+    );
+
+    // Open popover at [30, 30, 80, 60]: installs CAShapeLayer mask and passes hits in [30..110, 30..90] through.
+    rt.state.popover_open = true;
+    rt.invalidate();
+    rt.frame(0.016);
+    host.sync_into_view(&root, rt.native_views(), 1.0);
+    // SAFETY: main-thread `CALayer` property query on live `ClipView`.
+    let mask_open: *mut AnyObject = unsafe {
+        let layer: *mut AnyObject = msg_send![&*clip, layer];
+        msg_send![layer, mask]
+    };
+    assert!(!mask_open.is_null(), "occluded clip layer must install a CAShapeLayer mask");
+    assert!(
+        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).is_none(),
+        "click inside overlapping popover must pass through ClipView"
+    );
+    assert_eq!(
+        clip.hitTest(CGPoint { x: 150.0, y: 100.0 }).as_deref().map(ptr::from_ref),
+        Some(ptr::from_ref(&*child)),
+        "click outside overlapping popover must still hit hosted subview"
+    );
+
+    // Close popover: clears mask and restores hit-testing immediately.
+    rt.state.popover_open = false;
+    rt.invalidate();
+    rt.frame(0.032);
+    host.sync_into_view(&root, rt.native_views(), 1.0);
+    // SAFETY: main-thread `CALayer` property query on live `ClipView`.
+    let mask_after: *mut AnyObject = unsafe {
+        let layer: *mut AnyObject = msg_send![&*clip, layer];
+        msg_send![layer, mask]
+    };
+    assert!(mask_after.is_null(), "closing popover must clear the clip layer mask");
+    assert_eq!(
+        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).as_deref().map(ptr::from_ref),
+        Some(ptr::from_ref(&*child))
+    );
+
+    host.detach_all();
+}
+
+#[test]
+fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners() {
+    crate::testing::on_main();
+}
+
+fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main(mtm: MainThreadMarker) {
+    fn view(slot: &NativeView, _: &mut Cx<NativeView>) -> El {
+        el().size(240.0, 180.0)
+            .child(el().key("host").absolute(10.0, 10.0).size(180.0, 120.0).native_view(slot))
+            .child(
+                el().key("ov_a")
+                    .absolute(30.0, 30.0)
+                    .size(60.0, 60.0)
+                    .radius(16.0)
+                    .fill(Color { r: 0.2, g: 0.2, b: 0.25, a: 1.0 }),
+            )
+            .child(
+                el().key("ov_b")
+                    .absolute(60.0, 45.0)
+                    .size(60.0, 60.0)
+                    .radius(16.0)
+                    .fill(Color { r: 0.25, g: 0.2, b: 0.2, a: 1.0 }),
+            )
+    }
+
+    let slot = NativeView::new();
+    let container = ns_view(&slot);
+    let child = make_offscreen_nsview(mtm, 20.0, 20.0);
+    container.addSubview(&child);
+    let clip = slot.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip view"));
+
+    let root = make_offscreen_nsview(mtm, 240.0, 180.0);
+    let mut rt = Runtime::new(slot, view, (240.0, 180.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
+    host.sync_into_view(&root, rt.native_views(), 1.0);
+
+    // `ov_a` [30..90, 30..90] (radius 16) and `ov_b` [60..120, 45..105] (radius 16) overlap, so the
+    // visual mask falls back to square-subtracted `DisjointVisibleRects`. Point (31, 31) lies in
+    // `ov_a`'s masked-out top-left rounded corner (outside the r=16 arc) and must NOT be clickable.
+    assert!(
+        clip.hitTest(CGPoint { x: 31.0, y: 31.0 }).is_none(),
+        "masked-out rounded corner under DisjointVisibleRects must pass hit-tests through"
+    );
+    assert!(
+        clip.hitTest(CGPoint { x: 75.0, y: 65.0 }).is_none(),
+        "overlap intersection must pass hit-tests through"
+    );
+    assert_eq!(
+        clip.hitTest(CGPoint { x: 160.0, y: 110.0 }).as_deref().map(ptr::from_ref),
+        Some(ptr::from_ref(&*child)),
+        "uncovered native view area must still receive hit-tests"
+    );
+
+    host.detach_all();
+}
+
+crate::testing::register_main_thread_tests! {
+    non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through => non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main,
+    overlapping_rounded_overlays_block_hit_tests_on_masked_corners => overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main,
+}

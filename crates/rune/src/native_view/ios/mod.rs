@@ -22,6 +22,9 @@ use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use winit::raw_window_handle::{HandleError, RawWindowHandle, UiKitWindowHandle, WindowHandle};
 
+use rustc_hash::{FxBuildHasher, FxHashMap};
+
+use super::cutout::{ClipMask, MaskPlan};
 use super::focus::{FocusDir, FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::{
     AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices,
@@ -178,6 +181,51 @@ fn host_class() -> Option<&'static AnyClass> {
     })
 }
 
+thread_local! {
+    static IOS_CLIP_MASKS: RefCell<FxHashMap<usize, ClipMask>> =
+        const { RefCell::new(FxHashMap::with_hasher(FxBuildHasher)) };
+}
+
+fn set_ios_clip_mask(clip_ptr: usize, mask: ClipMask) {
+    IOS_CLIP_MASKS.with(|m| {
+        let mut map = m.borrow_mut();
+        if matches!(mask.plan, MaskPlan::None) {
+            map.remove(&clip_ptr);
+        } else {
+            map.insert(clip_ptr, mask);
+        }
+    });
+}
+
+fn clear_ios_clip_mask(clip_ptr: usize) {
+    drop(IOS_CLIP_MASKS.try_with(|m| m.borrow_mut().remove(&clip_ptr)));
+}
+
+fn point_in_ios_clip_cutout(clip_ptr: usize, x: f64, y: f64) -> bool {
+    IOS_CLIP_MASKS
+        .try_with(|m| m.borrow().get(&clip_ptr).is_some_and(|mask| mask.occludes_point(x, y)))
+        .unwrap_or(false)
+}
+
+extern "C" fn clip_hit_test(
+    this: *mut AnyObject,
+    cmd: Sel,
+    point: CGPoint,
+    event: *mut AnyObject,
+) -> *mut AnyObject {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    let blocked = catch_unwind(AssertUnwindSafe(|| {
+        point_in_ios_clip_cutout(this as usize, f64::from(point.x), f64::from(point.y))
+    }))
+    .unwrap_or(false);
+    if blocked {
+        return ptr::null_mut();
+    }
+    passthrough_hit_test(this, cmd, point, event)
+}
+
 fn clip_class() -> Option<&'static AnyClass> {
     static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
     register_uiview_subclass(&CLASS, c"RuneIosNativeViewClip", |builder| {
@@ -185,7 +233,7 @@ fn clip_class() -> Option<&'static AnyClass> {
         unsafe {
             builder.add_method(
                 sel!(hitTest:withEvent:),
-                passthrough_hit_test
+                clip_hit_test
                     as extern "C" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> *mut AnyObject,
             );
         }
@@ -343,10 +391,20 @@ impl Backend {
         sup == (host as *const AnyObject).cast_mut()
     }
 
-    fn apply_state(&self, prev: Option<AppliedState>, next: AppliedState) {
+    fn apply_state(&self, prev: Option<&AppliedState>, next: &AppliedState) {
         let (Some(clip), Some(container)) = (self.clip.as_ref(), self.container.as_ref()) else {
             return;
         };
+        let cutouts_changed = prev.is_none_or(|p| p.cutouts != next.cutouts);
+        let mask_changed = cutouts_changed
+            || (!next.cutouts.is_empty()
+                && prev.is_none_or(|p| {
+                    p.clip_frame[2] != next.clip_frame[2]
+                        || p.clip_frame[3] != next.clip_frame[3]
+                }));
+        let next_mask = mask_changed.then(|| {
+            ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone())
+        });
         // SAFETY: main-thread `UIView` and `CALayer` setters on our live owned views.
         unsafe {
             if prev.is_none() {
@@ -362,6 +420,17 @@ impl Backend {
             }
             if prev.is_none_or(|p| p.clip_frame != next.clip_frame) {
                 let _: () = msg_send![&**clip, setFrame: cg_rect(next.clip_frame)];
+            }
+            if let Some(mask) = next_mask.as_ref() {
+                let clip_layer: *mut AnyObject = msg_send![&**clip, layer];
+                if let Some(layer) = clip_layer.as_ref() {
+                    super::apple_mask::apply_clip_mask(
+                        layer,
+                        next.clip_frame[2],
+                        next.clip_frame[3],
+                        mask,
+                    );
+                }
             }
             if prev.is_none_or(|p| p.inner_frame != next.inner_frame) {
                 let _: () = msg_send![&**container, setFrame: cg_rect(next.inner_frame)];
@@ -380,6 +449,9 @@ impl Backend {
                     let _: () = msg_send![layer, setMasksToBounds: next.radius > 0.0];
                 }
             }
+        }
+        if let Some(mask) = next_mask {
+            set_ios_clip_mask(Retained::as_ptr(clip) as usize, mask);
         }
     }
 
@@ -413,6 +485,9 @@ impl Drop for Backend {
     fn drop(&mut self) {
         self.alive.set(false);
         *self.inbox.borrow_mut() = None;
+        if let Some(clip) = self.clip.as_ref() {
+            clear_ios_clip_mask(Retained::as_ptr(clip) as usize);
+        }
         if let Some(container) = self.container.as_ref() {
             unregister_container(Retained::as_ptr(container) as usize);
         }
@@ -537,24 +612,27 @@ impl NativeViews {
                 }
             }
             let prev = if let Some(entry) = self.tracked.iter_mut().find(|t| t.id == draw.view_id) {
-                let prev = if was_in_host { entry.applied } else { None };
-                entry.applied = Some(state);
-                prev
+                if was_in_host {
+                    entry.applied.replace(state.clone())
+                } else {
+                    entry.applied = Some(state.clone());
+                    None
+                }
             } else {
                 self.tracked.push(Tracked {
                     id: draw.view_id,
                     weak: draw.weak.clone(),
-                    applied: Some(state),
+                    applied: Some(state.clone()),
                 });
                 None
             };
-            let went_inert = prev.is_some_and(|p| p.hit_enabled)
+            let went_inert = prev.as_ref().is_some_and(|p| p.hit_enabled)
                 && !state.hit_enabled
                 && inner.backend.holds_first_responder();
             let weak_inbox = Rc::downgrade(&self.inbox);
             *inner.inbox.borrow_mut() = Some(weak_inbox.clone());
             inner.backend.set_inbox(weak_inbox);
-            inner.backend.apply_state(prev, state);
+            inner.backend.apply_state(prev.as_ref(), &state);
             if went_inert && !self.dispatch.has_pending_enter() {
                 self.schedule_focus(parent, ResponderCommand::Reclaim { view: Some(draw.view_id) });
             }

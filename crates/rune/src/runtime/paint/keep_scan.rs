@@ -438,6 +438,7 @@ impl state::PaintState {
     #[inline] pub(in crate::runtime) fn clear_native_views(&mut self) { self.native_views.clear(); }
     #[inline] pub(crate) fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) { self.native_views.push(draw); }
     #[inline] pub(crate) fn native_views(&self) -> &[crate::native_view::NativeViewDraw] { &self.native_views }
+    #[inline] pub(in crate::runtime) fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw] { &mut self.native_views }
 
     pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
         if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {

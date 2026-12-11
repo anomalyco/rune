@@ -10,7 +10,7 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, GetWindowRgn, HGDIOBJ, RGN_ERROR,
+    CreateRectRgn, DeleteObject, GetWindowRgn, HGDIOBJ, RGN_ERROR, RectInRegion,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -309,4 +309,87 @@ fn win32_parent_wm_destroy_detaches_live_slots_and_preserves_z_order() {
         assert_eq!(IsWindow(clip_a), 0);
         assert_eq!(IsWindow(clip_b), 0);
     }
+}
+
+#[test]
+fn non_modal_overlay_cuts_out_clip_hwnd_region_and_restores_on_close() {
+    struct State {
+        slot: NativeView,
+        popover_open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el()
+            .size(240.0, 180.0)
+            .child(el().key("host").absolute(10.0, 10.0).size(180.0, 120.0).native_view(&s.slot));
+        if s.popover_open {
+            root = root.child(
+                el().key("popover")
+                    .absolute(30.0, 30.0)
+                    .size(80.0, 60.0)
+                    .radius(8.0)
+                    .fill(crate::Color { r: 0.2, g: 0.2, b: 0.25, a: 1.0 }),
+            );
+        }
+        root
+    }
+
+    let parent = TestParent::new();
+    let slot = NativeView::new();
+    let clip_hwnd = slot.inner.backend.clip_hwnd();
+    let mut rt = Runtime::new(
+        State { slot: slot.clone(), popover_open: false },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let mut host = NativeViews::default();
+    host.sync(parent.hwnd(), rt.native_views());
+
+    // Unoccluded: `clip_hwnd` has no custom region.
+    // SAFETY: allocates a temporary probe `HRGN` for `GetWindowRgn`, deleted immediately.
+    unsafe {
+        let probe = CreateRectRgn(0, 0, 0, 0);
+        assert_eq!(GetWindowRgn(clip_hwnd, probe), RGN_ERROR);
+        DeleteObject(probe as HGDIOBJ);
+    }
+
+    // Open popover at [30, 30, 80, 60] (clip-local [20..100, 20..80]): region cuts it out.
+    rt.state.popover_open = true;
+    rt.invalidate();
+    rt.frame(0.016);
+    host.sync(parent.hwnd(), rt.native_views());
+    // SAFETY: allocates a temporary probe `HRGN` for `GetWindowRgn` + `RectInRegion`, deleted immediately.
+    unsafe {
+        let probe = CreateRectRgn(0, 0, 0, 0);
+        assert_ne!(GetWindowRgn(clip_hwnd, probe), RGN_ERROR, "popover must install clip_hwnd region");
+        let inside_popover = RECT { left: 40, top: 40, right: 60, bottom: 60 };
+        let outside_popover = RECT { left: 120, top: 90, right: 140, bottom: 110 };
+        assert_eq!(
+            RectInRegion(probe, &inside_popover),
+            0,
+            "cutout interior must be excluded from clip_hwnd region"
+        );
+        assert_ne!(
+            RectInRegion(probe, &outside_popover),
+            0,
+            "unoccluded native view area must stay inside clip_hwnd region"
+        );
+        DeleteObject(probe as HGDIOBJ);
+    }
+
+    // Close popover: region clears back to full rectangular window.
+    rt.state.popover_open = false;
+    rt.invalidate();
+    rt.frame(0.032);
+    host.sync(parent.hwnd(), rt.native_views());
+    // SAFETY: allocates a temporary probe `HRGN` for `GetWindowRgn`, deleted immediately.
+    unsafe {
+        let probe = CreateRectRgn(0, 0, 0, 0);
+        assert_eq!(GetWindowRgn(clip_hwnd, probe), RGN_ERROR, "closing popover must clear clip_hwnd region");
+        DeleteObject(probe as HGDIOBJ);
+    }
+
+    host.detach_all();
 }

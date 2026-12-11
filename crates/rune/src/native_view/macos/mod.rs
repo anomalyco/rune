@@ -407,23 +407,27 @@ impl NativeViews {
                 host.addSubview(clip.as_super());
             }
             let prev = if let Some(entry) = self.tracked.iter_mut().find(|t| t.id == draw.view_id) {
-                let prev = if was_in_host { entry.applied } else { None };
-                entry.applied = Some(state);
-                prev
+                if was_in_host {
+                    entry.applied.replace(state.clone())
+                } else {
+                    entry.applied = Some(state.clone());
+                    None
+                }
             } else {
                 self.tracked.push(Tracked {
                     id: draw.view_id,
                     weak: draw.weak.clone(),
-                    applied: Some(state),
+                    applied: Some(state.clone()),
                 });
                 None
             };
-            let went_inert =
-                prev.is_some_and(|p| p.hit_enabled) && !state.hit_enabled && inner.backend.holds_first_responder();
+            let went_inert = prev.as_ref().is_some_and(|p| p.hit_enabled)
+                && !state.hit_enabled
+                && inner.backend.holds_first_responder();
             let weak_inbox = Rc::downgrade(&self.inbox);
             *inner.inbox.borrow_mut() = Some(weak_inbox.clone());
             inner.backend.set_inbox(weak_inbox);
-            inner.backend.apply_state(prev, state);
+            inner.backend.apply_state(prev.as_ref(), &state);
             if !was_in_host {
                 inner.backend.relink_key_views();
             }

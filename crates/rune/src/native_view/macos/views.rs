@@ -16,6 +16,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject};
 
 use super::super::NativeViewId;
+use super::super::cutout::ClipMask;
 use super::super::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 use super::focus::{is_guard_active, is_responder_inside_container, link_key_views_for_container};
 use super::watch::FirstResponderWatch;
@@ -188,13 +189,15 @@ define_class!(
 pub(super) struct ClipIvars {
     pub(super) hit_enabled: Rc<Cell<bool>>,
     pub(super) container: ObjcWeak<NSView>,
+    pub(super) mask: Rc<RefCell<ClipMask>>,
 }
 
 define_class!(
     /// Per-slot outer clipping wrapper. Clips the inner container to the visible intersection of
-    /// ancestor clips and window bounds, disables hit testing & VoiceOver while `El::inert`, and
-    /// gates `performKeyEquivalent:` so unfocused, hidden, or inert native views never hijack
-    /// `Cmd+*` shortcuts.
+    /// ancestor clips and window bounds, punches non-modal overlay cutouts out of both its layer
+    /// mask and `hitTest:`, disables hit testing & VoiceOver while `El::inert`, and gates
+    /// `performKeyEquivalent:` so unfocused, hidden, or inert native views never hijack `Cmd+*`
+    /// shortcuts.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[name = "RuneNativeViewClip"]
     #[ivars = ClipIvars]
@@ -210,6 +213,12 @@ define_class!(
         fn hit_test(&self, point: CGPoint) -> *mut AnyObject {
             catch_unwind(AssertUnwindSafe(|| {
                 if !self.ivars().hit_enabled.get() || self.isHidden() {
+                    return ptr::null_mut();
+                }
+                let frame = self.frame();
+                let lx = f64::from(point.x - frame.origin.x);
+                let ly = f64::from(point.y - frame.origin.y);
+                if self.ivars().mask.borrow().occludes_point(lx, ly) {
                     return ptr::null_mut();
                 }
                 // SAFETY: `ClipView` inherits `NSView::hitTest:` on the main thread.

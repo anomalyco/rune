@@ -149,7 +149,7 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
     assert_eq!(shown[0].inner_rect, PhysicalRect::new(0, 0, 200, 120));
     assert_eq!(shown[0].region, None);
     assert!(shown[0].hit_enabled);
-    assert_eq!(tx, vec![SlotTransition::Show(shown[0])]);
+    assert_eq!(tx, vec![SlotTransition::Show(shown[0].clone())]);
     assert!(shown_matches_win_draws(&shown, rt.native_views()));
 
     // 2. Toggle `El::inert` + corner radius -> Update with `went_inert = true` & `region_changed`.
@@ -168,13 +168,14 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
     assert_eq!(
         tx2,
         vec![SlotTransition::Update {
-            prev: shown[0],
-            next: shown2[0],
+            prev: shown[0].clone(),
+            next: shown2[0].clone(),
             diff: SlotDiff {
                 newly_shown: false,
                 clip_changed: false,
                 inner_changed: false,
                 region_changed: true,
+                clip_region_changed: false,
                 hit_changed: true,
                 went_inert: true,
             },
@@ -203,7 +204,7 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
     let (shown4, tx4) = plan_visibility_step(&shown3, rt.native_views());
     assert_eq!(shown4.len(), 1);
     assert_eq!(shown4[0].view_id, modal_slot.id());
-    assert_eq!(tx4, vec![SlotTransition::Show(shown4[0]), SlotTransition::Hide(bg.id())]);
+    assert_eq!(tx4, vec![SlotTransition::Show(shown4[0].clone()), SlotTransition::Hide(bg.id())]);
 
     // 5. Close `El::modal` -> modal slot hides, background slot re-shows.
     rt.state.modal_open = false;
@@ -212,7 +213,7 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
     let (shown5, tx5) = plan_visibility_step(&shown4, rt.native_views());
     assert_eq!(shown5.len(), 1);
     assert_eq!(shown5[0].view_id, bg.id());
-    assert_eq!(tx5, vec![SlotTransition::Show(shown5[0]), SlotTransition::Hide(modal_slot.id())]);
+    assert_eq!(tx5, vec![SlotTransition::Show(shown5[0].clone()), SlotTransition::Hide(modal_slot.id())]);
 
     // 6. Unmount -> background slot hides cleanly.
     rt.state.mounted = false;

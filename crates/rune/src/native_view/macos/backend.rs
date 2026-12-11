@@ -15,6 +15,7 @@ use objc2_app_kit::{NSResponder, NSView, NSWindow};
 use objc2_foundation::NSObjectProtocol;
 use winit::raw_window_handle::{AppKitWindowHandle, HandleError, RawWindowHandle, WindowHandle};
 
+use super::super::cutout::ClipMask;
 use super::super::focus::{FocusDir, FocusInbox};
 use super::super::{AppliedState, NativeViewId};
 use super::focus::{
@@ -65,6 +66,7 @@ impl Backend {
                 super(mtm.alloc::<ClipView>().set_ivars(ClipIvars {
                     hit_enabled: Rc::clone(&hit_enabled),
                     container: ObjcWeak::from_retained(&container_view),
+                    mask: Rc::new(RefCell::new(ClipMask::default())),
                 })),
                 initWithFrame: zero
             ];
@@ -221,7 +223,7 @@ impl Backend {
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
     }
 
-    pub(super) fn apply_state(&self, prev: Option<AppliedState>, next: AppliedState) {
+    pub(super) fn apply_state(&self, prev: Option<&AppliedState>, next: &AppliedState) {
         let (Some(clip), Some(container)) = (self.clip.as_ref(), self.container.as_ref()) else {
             return;
         };
@@ -235,6 +237,29 @@ impl Backend {
         let clip_changed = prev.is_none_or(|p| p.clip_frame != next.clip_frame);
         if clip_changed {
             clip.setFrame(cg_rect(next.clip_frame));
+        }
+        let cutouts_changed = prev.is_none_or(|p| p.cutouts != next.cutouts);
+        let mask_changed = cutouts_changed
+            || (!next.cutouts.is_empty()
+                && prev.is_none_or(|p| {
+                    p.clip_frame[2] != next.clip_frame[2]
+                        || p.clip_frame[3] != next.clip_frame[3]
+                }));
+        if mask_changed {
+            let mask = ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone());
+            // SAFETY: main-thread `CALayer` mask update on our layer-backed `ClipView`.
+            unsafe {
+                let clip_layer: *mut AnyObject = msg_send![&**clip, layer];
+                if let Some(layer) = clip_layer.as_ref() {
+                    super::super::apple_mask::apply_clip_mask(
+                        layer,
+                        next.clip_frame[2],
+                        next.clip_frame[3],
+                        &mask,
+                    );
+                }
+            }
+            *clip.ivars().mask.borrow_mut() = mask;
         }
         let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
         if inner_changed {
