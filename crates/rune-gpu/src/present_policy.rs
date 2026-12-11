@@ -177,12 +177,42 @@ pub const fn is_legacy_intel_igpu_device_id(device_id: u32) -> bool {
         )
 }
 
-/// Whether `info` describes a legacy / low-fill-rate Intel integrated GPU (Gen7–Gen11 HD/UHD/
-/// non-Xe Iris) where per-pixel Windfoil outline evaluation during fixed-scale fullscreen glides
-/// saturates fragment throughput.
+/// Case-insensitive ASCII substring search without allocation.
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Parses a 3- or 4-digit Intel UHD model number (including an optional workstation `P` prefix,
+/// e.g. `630`, `P630`, `770`) appearing after the `UHD` token in an adapter name.
+fn parse_intel_uhd_model(name: &str) -> Option<u16> {
+    let mut tokens = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty());
+    tokens.find(|token| token.eq_ignore_ascii_case("uhd"))?;
+    for token in tokens {
+        let digits = token
+            .strip_prefix('P')
+            .or_else(|| token.strip_prefix('p'))
+            .unwrap_or(token);
+        if (3..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return digits.parse::<u16>().ok();
+        }
+    }
+    None
+}
+
+/// Whether `info` describes a legacy / low-fill-rate Intel integrated GPU (Gen7–Gen11 HD,
+/// Gen9.5 UHD 6xx, or non-Xe Iris Plus/Pro) where per-pixel Windfoil outline evaluation during
+/// fixed-scale fullscreen glides saturates fragment throughput.
 ///
-/// Modern Intel Arc and Iris Xe integrated GPUs, all discrete Intel GPUs, Apple Silicon, NVIDIA,
-/// and AMD adapters return `false`.
+/// Modern Gen12+ Intel UHD 7xx (Rocket/Alder/Raptor Lake Xe-LP), Arc, and Iris Xe integrated
+/// GPUs, all discrete Intel GPUs, Apple Silicon, NVIDIA, and AMD adapters return `false`.
 pub fn is_low_fill_rate_intel_igpu(info: &wgpu::AdapterInfo) -> bool {
     if info.vendor != INTEL_VENDOR_ID || info.device_type != wgpu::DeviceType::IntegratedGpu {
         return false;
@@ -195,18 +225,42 @@ pub fn is_low_fill_rate_intel_igpu(info: &wgpu::AdapterInfo) -> bool {
     }
     is_legacy_intel_igpu_device_id(info.device)
         || has_ascii_word_ignore_case(&info.name, "hd")
-        || has_ascii_word_ignore_case(&info.name, "uhd")
+        || matches!(parse_intel_uhd_model(&info.name), Some(600..=699))
         || has_ascii_word_ignore_case(&info.name, "iris")
 }
 
+/// Known software rasterizer name/driver substrings, including WebGL/ANGLE and headless
+/// `DeviceType::Other` adapter strings on native and wasm32.
+const SOFTWARE_RASTERIZER_SUBSTRINGS: &[&str] = &[
+    "swiftshader",
+    "llvmpipe",
+    "lavapipe",
+    "softpipe",
+    "swrast",
+    "microsoft basic render",
+    "mesa offscreen",
+    "software renderer",
+    "software rasterizer",
+];
+
+fn has_software_rasterizer_name(text: &str) -> bool {
+    !text.is_empty()
+        && (SOFTWARE_RASTERIZER_SUBSTRINGS
+            .iter()
+            .any(|token| contains_ascii_ignore_case(text, token))
+            || has_ascii_word_ignore_case(text, "warp"))
+}
+
 fn is_software_rasterizer(info: &wgpu::AdapterInfo) -> bool {
+    let named =
+        has_software_rasterizer_name(&info.name) || has_software_rasterizer_name(&info.driver);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        crate::pick::is_software_info(info)
+        named || crate::pick::is_software_info(info)
     }
     #[cfg(target_arch = "wasm32")]
     {
-        info.device_type == wgpu::DeviceType::Cpu || is_dx12_warp(info)
+        named || info.device_type == wgpu::DeviceType::Cpu || is_dx12_warp(info)
     }
 }
 
