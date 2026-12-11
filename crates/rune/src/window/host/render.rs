@@ -655,7 +655,7 @@ pub(super) fn submit_and_present_window(
     #[cfg(target_os = "linux")]
     crate::window::linux::handover::handed(l, gpu, readback);
     #[cfg(target_os = "windows")]
-    l.native.slot.presented();
+    l.native.slot.presented_surface(l.surface.as_ref());
     #[cfg(target_os = "windows")]
     if (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented() || host.app.rt().wants_present_feedback())
         && !gpu.is_lost()

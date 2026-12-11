@@ -1,6 +1,7 @@
 //! Windows: when a window's or an overlay's swap chain can take its next frame. It holds at most
-//! one frame the compositor hasn't shown (`FRAME_LATENCY`), and its waitable object is signalled
-//! when it can take another. wgpu doesn't wait on it
+//! `desired_maximum_frame_latency` frames (`FRAME_LATENCY = 2` by default, or `1` with explicit
+//! `.frame_latency(1)`) that the compositor hasn't shown, and its waitable semaphore releases one
+//! permit each time a frame finishes presenting. wgpu doesn't wait on it
 //! (`Dx12UseFrameLatencyWaitableObject::DontWait`): a frame that blocked in `acquire` would be
 //! built from the input that came before the wait, and the input that came during it would wait a
 //! frame more. Instead a surface that wants a frame while the swap chain is full arms a reusable
@@ -11,21 +12,30 @@
 #![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
 #[cfg(target_os = "windows")]
-use std::ffi::c_void;
-#[cfg(target_os = "windows")]
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::{
-    CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use crate::time::Instant;
+
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::System::Threading::{
-    CloseThreadpoolWait, CreateThreadpoolWait, GetCurrentProcess, PTP_CALLBACK_INSTANCE, PTP_WAIT,
-    SetThreadpoolWait, WaitForSingleObject, WaitForThreadpoolWaitCallbacks,
+use windows_sys::Win32::Foundation::HANDLE;
+#[cfg(all(test, target_os = "windows"))]
+use windows_sys::Win32::System::Threading::PTP_WAIT;
+
+#[cfg(target_os = "windows")]
+mod tp_wait;
+
+#[cfg(target_os = "windows")]
+use tp_wait::{
+    BoundHandle, DirectDebit, MAX_TICKET, PollOnce, RepayResult, ReusableTpWait, WAIT_PENDING,
+    WAIT_SIGNALLED, WAIT_TIMED_OUT, consume_or_mark_unpaid, poll_once, repay_surplus,
+    unpack_result,
+};
+#[cfg(all(test, target_os = "windows"))]
+use tp_wait::{
+    TpContext, WAIT_FAILED_OUTCOME, pack_result, relative_filetime, tp_wait_callback,
 };
 
 /// Persistent wake sink invoked on the Win32 thread-pool thread with the completed wait's
@@ -42,59 +52,6 @@ const WAIT_MS: u32 = 100;
 /// Consecutive `WAIT_MS` timeouts (5 s) before granting a single unconfirmed fallback probe draw,
 /// in case a swap chain lost a semaphore signal without losing the GPU device.
 const INITIAL_PROBE_TIMEOUTS: u32 = 50;
-
-/// Upper bound on extra non-blocking polls used to drain surplus semaphore counts, in case a
-/// handle is not a semaphore (such as a manual-reset event in tests).
-#[cfg(target_os = "windows")]
-const MAX_DRAIN: usize = 64;
-
-#[cfg(target_os = "windows")]
-const WAIT_PENDING: u8 = 0;
-#[cfg(target_os = "windows")]
-const WAIT_SIGNALLED: u8 = 1;
-#[cfg(target_os = "windows")]
-const WAIT_TIMED_OUT: u8 = 2;
-#[cfg(target_os = "windows")]
-const WAIT_FAILED_OUTCOME: u8 = 3;
-
-#[cfg(target_os = "windows")]
-const OUTCOME_MASK: u64 = 0b11;
-#[cfg(target_os = "windows")]
-const TICKET_SHIFT: u32 = 2;
-/// Maximum monotonic ticket value that fits in the upper 62 bits of `TpContext::completed`.
-#[cfg(target_os = "windows")]
-const MAX_TICKET: u64 = (1u64 << 62) - 1;
-
-#[cfg(target_os = "windows")]
-#[inline]
-const fn pack_result(ticket: u64, outcome: u8) -> u64 {
-    (ticket << TICKET_SHIFT) | ((outcome as u64) & OUTCOME_MASK)
-}
-
-#[cfg(target_os = "windows")]
-#[inline]
-const fn unpack_result(packed: u64) -> (u64, u8) {
-    (packed >> TICKET_SHIFT, (packed & OUTCOME_MASK) as u8)
-}
-
-/// Converts a millisecond timeout into a Win32 relative `FILETIME` for `SetThreadpoolWait`.
-///
-/// - `u32::MAX` (`INFINITE`) returns `None` (`NULL` pointer = wait indefinitely).
-/// - `0` returns a zero `FILETIME` (immediate timeout if unsignalled).
-/// - `1..u32::MAX` returns `-(ms * 10_000)` in 100 ns intervals.
-#[cfg(target_os = "windows")]
-#[inline]
-pub(crate) const fn relative_filetime(timeout_ms: u32) -> Option<FILETIME> {
-    if timeout_ms == u32::MAX {
-        return None;
-    }
-    let rel_100ns = -((timeout_ms as i64) * 10_000);
-    let bits = rel_100ns as u64;
-    Some(FILETIME {
-        dwLowDateTime: bits as u32,
-        dwHighDateTime: (bits >> 32) as u32,
-    })
-}
 
 /// Consecutive `WAIT_MS` timeouts required before granting the next unconfirmed fallback draw.
 /// Starts at `INITIAL_PROBE_TIMEOUTS` (5 s) and doubles after each probe that still gets no
@@ -126,36 +83,112 @@ pub(crate) fn run_wake_guarded_ticket(wake: &(dyn Fn(u64) + Send + Sync), ticket
     run_wake_guarded(&|| wake(ticket))
 }
 
+/// Whether an `Owed` slot is freshly presented, continuing a stall wait, or waiting for one
+/// permit right after repaying all probe debt (`surplus -> 0`).
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OwedWait {
+    /// Freshly presented; no wait has started yet.
+    #[default]
+    Fresh,
+    /// Continuing a stall wait that first entered `SlotState::Waiting` at `started`.
+    Continuing { timeouts: u32, started: Instant },
+    /// All prior probe debt (`surplus`) was just repaid to `0`, leaving `0` permits in the
+    /// semaphore. Wait up to `AFTER_DEBT_RECOVERY_TIMEOUTS` for any slower frame's release; if none
+    /// arrives, request same-device swap-chain recreation rather than granting an uncharged permit.
+    AfterDebtPaid { timeouts: u32, started: Instant },
+}
+
+#[cfg(target_os = "windows")]
+impl OwedWait {
+    #[inline]
+    fn reset_timeouts(self) -> Self {
+        match self {
+            Self::Fresh => Self::Fresh,
+            Self::Continuing { started, .. } | Self::AfterDebtPaid { started, .. } => {
+                Self::Continuing { timeouts: 0, started }
+            }
+        }
+    }
+
+    #[inline]
+    fn elapsed_us(self, now: Instant) -> Option<u64> {
+        match self {
+            Self::Fresh => None,
+            Self::Continuing { started, .. } | Self::AfterDebtPaid { started, .. } => {
+                Some(elapsed_us(started, now))
+            }
+        }
+    }
+
+    #[inline]
+    fn started_or_now(self) -> Instant {
+        match self {
+            Self::Fresh => crate::time::now(),
+            Self::Continuing { started, .. } | Self::AfterDebtPaid { started, .. } => started,
+        }
+    }
+
+    #[inline]
+    fn timeouts_and_started(self) -> (u32, Instant) {
+        match self {
+            Self::Fresh => (0, crate::time::now()),
+            Self::Continuing { timeouts, started } | Self::AfterDebtPaid { timeouts, started } => {
+                (timeouts, started)
+            }
+        }
+    }
+}
+
+/// Mode of an armed `SlotState::Waiting` cycle.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitKind {
+    /// Ordinary backpressure wait toward `timeout_budget(probes)`.
+    Normal { timeouts: u32, probes: u32, surplus: u32 },
+    /// Post-debt-repayment wait (`surplus == 0`): a signal draws normally, whereas
+    /// `AFTER_DEBT_RECOVERY_TIMEOUTS` consecutive timeouts request swap-chain recreation.
+    AfterDebtPaid { timeouts: u32 },
+}
+
 /// Explicit state machine for one surface's swap-chain frame slot.
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SlotState {
-    /// No frame of ours is queued (none yet, swap chain was reset/replaced, or the last draw
-    /// consumed its room).
+    /// No frame of ours has claimed a permit yet on this swap chain (none yet, or swap chain was
+    /// reset/replaced). The next `take_surface` claims one non-blocking permit when signalled
+    /// (`Free -> Claimed`) so a fresh swap chain's initial `M` permits balance `M -> M - 1`
+    /// without ever blocking an initial draw.
     #[default]
     Free,
-    /// Room on the swap chain was already claimed for the upcoming draw (either by
-    /// `settle_window_frame` polling `WAIT_OBJECT_0` right after `presented()`, or by a
-    /// signalled `WakeEvent::FrameSlot` wait completing). The next `take` consumes `Ready -> Free`
-    /// and returns `Take::Draw` without calling `WaitForSingleObject` again.
+    /// Room on the swap chain was already claimed for the upcoming draw with zero unpaid debt
+    /// (by `settle_window_frame` polling `WAIT_OBJECT_0` right after `presented_surface()`, or by
+    /// a signalled `WakeEvent::FrameSlot` wait completing). The next `take` consumes
+    /// `Ready -> Claimed` and returns `Take::Draw` without calling `WaitForSingleObject` again.
     Ready,
+    /// The current draw in `gate()` already consumed its permit (`Free -> Claimed`,
+    /// `Ready -> Claimed`, or `Owed -> Claimed`) with zero unpaid debt. Preserved if the frame
+    /// skips presenting (e.g. unchanged `QuietTimer`) so the next `gate()` never double-takes the
+    /// semaphore; transitions to `Owed` once the frame presents.
+    Claimed,
     /// A single fallback probe draw was granted after `probes` consecutive timeout budgets expired
-    /// with no semaphore signal. Preserves `probes` across `presented` so backoff doubles until a
-    /// real signal arrives.
-    Probing { probes: u32 },
-    /// A frame was presented: the next one waits until the object says the queue has room.
-    /// `timeouts` counts `WAIT_MS` waits that timed out for this queued frame; `probes` counts
-    /// consecutive unconfirmed fallback draws before it without a semaphore signal.
-    Owed { timeouts: u32, probes: u32 },
-    /// Owed, and the reusable thread-pool wait is currently armed for `ticket`.
-    Waiting { ticket: u64, timeouts: u32, probes: u32 },
+    /// with no semaphore signal. Preserves `probes` and increments `surplus` across `presented` so
+    /// backoff doubles and late DXGI completion releases are repaid before granting a new draw.
+    Probing { probes: u32, surplus: u32 },
+    /// A frame was presented: the next draw must first repay `surplus` unpaid-present releases
+    /// (if any) and then take one permit for itself from the waitable semaphore.
+    Owed { wait: OwedWait, probes: u32, surplus: u32 },
+    /// `Owed`, and the reusable thread-pool wait is currently armed for `ticket`, having first
+    /// entered `Waiting` at `started`.
+    Waiting { ticket: u64, kind: WaitKind, started: Instant },
 }
 
 /// One surface's swap chain, as the next frame sees it: an app window's or an overlay's.
 ///
-/// Keeps one persistent duplicated waitable `HANDLE` and one reusable `PTP_WAIT` per live swap
-/// chain so steady-state frames avoid per-frame `DuplicateHandle`, heap-allocated wait contexts,
-/// and blocking `UnregisterWaitEx` calls.
+/// Keeps one persistent duplicated kernel-object identity handle and one reusable `PTP_WAIT` per
+/// live swap chain so steady-state frames avoid per-frame `DuplicateHandle`, heap-allocated wait
+/// contexts, and blocking `UnregisterWaitEx` calls, while automatically resetting stale claims and
+/// debt if the underlying swap chain is replaced.
 #[cfg(target_os = "windows")]
 pub(crate) struct Slot {
     state: SlotState,
@@ -163,8 +196,13 @@ pub(crate) struct Slot {
     next_ticket: u64,
     /// Persistent wake sink configured once per window or overlay (zero per-frame allocation).
     wake: Option<SlotWake>,
+    /// Kernel-object identity bound to all non-`Free` states via `CompareObjectHandles`.
+    bound: Option<BoundHandle>,
     /// Reusable thread-pool wait bound to one duplicated swap-chain kernel object.
     tp: Option<ReusableTpWait>,
+    /// Elapsed microseconds of the most recent completed DXGI wait (preserving original `started`
+    /// across `WAIT_MS` timeout re-arms and `surplus` debt repayment).
+    last_wait_us: Option<u64>,
 }
 
 #[cfg(target_os = "windows")]
@@ -174,7 +212,9 @@ impl Default for Slot {
             state: SlotState::Free,
             next_ticket: 1,
             wake: None,
+            bound: None,
             tp: None,
+            last_wait_us: None,
         }
     }
 }
@@ -193,14 +233,21 @@ pub(crate) enum Take {
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CameBack {
-    /// The waitable object signalled (its count is ours now): draw now.
+    /// The waitable object signalled and all prior unpaid debt is repaid: draw now.
     Ready,
+    /// The waitable object signalled and repaid one or more units of unpaid probe debt
+    /// (`surplus`), but no permit remained for a new draw yet: re-check liveness and re-arm
+    /// without drawing or draining input.
+    DebtPaid,
     /// The wait timed out without a signal: keep backpressure (`Owed`) and re-check GPU and
     /// swap-chain liveness on the gate before re-arming the wait.
     TimedOut,
     /// Consecutive timeouts reached `timeout_budget(probes)` with no signal: allow one fallback
     /// probe draw so a swap chain whose signal was lost can still recover.
     Probe,
+    /// Post-debt-repayment waits timed out repeatedly with no older signal: recreate the swap chain
+    /// on the same device to get a fresh semaphore rather than granting an uncharged permit.
+    RecreateSurface,
     /// The wait returned an unknown or failed outcome: drop the wait (`Free`) and recover with a
     /// conservative non-quiet redraw so `acquire` can inspect the surface and device.
     Failed,
@@ -212,11 +259,17 @@ pub(crate) enum CameBack {
 #[cfg(target_os = "windows")]
 impl CameBack {
     /// Whether this wake belongs to a completed wait and should re-run the frame gate (`Ready`,
-    /// `Probe`, and `Failed` draw; `TimedOut` re-checks GPU and swap-chain liveness and re-arms
-    /// the wait).
+    /// `Probe`, and `Failed` draw; `DebtPaid` and `TimedOut` re-check liveness and re-arm).
     #[inline]
     pub(crate) const fn should_redraw(self) -> bool {
         !matches!(self, Self::Stale)
+    }
+
+    /// Whether DXGI genuinely signalled the waitable semaphore (`Ready` or `DebtPaid`), proving
+    /// authoritative compositor pacing is active.
+    #[inline]
+    pub(crate) const fn is_compositor_signal(self) -> bool {
+        matches!(self, Self::Ready | Self::DebtPaid)
     }
 
     /// Whether the swap chain stayed full past a wait timeout so queued user input should drain in
@@ -229,12 +282,12 @@ impl CameBack {
 
     /// Whether this wake leaves an existing quiet timer frame eligible for `Gate::QuietTimer`.
     ///
-    /// Only a genuine swap-chain signal (`Ready`) or an ignored stale wake (`Stale`) preserves
+    /// Genuine swap-chain signals (`Ready`, `DebtPaid`) and ignored stale wakes (`Stale`) preserve
     /// quiet eligibility; timeout, fallback probe, and failed/unknown wait recovery keep
     /// conservative non-quiet redraws.
     #[inline]
     pub(crate) const fn preserves_quiet_timer(self) -> bool {
-        matches!(self, Self::Ready | Self::Stale)
+        matches!(self, Self::Ready | Self::DebtPaid | Self::Stale)
     }
 
     /// Updates `timer_frame` for this resolved `WakeEvent::FrameSlot` outcome without ever
@@ -253,6 +306,12 @@ fn next_ticket(counter: &mut u64) -> u64 {
     let ticket = *counter;
     *counter = if ticket >= MAX_TICKET { 1 } else { ticket + 1 };
     ticket
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+fn elapsed_us(started: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(started).as_micros()).unwrap_or(u64::MAX)
 }
 
 #[cfg(target_os = "windows")]
@@ -279,8 +338,87 @@ impl Slot {
         matches!(self.state, SlotState::Waiting { .. })
     }
 
+    /// Elapsed microseconds spent waiting for the most recently signalled DXGI swap-chain slot
+    /// (spanning any `WAIT_MS` timeout re-arms or debt repayment), or `None` if unblocked.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn last_wait_us(&self) -> Option<u64> {
+        self.last_wait_us
+    }
+
+    /// Takes and clears the elapsed microseconds of the most recently completed DXGI wait.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn take_last_wait_us(&mut self) -> Option<u64> {
+        self.last_wait_us.take()
+    }
+
     fn alloc_ticket(&mut self) -> u64 {
         next_ticket(&mut self.next_ticket)
+    }
+
+    fn clear_to_free(&mut self) {
+        if matches!(self.state, SlotState::Waiting { .. }) {
+            self.alloc_ticket();
+        }
+        self.tp = None;
+        self.bound = None;
+        self.state = SlotState::Free;
+        self.last_wait_us = None;
+    }
+
+    /// Ensures `self.bound` holds a duplicated handle to `object`. Returns `false` when
+    /// `DuplicateHandle` fails so callers never consume a permit or record unbound claims/debt.
+    fn ensure_bound(&mut self, object: HANDLE) -> bool {
+        if self.bound.as_ref().is_some_and(|b| b.matches_object(object)) {
+            return true;
+        }
+        match BoundHandle::duplicate_from(object) {
+            Some(bound) => {
+                self.bound = Some(bound);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn arm_waiting(
+        &mut self,
+        object: HANDLE,
+        timeout_ms: u32,
+        wake_override: Option<SlotWake>,
+        kind: WaitKind,
+        started: Instant,
+    ) -> Take {
+        if self.tp.as_ref().is_some_and(|tp| !tp.matches_object(object)) {
+            self.tp = None;
+        }
+        let need_new_tp = match (&self.tp, &wake_override) {
+            (Some(tp), Some(w)) => !Arc::ptr_eq(&tp.context().wake, w),
+            (Some(tp), None) => {
+                self.wake.as_ref().is_none_or(|w| !Arc::ptr_eq(&tp.context().wake, w))
+            }
+            (None, _) => true,
+        };
+        let tp = if need_new_tp {
+            self.tp = None;
+            let Some(wake) = wake_override.or_else(|| self.wake.clone()) else {
+                self.clear_to_free();
+                return Take::Draw;
+            };
+            let Some(tp) = ReusableTpWait::new(object, wake) else {
+                self.clear_to_free();
+                return Take::Draw;
+            };
+            self.tp.insert(tp)
+        } else {
+            self.tp.as_mut().expect("ReusableTpWait exists when reused")
+        };
+        let ticket = next_ticket(&mut self.next_ticket);
+        tp.arm(ticket, timeout_ms);
+        self.last_wait_us = None;
+        self.state = SlotState::Waiting { ticket, kind, started };
+        Take::Later
     }
 
     /// Takes room on `surface`'s swap chain inside `gate()`, consuming any pre-acquired `Ready`
@@ -289,60 +427,26 @@ impl Slot {
         self.poll_or_arm(surface_waitable(surface), WAIT_MS, None, false)
     }
 
-    /// Polls or arms `surface`'s DX12 waitable object immediately after `presented()` (inside
-    /// `settle_window_frame`) before requesting another redraw.
-    ///
-    /// - If room is already open (`Take::Draw`), enters `SlotState::Ready` so the next `gate()`
-    ///   consumes it cleanly without double-taking the semaphore.
-    /// - If full (`Take::Later`), arms the reusable thread-pool wait so `WakeEvent::FrameSlot`
-    ///   wakes the loop at VBlank, skipping the wasted pre-VBlank `RedrawRequested` turn.
+    /// Polls or arms `surface`'s DX12 waitable object immediately after `presented_surface()`
+    /// (inside `settle_window_frame`) before requesting another redraw.
     pub(crate) fn arm_after_present_surface(&mut self, surface: &wgpu::Surface) -> Take {
         self.poll_or_arm(surface_waitable(surface), WAIT_MS, None, true)
     }
 
     #[cfg(test)]
-    pub(crate) fn arm_after_present(&mut self, waitable: Option<HANDLE>) -> Take {
-        self.poll_or_arm(waitable, WAIT_MS, None, true)
-    }
-
+    pub(crate) fn arm_after_present(&mut self, waitable: Option<HANDLE>) -> Take { self.poll_or_arm(waitable, WAIT_MS, None, true) }
     #[cfg(test)]
-    pub(crate) fn arm_after_present_with_timeout(
-        &mut self,
-        waitable: Option<HANDLE>,
-        timeout_ms: u32,
-    ) -> Take {
-        self.poll_or_arm(waitable, timeout_ms, None, true)
-    }
-
+    pub(crate) fn arm_after_present_with_timeout(&mut self, waitable: Option<HANDLE>, timeout_ms: u32) -> Take { self.poll_or_arm(waitable, timeout_ms, None, true) }
     #[cfg(test)]
-    pub(crate) fn take_persistent(&mut self, waitable: Option<HANDLE>) -> Take {
-        self.poll_or_arm(waitable, WAIT_MS, None, false)
-    }
-
+    pub(crate) fn take_persistent(&mut self, waitable: Option<HANDLE>) -> Take { self.poll_or_arm(waitable, WAIT_MS, None, false) }
     #[cfg(test)]
-    pub(crate) fn take_persistent_with_timeout(&mut self, waitable: Option<HANDLE>, timeout_ms: u32) -> Take {
-        self.poll_or_arm(waitable, timeout_ms, None, false)
-    }
-
-    /// The frame about to draw takes the swap chain's room, or waits for it. `waitable` is the
-    /// swap chain's object; `wake` asks the loop for the frame from the thread-pool thread.
+    pub(crate) fn take_persistent_with_timeout(&mut self, waitable: Option<HANDLE>, timeout_ms: u32) -> Take { self.poll_or_arm(waitable, timeout_ms, None, false) }
     #[cfg(test)]
-    pub(crate) fn take(&mut self, waitable: Option<HANDLE>, wake: impl Fn() + Send + 'static) -> Take {
-        self.take_with_timeout(waitable, WAIT_MS, wake)
-    }
-
+    pub(crate) fn take(&mut self, waitable: Option<HANDLE>, wake: impl Fn() + Send + 'static) -> Take { self.take_with_timeout(waitable, WAIT_MS, wake) }
     #[cfg(test)]
-    pub(crate) fn take_with_timeout(
-        &mut self,
-        waitable: Option<HANDLE>,
-        timeout_ms: u32,
-        wake: impl Fn() + Send + 'static,
-    ) -> Take {
+    pub(crate) fn take_with_timeout(&mut self, waitable: Option<HANDLE>, timeout_ms: u32, wake: impl Fn() + Send + 'static) -> Take {
         let wake = std::sync::Mutex::new(wake);
-        let sink: SlotWake = Arc::new(move |_| {
-            let guard = wake.lock().unwrap_or_else(|e| e.into_inner());
-            guard();
-        });
+        let sink: SlotWake = Arc::new(move |_| { (wake.lock().unwrap_or_else(|e| e.into_inner()))(); });
         self.poll_or_arm(waitable, timeout_ms, Some(sink), false)
     }
 
@@ -353,95 +457,97 @@ impl Slot {
         wake_override: Option<SlotWake>,
         preserve_ready: bool,
     ) -> Take {
+        let Some(object) = waitable else {
+            self.clear_to_free();
+            return Take::Draw;
+        };
+        // Claims, waits, probes, and unpaid debt belong strictly to one kernel semaphore object
+        // (`CompareObjectHandles`). In-place `ResizeBuffers` duplicates match; a replaced kernel
+        // object drops stale claims/debt cleanly before proceeding on the new swap chain.
+        if self.bound.as_ref().is_some_and(|b| !b.matches_object(object)) {
+            let was_owed_take = !preserve_ready && matches!(self.state, SlotState::Owed { .. });
+            self.clear_to_free();
+            if was_owed_take {
+                self.state = SlotState::Owed { wait: OwedWait::Fresh, probes: 0, surplus: 0 };
+            }
+        }
         match self.state {
-            SlotState::Free | SlotState::Probing { .. } => {
-                if waitable.is_none() {
-                    self.tp = None;
+            SlotState::Free => {
+                if !preserve_ready {
+                    self.last_wait_us = None;
+                    if !self.ensure_bound(object) {
+                        self.clear_to_free();
+                        return Take::Draw;
+                    }
+                    match poll_once(object) {
+                        PollOnce::Signalled => self.state = SlotState::Claimed,
+                        PollOnce::TimedOut => self.bound = None,
+                        PollOnce::Failed => self.clear_to_free(),
+                    }
                 }
                 Take::Draw
             }
             SlotState::Ready => {
-                if waitable.is_none() {
-                    self.tp = None;
-                }
                 if !preserve_ready {
-                    self.state = SlotState::Free;
+                    self.state = SlotState::Claimed;
                 }
                 Take::Draw
             }
-            // A resize configures the same swap chain again (`ResizeBuffers`): its kernel
-            // semaphore and count survive even though wgpu closes its old handle and fetches a new
-            // one, so a wait armed on a duplicated handle still wakes, and a frame owed before the
-            // configure still waits after it. Only a replaced or lost swap chain starts afresh
-            // (`reset`, or `waitable` disappearing).
+            SlotState::Claimed | SlotState::Probing { .. } => Take::Draw,
             SlotState::Waiting { .. } => {
-                if waitable.is_some() {
+                if self.tp.as_ref().is_some_and(|tp| tp.matches_object(object)) {
                     Take::Later
                 } else {
-                    self.tp = None;
-                    self.state = SlotState::Free;
+                    self.clear_to_free();
                     Take::Draw
                 }
             }
-            SlotState::Owed { timeouts, probes } => {
-                let Some(object) = waitable else {
-                    self.tp = None;
-                    self.state = SlotState::Free;
+            SlotState::Owed { wait, probes, surplus } => {
+                if !self.ensure_bound(object) {
+                    self.clear_to_free();
                     return Take::Draw;
-                };
-                if self.tp.as_ref().is_some_and(|tp| !tp.matches_object(object)) {
-                    self.tp = None;
                 }
-                // SAFETY: the swap chain's live object; a zero timeout only polls it (and takes
-                // its count when it's signalled).
-                match unsafe { WaitForSingleObject(object, 0) } {
-                    WAIT_OBJECT_0 => {
-                        // A frame drawn without taking the count (after `reset`, or a fallback
-                        // probe) leaves a surplus count in the semaphore: drain them so later
-                        // frames keep waiting for the compositor. Bounded in case the handle is
-                        // not a semaphore.
-                        for _ in 0..MAX_DRAIN {
-                            // SAFETY: `object` is the swap chain's live waitable handle; zero
-                            // timeout polls without blocking.
-                            if unsafe { WaitForSingleObject(object, 0) } != WAIT_OBJECT_0 {
-                                break;
+                // Repay all unpaid probe/direct-present debt (`surplus`) BEFORE claiming a permit
+                // for the next draw so late releases never authorize an over-budget draw.
+                let (effective_wait, effective_probes, debt_just_cleared) =
+                    match repay_surplus(object, surplus) {
+                        RepayResult::Failed => {
+                            self.clear_to_free();
+                            return Take::Draw;
+                        }
+                        RepayResult::Pending { remaining, repaid_any } => {
+                            let (w, p) = if repaid_any { (wait.reset_timeouts(), 0) } else { (wait, probes) };
+                            let (timeouts, started) = w.timeouts_and_started();
+                            return self.arm_waiting(object, timeout_ms, wake_override, WaitKind::Normal { timeouts, probes: p, surplus: remaining }, started);
+                        }
+                        RepayResult::Cleared { repaid_any } => {
+                            if repaid_any {
+                                (wait.reset_timeouts(), 0, true)
+                            } else {
+                                (wait, probes, false)
                             }
                         }
-                        self.state = if preserve_ready { SlotState::Ready } else { SlotState::Free };
+                    };
+                match poll_once(object) {
+                    PollOnce::Signalled => {
+                        self.last_wait_us = effective_wait.elapsed_us(crate::time::now());
+                        self.state =
+                            if preserve_ready { SlotState::Ready } else { SlotState::Claimed };
                         Take::Draw
                     }
-                    WAIT_TIMEOUT => {
-                        let need_new_tp = match (&self.tp, &wake_override) {
-                            (Some(tp), Some(w)) => !Arc::ptr_eq(&tp.context().wake, w),
-                            (Some(tp), None) => {
-                                self.wake.as_ref().is_none_or(|w| !Arc::ptr_eq(&tp.context().wake, w))
-                            }
-                            (None, _) => true,
-                        };
-                        let tp = if need_new_tp {
-                            self.tp = None;
-                            let Some(wake) = wake_override.or_else(|| self.wake.clone()) else {
-                                self.state = SlotState::Free;
-                                return Take::Draw;
-                            };
-                            let Some(tp) = ReusableTpWait::new(object, wake) else {
-                                self.state = SlotState::Free;
-                                return Take::Draw;
-                            };
-                            self.tp.insert(tp)
+                    PollOnce::TimedOut => {
+                        let (kind, started) = if debt_just_cleared {
+                            (WaitKind::AfterDebtPaid { timeouts: 0 }, effective_wait.started_or_now())
+                        } else if let OwedWait::AfterDebtPaid { timeouts, started } = effective_wait {
+                            (WaitKind::AfterDebtPaid { timeouts }, started)
                         } else {
-                            self.tp.as_mut().expect("ReusableTpWait exists when reused")
+                            let (timeouts, started) = effective_wait.timeouts_and_started();
+                            (WaitKind::Normal { timeouts, probes: effective_probes, surplus: 0 }, started)
                         };
-                        let ticket = next_ticket(&mut self.next_ticket);
-                        tp.arm(ticket, timeout_ms);
-                        self.state = SlotState::Waiting { ticket, timeouts, probes };
-                        Take::Later
+                        self.arm_waiting(object, timeout_ms, wake_override, kind, started)
                     }
-                    // `WAIT_FAILED` or `WAIT_ABANDONED`: handle is no longer valid; let acquire
-                    // inspect the surface rather than looping on a dead waitable object.
-                    _ => {
-                        self.tp = None;
-                        self.state = SlotState::Free;
+                    PollOnce::Failed => {
+                        self.clear_to_free();
                         Take::Draw
                     }
                 }
@@ -450,25 +556,15 @@ impl Slot {
     }
 
     /// The armed wait came back for `ticket`.
-    ///
-    /// - Stale ticket (wrong ticket, zero ticket, not waiting, or active wait has not written a
-    ///   completion yet): O(1) no-op returning `CameBack::Stale`.
-    /// - Signalled: enters `SlotState::Ready` (preserving the reusable `PTP_WAIT` for future
-    ///   frames) and returns `CameBack::Ready`.
-    /// - Timed out: keeps backpressure (`Owed`) until the next gate checks liveness and re-arms,
-    ///   granting at most exponentially backed-off probe draws (`Probing`) if the object never
-    ///   signals.
-    /// - Failed/unknown: drops the reusable wait (`Free`) and returns `CameBack::Failed` for
-    ///   conservative non-quiet recovery.
     pub(crate) fn came_back(&mut self, ticket: u64) -> CameBack {
-        let SlotState::Waiting { ticket: active, timeouts, probes } = self.state else {
+        let SlotState::Waiting { ticket: active, kind, started } = self.state else {
             return CameBack::Stale;
         };
         if ticket == 0 || ticket != active {
             return CameBack::Stale;
         }
         let Some(tp) = self.tp.as_ref() else {
-            self.state = SlotState::Free;
+            self.clear_to_free();
             return CameBack::Failed;
         };
         let (done_ticket, outcome) = unpack_result(tp.context().completed.load(Ordering::Acquire));
@@ -476,49 +572,193 @@ impl Slot {
             return CameBack::Stale;
         }
         match outcome {
-            WAIT_SIGNALLED => {
-                self.state = SlotState::Ready;
-                CameBack::Ready
-            }
-            WAIT_TIMED_OUT => {
-                let next_timeouts = timeouts.saturating_add(1);
-                if next_timeouts >= timeout_budget(probes) {
-                    self.state = SlotState::Probing { probes: probes.saturating_add(1) };
-                    CameBack::Probe
-                } else {
-                    self.state = SlotState::Owed { timeouts: next_timeouts, probes };
-                    CameBack::TimedOut
+            WAIT_SIGNALLED => match kind {
+                WaitKind::AfterDebtPaid { .. } | WaitKind::Normal { surplus: 0, .. } => {
+                    self.last_wait_us = Some(elapsed_us(started, crate::time::now()));
+                    self.state = SlotState::Ready;
+                    CameBack::Ready
                 }
-            }
+                WaitKind::Normal { surplus, .. } => {
+                    // The signalled threadpool wait already consumed one permit: apply it to
+                    // `surplus` first, repay any extra available debt, and only authorize `Ready`
+                    // if debt reaches 0 AND one more permit is available for the new draw.
+                    let remaining = match repay_surplus(tp.dup, surplus - 1) {
+                        RepayResult::Cleared { .. } => 0,
+                        RepayResult::Pending { remaining, .. } => remaining,
+                        RepayResult::Failed => {
+                            self.clear_to_free();
+                            return CameBack::Failed;
+                        }
+                    };
+                    if remaining == 0 {
+                        match poll_once(tp.dup) {
+                            PollOnce::Signalled => {
+                                self.last_wait_us = Some(elapsed_us(started, crate::time::now()));
+                                self.state = SlotState::Ready;
+                                return CameBack::Ready;
+                            }
+                            PollOnce::TimedOut => {}
+                            PollOnce::Failed => {
+                                self.clear_to_free();
+                                return CameBack::Failed;
+                            }
+                        }
+                    }
+                    let wait = if remaining == 0 {
+                        OwedWait::AfterDebtPaid { timeouts: 0, started }
+                    } else {
+                        OwedWait::Continuing { timeouts: 0, started }
+                    };
+                    self.state = SlotState::Owed { wait, probes: 0, surplus: remaining };
+                    CameBack::DebtPaid
+                }
+            },
+            WAIT_TIMED_OUT => match kind {
+                WaitKind::AfterDebtPaid { timeouts } => {
+                    const AFTER_DEBT_RECOVERY_TIMEOUTS: u32 = 5;
+                    let next = timeouts.saturating_add(1);
+                    if next >= AFTER_DEBT_RECOVERY_TIMEOUTS {
+                        // Probe retired and 500 ms passed with no older signal: ask the host to
+                        // recreate the swap chain with a fresh semaphore (never mint an uncharged permit).
+                        self.last_wait_us = Some(elapsed_us(started, crate::time::now()));
+                        self.state = SlotState::Owed {
+                            wait: OwedWait::Continuing { timeouts: 0, started },
+                            probes: 0,
+                            surplus: 0,
+                        };
+                        CameBack::RecreateSurface
+                    } else {
+                        self.state = SlotState::Owed {
+                            wait: OwedWait::AfterDebtPaid { timeouts: next, started },
+                            probes: 0,
+                            surplus: 0,
+                        };
+                        CameBack::TimedOut
+                    }
+                }
+                WaitKind::Normal { timeouts, probes, surplus } => {
+                    let next_timeouts = timeouts.saturating_add(1);
+                    if next_timeouts >= timeout_budget(probes) {
+                        self.state =
+                            SlotState::Probing { probes: probes.saturating_add(1), surplus };
+                        CameBack::Probe
+                    } else {
+                        self.state = SlotState::Owed {
+                            wait: OwedWait::Continuing { timeouts: next_timeouts, started },
+                            probes,
+                            surplus,
+                        };
+                        CameBack::TimedOut
+                    }
+                }
+            },
             _ => {
-                self.tp = None;
-                self.state = SlotState::Free;
+                self.clear_to_free();
                 CameBack::Failed
             }
         }
     }
 
-    /// A frame was presented. Preserves consecutive fallback-probe count when the frame was
-    /// granted as a timeout probe; resets it after any confirmed draw.
+    /// A frame was presented on `surface`. Preserves consecutive fallback-probe count when granted
+    /// as a timeout probe; balances direct presents (hidden launcher or handover frames that
+    /// bypassed `take_surface`) against `surface`'s waitable semaphore without draining `M > 1`.
+    pub(crate) fn presented_surface(&mut self, surface: Option<&wgpu::Surface<'_>>) {
+        self.presented_waitable(surface.and_then(surface_waitable));
+    }
+
+    #[cfg(test)]
     pub(crate) fn presented(&mut self) {
-        let probes = match self.state {
-            SlotState::Probing { probes } => probes,
-            SlotState::Waiting { .. } => {
-                // Disarm any in-flight wait before a subsequent frame can reuse `self.tp`.
-                if let Some(tp) = self.tp.as_mut() {
-                    tp.disarm();
-                }
-                0
-            }
-            SlotState::Free | SlotState::Ready | SlotState::Owed { .. } => 0,
+        if matches!(self.state, SlotState::Free) {
+            self.state = SlotState::Owed { wait: OwedWait::Fresh, probes: 0, surplus: 0 };
+            return;
+        }
+        self.presented_waitable(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn presented_handle(&mut self, waitable: Option<HANDLE>) {
+        self.presented_waitable(waitable);
+    }
+
+    fn apply_direct_debit(&mut self, waitable: Option<HANDLE>, base_surplus: u32) -> Option<u32> {
+        let Some(object) = waitable else {
+            return Some(base_surplus);
         };
-        self.state = SlotState::Owed { timeouts: 0, probes };
+        if !self.ensure_bound(object) {
+            self.clear_to_free();
+            return None;
+        }
+        match consume_or_mark_unpaid(Some(object)) {
+            DirectDebit::Paid => Some(base_surplus),
+            DirectDebit::Unpaid => Some(base_surplus.saturating_add(1)),
+            DirectDebit::Failed => {
+                self.clear_to_free();
+                None
+            }
+        }
+    }
+
+    fn presented_waitable(&mut self, waitable: Option<HANDLE>) {
+        if let Some(object) = waitable
+            && self.bound.as_ref().is_some_and(|b| !b.matches_object(object))
+        {
+            self.clear_to_free();
+        }
+        let (probes, surplus) = match self.state {
+            SlotState::Claimed | SlotState::Ready => {
+                if let Some(object) = waitable && !self.ensure_bound(object) {
+                    self.clear_to_free();
+                    return;
+                }
+                (0, 0)
+            }
+            SlotState::Probing { probes, surplus } => {
+                if let Some(object) = waitable && !self.ensure_bound(object) {
+                    self.clear_to_free();
+                    return;
+                }
+                (probes, surplus.saturating_add(1))
+            }
+            SlotState::Free => {
+                if waitable.is_none() {
+                    return;
+                }
+                let Some(surplus) = self.apply_direct_debit(waitable, 0) else { return; };
+                (0, surplus)
+            }
+            SlotState::Owed { surplus, .. } => {
+                let Some(surplus) = self.apply_direct_debit(waitable, surplus) else { return; };
+                (0, surplus)
+            }
+            SlotState::Waiting { ticket, kind, .. } => {
+                // Disarm without cancelling already-triggered callbacks (`cancel_pending = 0`) so
+                // any `WAIT_OBJECT_0` semaphore consumption reconciles cleanly before we debit.
+                let already_signalled = self.tp.as_mut().is_some_and(|tp| tp.disarm(ticket));
+                self.alloc_ticket();
+                let base_surplus = match kind {
+                    WaitKind::Normal { surplus, .. } => surplus,
+                    WaitKind::AfterDebtPaid { .. } => 0,
+                };
+                if already_signalled {
+                    if let Some(object) = waitable && !self.ensure_bound(object) {
+                        self.clear_to_free();
+                        return;
+                    }
+                    (0, base_surplus)
+                } else {
+                    let Some(surplus) = self.apply_direct_debit(waitable, base_surplus) else {
+                        return;
+                    };
+                    (0, surplus)
+                }
+            }
+        };
+        self.state = SlotState::Owed { wait: OwedWait::Fresh, probes, surplus };
     }
 
     /// The swap chain was configured in place (`ResizeBuffers`): on success it is the same swap
-    /// chain and keeps its waitable semaphore and count, so any `Ready`, `Owed`, `Probing`, or
-    /// `Waiting` state stays; on failure wgpu dropped the swap chain, so any outstanding wait and
-    /// duplicated handle are cleared.
+    /// chain and keeps its waitable semaphore and count, so any active state stays; on failure
+    /// wgpu dropped the swap chain, so any outstanding wait and duplicated handle are cleared.
     pub(crate) fn reconfigured(&mut self, ok: bool) {
         if !ok {
             self.reset();
@@ -526,190 +766,34 @@ impl Slot {
     }
 
     /// The swap chain was replaced or dropped: disarms and releases the reusable thread-pool wait
-    /// and duplicated handle, resets to `Free`, and advances the monotonic ticket so any queued
-    /// `WakeEvent::FrameSlot` from before the reset is ignored.
+    /// and duplicated handles, resets to `Free`, clears any recorded wait duration, and advances
+    /// the monotonic ticket so any queued `WakeEvent::FrameSlot` from before the reset is ignored.
     pub(crate) fn reset(&mut self) {
         self.tp = None;
+        self.bound = None;
         self.state = SlotState::Free;
+        self.last_wait_us = None;
         self.alloc_ticket();
     }
 
     #[cfg(test)]
-    pub(crate) fn state(&self) -> SlotState {
-        self.state
-    }
-
+    pub(crate) fn state(&self) -> SlotState { self.state }
     #[cfg(test)]
     pub(crate) fn active_ticket(&self) -> Option<u64> {
-        match self.state {
-            SlotState::Waiting { ticket, .. } => Some(ticket),
-            _ => None,
-        }
+        match self.state { SlotState::Waiting { ticket, .. } => Some(ticket), _ => None }
     }
-
     #[cfg(test)]
     pub(crate) fn tp_matches_handle(&self, handle: HANDLE) -> bool {
         self.tp.as_ref().is_some_and(|tp| tp.matches_object(handle))
     }
-
     #[cfg(test)]
-    pub(crate) fn tp_wait_raw(&self) -> Option<PTP_WAIT> {
-        self.tp.as_ref().map(|tp| tp.tp)
-    }
-
+    pub(crate) fn tp_wait_raw(&self) -> Option<PTP_WAIT> { self.tp.as_ref().map(|tp| tp.tp) }
     #[cfg(test)]
     pub(crate) fn inject_test_outcome(&self, outcome: u8) {
-        let SlotState::Waiting { ticket, .. } = self.state else {
-            panic!("expected SlotState::Waiting");
-        };
+        let SlotState::Waiting { ticket, .. } = self.state else { panic!("expected SlotState::Waiting"); };
         let tp = self.tp.as_ref().expect("expected ReusableTpWait while Waiting");
-        tp.context()
-            .completed
-            .store(pack_result(ticket, outcome), Ordering::Release);
+        tp.context().completed.store(pack_result(ticket, outcome), Ordering::Release);
     }
-}
-
-/// Shared state handed to the Win32 thread-pool wait callback (`tp_wait_callback`).
-#[cfg(target_os = "windows")]
-pub(crate) struct TpContext {
-    wake: SlotWake,
-    /// Ticket armed for the active wait cycle (`0` when disarmed).
-    armed_ticket: AtomicU64,
-    /// Packed `(ticket, outcome)` written before `wake(ticket)` fires.
-    completed: AtomicU64,
-}
-
-#[cfg(target_os = "windows")]
-impl TpContext {
-    pub(crate) fn new(wake: SlotWake) -> Self {
-        Self {
-            wake,
-            armed_ticket: AtomicU64::new(0),
-            completed: AtomicU64::new(0),
-        }
-    }
-}
-
-/// Persistent Win32 thread-pool wait (`CreateThreadpoolWait` / `SetThreadpoolWait`) paired with
-/// one duplicated copy of the swap chain's waitable object, so steady-state frames re-arm the
-/// same wait object without duplicating/closing handles or blocking in `UnregisterWaitEx`.
-#[cfg(target_os = "windows")]
-struct ReusableTpWait {
-    tp: PTP_WAIT,
-    dup: HANDLE,
-    context: *mut TpContext,
-}
-
-#[cfg(target_os = "windows")]
-impl ReusableTpWait {
-    fn new(object: HANDLE, wake: SlotWake) -> Option<Self> {
-        let mut dup: HANDLE = std::ptr::null_mut();
-        // SAFETY: duplicates a live waitable handle of this process into this process so wgpu
-        // closing its handle on `ResizeBuffers` never leaves an armed wait on a closed handle.
-        let ok = unsafe {
-            DuplicateHandle(
-                GetCurrentProcess(),
-                object,
-                GetCurrentProcess(),
-                &mut dup,
-                0,
-                0,
-                DUPLICATE_SAME_ACCESS,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        let context = Box::into_raw(Box::new(TpContext::new(wake)));
-        // SAFETY: `context` lives until `Drop` disarms `tp` and waits for all callbacks to finish.
-        // Passing null for `pcbe` binds to the default process thread pool.
-        let tp = unsafe {
-            CreateThreadpoolWait(Some(tp_wait_callback), context.cast(), std::ptr::null())
-        };
-        if tp == 0 {
-            // SAFETY: `CreateThreadpoolWait` failed, so both `context` and `dup` are exclusively
-            // owned here with no callbacks referencing them.
-            unsafe {
-                drop(Box::from_raw(context));
-                CloseHandle(dup);
-            }
-            return None;
-        }
-        Some(Self { tp, dup, context })
-    }
-
-    fn matches_object(&self, object: HANDLE) -> bool {
-        // SAFETY: `self.dup` is a live duplicated handle owned by `self` and `object` is the
-        // swap chain's live waitable handle. `CompareObjectHandles` (Windows 10+) returns
-        // non-zero iff both handles refer to the same underlying kernel object.
-        unsafe { CompareObjectHandles(self.dup, object) != 0 }
-    }
-
-    fn context(&self) -> &TpContext {
-        // SAFETY: `self.context` is a live `Box<TpContext>` allocated in `new` and freed only in
-        // `Drop` after `WaitForThreadpoolWaitCallbacks(self.tp, 1)` returns.
-        unsafe { &*self.context }
-    }
-
-    fn arm(&mut self, ticket: u64, timeout_ms: u32) {
-        self.context().armed_ticket.store(ticket, Ordering::Release);
-        let timeout = relative_filetime(timeout_ms);
-        let pft = timeout.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-        // SAFETY: `self.tp` and `self.dup` are live handles owned by `self`; `pft` points to the
-        // stack `FILETIME` for the duration of `SetThreadpoolWait` (which copies it before
-        // returning) or is null for an infinite wait.
-        unsafe {
-            SetThreadpoolWait(self.tp, self.dup, pft);
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.context().armed_ticket.store(0, Ordering::Release);
-        // SAFETY: `self.tp` is live; passing a null handle and null timeout stops new callbacks
-        // from being queued, and `WaitForThreadpoolWaitCallbacks(..., 1)` cancels pending ones and
-        // blocks until any running callback returns.
-        unsafe {
-            SetThreadpoolWait(self.tp, std::ptr::null_mut(), std::ptr::null());
-            WaitForThreadpoolWaitCallbacks(self.tp, 1);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for ReusableTpWait {
-    fn drop(&mut self) {
-        self.disarm();
-        // SAFETY: `disarm()` has cancelled pending callbacks and waited for every running callback
-        // to return, so `self.tp`, `self.context`, and `self.dup` have no concurrent users.
-        unsafe {
-            CloseThreadpoolWait(self.tp);
-            drop(Box::from_raw(self.context));
-            CloseHandle(self.dup);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" fn tp_wait_callback(
-    _instance: PTP_CALLBACK_INSTANCE,
-    context: *mut c_void,
-    _wait: PTP_WAIT,
-    wait_result: u32,
-) {
-    // SAFETY: `context` is the `Box<TpContext>` allocated by `ReusableTpWait::new`, guaranteed to
-    // outlive every callback invocation because `Drop` waits for all callbacks to finish first.
-    let ctx = unsafe { &*(context.cast::<TpContext>()) };
-    let ticket = ctx.armed_ticket.load(Ordering::Acquire);
-    if ticket == 0 {
-        return;
-    }
-    let outcome = match wait_result {
-        WAIT_OBJECT_0 => WAIT_SIGNALLED,
-        WAIT_TIMEOUT => WAIT_TIMED_OUT,
-        _ => WAIT_FAILED_OUTCOME,
-    };
-    ctx.completed.store(pack_result(ticket, outcome), Ordering::Release);
-    let _ = run_wake_guarded_ticket(ctx.wake.as_ref(), ticket);
 }
 
 #[cfg(test)]

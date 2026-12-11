@@ -455,7 +455,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         layer.note_presented();
     }
     #[cfg(target_os = "windows")]
-    live.slot.presented();
+    live.slot.presented_surface(Some(&live.surface));
     frame::record_presented(overlay.prewarm);
     crate::render::gpu_events::presented();
     if !gpu.is_lost() {

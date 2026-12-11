@@ -451,7 +451,7 @@ impl WindowFrame<'_> {
         }
         #[cfg(target_os = "windows")]
         {
-            // Poll or arm the DXGI waitable handle right after `presented()` only when the
+            // Poll or arm the DXGI waitable handle right after `presented_surface()` only when the
             // window is uncovered, not minimized, and not currently deferred by `FrameCap`
             // (`ambient_fps` / `unfocused_fps`). Covered, minimized, or cap-deferred windows
             // fall back to `l.request_redraw()` so 1 FPS unfocused animations and covered
