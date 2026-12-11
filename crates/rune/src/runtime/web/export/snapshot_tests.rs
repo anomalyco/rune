@@ -452,6 +452,7 @@ fn tx_snapshot_static_html_runs_synchronously_and_respects_live_only() {
     assert!(snap.body.contains("Instant Resume"));
     assert!(!snap.to_fragment().contains("secret-value"));
     assert_eq!(snap.redacted_secure_count, 1);
+    let captured_len = snap.byte_len();
 
     // Erased variant delivers synchronously without triggering a rebuild.
     let stale_erased = rt.update_if(|_, tx| {
@@ -464,7 +465,7 @@ fn tx_snapshot_static_html_runs_synchronously_and_respects_live_only() {
         false
     });
     assert!(!stale_erased);
-    assert_eq!(rt.state.erased_len, snap.byte_len());
+    assert_eq!(rt.state.erased_len, captured_len);
 
     rt.frame(0.0);
     assert_eq!(VIEW_CALLS.with(Cell::get), builds_before, "live_only captures must not rebuild view");
