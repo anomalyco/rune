@@ -1,5 +1,5 @@
-//! Control, feedback, and media metrics (`FocusRingMetrics`, `RadioLook`, `BadgeMetrics`,
-//! `CalloutMetrics`, `ImageZoomMetrics`) and their [`Kit`] accessors.
+//! Control, feedback, and media metrics (`FocusRingMetrics`, `IconButtonLook`, `RadioLook`,
+//! `BadgeMetrics`, `CalloutMetrics`, `ImageZoomMetrics`) and their [`Kit`] accessors.
 
 use rune::Color;
 
@@ -41,6 +41,52 @@ impl FocusRingMetrics {
     pub fn inset(width: f32) -> FocusRingMetrics {
         let w = non_neg(width);
         FocusRingMetrics { width: w, offset: -w }
+    }
+}
+
+/// Theme-level surface and ink overrides for active (`pressed(true)` or `expanded(true)`)
+/// [`IconButton`](crate::IconButton) toggles.
+///
+/// Every field defaults to `None`, preserving each variant's built-in active treatment (reusing
+/// the variant's `pressed` fill, default hover overlay, and variant-specific active ink). Set any
+/// subset on [`Kit::metrics`](crate::Kit::metrics) (`metrics.icon_button_look`) to give active
+/// toggle buttons one consistent theme-wide surface treatment.
+///
+/// ```
+/// # use rune::Color;
+/// # use rune_kit_core::{IconButton, IconButtonLook, IconButtonVariant, Kit};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.icon_button_look = Some(IconButtonLook {
+///     active_fill: Some(Color { r: 0.2, g: 0.4, b: 0.8, a: 0.2 }),
+///     active_hover: Some(Color { r: 0.2, g: 0.4, b: 0.8, a: 0.3 }),
+///     active_ink: Some(k.c.text_accent),
+/// });
+/// let btn = IconButton::new(k.glyph.copy)
+///     .variant(IconButtonVariant::Ghost)
+///     .pressed(true)
+///     .label("Highlight")
+///     .build(&k)
+///     .key("toggle");
+/// assert_eq!(btn.key_ref(), Some("toggle"));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IconButtonLook {
+    /// Optional fill colour for an active toggle button (`None` keeps the variant's `pressed`
+    /// fill).
+    pub active_fill: Option<Color>,
+    /// Optional hover overlay colour over an active toggle button (`None` keeps the variant's
+    /// active hover overlay).
+    pub active_hover: Option<Color>,
+    /// Optional glyph ink colour for an active toggle button (`None` keeps the variant's
+    /// built-in active ink).
+    pub active_ink: Option<Color>,
+}
+
+impl IconButtonLook {
+    /// The built-in look: every override is `None`, keeping each variant's default active fill,
+    /// hover overlay, and ink.
+    pub fn kit(_k: &Kit) -> IconButtonLook {
+        IconButtonLook::default()
     }
 }
 
@@ -230,6 +276,10 @@ impl Kit {
         let width = non_neg(m.width);
         let offset = if m.offset.is_finite() { m.offset } else { 0.0 };
         FocusRingMetrics { width, offset }
+    }
+
+    pub(crate) fn icon_button_look(&self) -> IconButtonLook {
+        self.metrics.icon_button_look.unwrap_or_else(|| IconButtonLook::kit(self))
     }
 
     pub(crate) fn radio_look(&self) -> RadioLook {

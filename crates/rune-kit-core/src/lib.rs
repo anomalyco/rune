@@ -385,7 +385,8 @@ pub use tokens::legible::legible;
 pub use tokens::legible::legible_on_all;
 pub use tokens::metrics::{
     BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, DialogMetrics, FieldMetrics,
-    FocusRingMetrics, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuMetrics, Metrics, PopoverMetrics,
+    FocusRingMetrics, IconButtonLook, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuMetrics, Metrics,
+    PopoverMetrics,
     PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook, SegmentedMetrics, SelectMetrics,
     StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
 };
