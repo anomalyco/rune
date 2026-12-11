@@ -66,12 +66,18 @@ fn step_enabled(count: usize, current: usize, forward: bool) -> Option<usize> {
     headless::RovingFocus::horizontal().wrap(true).active(Some(current)).step(step, count, |_| false)
 }
 
-fn dismiss_scrim(s: &mut AnyState, tx: &mut Tx, closers: &Closers, set: &OpenChangeFn) {
+fn dismiss_scrim(
+    s: &mut AnyState,
+    tx: &mut Tx,
+    closers: &Closers,
+    set: &OpenChangeFn,
+    explicit_focus_return: bool,
+) {
     close_submenus(closers, s);
     set(s, None, tx);
     tx.set_keyboard_cues(false);
     tx.clear_menu_return_focus();
-    if tx.keyboard_focus_only() {
+    if tx.keyboard_focus_only() && !explicit_focus_return {
         tx.blur();
     }
 }
@@ -81,15 +87,15 @@ fn dismiss_escape(
     tx: &mut Tx,
     closers: &Closers,
     set: &OpenChangeFn,
-    active_anchor: &str,
+    return_to: &str,
 ) {
     // Close the innermost open controlled submenu first; otherwise close the menu and return
-    // focus to its menubar trigger with a keyboard ring.
+    // focus to its configured focus-return target (or menubar trigger) with a keyboard ring.
     if let Some(innermost) = closers.last() {
         innermost(s, false);
     } else {
         set(s, None, tx);
-        tx.return_focus(active_anchor.to_owned(), true);
+        tx.return_focus(return_to.to_owned(), true);
     }
 }
 
@@ -100,6 +106,7 @@ fn path_has_segment(path: &str, segment: &str) -> bool {
 pub(super) fn wire_trigger(
     mut trigger: El,
     info: EnabledSlot,
+    return_to: String,
     idx: usize,
     live_open: &Rc<Cell<Option<usize>>>,
     active_closers: &Closers,
@@ -111,7 +118,7 @@ pub(super) fn wire_trigger(
     let press_closers = active_closers.clone();
     let press_set = bind.set.clone();
     trigger = (bind.press)(
-        trigger.press_on_down(),
+        trigger.press_on_down().preserve_focus_on_press(true),
         Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
             close_submenus(&press_closers, s);
             let ring = tx.by_keys();
@@ -119,7 +126,7 @@ pub(super) fn wire_trigger(
             if is_open {
                 if press_open.replace(None).is_some() {
                     press_set(s, None, tx);
-                    tx.return_focus(press_info.anchor_key.clone(), ring);
+                    tx.return_focus(return_to.clone(), ring);
                 } else {
                     tx.live_only();
                 }
@@ -177,10 +184,13 @@ pub(super) fn wire_trigger(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_scrim(
     key: String,
     menubar_key: String,
     active_anchor: String,
+    return_to: String,
+    explicit_focus_return: bool,
     enabled_slots: Rc<[EnabledSlot]>,
     active_closers: Closers,
     wheel_dismiss_outside: bool,
@@ -205,11 +215,12 @@ pub(super) fn build_scrim(
         scrim,
         Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
             let Some(point) = tx.press_point() else {
-                dismiss_scrim(s, tx, &closers, &set);
+                dismiss_scrim(s, tx, &closers, &set, explicit_focus_return);
                 return;
             };
             let slots = enabled_slots.clone();
             let active = active_anchor.clone();
+            let ret = return_to.clone();
             let closers = closers.clone();
             let set = set.clone();
             pick(
@@ -226,14 +237,14 @@ pub(super) fn build_scrim(
                         Some(slot) if slot.anchor_key == active => {
                             close_submenus(&closers, s);
                             set(s, None, tx);
-                            tx.return_focus(active.clone(), false);
+                            tx.return_focus(ret.clone(), false);
                         }
                         Some(slot) => {
                             close_submenus(&closers, s);
                             set(s, Some(&slot.key), tx);
                             focus_slot_menu(tx, slot, false, false);
                         }
-                        None => dismiss_scrim(s, tx, &closers, &set),
+                        None => dismiss_scrim(s, tx, &closers, &set, explicit_focus_return),
                     }
                 }),
             );
@@ -244,36 +255,40 @@ pub(super) fn build_scrim(
     let sec_closers = active_closers.clone();
     scrim = (bind.secondary)(
         scrim,
-        Rc::new(move |s: &mut AnyState, _, tx: &mut Tx| dismiss_scrim(s, tx, &sec_closers, &sec_set)),
+        Rc::new(move |s: &mut AnyState, _, tx: &mut Tx| {
+            dismiss_scrim(s, tx, &sec_closers, &sec_set, explicit_focus_return)
+        }),
     );
 
     let mid_set = bind.set.clone();
     (bind.middle)(
         scrim,
-        Rc::new(move |s: &mut AnyState, tx: &mut Tx| dismiss_scrim(s, tx, &active_closers, &mid_set)),
+        Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
+            dismiss_scrim(s, tx, &active_closers, &mid_set, explicit_focus_return)
+        }),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_popup_layer(
-    mut popup_group: El, menubar_key: String, layer_key: String, active_anchor: String,
+    mut popup_group: El, menubar_key: String, layer_key: String, return_to: String,
     enabled_slots: Rc<[EnabledSlot]>, enabled_pos: usize, live_open: Rc<Cell<Option<usize>>>,
     active_closers: Closers, non_blocking_dismiss: bool, alt_activation: bool, bind: &ChangeBind,
 ) -> El {
     let esc_closers = active_closers.clone();
     let esc_set = bind.set.clone();
-    let esc_anchor = active_anchor.clone();
+    let esc_return = return_to.clone();
     popup_group = (bind.escape)(
         popup_group,
         Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-            dismiss_escape(s, tx, &esc_closers, &esc_set, &esc_anchor);
+            dismiss_escape(s, tx, &esc_closers, &esc_set, &esc_return);
         }),
     );
 
     let key_slots = enabled_slots.clone();
     let key_closers = active_closers.clone();
     let key_set = bind.set.clone();
-    let key_anchor = active_anchor;
+    let key_return = return_to;
     let key_layer_id = layer_key.clone();
     popup_group = (bind.key_layer)(
         popup_group,
@@ -286,7 +301,7 @@ pub(super) fn wire_popup_layer(
             }
             if ev.key == Key::Escape {
                 if !tx.key_repeat() {
-                    dismiss_escape(s, tx, &key_closers, &key_set, &key_anchor);
+                    dismiss_escape(s, tx, &key_closers, &key_set, &key_return);
                 }
                 return true;
             }

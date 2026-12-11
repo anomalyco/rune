@@ -184,6 +184,7 @@ pub struct Menubar {
     wheel_dismiss_outside: bool,
     alt_activation: bool,
     show_access_keys: Option<bool>,
+    focus_return: Option<String>,
 }
 
 impl Menubar {
@@ -205,6 +206,7 @@ impl Menubar {
             wheel_dismiss_outside: false,
             alt_activation: default_alt_activation(),
             show_access_keys: None,
+            focus_return: None,
         }
     }
 
@@ -288,6 +290,23 @@ impl Menubar {
     /// Overrides access-key underline cues (`None` follows runtime keyboard cues / `SPI_GETKEYBOARDCUES`).
     pub fn show_access_keys(mut self, show: bool) -> Self { self.show_access_keys = Some(show); self }
 
+    /// Element key to receive focus when an open menu closes ([`El::focus_return`](rune::El::focus_return)),
+    /// such as a text editor that was active before the user opened a menubar menu.
+    ///
+    /// When unset or blank, falls back to the active menu's [`Menu::focus_return`] (if set) and
+    /// otherwise to that menu's trigger anchor key (`{menu_key}-trigger`).
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::Menubar;
+    ///
+    /// let _bar = Menubar::new("app-menubar").focus_return("editor");
+    /// ```
+    pub fn focus_return(mut self, key: impl Into<String>) -> Self {
+        self.focus_return = crate::nonblank(key);
+        self
+    }
+
     /// Builds the `role="menubar"` row and pushes the active dismiss layer and open menu surface
     /// (plus any open submenus) into `layer`.
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -360,7 +379,13 @@ impl Menubar {
             let mut trigger = h_trigger.build_menu_item_unkeyed(false);
 
             if let (Some(info), Some(bind)) = (slot_info, self.change.as_ref()) {
-                trigger = wire_trigger(trigger, info, idx, &live_open, &active_closers, bind);
+                let slot_return = slot
+                    .menu
+                    .focus_return
+                    .as_deref()
+                    .or(self.focus_return.as_deref())
+                    .map_or_else(|| anchor_key.clone(), str::to_owned);
+                trigger = wire_trigger(trigger, info, slot_return, idx, &live_open, &active_closers, bind);
             }
 
             // Use `role("none")` on the anchor wrapper so `role="menuitem"` triggers appear as
@@ -385,6 +410,10 @@ impl Menubar {
         if let (Some((mut menu, anchor_key, a11y_name)), Some(enabled_pos)) = (active_menu, active_enabled_pos) {
             if menu.label.is_none() { menu.label = crate::nonblank(a11y_name); }
             if menu.show_access_keys.is_none() { menu.show_access_keys = self.show_access_keys; }
+            let (return_to, explicit_focus_return) = match menu.focus_return.take().or(self.focus_return) {
+                Some(key) => (key, true),
+                None => (anchor_key.clone(), false),
+            };
             let placement = menu.placement;
             let gutter = menu.gutter;
             let mut subs = Vec::new();
@@ -398,6 +427,8 @@ impl Menubar {
                     scrim_key(&self.key),
                     self.key.clone(),
                     anchor_key.clone(),
+                    return_to.clone(),
+                    explicit_focus_return,
                     enabled_slots.clone(),
                     active_closers.clone(),
                     self.wheel_dismiss_outside,
@@ -408,7 +439,7 @@ impl Menubar {
 
             // Attach focus_return to the popup layer so selecting or dismissing from an open
             // controlled submenu (mounted as a sibling of the root menu surface) shares the same
-            // return-to-trigger / keyboard_focus_only drop semantics instead of falling back to a
+            // return target / keyboard_focus_only drop semantics instead of falling back to a
             // random background control.
             let mut popup_group = el()
                 .key(layer_key.clone())
@@ -416,13 +447,13 @@ impl Menubar {
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .focus_return(anchor_key.clone())
+                .focus_return(return_to.clone())
                 .child(anchored(k, surface, &anchor_key, placement, gutter))
                 .children(subs.into_iter().map(shield_surface));
 
             if let Some(bind) = &self.change {
                 popup_group = wire_popup_layer(
-                    popup_group, self.key, layer_key, anchor_key, enabled_slots,
+                    popup_group, self.key, layer_key, return_to, enabled_slots,
                     enabled_pos, live_open, active_closers, self.non_blocking_dismiss, self.alt_activation, bind,
                 );
             }
