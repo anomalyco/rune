@@ -53,6 +53,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) unscaled: bool,
     pub(super) can_snap: bool,
     pub(super) gliding: bool,
+    pub(super) pos_gliding: bool,
     pub(super) steps: bool,
     pub(super) snap_disabled: bool,
     pub(super) opens_snap_layer: bool,
@@ -114,7 +115,7 @@ impl RuntimeCore {
         let NodeFinish {
             i, n_nodes, s, p, pinh, pcold, parent_cold, first_instance, primitive_start,
             surface_start, faded_slot, text_start, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
-            screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, steps,
+            screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, pos_gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
             direct_shape_turn, mut clip, mut fade, mut fade_origin, rounded, layer_round, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
@@ -393,8 +394,20 @@ impl RuntimeCore {
                 }
                 // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
                 // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
-                // `unturned_drawn`. Mirrors `!opens_snap_layer && snap_layer == 0`.
-                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
+                // `unturned_drawn`. Inside a scaled layer that has come to rest on the grid
+                // (`to == 1.0`, no fading rest correction, `ScaleMotion::Still`, no active glide), a
+                // box snaps purely from its own rect and layer state, so it can be kept and copied in
+                // place while that layer holds steady (`keep_or_paint`). Guard `press_off_by` and
+                // `pixel_snap.node_gliding` alongside `pos_gliding` because `.motion_snaps()` clears
+                // `pos_gliding` while `build.rs` still feeds offset motion into `pixel_snap.snapped`.
+                let snap_kept = snap_layer == 0
+                    || (scale_motion == ScaleMotion::Still
+                        && !pos_gliding
+                        && press_off_by == [0.0; 2]
+                        && !self.paint.pixel_snap.node_gliding(self.tree.nodes[i].id)
+                        && pcold.snap_parent.is_none_or(|sp| !sp.left_moving())
+                        && self.paint.pixel_snap.layer_settled(snap_layer));
+                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
             }
             if (!self.paint.keep.recording || self.paint.keep.in_lifted)
                 && self.tree.has_retained_layer

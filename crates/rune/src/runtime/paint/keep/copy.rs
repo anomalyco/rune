@@ -8,7 +8,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pcold_buf: Option<&InhCold>, glyph_count: &mut usize) -> Option<usize> {
         // Only a node that can be copied needs what it inherits.
         if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep { return None; }
-        let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_cold, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pcold_buf);
+        let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_cold, &self.paint.pixel_snap, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pcold_buf);
         self.paint.keep.recs[i].inh = inh;
         let sr = &mut self.paint.keep.shift[i];
         sr.inh_base = inh_base;
@@ -23,10 +23,19 @@ impl RuntimeCore {
         if !r.keep || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot) { return None; }
         #[cfg(debug_assertions)]
         let force_copy = k.force_copy;
+        // Inside a scaled layer: copy only in place once the layer is settled, steady, and still.
+        let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+        let layer = pcold.snap_layer;
+        if layer != 0
+            && (r.inh != inh
+                || pinh.scale_motion != ScaleMotion::Still
+                || !self.paint.pixel_snap.layer_steady(layer))
+        {
+            return None;
+        }
         let plan = if r.inh == inh {
             None
         } else {
-            let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
             Some(shift::plan(self, i, o, pinh, pcold, inh, inh_base)?)
         };
         if r.capture_slot != 0 {

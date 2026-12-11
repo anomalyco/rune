@@ -251,6 +251,8 @@ pub(in crate::runtime) struct Glides {
     layers: HashMap<NodeId, Layer>,
     /// This frame's layers, which `Inherit::layer` indexes from 1.
     now: Vec<LayerSnap>,
+    /// Previous paint pass's layers, to confirm a settled layer snapped identically (`layer_steady`).
+    prev_now: Vec<LayerSnap>,
     frame: u32,
     t: f64,
     /// The window (device px).
@@ -309,6 +311,38 @@ struct LayerSnap {
     shift_y: f32,
 }
 
+impl LayerSnap {
+    #[inline]
+    fn is_settled(&self) -> bool {
+        self.to == 1.0 && self.outs[0].1 == 0.0 && self.outs[1].1 == 0.0
+    }
+
+    #[inline]
+    fn eq_bits(&self, other: &Self) -> bool {
+        self.to.to_bits() == other.to.to_bits()
+            && self.near.to_bits() == other.near.to_bits()
+            && self.rigid.map(f32::to_bits) == other.rigid.map(f32::to_bits)
+            && self.shift_y.to_bits() == other.shift_y.to_bits()
+            && self.outs[0].1.to_bits() == other.outs[0].1.to_bits()
+            && self.outs[1].1.to_bits() == other.outs[1].1.to_bits()
+            && self.outs[0].0.map(f32::to_bits) == other.outs[0].0.map(f32::to_bits)
+            && self.outs[1].0.map(f32::to_bits) == other.outs[1].0.map(f32::to_bits)
+    }
+
+    #[inline]
+    fn hash_bits(&self, h: &mut impl std::hash::Hasher) {
+        for v in [self.to, self.near, self.rigid[0], self.rigid[1], self.shift_y] {
+            h.write_u32(v.to_bits());
+        }
+        for (map, w) in self.outs {
+            for v in map {
+                h.write_u32(v.to_bits());
+            }
+            h.write_u32(w.to_bits());
+        }
+    }
+}
+
 const IDENTITY: [f32; 4] = [1.0, 0.0, 1.0, 0.0];
 
 const NO_LAYER: LayerSnap = LayerSnap { to: 0.0, near: 0.0, outs: [(IDENTITY, 0.0); 2], rigid: [0.0; 2], shift_y: 0.0 };
@@ -348,6 +382,7 @@ impl Glides {
     pub(in crate::runtime) fn begin_frame(&mut self, t: f64, size: [f32; 2]) {
         self.frame = self.frame.wrapping_add(1);
         (self.t, self.size) = (t, size);
+        std::mem::swap(&mut self.now, &mut self.prev_now);
         self.now.clear();
         self.easing = false;
         self.settled = false;
@@ -368,6 +403,43 @@ impl Glides {
         crate::runtime::rest::shrink_map(&mut self.glides, 16);
         crate::runtime::rest::shrink_map(&mut self.layers, 16);
         crate::runtime::rest::shrink_vec(&mut self.now, 16);
+        crate::runtime::rest::shrink_vec(&mut self.prev_now, 16);
+    }
+
+    /// Whether scaled snap layer `layer` (`InhCold::snap_layer`, 1-based) has come to rest on the
+    /// grid (`to == 1.0` and no fading rest correction): a non-gliding box inside it snaps by its
+    /// own rect and layer state alone, so its paint can be kept.
+    #[inline]
+    pub(in crate::runtime) fn layer_settled(&self, layer: u32) -> bool {
+        layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).is_some_and(LayerSnap::is_settled)
+    }
+
+    /// [`Self::layer_settled`], and `layer` snapped bit-identically in the previous paint pass.
+    #[inline]
+    pub(in crate::runtime) fn layer_steady(&self, layer: u32) -> bool {
+        let Some(idx) = layer.checked_sub(1).map(|i| i as usize) else { return false };
+        match (self.now.get(idx), self.prev_now.get(idx)) {
+            (Some(cur), Some(prev)) => cur.is_settled() && cur.eq_bits(prev),
+            _ => false,
+        }
+    }
+
+    /// Whether `id` currently owns an active per-node pixel-snap glide in `self.glides`.
+    #[inline]
+    pub(in crate::runtime) fn node_gliding(&self, id: NodeId) -> bool {
+        self.gliding & glide_bit(id) != 0 && self.glides.contains_key(&id)
+    }
+
+    /// Hashes every field of `layer`'s [`LayerSnap`] into `h` for `PaintKeep`'s inherited key.
+    #[inline]
+    pub(in crate::runtime) fn hash_layer_snap(&self, layer: u32, h: &mut impl std::hash::Hasher) {
+        match layer.checked_sub(1).and_then(|i| self.now.get(i as usize)) {
+            Some(l) => {
+                h.write_u8(1);
+                l.hash_bits(h);
+            }
+            None => h.write_u8(0),
+        }
     }
 
     /// Marks this paint pass as settling (`Tx::settle` / `settle_all`) so scaled layers land

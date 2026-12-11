@@ -139,3 +139,86 @@ fn settled_frame_snaps_moving_scaled_layer_without_easing() {
     let _snapped = g.snapped(id, None, (b, a), RigidSnap::default(), (l1, 1.2), None);
     assert!(!g.easing(), "settled frame must not leave pixel_snap easing active");
 }
+
+#[test]
+fn layer_settled_steady_and_hash_track_motion_easing_and_layer_fields() {
+    use std::hash::Hasher;
+
+    let hash_of = |g: &Glides, layer: u32| -> u64 {
+        let mut h = rune_motion::Fx::default();
+        g.hash_layer_snap(layer, &mut h);
+        h.finish()
+    };
+
+    let (id1, id2, frame, size) = (NodeId(60), NodeId(61), 1.0 / 60.0, [800.0, 600.0]);
+    let a = [10.3, 10.3, 110.3, 50.3];
+    let b = [14.6, 10.3, 114.6, 50.3];
+    let c = [200.2, 200.2, 300.2, 240.2];
+    let mut g = Glides::default();
+
+    // Frame 0: first seen at rest -> settled immediately, but not steady (no previous frame yet).
+    g.begin_frame(0.0, size);
+    let l1 = g.layer(id1, (a, a, 0.84), [0.0; 2], 0, false);
+    assert!(g.layer_settled(l1));
+    assert!(!g.layer_steady(l1));
+    assert!(!g.layer_settled(0));
+    assert!(!g.layer_steady(0));
+    let h0 = hash_of(&g, l1);
+
+    // Frame 1: exact same pose -> settled and steady, identical hash.
+    g.begin_frame(frame, size);
+    let l1 = g.layer(id1, (a, a, 0.84), [0.0; 2], 0, false);
+    assert!(g.layer_settled(l1));
+    assert!(g.layer_steady(l1));
+    assert_eq!(hash_of(&g, l1), h0);
+
+    // Frame 2: layer moves -> neither settled nor steady, hash changes.
+    g.begin_frame(2.0 * frame, size);
+    let l1 = g.layer(id1, (b, a, 0.84), [0.0; 2], 0, false);
+    assert!(!g.layer_settled(l1));
+    assert!(!g.layer_steady(l1));
+    let h_moving = hash_of(&g, l1);
+    assert_ne!(h_moving, h0);
+
+    // Frame 3: layer holds at b while easing (`0 < to < 1`, fading rest non-zero) -> not settled/steady.
+    g.begin_frame(3.0 * frame, size);
+    let l1 = g.layer(id1, (b, a, 0.84), [0.0; 2], 0, false);
+    assert!(g.now[0].to > 0.0 && g.now[0].to < 1.0);
+    assert!(!g.layer_settled(l1));
+    assert!(!g.layer_steady(l1));
+
+    // Frame 4: past SETTLE -> first settled frame: settled is true, steady is false (prev was easing).
+    let t_rest = 2.0 * frame + 2.0 * SETTLE;
+    g.begin_frame(t_rest, size);
+    let l1 = g.layer(id1, (b, a, 0.84), [0.0; 2], 0, false);
+    assert!(g.layer_settled(l1));
+    assert!(!g.layer_steady(l1));
+    let h_settled = hash_of(&g, l1);
+
+    // Frame 5: second consecutive settled frame -> steady is true, hash unchanged.
+    g.begin_frame(t_rest + frame, size);
+    let l1 = g.layer(id1, (b, a, 0.84), [0.0; 2], 0, false);
+    assert!(g.layer_settled(l1));
+    assert!(g.layer_steady(l1));
+    assert_eq!(hash_of(&g, l1), h_settled);
+
+    // Frame 6: layer rigid translation changes (e.g. outer scroll) -> `to` stays 1.0,
+    // `layer_steady` becomes false, and `hash_layer_snap` changes.
+    let b_scrolled = [b[0], b[1] - 12.0, b[2], b[3] - 12.0];
+    g.begin_frame(t_rest + 2.0 * frame, size);
+    let l1 = g.layer(id1, (b_scrolled, a, 0.84), [0.0, -12.0], 0, false);
+    assert!(g.layer_settled(l1));
+    assert!(!g.layer_steady(l1));
+    assert_ne!(hash_of(&g, l1), h_settled);
+
+    // Independent sibling scaled layers: layer 1 moving does not invalidate settled layer 2.
+    g.begin_frame(t_rest + 3.0 * frame, size);
+    let l1 = g.layer(id1, (b_scrolled, a, 0.84), [0.0, -12.0], 0, false);
+    let l2 = g.layer(id2, (c, c, 0.75), [0.0; 2], 0, false);
+    assert!(g.layer_settled(l1) && g.layer_settled(l2));
+    g.begin_frame(t_rest + 4.0 * frame, size);
+    let l1 = g.layer(id1, (a, a, 0.6), [0.0; 2], 0, false);
+    let l2 = g.layer(id2, (c, c, 0.75), [0.0; 2], 0, false);
+    assert!(!g.layer_settled(l1) && !g.layer_steady(l1));
+    assert!(g.layer_settled(l2) && g.layer_steady(l2));
+}

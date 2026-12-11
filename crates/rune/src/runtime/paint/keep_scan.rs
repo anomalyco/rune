@@ -20,19 +20,36 @@ pub(in crate::runtime::paint) enum NodeImage {
     Unkeepable,
 }
 
-/// Inherited state keys for node `i`, folding the enclosing scroll viewport's sticky band when the
-/// tree has sticky elements so a resized viewport cannot copy stale `sticky_frame` bounds.
-pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f32; 8]], i: usize, p: &Inh, c: &InhCold, is_default_cold: bool) -> (u64, u64) {
-    let (inh, inh_base) = inh_keys(p, c, is_default_cold);
-    if !has_sticky { return (inh, inh_base); }
-    let band = nodes[i].parent().map_or([f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY], |pr| {
-        let sf = sticky_frame[pr];
-        [sf[0], sf[1], sf[4], sf[5]]
-    });
+/// Folds the active scaled snap layer's `LayerSnap` bits into an inherited base key so any
+/// change to `to`, `near`, fading rests, layer `rigid`, or `shift_y` invalidates keep reuse.
+#[inline]
+fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) -> u64 {
+    if snap_layer == 0 {
+        return base;
+    }
     let mut h = rune_motion::Fx::default();
-    h.write_u64(inh_base);
-    bits(&mut h, &band);
-    let base = h.finish();
+    h.write_u64(base);
+    pixel_snap.hash_layer_snap(snap_layer, &mut h);
+    h.finish()
+}
+
+/// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
+/// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f32; 8]], pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, c: &InhCold, is_default_cold: bool) -> (u64, u64) {
+    let (inh, inh_base) = inh_keys(p, c, is_default_cold);
+    if !has_sticky && c.snap_layer == 0 { return (inh, inh_base); }
+    let mut base = fold_layer_snap(inh_base, pixel_snap, c.snap_layer);
+    if has_sticky {
+        let band = nodes[i].parent().map_or([f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY], |pr| {
+            let sf = sticky_frame[pr];
+            [sf[0], sf[1], sf[4], sf[5]]
+        });
+        let mut h = rune_motion::Fx::default();
+        h.write_u64(base);
+        bits(&mut h, &band);
+        base = h.finish();
+    }
     (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, p.clip, p.paint_clip, c.fade_origin, c.paint_fade_origin), base)
 }
 
@@ -74,6 +91,7 @@ impl InhBaseKey {
 pub(super) fn cached_inh_keys(
     cache: &mut Option<(InhBaseKey, u64)>,
     inh_cold: &[InhCold],
+    pixel_snap: &pixel_snap::Glides,
     nodes: &[Node],
     has_sticky: bool,
     sticky_frame: &[[f32; 8]],
@@ -94,12 +112,13 @@ pub(super) fn cached_inh_keys(
             Some((k, base)) if k == key => base,
             _ => {
                 let (_, base) = inh_keys(p, pcold, is_default);
+                let base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
                 *cache = Some((key, base));
                 base
             }
         }
     } else {
-        inh_keys(p, pcold, is_default).1
+        fold_layer_snap(inh_keys(p, pcold, is_default).1, pixel_snap, pcold.snap_layer)
     };
     let inh_base = if has_sticky {
         let band = nodes[i].parent().map_or(
@@ -118,7 +137,7 @@ pub(super) fn cached_inh_keys(
     };
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.group_rect, p.clip, p.paint_clip, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
-    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, i, p, pcold, is_default));
+    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, pcold, is_default));
     (full, inh_base)
 }
 

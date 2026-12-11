@@ -206,7 +206,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 let row_dy = (f64::from(rt.paint.row_dy.get(idx).copied().unwrap_or(0.0)) + origin) as f32;
                 cpinh.dy += row_dy;
                 cpinh.grow_rigid(row_dy);
-                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, idx, &cpinh, &cp_cold, is_default_cold);
+                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, &cp_cold, is_default_cold);
                 ps.inh_base = base;
                 full
             }
@@ -246,7 +246,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 }
                 ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
                 let is_default_cold = cp_cold == InhCold::DEFAULT;
-                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, idx, &cpinh, &cp_cold, is_default_cold);
+                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, &cp_cold, is_default_cold);
                 ps.inh_base = base;
                 full
             }
