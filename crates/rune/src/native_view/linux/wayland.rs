@@ -28,6 +28,35 @@ use crate::platform::layer_shell::SharedGlobals;
 
 use super::plan::WaylandAppliedState;
 
+/// A detached or replaced Wayland `wl_surface` whose `wl_subsurface` has already been destroyed
+/// (unmapping it immediately with an empty input region), kept alive inside
+/// [`super::backend::Backend`] until `Backend::drop` so any `WindowHandle<'_>` or
+/// `DisplayHandle<'_>` borrowed from `&NativeView` cannot dangle across interior mutation.
+pub(super) struct RetiredWaylandSurface {
+    globals: Arc<SharedGlobals>,
+    surface: Option<WlSurface>,
+}
+
+impl RetiredWaylandSurface {
+    pub(super) fn destroy_now(&mut self) {
+        let surf = self.surface.take();
+        if self.globals.is_dead() {
+            std::mem::forget(surf);
+            return;
+        }
+        if let Some(surf) = surf {
+            surf.destroy();
+            self.globals.conn().flush().ok();
+        }
+    }
+}
+
+impl Drop for RetiredWaylandSurface {
+    fn drop(&mut self) {
+        self.destroy_now();
+    }
+}
+
 /// Per-slot Wayland RAII container owning a `wl_surface` and optional active `wl_subsurface`
 /// bound to a live parent `wl_surface` on winit's shared `wl_display`.
 pub(super) struct WaylandSlot {
@@ -148,6 +177,23 @@ impl WaylandSlot {
             apply_input_region(&self.globals, surface, false);
             self.last_hit_enabled = Some(false);
         }
+    }
+
+    /// Unmaps and destroys `wl_subsurface` immediately (strictly before the parent `wl_surface`
+    /// drops), returning the detached `wl_surface` in a [`RetiredWaylandSurface`] kept alive until
+    /// `Backend::drop` so previously borrowed `WindowHandle<'_>` values remain valid for `&self`.
+    pub(super) fn retire(mut self) -> Option<RetiredWaylandSurface> {
+        self.hide();
+        let surf = self.surface.take();
+        self.last_pos = None;
+        self.last_hit_enabled = None;
+        if !self.globals.is_dead() {
+            self.globals.conn().flush().ok();
+        }
+        surf.map(|surface| RetiredWaylandSurface {
+            globals: Arc::clone(&self.globals),
+            surface: Some(surface),
+        })
     }
 
     pub(super) fn destroy_now(&mut self) {

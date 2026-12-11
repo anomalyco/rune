@@ -23,6 +23,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use super::super::focus::FocusDir;
+use super::events::{X11EventRouter, X11RoutedEvent};
 use super::plan::{X11AppliedState, X11Capabilities, X11Rect, X11ShapeRect, X11SlotDiff};
 
 /// Maximum ancestor-chain hops when checking whether X11 input focus resides inside a hosted
@@ -35,6 +36,7 @@ pub(super) struct SharedX11Conn {
     pub(super) conn: RustConnection,
     pub(super) default_screen: usize,
     pub(super) caps: X11Capabilities,
+    router: RefCell<X11EventRouter>,
 }
 
 thread_local! {
@@ -55,7 +57,7 @@ impl SharedX11Conn {
             .map_or(X11Capabilities::NONE, |v| {
                 X11Capabilities::from_shape_version(v.major_version, v.minor_version)
             });
-        let shared = Rc::new(Self { conn, default_screen, caps });
+        let shared = Rc::new(Self { conn, default_screen, caps, router: RefCell::new(X11EventRouter::default()) });
         X11_CONN.with(|slot| {
             *slot.borrow_mut() = Some(Rc::downgrade(&shared));
         });
@@ -66,6 +68,41 @@ impl SharedX11Conn {
         requested
             .filter(|&idx| idx < self.conn.setup().roots.len())
             .unwrap_or(self.default_screen)
+    }
+
+    pub(super) fn register_slot(&self, host_id: u64, clip_win: u32, container_win: u32) {
+        self.router.borrow_mut().register_slot(host_id, clip_win, container_win);
+    }
+
+    pub(super) fn unregister_slot(&self, clip_win: u32, container_win: u32) {
+        self.router.borrow_mut().unregister_slot(clip_win, container_win);
+    }
+
+    pub(super) fn unregister_host(&self, host_id: u64) {
+        self.router.borrow_mut().unregister_host(host_id);
+    }
+
+    /// Drains all pending X11 events from the shared connection, routes every notification into
+    /// its owning host window's queue, and returns only the events belonging to `host_id`.
+    pub(super) fn pump_and_take_events(&self, host_id: u64) -> Vec<X11RoutedEvent> {
+        let mut router = self.router.borrow_mut();
+        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            match ev {
+                XEvent::CreateNotify(e) => router.route(X11RoutedEvent::ChildAttached {
+                    container_win: e.parent,
+                    child_win: e.window,
+                }),
+                XEvent::ReparentNotify(e) => router.route(X11RoutedEvent::ChildAttached {
+                    container_win: e.parent,
+                    child_win: e.window,
+                }),
+                XEvent::DestroyNotify(e) => {
+                    router.route(X11RoutedEvent::ClipDestroyed { clip_win: e.window })
+                }
+                _ => {}
+            }
+        }
+        router.take_for_host(host_id)
     }
 }
 
@@ -171,6 +208,7 @@ impl X11Slot {
         // visibility atomically without disturbing child window map state.
         ignore_void(conn.conn.map_window(container_win));
         conn.conn.flush().ok();
+        conn.register_slot(u64::from(parent_win), clip_win, container_win);
 
         Some(Self {
             conn,
@@ -217,6 +255,7 @@ impl X11Slot {
     pub(super) fn mark_destroyed_externally(&mut self) {
         self.alive = false;
         self.mapped = false;
+        self.conn.unregister_slot(self.clip_win, self.container_win);
     }
 
     pub(super) fn raw_display_handle(&self) -> Result<RawDisplayHandle, HandleError> {
@@ -288,6 +327,7 @@ impl X11Slot {
         if ok {
             self.parent_win = new_parent;
             self.host_display = host_display;
+            self.conn.register_slot(u64::from(new_parent), self.clip_win, self.container_win);
         }
         ok
     }
@@ -559,6 +599,7 @@ impl X11Slot {
         }
         self.alive = false;
         self.mapped = false;
+        self.conn.unregister_slot(self.clip_win, self.container_win);
         let c = &self.conn.conn;
         ignore_void(c.unmap_window(self.clip_win));
         ignore_void(c.destroy_window(self.clip_win));
@@ -597,14 +638,6 @@ pub(super) fn apply_z_order_steps(conn: &RustConnection, steps: &[(u32, u32)]) {
             .stack_mode(StackMode::ABOVE);
         ignore_void(conn.configure_window(win, &aux));
     }
-}
-
-pub(super) fn poll_connection_events(conn: &RustConnection) -> Vec<XEvent> {
-    let mut out = Vec::new();
-    while let Ok(Some(ev)) = conn.poll_for_event() {
-        out.push(ev);
-    }
-    out
 }
 
 pub(super) fn flush_connection(conn: &RustConnection) {

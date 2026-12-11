@@ -355,4 +355,19 @@ impl Host {
         }
         changed
     }
+
+    /// Drains any pending Linux native-view focus commands/events and schedules a redraw if focus
+    /// or focus-ring visibility changed.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window::host) fn poll_native_view_focus_and_redraw(&mut self) {
+        if self.drain_native_view_focus() {
+            self.reset_frame_hold();
+            if let Some(w) = self.win.as_mut() {
+                crate::window::Presented::invalidate(&mut w.presented);
+                w.timer_frame.no_longer_quiet();
+                w.loop_frame.touched();
+                w.request_redraw();
+            }
+        }
+    }
 }

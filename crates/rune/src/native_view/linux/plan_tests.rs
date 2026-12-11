@@ -7,6 +7,7 @@ use rune_motion::NodeId;
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, NativeView, Occluder, Runtime, col, el};
 
 use super::super::NativeViewDraw;
+use super::events::{MAX_QUEUED_EVENTS_PER_HOST, X11EventRouter, X11RoutedEvent};
 use super::plan::{
     AttachAction, LinuxBackendKind, LinuxSlotMachine, LinuxSlotPhase, MAX_SHAPE_RECTS,
     WaylandAppliedState, WaylandHideReason, WaylandSlotPlan, X11Capabilities, X11HideReason,
@@ -25,7 +26,7 @@ fn make_draw(
     occluders: Vec<Occluder>,
 ) -> NativeViewDraw {
     NativeViewDraw {
-        id: NodeId::new(1),
+        id: NodeId(1),
         view_id: slot.id(),
         rect,
         clip,
@@ -40,7 +41,7 @@ fn make_draw(
 }
 
 fn occ(rect: [f32; 4]) -> Occluder {
-    Occluder { rect, radii: [0.0; 4], alpha: 1.0, color: [0.0; 4] }
+    Occluder { rect, radii: [0.0; 4], alpha: 1.0, color: None }
 }
 
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
@@ -488,6 +489,65 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
     let WaylandSlotPlan::Visible(vis_state) = plan_wayland_slot(&clean, 2.0) else { unreachable!() };
     assert!(shown_matches_wayland_draws(&[vis_state], &[clean.clone(), occluded.clone()], 2.0));
     assert!(!shown_matches_wayland_draws(&[vis_state], &[inert], 2.0));
+}
+
+#[test]
+fn x11_event_router_preserves_sibling_host_events_across_shared_connection() {
+    let mut router = X11EventRouter::default();
+    let host_a = 0x100u64;
+    let host_b = 0x200u64;
+    router.register_slot(host_a, 10, 11);
+    router.register_slot(host_b, 20, 21);
+
+    // Host A drains a mixed batch containing notifications for both Host A and Host B.
+    router.route(X11RoutedEvent::ChildAttached { container_win: 21, child_win: 201 });
+    router.route(X11RoutedEvent::ChildAttached { container_win: 11, child_win: 101 });
+    router.route(X11RoutedEvent::ClipDestroyed { clip_win: 20 });
+    router.route(X11RoutedEvent::ChildAttached { container_win: 999, child_win: 901 });
+
+    // Taking Host A's events returns only Host A's notification and keeps Host B's intact.
+    assert_eq!(
+        router.take_for_host(host_a),
+        vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 101 }],
+    );
+    assert!(router.take_for_host(host_a).is_empty());
+
+    // Host B subsequently receives both its child-attach and external-destroy notifications in FIFO order.
+    assert_eq!(
+        router.take_for_host(host_b),
+        vec![
+            X11RoutedEvent::ChildAttached { container_win: 21, child_win: 201 },
+            X11RoutedEvent::ClipDestroyed { clip_win: 20 },
+        ],
+    );
+
+    // Reparenting slot (10, 11) from Host A to Host B updates routing cleanly.
+    router.register_slot(host_b, 10, 11);
+    router.route(X11RoutedEvent::ChildAttached { container_win: 11, child_win: 102 });
+    assert!(router.take_for_host(host_a).is_empty());
+    assert_eq!(
+        router.take_for_host(host_b),
+        vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 102 }],
+    );
+
+    // Queue cap bounds unpolled hosts without affecting sibling hosts.
+    router.register_slot(host_a, 30, 31);
+    for i in 0..(MAX_QUEUED_EVENTS_PER_HOST + 10) {
+        router.route(X11RoutedEvent::ChildAttached { container_win: 31, child_win: 1000 + i as u32 });
+    }
+    router.route(X11RoutedEvent::ClipDestroyed { clip_win: 10 });
+    assert_eq!(router.take_for_host(host_a).len(), MAX_QUEUED_EVENTS_PER_HOST);
+    assert_eq!(router.take_for_host(host_b), vec![X11RoutedEvent::ClipDestroyed { clip_win: 10 }]);
+
+    // Closing Host A clears only Host A's registrations and buffered queue.
+    router.route(X11RoutedEvent::ChildAttached { container_win: 31, child_win: 3001 });
+    router.route(X11RoutedEvent::ChildAttached { container_win: 11, child_win: 2001 });
+    router.unregister_host(host_a);
+    assert!(router.take_for_host(host_a).is_empty());
+    assert_eq!(
+        router.take_for_host(host_b),
+        vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 2001 }],
+    );
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

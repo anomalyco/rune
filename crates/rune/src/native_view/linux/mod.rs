@@ -60,6 +60,7 @@
 //!   while [`NativeView::tabbed_out`](super::NativeView::tabbed_out) remains wired for embedders
 //!   that forward keyboard input themselves.
 
+pub(crate) mod events;
 pub(crate) mod plan;
 #[cfg(test)]
 mod plan_tests;

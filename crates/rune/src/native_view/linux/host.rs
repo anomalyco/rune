@@ -26,9 +26,11 @@ use super::plan::{
     shown_matches_x11_draws, x11_z_order_matches, x11_z_order_steps,
 };
 #[cfg(x11)]
+use super::events::X11RoutedEvent;
+#[cfg(x11)]
 use super::x11::{
     SharedX11Conn, apply_z_order_steps, current_input_focus, ensure_x11_slot, flush_connection,
-    poll_connection_events, query_parent_child_order, reclaim_focus_to_parent,
+    query_parent_child_order, reclaim_focus_to_parent,
 };
 
 #[cfg(x11)]
@@ -629,6 +631,7 @@ impl NativeViews {
                         let _had = inner.backend.detach_if_in_x11_parent(x11.parent_win);
                     }
                 }
+                x11.conn.unregister_host(u64::from(x11.parent_win));
                 flush_connection(&x11.conn.conn);
             }
             ActiveHost::Wayland(mut wl) => {
@@ -654,25 +657,22 @@ impl Drop for NativeViews {
 #[cfg(x11)]
 impl X11Host {
     fn poll_events(&mut self) {
-        let events = poll_connection_events(&self.conn.conn);
+        let events = self.conn.pump_and_take_events(u64::from(self.parent_win));
         if events.is_empty() {
             return;
         }
         let mut dirty = false;
         for ev in events {
             match ev {
-                x11rb::protocol::Event::CreateNotify(e) => {
-                    dirty |= self.resize_child_in_container(e.parent, e.window);
+                X11RoutedEvent::ChildAttached { container_win, child_win } => {
+                    dirty |= self.resize_child_in_container(container_win, child_win);
                 }
-                x11rb::protocol::Event::ReparentNotify(e) => {
-                    dirty |= self.resize_child_in_container(e.parent, e.window);
-                }
-                x11rb::protocol::Event::DestroyNotify(e) => {
+                X11RoutedEvent::ClipDestroyed { clip_win } => {
                     for entry in &mut self.tracked {
                         if let Some(inner) = entry.weak.upgrade() {
                             inner.backend.with_state_mut(|st| {
                                 if let BackendState::X11(slot) = st
-                                    && slot.clip_win() == e.window
+                                    && slot.clip_win() == clip_win
                                 {
                                     slot.mark_destroyed_externally();
                                     entry.applied = None;
@@ -681,7 +681,6 @@ impl X11Host {
                         }
                     }
                 }
-                _ => {}
             }
         }
         if dirty {

@@ -9,7 +9,7 @@ use winit::raw_window_handle::{
 
 #[cfg(x11)]
 use super::x11::X11Slot;
-use super::wayland::WaylandSlot;
+use super::wayland::{RetiredWaylandSurface, WaylandSlot};
 
 pub(super) enum BackendState {
     Unbacked,
@@ -19,14 +19,24 @@ pub(super) enum BackendState {
 }
 
 /// Per-slot lazily backed Linux container handle (`!Send`, `!Sync` via `RefCell`).
+///
+/// Detached or replaced Wayland `wl_surface` proxies are moved into `retired_wayland` (with their
+/// `wl_subsurface` destroyed immediately) instead of calling `wl_surface.destroy()` through
+/// interior mutability, guaranteeing that any `WindowHandle<'_>` or `DisplayHandle<'_>` borrowed
+/// from `&self` cannot dangle while `&self` is alive. All active and retired proxies are
+/// destroyed in `Drop::drop(&mut self)` when no borrow of `&self` can exist.
 pub(crate) struct Backend {
     state: RefCell<BackendState>,
+    retired_wayland: RefCell<Vec<RetiredWaylandSurface>>,
 }
 
 impl Backend {
     #[inline]
     pub(crate) fn new(_id: super::super::NativeViewId) -> Self {
-        Self { state: RefCell::new(BackendState::Unbacked) }
+        Self {
+            state: RefCell::new(BackendState::Unbacked),
+            retired_wayland: RefCell::new(Vec::new()),
+        }
     }
 
     #[inline]
@@ -72,8 +82,12 @@ impl Backend {
             BackendState::X11(slot) => slot.raw_window_handle()?,
             BackendState::Wayland(slot) => slot.raw_window_handle()?,
         };
-        // SAFETY: `self` owns the live X11 container window or Wayland `wl_surface` on the UI
-        // thread for at least the lifetime of `&self` (`NativeView` is `!Send`/`!Sync`).
+        // SAFETY: `NativeView` is `!Send`/`!Sync` on the UI thread, and `WindowHandle<'_>` borrows
+        // `&self` (preventing `Backend::drop` for the entire borrow). On X11, the handle holds an
+        // integer XID rather than a raw pointer. On Wayland, interior mutation (`replace_state` /
+        // `detach_if_in_wayland_parent`) never destroys the `wl_surface` proxy while `Backend` is
+        // alive — it only destroys `wl_subsurface` and moves the live `WlSurface` (and its
+        // `Arc<SharedGlobals>`) into `self.retired_wayland` until `Backend::drop(&mut self)` runs.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
     }
 
@@ -85,9 +99,10 @@ impl Backend {
             BackendState::X11(slot) => slot.raw_display_handle()?,
             BackendState::Wayland(slot) => slot.raw_display_handle()?,
         };
-        // SAFETY: `self` is attached to a live host window whose display connection outlives
-        // attachment (`NativeViews::detach_all` clears the slot strictly before the host window
-        // drops), and `DisplayHandle` borrows `&self`.
+        // SAFETY: `DisplayHandle<'_>` borrows `&self` on the UI thread. On X11 and Wayland,
+        // winit owns the display connection (`Display*` / `wl_display*`) for the lifetime of the
+        // event loop, and Wayland slots additionally retain `Arc<SharedGlobals>` in `state` or
+        // `retired_wayland` until `Backend::drop(&mut self)` (after all `&self` borrows end).
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 
@@ -99,9 +114,22 @@ impl Backend {
         f(&mut self.state.borrow_mut())
     }
 
+    fn retire_state(&self, prev: BackendState) {
+        match prev {
+            BackendState::Unbacked => {}
+            #[cfg(x11)]
+            BackendState::X11(mut slot) => slot.destroy_now(),
+            BackendState::Wayland(slot) => {
+                if let Some(retired) = slot.retire() {
+                    self.retired_wayland.borrow_mut().push(retired);
+                }
+            }
+        }
+    }
+
     pub(super) fn replace_state(&self, next: BackendState) {
         let prev = std::mem::replace(&mut *self.state.borrow_mut(), next);
-        drop(prev);
+        self.retire_state(prev);
     }
 
     #[cfg(x11)]
@@ -119,12 +147,12 @@ impl Backend {
     }
 
     pub(super) fn detach_if_in_wayland_parent(&self, parent_ptr: usize) {
-        let mut state = self.state.borrow_mut();
-        if let BackendState::Wayland(slot) = &mut *state
-            && slot.is_in_parent(parent_ptr)
-        {
-            slot.destroy_now();
-            *state = BackendState::Unbacked;
+        let matches_parent = matches!(
+            &*self.state.borrow(),
+            BackendState::Wayland(slot) if slot.is_in_parent(parent_ptr)
+        );
+        if matches_parent {
+            self.replace_state(BackendState::Unbacked);
         }
     }
 }
@@ -136,6 +164,9 @@ impl Drop for Backend {
             #[cfg(x11)]
             BackendState::X11(slot) => slot.destroy_now(),
             BackendState::Wayland(slot) => slot.destroy_now(),
+        }
+        for mut retired in self.retired_wayland.get_mut().drain(..) {
+            retired.destroy_now();
         }
     }
 }
