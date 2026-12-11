@@ -174,6 +174,16 @@ Apps that call `Tx::request_user_presence` should declare the normal `USE_BIOMET
 
 Without this permission, `BiometricPrompt` throws a `SecurityException` which Rune reports as `UserPresenceError::Failed`. On desktop, iOS, and web, `Tx::request_user_presence` returns `UserPresenceError::Unavailable` in v1.
 
+### Network reachability (`ACCESS_NETWORK_STATE`)
+
+Apps that read `Cx::network_status()` or subscribe to `App::on_network_change` should declare the normal `ACCESS_NETWORK_STATE` permission in `AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+```
+
+Without this permission, `ConnectivityManager` queries fail with `SecurityException` and `RuneView` leaves `Cx::network_status()` at `NetworkStatus::UNKNOWN`.
+
 ### Performance & high refresh (120 Hz)
 
 - **Display pacing, present offload & refresh vote**: `RuneView` paces frames strictly on demand through `Choreographer.FrameCallback` and forwards `frameTimeNanos` lag to anchor Rune's `FrameClock` to the vsync edge. On Vulkan surfaces with plain frames, `AndroidSurface` hands `encoder.finish()`, `queue.submit()`, and `queue.present()` off to a dedicated `PresentWorker` thread (elevated best-effort toward `THREAD_PRIORITY_URGENT_DISPLAY` / `THREAD_PRIORITY_DISPLAY` without downgrading higher inherited priority, draining before the next acquire, resize, reconfigure, or surface detach) so the Android UI thread returns to Choreographer and touch dispatch immediately instead of stalling behind `vkQueuePresentKHR`. On Android 11+ (API 30+), `RuneView` votes the active display's highest supported refresh rate at the current physical resolution via `Surface.setFrameRate` (`FRAME_RATE_COMPATIBILITY_DEFAULT`, plus `CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS` on API 31+) when above 60 Hz, and clears the vote on `onPause` / `surfaceDestroyed` so LTPO panels step down cleanly when backgrounded or idle. `AndroidSurface` configures `PresentMode::Mailbox` when advertised by the Vulkan swapchain (falling back to `AutoVsync`, never `Immediate`). On Android 13+ (API 33+), the host also opens an ADPF `APerformanceHintSession` dynamically via `libandroid.so` covering both the UI thread and `PresentWorker` (updating its thread list via `setThreads` on API 34+, reporting combined per-frame CPU/present durations against the active refresh budget, and emitting `notifyWorkloadReset(cpu=true, gpu=true)` on API 36+ when a gesture or frame wakes after `>= 500 ms` idle) while hardware Vulkan splits tile and overlay-chip spans onto outline-free `PinnedRect` / `PinnedGlyphAtlas` / `PinnedImageFast` pipelines.

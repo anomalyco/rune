@@ -117,5 +117,10 @@ mod tests {
             manifest.contains(r#"android:theme="@android:style/Theme.DeviceDefault.NoActionBar""#),
             "android-hello manifest must set a NoActionBar theme so no system title bar covers Rune",
         );
+        let perm = r#"<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />"#;
+        assert!(
+            manifest.contains(perm),
+            "android-hello manifest must declare ACCESS_NETWORK_STATE for network status",
+        );
     }
 }
