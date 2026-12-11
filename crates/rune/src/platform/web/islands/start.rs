@@ -121,8 +121,9 @@ impl IslandManager {
                     pending.shared.clone(),
                     pending.control.clone(),
                 );
+                let gpu_canvas = canvas.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let res = match gpu::gpu(canvas, features, &shared_core.quitting, false).await {
+                    let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false).await {
                         Ok((gpu, surface)) => {
                             let backend = gpu.adapter.get_info().backend;
                             if backend == wgpu::Backend::BrowserWebGpu
