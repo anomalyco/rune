@@ -8,7 +8,8 @@ use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 impl ImageCache {
     /// PNG (APNG animates), JPEG, GIF and WebP (both animate), BMP, ICO, AVIF (with the `avif`
     /// feature; stills only), JPEG XL (with the `jxl` feature; bare codestream or ISO-BMFF
-    /// container, first frame for animations), modern ICNS containing a PNG representation, or SVG (plain or
+    /// container, first frame for animations), OpenEXR (with the `exr` feature; stills clamped to
+    /// `[0, 1]` and encoded to sRGB), modern ICNS containing a PNG representation, or SVG (plain or
     /// gzipped SVGZ, recognised by its content). Embedded RGB ICC colour profiles (PNG/APNG
     /// `iCCP`, JPEG `APP2`, WebP `ICCP`, GIF `ICCRGBG1`, and AVIF `colr` `prof`/`rICC`) are
     /// converted to sRGB with relative colorimetric intent (preserving alpha and clipping

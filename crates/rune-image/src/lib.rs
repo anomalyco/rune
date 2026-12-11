@@ -1,5 +1,5 @@
 //! Content-addressed image decoding, embedded RGB ICC-to-sRGB colour management, linear-light mip
-//! generation, dynamic pixel buffers (`pixels`), SVG, AVIF and JPEG XL codecs, OS app icon rasterization
+//! generation, dynamic pixel buffers (`pixels`), SVG, AVIF, JPEG XL and OpenEXR codecs, OS app icon rasterization
 //! and surface placement math. Decode, ICC conversion and mip generation run off the UI thread on
 //! shared decoder workers, never in a view or a render frame. Apps normally reach this crate
 //! through `rune` (`rune::image`, `rune::Pixels`).
@@ -18,6 +18,7 @@ mod decode;
 mod decoded;
 #[cfg(test)]
 mod decode_tests;
+mod exr;
 mod freedesktop;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod freedesktop_tests;

@@ -229,6 +229,7 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             "src/avif/mod.rs",
             "src/cache.rs",
             "src/decode.rs",
+            "src/exr/mod.rs",
             "src/from_url.rs",
             "src/header.rs",
             "src/image.rs",

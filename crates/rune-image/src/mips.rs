@@ -530,6 +530,17 @@ pub(super) fn srgb_decode_f64(b: u8) -> f64 { f64::from(SRGB.decode[b as usize])
 #[inline(always)]
 pub(super) fn srgb_encode_f64(v: f64, a: u8) -> u8 { SRGB.encode(v as f32, a) }
 
+/// Encodes a linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte using the precomputed
+/// transfer LUT, clamping finite values and mapping non-finite (`NaN`/`±Inf`) samples to `0`.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+#[inline]
+pub(crate) fn srgb_encode_linear(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    SRGB.encode(v.clamp(0.0, 1.0), 255)
+}
+
 #[cfg(test)]
 pub(super) fn srgb_encode_u16(v: u16, a: u8) -> u8 { SRGB.encode_u16(v, a) }
 

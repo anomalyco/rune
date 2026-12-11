@@ -27,7 +27,9 @@ use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 /// again before allocating the RGBA8 conversion buffer. For native JPEG XL decoding (`jxl`
 /// feature), dimensions and decoded RGBA8 size are enforced in header preflight, after
 /// `ImageHeader` parsing, and before RGBA8 allocation, while `jxl-oxide`'s working-plane tracker
-/// is sized proportionally to the validated pixel count.
+/// is sized proportionally to the validated pixel count. For native OpenEXR decoding (`exr`
+/// feature), `displayWindow` and `dataWindow` dimensions are validated in header preflight and
+/// again against the float decoder's `total_bytes()` before allocating source pixel buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageLimits {
     max_side: u32,

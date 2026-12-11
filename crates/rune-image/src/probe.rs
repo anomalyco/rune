@@ -33,7 +33,7 @@ pub struct RasterInfo {
 ///
 /// Validates encoded dimensions against the source limits in `limits` (`max_source_side`,
 /// `max_source_pixels`, and `max_source_alloc`, each inheriting the corresponding output limit
-/// when unset). Supports PNG (including APNG), JPEG, WebP, GIF, BMP, ICO/CUR, AVIF, and JPEG XL;
+/// when unset). Supports PNG (including APNG), JPEG, WebP, GIF, BMP, ICO/CUR, AVIF, JPEG XL, and OpenEXR;
 /// returns an error for malformed, truncated, oversized, zero-sized, or unsupported headers
 /// (including SVG).
 ///
@@ -114,6 +114,7 @@ fn upright_size_for_validated(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> 
         || bytes.starts_with(b"GIF89a")
         || bytes.starts_with(b"BM")
         || header::is_ico(bytes)
+        || crate::exr::is_exr(bytes)
     {
         Some([w, h])
     } else if crate::avif::is_avif(bytes) {
