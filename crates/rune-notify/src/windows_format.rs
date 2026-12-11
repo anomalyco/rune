@@ -315,9 +315,45 @@ fn write_protocol_link(out: &mut String, scheme: &str, n: &Notification) {
     encode_args_into(out, &n.info, &[]);
 }
 
-/// Builds Windows Toast XML for `n`, setting `scenario="urgent"` for time-sensitive/critical
-/// notifications and `<audio silent="true"/>` when silent or low urgency.
+/// Appends optional `<image>` elements for avatar (`appLogoOverride` with circular crop hint) and
+/// inline/hero picture (`hero`) inside a Windows `<binding template="ToastGeneric">`.
+///
+/// Both URIs are XML-attribute-escaped through [`XmlEscaped`] so quotes, ampersands, angle
+/// brackets, and illegal XML 1.0 control characters cannot inject attributes or elements.
+pub(crate) fn write_toast_images(
+    out: &mut String,
+    avatar_uri: Option<&str>,
+    image_uri: Option<&str>,
+) {
+    if let Some(uri) = avatar_uri {
+        write!(
+            out,
+            "<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/>",
+            XmlEscaped(uri),
+        )
+        .ok();
+    }
+    if let Some(uri) = image_uri {
+        write!(out, "<image placement=\"hero\" src=\"{}\"/>", XmlEscaped(uri)).ok();
+    }
+}
+
+/// Builds Windows Toast XML for `n` without per-notification image overrides.
+#[cfg(test)]
 pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activator: bool) -> String {
+    format_toast_xml_with_images(n, scheme, has_activator, None, None)
+}
+
+/// Builds Windows Toast XML for `n`, setting `scenario="urgent"` for time-sensitive/critical
+/// notifications, optional avatar/hero images, and `<audio silent="true"/>` when silent or low
+/// urgency.
+pub(crate) fn format_toast_xml_with_images(
+    n: &Notification,
+    scheme: Option<&str>,
+    has_activator: bool,
+    avatar_uri: Option<&str>,
+    image_uri: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(224 + n.title.len() + n.body.len() + n.actions.len() * 128);
     let mut scratch = String::new();
     out.push_str("<toast ");
@@ -338,6 +374,7 @@ pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activ
     if !n.body.is_empty() {
         write!(out, "<text>{}</text>", XmlEscaped(&n.body)).ok();
     }
+    write_toast_images(&mut out, avatar_uri, image_uri);
     out.push_str("</binding></visual>");
     if !n.actions.is_empty() {
         let activation = if has_activator { "background" } else { "foreground" };
@@ -390,6 +427,33 @@ pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activ
     out
 }
 
+/// Renders the `<visual><binding template="ToastGeneric">...</binding></visual>` fragment for
+/// cross-platform unit testing of Windows Toast text and image XML escaping.
+#[cfg(test)]
+pub(crate) fn toast_binding_xml(
+    title: &str,
+    body: &str,
+    avatar_uri: Option<&str>,
+    image_uri: Option<&str>,
+) -> String {
+    let mut out = String::with_capacity(128 + title.len() + body.len());
+    write!(out, "<visual><binding template=\"ToastGeneric\"><text>{}</text>", XmlEscaped(title))
+        .ok();
+    if !body.is_empty() {
+        write!(out, "<text>{}</text>", XmlEscaped(body)).ok();
+    }
+    write_toast_images(&mut out, avatar_uri, image_uri);
+    out.push_str("</binding></visual>");
+    out
+}
+
+/// Computes Windows `DateTime.UniversalTime` for `ToastNotification::SetExpirationTime`.
+pub(crate) fn expiration_universal_time(
+    now_filetime_100ns: i64,
+    ttl: Option<std::time::Duration>,
+) -> Option<i64> {
+    crate::image::expiration_universal_time(now_filetime_100ns, ttl)
+}
 /// Clamps a requested Windows click-handler retention limit into `1..=MAX_CLICK_RETENTION`.
 pub(crate) const fn clamp_click_retention(limit: usize) -> usize {
     if limit < MIN_CLICK_RETENTION {

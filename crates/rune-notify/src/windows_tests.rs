@@ -603,3 +603,56 @@ fn posted_tracker_tracks_groups_and_isolates_user_rune_group_from_ungrouped() {
     assert_eq!(tracker.id_for_tag("t0"), Some("id-ungrouped"));
     assert!(tracker.remove_group("missing").is_empty());
 }
+
+#[test]
+fn toast_binding_xml_emits_escaped_avatar_and_hero_images() {
+    let plain = toast_binding_xml("Hello", "World", None, None);
+    assert_eq!(
+        plain,
+        "<visual><binding template=\"ToastGeneric\"><text>Hello</text><text>World</text></binding></visual>"
+    );
+
+    let with_avatar = toast_binding_xml(
+        "Alice",
+        "Hi",
+        Some("file:///C:/Users/Alice/avatar.png"),
+        None,
+    );
+    assert!(with_avatar.contains(
+        "<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"file:///C:/Users/Alice/avatar.png\"/>"
+    ));
+    assert!(!with_avatar.contains("placement=\"hero\""));
+
+    let with_both = toast_binding_xml(
+        "Alice",
+        "Photo",
+        Some("file:///C:/Users/A & B/\"me\"'s<av>.png\0"),
+        Some("file:///C:/Users/A & B/pic\"1'<>.jpg"),
+    );
+    assert!(with_both.contains(
+        "<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"file:///C:/Users/A &amp; B/&quot;me&quot;&apos;s&lt;av&gt;.png\"/>"
+    ));
+    assert!(with_both.contains(
+        "<image placement=\"hero\" src=\"file:///C:/Users/A &amp; B/pic&quot;1&apos;&lt;&gt;.jpg\"/>"
+    ));
+    assert!(!with_both.contains('\0'));
+}
+
+#[test]
+fn windows_expiration_universal_time_computes_and_saturates() {
+    use std::time::Duration;
+
+    assert_eq!(expiration_universal_time(133_000_000_000_000_000, None), None);
+    assert_eq!(
+        expiration_universal_time(133_000_000_000_000_000, Some(Duration::ZERO)),
+        None
+    );
+    assert_eq!(
+        expiration_universal_time(133_000_000_000_000_000, Some(Duration::from_secs(60))),
+        Some(133_000_000_000_000_000 + 600_000_000)
+    );
+    assert_eq!(
+        expiration_universal_time(i64::MAX - 5, Some(Duration::from_secs(1))),
+        Some(i64::MAX)
+    );
+}

@@ -6,6 +6,8 @@
 //! runtime permission rules, payload roundtrips, and FIFO deduplication are deterministically
 //! verified without an Android device or emulator.
 
+use std::time::Duration;
+
 use super::{Permission, Urgency};
 
 mod payload;
@@ -31,6 +33,26 @@ pub(crate) const API_ARE_NOTIFICATIONS_ENABLED: i32 = 24;
 pub(crate) const API_NOTIFICATION_CHANNELS: i32 = 26;
 /// Android 10 (Q): `Intent.setIdentifier(String)` introduced for PendingIntent matching.
 pub(crate) const API_INTENT_IDENTIFIER: i32 = 29;
+
+/// Returns whether `Notification.Builder.setTimeoutAfter(long)` is available (Android 8.0 / API 26+).
+pub(crate) const fn supports_timeout_after(api: i32) -> bool {
+    api >= API_NOTIFICATION_CHANNELS
+}
+
+/// Clamps `Notification::expires_after` into positive milliseconds for
+/// `Notification.Builder.setTimeoutAfter(long)`, returning `None` when omitted or zero.
+pub(crate) fn timeout_after_ms(expires_after: Option<Duration>) -> Option<i64> {
+    crate::image::expiry_millis_i64(expires_after)
+}
+
+/// Returns whether `BitmapFactory.Options` `outWidth` and `outHeight` are positive and within
+/// [`MAX_IMAGE_DIMENSION`](crate::MAX_IMAGE_DIMENSION).
+pub(crate) const fn bitmap_bounds_within_limit(out_width: i32, out_height: i32) -> bool {
+    out_width > 0
+        && out_height > 0
+        && (out_width as u32) <= crate::MAX_IMAGE_DIMENSION
+        && (out_height as u32) <= crate::MAX_IMAGE_DIMENSION
+}
 /// Android 13 (Tiramisu): `android.permission.POST_NOTIFICATIONS` runtime permission introduced.
 pub(crate) const API_POST_NOTIFICATIONS: i32 = 33;
 

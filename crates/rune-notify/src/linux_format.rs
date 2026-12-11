@@ -364,6 +364,13 @@ pub(crate) const fn portal_priority(urgency: Urgency) -> &'static str {
     }
 }
 
+/// Maps `Notification::expires_after` to `org.freedesktop.Notifications.Notify`'s
+/// `expire_timeout` parameter in milliseconds: `-1` (server default) when omitted or zero, or
+/// clamped into `1..=i32::MAX` ms so positive durations never turn into `0` ("never expire").
+pub(crate) fn fdo_expire_timeout(expires_after: Option<Duration>) -> i32 {
+    crate::image::expiry_millis_i32(expires_after).unwrap_or(-1)
+}
+
 /// `sound` entry for `org.freedesktop.portal.Notification.AddNotification`.
 ///
 /// Only emitted when the portal reports `version >= 2`: v1 portals reject unknown keys.

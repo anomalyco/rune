@@ -248,6 +248,7 @@ unsafe fn add(n: &Notification) {
         if let Some(category) = category(&n.actions) {
             let _: () = msg_send![content, setCategoryIdentifier: ns(&category)];
         }
+        crate::apple_media::attach_images(content, n);
         let request: *mut AnyObject = msg_send![
             class!(UNNotificationRequest),
             requestWithIdentifier: ns(&n.id),
@@ -256,6 +257,7 @@ unsafe fn add(n: &Notification) {
         ];
         let _: () = msg_send![center(), addNotificationRequest: request, withCompletionHandler: std::ptr::null::<Block<dyn Fn(*mut AnyObject)>>()];
     });
+    crate::apple_media::schedule_expiry(&n.id, n.expires_after, remove);
 }
 
 /// How many categories this process keeps. The center holds one set, replaced whole, so every
@@ -340,6 +342,7 @@ unsafe fn remove_on(center: *mut AnyObject, ids: &[&str]) {
     if ids.is_empty() {
         return;
     }
+    crate::apple_media::cancel_expiry(ids);
     // Hold `pending_posts` across both cancelling in-flight generations and issuing the center's
     // removal calls so a concurrent `post_on` completion cannot submit `addNotificationRequest:`
     // after `remove` has already cleared the center.
