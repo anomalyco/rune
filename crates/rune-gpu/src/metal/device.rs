@@ -95,6 +95,9 @@ pub(crate) struct Shared {
     pub(super) recording: AtomicUsize,
     /// `MTLBlitCommandEncoder` instances created on this device.
     pub(super) blit_encoders: AtomicU64,
+    /// Per-subresource CPU `zero_shared_subresource` invocations on this device (test hook).
+    #[cfg(test)]
+    pub(super) shared_texture_zeros: AtomicU64,
     /// Fast path flag indicating `spare_stores` tracks buffer stores with idle spares to trim.
     pub(super) has_spares: AtomicBool,
     /// Buffer stores holding spare allocations, trimmed after an idle cooldown.
@@ -380,6 +383,17 @@ impl Shared {
     #[cfg(test)]
     pub(super) fn set_shared_textures(&self, on: bool) {
         self.shared_textures.store(on, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn note_shared_texture_zero(&self) {
+        #[cfg(test)]
+        self.shared_texture_zeros.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn shared_texture_zeros(&self) -> u64 {
+        self.shared_texture_zeros.load(Ordering::Relaxed)
     }
 
     /// Whether BLAS residency uses `MTLResidencySet` (macOS 15+ / iOS 18+) vs legacy `useResource`.

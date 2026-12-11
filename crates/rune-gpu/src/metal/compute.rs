@@ -236,6 +236,10 @@ impl MetalComputePass {
             shared.recycle(keep);
             return Self::new(rec, None, Keep::default());
         }
+        if !super::clear::flush_pass_pending_discards(&rec, |_, _| false) {
+            shared.recycle(keep);
+            return Self::new(rec, None, Keep::default());
+        }
         let Some((raw, keep)) = open_pass_encoder(&rec, &shared, keep, desc.label, "compute", false, |cb| {
             shared.compute_encoder(cb, &d)
         }) else {

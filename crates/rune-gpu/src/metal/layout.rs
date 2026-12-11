@@ -118,7 +118,8 @@ pub(crate) struct GroupRaw {
     pub(super) retained_samplers: Vec<Obj<dyn MTLSamplerState>>,
     /// In-flight usage counters of shared textures bound by this group.
     pub(super) texture_uses: Vec<Arc<AtomicUsize>>,
-    /// Lazy-cleared Private render-target views bound by this group (empty for Classic/image groups).
+    /// Lazy-initialized texture views (Private render targets and uninitialized Shared textures)
+    /// bound by this group.
     pub(super) lazy_views: Vec<(Arc<TextureRaw>, SubresourceRange)>,
     /// Owners of the textures it binds that this backend didn't make.
     #[allow(dead_code, reason = "held, never read")]
@@ -222,6 +223,7 @@ pub(super) fn track_view(group: &mut GroupRaw, view: &ViewRaw) {
         group.texture_uses.push(uses.clone());
     }
     if let Some(tex) = &view.texture
+        && tex.needs_lazy_view()
         && !group.lazy_views.iter().any(|(t, r)| Arc::ptr_eq(t, tex) && *r == view.range)
     {
         group.lazy_views.push((tex.clone(), view.range));

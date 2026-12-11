@@ -9,7 +9,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use wgpu::custom::DispatchBindGroup;
 
-use crate::lazy_init::Event;
+use crate::lazy_init::Subresource;
 use super::encode::Rec;
 use super::layout::GroupRaw;
 use super::resource::BufferRaw;
@@ -336,12 +336,30 @@ pub(super) fn bind_group_raw(
         return;
     }
     for (tex, range) in &group.lazy_views {
-        if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-            let effects = lazy.step(Event::Read(*range));
-            if !effects.is_empty() {
-                let shared = rec.lock().shared_arc();
-                shared.clear_effects(tex, effects);
+        let Some(lazy) = &tex.lazy_init else { continue };
+        if tex.is_shared() {
+            if tex.needs_lazy_view() {
+                // Any subresource discarded by an earlier pass in this encoder was cleared
+                // in-stream before this pass opened (and moved into `pending_inits`), so
+                // `record_pending_cpu_zero` only defers untouched subresources to `Queue::submit`.
+                rec.lock().record_pending_cpu_zero(tex, *range);
             }
+            continue;
+        }
+        if lazy.has_uninit() {
+            let (shared, needed) = {
+                let rec_guard = rec.lock();
+                let needed: Vec<Subresource> = lazy
+                    .uninit_in(*range)
+                    .into_iter()
+                    .filter(|&sub| !rec_guard.has_pending_init(tex, sub))
+                    .collect();
+                if needed.is_empty() {
+                    continue;
+                }
+                (rec_guard.shared_arc(), needed)
+            };
+            shared.lazy_clear_subresources(tex, &needed);
         }
     }
     if same_group {
