@@ -4,7 +4,7 @@
 //! the system D-Bus or `org.freedesktop.login1` is unavailable.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_lite::{FutureExt, StreamExt};
@@ -12,7 +12,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
 
 use super::{
-    PowerEmit, linux_mutter_idle_from_ms, linux_screensaver_idle_from_secs,
+    AsyncIdleCache, PowerEmit, linux_mutter_idle_from_ms, linux_screensaver_idle_from_secs,
     map_logind_prepare_for_sleep, step_logind_locked_hint,
 };
 use crate::platform::portal;
@@ -34,6 +34,8 @@ const SCREENSAVER_FALLBACK_PATH: &str = "/ScreenSaver";
 const SCREENSAVER_IFACE: &str = "org.freedesktop.ScreenSaver";
 
 const IDLE_RPC_TIMEOUT: Duration = Duration::from_millis(500);
+const IDLE_CACHE_REFRESH: Duration = Duration::from_millis(250);
+const IDLE_CACHE_UNAVAILABLE_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IdleBackend {
@@ -57,9 +59,12 @@ impl IdleSession {
     const fn new() -> Self {
         Self { conn: None, backend: None }
     }
-}
 
-static IDLE_SESSION: Mutex<IdleSession> = Mutex::new(IdleSession::new());
+    fn reset(&mut self) {
+        self.conn = None;
+        self.backend = None;
+    }
+}
 
 enum ProbeOutcome {
     Ok(Duration),
@@ -121,32 +126,22 @@ async fn query_backend(conn: &Connection, backend: IdleBackend) -> ProbeOutcome 
     }
 }
 
-async fn query_system_idle_time() -> Option<Duration> {
-    let (cached_conn, preferred) = {
-        let session = crate::sync::lock_unpoisoned(&IDLE_SESSION);
-        (session.conn.clone(), session.backend)
-    };
-
-    let conn = match cached_conn {
-        Some(conn) => conn,
-        None => {
-            let conn = portal::timeout(IDLE_RPC_TIMEOUT, Box::pin(Connection::session()))
-                .await?
-                .ok()?;
-            let mut session = crate::sync::lock_unpoisoned(&IDLE_SESSION);
-            session.conn = Some(conn.clone());
-            conn
-        }
-    };
+async fn query_system_idle_time(session: &mut IdleSession) -> Option<Duration> {
+    if session.conn.is_none() {
+        let conn = portal::timeout(IDLE_RPC_TIMEOUT, Box::pin(Connection::session()))
+            .await?
+            .ok()?;
+        session.conn = Some(conn);
+    }
+    let conn = session.conn.clone()?;
+    let preferred = session.backend;
 
     if let Some(backend) = preferred {
         match query_backend(&conn, backend).await {
             ProbeOutcome::Ok(idle) => return Some(idle),
             ProbeOutcome::Unavailable => {}
             ProbeOutcome::ConnectionLost => {
-                let mut session = crate::sync::lock_unpoisoned(&IDLE_SESSION);
-                session.conn = None;
-                session.backend = None;
+                session.reset();
                 return None;
             }
         }
@@ -158,27 +153,32 @@ async fn query_system_idle_time() -> Option<Duration> {
         }
         match query_backend(&conn, backend).await {
             ProbeOutcome::Ok(idle) => {
-                let mut session = crate::sync::lock_unpoisoned(&IDLE_SESSION);
                 session.backend = Some(backend);
                 return Some(idle);
             }
             ProbeOutcome::Unavailable => {}
             ProbeOutcome::ConnectionLost => {
-                let mut session = crate::sync::lock_unpoisoned(&IDLE_SESSION);
-                session.conn = None;
-                session.backend = None;
+                session.reset();
                 return None;
             }
         }
     }
 
-    let mut session = crate::sync::lock_unpoisoned(&IDLE_SESSION);
     session.backend = None;
     None
 }
 
+static IDLE_CACHE: OnceLock<AsyncIdleCache> = OnceLock::new();
+
 pub(super) fn system_idle_time() -> Option<Duration> {
-    async_io::block_on(query_system_idle_time())
+    IDLE_CACHE
+        .get_or_init(|| {
+            let mut session = IdleSession::new();
+            AsyncIdleCache::new(IDLE_CACHE_REFRESH, IDLE_CACHE_UNAVAILABLE_RETRY, move || {
+                async_io::block_on(query_system_idle_time(&mut session))
+            })
+        })
+        .query()
 }
 
 /// Background D-Bus watcher for systemd-logind sleep/wake and session-lock events.

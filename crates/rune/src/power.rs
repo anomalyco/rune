@@ -58,10 +58,12 @@ pub enum PowerEvent {
 ///   interval.
 /// - **Windows:** queries `GetLastInputInfo` and subtracts from `GetTickCount()` with wrapping
 ///   32-bit arithmetic so the ~49.7-day tick rollover stays accurate.
-/// - **Linux (with the `dbus` feature):** queries `org.gnome.Mutter.IdleMonitor.GetIdletime`
+/// - **Linux (with the `dbus` feature):** probes `org.gnome.Mutter.IdleMonitor.GetIdletime`
 ///   (milliseconds) on the session bus, falling back to
 ///   `org.freedesktop.ScreenSaver.GetSessionIdleTime` (seconds) at `/org/freedesktop/ScreenSaver`
-///   and `/ScreenSaver`. Returns `None` without `dbus`, on headless/CI sessions, or on
+///   and `/ScreenSaver`, on a lazily-started background worker thread so callers never block on
+///   D-Bus IPC. Returns the cached reading extrapolated forward by monotonic elapsed time, or
+///   `None` while the initial probe is warming, without `dbus`, on headless/CI sessions, or on
 ///   compositors that expose neither interface.
 /// - **iOS, Android, web (`wasm32`), and other platforms:** returns `None`.
 pub fn system_idle_time() -> Option<Duration> {
@@ -119,6 +121,196 @@ pub(crate) fn linux_mutter_idle_from_ms(millis: u64) -> Duration {
 pub(crate) fn linux_screensaver_idle_from_secs(secs: u32) -> Duration {
     Duration::from_secs(u64::from(secs))
 }
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(test, all(target_os = "linux", feature = "dbus")),
+))]
+mod idle_cache {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use crate::time::Instant;
+
+    type IdleProbeFn = Box<dyn FnMut() -> Option<Duration> + Send>;
+
+    #[derive(Clone, Copy)]
+    struct IdleSnapshot {
+        sampled_at: Instant,
+        idle: Option<Duration>,
+    }
+
+    struct IdleCacheState {
+        /// Most recent completed probe result and the instant it finished.
+        snapshot: Option<IdleSnapshot>,
+        /// True while a background probe is queued or actively running.
+        in_flight: bool,
+        /// True once the single background probe thread has been spawned.
+        worker_started: bool,
+        /// Set on `Drop` so the background probe thread exits cleanly.
+        shutdown: bool,
+        /// Probe closure moved onto the single background worker thread on first use.
+        probe: Option<IdleProbeFn>,
+    }
+
+    struct IdleCacheShared {
+        state: Mutex<IdleCacheState>,
+        wake: Condvar,
+    }
+
+    /// Non-blocking cache backed by a single lazily-spawned background probe worker.
+    ///
+    /// Callers read the latest cached reading in O(1) without blocking on IPC; when the snapshot
+    /// is missing or stale, at most one probe is scheduled on the single background worker while
+    /// callers immediately receive the extrapolated cached duration (or `None` while warming).
+    pub(crate) struct AsyncIdleCache {
+        refresh_interval: Duration,
+        unavailable_interval: Duration,
+        shared: Arc<IdleCacheShared>,
+    }
+
+    impl AsyncIdleCache {
+        pub(crate) fn new(
+            refresh_interval: Duration,
+            unavailable_interval: Duration,
+            probe: impl FnMut() -> Option<Duration> + Send + 'static,
+        ) -> Self {
+            Self {
+                refresh_interval,
+                unavailable_interval,
+                shared: Arc::new(IdleCacheShared {
+                    state: Mutex::new(IdleCacheState {
+                        snapshot: None,
+                        in_flight: false,
+                        worker_started: false,
+                        shutdown: false,
+                        probe: Some(Box::new(probe)),
+                    }),
+                    wake: Condvar::new(),
+                }),
+            }
+        }
+
+        pub(crate) fn query(&self) -> Option<Duration> {
+            self.query_at(crate::time::now())
+        }
+
+        pub(crate) fn query_at(&self, now: Instant) -> Option<Duration> {
+            let mut need_spawn = false;
+            let mut need_notify = false;
+            let result = {
+                let mut state = crate::sync::lock_unpoisoned(&self.shared.state);
+                let (value, stale) = match state.snapshot {
+                    Some(snap) => {
+                        let elapsed = now.saturating_duration_since(snap.sampled_at);
+                        let interval = if snap.idle.is_some() {
+                            self.refresh_interval
+                        } else {
+                            self.unavailable_interval
+                        };
+                        (snap.idle.map(|idle| idle.saturating_add(elapsed)), elapsed >= interval)
+                    }
+                    None => (None, true),
+                };
+                if stale && !state.in_flight && !state.shutdown {
+                    if state.worker_started {
+                        state.in_flight = true;
+                        need_notify = true;
+                    } else if state.probe.is_some() {
+                        state.in_flight = true;
+                        state.worker_started = true;
+                        need_spawn = true;
+                    }
+                }
+                value
+            };
+
+            if need_spawn {
+                let worker_shared = Arc::clone(&self.shared);
+                if std::thread::Builder::new()
+                    .name("rune-idle-probe".into())
+                    .spawn(move || worker_loop(worker_shared))
+                    .is_err()
+                {
+                    let mut state = crate::sync::lock_unpoisoned(&self.shared.state);
+                    state.worker_started = false;
+                    state.in_flight = false;
+                }
+            } else if need_notify {
+                self.shared.wake.notify_one();
+            }
+
+            result
+        }
+    }
+
+    impl Drop for AsyncIdleCache {
+        fn drop(&mut self) {
+            let mut state = crate::sync::lock_unpoisoned(&self.shared.state);
+            state.shutdown = true;
+            drop(state);
+            self.shared.wake.notify_one();
+        }
+    }
+
+    struct WorkerExitGuard {
+        shared: Arc<IdleCacheShared>,
+    }
+
+    impl Drop for WorkerExitGuard {
+        fn drop(&mut self) {
+            let mut state = crate::sync::lock_unpoisoned(&self.shared.state);
+            state.in_flight = false;
+            state.worker_started = false;
+        }
+    }
+
+    fn worker_loop(shared: Arc<IdleCacheShared>) {
+        let exit_guard = WorkerExitGuard {
+            shared: Arc::clone(&shared),
+        };
+        let maybe_probe = {
+            let mut state = crate::sync::lock_unpoisoned(&shared.state);
+            state.probe.take()
+        };
+        let Some(mut probe) = maybe_probe else {
+            return;
+        };
+
+        loop {
+            {
+                let mut state = crate::sync::lock_unpoisoned(&shared.state);
+                while !state.in_flight && !state.shutdown {
+                    state = shared
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                if state.shutdown {
+                    break;
+                }
+            }
+
+            let sampled = probe();
+            let sampled_at = crate::time::now();
+
+            let mut state = crate::sync::lock_unpoisoned(&shared.state);
+            state.snapshot = Some(IdleSnapshot { sampled_at, idle: sampled });
+            state.in_flight = false;
+            if state.shutdown {
+                break;
+            }
+        }
+
+        drop(exit_guard);
+    }
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(test, all(target_os = "linux", feature = "dbus")),
+))]
+pub(crate) use idle_cache::AsyncIdleCache;
 
 /// [`App::on_power`](crate::App::on_power)'s hook signature.
 pub(crate) type OnPower<S> = fn(&mut S, PowerEvent, &mut crate::Tx);
