@@ -394,6 +394,7 @@ impl RuntimeCore {
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP;
         }
         self.maybe_open_drop_shadow_layer(i, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
+        let n = &self.tree.nodes[i];
         let had_outer_round = rounded.is_some();
         if let Some(mask) = own_round { *rounded = Some(mask); }
         if let Some((mask, _)) = *rounded { *clip = intersect(*clip, mask); }

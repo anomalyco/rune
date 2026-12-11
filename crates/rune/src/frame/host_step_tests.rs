@@ -827,8 +827,7 @@ fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
         std::slice::from_ref(&shader),
         std::slice::from_ref(&mask),
         std::slice::from_ref(&mb),
-        std::slice::from_ref(&sfb),
-        &[],
+        std::slice::from_ref(&sfb), &[],
         std::slice::from_ref(&bf),
     );
     let exempt_ptr_before = renderer.core.layers.pending_scroll_fade_blurs[0].exempt_ranges.as_ptr();
@@ -838,8 +837,7 @@ fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
         std::slice::from_ref(&shader),
         std::slice::from_ref(&mask),
         std::slice::from_ref(&mb),
-        std::slice::from_ref(&sfb),
-        &[],
+        std::slice::from_ref(&sfb), &[],
         std::slice::from_ref(&bf),
     );
     assert_eq!(
