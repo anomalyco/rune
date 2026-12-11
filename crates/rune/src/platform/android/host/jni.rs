@@ -21,7 +21,7 @@ use crate::platform::android::input::{self, MappedKey, TextInputAction};
 use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
-use crate::platform::android::{a11y, document, links, logcat, presence_jni, selection_jni};
+use crate::platform::android::{a11y, document, incoming_share, links, logcat, presence_jni, selection_jni};
 use crate::Key;
 
 use super::emit::{dispatch, dispatch_with_target};
@@ -83,6 +83,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
             jni_method(c"nativeUserPresenceResult", c"(JILjava/lang/String;)V", presence_jni::native_user_presence_result as *const () as *mut c_void),
             jni_method(c"nativeOpenUrl", c"(Ljava/lang/String;)Z", native_open_url as *const () as *mut c_void),
+            jni_method(c"nativeReceiveShare", c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[J)Z", incoming_share::native_receive_share as *const () as *mut c_void),
         ];
         methods.extend(input::jni::native_methods());
         methods.extend(a11y::native_methods());

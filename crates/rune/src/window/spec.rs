@@ -433,6 +433,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Receives CoreSpotlight item identifiers opened from Spotlight on macOS, like
         /// [`App::on_spotlight_open`].
         on_spotlight_open(f: impl Fn(&mut S, String, &mut crate::Tx) + 'static);
+        /// Receives content shared into the app from another app, like [`App::on_share`].
+        on_share(f: impl Fn(&mut S, crate::SharedContent, &mut crate::Tx) + 'static);
         /// Receives macOS `NSServices` invocations for `message`, like [`App::on_service`].
         on_service(message: impl Into<String>, handler: impl FnMut(&mut S, &crate::ServiceInput, &mut crate::Tx) + 'static);
         /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,

@@ -335,7 +335,7 @@ impl<S: 'static> TypedPage<S> {
         #[cfg(target_os = "android")]
         let _ = self.clipboard.receive_core(rt.core_mut());
         let mut updated = false;
-        let mut batch = self.shared.drain_window(rt, |changed| updated |= changed);
+        let mut batch = self.shared.drain_window_with_share(rt, self.on_share.as_ref(), |changed| updated |= changed);
         batch.woken |= updated;
         rt.sync_shared_revision();
         #[cfg(target_os = "android")]

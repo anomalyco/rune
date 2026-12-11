@@ -202,6 +202,8 @@ pub enum ScriptEvent {
     OpenFiles(Vec<std::path::PathBuf>),
     /// `{"service": {"message": …, …}}`: a service invocation delivered to `App::on_service`.
     Service { message: String, input: crate::ServiceInput },
+    /// `{"share": …}`: shared content delivered to `App::on_share`.
+    Share(crate::SharedContent),
     /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person resizing the window, one step
     /// a frame, (dw, dh) points from its size when the resize began.
     Resize { dw: f32, dh: f32 },

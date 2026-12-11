@@ -48,6 +48,7 @@ fn make_app<S: 'static>(
         on_clipboard_change,
         on_open_url,
         on_open_files,
+        on_share: None,
         on_services: Default::default(),
         settle_ready: None,
     };

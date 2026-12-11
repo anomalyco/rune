@@ -403,6 +403,19 @@ unsafe fn apply_exclude_from_capture(
     }
 }
 
+pub(super) fn current_bridge() -> Option<Arc<Mutex<Option<ViewBridge>>>> {
+    HOST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|host| !host.state.destroyed)
+            .map(|host| Arc::clone(&host.bridge))
+    })
+}
+
+pub(super) fn wake_from_jni(env: *mut JNIEnv, this: jobject) {
+    emit::dispatch(env, this, super::machine::Event::Wake, ptr::null_mut());
+}
+
 #[cfg(feature = "accessibility")]
 pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
     HOST.with(|slot| {
