@@ -335,11 +335,30 @@ pub struct InputSpec {
     pub(crate) input_mode: InputMode,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
+    /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
+    /// own `TextEdit::substitutions` untouched, off by default).
+    pub(crate) substitutions_override: Option<crate::edit::TextSubstitutions>,
+    /// Optional per-field text replacement entries applied ahead of system text replacements.
+    pub(crate) text_replacements: Option<std::sync::Arc<[crate::edit::TextReplacement]>>,
     /// [`El::text_geometry`]: where the app draws the field's characters.
     pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
 }
 
 impl InputSpec {
+    /// Effective text-substitution flags after enforcing automatic suppression on secure/password
+    /// fields and non-prose input modes (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+    #[inline]
+    pub(crate) fn effective_substitutions(
+        &self,
+        model: crate::edit::TextSubstitutions,
+    ) -> crate::edit::TextSubstitutions {
+        if self.edit.is_secure() || !matches!(self.input_mode, InputMode::Text | InputMode::Search) {
+            return crate::edit::TextSubstitutions::NONE;
+        }
+        self.substitutions_override.unwrap_or(model)
+    }
+
     #[inline]
     pub(crate) fn has_pixel_closures(&self) -> bool {
         self.pill_image.is_some() || self.pill_inline_image.is_some()

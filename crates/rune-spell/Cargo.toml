@@ -24,8 +24,9 @@ rustc-hash = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
+objc2 = { workspace = true }
 objc2-app-kit = { workspace = true, features = ["std", "block2", "NSSpellChecker"] }
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSObject", "NSOrthography", "NSRange", "NSString", "NSTextCheckingResult"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSObject", "NSOrthography", "NSRange", "NSString", "NSTextCheckingResult", "NSUserDefaults", "NSValue"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com"] }

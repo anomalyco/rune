@@ -47,6 +47,9 @@ pub(super) mod touch;
 pub(super) mod touch_machine;
 pub(super) mod user_presence;
 
+#[cfg(test)]
+mod substitutions_tests;
+
 /// Result of routing a logical key press through handlers and built-in fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum KeyOutcome {

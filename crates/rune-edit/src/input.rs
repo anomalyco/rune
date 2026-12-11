@@ -77,10 +77,21 @@ impl TextEdit {
         if !self.fits_user_newline(a, b) {
             return;
         }
+        let prev_rev = self.content_rev.get();
         let before = self.ranged(a, b, EditKind::LineBreak);
         let inserted_marks = self.typing.take_at((self.anchor, self.focus)).unwrap_or_else(|| self.inherited_marks_at(a));
         self.apply_text_and_attr_replace((a, b), "\n", &inserted_marks, Some(block_for_new_line), soft);
         self.record_ranged_with_shifts(before, "\n", EditKind::LineBreak, &[TransformShift { at: a, del: b - a, ins: 1 }]);
+        if self.content_rev.get() != prev_rev
+            && self.secondary.is_empty()
+            && !self.secure
+            && self.substitutions.text_replacement
+            && let Some(insert_start) = self.focus.checked_sub(1)
+            && self.anchor == self.focus
+            && self.text.as_bytes().get(insert_start) == Some(&b'\n')
+        {
+            self.try_substitute_after_typed('\n', insert_start, self.focus);
+        }
     }
 
     pub(super) fn set(&mut self, i: usize, extend: bool) {
@@ -466,8 +477,21 @@ impl TextEdit {
     pub(super) fn commit_composed(&mut self, s: &str) {
         let clean = self.sanitize(s);
         if clean.is_empty() { return; }
+        let prev_rev = self.content_rev.get();
         let kind = if clean.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };
         self.insert_with(&clean, kind, EditOrigin::User);
+        if self.content_rev.get() != prev_rev && self.secondary.is_empty() && !self.secure && self.substitutions.any() {
+            let mut chars = clean.chars();
+            if let (Some(typed), None) = (chars.next(), chars.next()) {
+                let after_pos = self.focus;
+                if self.anchor == after_pos
+                    && let Some(insert_start) = after_pos.checked_sub(typed.len_utf8())
+                    && self.text.get(insert_start..after_pos) == Some(clean.as_str())
+                {
+                    self.try_substitute_after_typed(typed, insert_start, after_pos);
+                }
+            }
+        }
     }
 
     /// Inserts `s` as user-originated input (subject to [`BudgetScope::UserInputOnly`]), used

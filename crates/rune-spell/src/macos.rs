@@ -13,9 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use block2::RcBlock;
+use objc2::runtime::AnyObject;
 use objc2_app_kit::NSSpellChecker;
 use objc2_foundation::{
-    NSArray, NSInteger, NSOrthography, NSRange, NSString, NSTextCheckingResult, NSTextCheckingType,
+    NSArray, NSDictionary, NSInteger, NSNumber, NSOrthography, NSRange, NSString,
+    NSTextCheckingResult, NSTextCheckingType, NSUserDefaults,
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -279,4 +281,81 @@ pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 
 pub(super) fn learn(word: &str) {
     NSSpellChecker::sharedSpellChecker().learnWord(&NSString::from_str(word));
+}
+
+pub(super) fn system_substitution_prefs() -> crate::SystemSubstitutionPrefs {
+    crate::SystemSubstitutionPrefs {
+        smart_quotes: NSSpellChecker::isAutomaticQuoteSubstitutionEnabled(),
+        smart_dashes: NSSpellChecker::isAutomaticDashSubstitutionEnabled(),
+        text_replacement: NSSpellChecker::isAutomaticTextReplacementEnabled(),
+    }
+}
+
+/// Loads user-defined macOS text replacements from `NSUserDefaults`'s
+/// `NSUserDictionaryReplacementItems` merged with `NSSpellChecker.userReplacementsDictionary`.
+pub(super) fn user_replacements() -> Vec<(String, String)> {
+    let mut defaults_items = Vec::new();
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let items_key = NSString::from_str("NSUserDictionaryReplacementItems");
+    if let Some(arr) = defaults.arrayForKey(&items_key) {
+        let replace_key = NSString::from_str("replace");
+        let with_key = NSString::from_str("with");
+        let on_key = NSString::from_str("on");
+        let replace_obj: &AnyObject = &replace_key;
+        let with_obj: &AnyObject = &with_key;
+        let on_obj: &AnyObject = &on_key;
+        for idx in 0..arr.count() {
+            let entry = arr.objectAtIndex(idx);
+            let Some(dict) = entry.downcast_ref::<NSDictionary>() else {
+                continue;
+            };
+            let enabled = match dict.objectForKey(on_obj) {
+                Some(val) => {
+                    if let Some(num) = val.downcast_ref::<NSNumber>() {
+                        num.boolValue()
+                    } else if let Some(s) = val.downcast_ref::<NSString>() {
+                        !matches!(s.to_string().as_str(), "0" | "NO" | "no" | "false" | "FALSE")
+                    } else {
+                        true
+                    }
+                }
+                None => true,
+            };
+            let replace = dict
+                .objectForKey(replace_obj)
+                .and_then(|v| v.downcast_ref::<NSString>().map(ToString::to_string));
+            let with = dict
+                .objectForKey(with_obj)
+                .and_then(|v| v.downcast_ref::<NSString>().map(ToString::to_string));
+            if let (Some(r), Some(w)) = (replace, with) {
+                defaults_items.push((r, w, enabled));
+            }
+        }
+    }
+
+    let mut checker_items = Vec::new();
+    let dict = NSSpellChecker::sharedSpellChecker().userReplacementsDictionary();
+    let keys = dict.allKeys();
+    for idx in 0..keys.count() {
+        let key = keys.objectAtIndex(idx);
+        if let Some(val) = dict.objectForKey(&key) {
+            checker_items.push((key.to_string(), val.to_string()));
+        }
+    }
+
+    crate::substitutions::merge_replacement_pairs(defaults_items, checker_items)
+}
+
+pub(super) fn user_quotes(language: &str) -> Option<[String; 4]> {
+    let lang = NSString::from_str(language);
+    let arr = NSSpellChecker::sharedSpellChecker().userQuotesArrayForLanguage(&lang);
+    if arr.count() < 4 {
+        return None;
+    }
+    Some([
+        arr.objectAtIndex(0).to_string(),
+        arr.objectAtIndex(1).to_string(),
+        arr.objectAtIndex(2).to_string(),
+        arr.objectAtIndex(3).to_string(),
+    ])
 }
