@@ -9,14 +9,12 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{Anim, Color, Cursor, El, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune::{Anim, Color, Cursor, El, ScrollSpec, TextStyle, TxHandler, col, el, icon, row, text};
 #[cfg(test)]
 use rune::Tx;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 mod builder;
-
-type CloseAttach = Box<dyn FnOnce(crate::headless::Dialog) -> crate::headless::Dialog>;
 type MoveFn = Rc<dyn Fn(&mut dyn Any, [f32; 2])>;
 type MoveAttach = Box<dyn FnOnce(El, Rc<RefCell<ActiveDrags>>, String) -> El>;
 type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>) -> El>;
@@ -96,8 +94,7 @@ pub struct Dialog {
     header: bool,
     close_label: Option<String>,
     close_disabled: bool,
-    close: Option<CloseAttach>,
-    button: Option<Box<dyn FnOnce(El) -> El>>,
+    close: Option<TxHandler>,
     close_button: bool,
     close_variant: IconButtonVariant,
     footer: Option<El>,
@@ -186,7 +183,7 @@ impl Dialog {
                 header = header.child((movable.attach)(handle, drags, self.key.clone()));
             }
             header = header.child(title);
-            if let Some(button) = self.button.filter(|_| self.close_button) {
+            if let Some(close) = self.close.as_ref().filter(|_| self.close_button) {
                 let close_label = self.close_label
                     .filter(|l| !l.trim().is_empty())
                     .unwrap_or_else(|| rune::labels::label(rune::Label::Close));
@@ -197,7 +194,7 @@ impl Dialog {
                 let dismiss = if self.close_disabled {
                     if is_movable { dismiss.hit() } else { dismiss }
                 } else {
-                    button(dismiss)
+                    dismiss.on_press(close.clone())
                 };
                 // Keep the compact 20×20 (-2, -2) close button on untouched default kits; honour
                 // `IconButtonMetrics` directly whenever a theme customizes `metrics.icon_button`
@@ -279,7 +276,7 @@ impl Dialog {
             .layer_box(col().padding(self.layer_margin).center())
             .content(panel);
         if let Some(close) = self.close {
-            dialog = close(dialog);
+            dialog = dialog.on_close_handler(close);
         }
         dialog.build(layer);
     }

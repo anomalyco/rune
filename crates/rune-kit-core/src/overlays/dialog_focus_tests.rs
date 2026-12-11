@@ -518,3 +518,161 @@ fn movable_header_resizable_grip_disabled_close_and_non_modal_respect_preserve_f
     click(&mut rt, cx, cy);
     assert!(!rt.state.open);
 }
+
+#[test]
+fn on_close_tx_runs_with_tx_for_escape_close_button_and_backdrop_press() {
+    struct NotClone(&'static str);
+    struct TxApp {
+        open: bool,
+        modal: bool,
+        click_outside: bool,
+        close_disabled: bool,
+        closes: usize,
+        bg_clicks: usize,
+    }
+
+    fn view(s: &TxApp, _: &mut Cx<TxApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let target = NotClone("after");
+        // Register `on_close_tx` before `modal`, `click_outside`, and `close_disabled` to verify
+        // call-order independence alongside non-Clone closure captures.
+        Dialog::new("tx-dlg", "Inspect")
+            .open(s.open)
+            .width(280.0)
+            .fit()
+            .on_close_tx(move |s: &mut TxApp, tx: &mut Tx| {
+                s.open = false;
+                s.closes += 1;
+                tx.focus(target.0, true);
+                tx.announce("Dialog closed", rune::LiveRegion::Polite);
+            })
+            .modal(s.modal)
+            .click_outside(s.click_outside)
+            .close_disabled(s.close_disabled)
+            .child(col().padding(12.0).child(Button::new("Inside").build(&k).key("inside")))
+            .build(&k, &mut layer);
+        let body = col()
+            .w_full()
+            .h_full()
+            .padding(20.0)
+            .gap(12.0)
+            .child(
+                Button::new("Open")
+                    .on_press(|s: &mut TxApp| s.bg_clicks += 1)
+                    .build(&k)
+                    .key("opener"),
+            )
+            .child(Button::new("After").build(&k).key("after"));
+        crate::root(body, layer)
+    }
+
+    let mut rt = Runtime::new(
+        TxApp {
+            open: false,
+            modal: true,
+            click_outside: true,
+            close_disabled: false,
+            closes: 0,
+            bg_clicks: 0,
+        },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let reopen = |rt: &mut Runtime<TxApp>| {
+        rt.update(|s, tx| {
+            s.open = false;
+            tx.focus("opener", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(rt).as_deref(), Some("opener"));
+        rt.update(|s, _| s.open = true);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+
+    // 1. Escape closes modal dialog, focuses "after" in the same commit, and emits announcement.
+    reopen(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "Escape on_close_tx focuses target");
+    assert!(
+        rt.accessibility_json().to_string().contains("Dialog closed"),
+        "Escape on_close_tx announcement reaches accessibility tree"
+    );
+
+    // 2. Header close button invokes on_close_tx with live Tx.
+    reopen(&mut rt);
+    let (cx, cy) = rt.find("close").expect("close button mounted");
+    click(&mut rt, cx, cy);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 2);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "close button on_close_tx focuses target");
+
+    // 3. Primary backdrop press invokes on_close_tx with live Tx.
+    reopen(&mut rt);
+    click(&mut rt, 580.0, 380.0);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 3);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "primary backdrop press focuses target");
+
+    // 4. Secondary backdrop press invokes on_close_tx with live Tx.
+    reopen(&mut rt);
+    rt.secondary_down(580.0, 380.0);
+    rt.secondary_up(580.0, 380.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 4);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "secondary backdrop press focuses target");
+
+    // 5. click_outside(false) blocks backdrop press while Escape still fires on_close_tx.
+    rt.update(|s, _| s.click_outside = false);
+    reopen(&mut rt);
+    click(&mut rt, 580.0, 380.0);
+    assert!(rt.state.open && rt.state.closes == 4);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open && rt.state.closes == 5);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"));
+
+    // 6. close_disabled(true) blocks close button, Escape, and backdrop press.
+    rt.update(|s, _| {
+        s.click_outside = true;
+        s.close_disabled = true;
+    });
+    reopen(&mut rt);
+    let (cx, cy) = rt.find("close").expect("disabled close button stays mounted");
+    click(&mut rt, cx, cy);
+    click(&mut rt, 580.0, 380.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.open && rt.state.closes == 5);
+
+    // 7. Non-modal dialog: outside press leaves it open, Escape and close button invoke on_close_tx.
+    rt.update(|s, _| {
+        s.close_disabled = false;
+        s.modal = false;
+    });
+    reopen(&mut rt);
+    let (ox, oy) = rt.find("opener").expect("background button interactive behind non-modal");
+    click(&mut rt, ox, oy);
+    assert!(rt.state.open && rt.state.closes == 5 && rt.state.bg_clicks == 1);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open && rt.state.closes == 6);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "non-modal Escape focuses target");
+
+    reopen(&mut rt);
+    let (cx, cy) = rt.find("close").expect("non-modal close button mounted");
+    click(&mut rt, cx, cy);
+    assert!(!rt.state.open && rt.state.closes == 7);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "non-modal close button focuses target");
+}

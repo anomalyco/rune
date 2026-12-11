@@ -1,7 +1,8 @@
-//! `scrim_tx`, `Popover::on_close_tx`, `Select::on_toggle_tx`, and `Select::on_close_tx`.
+//! `scrim_tx`, `Dialog::on_close_tx`, `Popover::on_close_tx`, `Select::on_toggle_tx`, and
+//! `Select::on_close_tx`.
 
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, text};
-use rune_kit::{Button, Kit, Popover, Select, SelectAppearance, root, scrim_tx};
+use rune::{Cx, El, Env, Key, KeyEvent, LiveRegion, Mods, Runtime, Tx, col, text};
+use rune_kit::{Button, Dialog, Kit, Popover, Select, SelectAppearance, root, scrim_tx};
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
@@ -255,4 +256,128 @@ fn select_trigger_alone_honors_on_toggle_tx() {
     rt.frame(0.0);
     assert_eq!(rt.state.toggles, 1);
     assert_eq!(focused_key(&rt).as_deref(), Some("target"));
+}
+
+#[test]
+fn dialog_on_close_tx_runs_on_escape_close_button_and_backdrop_presses() {
+    #[derive(Default)]
+    struct State {
+        open: bool,
+        close_disabled: bool,
+        closes: usize,
+    }
+    struct NotClone(&'static str);
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        // Capture a non-Clone token to prove Dialog::on_close_tx does not require Clone.
+        let target = NotClone("after");
+        Dialog::new("confirm", "Confirm")
+            .open(s.open)
+            .width(280.0)
+            .fit()
+            .close_disabled(s.close_disabled)
+            .on_close_tx(move |s: &mut State, tx: &mut Tx| {
+                s.open = false;
+                s.closes += 1;
+                tx.focus(target.0, true);
+                tx.announce("Dialog dismissed", LiveRegion::Polite);
+            })
+            .child(col().padding(12.0).child(text("Body")))
+            .build(&k, &mut layer);
+        let body = col()
+            .w_full()
+            .h_full()
+            .padding(20.0)
+            .gap(12.0)
+            .child(Button::new("Open").build(&k).key("opener"))
+            .child(Button::new("After").build(&k).key("after"));
+        root(body, layer)
+    }
+
+    // 1. Escape dismissal.
+    let mut rt = Runtime::new(
+        State { open: true, close_disabled: false, closes: 0 },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "Escape on_close_tx focuses target in same commit");
+    assert!(
+        rt.accessibility_json().to_string().contains("Dialog dismissed"),
+        "Escape on_close_tx announcement reaches accessibility tree"
+    );
+
+    // 2. Header close button press.
+    let mut rt = Runtime::new(
+        State { open: true, close_disabled: false, closes: 0 },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    let (cx, cy) = rt.find("close").expect("close button mounted");
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "close button on_close_tx focuses target in same commit");
+
+    // 3. Primary backdrop press outside panel.
+    let mut rt = Runtime::new(
+        State { open: true, close_disabled: false, closes: 0 },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.pointer_down(580.0, 380.0);
+    rt.pointer_up(580.0, 380.0);
+    rt.frame(0.0);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "primary backdrop press focuses target in same commit");
+
+    // 4. Secondary backdrop press outside panel.
+    let mut rt = Runtime::new(
+        State { open: true, close_disabled: false, closes: 0 },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.secondary_down(580.0, 380.0);
+    rt.secondary_up(580.0, 380.0);
+    rt.frame(0.0);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"), "secondary backdrop press focuses target in same commit");
+
+    // 5. close_disabled(true) drops Escape, close button, and backdrop press.
+    let mut rt = Runtime::new(
+        State { open: true, close_disabled: true, closes: 0 },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    let (cx, cy) = rt.find("close").expect("disabled close button stays mounted");
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    rt.pointer_down(580.0, 380.0);
+    rt.pointer_up(580.0, 380.0);
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.open && rt.state.closes == 0, "close_disabled suppresses on_close_tx");
 }

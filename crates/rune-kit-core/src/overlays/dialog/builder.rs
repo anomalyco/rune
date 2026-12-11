@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, Direction, Drag, El, Phase, Tx};
+use rune::{Color, Cursor, Direction, Drag, El, Phase, Tx, TxHandler};
 
 use crate::IconButtonVariant;
 
@@ -25,7 +25,7 @@ impl Dialog {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
             modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT),
             layer_margin: DEFAULT_LAYER_MARGIN, body_padded: false, body_scrollable: false, header: true,
-            close_label: None, close_disabled: false, close: None, button: None,
+            close_label: None, close_disabled: false, close: None,
             close_button: true, close_variant: IconButtonVariant::Ghost,
             footer: None, footer_fill: None, preserve_focus_on_body_press: true,
             movable: None, resizable: None }
@@ -34,8 +34,8 @@ impl Dialog {
     /// Whether the dialog opens as a modal (`true` by default). With `false`, it opens without a
     /// scrim or focus trap so the window behind it stays interactive, and presses outside leave
     /// it open ([`Self::click_outside`] does not apply). Escape still closes it through
-    /// [`Self::on_close`] (as an [`El::on_escape`] surface) unless [`Self::close_disabled`] is
-    /// set.
+    /// [`Self::on_close`] or [`Self::on_close_tx`] (as an [`El::on_escape`] surface) unless
+    /// [`Self::close_disabled`] is set.
     ///
     /// ```
     /// # use rune_kit_core::{Dialog, Kit};
@@ -338,9 +338,9 @@ impl Dialog {
     /// ```
     pub fn close_label(mut self, label: impl Into<String>) -> Self { self.close_label = Some(label.into()); self }
     /// Disables dismissal while an action is in flight (such as saving): when `true` and
-    /// [`Self::on_close`] is set, the header's close button stays visible in its disabled state
-    /// and Escape and outside clicks are ignored. Without [`Self::on_close`], the close button
-    /// stays omitted and dismissal remains disabled.
+    /// [`Self::on_close`] or [`Self::on_close_tx`] is set, the header's close button stays visible
+    /// in its disabled state and Escape and outside clicks are ignored. Without a close handler,
+    /// the close button stays omitted and dismissal remains disabled.
     ///
     /// ```
     /// # use rune_kit_core::{Dialog, Kit};
@@ -356,8 +356,9 @@ impl Dialog {
     /// ```
     pub fn close_disabled(mut self, disabled: bool) -> Self { self.close_disabled = disabled; self }
     /// Shows the header's close button (the default). `false` leaves it out while Escape and
-    /// outside clicks still request dismissal through [`Self::on_close`]: for a dialog whose own
-    /// Cancel already says no, so there aren't two ways to.
+    /// outside clicks still request dismissal through [`Self::on_close`] or
+    /// [`Self::on_close_tx`]: for a dialog whose own Cancel already says no, so there aren't two
+    /// ways to.
     pub fn close_button(mut self, shown: bool) -> Self { self.close_button = shown; self }
     /// Visual variant for the header's close button ([`IconButtonVariant::Ghost`] by default).
     /// Applies alongside [`Self::close_label`] and [`Self::close_disabled`] whenever the close
@@ -431,11 +432,31 @@ impl Dialog {
     /// (when [`Self::modal`] and [`Self::click_outside`] are true). Without it a modal dialog
     /// still opens with its focus trap, leaves out the close button, and closes only from its
     /// own controls; a non-modal dialog omits the close button and ignores Escape.
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + Clone + 'static) -> Self {
-        let button = f.clone();
-        self.button = Some(Box::new(move |e| e.on_press(button)));
+    pub fn on_close<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_close_tx(move |s: &mut S, _: &mut Tx| f(s))
+    }
+    /// [`Self::on_close`] whose callback also receives the change's [`Tx`], so dismissing via the
+    /// header's close button, Escape, or an outside click can focus a target, announce status, or
+    /// schedule side effects in the same commit.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # use rune_kit_core::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("rename", "Rename layer")
+    ///     .open(s.open)
+    ///     .on_close_tx(|s: &mut App, tx: &mut Tx| {
+    ///         s.open = false;
+    ///         tx.focus("after", true);
+    ///     })
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         // The modal vs non-modal policy is applied at build time, regardless of builder call order.
-        self.close = Some(Box::new(move |d| d.on_close(f)));
+        self.close = Some(TxHandler::new(f));
         self
     }
 }
