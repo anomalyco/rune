@@ -196,8 +196,7 @@ fn summarize_leaf(
             if s.open {
                 meta_flags |= CHUNK_OPEN_SOURCE;
             }
-            #[cfg(feature = "math")]
-            if crate::math::is_math_fence(s.lang.as_deref()) {
+            if super::super::renderers::is_math_fence(s.lang.as_deref()) {
                 meta_flags |= CHUNK_MATH_FENCE;
             }
             (&s.lang, s.len, s.coloured, s.open).hash(&mut sh);
@@ -370,12 +369,20 @@ impl Renderer<'_> {
             self.hash_link_keys(&mut h);
         }
         if summary.flags & memo::HAS_CODE != 0 {
+            if summary.src_n > 0 {
+                let srcs = &self.sources[src_at..src_at + summary.src_n as usize];
+                if srcs.iter().any(|s| super::super::renderers::has_global_code_hook(s.lang.as_deref())) {
+                    return None;
+                }
+                for s in srcs {
+                    super::super::renderers::lang_generation(s.lang.as_deref()).hash(&mut h);
+                }
+            }
             let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
             (self.wrap_code_default(), keys).hash(&mut h);
         }
-        #[cfg(feature = "mermaid")]
         if summary.flags & memo::HAS_MERMAID != 0 {
-            self.diagram_frame_key.hash(&mut h);
+            (self.diagram_frame_key, super::super::renderers::diagram_generation()).hash(&mut h);
         }
         if summary.src_n > 0 {
             (src_at, summary.sources_digest).hash(&mut h);

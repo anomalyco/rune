@@ -76,8 +76,7 @@ fn fallback_probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, O
 /// [`parse_doc_tail`] without building `Block`s, `String`s, or `SpanMap`s; returns `Some(doc)`
 /// only when a fallback full parse ran (math or deep nesting) so callers reuse it without reparsing.
 pub(in crate::markdown) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, Option<ParsedDoc>) {
-    #[cfg(feature = "math")]
-    if crate::math::may_have_inline_math(src) { return fallback_probe_doc_tail(src, dialect); }
+    if super::super::renderers::may_have_inline_math(src) { return fallback_probe_doc_tail(src, dialect); }
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(src, opts);
     let has_ref_def = parser.reference_definitions().iter().next().is_some();

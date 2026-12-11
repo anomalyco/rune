@@ -90,6 +90,7 @@ mod memo;
 mod parser;
 mod plain;
 mod render;
+mod renderers;
 mod shortcuts;
 mod stream;
 mod style;
@@ -100,17 +101,23 @@ mod transform;
 
 pub use dialect::Dialect;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
-#[cfg(feature = "mermaid")]
-pub use frames::DiagramFrame;
-pub use frames::{CodeFrame, DiffFrame, QuoteFrame};
+pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame};
 pub use image::{ImageFrame, MissingImage};
 pub use inline_text::{InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineTextCtx};
-pub use style::MarkdownStyle;
+pub use renderers::{
+    FenceContext, FenceRenderer, FenceRendererFn, InlineMathContext, InlineMathRenderer,
+    InlineMathRendererFn, MarkdownRenderers, RendererClient, SharedFenceRenderer,
+    SharedInlineMathRenderer, has_diagram_renderer, has_fence_renderer, has_inline_math_renderer,
+    has_math_renderer, install_diagram_renderer, install_fence, install_fence_placeholder,
+    install_inline_math_renderer, install_math_renderer, renderer_generation,
+    uninstall_diagram_renderer, uninstall_fence, uninstall_fence_placeholder,
+    uninstall_inline_math_renderer, uninstall_math_renderer,
+};
+pub use style::{DiagramPaint, MarkdownStyle};
 pub use table::TableShrink;
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
 pub use transform::{InputEdit, InputTransform, parse_with_transform};
-#[cfg(feature = "mermaid")] pub(crate) use style::DiagramPaint;
 
 use crate::budget::Budget;
 use crate::syntax::{Highlighter, SyntaxTheme};
@@ -133,7 +140,6 @@ use cache::{
     stream_cached_verified, stream_cached_with_transform,
 };
 pub(super) use frames::CodeWire;
-#[cfg(feature = "mermaid")]
 use frames::FrameWire;
 use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TaskWire};
 use task::{TaskPaint, TaskState, active_box, active_mark};
@@ -255,9 +261,8 @@ pub struct Markdown {
     wrap_anywhere: bool,
     tentative: Option<rune::Direction>,
     highlighter: Highlighter,
-    #[cfg(feature = "mermaid")]
+    renderers: Option<MarkdownRenderers>,
     diagram_frame: Option<FrameWire>,
-    #[cfg(feature = "mermaid")]
     diagram_frame_key: Option<u64>,
     code_frame: Option<CodeFrameFn>,
     code_frame_key: Option<u64>,
@@ -309,9 +314,8 @@ impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
         Markdown { src: MarkdownSource::Owned(src.into()), key: None, stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None, inline_text: None, inline_text_key: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
-            #[cfg(feature = "mermaid")]
+            renderers: None,
             diagram_frame: None,
-            #[cfg(feature = "mermaid")]
             diagram_frame_key: None,
             code_frame: None, code_frame_key: None, diff_frame: None, code_wrap: None, code_wrap_key: None, quote_frame: None, link_favicon: None, link_pill: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: None, justify: false, reveal_lines: None }
     }
@@ -462,12 +466,10 @@ impl Markdown {
         /// Markdown::new(src).diagram_frame(|card, d| col().key(format!("diagram-{}", d.index)).child(card).child(open_button(d.source)))
         /// # ;
         /// ```
-        #[cfg(feature = "mermaid")]
         [rc] diagram_frame(f: impl Fn(El, &DiagramFrame<'_>) -> El + 'static) => diagram_frame;
         /// Cache key for [`Self::diagram_frame`]: pass everything the frame closure captures beyond
         /// `DiagramFrame` itself (palette, lightbox hidden id, etc.) so settled diagrams stay memoised
         /// across streaming tokens and rebuild only when the key changes.
-        #[cfg(feature = "mermaid")]
         [hash_key] diagram_frame_key(key: impl Hash) => diagram_frame_key;
         /// Draws `f(card, frame)` in place of each code block's card, so an app can put its own
         /// controls on it (a Copy button). Diagrams that draw as their source and diff fences don't
@@ -586,10 +588,9 @@ impl Markdown {
         let reveal_caret = self.reveal_caret.take();
         let root_key = self.key.take();
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
-        let has_math = |s: &str| {
-            #[cfg(feature = "math")] { crate::math::may_have_math(s) }
-            #[cfg(not(feature = "math"))] { let _ = s; false }
-        };
+        let has_fence = src_ref.contains("```") || src_ref.contains("~~~");
+        let may_have_math = renderers::may_have_math(src_ref);
+        let global_renderers_active = renderers::has_any_global_renderer();
         let doc_id = render::greedy_doc_id(
             root_key.as_deref(),
             self.stream_key,
@@ -602,21 +603,24 @@ impl Markdown {
             && self.link_look.is_none() && self.link_help.is_none() && self.link_ring.is_none()
             && self.link_targets.is_none() && self.code_link.is_none() && self.input_transform.is_none()
             && self.text_links.is_none() && self.inline_text.is_none() && self.on_task.is_none() && !(self.selectable && self.copy_source)
-            && self.highlighter.is_builtin() && self.code_frame.is_none() && self.diff_frame.is_none()
+            && self.highlighter.is_builtin() && self.renderers.is_none() && self.diagram_frame.is_none()
+            && self.code_frame.is_none() && self.diff_frame.is_none()
             && self.code_wrap.is_none() && self.quote_frame.is_none() && self.link_favicon.is_none() && self.link_pill.is_none()
             && self.emoji.is_none() && self.images.is_none() && self.on_image.is_none()
             && self.trailing_last_line.is_none()
             && !(cfg!(feature = "mermaid") && src_ref.contains("mermaid"))
-            && !has_math(src_ref);
+            && !(cfg!(feature = "math") && may_have_math)
+            && !(global_renderers_active && (has_fence || may_have_math));
         let settled_greedy_tail = !self.streaming
             && self.justify
             && self.reveal_lines.is_none()
             && render::has_streamed_greedy_doc(doc_id);
         let root = if can_cache {
+            let renderer_gen = if has_fence || may_have_math { renderers::renderer_generation() } else { 0 };
             let h = rune::memo::digest(&(
                 (
                     src_ref, style, root_key.as_deref(), &self.block_keys, &self.highlights,
-                    self.reveal.to_bits(), self.reveal_unit, self.dialect,
+                    self.reveal.to_bits(), self.reveal_unit, self.dialect, renderer_gen,
                 ),
                 (
                     [
@@ -720,6 +724,8 @@ mod justify_stream_tests;
 mod justify_tests;
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod renderers_tests;
 #[cfg(test)]
 mod streaming_chunk_tests;
 #[cfg(test)]

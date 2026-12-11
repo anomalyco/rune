@@ -160,7 +160,7 @@ const MAX_DIAGRAM_ITEMS: usize = 1_500;
 
 /// Colours and sizes diagrams draw with (see [`MarkdownStyle::diagram`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DiagramPaint {
+pub struct DiagramPaint {
     pub text: Color,
     pub muted: Color,
     pub surface: Color,
@@ -355,6 +355,36 @@ impl MarkdownStyle {
         // `marker_w + 2 * sp`.
         let pad = if self.list_outside { sp } else { 2.0 * sp };
         (base.max((marker_w + pad).ceil()), Some(sp))
+    }
+
+    /// Resolved diagram palette, font, and layout limits (for runtime diagram renderers).
+    #[inline]
+    pub fn diagram_paint(&self) -> &DiagramPaint {
+        &self.diagram
+    }
+
+    /// Rasterisation pixel scale for math rendering (default `2.0`).
+    #[inline]
+    pub fn math_raster_scale(&self) -> f32 {
+        self.math_scale
+    }
+
+    /// Horizontal scroll edge-fade width in points for wide blocks.
+    #[inline]
+    pub fn wide_edge_fade(&self) -> f32 {
+        self.wide_fade
+    }
+
+    /// Resolved body text style.
+    #[inline]
+    pub fn body_text_style(&self) -> TextStyle {
+        self.body
+    }
+
+    /// Resolved base body text ink colour.
+    #[inline]
+    pub fn base_text_color(&self) -> Color {
+        self.text
     }
 }
 

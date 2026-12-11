@@ -13,7 +13,11 @@ use crate::render::{EffectBackdropHook, Instance, Kind, Renderer};
 use crate::runtime::Runtime;
 pub use crate::runtime::{PaintBuffers, ScaledPaint};
 
+mod effect;
 mod paint;
+pub use effect::{
+    EffectCompositor, EffectPainter, EffectRegistry, PaintFrame, StatelessCompositor,
+};
 pub(crate) use paint::draw_default_ui;
 
 /// Draws a frame in place of Rune's default.

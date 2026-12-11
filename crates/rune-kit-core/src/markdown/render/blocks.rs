@@ -207,20 +207,51 @@ impl Renderer<'_> {
                 let n = self.next_source.get();
                 self.next_source.set(n + 1);
                 let source = self.sources.get(n).filter(|src| src.len == code.len());
-                #[cfg(feature = "math")]
-                if !source.is_some_and(|s| s.open)
-                    && crate::math::is_math_fence(source.and_then(|s| s.lang.as_deref()))
-                {
-                    let ink = self.flow.get().ink.unwrap_or(self.s.text);
-                    if let crate::math::MathStatus::Ready(rendered) =
-                        crate::math::poll_or_enqueue(code, self.s.body.size, ink, self.s.math_scale)
-                    {
-                        let avail = eff_w.map(|w| (w - self.flow.get().inset).max(0.0));
-                        let digest = self.settled_math_card_digest(code, ink, avail, rendered.id);
-                        return rune::memo::cached(digest, || {
-                            memo::note_block_build();
-                            crate::math::view(code, &rendered, self.s.wide_fade, avail, self.scroll_wide)
-                        });
+                let open = source.is_some_and(|s| s.open);
+                let lang = source.and_then(|s| s.lang.as_deref());
+                let ink = self.flow.get().ink.unwrap_or(self.s.text);
+                let avail = eff_w.map(|w| (w - self.flow.get().inset).max(0.0));
+                if let Some(lang) = lang {
+                    let ctx = FenceContext {
+                        language: lang,
+                        style: self.s,
+                        ink,
+                        available_width: avail,
+                        streaming: self.streaming,
+                        streaming_motion: self.has_streaming_motion(),
+                        open,
+                        scroll_wide: self.scroll_wide,
+                        index: n,
+                    };
+                    if let Some(rendered) = self.renderers.as_ref().and_then(|r| r.render_code_fence(lang, code, &ctx)) {
+                        if let Some(el) = rendered {
+                            return el;
+                        }
+                    } else if let Some(global_fn) = renderers::global_code_renderer(lang, open) {
+                        if let Some(el) = global_fn(code, &ctx) {
+                            return el;
+                        }
+                    } else {
+                        #[cfg(feature = "math")]
+                        if !open && crate::math::is_math_fence(Some(lang)) {
+                            if let crate::math::MathStatus::Ready(rendered) =
+                                crate::math::poll_or_enqueue(code, self.s.body.size, ink, self.s.math_scale)
+                            {
+                                let digest = self.settled_math_card_digest(code, ink, avail, rendered.id);
+                                return rune::memo::cached(digest, || {
+                                    memo::note_block_build();
+                                    crate::math::view(code, &rendered, self.s.wide_fade, avail, self.scroll_wide)
+                                });
+                            }
+                        }
+                        if let Some(placeholder) = self
+                            .renderers
+                            .as_ref()
+                            .and_then(|r| r.render_code_placeholder(lang, code, &ctx))
+                            .or_else(|| renderers::global_code_placeholder(lang).and_then(|f| f(code, &ctx)))
+                        {
+                            return placeholder;
+                        }
                     }
                 }
                 let wrapped = self.wraps_code(n, code);
@@ -277,7 +308,8 @@ impl Renderer<'_> {
             Block::Mermaid(src) => {
                 let n = self.next_source.get();
                 self.next_source.set(n + 1);
-                self.mermaid(src, self.sources.get(n).filter(|s| s.len == src.len()), code_map, n)
+                let avail = eff_w.map(|w| (w - self.flow.get().inset).max(0.0));
+                self.mermaid(src, self.sources.get(n).filter(|s| s.len == src.len()), code_map, n, avail)
             }
             Block::Table(t) => {
                 let (head_maps, row_maps) = match map {

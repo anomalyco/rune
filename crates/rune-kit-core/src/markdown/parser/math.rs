@@ -54,7 +54,7 @@ impl Math {
     /// Prepares `src` for parsing: masks any closed multi-line display equations (preserving all
     /// byte offsets) and finds all display and inline math ranges.
     pub(super) fn prepare<'a>(src: &'a str, opts: Options, allow_suffix: bool) -> (Cow<'a, str>, Math) {
-        if !crate::math::may_have_inline_math(src) {
+        if !super::super::renderers::may_have_inline_math(src) {
             return (Cow::Borrowed(src), Math::default());
         }
         let (parse_src, mut blocks, open_display_from) = mask_display_blocks(src, opts);

@@ -537,6 +537,33 @@ impl Renderer<'_> {
     /// `e`, the text of `inl` in `font`, with each inline math drawn over its source once it has
     /// rendered in `ink`. Until then, or when it fails, the source shows as written.
     pub(in crate::markdown) fn with_math(&self, e: El, inl: &Inline, font: TextStyle, ink: Color) -> El {
+        if !inl.spans.iter().any(|&(_, _, st)| st == Style::Math) {
+            return e;
+        }
+        if let Some(renderer) = self.renderers.as_ref().and_then(|r| r.inline_math_renderer()) {
+            let ctx = InlineMathContext { style: self.s, font, ink, scale: self.s.math_scale };
+            let mut e = e;
+            for &(a, b, st) in &inl.spans {
+                let (a, b) = (a as usize, b as usize);
+                let Some(raw) = (st == Style::Math).then(|| inl.text.get(a..b)).flatten() else { continue };
+                if let Some(image) = renderer(raw, &ctx) {
+                    e = e.inline_image(a..b, image);
+                }
+            }
+            return e;
+        }
+        if let Some(renderer) = renderers::global_inline_math_renderer() {
+            let ctx = InlineMathContext { style: self.s, font, ink, scale: self.s.math_scale };
+            let mut e = e;
+            for &(a, b, st) in &inl.spans {
+                let (a, b) = (a as usize, b as usize);
+                let Some(raw) = (st == Style::Math).then(|| inl.text.get(a..b)).flatten() else { continue };
+                if let Some(image) = renderer(raw, &ctx) {
+                    e = e.inline_image(a..b, image);
+                }
+            }
+            return e;
+        }
         #[cfg(feature = "math")]
         {
             let mut e = e;
@@ -554,7 +581,6 @@ impl Renderer<'_> {
         }
         #[cfg(not(feature = "math"))]
         {
-            let _ = (inl, font, ink);
             e
         }
     }

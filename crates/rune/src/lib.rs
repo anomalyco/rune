@@ -99,7 +99,8 @@ pub use clipboard::{
 };
 pub use color::{Color, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
 pub use compose::{
-    Compositor, EffectSlot, Frame, GpuHandle, OffscreenUpdate, PaintBuffers, ScaledPaint,
+    Compositor, EffectCompositor, EffectPainter, EffectRegistry, EffectSlot, Frame, GpuHandle,
+    OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint, StatelessCompositor,
 };
 pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
 pub use edit::{

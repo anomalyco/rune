@@ -8,7 +8,6 @@ use rune::{El, TextStyle};
 use super::render;
 
 pub(super) type TaskWire = Rc<dyn Fn(El, Rc<str>, usize, bool) -> El>;
-#[cfg(feature = "mermaid")]
 pub(super) type FrameWire = Rc<dyn Fn(El, &DiagramFrame<'_>) -> El>;
 pub(super) type CodeFrameFn = Rc<dyn Fn(El, &CodeFrame<'_>) -> El>;
 pub(super) type DiffFrameFn = Rc<dyn Fn(El, &DiffFrame<'_>) -> El>;
@@ -94,7 +93,6 @@ pub struct DiffFrame<'a> {
 }
 
 /// A diagram [`Markdown::diagram_frame`](super::Markdown::diagram_frame) is wrapping.
-#[cfg(feature = "mermaid")]
 #[non_exhaustive]
 pub struct DiagramFrame<'a> {
     /// Its place among the document's fenced blocks (code and diagrams), counted from 0. A
