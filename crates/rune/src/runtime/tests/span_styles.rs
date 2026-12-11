@@ -249,7 +249,7 @@ fn span_styles_export_to_html_css() {
     rt.frame(0.0);
     let html: String = rt.core().export_nodes().into_iter().map(|n| n.inner).collect();
     assert!(html.contains("font-family:SBL Hebrew,var(--rune-sans)"), "html missing span family: {html}");
-    assert!(html.contains("font-feature-settings:'zero' 1"), "html missing span feature: {html}");
+    assert!(html.contains("font-feature-settings:&#39;zero&#39; 1"), "html missing span feature: {html}");
 }
 
 fn glyph_baselines(layout: &parley::Layout<crate::text::Ink>) -> Vec<(f32, f32, f32)> {

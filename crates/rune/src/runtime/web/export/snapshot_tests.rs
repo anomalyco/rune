@@ -1,4 +1,5 @@
 use super::*;
+use super::super::page_with_count;
 use crate::{Cx, El, Env, Link, Runtime, SurfaceFit, TextEdit, TextStyle, col, el, rich, row, text, text_input};
 
 fn demo_page(_: &(), _: &mut Cx<()>) -> El {
@@ -267,6 +268,35 @@ fn runtime_snapshot_escapes_html_attrs_css_and_blocks_xss_urls() {
 }
 
 #[test]
+fn runtime_snapshot_escapes_html_entities_in_span_style_attribute() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("root").w_full().role("main").child(
+            text("Entity span")
+                .key("entity-span")
+                .font(TextStyle::new(14.0, 400.0))
+                .span_family(0..6, "Inter&quot;&#39;&#59;background&#58;red<script>alert(1)</script>"),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 200.0), Env::default());
+    rt.page_mode();
+    rt.frame(0.0);
+
+    let snap = rt
+        .snapshot_static_html(StaticHtmlOptions::default())
+        .expect("snapshot with entity-laden span_family should succeed");
+    assert!(
+        snap.body.contains("font-family:Inter&amp;quot&amp;#39&amp;#59background&amp;#58red"),
+        "HTML character references in span style must be escaped with &amp;: {}",
+        snap.body
+    );
+    assert!(!snap.body.contains("&quot"), "unescaped &quot in style attribute: {}", snap.body);
+    assert!(!snap.body.contains("&#39"), "unescaped &#39 in style attribute: {}", snap.body);
+    assert!(!snap.body.contains("&#59"), "unescaped &#59 in style attribute: {}", snap.body);
+    assert!(!snap.body.to_ascii_lowercase().contains("<script"), "raw <script> leaked: {}", snap.body);
+}
+
+#[test]
 fn runtime_snapshot_enforces_max_bytes_and_handles_empty_scene() {
     let mut rt = Runtime::new((), demo_page, (400.0, 600.0), Env::default());
     rt.page_mode();
@@ -294,7 +324,28 @@ fn runtime_snapshot_enforces_max_bytes_and_handles_empty_scene() {
     let zero_err = rt
         .snapshot_static_html(StaticHtmlOptions::new().max_bytes(0))
         .expect_err("zero max_bytes must fail");
-    assert_eq!(zero_err, StaticHtmlError::ExceedsMaxBytes { actual: exact, max_bytes: 0 });
+    assert!(
+        matches!(zero_err, StaticHtmlError::ExceedsMaxBytes { actual, max_bytes: 0 } if actual > 0 && actual < exact),
+        "zero max_bytes must abort early before serializing full snapshot: {zero_err:?}"
+    );
+
+    let css_cap = STYLE_OPEN.len() + full.css.len() + STYLE_CLOSE.len() - 1;
+    let css_err = rt
+        .snapshot_static_html(StaticHtmlOptions::new().max_bytes(css_cap))
+        .expect_err("cap below CSS size must abort early");
+    assert!(
+        matches!(css_err, StaticHtmlError::ExceedsMaxBytes { actual, max_bytes } if max_bytes == css_cap && actual > css_cap && actual < exact),
+        "expected early abort during CSS serialization: {css_err:?}"
+    );
+
+    let body_cap = STYLE_OPEN.len() + full.css.len() + STYLE_CLOSE.len() + 10;
+    let body_err = rt
+        .snapshot_static_html(StaticHtmlOptions::new().max_bytes(body_cap))
+        .expect_err("cap mid-body must abort early");
+    assert!(
+        matches!(body_err, StaticHtmlError::ExceedsMaxBytes { actual, max_bytes } if max_bytes == body_cap && actual > body_cap && actual < exact),
+        "expected early abort during body serialization: {body_err:?}"
+    );
 
     let mut hidden_rt = Runtime::new(
         (),
@@ -305,6 +356,10 @@ fn runtime_snapshot_enforces_max_bytes_and_handles_empty_scene() {
     hidden_rt.frame(0.0);
     assert_eq!(
         hidden_rt.snapshot_static_html(StaticHtmlOptions::default()),
+        Err(StaticHtmlError::Empty)
+    );
+    assert_eq!(
+        hidden_rt.snapshot_static_html(StaticHtmlOptions::new().max_bytes(0)),
         Err(StaticHtmlError::Empty)
     );
 }

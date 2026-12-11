@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::runtime::web_export::{ExportNode, page_with_count};
+#[cfg(test)]
+use crate::runtime::web_export::{BODY_MARK, CSS_MARK};
 
 /// How long the scene may animate before it is taken as it stands, in frames at 60 Hz.
 const SETTLE_FRAMES: usize = 240;

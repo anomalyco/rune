@@ -7,15 +7,15 @@ use std::fmt;
 use crate::el::Tx;
 use crate::runtime::RuntimeCore;
 
-use super::{css, page_with_count};
+use super::{css, page_with_limit};
 
 /// Default maximum combined UTF-8 byte length for a runtime static HTML/CSS snapshot (512 KiB).
 pub const DEFAULT_STATIC_HTML_MAX_BYTES: usize = 512 * 1024;
 
 const STYLE_OPEN: &str = "<style data-rune-static>";
 const STYLE_CLOSE: &str = "</style>";
-const CSS_MARK: &str = "<!-- rune:css -->";
-const BODY_MARK: &str = "<!-- rune:body -->";
+pub(crate) const CSS_MARK: &str = "<!-- rune:css -->";
+pub(crate) const BODY_MARK: &str = "<!-- rune:body -->";
 
 /// Deferred callback for [`Tx::snapshot_static_html`](crate::Tx::snapshot_static_html) and
 /// [`Tx::snapshot_static_html_erased`](crate::Tx::snapshot_static_html_erased).
@@ -105,7 +105,7 @@ pub enum StaticHtmlError {
     /// The serialized `<style data-rune-static>…</style>` + `[data-rune-static]` fragment
     /// exceeded [`StaticHtmlOptions::max_bytes`].
     ExceedsMaxBytes {
-        /// Actual UTF-8 byte length of the serialized fragment.
+        /// Running UTF-8 byte length observed when serialization aborted (always `> max_bytes`).
         actual: usize,
         /// Configured byte cap from [`StaticHtmlOptions::max_bytes`].
         max_bytes: usize,
@@ -228,20 +228,6 @@ pub(crate) fn fill_template(template: &str, css: &str, body: &str) -> String {
     }
 }
 
-fn inject_scroll_metadata(body: &mut String, scroll_y: f32) {
-    if !scroll_y.is_finite() || scroll_y <= 0.0 {
-        return;
-    }
-    let Some(gt) = body.find('>') else { return };
-    let marker = " data-rune-static";
-    let Some(at) = body[..gt].find(marker) else { return };
-    let mut attr = String::with_capacity(32);
-    attr.push_str(" data-rune-scroll-y=\"");
-    css::write_num(&mut attr, scroll_y);
-    attr.push('"');
-    body.insert_str(at + marker.len(), &attr);
-}
-
 impl RuntimeCore {
     /// Captures the current laid-out frame as a static `[data-rune-static]` HTML + CSS snapshot
     /// without mutating layout, viewport, scroll, or animations.
@@ -249,7 +235,29 @@ impl RuntimeCore {
         &self,
         opts: StaticHtmlOptions,
     ) -> Result<StaticHtmlSnapshot, StaticHtmlError> {
-        let (nodes, redacted_secure_count) = self.export_nodes_with_counts(opts.exclude_secure);
+        let raw_scroll_y = self.page_scroll_y();
+        let scroll_y = if raw_scroll_y.is_finite() && raw_scroll_y > 0.0 {
+            raw_scroll_y
+        } else {
+            0.0
+        };
+        let scroll_attr = (opts.include_scroll_metadata && scroll_y > 0.0).then(|| {
+            let mut attr = String::with_capacity(32);
+            attr.push_str(" data-rune-scroll-y=\"");
+            css::write_num(&mut attr, scroll_y);
+            attr.push('"');
+            attr
+        });
+        let wrapper_bytes = STYLE_OPEN.len() + STYLE_CLOSE.len();
+        let export_base = wrapper_bytes
+            + super::page::BASE_CSS.len()
+            + scroll_attr.as_deref().map_or(0, str::len);
+        let (nodes, redacted_secure_count) = self
+            .export_nodes_with_limit(opts.exclude_secure, Some(opts.max_bytes), export_base)
+            .map_err(|actual| StaticHtmlError::ExceedsMaxBytes {
+                actual,
+                max_bytes: opts.max_bytes,
+            })?;
         if nodes.is_empty() {
             return Err(StaticHtmlError::Empty);
         }
@@ -258,24 +266,17 @@ impl RuntimeCore {
         } else {
             1.0
         };
-        let (mut body, raw_css, element_count) = page_with_count(&[(width, nodes)]);
-        let css = escape_style_text(&raw_css).into_owned();
-        let raw_scroll_y = self.page_scroll_y();
-        let scroll_y = if raw_scroll_y.is_finite() && raw_scroll_y > 0.0 {
-            raw_scroll_y
-        } else {
-            0.0
-        };
-        if opts.include_scroll_metadata && scroll_y > 0.0 {
-            inject_scroll_metadata(&mut body, scroll_y);
-        }
-        let actual = STYLE_OPEN.len() + css.len() + STYLE_CLOSE.len() + body.len();
-        if actual > opts.max_bytes {
-            return Err(StaticHtmlError::ExceedsMaxBytes {
-                actual,
-                max_bytes: opts.max_bytes,
-            });
-        }
+        let (body, css, element_count) = page_with_limit(
+            &[(width, nodes)],
+            Some(opts.max_bytes),
+            wrapper_bytes,
+            scroll_attr.as_deref(),
+            true,
+        )
+        .map_err(|actual| StaticHtmlError::ExceedsMaxBytes {
+            actual,
+            max_bytes: opts.max_bytes,
+        })?;
         let scroll_x = self.snapshot_scroll_x();
         Ok(StaticHtmlSnapshot {
             body,

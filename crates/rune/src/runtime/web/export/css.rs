@@ -741,8 +741,11 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
         if style.is_empty() {
             write_escaped(&mut out, &text);
         } else {
-            out.push_str("<span style=\""); out.push_str(style.trim_end_matches(';')); out.push_str("\">");
-            write_escaped(&mut out, &text); out.push_str("</span>");
+            out.push_str("<span style=\"");
+            write_escaped(&mut out, style.trim_end_matches(';'));
+            out.push_str("\">");
+            write_escaped(&mut out, &text);
+            out.push_str("</span>");
         }
     }
     if open_nowrap.is_some() { out.push_str("</span>"); }

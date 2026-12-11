@@ -17,11 +17,11 @@ mod css;
 mod deco;
 mod page;
 mod snapshot;
-pub(crate) use page::{page, page_with_count};
+pub(crate) use page::{page, page_with_count, page_with_limit};
 pub use snapshot::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
-pub(crate) use snapshot::{StaticHtmlReadFn, escape_style_text, fill_template};
+pub(crate) use snapshot::{BODY_MARK, CSS_MARK, StaticHtmlReadFn, escape_style_text, fill_template};
 
 /// One element of the exported tree, in document order.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,20 +110,32 @@ impl RuntimeCore {
 
     /// The visible scene as `ExportNode`s: what `--html` writes for one width.
     pub(crate) fn export_nodes(&self) -> Vec<ExportNode> {
-        self.export_subtree_with_options(0, true).0
+        self.export_subtree_with_options(0, true, None, 0)
+            .expect("unbounded export cannot exceed byte limit")
+            .0
     }
 
     /// The visible scene as `ExportNode`s together with the count of redacted visible
     /// `El::secure` subtrees. Secure text, values, masks, labels, and descendants are
     /// unconditionally redacted whether `exclude_secure` is `true` or `false`.
-    pub(crate) fn export_nodes_with_counts(&self, exclude_secure: bool) -> (Vec<ExportNode>, usize) {
-        self.export_subtree_with_options(0, exclude_secure)
+    ///
+    /// When `max_bytes` is `Some(cap)`, aborts early with `Err(running_bytes)` as soon as
+    /// `base_bytes` plus the strict minimum serialized HTML length of emitted nodes exceeds `cap`.
+    pub(crate) fn export_nodes_with_limit(
+        &self,
+        exclude_secure: bool,
+        max_bytes: Option<usize>,
+        base_bytes: usize,
+    ) -> Result<(Vec<ExportNode>, usize), usize> {
+        self.export_subtree_with_options(0, exclude_secure, max_bytes, base_bytes)
     }
 
     /// The staged playground story's subtree as `ExportNode`s (omitting playground chrome),
     /// matching the root styling of [`Self::export_nodes`].
     pub(crate) fn export_stage_nodes(&self) -> Vec<ExportNode> {
-        self.export_subtree_with_options(self.app_root(), true).0
+        self.export_subtree_with_options(self.app_root(), true, None, 0)
+            .expect("unbounded export cannot exceed byte limit")
+            .0
     }
 
     fn export_root_box(&self, root: usize) -> css::RootBox {
@@ -219,10 +231,17 @@ impl RuntimeCore {
         }
     }
 
-    fn export_subtree_with_options(&self, root: usize, exclude_secure: bool) -> (Vec<ExportNode>, usize) {
+    fn export_subtree_with_options(
+        &self,
+        root: usize,
+        exclude_secure: bool,
+        max_bytes: Option<usize>,
+        base_bytes: usize,
+    ) -> Result<(Vec<ExportNode>, usize), usize> {
         let mut out = Vec::new();
         let mut redacted_secure = 0usize;
-        if root >= self.tree.nodes.len() { return (out, redacted_secure); }
+        let mut running_bytes = base_bytes;
+        if root >= self.tree.nodes.len() { return Ok((out, redacted_secure)); }
         let limit = if root == 0 { self.tree.nodes.len() } else { self.subtree_end(root) };
         let root_box = self.export_root_box(root);
         // Ancestors' tags, to keep inline content inside links, headings and buttons.
@@ -240,10 +259,16 @@ impl RuntimeCore {
             }
             let inline = stack.iter().any(|&(_, t)| matches!(t, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "span" | "p"));
             let node_root = if i == root { root_box } else { css::RootBox::Child };
+            // Minimum UTF-8 bytes any emitted node adds (`<img>` = 5; root adds ` data-rune-static` = 17).
+            let min_next = running_bytes.saturating_add(if stack.is_empty() { 22 } else { 5 });
             if n.is_secure() {
                 redacted_secure += 1;
                 if !exclude_secure {
-                    out.push(self.export_input_placeholder(i, stack.len(), inline, node_root));
+                    if let Some(cap) = max_bytes && min_next > cap { return Err(min_next); }
+                    let node = self.export_input_placeholder(i, stack.len(), inline, node_root);
+                    running_bytes = running_bytes.saturating_add(export_node_min_bytes(&node));
+                    if let Some(cap) = max_bytes && running_bytes > cap { return Err(running_bytes); }
+                    out.push(node);
                 }
                 i = end;
                 continue;
@@ -261,18 +286,28 @@ impl RuntimeCore {
                     i = end;
                     continue;
                 }
+                if let Some(cap) = max_bytes && min_next > cap { return Err(min_next); }
                 let node = self.export_inert_spacer(i, stack.len(), inline, node_root);
+                running_bytes = running_bytes.saturating_add(export_node_min_bytes(&node));
+                if let Some(cap) = max_bytes && running_bytes > cap { return Err(running_bytes); }
                 stack.push((end, node.tag));
                 out.push(node);
                 i += 1;
                 continue;
             }
             if n.input.is_some() {
-                out.push(self.export_input_placeholder(i, stack.len(), inline, node_root));
+                if let Some(cap) = max_bytes && min_next > cap { return Err(min_next); }
+                let node = self.export_input_placeholder(i, stack.len(), inline, node_root);
+                running_bytes = running_bytes.saturating_add(export_node_min_bytes(&node));
+                if let Some(cap) = max_bytes && running_bytes > cap { return Err(running_bytes); }
+                out.push(node);
                 i = end;
                 continue;
             }
+            if let Some(cap) = max_bytes && min_next > cap { return Err(min_next); }
             let mut node = self.export_node(i, stack.len(), inline, node_root);
+            running_bytes = running_bytes.saturating_add(export_node_min_bytes(&node));
+            if let Some(cap) = max_bytes && running_bytes > cap { return Err(running_bytes); }
             // A page's text selects as the live mirror's will, once the wasm takes over: not
             // inside a control, unless it's `El::selectable`.
             if let Some(&on) = selects.get(i) {
@@ -294,7 +329,7 @@ impl RuntimeCore {
             if out.last().is_some_and(|e| e.tag == "img") { i = end; stack.pop(); continue; }
             i += 1;
         }
-        (out, redacted_secure)
+        Ok((out, redacted_secure))
     }
 
     /// Exports a visible, non-secure text field as an inert, non-focusable, size/style-only
@@ -523,6 +558,20 @@ impl RuntimeCore {
             }
         }
         ExportNode { path: n.path.to_string(), depth, tag, attrs, inner, decls, width: x1 - x0, text: n.text().is_some() }
+    }
+}
+
+/// Strict lower bound on the UTF-8 byte length `node` contributes to single-width static HTML
+/// `body` (tags, root `data-rune-static`, attributes, and inner HTML; omits classes and CSS).
+fn export_node_min_bytes(node: &ExportNode) -> usize {
+    let open = 2
+        + node.tag.len()
+        + if node.depth == 0 { " data-rune-static".len() } else { 0 }
+        + node.attrs.len();
+    if node.tag == "img" {
+        open
+    } else {
+        open + node.inner.len() + 3 + node.tag.len()
     }
 }
 

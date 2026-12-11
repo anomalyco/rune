@@ -9644,6 +9644,7 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
             writable: true,
         });
         try {
+            const scrollCalls = [];
             win.scrollY = 0;
             h.lastScrollAt = -1000;
             doc.append(body);
@@ -9652,6 +9653,10 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
             const staticRoot = doc.createElement('main');
             staticRoot.setAttribute('data-rune-static', '');
             staticRoot.setAttribute('data-rune-scroll-y', '240');
+            win.scrollTo = opts => {
+                scrollCalls.push({ opts, staticStillPresent: staticRoot.hasAttribute('data-rune-static') });
+                if (typeof opts === 'object' && opts && typeof opts.top === 'number') win.scrollY = opts.top;
+            };
             const staticLink = doc.createElement('a');
             staticLink.id = 'docs-link';
             staticRoot.append(staticLink);
@@ -9668,6 +9673,10 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
             bridge.presented(h);
             while (rafQueue.length) rafQueue.shift()();
 
+            assert.equal(scrollCalls.length, 1, 'saved data-rune-scroll-y must be restored once');
+            assert.deepEqual(scrollCalls[0].opts, { top: 240, behavior: 'instant' });
+            assert.equal(scrollCalls[0].staticStillPresent, true, 'scroll must restore before removing [data-rune-static]');
+            assert.equal(win.scrollY, 240);
             assert.equal(staticStyle.parentElement, null);
             assert.equal(staticRoot.hasAttribute('data-rune-static'), false);
             assert.equal(staticRoot.hasAttribute('data-rune-scroll-y'), false);

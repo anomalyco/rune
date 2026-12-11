@@ -5128,6 +5128,15 @@ function dropStatic(h) {
         if (performance.now() - h.lastScrollAt < 120) { deferStatic(h); return; }
     }
     h.swapped = true;
+    if (h.page) {
+        const rawScroll = exported.getAttribute?.('data-rune-scroll-y');
+        if (rawScroll !== null && rawScroll !== undefined && rawScroll !== '') {
+            const savedScrollY = Number(rawScroll);
+            if (Number.isFinite(savedScrollY) && savedScrollY > 0 && !(window.scrollY > 0) && typeof window.scrollTo === 'function') {
+                window.scrollTo({ top: savedScrollY, behavior: 'instant' });
+            }
+        }
+    }
     let anchor = null, offset = 0;
     if (h.page && window.scrollY > 0) {
         for (const el of exported.querySelectorAll('[id]')) {
@@ -5162,7 +5171,7 @@ function dropStatic(h) {
         const delta = live.getBoundingClientRect().top - offset;
         // The export's CSS and the live layout differ by a pixel or two here and there; taking the
         // page's scroll for that would stop a flick for nothing.
-        if (Math.abs(delta) > 2) window.scrollTo({ top: window.scrollY + delta, behavior: 'instant' });
+        if (Math.abs(delta) > 2 && typeof window.scrollTo === 'function') window.scrollTo({ top: window.scrollY + delta, behavior: 'instant' });
     }
     if (focusedInsideStatic) {
         const target = focusedId && h.a11y.querySelector(`#${cssEscape(focusedId)}`);
