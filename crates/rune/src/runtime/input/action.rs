@@ -7,7 +7,7 @@ mod queue;
 #[cfg(debug_assertions)]
 pub(in crate::runtime) use queue::action_path;
 pub(crate) use queue::merge;
-pub(in crate::runtime) use queue::{ActionQueue, ActionResult, Queued, live_only_handler, nodes_local_only, order_drag_ends};
+pub(in crate::runtime) use queue::{ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler, nodes_local_only, order_drag_ends};
 #[cfg(debug_assertions)]
 use queue::{handler_name, stall_path};
 
@@ -206,6 +206,7 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         action: Action,
         press_activation: Option<crate::PressActivation>,
+        mods_snapshot: Option<ModifiersSnapshot>,
         tx: &mut Tx,
     ) -> ActionResult {
         #[cfg(debug_assertions)]
@@ -214,7 +215,7 @@ impl RuntimeCore {
         let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
         #[cfg(debug_assertions)]
         let checks = self.frame.live_checks();
-        let res = self.dispatch_action(app, action, press_activation, tx);
+        let res = self.dispatch_action(app, action, press_activation, mods_snapshot, tx);
         if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
         #[cfg(debug_assertions)]
         if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {
@@ -251,11 +252,16 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         action: Action,
         press_activation: Option<crate::PressActivation>,
+        mods_snapshot: Option<ModifiersSnapshot>,
         tx: &mut Tx,
     ) -> ActionResult {
         // A caret key or a press reads the field's layout where it lands: a long paste's
         // paragraphs still waiting there are shaped first. Typing at the caret needs none.
         if !self.paint.text_rows.is_empty() && reads_text_layout(&action) { self.fill_text_near(); }
+        let saved_mods = mods_snapshot.map(|snap| (
+            std::mem::replace(&mut self.kbd.held_mods, snap.mods),
+            std::mem::replace(&mut self.kbd.key_modifier_state, snap.key_modifier_state),
+        ));
         let mut one = self.transaction(app);
         one.press_activation = press_activation;
         // Debug builds name the element too, for the stale-view warning.
@@ -268,19 +274,24 @@ impl RuntimeCore {
         let live_label = live_only_handler(&action);
         let element_local = self.action_local_only(&action);
         let is_physical = matches!(action, Action::Physical(..));
-        let ran = if self.panic_recovery_enabled() {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let caught = if self.panic_recovery_enabled() {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_action_inner(app, action, &mut one)
-            })) {
-                Ok(ran) => ran,
-                Err(payload) => {
-                    drop(one);
-                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
-                    return ActionResult { ran: true, shared: true, retained_only: false };
-                }
-            }
+            }))
         } else {
-            self.dispatch_action_inner(app, action, &mut one)
+            Ok(self.dispatch_action_inner(app, action, &mut one))
+        };
+        if let Some((held_mods, key_modifier_state)) = saved_mods {
+            self.kbd.held_mods = held_mods;
+            self.kbd.key_modifier_state = key_modifier_state;
+        }
+        let ran = match caught {
+            Ok(ran) => ran,
+            Err(payload) => {
+                drop(one);
+                self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                return ActionResult { ran: true, shared: true, retained_only: false };
+            }
         };
         let live_only = std::mem::take(&mut one.live_only);
         let retained_only = one.take_cold(|cold| &mut cold.retained_only);

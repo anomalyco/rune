@@ -394,7 +394,7 @@ impl RuntimeCore {
         for action in self.selection_changes(app) {
             #[cfg(debug_assertions)]
             let checks = self.frame.live_checks();
-            let res = self.run_action(app, action, None, &mut tx);
+            let res = self.run_action(app, action, None, None, &mut tx);
             #[cfg(debug_assertions)]
             let non_live = res.ran && checks == self.frame.live_checks();
             #[cfg(not(debug_assertions))]
@@ -431,7 +431,7 @@ impl RuntimeCore {
                 if !matches!(queued.action, Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
-                let res = self.run_action(app, queued.action, queued.press_activation, &mut tx);
+                let res = self.run_action(app, queued.action, queued.press_activation, queued.mods_snapshot, &mut tx);
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]
@@ -713,7 +713,7 @@ impl RuntimeCore {
             let _input = crate::input::time::scope(q.at);
             #[cfg(debug_assertions)]
             let checks = self.frame.live_checks();
-            let res = self.run_action(app, q.action, q.press_activation, tx);
+            let res = self.run_action(app, q.action, q.press_activation, q.mods_snapshot, tx);
             #[cfg(debug_assertions)]
             let non_live = res.ran && checks == self.frame.live_checks();
             #[cfg(not(debug_assertions))]

@@ -623,3 +623,168 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     assert_eq!(rt.core().text.atlas.glyph_entries(), fresh_3x.core().text.atlas.glyph_entries());
     assert_eq!(rt.core().text.atlas.icon_entries(), fresh_3x.core().text.atlas.icon_entries());
 }
+
+#[test]
+fn window_focus_false_when_already_unfocused_clears_stale_modifiers_and_keys() {
+    use crate::{Key, KeyModifierState, Modifier, Mods, PhysicalInput, PhysicalKeyCode, el};
+
+    #[derive(Default)]
+    struct State {
+        app_focus: Vec<bool>,
+        el_focus: Vec<bool>,
+        press_mods: Vec<(Mods, KeyModifierState)>,
+        mod_events: Vec<(Modifier, bool)>,
+        focus_lost: usize,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("root")
+            .size(120.0, 80.0)
+            .focusable(true)
+            .on_window_focus(|s: &mut State, f, _| s.el_focus.push(f))
+            .on_press(|s: &mut State, tx: &mut Tx| s.press_mods.push((tx.mods(), tx.key_modifier_state())))
+            .on_physical_input(|s: &mut State, ev, _| {
+                if matches!(ev, PhysicalInput::FocusLost) {
+                    s.focus_lost += 1;
+                }
+                false
+            })
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.set_modifier_keys(true);
+    rt.hooks.on_focus = Some(|s, f, _| s.app_focus.push(f));
+    rt.on_key = Some(|s, ev, _| {
+        if let Key::Modifier { modifier, pressed } = ev.key {
+            s.mod_events.push((modifier, pressed));
+        }
+        true
+    });
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("root", false));
+    rt.frame(0.0);
+
+    // Initial focus -> blur fires focus callbacks once.
+    rt.window_focus(true);
+    rt.frame(0.0);
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.app_focus, [true, false]);
+    assert_eq!(rt.state.el_focus, [true, false]);
+    assert_eq!(rt.state.focus_lost, 1);
+
+    // While already unfocused, modifiers + extended modifier state + physical Fn key arrive.
+    let shift_ctrl = Mods { shift: true, ctrl: true, ..Mods::default() };
+    let ext = KeyModifierState::default()
+        .with_caps_lock(true)
+        .with_alt_graph(true)
+        .with_hyper(true)
+        .with_xkb_meta(true);
+    rt.physical_input(PhysicalInput::Modifiers(shift_ctrl));
+    rt.set_key_modifier_state(ext);
+    rt.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::Fn,
+        mods: shift_ctrl,
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.kbd.held_mods, shift_ctrl);
+    assert_eq!(rt.key_modifier_state(), ext);
+    assert_eq!(rt.state.mod_events, [(Modifier::Fn, true)]);
+
+    // Repeat window_focus(false) clears stale held_mods, extended held modifiers, and held Fn
+    // without re-firing App::on_focus(false) or El::on_window_focus(false).
+    let changed = {
+        let (core, mut app) = rt.split_mut();
+        core.window_focus(&mut app, false)
+    };
+    assert!(!changed, "window was already unfocused");
+    assert_eq!(rt.kbd.held_mods, Mods::default());
+    assert_eq!(
+        rt.key_modifier_state(),
+        KeyModifierState::default().with_caps_lock(true),
+        "held extended modifiers clear immediately while caps_lock stays latched"
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.app_focus, [true, false], "App::on_focus must not re-fire");
+    assert_eq!(rt.state.el_focus, [true, false], "El::on_window_focus must not re-fire");
+    assert_eq!(rt.state.focus_lost, 2, "FocusLost ran to clear stale unfocused keys");
+    assert_eq!(rt.state.mod_events, [(Modifier::Fn, true), (Modifier::Fn, false)]);
+
+    // A subsequent press observes the cleared modifier state.
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_up(40.0, 40.0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.press_mods,
+        [(Mods::default(), KeyModifierState::default().with_caps_lock(true))]
+    );
+
+    // Another window_focus(false) when already clean is a complete no-op (even with caps_lock on).
+    let commits_before = rt.stats.commits;
+    rt.window_focus(false);
+    assert!(!rt.core().keys_queued(), "clean repeat blur queues no FocusLost");
+    rt.frame(0.0);
+    assert_eq!(rt.stats.commits, commits_before);
+    assert_eq!(rt.state.focus_lost, 2);
+
+    // Combined #5895 + #5896: unfocused event with Shift followed by window_focus(false) in the
+    // same batch lets the earlier press see Shift while still clearing held_mods afterward.
+    rt.state.press_mods.clear();
+    let shift = Mods { shift: true, ..Mods::default() };
+    rt.physical_input(PhysicalInput::Modifiers(shift));
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_up(40.0, 40.0);
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.press_mods,
+        [(shift, KeyModifierState::default().with_caps_lock(true))]
+    );
+    assert_eq!(rt.kbd.held_mods, Mods::default());
+    assert_eq!(rt.state.app_focus, [true, false]);
+    assert_eq!(rt.state.el_focus, [true, false]);
+}
+
+#[test]
+fn window_focus_false_when_already_unfocused_finishes_active_composition() {
+    use crate::{Ime, TextEdit, TextStyle, text_input};
+
+    #[derive(Default)]
+    struct State {
+        edit: TextEdit,
+        app_focus: Vec<bool>,
+        el_focus: Vec<bool>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .single_line()
+            .key("field")
+            .size(180.0, 32.0)
+            .on_window_focus(|s: &mut State, f, _| s.el_focus.push(f))
+            .on_edit(|s: &mut State| &mut s.edit)
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 60.0), Env::new(true, 1.0));
+    rt.hooks.on_focus = Some(|s, f, _| s.app_focus.push(f));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.app_focus, [false]);
+    assert_eq!(rt.state.el_focus, [false]);
+
+    // Preedit opened while unfocused is committed by a repeat window_focus(false).
+    rt.ime(Ime::Preedit("ni".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.edit.preedit().is_some());
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "ni");
+    assert!(rt.state.edit.preedit().is_none());
+    assert_eq!(rt.state.app_focus, [false], "repeat blur must not re-fire App::on_focus");
+    assert_eq!(rt.state.el_focus, [false], "repeat blur must not re-fire El::on_window_focus");
+}

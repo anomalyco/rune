@@ -377,11 +377,7 @@ impl RuntimeCore {
         self.edit.dead_key_reset = true;
     }
 
-    /// Whether an IME composition is currently open in `App::on_ime` or the focused `text_input`
-    /// after accounting for any IME actions already queued ahead of this event in the same turn.
-    pub(crate) fn has_active_or_queued_ime_composition(&self) -> bool {
-        let mut active = self.edit.app_ime_composing()
-            || self.focused_input().is_some_and(|i| i.edit.is_composing());
+    fn queued_ime_composition_active(&self, mut active: bool) -> bool {
         for action in self.frame.queue.iter() {
             match action {
                 Action::Ime(ev) | Action::KeyboardEdit { edit: KeyboardEdit::Ime(ev), .. } => match ev {
@@ -396,6 +392,21 @@ impl RuntimeCore {
             }
         }
         active
+    }
+
+    /// Whether an IME composition is currently open in `App::on_ime` or the focused `text_input`
+    /// after accounting for any IME actions already queued ahead of this event in the same turn.
+    pub(crate) fn has_active_or_queued_ime_composition(&self) -> bool {
+        let active = self.edit.app_ime_composing()
+            || self.focused_input().is_some_and(|i| i.edit.is_composing());
+        self.queued_ime_composition_active(active)
+    }
+
+    /// Like [`Self::has_active_or_queued_ime_composition`], also checking bound `text_input`
+    /// fields via `app` state accessors.
+    pub(in crate::runtime) fn has_active_or_queued_ime_composition_for(&mut self, app: &mut dyn AppDriver) -> bool {
+        let active = self.composing(app);
+        self.queued_ime_composition_active(active)
     }
 
     /// Records a pointer press for host dead-key reset and, when an `App::on_ime` or focused

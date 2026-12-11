@@ -174,9 +174,43 @@ impl RuntimeCore {
                 self.end_hover_delays();
                 self.pointer.hover_paused = true;
             }
+        } else if !focused {
+            // Already logically unfocused, but unfocused pointer/wheel/physical/IME traffic may
+            // have left stale held modifiers, keys, or composition: clear them without re-firing
+            // `App::on_focus(false)` or `Action::WindowFocus(false)`.
+            if self.has_active_or_queued_ime_composition_for(app) {
+                self.finish_composition();
+            }
+            if self.has_unfocused_keys_to_clear() {
+                self.kbd.held = physical_dispatch::Activation::Up;
+            }
+            self.keys_lost();
         }
         if !focused { self.edit.clear_input_click(); self.wheel_lost(); }
         changed
+    }
+
+    /// Whether stale held modifiers, keys, or queued keyboard/physical events remain that a
+    /// repeat `keys_lost()` / `window_focus(false)` still needs to clear via `FocusLost`.
+    fn has_unfocused_keys_to_clear(&self) -> bool {
+        let held_ext = self.kbd.key_modifier_state.alt_graph()
+            || self.kbd.key_modifier_state.hyper()
+            || self.kbd.key_modifier_state.xkb_meta();
+        if self.kbd.held_mods != crate::Mods::default()
+            || held_ext
+            || self.edit.shift()
+            || !matches!(self.kbd.held, physical_dispatch::Activation::Up)
+        {
+            return true;
+        }
+        for action in self.frame.queue.iter().rev() {
+            match action {
+                Action::Physical(crate::PhysicalInput::FocusLost, _, _) => return false,
+                Action::Physical(..) | Action::Key { .. } => return true,
+                _ => {}
+            }
+        }
+        self.kbd.has_held_physical_keys()
     }
 
     /// The last focus change the window reported was a gain.
@@ -185,12 +219,15 @@ impl RuntimeCore {
 
     /// The window gets no more keys: it lost focus or hid, which may never report a blur. The
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
-    /// until the window has focus again. A hidden host steps `hidden_timer_frame` while
-    /// `keys_queued` to deliver them.
+    /// until the window has focus again (or until unfocused input leaves held keys/modifiers
+    /// stale again). A hidden host steps `hidden_timer_frame` while `keys_queued` to deliver
+    /// them.
     pub(crate) fn keys_lost(&mut self) {
         self.cancel_pending_keymap();
         self.cancel_pending_pastes();
-        if std::mem::replace(&mut self.kbd.keys_lost, true) { return; }
+        if std::mem::replace(&mut self.kbd.keys_lost, true) && !self.has_unfocused_keys_to_clear() {
+            return;
+        }
         self.physical_input(crate::PhysicalInput::FocusLost);
     }
 

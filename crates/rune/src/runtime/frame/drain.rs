@@ -130,6 +130,11 @@ impl RuntimeCore {
                 self.latch_paste_requests(tx);
             }
             if self.edit.paste_queue.should_buffer(&queued.action, self.kbd.key_platform) {
+                let mut queued = queued;
+                queued.mods_snapshot.get_or_insert(ModifiersSnapshot {
+                    mods: self.kbd.held_mods,
+                    key_modifier_state: self.kbd.key_modifier_state,
+                });
                 if let Some(flushed) = self.edit.paste_queue.buffer_or_overflow(queued) {
                     for item in flushed.into_iter().rev() {
                         pending_actions.push_front(item);
@@ -137,7 +142,7 @@ impl RuntimeCore {
                 }
                 continue;
             }
-            let Queued { action, at, input, press_activation, a11y_fence } = queued;
+            let Queued { action, at, input, press_activation, a11y_fence, mods_snapshot } = queued;
             if let Some(fence) = a11y_fence && !self.verify_queued_a11y_fence(fence) {
                 continue;
             }
@@ -245,7 +250,7 @@ impl RuntimeCore {
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
-                *ran_layout |= self.run_action(app, action, press_activation, tx).ran;
+                *ran_layout |= self.run_action(app, action, press_activation, mods_snapshot, tx).ran;
             } else {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
@@ -253,7 +258,7 @@ impl RuntimeCore {
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
                     self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(pending_actions.make_contiguous()));
                 }
-                let res = self.run_action(app, action, press_activation, tx);
+                let res = self.run_action(app, action, press_activation, mods_snapshot, tx);
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]

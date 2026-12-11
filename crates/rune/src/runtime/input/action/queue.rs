@@ -111,6 +111,14 @@ impl RuntimeCore {
     }
 }
 
+/// Held modifiers and extended modifier/lock state captured for a queued action before a
+/// later modifier transition in the same frame batch overwrites live state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct ModifiersSnapshot {
+    pub(in crate::runtime) mods: crate::Mods,
+    pub(in crate::runtime) key_modifier_state: crate::KeyModifierState,
+}
+
 /// A queued action and when the input that queued it arrived (`Tx::input_time`): the arrival
 /// time its host dispatched the input under (`input_time::scope`), none for what layout,
 /// timers, updates and polls queue.
@@ -120,6 +128,7 @@ pub(in crate::runtime) struct Queued {
     pub(in crate::runtime) input: bool,
     pub(in crate::runtime) press_activation: Option<crate::PressActivation>,
     pub(in crate::runtime) a11y_fence: Option<crate::a11y::semantic::QueuedActionFence>,
+    pub(in crate::runtime) mods_snapshot: Option<ModifiersSnapshot>,
 }
 
 impl Queued {
@@ -133,6 +142,7 @@ impl Queued {
             input,
             press_activation: None,
             a11y_fence: None,
+            mods_snapshot: None,
         }
     }
 }
@@ -251,6 +261,7 @@ impl ActionQueue {
             input,
             press_activation,
             a11y_fence: None,
+            mods_snapshot: None,
         });
     }
     /// Queues an accessibility action tagged with its execution-time staleness fence.
@@ -267,7 +278,20 @@ impl ActionQueue {
             input,
             press_activation: None,
             a11y_fence: Some(fence),
+            mods_snapshot: None,
         });
+    }
+    /// Captures `(mods, key_modifier_state)` on every queued action that has not yet been
+    /// stamped, preserving arrival-time modifier state ahead of a subsequent transition.
+    pub(in crate::runtime) fn snapshot_modifiers(
+        &mut self,
+        mods: crate::Mods,
+        key_modifier_state: crate::KeyModifierState,
+    ) {
+        let snap = ModifiersSnapshot { mods, key_modifier_state };
+        for q in &mut self.items {
+            q.mods_snapshot.get_or_insert(snap);
+        }
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
     pub(in crate::runtime) fn observe_since(&mut self, start: usize) {
@@ -303,7 +327,7 @@ impl ActionQueue {
     pub(in crate::runtime) fn into_deque(self) -> std::collections::VecDeque<Queued> {
         std::collections::VecDeque::from(self.items)
     }
-    pub(in crate::runtime) fn iter(&self) -> impl Iterator<Item = &Action> {
+    pub(in crate::runtime) fn iter(&self) -> impl DoubleEndedIterator<Item = &Action> + ExactSizeIterator {
         self.items.iter().map(|q| &q.action)
     }
     pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> {
@@ -329,10 +353,13 @@ impl ActionQueue {
         self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());
     }
     pub(in crate::runtime) fn remove(&mut self, index: usize) -> Action {
+        self.remove_queued(index).action
+    }
+    pub(in crate::runtime) fn remove_queued(&mut self, index: usize) -> Queued {
         if index < self.paste_resolved_len {
             self.paste_resolved_len -= 1;
         }
-        self.items.remove(index).action
+        self.items.remove(index)
     }
     pub(in crate::runtime) fn split_off(&mut self, at: usize) -> Vec<Queued> {
         self.paste_resolved_len = self.paste_resolved_len.min(at);
@@ -623,6 +650,7 @@ pub(in crate::runtime) fn order_drag_ends(
         input: true,
         press_activation: None,
         a11y_fence: None,
+        mods_snapshot: None,
     });
     let mut out = Vec::with_capacity(queue.len() + ended.len());
     for queued in queue {
