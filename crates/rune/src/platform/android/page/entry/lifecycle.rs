@@ -131,6 +131,9 @@ impl<S: 'static> TypedPage<S> {
         core.set_system_accent(env.accent);
         core.set_system_reduced_transparency(env.reduced_transparency);
         core.set_system_text_scale(env.text_scale);
+        if let Some(langs) = env.languages.as_deref() {
+            core.sync_os_languages_with(|| langs.to_vec());
+        }
         if self.compositor.is_some() {
             core.track_marks = true;
         }
@@ -162,6 +165,9 @@ impl<S: 'static> TypedPage<S> {
             core.set_system_accent(env.accent);
             core.set_system_reduced_transparency(env.reduced_transparency);
             core.set_system_text_scale(env.text_scale);
+            if let Some(langs) = env.languages.as_deref() {
+                core.sync_os_languages_with(|| langs.to_vec());
+            }
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
     }

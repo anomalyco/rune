@@ -73,6 +73,24 @@ open class RuneView @JvmOverloads constructor(
         context.getSystemService(AutofillManager::class.java)
     private val wakeRunnable = Runnable { if (!detached) nativeWake() }
     private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
+    private val showSoftInputRunnable = Runnable {
+        if (!detached && imeEnabled && windowToken != null) {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                ?: return@Runnable
+            if (!hasFocus()) {
+                requestFocus()
+            }
+            imm.restartInput(this)
+            imm.showSoftInput(this, 0)
+            if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
+                autofillManager?.notifyViewEntered(
+                    this,
+                    autofillVirtualId,
+                    resolveAutofillScreenBounds(),
+                )
+            }
+        }
+    }
     private var a11yWakeRunnable: Runnable? = null
     private val clipboard: RuneClipboard
     private val selectionOverlay: RuneSelectionOverlay
@@ -165,9 +183,15 @@ open class RuneView @JvmOverloads constructor(
         setOnApplyWindowInsetsListener { _, insets ->
             dispatchInsets(insets)
         }
+        if (retainedHostToken != 0L) {
+            cancelParkedHostWatchdog(retainedHostToken)
+        }
+        syncLocales()
         if (retainedHostToken == 0L || !nativeReattach(retainedHostToken)) {
+            cancelParkedHostWatchdog()
             nativeInit()
         }
+        syncLocales()
         syncTouchControls()
         syncLongPressTimeout()
         syncSystemAppearance()
@@ -182,6 +206,7 @@ open class RuneView @JvmOverloads constructor(
         syncSystemAppearance()
         syncTextScale()
         syncDarkMode()
+        syncLocales()
         requestApplyInsets()
     }
 
@@ -198,6 +223,7 @@ open class RuneView @JvmOverloads constructor(
         syncTouchControls(newConfig)
         syncSystemAppearance()
         syncTextScale(newConfig)
+        syncLocales(newConfig)
     }
 
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = a11yProvider
@@ -457,6 +483,7 @@ open class RuneView @JvmOverloads constructor(
             autofillFieldBounds.setEmpty()
         }
         syncAutofillState(wasEnabled, enabled, restart, prevHint, imeAutofillHint, imeAutofillOff)
+        removeCallbacks(showSoftInputRunnable)
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         if (enabled) {
@@ -467,22 +494,7 @@ open class RuneView @JvmOverloads constructor(
                 imm.restartInput(this)
             }
             if (!imm.showSoftInput(this, 0)) {
-                post {
-                    if (!detached && imeEnabled && windowToken != null) {
-                        if (!hasFocus()) {
-                            requestFocus()
-                        }
-                        imm.restartInput(this)
-                        imm.showSoftInput(this, 0)
-                        if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
-                            autofillManager?.notifyViewEntered(
-                                this,
-                                autofillVirtualId,
-                                resolveAutofillScreenBounds(),
-                            )
-                        }
-                    }
-                }
+                post(showSoftInputRunnable)
             }
         } else if (wasEnabled) {
             windowToken?.let { token ->
@@ -655,6 +667,14 @@ open class RuneView @JvmOverloads constructor(
 
     private fun syncDarkMode() {
         if (!detached) nativeDarkMode(isDarkMode())
+    }
+
+    private fun localeTags(config: Configuration = resources.configuration): String {
+        return config.locales.toLanguageTags()
+    }
+
+    private fun syncLocales(config: Configuration = resources.configuration) {
+        if (!detached) nativeSetLocales(localeTags(config))
     }
 
     private fun resolveThemeColor(attr: Int): Int? {
@@ -1321,6 +1341,7 @@ open class RuneView @JvmOverloads constructor(
         syncLongPressTimeout()
         syncSystemAppearance()
         syncTextScale()
+        syncLocales()
         nativeResume()
     }
 
@@ -1347,6 +1368,14 @@ open class RuneView @JvmOverloads constructor(
      */
     fun onTextScaleChanged(fontScale: Float) {
         if (!detached) nativeTextScale(fontScale)
+    }
+
+    /**
+     * Forwards the ordered BCP-47 locale tags from Android `Configuration.locales`
+     * (`LocaleList.toLanguageTags()`) into `rune::system_languages()` and `Cx::system_languages()`.
+     */
+    fun onLocalesChanged(languageTags: String) {
+        if (!detached) nativeSetLocales(languageTags)
     }
 
     /**
@@ -1399,6 +1428,7 @@ open class RuneView @JvmOverloads constructor(
         clearRefreshRateVote(holder.surface)
         votedRefreshHz = 0f
         cancelFrame()
+        removeCallbacks(showSoftInputRunnable)
         mainHandler.removeCallbacksAndMessages(null)
     }
 
@@ -1407,19 +1437,26 @@ open class RuneView @JvmOverloads constructor(
      * [Activity] can reclaim preserved pages, scroll offsets, focus, and text input by passing
      * the returned token to `RuneView(context, libName, retainedHostToken)`.
      *
-     * Releases all surface, window-inset, blur, autofill, overlay, and Choreographer callbacks
-     * so the destroyed [Activity] and [RuneView] can be garbage-collected cleanly. Safe to call
-     * more than once; subsequent calls return `0L`.
+     * Releases all surface, window-inset, blur, autofill, overlay, IME, and Choreographer
+     * callbacks so the destroyed [Activity] and [RuneView] can be garbage-collected cleanly, and
+     * arms a bounded main-thread watchdog that calls `nativeDestroyParked(token)` if recreation
+     * is abandoned before a replacement [RuneView] claims the token. Safe to call more than once;
+     * subsequent calls return `0L`.
      */
     fun detachForConfigChange(): Long {
         if (detached) return 0L
         teardownViewCallbacks()
-        return nativeDetachForConfigChange()
+        val token = nativeDetachForConfigChange()
+        if (token != 0L) {
+            scheduleParkedHostWatchdog(token)
+        }
+        return token
     }
 
     fun onDestroy() {
         if (detached) return
         teardownViewCallbacks()
+        cancelParkedHostWatchdog()
         nativeDestroy()
     }
 
@@ -1453,6 +1490,7 @@ open class RuneView @JvmOverloads constructor(
         blurEnabled: Boolean,
     )
     private external fun nativeTextScale(fontScale: Float)
+    private external fun nativeSetLocales(languageTags: String)
     private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()
@@ -1542,9 +1580,50 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeSelectionCaretTap()
     private external fun nativeSelectionToolbarAction(action: Int)
 
-    private companion object {
+    companion object {
         /** Refresh-rate floor above standard 60 Hz panels (accounts for 60.02 Hz reports). */
         private const val BASE_REFRESH_HZ: Float = 60.5f
+        /** Bounded timeout before an unclaimed config-change parked host is torn down. */
+        private const val PARKED_HOST_TIMEOUT_MS: Long = 15_000L
+        private val parkedWatchdogHandler = Handler(Looper.getMainLooper())
+        private var parkedWatchdogToken: Long = 0L
+        private var parkedWatchdogRunnable: Runnable? = null
+
+        private fun scheduleParkedHostWatchdog(token: Long) {
+            cancelParkedHostWatchdog()
+            if (token == 0L) return
+            val runnable = Runnable {
+                if (parkedWatchdogToken == token) {
+                    parkedWatchdogToken = 0L
+                    parkedWatchdogRunnable = null
+                    nativeDestroyParked(token)
+                }
+            }
+            parkedWatchdogToken = token
+            parkedWatchdogRunnable = runnable
+            parkedWatchdogHandler.postDelayed(runnable, PARKED_HOST_TIMEOUT_MS)
+        }
+
+        private fun cancelParkedHostWatchdog(token: Long = 0L) {
+            if (token != 0L && parkedWatchdogToken != token) return
+            parkedWatchdogRunnable?.let { parkedWatchdogHandler.removeCallbacks(it) }
+            parkedWatchdogRunnable = null
+            parkedWatchdogToken = 0L
+        }
+
+        /**
+         * Destroys a parked native host if its [token] has not yet been reclaimed by a recreated
+         * [RuneView]. Safe no-op when [token] is `0L` or was already claimed.
+         */
+        @JvmStatic
+        fun destroyParkedHost(token: Long) {
+            if (token == 0L) return
+            cancelParkedHostWatchdog(token)
+            nativeDestroyParked(token)
+        }
+
+        @JvmStatic
+        private external fun nativeDestroyParked(token: Long): Boolean
         /** API 33+ MotionEvent.FLAG_CANCELED, safe to mask on API 26+. */
         private const val FLAG_CANCELED: Int = 0x20
         private const val FLAG_SCREEN_READER_FOCUSABLE = 1 shl 0

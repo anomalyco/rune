@@ -11,8 +11,8 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use jni_sys::{
-    JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jfloat, jint,
-    jintArray, jlong, jobject, jstring,
+    JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jclass,
+    jfloat, jint, jintArray, jlong, jobject, jstring,
 };
 
 use crate::platform::android::bridge::{self, jni_clear_exception, jni_guard, jni_method};
@@ -60,6 +60,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
             jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
+            jni_method(c"nativeSetLocales", c"(Ljava/lang/String;)V", native_set_locales as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
@@ -71,6 +72,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
             jni_method(c"nativeDetachForConfigChange", c"()J", native_detach_for_config_change as *const () as *mut c_void),
             jni_method(c"nativeReattach", c"(J)Z", native_reattach as *const () as *mut c_void),
+            jni_method(c"nativeDestroyParked", c"(J)Z", native_destroy_parked as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
             jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
@@ -429,6 +431,27 @@ unsafe extern "system" fn native_text_scale(env: *mut JNIEnv, this: jobject, fon
     })
 }
 
+unsafe extern "system" fn native_set_locales(
+    env: *mut JNIEnv,
+    this: jobject,
+    language_tags: jstring,
+) {
+    jni_guard((), || {
+        let stale_view = HOST.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|host| !host.state.is_inactive() && !host.matches_view(env, this))
+        });
+        if stale_view {
+            return;
+        }
+        // SAFETY: `env` and `language_tags` (possibly null) are valid JNI handles from `RuneView`.
+        let raw = unsafe { bridge::from_jstring(env, language_tags) }.unwrap_or_default();
+        let langs = crate::platform::languages::set_android_languages_from_tags(&raw);
+        dispatch(env, this, Event::LanguagesChanged(langs), ptr::null_mut());
+    })
+}
+
 unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         dispatch(env, this, Event::Started, ptr::null_mut());
@@ -579,7 +602,7 @@ unsafe extern "system" fn native_detach_for_config_change(
             slot.borrow()
                 .as_ref()
                 .filter(|host| host.state.detached && !host.state.destroyed)
-                .map_or(0, |host| host.retain_token as jlong)
+                .map_or(0, |host| host.state.retain_token as jlong)
         })
     })
 }
@@ -601,7 +624,7 @@ unsafe extern "system" fn native_reattach(
             borrow.as_ref().is_some_and(|host| {
                 host.state.detached
                     && !host.state.destroyed
-                    && host.retain_token == expected_token
+                    && host.state.retain_token == expected_token
             })
         });
         if !can_reattach {
@@ -622,14 +645,13 @@ unsafe extern "system" fn native_reattach(
             };
             if !host.state.detached
                 || host.state.destroyed
-                || host.retain_token != expected_token
+                || host.state.retain_token != expected_token
             {
                 return false;
             }
             let Some(bound) = incoming.take() else {
                 return false;
             };
-            host.retain_token = 0;
             host.surface_translucent = false;
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
@@ -685,8 +707,47 @@ unsafe extern "system" fn native_open_url(
     })
 }
 
+unsafe extern "system" fn native_destroy_parked(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    token: jlong,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let Ok(expected_token) = u64::try_from(token) else {
+            return JNI_FALSE;
+        };
+        if expected_token == 0 {
+            return JNI_FALSE;
+        }
+        let abandoned = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else {
+                return None;
+            };
+            let effects = crate::platform::android::machine::step(
+                &mut host.state,
+                Event::DestroyParked(expected_token),
+            );
+            if effects
+                .into_iter()
+                .any(|e| e == crate::platform::android::machine::Effect::Shutdown)
+            {
+                borrow.take()
+            } else {
+                None
+            }
+        });
+        if let Some(mut old) = abandoned {
+            old.shutdown(env);
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
 unsafe extern "system" fn native_destroy(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
-        let _ = dispatch(env, this, Event::Destroy, ptr::null_mut());
+        dispatch(env, this, Event::Destroy, ptr::null_mut());
     })
 }

@@ -2,6 +2,8 @@
 //! pay zero cost before their first frame.
 
 use std::sync::OnceLock;
+#[cfg(any(test, target_os = "android"))]
+use std::sync::RwLock;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,16 +12,20 @@ static CACHED: OnceLock<Vec<String>> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static LANG_SETTING_GEN: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(test, target_os = "android"))]
+static ANDROID_LANGUAGES: RwLock<Option<Vec<String>>> = RwLock::new(None);
+
 /// The OS's preferred user languages as normalized BCP 47 tags (RFC 5646), most preferred first
 /// (for example `["en-US", "de-AT"]`), with empty and duplicate entries dropped.
 ///
 /// Queries the platform directly: `HKCU\Control Panel\International\User Profile\Languages`
 /// (falling back to `GetUserPreferredUILanguages`) on Windows, `NSLocale.preferredLanguages` on
-/// macOS and iOS, `navigator.languages` (falling back to `navigator.language`) on web, and POSIX
-/// `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere. Safe to call before any window or
-/// [`Cx`](crate::Cx) exists and from background threads; because each call reads the current OS
-/// list directly, it stays consistent across live locale updates (such as Windows
-/// `WM_SETTINGCHANGE` `"Intl"` or browser `languagechange`).
+/// macOS and iOS, `Configuration.locales` on Android, `navigator.languages` (falling back to
+/// `navigator.language`) on web, and POSIX `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere.
+/// Safe to call before any window or [`Cx`](crate::Cx) exists and from background threads; because
+/// each call reads the current OS list directly, it stays consistent across live locale updates
+/// (such as Windows `WM_SETTINGCHANGE` `"Intl"`, Android configuration changes, or browser
+/// `languagechange`).
 ///
 /// Inside a view, prefer [`Cx::system_languages`](crate::Cx::system_languages) or
 /// [`Cx::locale`](crate::Cx::locale), which avoid per-frame OS queries, honor
@@ -157,7 +163,43 @@ fn platform() -> Vec<String> {
     out
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+/// Parses a comma-separated BCP 47 tag list (as returned by Android's
+/// `LocaleList.toLanguageTags()`) into normalized, deduplicated tags in preference order.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn parse_bcp47_tag_list(tags: &str) -> Vec<String> {
+    normalize(tags.split(','))
+}
+
+/// Stores the ordered BCP 47 language tags forwarded from Android `Configuration.locales`
+/// (`LocaleList.toLanguageTags()`) and returns the normalized list.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn set_android_languages_from_tags(tags: &str) -> Vec<String> {
+    let langs = parse_bcp47_tag_list(tags);
+    *ANDROID_LANGUAGES.write().unwrap_or_else(|e| e.into_inner()) = Some(langs.clone());
+    langs
+}
+
+/// Snapshot of the latest Android `Configuration.locales` list pushed from `RuneView`, or `None`
+/// before the first JNI sync.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn android_languages() -> Option<Vec<String>> {
+    ANDROID_LANGUAGES.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(target_os = "android")]
+fn platform() -> Vec<String> {
+    android_languages().unwrap_or_else(|| {
+        posix_languages(|name| std::env::var_os(name).and_then(|value| value.into_string().ok()))
+    })
+}
+
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_arch = "wasm32",
+)))]
 fn platform() -> Vec<String> {
     posix_languages(|name| std::env::var_os(name).and_then(|value| value.into_string().ok()))
 }

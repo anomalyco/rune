@@ -38,6 +38,8 @@ open class RuneActivity : Activity() {
 
     private var lastDark: Boolean = false
     private var lastFontScale: Float = 1f
+    private var lastLocaleTags: String = ""
+    private var retainedHostToken: Long = 0L
     private var backCallback: Any? = null
     private var pendingPickRequestId: Long? = null
     private lateinit var userPresence: RuneUserPresence
@@ -64,6 +66,10 @@ open class RuneActivity : Activity() {
         return if (scale.isFinite() && scale > 0f) scale else 1f
     }
 
+    private fun localeTags(config: Configuration): String {
+        return config.locales.toLanguageTags()
+    }
+
     @Suppress("DEPRECATION")
     private fun configureEdgeToEdge() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
@@ -86,6 +92,7 @@ open class RuneActivity : Activity() {
         configureEdgeToEdge()
         lastDark = isDark(resources.configuration)
         lastFontScale = fontScale(resources.configuration)
+        lastLocaleTags = localeTags(resources.configuration)
         val retained = takeRetainedInstance()
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
@@ -171,6 +178,11 @@ open class RuneActivity : Activity() {
             lastFontScale = scale
             runeView.onTextScaleChanged(scale)
         }
+        val locales = localeTags(newConfig)
+        if (locales != lastLocaleTags) {
+            lastLocaleTags = locales
+            runeView.onLocalesChanged(locales)
+        }
     }
 
     /** Starts a Storage Access Framework picker intent on behalf of [runeView]. */
@@ -251,6 +263,7 @@ open class RuneActivity : Activity() {
         } else {
             0L
         }
+        retainedHostToken = hostToken
         val pickId = pendingPickRequestId
         pendingPickRequestId = null
         val credId = if (::userPresence.isInitialized) {
@@ -279,6 +292,7 @@ open class RuneActivity : Activity() {
             displayFeatures.stop()
         }
         if (isChangingConfigurations) {
+            retainedHostToken = 0L
             if (::userPresence.isInitialized) {
                 userPresence.detachForConfigChange()
             }
@@ -288,6 +302,11 @@ open class RuneActivity : Activity() {
                 runeView.detachForConfigChange()
             }
         } else {
+            val abandonedToken = retainedHostToken
+            retainedHostToken = 0L
+            if (abandonedToken != 0L) {
+                RuneView.destroyParkedHost(abandonedToken)
+            }
             if (::userPresence.isInitialized) {
                 userPresence.onDestroy()
             }

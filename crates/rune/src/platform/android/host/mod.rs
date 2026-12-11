@@ -15,7 +15,6 @@
 
 use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jni_sys::{JNIEnv, jmethodID, jobject};
@@ -49,18 +48,6 @@ pub(super) use self::selection::{
 };
 
 static APP_ENTRY: OnceLock<fn()> = OnceLock::new();
-static NEXT_RETAIN_TOKEN: AtomicU64 = AtomicU64::new(1);
-
-fn next_retain_token() -> u64 {
-    loop {
-        let raw = NEXT_RETAIN_TOKEN.fetch_add(1, Ordering::Relaxed);
-        // Keep tokens strictly positive in signed 64-bit JNI `jlong` (`1..=i64::MAX`).
-        let token = raw & (i64::MAX as u64);
-        if token != 0 {
-            return token;
-        }
-    }
-}
 
 /// JNI global reference to the live `dev.rune.RuneView` instance and its cached Java callbacks.
 pub(super) struct ViewBridge {
@@ -98,7 +85,6 @@ pub(super) struct Host {
     surface: Option<AndroidSurface>,
     perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
-    retain_token: u64,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -123,7 +109,6 @@ impl Host {
             surface: None,
             perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
-            retain_token: 0,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -202,9 +187,6 @@ impl Host {
         self.surface_translucent = false;
         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
         unsafe { bridge::clear_link_target(env) };
-        if self.retain_token == 0 {
-            self.retain_token = next_retain_token();
-        }
         self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
