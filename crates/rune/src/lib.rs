@@ -174,7 +174,8 @@ pub use gradient::Gradient;
 pub use growth::{GROWTH, StreamEdge, edge};
 pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
 pub use image::{
-    AnimationControl, BlockFormat, Blocks, ColorGamut, ColorInfo, FrameRgba, Image, ImageCache,
+    AnimationControl, BlockFormat, Blocks, ColorGamut, ColorInfo, FrameRgba, HeifError, Image,
+    ImageCache,
     ImageError, ImageFilter, ImageId, ImageLimits, Lottie, LottieCache, LottieCacheConfig,
     LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy, PageImage, PdfPreview,
     PdfPreviewError, PixelsWrap, RasterInfo, RgbaError, SanitizedSvg, SurfaceFit, SurfacePlace,

@@ -3,7 +3,7 @@ name = "rune-image"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR codecs, and OS app icon rasterization for Rune."
+description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR/HEIF codecs, and OS app icon rasterization for Rune."
 
 [features]
 default = ["pdf-preview", "png", "svg"]
@@ -41,6 +41,12 @@ jxl = ["dep:jxl-oxide"]
 # EXR bytes resolve to `Image::error` and no `exr` crate is linked. No effect on web, where
 # browsers do not decode OpenEXR.
 exr = ["image?/exr"]
+# HEIF/HEIC stills (`ImageCache::load` on HEIF/HEIC bytes), decoded natively via runtime-loaded
+# system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
+# headers or static linkage required. Enforces per-load dimension and decoded-buffer byte caps
+# before pixel decoding, decodes on the caller's thread, and applies embedded ICC / nclx colour
+# metadata. Off, HEIF/HEIC bytes resolve to `Image::error` and nothing extra is linked.
+heif = ["dep:libc"]
 # Exposes internal per-thread mip-build counters to `rune`'s unit test suite (`[dev-dependencies]` only).
 test-hooks = []
 

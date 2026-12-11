@@ -129,6 +129,10 @@ jxl = ["rune-image/jxl"]
 # sRGB encoding and per-load `ImageLimits` budgets. Off, EXR bytes resolve to `Image::error` and
 # no `exr` crate is linked. No effect on web.
 exr = ["rune-image/exr"]
+# HEIF/HEIC stills (`ImageCache::load` on HEIF/HEIC bytes), decoded natively via runtime-loaded
+# system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
+# headers required. Off, HEIF/HEIC bytes resolve to `Image::error`. No effect on web.
+heif = ["rune-image/heif"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
