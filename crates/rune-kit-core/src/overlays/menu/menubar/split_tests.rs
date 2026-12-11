@@ -1,9 +1,15 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{ChromeInsets, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
+use rune::{
+    ChromeInsets, Cx, El, Env, Key, KeyEvent, Modifier, Mods, Runtime, TextEdit, TextStyle, col,
+    el, text_input,
+};
 
-use crate::{ControlSize, Kit, Menu, MenuEntry, MenuItem, Menubar, MenubarMenu, WindowTitlebar, root};
+use crate::{
+    Button, ControlSize, Kit, Menu, MenuEntry, MenuItem, Menubar, MenubarMenu, WindowTitlebar,
+    root,
+};
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
@@ -350,4 +356,333 @@ fn split_build_triggers_and_overlay_match_monolithic_a11y_non_blocking_and_alt_k
 
     press_key(&mut rt, Key::Function(10));
     assert_eq!(rt.state.open, None);
+}
+
+#[test]
+fn memoized_triggers_close_open_submenu_on_hover_and_keyboard_switch() {
+    let memo_builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        SplitApp { memo_builds: memo_builds.clone(), ..Default::default() },
+        clipped_titlebar_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    let (fx, fy) = rt.find("file-trigger").unwrap();
+    let (ex, ey) = rt.find("edit-trigger").unwrap();
+
+    // Open File -> Share while build_triggers stays memoized (not invalidated by share_open).
+    click_key(&mut rt, "file-trigger");
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    let builds_before_sub = memo_builds.get();
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-share"));
+    press_key(&mut rt, Key::Right);
+    assert!(rt.state.share_open);
+    assert!(live_el(&rt, "share-mail").is_some());
+    assert_eq!(
+        memo_builds.get(),
+        builds_before_sub,
+        "opening submenu must not invalidate memoized triggers",
+    );
+
+    // Hovering Edit via the memoized trigger must close Share so hovering back to File keeps it closed.
+    rt.pointer_move(ex, ey);
+    settle(&mut rt);
+    assert_eq!(rt.state.open.as_deref(), Some("edit"));
+    assert!(!rt.state.share_open, "hovering Edit must close File's open submenu");
+    assert!(live_el(&rt, "share-mail").is_none());
+
+    rt.pointer_move(fx, fy);
+    settle(&mut rt);
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    assert!(!rt.state.share_open, "hovering back to File must keep Share closed");
+    assert!(live_el(&rt, "share-mail").is_none());
+
+    // Keyboard stepping out of an open submenu also closes it cleanly.
+    let builds_before_kbd_sub = memo_builds.get();
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Right);
+    assert!(rt.state.share_open);
+    assert_eq!(memo_builds.get(), builds_before_kbd_sub);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.open.as_deref(), Some("edit"));
+    assert!(!rt.state.share_open, "Right from submenu leaf must close Share on menu switch");
+    press_key(&mut rt, Key::Left);
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    assert!(!rt.state.share_open);
+    assert!(live_el(&rt, "share-mail").is_none());
+
+    // Non-blocking dismiss trigger clicks and lone-Alt dismissal on memoized triggers also close Share.
+    let nb_builds = Rc::new(Cell::new(0));
+    let mut nb = Runtime::new(
+        SplitApp {
+            non_blocking: true,
+            alt_activation: true,
+            memo_builds: nb_builds.clone(),
+            ..Default::default()
+        },
+        clipped_titlebar_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    nb.set_full_keyboard_access(true);
+    settle(&mut nb);
+
+    click_key(&mut nb, "file-trigger");
+    let builds = nb_builds.get();
+    press_key(&mut nb, Key::Down);
+    press_key(&mut nb, Key::Right);
+    assert!(nb.state.share_open);
+    assert_eq!(nb_builds.get(), builds);
+
+    // Re-clicking File trigger directly (no scrim) closes both Share and File.
+    click_key(&mut nb, "file-trigger");
+    assert_eq!(nb.state.open, None);
+    assert!(!nb.state.share_open, "re-clicking memoized trigger must close open submenu");
+
+    // Reopen File -> Share without rebuilding memoized triggers, then dismiss via lone Alt tap.
+    click_key(&mut nb, "file-trigger");
+    let builds = nb_builds.get();
+    press_key(&mut nb, Key::Down);
+    press_key(&mut nb, Key::Right);
+    assert!(nb.state.share_open);
+    assert_eq!(nb_builds.get(), builds);
+
+    let alt = Mods { alt: true, ..Mods::default() };
+    nb.key(KeyEvent { key: Key::Modifier { modifier: Modifier::AltLeft, pressed: true }, mods: alt });
+    settle(&mut nb);
+    nb.key(KeyEvent {
+        key: Key::Modifier { modifier: Modifier::AltLeft, pressed: false },
+        mods: Mods::default(),
+    });
+    settle(&mut nb);
+    assert_eq!(nb.state.open, None);
+    assert!(!nb.state.share_open, "lone Alt dismissal on memoized bar must close open submenu");
+
+    click_key(&mut nb, "file-trigger");
+    assert_eq!(nb.state.open.as_deref(), Some("file"));
+    assert!(!nb.state.share_open);
+    assert!(live_el(&nb, "share-mail").is_none());
+}
+
+#[derive(Default)]
+struct SplitFocusApp {
+    open: Option<String>,
+    bar_return: Option<String>,
+    edit_return: Option<String>,
+    captured_on_open: Option<String>,
+    capture_from_tx: bool,
+    keyboard_focus_only: bool,
+    non_blocking: bool,
+    picked: Vec<String>,
+    editor: TextEdit,
+    memo_builds: Rc<Cell<usize>>,
+}
+
+fn build_focus_menubar(
+    open: Option<&str>,
+    bar_return: Option<&str>,
+    edit_return: Option<&str>,
+    non_blocking: bool,
+    capture_from_tx: bool,
+) -> Menubar {
+    let file = Menu::new("file").item(MenuItem::new("New").key("file-new").on_select(
+        |s: &mut SplitFocusApp| {
+            s.picked.push("file-new".into());
+            s.open = None;
+        },
+    ));
+    let mut edit = Menu::new("edit")
+        .item(MenuItem::new("Copy").key("edit-copy").on_select(|s: &mut SplitFocusApp| {
+            s.picked.push("edit-copy".into());
+            s.open = None;
+        }))
+        .item(MenuItem::new("Paste").key("edit-paste").on_select(|s: &mut SplitFocusApp| {
+            s.picked.push("edit-paste".into());
+            s.open = None;
+        }));
+    if let Some(target) = edit_return {
+        edit = edit.focus_return(target);
+    }
+    let mut bar = Menubar::new("split-focus-bar")
+        .open(open)
+        .non_blocking_dismiss(non_blocking)
+        .on_open_change_tx(move |s: &mut SplitFocusApp, open: Option<&str>, tx| {
+            if s.open.is_none() && open.is_some() {
+                s.captured_on_open = tx.focused().map(str::to_owned);
+                if capture_from_tx {
+                    s.bar_return = s.captured_on_open.clone();
+                }
+            }
+            s.open = open.map(str::to_owned);
+        })
+        .menu(MenubarMenu::new("File", file))
+        .menu(MenubarMenu::new("Edit", edit));
+    if let Some(target) = bar_return {
+        bar = bar.focus_return(target);
+    }
+    bar
+}
+
+fn split_focus_view(s: &SplitFocusApp, cx: &mut Cx<SplitFocusApp>) -> El {
+    if s.keyboard_focus_only {
+        cx.keyboard_focus_only();
+    }
+    let k = Kit::neutral(true);
+    let mut layer = Vec::new();
+    let builds = s.memo_builds.clone();
+    let open = s.open.clone();
+    let non_blocking = s.non_blocking;
+    let capture_from_tx = s.capture_from_tx;
+    let km = k.clone();
+
+    let titlebar = rune::memo(
+        "split-focus-titlebar",
+        (open.clone(), non_blocking, capture_from_tx),
+        move || {
+            builds.set(builds.get() + 1);
+            let triggers =
+                build_focus_menubar(open.as_deref(), None, None, non_blocking, capture_from_tx)
+                    .build_triggers(&km);
+            let bar = WindowTitlebar::from_insets(ChromeInsets::default())
+                .height(36.0)
+                .leading(triggers)
+                .title("Document")
+                .build(&km);
+            col().w_full().h(36.0).clip_soft(0.0).child(bar)
+        },
+    );
+
+    build_focus_menubar(
+        s.open.as_deref(),
+        s.bar_return.as_deref(),
+        s.edit_return.as_deref(),
+        s.non_blocking,
+        s.capture_from_tx,
+    )
+    .build_overlay(&k, &mut layer);
+
+    let body = col().w_full().h_full().child(titlebar).child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .padding(12.0)
+            .gap(12.0)
+            .child(
+                text_input(&s.editor, TextStyle::new(13.0, 400.0))
+                    .key("editor")
+                    .size(200.0, 28.0)
+                    .single_line()
+                    .on_edit(|s: &mut SplitFocusApp| &mut s.editor),
+            )
+            .child(Button::new("Other").build(&k).key("other-btn")),
+    );
+    root(body, layer)
+}
+
+#[test]
+fn split_build_triggers_and_overlay_preserve_trigger_focus_and_focus_return() {
+    for keyboard_focus_only in [false, true] {
+        let mut rt = Runtime::new(
+            SplitFocusApp {
+                capture_from_tx: true,
+                keyboard_focus_only,
+                ..SplitFocusApp::default()
+            },
+            split_focus_view,
+            (640.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_full_keyboard_access(true);
+        settle(&mut rt);
+
+        rt.update(|_, tx| tx.focus("editor", true));
+        settle(&mut rt);
+        assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+        assert!(rt.state.editor.focused);
+
+        // Clicking trigger inside memoized build_triggers preserves editor focus for on_open_change_tx.
+        click_key(&mut rt, "edit-trigger");
+        assert_eq!(rt.state.captured_on_open.as_deref(), Some("editor"));
+        assert_eq!(rt.state.open.as_deref(), Some("edit"));
+        assert_eq!(focused_key(&rt).as_deref(), Some("edit-copy"));
+
+        // Selecting an item returns focus to editor.
+        click_key(&mut rt, "edit-copy");
+        assert_eq!(rt.state.open, None);
+        assert_eq!(rt.state.picked, ["edit-copy"]);
+        assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+        assert!(rt.state.editor.focused);
+
+        // Escape and outside scrim click return focus to editor.
+        click_key(&mut rt, "edit-trigger");
+        press_key(&mut rt, Key::Escape);
+        assert_eq!(rt.state.open, None);
+        assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+        assert!(rt.state.editor.focused);
+
+        click_key(&mut rt, "edit-trigger");
+        rt.pointer_down(500.0, 320.0);
+        rt.pointer_up(500.0, 320.0);
+        settle(&mut rt);
+        assert_eq!(rt.state.open, None);
+        assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+        assert!(rt.state.editor.focused);
+
+        // Non-blocking re-click on memoized trigger uses live focus_return from build_overlay.
+        rt.update(|s, _| s.non_blocking = true);
+        settle(&mut rt);
+        click_key(&mut rt, "edit-trigger");
+        click_key(&mut rt, "edit-trigger");
+        assert_eq!(rt.state.open, None);
+        assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+        assert!(rt.state.editor.focused);
+    }
+
+    // Per-menu focus_return overrides menubar focus_return, even across memoized triggers,
+    // and blank values fall back to the active trigger anchor.
+    let memo_builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        SplitFocusApp {
+            bar_return: Some("editor".into()),
+            edit_return: Some("other-btn".into()),
+            non_blocking: true,
+            memo_builds: memo_builds.clone(),
+            ..SplitFocusApp::default()
+        },
+        split_focus_view,
+        (640.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    click_key(&mut rt, "edit-trigger");
+    let builds_while_open = memo_builds.get();
+    rt.update(|s, _| s.edit_return = Some("other-btn".into()));
+    settle(&mut rt);
+    assert_eq!(memo_builds.get(), builds_while_open);
+    click_key(&mut rt, "edit-trigger");
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("other-btn"));
+
+    click_key(&mut rt, "file-trigger");
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+    assert!(rt.state.editor.focused);
+
+    rt.update(|s, _| {
+        s.bar_return = Some("  ".into());
+        s.edit_return = Some(String::new());
+    });
+    settle(&mut rt);
+    click_key(&mut rt, "file-trigger");
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    assert!(focused_visible(&rt));
 }
