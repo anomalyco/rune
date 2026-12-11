@@ -218,9 +218,6 @@ pub(crate) fn chosen_epoch() -> u64 {
 }
 
 fn push_parley_feature(out: &mut Vec<FontFeature>, feat: FontFeature) {
-    if feat.tag.to_bytes() == *b"trak" {
-        return;
-    }
     if let Some(existing) = out.iter_mut().find(|e| e.tag == feat.tag) {
         existing.value = feat.value;
     } else {
@@ -229,9 +226,6 @@ fn push_parley_feature(out: &mut Vec<FontFeature>, feat: FontFeature) {
 }
 
 fn push_raw_feature(out: &mut Vec<FontFeature>, tag: [u8; 4], value: u16) {
-    if tag == *b"trak" {
-        return;
-    }
     let ptag = parley::setting::Tag::new(&tag);
     if let Some(existing) = out.iter_mut().find(|e| e.tag == ptag) {
         existing.value = value;
@@ -240,9 +234,27 @@ fn push_raw_feature(out: &mut Vec<FontFeature>, tag: [u8; 4], value: u16) {
     }
 }
 
+/// Resolves whether AAT `trak` table tracking is enabled for a face, layering explicit
+/// style/element `'trak'` settings on top of `family_defaults` (defaulting to `true`).
+pub(crate) fn resolve_tracked(
+    family_defaults: Option<&[([u8; 4], u16)]>,
+    explicit_trak: Option<bool>,
+) -> bool {
+    if let Some(on) = explicit_trak {
+        return on;
+    }
+    if let Some(defaults) = family_defaults
+        && let Some(&(_, value)) = defaults.iter().rev().find(|&&(tag, _)| tag == *b"trak")
+    {
+        return value != 0;
+    }
+    true
+}
+
 pub(crate) fn merge_family_and_parley(
     family_defaults: &[([u8; 4], u16)],
     base: &[FontFeature],
+    explicit_trak: Option<bool>,
     mono_off: Option<&[FontFeature]>,
     span_extra: &[([u8; 4], u16)],
 ) -> Vec<FontFeature> {
@@ -256,6 +268,12 @@ pub(crate) fn merge_family_and_parley(
     }
     for &feat in base {
         push_parley_feature(&mut out, feat);
+    }
+    if let Some(on) = explicit_trak {
+        let trak_tag = parley::setting::Tag::new(b"trak");
+        if let Some(existing) = out.iter_mut().find(|e| e.tag == trak_tag) {
+            existing.value = u16::from(on);
+        }
     }
     if let Some(off) = mono_off {
         for &feat in off {
@@ -288,6 +306,7 @@ pub(crate) fn push_default_features(
     reenable_ligatures: bool,
     has_explicit_or_stripped: bool,
     features: &[FontFeature],
+    explicit_trak: Option<bool>,
     ligated_features: Option<&[FontFeature]>,
     unligated: &[FontFeature],
     predicted_family_defaults: Option<&[([u8; 4], u16)]>,
@@ -307,9 +326,9 @@ pub(crate) fn push_default_features(
         return;
     };
     let merged = if mono_style {
-        merge_family_and_parley(defaults, features, Some(&LIGATURES_OFF), &[])
+        merge_family_and_parley(defaults, features, explicit_trak, Some(&LIGATURES_OFF), &[])
     } else {
-        merge_family_and_parley(defaults, features, None, &[])
+        merge_family_and_parley(defaults, features, explicit_trak, None, &[])
     };
     if !mono_style && reenable_ligatures {
         let with_lig = prepend_ligatures_on(&merged);
@@ -325,13 +344,14 @@ pub(crate) fn push_default_features(
 pub(crate) fn mono_span_features<'a>(
     mono_style: bool,
     features: &[FontFeature],
+    explicit_trak: Option<bool>,
     unligated: &'a [FontFeature],
     predicted_family_defaults: Option<&[([u8; 4], u16)]>,
 ) -> Cow<'a, [FontFeature]> {
     if mono_style
         && let Some(defaults) = predicted_family_defaults.filter(|d| !d.is_empty())
     {
-        return Cow::Owned(merge_family_and_parley(defaults, features, Some(&LIGATURES_OFF), &[]));
+        return Cow::Owned(merge_family_and_parley(defaults, features, explicit_trak, Some(&LIGATURES_OFF), &[]));
     }
     Cow::Borrowed(unligated)
 }
@@ -665,6 +685,7 @@ impl TextSystem {
         mono_spans: &SpanMap<()>,
         flat_styles: &[SpanStyle],
         base_features: &[FontFeature],
+        explicit_trak: Option<bool>,
         resolved_features: &[(Range<usize>, Vec<FontFeature>)],
         predicted_default: Option<&[([u8; 4], u16)]>,
     ) -> Vec<FamilyFeatureOverride> {
@@ -690,9 +711,9 @@ impl TextSystem {
                         continue;
                     }
                     let merged = if mono_style {
-                        merge_family_and_parley(actual, base_features, Some(&LIGATURES_OFF), &[])
+                        merge_family_and_parley(actual, base_features, explicit_trak, Some(&LIGATURES_OFF), &[])
                     } else {
-                        merge_family_and_parley(actual, base_features, None, &[])
+                        merge_family_and_parley(actual, base_features, explicit_trak, None, &[])
                     };
                     push_override(&mut out, range, merged, mono_style);
                     continue;
@@ -744,10 +765,14 @@ impl TextSystem {
                     };
                     let span_feats = span_style.map_or(&[][..], SpanStyle::span_features);
                     let merged = if is_mono {
-                        let elem_base = if mono_style { base_features } else { &[][..] };
-                        merge_family_and_parley(actual, elem_base, Some(&LIGATURES_OFF), span_feats)
+                        let (elem_base, elem_trak) = if mono_style {
+                            (base_features, explicit_trak)
+                        } else {
+                            (&[][..], None)
+                        };
+                        merge_family_and_parley(actual, elem_base, elem_trak, Some(&LIGATURES_OFF), span_feats)
                     } else {
-                        merge_family_and_parley(actual, base_features, None, span_feats)
+                        merge_family_and_parley(actual, base_features, explicit_trak, None, span_feats)
                     };
                     push_override(&mut out, sub, merged, is_mono);
                 }

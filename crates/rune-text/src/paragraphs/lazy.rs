@@ -165,7 +165,10 @@ impl TextSystem {
         self.follow_family_features();
         let key = {
             let mut h = hash::KeyHasher::default();
-            (hash::text_hash("", &[], style, scale, None), wrap_anywhere, element_features, self.family_features_hash).hash(&mut h);
+            (hash::text_hash("", &[], style, scale, None), wrap_anywhere, element_features).hash(&mut h);
+            if self.family_features_hash != 0 {
+                self.family_features_hash.hash(&mut h);
+            }
             h.finish()
         };
         if let Some(m) = self.ascii.get(&key) { return m.clone(); }

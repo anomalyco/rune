@@ -569,23 +569,25 @@ impl TextSystem {
         // scaled to the set size; spans scale the lookup with their size. Each style range gets
         // its predicted first font's spacing; runs in another font are checked after shaping.
         let resolved_features = self.feature_cache.resolve(style.features, element_features);
-        let (features, ligated_features, tracked, stripped) = (
+        let (features, ligated_features, explicit_trak, stripped) = (
             resolved_features.features(),
             resolved_features.ligated(),
-            resolved_features.tracked(),
+            resolved_features.explicit_trak(),
             resolved_features.stripped(),
         );
+        let predicted_family_feats = self.primary_family_features(style.family, style.weight, style.italic);
+        let predicted_tracked = crate::fonts::family_features::resolve_tracked(predicted_family_feats.as_deref(), explicit_trak);
         let optical = match style.optical_size {
             OpticalSize::Fixed(o) if o.is_finite() && o > 0.0 && style.size > 0.0 => Some(o),
             _ => None,
         };
-        let trak_spacing = |trak: Option<Rc<Trak>>, size: f32| {
+        let trak_spacing = |trak: Option<Rc<Trak>>, size: f32, on: bool| {
             let px = size * scale;
             // `o` itself at the style's size (a run's size comes back through device px).
             let points = optical.map_or(size, |o| if (size - style.size).abs() <= style.size * 1e-6 { o } else { o * size / style.size });
-            trak.map_or(0.0, |t| t.spacing(px, points, tracked) / scale)
+            trak.map_or(0.0, |t| t.spacing(px, points, on) / scale)
         };
-        let base_trak = trak_spacing(self.primary_trak(style.family, style.weight, style.italic), style.size);
+        let base_trak = trak_spacing(self.primary_trak(style.family, style.weight, style.italic), style.size, predicted_tracked);
         let base_spacing = if style.size <= 0.0 { 0.0 } else { style.tracking + base_trak };
         let has_font_span = spans.iter().any(|s| s.mono || s.italic || s.weight.is_some() || s.size.is_some());
         scratch.span_spacing.clear();
@@ -597,7 +599,13 @@ impl TextSystem {
                     return (base_spacing != 0.0 || base_trak != 0.0).then_some((0.0, 0.0));
                 }
                 let family = if s.mono { Family::Mono } else { style.family };
-                let trak = trak_spacing(self.primary_trak(family, s.weight.unwrap_or(style.weight), s.italic || style.italic), sz);
+                let (w, it) = (s.weight.unwrap_or(style.weight), s.italic || style.italic);
+                let span_trak = self.primary_trak(family, w, it);
+                let span_tracked = if span_trak.is_none() { true } else if s.mono || s.weight.is_some() || s.italic {
+                    let feats = self.primary_family_features(family, w, it);
+                    crate::fonts::family_features::resolve_tracked(feats.as_deref(), explicit_trak)
+                } else { predicted_tracked };
+                let trak = trak_spacing(span_trak, sz, span_tracked);
                 let sp = style.tracking + trak;
                 (sp != base_spacing || trak != base_trak).then_some((sp, trak))
             }));
@@ -762,8 +770,7 @@ impl TextSystem {
         let resized_ranges = super::shape_styles::resized_span_ranges(text, spans, &flat_styles);
         let given_map = SpanMap::new(spans.iter().zip(&scratch.span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
         let span_ls = super::shape_styles::SpanLetterSpacings::new(&scratch.resolved_styles.letter_spacings, |at| given_map.get(at).map_or(base_trak, |v| v.1));
-        let predicted_family_feats = self.primary_family_features(style.family, style.weight, style.italic);
-        let mono_span_feats = crate::fonts::family_features::mono_span_features(mono_style, features, unligated.as_ref(), predicted_family_feats.as_deref());
+        let mono_span_feats = crate::fonts::family_features::mono_span_features(mono_style, features, explicit_trak, unligated.as_ref(), predicted_family_feats.as_deref());
         let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, orig_text, blocks, spec.code_block, text_indent, hanging_indent, spec.line_layouts, indented, style.size, scale, max_width, wrap_anywhere, pretty, &scratch.no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
         type Spacings = [(std::ops::Range<usize>, f32)];
@@ -789,7 +796,7 @@ impl TextSystem {
             // Parley turns optional ligatures off under letter spacing; Core Text's tracking
             // keeps them, so spacing that only corrects `trak` turns them back on.
             let corrected = base_spacing != 0.0 || scratch.span_spacing.iter().flatten().any(|&(v, _)| v != 0.0) || exact.iter().any(|&(_, v)| v != 0.0);
-            crate::fonts::family_features::push_default_features(&mut b, mono_style, style.tracking == 0.0 && corrected, stripped || !style.features.is_empty(), features, ligated_features, unligated.as_ref(), predicted_family_feats.as_deref());
+            crate::fonts::family_features::push_default_features(&mut b, mono_style, style.tracking == 0.0 && corrected, stripped || !style.features.is_empty(), features, explicit_trak, ligated_features, unligated.as_ref(), predicted_family_feats.as_deref());
             match variations(style, style.size, &base_axes) {
                 (Some(one), _) => b.push_default(parley::FontVariations::List(std::borrow::Cow::Borrowed(&[one]))),
                 (None, settings) if !settings.is_empty() => b.push_default(parley::FontVariations::List(std::borrow::Cow::Owned(settings))),
@@ -1029,7 +1036,7 @@ impl TextSystem {
         build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &pre_fits, &[], &pre_bold, &[], &no_quant);
         // On Windows, verify system faces match DirectWrite's pick and optical scales after Pass 1.
         let font_scales = self.optical_scale_corrections(&layout, text, scale, style.family, &flat_styles, &mono_spans, &script_runs);
-        let family_overrides = self.family_feature_overrides(&layout, text, mono_style, &mono_spans, &flat_styles, features, &scratch.resolved_styles.features, predicted_family_feats.as_deref());
+        let family_overrides = self.family_feature_overrides(&layout, text, mono_style, &mono_spans, &flat_styles, features, explicit_trak, &scratch.resolved_styles.features, predicted_family_feats.as_deref());
         let mut weight_corr = if system {
             system_weight::corrections(&mut self.system_faces, &mut self.font_cx, &self.font_files, &layout, wanted)
         } else {
@@ -1100,7 +1107,12 @@ impl TextSystem {
             style.tracking,
             scale,
             |at| given_map.get(at).map_or(base_spacing, |v| v.0),
-            |font, sz| trak_spacing(font_trak(&mut self.traks, &font.data, font.index), sz),
+            |font, sz| {
+                let Some(trak) = font_trak(&mut self.traks, &font.data, font.index) else { return 0.0; };
+                let run_feats = self.face_family_features(&font.data, font.index);
+                let on = crate::fonts::family_features::resolve_tracked(run_feats.as_deref(), explicit_trak);
+                trak_spacing(Some(trak), sz, on)
+            },
         );
         super::symbol_spacing::merge_symbol_spacing(&layout, text, scale, &mut exact, |at| {
             span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0))
