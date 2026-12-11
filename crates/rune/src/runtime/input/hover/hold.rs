@@ -43,8 +43,8 @@ pub(super) enum Hold {
     Free,
     /// The last pass held hover: moving layout carried an element whose hover would change.
     Held,
-    /// The pointer moved, pressed or a hand scrolled while layout moved: hover follows the
-    /// pointer until the motion settles.
+    /// The pointer moved, pressed or a hand glide scrolled while layout moved: hover follows the
+    /// pointer until the motion settles or a hand scroll step re-arms the hold.
     Released,
 }
 
@@ -254,6 +254,25 @@ impl RuntimeCore {
             && !self.pointer.press.is_held()
             && !self.pointer.long_press.has_active_drag()
             && !self.edit.selectable.phase.dragging()
+    }
+
+    /// Records a hand-scroll input step on viewport `id` at `now`: arms its `HAND_HOLD` settle
+    /// timer and, when a prior pointer move had released `HoverHold` while the pointer rests
+    /// inside `id`, re-arms the hold so rows carried by this and later steps wait to enter.
+    pub(in crate::runtime) fn note_hand_scroll_step(&mut self, id: NodeId, now: f64) {
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.hand_moved(now);
+        }
+        if !self.pointer.hover_hold.released() {
+            return;
+        }
+        if let Some((x, y)) = self.pointer.pos
+            && let Some(&vi) = self.tree.node_index.get(&id)
+            && self.node_contains(vi, x, y)
+        {
+            self.pointer.hover_hold.settled();
+            self.pointer.hover_dirty = true;
+        }
     }
 
     /// Element `i` sits inside a viewport carried by a hand scroll at `self.clock`.

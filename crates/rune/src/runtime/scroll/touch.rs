@@ -324,7 +324,9 @@ impl RuntimeCore {
                     st.moved();
                     if moved {
                         st.note_source(crate::ScrollSource::Direct);
-                        if track_hand { st.hand_moved(now); }
+                    }
+                    if moved && track_hand {
+                        self.note_hand_scroll_step(id, now);
                     }
                     if !horizontal { self.cancel_glide_reveal_for(id); }
                     self.scroll_cancels_press(id);
