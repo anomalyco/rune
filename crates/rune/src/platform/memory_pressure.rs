@@ -297,7 +297,6 @@ impl PressureGate {
         self.level.is_low()
     }
 
-    #[cfg(test)]
     pub(crate) const fn level(&self) -> MemoryPressure {
         self.level
     }
