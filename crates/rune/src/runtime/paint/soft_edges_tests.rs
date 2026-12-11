@@ -42,12 +42,20 @@ fn inherit_fade_handles_clip_relative_ramps_across_all_four_edges() {
 
     // 3. Overflowing inner box (`d_out == 0`, `d_in = 7`):
     // - When its remaining fade depth (`o - d_in = 25 - 7 = 18`) exceeds `w = 10`, preserve the
-    //   outer zero-alpha boundary at `clip` (`origin == clip`) while carrying the deeper
-    //   remaining extent continuously (`-18.0`) instead of snapping back to `w = 10`.
+    //   outer zero-alpha boundary at `clip` (`origin == clip`) and outer curve tag (`+18.0`)
+    //   while carrying the deeper remaining extent continuously instead of snapping back to `10`.
     let mut width = [10.0, 10.0, 10.0, 10.0];
     let mut origin = [20.0, 20.0, 180.0, 180.0];
     let clip = [20.0, 20.0, 180.0, 180.0];
     let overflow_rect = [13.0, 13.0, 187.0, 187.0];
+    inherit_fade(&mut width, &mut origin, clip, overflow_rect, [-25.0; 4]);
+    assert_eq!(width, [18.0; 4]);
+    assert_eq!(origin, clip);
+
+    // - Same-kind linear outer (`-10.0`) composed with overflowing linear inner (`-25.0`)
+    //   preserves the linear tag (`-18.0`).
+    let mut width = [-10.0; 4];
+    let mut origin = clip;
     inherit_fade(&mut width, &mut origin, clip, overflow_rect, [-25.0; 4]);
     assert_eq!(width, [-18.0; 4]);
     assert_eq!(origin, clip);
@@ -194,6 +202,71 @@ fn nested_scroll_edge_fade_keeps_partial_ramp_while_inner_wheel_mask_is_rejected
     assert!(saw_feather_overlap, "expected frames where growing row feather overlaps wheel bottom");
 }
 
+fn eval_ramp(d: f32, fade: f32) -> f32 {
+    if fade == 0.0 {
+        return (d + 0.5).clamp(0.0, 1.0);
+    }
+    let x = (d / fade.abs()).clamp(0.0, 1.0);
+    if fade < 0.0 { x } else { x * x * (3.0 - 2.0 * x) }
+}
+
+fn eval_ramp_stops(d: f32, fade: f32, ts: [f32; 4], ys: [f32; 4]) -> f32 {
+    if fade == 0.0 {
+        return (d + 0.5).clamp(0.0, 1.0);
+    }
+    let w = fade.abs();
+    if d >= w {
+        return 1.0;
+    }
+    if d <= 0.0 {
+        return 0.0;
+    }
+    let x = d / w;
+    let (mut px, mut py) = (0.0_f32, 0.0_f32);
+    for (nx, ny) in ts.into_iter().zip(ys) {
+        if x <= nx {
+            let span = nx - px;
+            return if span > 1e-6 { py + (ny - py) * ((x - px) / span) } else { ny };
+        }
+        px = nx;
+        py = ny;
+    }
+    1.0
+}
+
+/// Mirrors `clip.wgsl`'s `clip_alpha_stops` for a single edge (including `pack_fade` f16/7-bit
+/// quantization and explicit piecewise-linear `STOP_FADE_BIAS` stops).
+fn eval_packed_edge_alpha_stops(
+    edge: usize,
+    inward_px: f32,
+    width: [f32; 4],
+    origin: [f32; 4],
+    clip: [f32; 4],
+    stops: ([f32; 4], [f32; 4]),
+) -> f32 {
+    let packed = pack_fade(width, origin, clip);
+    let (widths, offsets) = unpack_fade(packed);
+    let w = widths[edge];
+    let raw_off = (packed[2] >> (edge * 8)) & 0xff;
+    let is_stops = (raw_off & 0x80) != 0;
+    let off_u = raw_off & 0x7f;
+    if off_u >= 127 {
+        eval_ramp(inward_px, 0.0)
+    } else if off_u > 0 {
+        let shifted = inward_px + offsets[edge] * w.abs();
+        let r = if is_stops {
+            eval_ramp_stops(shifted, w, stops.0, stops.1)
+        } else {
+            eval_ramp(shifted, w)
+        };
+        eval_ramp(inward_px, 0.0).min(r)
+    } else if is_stops {
+        eval_ramp_stops(inward_px, w, stops.0, stops.1)
+    } else {
+        eval_ramp(inward_px, w)
+    }
+}
+
 fn eval_packed_edge_alpha(
     edge: usize,
     inward_px: f32,
@@ -201,23 +274,28 @@ fn eval_packed_edge_alpha(
     origin: [f32; 4],
     clip: [f32; 4],
 ) -> f32 {
-    let packed = pack_fade(width, origin, clip);
-    let (widths, offsets) = unpack_fade(packed);
-    let w = widths[edge];
-    let off_u = (packed[2] >> (edge * 8)) & 0x7f;
-    let ramp = |d: f32, fade: f32| -> f32 {
-        if fade == 0.0 {
-            return (d + 0.5).clamp(0.0, 1.0);
-        }
-        let x = (d / fade.abs()).clamp(0.0, 1.0);
-        if fade < 0.0 { x } else { x * x * (3.0 - 2.0 * x) }
-    };
-    if off_u >= 127 {
-        ramp(inward_px, 0.0)
-    } else if off_u > 0 {
-        ramp(inward_px, 0.0).min(ramp(inward_px + offsets[edge] * w.abs(), w))
+    eval_packed_edge_alpha_stops(edge, inward_px, width, origin, clip, ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]))
+}
+
+/// Unquantized `clip_alpha_stops` curve for a single edge (without 7-bit offset / f16 rounding).
+fn eval_exact_edge_alpha(
+    edge: usize,
+    inward_px: f32,
+    width: [f32; 4],
+    origin: [f32; 4],
+    clip: [f32; 4],
+) -> f32 {
+    let w_in = width[edge];
+    let raw_w = if w_in > STOP_FADE_BIAS { w_in - STOP_FADE_BIAS } else { w_in };
+    let abs_w = raw_w.abs();
+    let dist = if edge < 2 { clip[edge] - origin[edge] } else { origin[edge] - clip[edge] };
+    let off = if abs_w > 0.0 { (dist / abs_w).clamp(0.0, 1.0) } else { 0.0 };
+    if off >= 1.0 {
+        eval_ramp(inward_px, 0.0)
+    } else if off > 0.0 {
+        eval_ramp(inward_px, 0.0).min(eval_ramp(inward_px + off * abs_w, raw_w))
     } else {
-        ramp(inward_px, w)
+        eval_ramp(inward_px, raw_w)
     }
 }
 
@@ -337,12 +415,199 @@ fn inherit_fade_is_continuous_across_partial_outer_ramp_and_preserves_tags() {
         }
     }
 
-    // Explicit-stop (`STOP_FADE_BIAS`) and linear (`< 0`) tags survive continuous composition.
-    let mut width = [18.0; 4];
+    // Same-kind explicit-stop (`STOP_FADE_BIAS`), linear (`< 0`), and smoothstep tags survive
+    // continuous composition.
+    let mut width = [STOP_FADE_BIAS + 18.0, -18.0, STOP_FADE_BIAS + 18.0, 18.0];
     let mut origin = CLIP;
     let rect = [CLIP[0] - 5.0, CLIP[1] - 5.0, CLIP[2] + 5.0, CLIP[3] + 5.0];
     let own = [STOP_FADE_BIAS + 50.0, -50.0, STOP_FADE_BIAS + 50.0, 50.0];
     inherit_fade(&mut width, &mut origin, CLIP, rect, own);
     assert_eq!(width, [STOP_FADE_BIAS + 45.0, -45.0, STOP_FADE_BIAS + 45.0, 45.0]);
     assert_eq!(origin, CLIP);
+}
+
+#[test]
+fn inherit_fade_is_continuous_for_narrower_inner_ramp() {
+    // Narrower inner ramp (`o = 10`) inside a partial wider outer ramp (`w = 20, d_out = 10.5`,
+    // so `r_out = 9.5, u_out = 0.525`): sweeping `d_in` across `r_in == r_out` (`0.49 -> 0.50 ->
+    // 0.51`) and `u_in == u_out` (`5.24 -> 5.25 -> 5.26`) must remain continuous and monotonic
+    // across all four edges for both smoothstep and linear ramps.
+    const CLIP: [f32; 4] = [20.0, 20.0, 200.0, 200.0];
+    const ORIGIN: [f32; 4] = [9.5, 9.5, 210.5, 210.5];
+    const SWEEP: [f32; 14] = [
+        -2.0, -0.5, 0.0, 0.49, 0.50, 0.51, 1.0, 2.0, 5.24, 5.25, 5.26, 8.0, 10.0, 12.0,
+    ];
+
+    for (w_out, w_in) in [(20.0_f32, 10.0_f32), (-20.0_f32, -10.0_f32)] {
+        for edge in 0..4 {
+            for sample_inward in [0.5_f32, 2.0, 5.0, 9.5] {
+                let (mut prev_exact, mut prev_packed) = (-1.0_f32, -1.0_f32);
+                let (mut a_49, mut a_51, mut a_524, mut a_526) = (0.0, 0.0, 0.0, 0.0);
+                for d_in in SWEEP {
+                    let mut rect = CLIP;
+                    rect[edge] = if edge < 2 { CLIP[edge] - d_in } else { CLIP[edge] + d_in };
+                    let (mut width, mut origin) = ([w_out; 4], ORIGIN);
+                    inherit_fade(&mut width, &mut origin, CLIP, rect, [w_in; 4]);
+
+                    let exact = eval_exact_edge_alpha(edge, sample_inward, width, origin, CLIP);
+                    assert!(
+                        exact + 1e-5 >= prev_exact,
+                        "narrow exact ({w_out},{w_in}) e={edge} s={sample_inward} d_in={d_in}: {exact} < {prev_exact}"
+                    );
+                    prev_exact = exact;
+
+                    let packed = eval_packed_edge_alpha(edge, sample_inward, width, origin, CLIP);
+                    assert!(
+                        packed + 0.008 >= prev_packed,
+                        "narrow packed ({w_out},{w_in}) e={edge} s={sample_inward} d_in={d_in}: {packed} < {prev_packed}"
+                    );
+                    prev_packed = packed;
+                    if (d_in - 0.49).abs() < 1e-6 { a_49 = packed; }
+                    if (d_in - 0.51).abs() < 1e-6 { a_51 = packed; }
+                    if (d_in - 5.24).abs() < 1e-6 { a_524 = packed; }
+                    if (d_in - 5.26).abs() < 1e-6 { a_526 = packed; }
+                }
+                assert!(
+                    (a_51 - a_49).abs() < 0.005,
+                    "narrow ({w_out},{w_in}) e={edge} s={sample_inward}: jump across 0.5 px ({a_49} -> {a_51})"
+                );
+                assert!(
+                    (a_526 - a_524).abs() < 0.005,
+                    "narrow ({w_out},{w_in}) e={edge} s={sample_inward}: jump across u_in==u_out ({a_524} -> {a_526})"
+                );
+            }
+        }
+    }
+
+    // Sweeping `d_out` past a fixed narrower inner ramp (`o = 10, d_in = 2`, so `u_in = 0.2,
+    // r_in = 8`) across `u_out == u_in` (`d_out = 4`), `r_out == r_in` (`d_out = 12`), and
+    // `d_out == w` (`20`) stays strictly monotonic and continuous.
+    const DOUT_SWEEP: [f32; 11] = [0.0, 3.99, 4.0, 4.01, 8.0, 11.99, 12.0, 12.01, 19.99, 20.0, 20.01];
+    for edge in 0..4 {
+        let mut rect = CLIP;
+        rect[edge] = if edge < 2 { CLIP[edge] - 2.0 } else { CLIP[edge] + 2.0 };
+        for sample_inward in [0.5_f32, 4.0, 8.0, 15.0] {
+            let mut prev = -1.0_f32;
+            let (mut a_399, mut a_401, mut a_1199, mut a_1201) = (0.0, 0.0, 0.0, 0.0);
+            for d_out in DOUT_SWEEP {
+                let mut origin = CLIP;
+                origin[edge] = if edge < 2 { CLIP[edge] - d_out } else { CLIP[edge] + d_out };
+                let mut width = [20.0; 4];
+                inherit_fade(&mut width, &mut origin, CLIP, rect, [10.0; 4]);
+                let exact = eval_exact_edge_alpha(edge, sample_inward, width, origin, CLIP);
+                assert!(
+                    exact + 1e-5 >= prev,
+                    "narrow d_out e={edge} s={sample_inward} d_out={d_out}: {exact} < {prev}"
+                );
+                prev = exact;
+                if (d_out - 3.99).abs() < 1e-6 { a_399 = exact; }
+                if (d_out - 4.01).abs() < 1e-6 { a_401 = exact; }
+                if (d_out - 11.99).abs() < 1e-6 { a_1199 = exact; }
+                if (d_out - 12.01).abs() < 1e-6 { a_1201 = exact; }
+            }
+            assert!((a_401 - a_399).abs() < 0.005, "d_out u handoff: {a_399} -> {a_401}");
+            assert!((a_1201 - a_1199).abs() < 0.005, "d_out r handoff: {a_1199} -> {a_1201}");
+        }
+    }
+}
+
+#[test]
+fn inherit_fade_is_continuous_for_mixed_linear_and_smoothstep_curves() {
+    // Mixed linear (`< 0`) and smoothstep (`> 0`) ramps overlapping at `clip`: sweeping `d_in`
+    // across `r_in == r_out` (`d_in = 10` for `w = 20, o = 30`) must not switch curve type mid-fade
+    // (which previously jumped alpha `0.25 -> 0.15625` at quarter depth `s = 5.0`).
+    const CLIP: [f32; 4] = [20.0, 20.0, 200.0, 200.0];
+    const WIDE_SWEEP: [f32; 8] = [-2.0, 0.0, 5.0, 9.9, 10.0, 10.1, 20.0, 30.0];
+
+    for (w_out, w_in) in [(20.0_f32, -30.0_f32), (-20.0_f32, 30.0_f32)] {
+        for edge in 0..4 {
+            for sample_inward in [0.5_f32, 5.0, 10.0, 15.0] {
+                let (mut prev_exact, mut prev_packed) = (-1.0_f32, -1.0_f32);
+                let (mut a_99, mut a_101) = (0.0, 0.0);
+                for d_in in WIDE_SWEEP {
+                    let mut rect = CLIP;
+                    rect[edge] = if edge < 2 { CLIP[edge] - d_in } else { CLIP[edge] + d_in };
+                    let (mut width, mut origin) = ([w_out; 4], CLIP);
+                    inherit_fade(&mut width, &mut origin, CLIP, rect, [w_in; 4]);
+                    assert_eq!(
+                        width[edge] < 0.0,
+                        w_out < 0.0,
+                        "mixed wide ({w_out},{w_in}) e={edge} d_in={d_in}: curve tag must not switch mid-fade, got {}",
+                        width[edge]
+                    );
+                    let exact = eval_exact_edge_alpha(edge, sample_inward, width, origin, CLIP);
+                    assert!(
+                        exact + 1e-5 >= prev_exact,
+                        "mixed wide exact ({w_out},{w_in}) e={edge} s={sample_inward} d_in={d_in}: {exact} < {prev_exact}"
+                    );
+                    prev_exact = exact;
+
+                    let packed = eval_packed_edge_alpha(edge, sample_inward, width, origin, CLIP);
+                    assert!(
+                        packed + 1e-4 >= prev_packed,
+                        "mixed wide packed ({w_out},{w_in}) e={edge} s={sample_inward} d_in={d_in}: {packed} < {prev_packed}"
+                    );
+                    prev_packed = packed;
+                    if (d_in - 9.9).abs() < 1e-6 { a_99 = packed; }
+                    if (d_in - 10.1).abs() < 1e-6 { a_101 = packed; }
+                }
+                assert!(
+                    (a_101 - a_99).abs() < 0.005,
+                    "mixed wide ({w_out},{w_in}) e={edge} s={sample_inward}: curve-switch jump ({a_99} -> {a_101})"
+                );
+            }
+        }
+    }
+
+    // Narrower-inner mixed curves (`w = 20, d_out = 10.5, o = 10`): no jump at `0.49 -> 0.51` or
+    // `5.24 -> 5.26`, and outer curve tag stays steady throughout overlap.
+    const ORIGIN: [f32; 4] = [9.5, 9.5, 210.5, 210.5];
+    const NARROW_SWEEP: [f32; 11] = [-2.0, 0.0, 0.49, 0.50, 0.51, 2.0, 5.24, 5.25, 5.26, 8.0, 10.0];
+    for (w_out, w_in) in [(20.0_f32, -10.0_f32), (-20.0_f32, 10.0_f32)] {
+        for edge in 0..4 {
+            for sample_inward in [0.5_f32, 2.0, 5.0, 9.5] {
+                let (mut prev_exact, mut prev_packed) = (-1.0_f32, -1.0_f32);
+                let (mut a_49, mut a_51, mut a_524, mut a_526) = (0.0, 0.0, 0.0, 0.0);
+                for d_in in NARROW_SWEEP {
+                    let mut rect = CLIP;
+                    rect[edge] = if edge < 2 { CLIP[edge] - d_in } else { CLIP[edge] + d_in };
+                    let (mut width, mut origin) = ([w_out; 4], ORIGIN);
+                    inherit_fade(&mut width, &mut origin, CLIP, rect, [w_in; 4]);
+                    assert_eq!(width[edge] < 0.0, w_out < 0.0);
+                    let exact = eval_exact_edge_alpha(edge, sample_inward, width, origin, CLIP);
+                    assert!(exact + 1e-5 >= prev_exact);
+                    prev_exact = exact;
+
+                    let packed = eval_packed_edge_alpha(edge, sample_inward, width, origin, CLIP);
+                    assert!(packed + 0.008 >= prev_packed);
+                    prev_packed = packed;
+                    if (d_in - 0.49).abs() < 1e-6 { a_49 = packed; }
+                    if (d_in - 0.51).abs() < 1e-6 { a_51 = packed; }
+                    if (d_in - 5.24).abs() < 1e-6 { a_524 = packed; }
+                    if (d_in - 5.26).abs() < 1e-6 { a_526 = packed; }
+                }
+                assert!((a_51 - a_49).abs() < 0.005, "mixed narrow 0.5 px: {a_49} -> {a_51}");
+                assert!((a_526 - a_524).abs() < 0.005, "mixed narrow u handoff: {a_524} -> {a_526}");
+            }
+        }
+    }
+
+    // Explicit piecewise-linear `STOP_FADE_BIAS` ramp keeps its stop curve without switching tags
+    // while overlapping a linear or smoothstep inner ramp, and yields to the inner tag once
+    // `clip` clears the outer ramp (`d_out >= w`).
+    let stops = ([0.25, 0.5, 0.75, 1.0], [0.16, 0.5, 0.84, 1.0]);
+    let mut width = [STOP_FADE_BIAS + 20.0; 4];
+    let mut origin = CLIP;
+    let rect = [CLIP[0] - 5.0, CLIP[1] - 5.0, CLIP[2] + 5.0, CLIP[3] + 5.0];
+    inherit_fade(&mut width, &mut origin, CLIP, rect, [-30.0; 4]);
+    assert_eq!(width, [STOP_FADE_BIAS + 25.0; 4]);
+    let quarter = eval_packed_edge_alpha_stops(0, 6.25, width, origin, CLIP, stops);
+    assert!((quarter - 0.16).abs() < 1e-4, "expected explicit stop alpha 0.16 at quarter depth, got {quarter}");
+
+    let past_clip = [45.0, 45.0, 175.0, 175.0];
+    let mut width = [STOP_FADE_BIAS + 20.0; 4];
+    let mut origin = CLIP;
+    inherit_fade(&mut width, &mut origin, past_clip, past_clip, [-30.0; 4]);
+    assert_eq!(width, [-30.0; 4]);
+    assert_eq!(origin, past_clip);
 }
