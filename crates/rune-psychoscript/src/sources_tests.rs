@@ -917,7 +917,9 @@ fn no_compiler_decodes_precompiled_psbc_and_rejects_raw_source() {
         err.message
     );
 
-    let wrong_path = Sources::new().with_psbc("other.js", SMOKE_INIT_PSBC);
+    let wrong_path = Sources::new()
+        .with_psbc("other.js", SMOKE_INIT_PSBC)
+        .entry("other.js");
     let err = wrong_path
         .compile()
         .expect_err("mismatched path psbc must fail");
@@ -967,12 +969,12 @@ fn no_compiler_boots_prelude_psbc_and_executes_precompiled_module() {
     );
     rt.frame(0.0);
     assert!(
-        rt.find("no-compiler-row").is_some(),
-        "precompiled @rune/ui row must lay out without compiler feature"
-    );
-    assert!(
         rt.state.error().is_none(),
         "render error: {:?}",
         rt.state.error()
+    );
+    assert!(
+        rt.find("no-compiler-row").is_some(),
+        "precompiled @rune/ui row must lay out without compiler feature"
     );
 }

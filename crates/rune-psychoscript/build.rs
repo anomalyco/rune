@@ -26,8 +26,10 @@ module.exports = {
         };
     },
     render() {
-        return ui.row({ key: "no-compiler-row", w: 120, h: 32 }, [
-            ui.text("precompiled"),
+        return ui.col({ w: 200, h: 60 }, [
+            ui.row({ key: "no-compiler-row", w: 120, h: 32 }, [
+                ui.text("precompiled"),
+            ]),
         ]);
     },
 };
