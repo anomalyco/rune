@@ -106,6 +106,12 @@ impl Renderer {
             };
             for bd in &self.backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
             self.backdrop_blur = Some(blur);
+        } else if let Some(blur) = &mut self.backdrop_blur {
+            for bd in &self.backdrops {
+                if !blur.first.iter().any(|(f, _)| *f == bd.format) {
+                    blur.bind_backdrop(device, bd.format, &bd.view);
+                }
+            }
         }
         let allow_batching = true;
         let max_tex_dim = device.limits().max_texture_dimension_2d;
@@ -259,10 +265,37 @@ impl Renderer {
         instance: &Instance,
         target: Option<usize>,
     ) {
-        let Some(blur) = &self.backdrop_blur else { return };
-        let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return };
+        let Some(blur) = &self.backdrop_blur else {
+            if crate::gpu_log_enabled()
+                && self.effect_target(at).is_some()
+                && plan_region(instance, self.layers.viewport).is_some()
+            {
+                log_draw_fallback("backdrop_blur state missing", at, format, target.is_some());
+            }
+            return;
+        };
+        let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else {
+            if crate::gpu_log_enabled()
+                && self.effect_target(at).is_some()
+                && plan_region(instance, self.layers.viewport).is_some()
+            {
+                log_draw_record_missing(at, format, target.is_some(), blur.records.len());
+            }
+            return;
+        };
         let record = &blur.records[k];
-        let (Some((_, composite)), Some(pyramid)) = (blur.warmed.composites.iter().find(|(f, _)| *f == format), &blur.pyramid) else { return };
+        let Some((_, composite)) = blur.warmed.composites.iter().find(|(f, _)| *f == format) else {
+            if crate::gpu_log_enabled() {
+                log_draw_missing_composite(at, format, target.is_some(), &blur.warmed.composites);
+            }
+            return;
+        };
+        let Some(pyramid) = &blur.pyramid else {
+            if crate::gpu_log_enabled() {
+                log_draw_fallback("missing blur pyramid", at, format, target.is_some());
+            }
+            return;
+        };
         let (origin, size) = self.target_frame(target);
         let (r, c) = (instance.rect, instance.clip);
         let (rx0, ry0) = (r[0].max(c[0]), r[1].max(c[1]));
@@ -278,16 +311,56 @@ impl Renderer {
         }
         if x1 <= x0 || y1 <= y0 { return; }
         if let Some(epoch) = pass.cached_blur_epoch() {
-            if target.is_some() || !blur.record_matches_pyramid(record, format, epoch) { return; }
+            if target.is_some() || !blur.record_matches_pyramid(record, format, epoch) {
+                if crate::gpu_log_enabled() {
+                    log_draw_epoch_mismatch(at, format, target.is_some(), epoch, blur);
+                }
+                return;
+            }
         } else if pass.blur_batch() != Some(record.batch) {
             let batch_end = blur.batches[record.batch as usize].end as usize;
             let start = record.batch_pos as usize;
             let members = &blur.batch_members[start..batch_end];
             let regions = &blur.batch_regions[start..batch_end];
-            let split = pass.split(self, format, origin, size, target.is_some(), Some(regions), |encoder, backdrop| {
-                blur.encode_batch(encoder, backdrop.format, target.is_some(), members);
-            });
-            if split.is_none() { return; }
+            let mut encoded = false;
+            if pass
+                .split_raw(
+                    self,
+                    format,
+                    origin,
+                    size,
+                    target.is_some(),
+                    Some(regions),
+                    |encoder, backdrop| {
+                        encoded = blur.encode_batch(encoder, backdrop.format, target.is_some(), members);
+                    },
+                )
+                .is_none()
+            {
+                if crate::gpu_log_enabled() {
+                    let err = pass.diagnose_split_failure(
+                        self,
+                        format,
+                        origin,
+                        size,
+                        Some(regions),
+                    );
+                    log_draw_split_fallback(
+                        err,
+                        at,
+                        format,
+                        target.is_some(),
+                        pass.is_opaque(),
+                        record.batch,
+                        record.filter_slot,
+                        &self.backdrops,
+                    );
+                }
+                return;
+            }
+            if !encoded {
+                return;
+            }
             pass.set_blur_batch(Some(record.batch));
         }
         let bind = match target {
@@ -299,9 +372,27 @@ impl Renderer {
         pass.set_bind_group(0, bind, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
         if let Some(fslot) = record.filter_slot {
-            let Some(filter_gpu) = &blur.filter else { pass.set_scissor(scope, size); return };
-            let Some((_, fcomp)) = filter_gpu.composites.iter().find(|(f, _)| *f == format) else { pass.set_scissor(scope, size); return };
-            let Some(fresult) = &filter_gpu.result else { pass.set_scissor(scope, size); return };
+            let Some(filter_gpu) = &blur.filter else {
+                if crate::gpu_log_enabled() {
+                    log_draw_filter_fallback("missing filter gpu state", at, format, target.is_some(), fslot);
+                }
+                pass.set_scissor(scope, size);
+                return;
+            };
+            let Some((_, fcomp)) = filter_gpu.composites.iter().find(|(f, _)| *f == format) else {
+                if crate::gpu_log_enabled() {
+                    log_draw_filter_fallback("missing filter composite pipeline", at, format, target.is_some(), fslot);
+                }
+                pass.set_scissor(scope, size);
+                return;
+            };
+            let Some(fresult) = &filter_gpu.result else {
+                if crate::gpu_log_enabled() {
+                    log_draw_filter_fallback("missing filter result bind", at, format, target.is_some(), fslot);
+                }
+                pass.set_scissor(scope, size);
+                return;
+            };
             let foffset = [(fslot as u64 * SLOT) as u32];
             if target.is_none() && pass.is_opaque() && record.filter_preserves_alpha {
                 pass.set_pipeline(&fcomp.source_over);
@@ -333,4 +424,99 @@ impl Renderer {
         }
         pass.set_scissor(scope, size);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn log_draw_fallback(reason: &'static str, at: u32, format: wgpu::TextureFormat, in_layer: bool) {
+    crate::gpu_log_fallback_once(("backdrop_blur::draw", reason, format, in_layer), || {
+        format!(
+            "rune: backdrop_blur degraded to fill-only ({reason}: at={at}, format={format:?}, in_layer={in_layer})"
+        )
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn log_draw_record_missing(at: u32, format: wgpu::TextureFormat, in_layer: bool, prepared: usize) {
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::record_missing", format, in_layer), || {
+        format!(
+            "rune: backdrop_blur degraded to fill-only (record not prepared: at={at}, format={format:?}, in_layer={in_layer}, prepared_records={prepared})"
+        )
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn log_draw_missing_composite(
+    at: u32,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    composites: &[(wgpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)],
+) {
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::missing_composite", format, in_layer), || {
+        let available: Vec<wgpu::TextureFormat> = composites.iter().map(|(f, _)| *f).collect();
+        format!(
+            "rune: backdrop_blur degraded to fill-only (missing composite pipeline: at={at}, format={format:?}, in_layer={in_layer}, composites={available:?})"
+        )
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn log_draw_epoch_mismatch(
+    at: u32,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    expected_epoch: u64,
+    blur: &BackdropBlur,
+) {
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::epoch_mismatch", format, in_layer), || {
+        let encoded = blur.pyramid.as_ref().and_then(|p| {
+            let g = p.encoded.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|e| (e.epoch, e.format, e.in_layer, e.records.len()))
+        });
+        format!(
+            "rune: backdrop_blur degraded to fill-only (cached pyramid epoch mismatch: at={at}, format={format:?}, in_layer={in_layer}, expected_epoch={expected_epoch}, batches={}, encoded={encoded:?})",
+            blur.batches.len(),
+        )
+    });
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn log_draw_split_fallback(
+    err: pass::SplitFailure,
+    at: u32,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    opaque: bool,
+    batch: u32,
+    filter_slot: Option<usize>,
+    backdrops: &[pass::Backdrop],
+) {
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::split", err, format, in_layer, opaque), || {
+        let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
+        format!(
+            "rune: backdrop_blur degraded to fill-only (split failed: {}; at={at}, opaque={opaque}, batch={batch}, filter_slot={filter_slot:?})",
+            err.describe(format, in_layer, &pool),
+        )
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn log_draw_filter_fallback(
+    reason: &'static str,
+    at: u32,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    filter_slot: usize,
+) {
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::filter", reason, format, in_layer), || {
+        format!(
+            "rune: backdrop_blur degraded to fill-only ({reason}: at={at}, format={format:?}, in_layer={in_layer}, filter_slot={filter_slot})"
+        )
+    });
 }

@@ -216,7 +216,7 @@ pub(crate) use surface::frame_cap;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::native::Prime;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use surface::present_mode;
+pub(crate) use surface::{present_mode, surface_config_from_caps};
 #[cfg(target_os = "android")]
 pub(crate) use surface::surface_config;
 #[cfg(all(test, target_os = "macos"))]
