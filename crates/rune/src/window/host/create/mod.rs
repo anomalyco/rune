@@ -20,7 +20,7 @@ use crate::window::handle::native_window_number;
 use crate::window::state::{FirstFrame, apply_create_plan, create_visible};
 #[cfg(target_os = "macos")]
 use crate::window::surface::LaunchDrawables;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use crate::window::surface::native;
 #[cfg(target_os = "windows")]
 use crate::window::surface::win;
@@ -43,6 +43,10 @@ mod gpu;
 mod plan;
 mod recovery;
 mod surface;
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+#[path = "a11y_tests.rs"]
+mod a11y_tests;
 
 #[cfg(test)]
 mod reattach_tests;
@@ -165,13 +169,17 @@ impl Host {
         // First, before anything observes the view (macOS) or an assistive client asks. On Windows,
         // with no screen reader running, UI Automation's adapter (about 7,500 µs) waits for the
         // loop's first idle turn after the first frame: it subclasses the window, which works at
-        // any time (`a11y_after_frame`).
+        // any time (`a11y_after_frame`). Linux waits just as long for AT-SPI's adapter: making it
+        // spawns its D-Bus thread and connects to the session bus, and both belong after Frame 1.
         #[cfg(target_os = "windows")]
         let a11y_start = if crate::platform::win32::screen_reader() { native::A11yStart::Made } else { native::A11yStart::AfterFirstFrame };
-        #[cfg(target_os = "windows")]
+        #[cfg(target_os = "linux")]
+        let a11y_start = native::A11yStart::AfterFirstFrame;
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let mut a11y = if a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };
-        #[cfg(not(target_os = "windows"))]
-        #[allow(unused_mut)] // Linux hands it to `open_on_cpu` by value instead of `create_gpu`.
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[allow(unused_mut)] // macOS reassigns it after a rejected `open_on_cpu`; other Unix borrows it.
         let mut a11y = self.a11y_adapter(&window);
         #[cfg(target_os = "macos")]
         crate::native_menu::adopt_standard_view();
@@ -578,6 +586,8 @@ impl Host {
             })),
             float_on_open: float_on_open::State::new(self.float_on_open),
             own_frame,
+            #[cfg(target_os = "linux")]
+            a11y_start,
             ..Default::default()
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]

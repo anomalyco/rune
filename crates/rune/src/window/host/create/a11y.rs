@@ -1,32 +1,43 @@
-//! The window's accessibility adapter: when it is made, and the one a Windows window makes after
-//! its first frame.
+//! The window's accessibility adapter: when it is made, and the one a Windows or Linux window
+//! makes after its first frame.
 
 use super::*;
 
 impl Host {
-    /// UI Automation's (or the platform's) accessibility adapter for the window.
+    /// UI Automation's (or AT-SPI's) accessibility adapter for the window.
     pub(in crate::window) fn a11y_adapter(&self, window: &Window) -> Option<crate::a11y::Adapter> {
         let handle = self.native_handle.clone();
         crate::a11y::Adapter::new(window, Arc::new(move || handle.send(WakeEvent::A11y)))
     }
 
     /// Whether the window opened without its accessibility adapter and its first frame is up.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub(in crate::window) fn a11y_owed(&self) -> bool {
-        self.win.as_ref().is_some_and(|w| w.native.a11y_start == native::A11yStart::AfterFirstFrame && w.first_frame.ready())
+        self.win.as_ref().is_some_and(|w| w.native.a11y_start.owed(w.first_frame.ready()))
     }
 
-    /// Windows: the accessibility adapter a window opened without, in a turn after its first
-    /// frame (`post_frame`); assistive clients hear the window's content change so they ask again.
-    #[cfg(target_os = "windows")]
+    /// The accessibility adapter a window opened without, in the first turn after its first frame
+    /// (`post_frame` on Windows, `a11y_turn` on Linux). On Windows assistive clients hear the
+    /// window's content change so they ask again; on Linux the turn's own sync sends the tree, and
+    /// the focus and place its events carried while it had no adapter are restored first.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub(in crate::window) fn a11y_after_frame(&mut self) {
         if !self.a11y_owed() { return; }
         let Some(w) = self.win.as_ref() else { return };
         let adapter = self.a11y_adapter(&w.window);
         crate::marks::mark("window.a11y");
         let Some(w) = self.win.as_mut() else { return };
-        w.native.a11y_start = native::A11yStart::Made;
+        w.native.a11y_start = w.native.a11y_start.made();
         w.a11y = adapter;
+        #[cfg(target_os = "windows")]
         if let Some(a) = &w.a11y { a.notify_structure(); }
+        #[cfg(target_os = "linux")]
+        if let Some(a) = &mut w.a11y {
+            a.focus(w.window.has_focus());
+            if let (Ok(outer), Ok(inner)) = (w.window.outer_position(), w.window.inner_position()) {
+                let rect = |p: winit::dpi::PhysicalPosition<i32>, s: winit::dpi::PhysicalSize<u32>| [f64::from(p.x), f64::from(p.y), f64::from(s.width), f64::from(s.height)];
+                a.bounds(rect(outer, w.window.outer_size()), rect(inner, w.window.inner_size()));
+            }
+        }
     }
 }

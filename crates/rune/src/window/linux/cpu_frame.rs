@@ -27,7 +27,7 @@ use crate::window::cpu_first::frame_host::{
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
 use crate::window::state::Life;
-use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim};
+use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim, native};
 use crate::window::warm_frame::warm_instances;
 
 /// The CPU renderer's side of a window: where its frames go and the painter that knows what
@@ -184,6 +184,9 @@ impl Host {
             wayland_transient,
             float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
             own_frame,
+            // AT-SPI's adapter waits for the first frame, where the loop makes it
+            // (`Host::a11y_after_frame`), so its D-Bus thread and session bus stay off launch.
+            a11y_start: native::A11yStart::AfterFirstFrame,
             ..Default::default()
         };
         let init = CpuWinInit {
