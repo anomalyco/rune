@@ -3,9 +3,10 @@
 //! Requiring two consecutive matching eligible partial-damage frames before allocating `"last frame"`
 //! (`Cold -> Priming -> Primed -> Behind -> Current`) keeps sparse boot updates, single post-rest
 //! notifications, and whole-frame resize/scroll bursts from allocating or pinning a full-viewport
-//! GPU texture (`23.6 MiB` at 3K / `54.8 MiB` at 5K). On Apple Silicon TBDR viewports above `8 MiB`
-//! (`<= 32 MiB`), `TbdrDamageGate` further requires `8` consecutive small-area (`<= 20%` viewport)
-//! frames before allocating and drops `Behind` after `30` consecutive whole or large-area frames.
+//! GPU texture (`23.6 MiB` at 3K / `54.8 MiB` at 5K). On Apple Silicon TBDR and `wasm32` viewports
+//! above `8 MiB` (`<= 32 MiB`), `TbdrDamageGate` further requires `8` consecutive small-area
+//! (`<= 20%` viewport) frames before allocating and drops `Behind` after `30` consecutive whole or
+//! large-area frames.
 
 use super::hazards::RetainedHazards;
 
@@ -15,6 +16,14 @@ pub use self::blit::{Blit, Clear};
 /// Whether this build targets an Apple Silicon TBDR GPU (`aarch64` macOS/iOS, excluding
 /// `x86_64` Intel/AMD Macs).
 pub const IS_APPLE_SILICON_TBDR: bool = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
+
+/// Whether this build enables the conservative TBDR retained-damage gate (`> 32 MiB` bypass,
+/// `> 8 MiB` 8-frame `<= 20%` small-area streak gate, and 30-frame `Behind` release): active on
+/// Apple Silicon TBDR GPUs and `wasm32` targets, where `3×` DPR mobile canvases exceed `8 MiB`
+/// on TBDR / unified-memory GPUs.
+pub const USE_TBDR_RETAINED_GATE: bool =
+    cfg!(any(all(target_vendor = "apple", target_arch = "aarch64"), target_arch = "wasm32"));
+const _: () = assert!(!IS_APPLE_SILICON_TBDR || USE_TBDR_RETAINED_GATE);
 
 /// Maximum logical byte size (`width * height * bpp`) of the full-window `"last frame"`
 /// partial-damage texture allowed on Apple Silicon TBDR GPUs (`32 MiB`).
@@ -333,12 +342,12 @@ impl RetainedState {
     /// Transitions `self` on `event`, returning the next caller effect together with any retired
     /// `Retained` GPU handle so the caller can drop GPU resources outside the damage mutex.
     pub fn step(&mut self, event: RetainedEvent) -> (RetainedEffect, Option<Retained>) {
-        self.step_with_apple_tbdr(event, IS_APPLE_SILICON_TBDR)
+        self.step_with_apple_tbdr(event, USE_TBDR_RETAINED_GATE)
     }
 
     /// Like [`Self::step`], with an explicit `apple_tbdr` switch so unit tests can verify the
-    /// Apple Silicon TBDR `> 32 MiB` cap, `> 8 MiB` small-area gate, and 30-frame `Behind`
-    /// release on every platform.
+    /// TBDR `> 32 MiB` cap, `> 8 MiB` small-area gate, and 30-frame `Behind` release (active on
+    /// Apple Silicon TBDR and `wasm32`) on every platform.
     pub fn step_with_apple_tbdr(
         &mut self,
         event: RetainedEvent,
@@ -700,3 +709,7 @@ fn step_apple_tbdr_gated_arm(
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "retained_tests.rs"]
+mod retained_tests;
