@@ -305,3 +305,12 @@ fn lookahead_without_sample_durations_and_vfr_hold_retry_work_exactly() {
     assert_eq!(f.index, 1);
     assert_eq!(pts, 1.0);
 }
+
+#[test]
+fn drawn_cap_requested_max_side_clamps_and_handles_uncapped() {
+    assert_eq!(DrawnCap::requested_max_side((1920, 1080), Some((480, 270))), 480);
+    assert_eq!(DrawnCap::requested_max_side((1920, 1080), Some((3840, 2160))), 1920);
+    assert_eq!(DrawnCap::requested_max_side((1920, 1080), None), 1920);
+    assert_eq!(DrawnCap::requested_max_side((1920, 1080), Some((0, 0))), 1920);
+    assert_eq!(DrawnCap::requested_max_side((1080, 1920), Some((270, 480))), 480);
+}

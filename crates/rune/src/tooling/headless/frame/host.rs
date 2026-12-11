@@ -55,6 +55,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
     #[inline]
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
+        let _ = self.app.rt_mut().paint.take_video_decode_ms();
         let s = &mut *self.state;
         let step = s.step_delta_for(self.first_frame, self.real_t);
         // `RUNE_LOOP_CHECK=1`: every frame asks for a loop-only step first, and the step is
@@ -337,7 +338,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 cpu_ms,
             });
         }
-        let decode_ms = self.app.rt().paint.video_decode_ms();
+        let decode_ms = self.app.rt_mut().paint.take_video_decode_ms();
         let ui_ms = (ms - decode_ms).max(0.0);
         s.idle &= !info.animating;
         s.cpu_ms.push(ui_ms);
@@ -351,6 +352,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
         // Cropped traces begin with the captured range so their header has the locked crop.
         if let Some(tr) = s.trace.as_mut() && (!s.args.capture_crop_requested() || s.crop_locked) {
+            self.app.rt_mut().paint.add_video_decode_ms(decode_ms);
             tr.frame_timed_core(self.app.rt_mut(), self.real_t * 1000.0, ms, FrameTiming::default());
         }
         if let Some(g) = s.gate.as_mut() { self.app.gate_frame(g, info.animating); }

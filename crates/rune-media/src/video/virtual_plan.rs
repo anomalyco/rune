@@ -19,6 +19,16 @@ pub(crate) struct DrawnCap {
 }
 
 impl DrawnCap {
+    /// Computes the requested longest-edge pixel bound for `drawn_px` against `natural`, clamped
+    /// to `1..=natural.0.max(natural.1)` (`None` or zero-dimension bounds request full `natural`).
+    pub(crate) fn requested_max_side(natural: (u32, u32), drawn_px: Option<(u32, u32)>) -> u32 {
+        let natural_max = natural.0.max(natural.1).max(1);
+        match drawn_px {
+            Some((w, h)) if w > 0 && h > 0 => w.max(h).min(natural_max).max(1),
+            _ => natural_max,
+        }
+    }
+
     /// Resolves the target raw decode dimensions for a surface drawn at `drawn_px` (or `None` for
     /// uncapped natural size) against the clip's natural dimensions `natural`.
     ///
@@ -31,10 +41,7 @@ impl DrawnCap {
         drawn_px: Option<(u32, u32)>,
     ) -> ((u32, u32), bool) {
         let natural_max = natural.0.max(natural.1).max(1);
-        let requested = match drawn_px {
-            Some((w, h)) if w > 0 && h > 0 => w.max(h).min(natural_max).max(1),
-            _ => natural_max,
-        };
+        let requested = Self::requested_max_side(natural, drawn_px);
         let reconfigured = match self.max_side {
             None => {
                 self.max_side = Some(requested);

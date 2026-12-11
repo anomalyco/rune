@@ -173,12 +173,16 @@ impl RuntimeCore {
     /// frame or a sleeping host's gap belongs to old tracks, never to targets first observed
     /// on this frame.
     pub(crate) fn frame_split(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
-        self.paint.video_decode_ms = 0.0;
-        self.motion.clear_handovers();
-        let _ = self.take_share_answers();
         // Like a native shell: the logical clock follows host time (timers, poll), while
         // animations step by the frame's own dt, so idle time never lands on a fresh commit.
         let elapsed = catch_up + dt;
+        // Preserve decode duration across zero-delta settle passes within the same frame; only
+        // clear unconsumed decode time when advancing to a fresh non-zero time step.
+        if elapsed > 0.0 {
+            self.paint.video_decode_ms = 0.0;
+        }
+        self.motion.clear_handovers();
+        let _ = self.take_share_answers();
         // A coarse headless step still polls at its timer deadlines, independent of FPS, as an
         // idle window wakes for them. Like a window's timer floor (`window::timer_deadline`),
         // a poll comes at most once a frame interval and takes every deadline due by then, so

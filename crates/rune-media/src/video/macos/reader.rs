@@ -21,9 +21,16 @@ use objc2_av_foundation::{
     AVAssetImageGenerator, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput,
     AVAssetTrack, AVMediaTypeVideo, AVURLAsset,
 };
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, kCGColorSpaceSRGB,
+};
 use objc2_core_media::CMTimeRange;
 use objc2_core_video::{
+    CVAttachmentMode, CVImageBufferCreateColorSpaceFromAttachments, CVImageBufferGetColorSpace,
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
@@ -51,6 +58,16 @@ struct SharedBytes {
 }
 
 impl SharedBytes {
+    fn from_byte_frame(frame: ByteFrame) -> Self {
+        Self {
+            width: frame.width,
+            height: frame.height,
+            format: frame.format,
+            color: frame.color,
+            planes: frame.planes,
+        }
+    }
+
     fn into_byte_frame(self) -> ByteFrame {
         ByteFrame {
             width: self.width,
@@ -400,6 +417,12 @@ fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
         }
     }
     drop(lock);
+    if let Some(src_space) = buffer_color_space(buf)
+        && !is_srgb_space(&src_space)
+    {
+        return convert_bgra_with_color_space(w, h, row_bytes, &out, &src_space)
+            .map(SharedBytes::from_byte_frame);
+    }
     Ok(SharedBytes {
         width: w as u32,
         height: h as u32,
@@ -407,6 +430,58 @@ fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
         color: ColorInfo::default(),
         planes: [out, Vec::new()],
     })
+}
+
+fn buffer_color_space(buf: &CVPixelBuffer) -> Option<CFRetained<CGColorSpace>> {
+    if let Some(space) = CVImageBufferGetColorSpace(buf) {
+        return Some(space);
+    }
+    let attachments = buf.attachments(CVAttachmentMode::ShouldPropagate)?;
+    // SAFETY: `attachments` was obtained directly from `CVBufferCopyAttachments` on `buf`.
+    unsafe { CVImageBufferCreateColorSpaceFromAttachments(&attachments) }
+}
+
+fn is_srgb_space(space: &CGColorSpace) -> bool {
+    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics `CFString` constant.
+    let srgb_name = unsafe { kCGColorSpaceSRGB };
+    CGColorSpace::name(Some(space))
+        .is_some_and(|name| AsRef::<CFType>::as_ref(&*name) == AsRef::<CFType>::as_ref(srgb_name))
+}
+
+fn convert_bgra_with_color_space(
+    w: usize,
+    h: usize,
+    row_bytes: usize,
+    raw: &[u8],
+    src_space: &CGColorSpace,
+) -> Result<ByteFrame, String> {
+    let len = isize::try_from(raw.len()).map_err(|_| "BGRA buffer length overflow")?;
+    // SAFETY: `raw` is valid for `len` bytes; `CFData::new` copies them into an owned `CFData`.
+    let cf_data = unsafe { CFData::new(None, raw.as_ptr(), len) }
+        .ok_or("CFDataCreate failed for BGRA frame")?;
+    let provider = CGDataProvider::with_cf_data(Some(&cf_data))
+        .ok_or("CGDataProviderCreateWithCFData failed")?;
+    let bitmap_info = CGBitmapInfo(
+        CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+    );
+    // SAFETY: `provider` owns `cf_data` of size `row_bytes * h`; `decode` is null for default decoding.
+    let cg = unsafe {
+        CGImage::new(
+            w,
+            h,
+            8,
+            32,
+            row_bytes,
+            Some(src_space),
+            bitmap_info,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+    .ok_or("CGImageCreate failed for BGRA frame")?;
+    asset::bgra(&cg)
 }
 
 #[cfg(test)]

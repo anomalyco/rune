@@ -149,6 +149,10 @@ impl PixelBuffer {
     pub fn color(&self) -> Result<ColorInfo, String> {
         self.info().map(|(_, _, color)| color)
     }
+    #[cfg(test)]
+    pub(crate) fn cv_pixel_buffer(&self) -> &CVPixelBuffer {
+        &self.buffer
+    }
     /// Runs `f` once after this handle, every clone made after this call, CoreVideo's metal
     /// texture mapping, and every GPU command buffer referencing them have been released —
     /// including when the frame is dropped, fails validation, or is replaced before ever being

@@ -64,6 +64,55 @@ fn trace_separates_virtual_video_decode_ms_from_cpu_ms_without_leaking() {
     assert_eq!(frames[3]["quality"]["decode_ms"].as_f64(), Some(9.0));
 }
 
+#[test]
+fn zero_delta_settle_pass_preserves_and_accumulates_video_decode_ms() {
+    let view = |count: &u32, _: &mut Cx<u32>| {
+        crate::el()
+            .key("stage")
+            .size(480.0 + (*count as f32), 270.0)
+    };
+    let mut rt = Runtime::new(0u32, view, (480.0, 270.0), Env { scale: 1.0, system_dark: true });
+    let tmp = TempFile(std::env::temp_dir().join(format!(
+        "rune-trace-settle-decode-ms-{}.jsonl",
+        std::process::id()
+    )));
+    {
+        let mut trace = Trace::open(&tmp.0, rt.viewport, 60.0, 1.0);
+
+        // Frame 0: initial pass decodes 7.5 ms, then a zero-delta settle pass runs via
+        // `settle_layout_passes` (triggered by a pending state update) without erasing it,
+        // and an explicit zero-dt pass adds 2.5 ms -> total 10.0 ms preserved for tracing.
+        rt.frame(1.0 / 60.0);
+        rt.core_mut().paint.add_video_decode_ms(7.5);
+        rt.update(|n, _| *n += 1);
+        let (passes, _) = {
+            let (core, mut driver) = rt.split_mut();
+            core.settle_layout_passes(&mut driver, 4)
+        };
+        assert_eq!(passes, 1, "settle pass must execute at zero dt");
+        rt.frame(0.0);
+        rt.core_mut().paint.add_video_decode_ms(2.5);
+        trace.frame(&mut rt, 16.667, 14.0);
+
+        // Frame 1: after trace drains decode_ms, a quiet frame + zero-dt settle emit no decode_ms.
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.0);
+        trace.frame(&mut rt, 33.333, 3.0);
+    }
+
+    let text = std::fs::read_to_string(&tmp.0).unwrap();
+    let frames: Vec<Value> = text
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert!((frames[0]["quality"]["decode_ms"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    assert!((frames[0]["quality"]["cpu_ms"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+    assert!(frames[1]["quality"].get("decode_ms").is_none());
+    assert_eq!(frames[1]["quality"]["cpu_ms"].as_f64(), Some(3.0));
+}
+
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn headless_video_trace_records_decode_ms_and_scales_drawn_size() {

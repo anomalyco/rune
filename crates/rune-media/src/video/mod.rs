@@ -66,7 +66,6 @@ mod thumbnails;
 #[cfg(any(all(target_os = "macos", feature = "macos-media"), test))]
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod turn;
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), test))]
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod virtual_plan;
 #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
@@ -164,6 +163,14 @@ pub(crate) enum VirtualPicture {
 }
 
 impl VirtualPicture {
+    pub(crate) fn max_side(&self) -> u32 {
+        match self {
+            Self::Bytes { frame, .. } => frame.width.max(frame.height),
+            #[cfg(all(target_os = "macos", feature = "macos-media"))]
+            Self::PixelBuffer { buffer, .. } => buffer.size().map_or(0, |[w, h]| w.max(h)),
+        }
+    }
+
     pub(crate) fn push_to(self, surface: &NativeSurface, id: u64) -> Result<(), String> {
         match self {
             Self::Bytes { frame, orient } => surface.push_bytes_oriented(frame, id, orient),

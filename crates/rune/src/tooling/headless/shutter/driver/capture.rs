@@ -63,6 +63,7 @@ pub(super) fn run_shuttered_frame(
 
         let mut animating = {
             let _runtime = StageGuard::enter(FrameStage::Runtime);
+            let _ = win.app.rt_mut().paint.take_video_decode_ms();
             let asked = (is_first_sub
                 && win.app.rt().loop_check_on()
                 && ctx.k > 0

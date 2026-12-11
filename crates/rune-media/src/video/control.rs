@@ -219,7 +219,17 @@ impl Shared {
             c.advance_virtual(now);
             (meta, meta.frame_index(c.time), c.shown)
         };
-        if shown != Some(frame) {
+        let requested_cap = match meta.size {
+            Some(natural) => super::virtual_plan::DrawnCap::requested_max_side(natural, drawn_px),
+            None => drawn_px
+                .and_then(|(w, h)| (w > 0 && h > 0).then(|| w.max(h)))
+                .unwrap_or(u32::MAX),
+        };
+        let cache_hit = matches!(
+            shown,
+            Some((shown_frame, shown_cap)) if shown_frame == frame && requested_cap <= shown_cap
+        );
+        if !cache_hit {
             let start = rune_core::time::now();
             let req = VirtualFrameRequest {
                 at: meta.frame_time(frame),
@@ -228,11 +238,19 @@ impl Shared {
             };
             let decoded = (self.backend.decode)(&mut native, &self.source, &self.headers, req);
             let mut c = lock(&self.ctl);
-            c.shown = Some(frame);
             let id = c.next_frame_id();
-            match decoded.and_then(|(pic, pts)| pic.push_to(surface, id).map(|()| pts)) {
-                Ok(pts) => c.presented = Some(c.clamp_time(pts)),
-                Err(e) => c.fail(e),
+            match decoded.and_then(|(pic, pts)| {
+                let pic_max = pic.max_side();
+                pic.push_to(surface, id).map(|()| (pts, pic_max))
+            }) {
+                Ok((pts, pic_max)) => {
+                    c.shown = Some((frame, requested_cap.max(pic_max)));
+                    c.presented = Some(c.clamp_time(pts));
+                }
+                Err(e) => {
+                    c.shown = Some((frame, requested_cap));
+                    c.fail(e);
+                }
             }
             decode += start.elapsed();
         }
@@ -335,8 +353,8 @@ pub(crate) struct Control {
     pub(super) poster_seeking: Option<rune_core::machine::Attempt>,
     pub(super) generation: u64,
     pub(super) frame_id: u64,
-    /// Headless: the frame index on the surface.
-    pub(super) shown: Option<i64>,
+    /// Headless: `(frame_index, max_side_px)` of the picture currently on the surface.
+    pub(super) shown: Option<(i64, u32)>,
 }
 
 impl Default for Control {
