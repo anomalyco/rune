@@ -11,6 +11,7 @@ use serde_json::Value as JsonValue;
 use toml_edit::{DocumentMut, Item};
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::glob;
 
 /// Folders a wildcard member never descends into.
@@ -161,12 +162,12 @@ fn string_array(item: Option<&Item>, what: &str) -> Result<Vec<String>, CliError
     };
     let array = item
         .as_array()
-        .ok_or_else(|| CliError::new(format!("{what} must be an array of strings")))?;
+        .ok_or_else(|| error_fmt(format_args!("{what} must be an array of strings")))?;
     let mut values = Vec::with_capacity(array.len());
     for value in array {
         let text = value
             .as_str()
-            .ok_or_else(|| CliError::new(format!("{what} must contain only strings")))?;
+            .ok_or_else(|| error_fmt(format_args!("{what} must contain only strings")))?;
         values.push(text.to_string());
     }
     Ok(values)
