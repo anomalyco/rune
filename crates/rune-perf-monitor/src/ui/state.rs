@@ -4,6 +4,8 @@
 //! Zero idle overhead invariant: when hidden or dropped, [`PerfPanelState`] holds zero
 //! [`SamplingLease`] handles, disables its [`FrameGate`], and schedules zero redraw wakes.
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::time::Instant;
@@ -51,12 +53,58 @@ impl PanelPollOutcome {
     }
 }
 
+struct TypedActionCallback<S: 'static>(Box<dyn Fn(&mut S, PerfAction, &mut Tx)>);
+
+/// Type-erased indirection slot owned by [`PerfPanelState`] holding the latest `on_action`
+/// callback passed to [`super::PerfPanel::view`], so memoized column and dock buttons always
+/// invoke the current closure without invalidating cached subtrees.
+#[derive(Clone, Default)]
+pub(crate) struct ActionSink {
+    slot: Rc<RefCell<Option<Rc<dyn Any>>>>,
+}
+
+impl ActionSink {
+    #[inline]
+    pub(crate) fn set<S: 'static>(
+        &self,
+        on_action: impl Fn(&mut S, PerfAction, &mut Tx) + 'static,
+    ) {
+        let cb: Rc<dyn Any> = Rc::new(TypedActionCallback::<S>(Box::new(on_action)));
+        *self.slot.borrow_mut() = Some(cb);
+    }
+
+    #[inline]
+    pub(crate) fn clear(&self) {
+        if let Ok(mut slot) = self.slot.try_borrow_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dispatch<S: 'static>(&self, state: &mut S, action: PerfAction, tx: &mut Tx) {
+        let cb = self
+            .slot
+            .borrow()
+            .as_ref()
+            .and_then(|any| Rc::clone(any).downcast::<TypedActionCallback<S>>().ok());
+        if let Some(cb) = cb {
+            (cb.0)(state, action, tx);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn identity(&self) -> usize {
+        Rc::as_ptr(&self.slot).addr()
+    }
+}
+
 /// Per-window performance monitor UI state.
 ///
 /// Dropping `PerfPanelState` immediately disables its [`FrameGate`] and releases its
 /// [`SamplingLease`], guaranteeing zero lingering background timers or worker threads.
 pub struct PerfPanelState {
     observer: PerfObserverHandle,
+    action_sink: ActionSink,
     lifecycle: PanelLifecycle,
     fast_paths: Option<Rc<FastPathsReport>>,
     host_spans: Option<Rc<PublishedHostSpans>>,
@@ -69,6 +117,7 @@ pub struct PerfPanelState {
 impl Drop for PerfPanelState {
     fn drop(&mut self) {
         self.lease = None;
+        self.action_sink.clear();
         if let Ok(mut core) = self.observer.core.try_borrow_mut() {
             core.monitor.set_visible(false);
         }
@@ -89,6 +138,7 @@ impl PerfPanelState {
         let monitor = WindowMonitor::new(config)?;
         Ok(Self {
             observer: PerfObserverHandle::from_monitor(config, monitor),
+            action_sink: ActionSink::default(),
             lifecycle: PanelLifecycle::default(),
             fast_paths: None,
             host_spans: None,
@@ -127,6 +177,11 @@ impl PerfPanelState {
     #[inline]
     pub fn observer(&self) -> PerfObserverHandle {
         self.observer.clone()
+    }
+
+    #[inline]
+    pub(crate) fn action_sink(&self) -> ActionSink {
+        self.action_sink.clone()
     }
 
     /// Cloneable [`FrameGate`] for this window.
@@ -358,6 +413,7 @@ impl PerfPanelState {
         let fallback_history = needs_history
             .then(|| history.cloned().map(Box::new))
             .flatten();
+        self.action_sink.clear();
         self.step_non_publish(PanelEvent::Hide { fallback_history }, None);
     }
 
@@ -366,6 +422,7 @@ impl PerfPanelState {
     pub fn close(&mut self) {
         self.fast_paths = None;
         self.host_spans = None;
+        self.action_sink.clear();
         self.step_non_publish(PanelEvent::Close, None);
     }
 

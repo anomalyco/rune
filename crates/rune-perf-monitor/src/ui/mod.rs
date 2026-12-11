@@ -490,7 +490,9 @@ impl<'a> PerfPanel<'a> {
             (StageMode::Avg, Some(ps)) => (&ps.avg_spans, ps.avg_top_system),
             (_, None) => (self.attribution.spans, None),
         };
-        let view_ctx = PanelViewCtx {
+        let action_sink = self.state.action_sink();
+        action_sink.set(on_action);
+        let view_ctx: PanelViewCtx<'_, S> = PanelViewCtx {
             title: self.title,
             theme,
             pub_rev: self.state.pub_rev(),
@@ -511,7 +513,8 @@ impl<'a> PerfPanel<'a> {
             avail_height: avail_h,
             forced_compact,
             close_shortcut_hint: self.close_shortcut_hint.as_deref(),
-            on_action: Rc::new(on_action),
+            on_action: action_sink,
+            _state: std::marker::PhantomData,
         };
         match effective_layout {
             PerfLayout::BottomTape => layout_tape::render_bottom_tape(&view_ctx),
@@ -524,6 +527,7 @@ impl<'a> PerfPanel<'a> {
 
 pub(crate) use widgets::{
     PanelViewCtx, bottom_dock_width, chart_el, chart_tray, export_icon_button, f32_canon_bits,
-    frame_footer_controls, freeze_icon_button, ghost_button, h_rule, hash_gauges, hash_spans,
-    pinned_bottom_dock, pinned_right_dock, right_full_dock_width, sep_dot, v_rule, v_rule_h,
+    f64_canon_bits, frame_footer_controls, freeze_icon_button, ghost_button, h_rule, hash_gauges,
+    hash_spans, pinned_bottom_dock, pinned_right_dock, right_full_dock_width, sep_dot, v_rule,
+    v_rule_h,
 };
