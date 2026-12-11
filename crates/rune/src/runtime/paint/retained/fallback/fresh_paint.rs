@@ -31,17 +31,19 @@ impl RuntimeCore {
                 break;
             }
             let node = &self.tree.nodes[j];
+            let root_non_rect_clip = j == root_idx
+                && (node.vis.clip_radius.is_some()
+                    || node.vis.clip_corners.is_some()
+                    || node.vis.clip.is_some_and(|f| f != [0.0; 4])
+                    || self
+                        .scene
+                        .presented(node.id)
+                        .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4]));
             if node.vis.has_surface()
                 || node.vis.slant != 0.0
-                || node.vis.clip_radius.is_some()
-                || node.vis.clip_corners.is_some()
+                || root_non_rect_clip
                 || !node.vis.cutouts.is_empty()
                 || node.scroll_edges.fade != 0.0
-                || node.vis.clip.is_some_and(|f| f != [0.0; 4])
-                || self
-                    .scene
-                    .presented(node.id)
-                    .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4])
                 || (j > root_idx && node.vis_flags.raise())
                 || (j == root_idx && node.vis_flags.cache())
                 || (node.ime_cursor() && app_ime)
@@ -65,7 +67,9 @@ impl RuntimeCore {
                     || c.material.is_some()
                     || c.sticky.is_some()
                     || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
-                    || c.input.as_deref().is_some_and(|inp| inp.edit.preedit().is_some()))
+                    || c.input
+                        .as_deref()
+                        .is_some_and(|inp| inp.edit.preedit().is_some()))
             {
                 return true;
             }
@@ -130,7 +134,10 @@ impl RuntimeCore {
             }
             if let Some(vc) = self.tree.nodes[j].vis.cold.get()
                 && (vc.grid.is_some()
-                    || vc.shape.as_deref().is_some_and(crate::el::shape_has_unquantized_op)
+                    || vc
+                        .shape
+                        .as_deref()
+                        .is_some_and(crate::el::shape_has_unquantized_op)
                     || vc
                         .shape_builder
                         .as_deref()
@@ -200,8 +207,7 @@ impl RuntimeCore {
         let needs_bake = forced_reason.is_some()
             || has_active_rigid
             || (is_frac
-                && (self.paint.pixel_snap.easing()
-                    || self.subtree_has_integer_baked_leaves(i)))
+                && (self.paint.pixel_snap.easing() || self.subtree_has_integer_baked_leaves(i)))
             || (has_shift && self.subtree_has_unquantized_shape_ops(i));
         if !needs_bake {
             return None;
@@ -234,10 +240,10 @@ impl RuntimeCore {
                     pose.has_active_motion && pose.translation.x != 0.0,
                     pose.has_active_motion && pose.translation.y != 0.0,
                 ];
-                let (corr, gliding) = self
-                    .paint
-                    .pixel_snap
-                    .rigid_glide(node_id, raw, moving, [false, false], true);
+                let (corr, gliding) =
+                    self.paint
+                        .pixel_snap
+                        .rigid_glide(node_id, raw, moving, [false, false], true);
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
                 for a in 0..2 {
                     if gliding[a] {
@@ -298,7 +304,11 @@ impl RuntimeCore {
         }
         next_rigid[0] -= scroll_delta.x;
         if next_cold.scroll_rigid_err != 0.0 {
-            add_f32_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, -scroll_delta.y);
+            add_f32_err(
+                &mut next_rigid[1],
+                &mut next_cold.scroll_rigid_err,
+                -scroll_delta.y,
+            );
         } else {
             next_rigid[1] -= scroll_delta.y;
         }
@@ -310,10 +320,10 @@ impl RuntimeCore {
             scroll_moving && scroll_delta.x != 0.0,
             scroll_moving && scroll_delta.y != 0.0,
         ];
-        let (corr, gliding) = self
-            .paint
-            .pixel_snap
-            .rigid_glide(key, raw, moving, [false, false], true);
+        let (corr, gliding) =
+            self.paint
+                .pixel_snap
+                .rigid_glide(key, raw, moving, [false, false], true);
         for a in 0..2 {
             if gliding[a] {
                 next_cold.rigid_corr[a] = corr[a];
@@ -369,6 +379,14 @@ pub(in crate::runtime::paint) fn repack_fade_for_clip(
     const OPEN_EDGE_PX: f32 = 1e6;
     if inst.fade == [0; 4] {
         return true;
+    }
+    if inst.fade[3] != 0 {
+        for e in 0..4 {
+            if next_clip[e].to_bits() != prev_clip[e].to_bits() && prev_clip[e].abs() < OPEN_EDGE_PX
+            {
+                return false;
+            }
+        }
     }
     let mut next_fade_2 = inst.fade[2];
     if inst.fade[0] != 0 || inst.fade[1] != 0 {
@@ -427,21 +445,41 @@ pub(super) fn slice_fade_needs_fresh_paint(
         eff_clip_px[3] - margin_px,
     ];
     for inst in slice {
-        if matches!(inst.kind(), Some(Kind::LayerEnd))
-            || (inst.fade[0] == 0 && inst.fade[1] == 0)
-        {
+        if matches!(inst.kind(), Some(Kind::LayerEnd)) || inst.fade == [0; 4] {
             continue;
         }
         let prev_clip = [
-            if inst.clip[0].abs() >= OPEN_EDGE_PX { inst.clip[0] } else { inst.clip[0] + dx_px },
-            if inst.clip[1].abs() >= OPEN_EDGE_PX { inst.clip[1] } else { inst.clip[1] + dy_px },
-            if inst.clip[2].abs() >= OPEN_EDGE_PX { inst.clip[2] } else { inst.clip[2] + dx_px },
-            if inst.clip[3].abs() >= OPEN_EDGE_PX { inst.clip[3] } else { inst.clip[3] + dy_px },
+            if inst.clip[0].abs() >= OPEN_EDGE_PX {
+                inst.clip[0]
+            } else {
+                inst.clip[0] + dx_px
+            },
+            if inst.clip[1].abs() >= OPEN_EDGE_PX {
+                inst.clip[1]
+            } else {
+                inst.clip[1] + dy_px
+            },
+            if inst.clip[2].abs() >= OPEN_EDGE_PX {
+                inst.clip[2]
+            } else {
+                inst.clip[2] + dx_px
+            },
+            if inst.clip[3].abs() >= OPEN_EDGE_PX {
+                inst.clip[3]
+            } else {
+                inst.clip[3] + dy_px
+            },
         ];
         let next_clip = crate::present::intersect_instance_clip(prev_clip, probe_clip);
         if next_clip != prev_clip {
             let mut probe = *inst;
-            if !repack_fade_for_clip(&mut probe, prev_clip, next_clip, outer_fade, outer_fade_origin) {
+            if !repack_fade_for_clip(
+                &mut probe,
+                prev_clip,
+                next_clip,
+                outer_fade,
+                outer_fade_origin,
+            ) {
                 return true;
             }
         }

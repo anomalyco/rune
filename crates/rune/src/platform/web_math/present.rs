@@ -32,7 +32,9 @@ impl WebFrameTouch {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline]
     pub(crate) fn mark_full_if(&mut self, dirty: bool) -> bool {
-        if dirty { *self = Self::Full; }
+        if dirty {
+            *self = Self::Full;
+        }
         dirty
     }
 
@@ -101,7 +103,10 @@ pub(crate) struct WebPoseGate {
 /// pending, and `RuntimeCore::can_pose_only_frame()` succeeded.
 #[inline]
 pub(crate) fn decide_web_frame_path(gate: WebPoseGate) -> WebFrameDecision {
-    let touch_ok = matches!(gate.touch, WebFrameTouch::Untouched | WebFrameTouch::ScrollOnly);
+    let touch_ok = matches!(
+        gate.touch,
+        WebFrameTouch::Untouched | WebFrameTouch::ScrollOnly
+    );
     if gate.draw == WebDrawKind::Gpu
         && gate.has_active_retained
         && touch_ok
@@ -132,6 +137,7 @@ pub(crate) struct WebPoseArmGate {
     pub(crate) has_layer_masks: bool,
     pub(crate) has_materials: bool,
     pub(crate) has_pending_captures: bool,
+    pub(crate) has_pending_input_or_stale: bool,
 }
 
 /// Whether `Running::maybe_stage_arm_retained_pose` may ask `PresentBridge` for an arming plan.
@@ -149,6 +155,7 @@ pub(crate) fn can_attempt_web_pose_arm(gate: WebPoseArmGate) -> bool {
         && !gate.has_layer_masks
         && !gate.has_materials
         && !gate.has_pending_captures
+        && !gate.has_pending_input_or_stale
 }
 
 /// Whether a presented web GPU frame can be cached in `Running::last_presented`.

@@ -40,4 +40,16 @@ pub trait ScrollChromeDriver: 'static {
         overlay: bool,
         now: f64,
     );
+
+    /// Optional runtime clock deadline (`hold_until`, in seconds) at which an unrevealed
+    /// post-`PoseOnly` overlay hold expires and needs one normal frame to start its fade-out.
+    fn post_pose_hold_wake_at(&self, _now: f64) -> Option<f64> {
+        None
+    }
+
+    /// Starts the deferred fade-out when an unrevealed post-`PoseOnly` overlay hold has expired at
+    /// `now`, returning `true` when it published a `Live` opacity transition to latch this frame.
+    fn poll_expired_pose_hold(&self, _now: f64) -> bool {
+        false
+    }
 }

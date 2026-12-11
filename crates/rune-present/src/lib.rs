@@ -192,4 +192,5 @@ pub use types::TargetId;
 pub use types::composite_isolated_premul;
 pub use virtual_window::POSE_MAX_REARM_COMMITS;
 pub use virtual_window::POSE_VIRTUAL_REBASE_LIMIT_PT;
+pub use virtual_window::ScrollThresholdBounds;
 pub use virtual_window::VirtualWindowCertificate;

@@ -1,0 +1,420 @@
+//! Quiet `El::drawn_rect_into` synchronization, `O(1)` IEEE-754 `f64` scroll-threshold interval
+//! computation, and observer report-state verification for [`crate::El::retained_layer`].
+
+use rune_motion::Vec2;
+
+use crate::present::{
+    OpenRetainedCapture, PosePlan, PoseRejectReason, PresentBridge, PropertyUpdate,
+};
+use crate::runtime::RuntimeCore;
+
+#[inline]
+fn f64_to_ordered_u64(x: f64) -> u64 {
+    let bits = x.to_bits();
+    if (bits >> 63) == 0 {
+        bits | (1u64 << 63)
+    } else {
+        !bits
+    }
+}
+
+#[inline]
+fn ordered_u64_to_f64(u: u64) -> f64 {
+    let bits = if (u >> 63) != 0 {
+        u & !(1u64 << 63)
+    } else {
+        !u
+    };
+    f64::from_bits(bits)
+}
+
+/// Computes the exact IEEE-754 `f64` threshold boundary `cut` in `O(1)` (`<= 64` fixed binary
+/// search steps over ordered finite `f64` bit patterns — never walking ULPs linearly) such that
+/// for every finite `y: f64`, `(scroll_max_y - y > thresh) == (y < cut)`.
+#[inline]
+pub(super) fn far_from_bottom_offset_cut(scroll_max_y: f64, thresh: f64) -> f64 {
+    let is_far = |y: f64| scroll_max_y - y > thresh;
+    if !is_far(-f64::MAX) {
+        return f64::NEG_INFINITY;
+    }
+    if is_far(f64::MAX) {
+        return f64::INFINITY;
+    }
+    let mut lo = f64_to_ordered_u64(-f64::MAX);
+    let mut hi = f64_to_ordered_u64(f64::MAX);
+    while hi - lo > 1 {
+        let mid = lo + ((hi - lo) >> 1);
+        if is_far(ordered_u64_to_f64(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    ordered_u64_to_f64(hi)
+}
+
+impl RuntimeCore {
+    /// Updates every captured descendant read-only `El::drawn_rect_into` target inside active
+    /// retained layers to match `frame` (and optional `plan` projection) at effective device scale
+    /// via `Live::store_quiet` (zero `live_pending` wakes).
+    pub(super) fn sync_captured_drawn_rects_for_frame(
+        &self,
+        frame: &crate::present::PresentedFrame,
+        plan: Option<&PosePlan>,
+    ) {
+        let s = if self.env.scale.is_finite() && self.env.scale > 0.0 {
+            self.env.scale
+        } else {
+            frame.dpi_scale.max(1e-3)
+        };
+        for group in self.paint.keep.retained.drawn_rect_groups() {
+            let Some(sample) = frame.layer(group.layer_id) else {
+                continue;
+            };
+            let (dx, dy) = if let Some(p) = plan.filter(|p| p.layer_id == group.layer_id) {
+                (-p.projection[0] / s, -p.projection[1] / s)
+            } else {
+                let dx_pt = sample.snapped_translation.x
+                    - (sample.snapped_scroll_offset.x - group.base_scroll_offset.x);
+                let dy_pt = sample.snapped_translation.y
+                    - (sample.snapped_scroll_offset.y - group.base_scroll_offset.y);
+                if !sample.has_active_motion {
+                    ((dx_pt * s).round() / s, (dy_pt * s).round() / s)
+                } else {
+                    (dx_pt, dy_pt)
+                }
+            };
+            for (base, live) in self.paint.keep.retained.drawn_rect_slice(group) {
+                if !live.source.has_active_subscribers() {
+                    live.store_quiet([base[0] + dx, base[1] + dy, base[2], base[3]]);
+                }
+            }
+        }
+    }
+
+    /// Synchronizes captured read-only `El::drawn_rect_into` targets against the latest
+    /// `PresentedFrame` after `Full` `build()` passes, `write_drawn_rects()`, and
+    /// `reconcile_retired_pose_frame()`.
+    #[inline]
+    pub(in crate::runtime) fn sync_captured_drawn_rects_latest(&self) {
+        if self.paint.keep.retained.drawn_rect_groups().is_empty() {
+            return;
+        }
+        if let Some(frame) = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(PresentBridge::latest_frame)
+        {
+            self.sync_captured_drawn_rects_for_frame(&frame, None);
+        }
+    }
+
+    /// Returns `true` when every captured descendant `El::drawn_rect_into` target on the active
+    /// retained layer still has zero visual `El::live_*` subscribers across all windows.
+    #[inline]
+    pub(super) fn captured_drawn_rects_unsubscribed(&self) -> bool {
+        self.paint.keep.retained.all_drawn_rects_unsubscribed()
+    }
+
+    pub(super) fn capture_retained_drawn_rects(
+        &mut self,
+        cap: &OpenRetainedCapture,
+        base_scroll_offset: Vec2,
+    ) {
+        let lists = self.node_lists();
+        if lists.drawn_rect.is_empty() {
+            return;
+        }
+        let skip_root = cap.fixed_viewport_box || self.tree.nodes[cap.node_index].scroll.is_some();
+        let mut entries: Vec<([f32; 4], crate::Live<[f32; 4]>)> = Vec::new();
+        for &j in &lists.drawn_rect {
+            let in_posed = if j == cap.node_index {
+                !skip_root
+            } else {
+                j > cap.node_index && self.is_descendant_of(j, cap.node_index)
+            };
+            if !in_posed || self.tree.nodes[j].hidden() || self.subtree_exiting(j) {
+                continue;
+            }
+            let Some(&base_rect) = self.paint.drawn.get(j) else {
+                continue;
+            };
+            if base_rect == [0.0; 4] {
+                continue;
+            }
+            let Some(live) = self.tree.nodes[j]
+                .handlers
+                .get()
+                .and_then(|h| h.drawn_rect.as_ref())
+            else {
+                continue;
+            };
+            if !live.source.has_active_subscribers() {
+                entries.push((base_rect, live.clone()));
+            }
+        }
+        if !entries.is_empty() {
+            self.paint.keep.retained.push_drawn_rect_group(
+                cap.spec.id,
+                base_scroll_offset,
+                entries,
+            );
+        }
+    }
+
+    /// Computes the admissible vertical scroll-offset interval `(min, min_inc, max, max_inc)`
+    /// around `ref_y` for scroll viewport `viewport_idx` in `O(1)`, intersecting detached
+    /// `stick_bottom` (`y < st.max - 1.0`) and declarative root threshold observers
+    /// (`on_at_bottom`, `on_far_from_bottom`, `on_near_top`).
+    pub(super) fn compute_viewport_threshold_bounds_at(
+        &self,
+        viewport_idx: usize,
+        scroll_max_y: f64,
+        ref_y: f64,
+        require_unpinned: Option<&crate::runtime::ScrollState>,
+    ) -> Result<(f64, bool, f64, bool), ()> {
+        let Some(node) = self.tree.nodes.get(viewport_idx) else {
+            return Err(());
+        };
+        let Some(sc) = node.scroll else {
+            return Ok((f64::NEG_INFINITY, true, f64::INFINITY, true));
+        };
+        if !ref_y.is_finite() || !scroll_max_y.is_finite() {
+            return Err(());
+        }
+        if let Some(st) = require_unpinned
+            && (st.laid().is_some() || st.slack.height() != 0.0 || st.slack.moving())
+        {
+            return Err(());
+        }
+        let mut lo = f64::NEG_INFINITY;
+        let mut lo_inc = true;
+        let mut hi = f64::INFINITY;
+        let mut hi_inc = true;
+        let mut intersect_lo = |bound: f64, inc: bool| {
+            if bound > lo {
+                lo = bound;
+                lo_inc = inc;
+            } else if bound == lo {
+                lo_inc &= inc;
+            }
+        };
+        let mut intersect_hi = |bound: f64, inc: bool| {
+            if bound < hi {
+                hi = bound;
+                hi_inc = inc;
+            } else if bound == hi {
+                hi_inc &= inc;
+            }
+        };
+
+        let at_cut = scroll_max_y - crate::runtime::scroll::bottom::AT_BOTTOM;
+        if sc.stick_bottom {
+            if require_unpinned.is_some_and(crate::runtime::ScrollState::pinned) || ref_y >= at_cut
+            {
+                return Err(());
+            }
+            intersect_hi(at_cut, false);
+        }
+
+        if let Some(h) = node.handlers.get() {
+            if h.on_at_bottom.is_some() {
+                if ref_y >= at_cut {
+                    intersect_lo(at_cut, true);
+                } else {
+                    intersect_hi(at_cut, false);
+                }
+            }
+            if let Some((min, basis, _)) = &h.on_far_from_bottom {
+                let thresh = f64::from(self.far_from_bottom_threshold(viewport_idx, *min, basis));
+                if !thresh.is_finite() {
+                    return Err(());
+                }
+                let cut = far_from_bottom_offset_cut(scroll_max_y, thresh);
+                if scroll_max_y - ref_y > thresh {
+                    intersect_hi(cut, false);
+                } else {
+                    intersect_lo(cut, true);
+                }
+            }
+            if let Some((threshold, _)) = &h.on_near_top {
+                let thresh = f64::from(threshold.max(0.0));
+                if !thresh.is_finite() {
+                    return Err(());
+                }
+                if ref_y < thresh {
+                    intersect_hi(thresh, false);
+                } else {
+                    intersect_lo(thresh, true);
+                }
+            }
+        }
+
+        if lo > hi || (lo == hi && !(lo_inc && hi_inc)) {
+            return Err(());
+        }
+        Ok((lo, lo_inc, hi, hi_inc))
+    }
+
+    #[inline]
+    pub(super) fn compute_viewport_threshold_bounds(
+        &self,
+        viewport_idx: usize,
+        st: &crate::runtime::ScrollState,
+    ) -> Result<(f64, bool, f64, bool), ()> {
+        self.compute_viewport_threshold_bounds_at(viewport_idx, st.max, st.offset, Some(st))
+    }
+
+    /// Verifies that every attached root scroll-threshold observer (`on_at_bottom`,
+    /// `on_far_from_bottom`, `on_near_top`) on `viewport_idx` has already delivered its `Some(_)`
+    /// state matching `ref_y` (failing closed on `None` or pending un-reported flips).
+    pub(super) fn verify_viewport_observers_reported_at(
+        &self,
+        viewport_idx: usize,
+        st: &crate::runtime::ScrollState,
+        ref_y: f64,
+    ) -> bool {
+        let Some(node) = self.tree.nodes.get(viewport_idx) else {
+            return false;
+        };
+        if node.scroll.is_none() {
+            return true;
+        }
+        if st.laid().is_some() || !ref_y.is_finite() || !st.max.is_finite() {
+            return false;
+        }
+        let Some(h) = node.handlers.get() else {
+            return true;
+        };
+        if h.on_at_bottom.is_some() {
+            let expected = ref_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM;
+            if st.at_bottom != Some(expected) {
+                return false;
+            }
+        }
+        if let Some((min, basis, _)) = &h.on_far_from_bottom {
+            let thresh = f64::from(self.far_from_bottom_threshold(viewport_idx, *min, basis));
+            if !thresh.is_finite() {
+                return false;
+            }
+            let expected = st.max - ref_y > thresh;
+            if st.far_from_bottom != Some(expected) {
+                return false;
+            }
+        }
+        if let Some((threshold, _)) = &h.on_near_top {
+            let thresh = f64::from(threshold.max(0.0));
+            if !thresh.is_finite() {
+                return false;
+            }
+            let expected = ref_y < thresh;
+            if st.near_top != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when the single captured retained layer's root scroll viewport has settled
+    /// `Some(reported)` observer states matching its current logical `st.offset` and captured
+    /// `ScrollThresholdBounds`.
+    pub(crate) fn retained_scroll_observers_settled(&self) -> bool {
+        let Some(bridge) = self.paint.present.as_deref() else {
+            return true;
+        };
+        let Some(content) = bridge.contents.first() else {
+            return true;
+        };
+        let Some(&vi) = self.tree.node_index.get(&content.root_node) else {
+            return false;
+        };
+        if self.tree.nodes[vi].scroll.is_none() {
+            return true;
+        }
+        let Some(st) = self.scroll.scrolls.get(&content.root_node) else {
+            return false;
+        };
+        content.painted_coverage.threshold_bounds.admits(st.offset)
+            && self.verify_viewport_observers_reported_at(vi, st, st.offset)
+    }
+
+    /// Returns `true` when a lazy/same-gesture pose arming request is waiting on the current
+    /// `base_stream_rev` with all input and observer actions drained, preventing unchanged-frame
+    /// host short-circuits from skipping `maybe_stage_arm_retained_pose`.
+    #[inline]
+    pub(crate) fn wants_pending_pose_arm(&self) -> bool {
+        !self.has_pending_input()
+            && !self.stale()
+            && self.paint.present.as_deref().is_some_and(|b| {
+                b.wants_lazy_pose_arm() && !b.already_attempted_arm_for_current_rev()
+            })
+    }
+
+    /// Disarms `bridge.pose_state` when host GPU preflight fails (`!gpu_ok`, alpha pass, or
+    /// compositor draw), preserving or re-requesting same-gesture re-arm when a scroll gesture is
+    /// currently active.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn invalidate_armed_pose_from_host(&mut self, reason: PoseRejectReason) {
+        let active_gesture = self.wheel_ease_pose_active() || self.touch_coast_animating();
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            let keep_rearm =
+                bridge.wants_lazy_pose_arm() || bridge.has_pending_pose_wheel() || active_gesture;
+            if !matches!(bridge.pose_state(), crate::present::PoseFastPathState::Full) {
+                let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
+            } else {
+                bridge.record_pose_rejection(reason);
+            }
+            if keep_rearm {
+                bridge.request_same_gesture_rearm();
+            }
+        }
+    }
+
+    /// Synchronizes presenter scroll tracks for retained layers rooted on real scroll viewports
+    /// whenever a full commit re-captured at a newer `ScrollState` offset, preserving exact logical
+    /// `st.offset as f32` whenever its snapped visual pose matches `content.base_scroll_offset`.
+    pub(super) fn sync_viewport_scroll_offsets_after_commit(
+        &self,
+        bridge: &mut PresentBridge,
+        frame: &mut std::sync::Arc<crate::present::PresentedFrame>,
+        now_s: f64,
+    ) {
+        let s = self.env.scale.max(1e-3);
+        let snap = |v: f32| (v * s).round() / s;
+        let mut updates: Vec<(crate::present::RetainedLayerId, Vec2)> = Vec::new();
+        for content in &bridge.contents {
+            let Some(st) = self.scroll.scrolls.get(&content.root_node) else {
+                continue;
+            };
+            if let Some(sample) = frame.layer(content.layer_id) {
+                let log_x = st.x.offset as f32;
+                let log_y = st.offset as f32;
+                let target_x = if (snap(log_x) - content.base_scroll_offset.x).abs() <= 1e-4 {
+                    log_x
+                } else {
+                    content.base_scroll_offset.x
+                };
+                let target_y = if (snap(log_y) - content.base_scroll_offset.y).abs() <= 1e-4 {
+                    log_y
+                } else {
+                    content.base_scroll_offset.y
+                };
+                let delta = Vec2::new(
+                    target_x - sample.scroll_offset.x,
+                    target_y - sample.scroll_offset.y,
+                );
+                if delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4 {
+                    updates.push((content.layer_id, delta));
+                }
+            }
+        }
+        for (id, delta) in updates {
+            if let Some(updated) =
+                bridge.send_property(PropertyUpdate::ScrollDelta { id, delta }, now_s)
+            {
+                *frame = updated;
+            }
+        }
+    }
+}

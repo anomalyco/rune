@@ -22,6 +22,84 @@ const SCROLL_STOP_EPS_PT: f64 = 1e-3;
 /// Tolerance in logical points when checking painted coverage boundaries.
 const COVERAGE_EPS_PT: f32 = 1e-3;
 
+/// Exact logical `f64` vertical scroll-offset interval certified at capture/arm time for a
+/// retained scroll viewport's detached `stick_bottom` and declarative threshold observers
+/// (`on_near_top`, `on_far_from_bottom`, `on_at_bottom`) across both virtual and non-virtual
+/// viewports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollThresholdBounds {
+    /// Maximum vertical scroll offset (`ScrollState::max`, pt), or `f64::INFINITY` when
+    /// unconstrained (non-scrolling layer).
+    pub scroll_max_y_pt: f64,
+    /// Lower bound on clamped `scroll_y` (pt), or `f64::NEG_INFINITY` when unconstrained.
+    pub min_pt: f64,
+    /// Upper bound on clamped `scroll_y` (pt), or `f64::INFINITY` when unconstrained.
+    pub max_pt: f64,
+    /// Whether `scroll_y == min_pt` is admitted (`>=` vs `>`).
+    pub min_inclusive: bool,
+    /// Whether `scroll_y == max_pt` is admitted (`<=` vs `<`).
+    pub max_inclusive: bool,
+}
+
+impl Default for ScrollThresholdBounds {
+    #[inline]
+    fn default() -> Self {
+        Self::UNCONSTRAINED
+    }
+}
+
+impl ScrollThresholdBounds {
+    /// Unconstrained interval admitting any finite vertical scroll offset.
+    pub const UNCONSTRAINED: Self = Self {
+        scroll_max_y_pt: f64::INFINITY,
+        min_pt: f64::NEG_INFINITY,
+        max_pt: f64::INFINITY,
+        min_inclusive: true,
+        max_inclusive: true,
+    };
+
+    /// Returns `true` when this descriptor carries an active viewport scroll bound.
+    #[inline]
+    pub fn is_constrained(&self) -> bool {
+        self.scroll_max_y_pt.is_finite()
+            || self.min_pt > f64::NEG_INFINITY
+            || self.max_pt < f64::INFINITY
+    }
+
+    /// `O(1)` check that `scroll_y` (clamped to `[0.0, scroll_max_y_pt]` when finite) stays on the
+    /// armed non-crossing side of every detached `stick_bottom` and threshold observer.
+    #[inline]
+    pub fn admits(&self, scroll_y: f64) -> bool {
+        if !scroll_y.is_finite()
+            || self.scroll_max_y_pt.is_nan()
+            || self.scroll_max_y_pt < 0.0
+            || self.min_pt.is_nan()
+            || self.max_pt.is_nan()
+        {
+            return false;
+        }
+        if !self.is_constrained() {
+            return true;
+        }
+        let sy = if self.scroll_max_y_pt.is_finite() {
+            scroll_y.clamp(0.0, self.scroll_max_y_pt)
+        } else {
+            scroll_y
+        };
+        let lo_ok = if self.min_inclusive {
+            sy >= self.min_pt
+        } else {
+            sy > self.min_pt
+        };
+        let hi_ok = if self.max_inclusive {
+            sy <= self.max_pt
+        } else {
+            sy < self.max_pt
+        };
+        lo_ok && hi_ok
+    }
+}
+
 /// Exact admission certificate captured at paint/arm time for one settled vertical indexed
 /// `virtual_rows` list owned by its enclosing scroll viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +160,17 @@ pub struct VirtualWindowCertificate {
     pub visible_bottom_min_excl_pt: f64,
     /// Inclusive upper bound (`<=`) on `clamped_list_offset + list_viewport_pt` keeping `visible_range.end` unchanged.
     pub visible_bottom_max_incl_pt: f64,
+    /// Lower bound on viewport vertical scroll offset `scroll_y` (pt) preserving detached
+    /// `stick_bottom` and root scroll-threshold observers (`on_near_top`, `on_far_from_bottom`,
+    /// `on_at_bottom`). `f64::NEG_INFINITY` when unconstrained.
+    pub offset_min_pt: f64,
+    /// Upper bound on viewport vertical scroll offset `scroll_y` (pt) preserving detached
+    /// `stick_bottom` and root scroll-threshold observers. `f64::INFINITY` when unconstrained.
+    pub offset_max_pt: f64,
+    /// Whether `scroll_y == offset_min_pt` is admitted (`>=` vs `>`).
+    pub offset_min_inclusive: bool,
+    /// Whether `scroll_y == offset_max_pt` is admitted (`<=` vs `<`).
+    pub offset_max_inclusive: bool,
 }
 
 impl VirtualWindowCertificate {
@@ -130,6 +219,27 @@ impl VirtualWindowCertificate {
             && bottom <= self.visible_bottom_max_incl_pt
     }
 
+    /// `O(1)` check that logical viewport vertical scroll offset `scroll_y` stays on the active
+    /// non-crossing side of every detached `stick_bottom` and declarative threshold observer
+    /// (`on_near_top`, `on_far_from_bottom`, `on_at_bottom`).
+    #[inline]
+    pub fn preserves_offset_bounds_at(&self, scroll_y: f64) -> bool {
+        if !scroll_y.is_finite() || self.offset_min_pt.is_nan() || self.offset_max_pt.is_nan() {
+            return false;
+        }
+        let lo_ok = if self.offset_min_inclusive {
+            scroll_y >= self.offset_min_pt
+        } else {
+            scroll_y > self.offset_min_pt
+        };
+        let hi_ok = if self.offset_max_inclusive {
+            scroll_y <= self.offset_max_pt
+        } else {
+            scroll_y < self.offset_max_pt
+        };
+        lo_ok && hi_ok
+    }
+
     /// Validates static structural, identity, viewport, and DPI invariants of this certificate.
     #[inline]
     pub fn validate_static(
@@ -163,17 +273,27 @@ impl VirtualWindowCertificate {
             && self.edge_pt >= 0.0
             && self.mounted_start_end_pt.is_finite()
             && self.mounted_end_start_pt.is_finite()
+            && !self.offset_min_pt.is_nan()
+            && !self.offset_max_pt.is_nan()
+            && (self.offset_min_pt < self.offset_max_pt
+                || (self.offset_min_pt == self.offset_max_pt
+                    && self.offset_min_inclusive
+                    && self.offset_max_inclusive))
             && (!self.has_visible_rows_observer
                 || (self.observed_visible_start <= self.observed_visible_end
                     && self.observed_visible_end <= self.total_rows))
     }
 
-    /// `O(1)` per-sample admission predicate verifying finite in-bounds 1D vertical offset,
-    /// non-rebased coordinate range, full candidate viewport containment inside
-    /// [`Self::painted_interval`], `!needs_window`, `!viewport_uncovered`, and observed
-    /// `visible_range` preservation.
+    /// `O(1)` visual/geometric admission check (finite in-bounds 1D vertical offset, non-rebased
+    /// coordinate range, full candidate viewport containment inside [`Self::painted_interval`],
+    /// `!needs_window`, `!viewport_uncovered`, and `visible_range` preservation).
     #[inline]
-    pub fn admits_scroll_offset(&self, scroll_x: f64, scroll_y: f64, viewport_size: Vec2) -> bool {
+    pub fn admits_visual_scroll_offset(
+        &self,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_size: Vec2,
+    ) -> bool {
         if !scroll_x.is_finite()
             || !scroll_y.is_finite()
             || !viewport_size.x.is_finite()
@@ -213,6 +333,14 @@ impl VirtualWindowCertificate {
             && !self.viewport_uncovered_at(list_offset)
             && self.preserves_visible_range_at(list_offset)
     }
+
+    /// `O(1)` per-sample admission predicate verifying visual coverage/remount/visible-rows bounds
+    /// together with detached `stick_bottom` and declarative scroll-threshold observer bounds.
+    #[inline]
+    pub fn admits_scroll_offset(&self, scroll_x: f64, scroll_y: f64, viewport_size: Vec2) -> bool {
+        self.admits_visual_scroll_offset(scroll_x, scroll_y, viewport_size)
+            && self.preserves_offset_bounds_at(scroll_y.clamp(0.0, self.scroll_max_y_pt))
+    }
 }
 
 impl ArmedPoseLayer {
@@ -233,7 +361,11 @@ impl ArmedPoseLayer {
         let raw = input.sample.scroll_offset;
         let snapped = input.sample.snapped_scroll_offset;
         if !cert.admits_scroll_offset(f64::from(raw.x), f64::from(raw.y), vp_size)
-            || !cert.admits_scroll_offset(f64::from(snapped.x), f64::from(snapped.y), vp_size)
+            || !cert.admits_visual_scroll_offset(
+                f64::from(snapped.x),
+                f64::from(snapped.y),
+                vp_size,
+            )
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }

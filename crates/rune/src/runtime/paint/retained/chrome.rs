@@ -104,7 +104,7 @@ impl RuntimeCore {
         if st.slack.height().abs() > 1e-5 {
             return None;
         }
-        let snap = driver.snapshot_vertical_native(self.clock)?;
+        let snap = driver.snapshot_vertical_native(self.now_clock())?;
         let s = if self.env.scale.is_finite() && self.env.scale > 0.0 {
             self.env.scale
         } else {
@@ -175,6 +175,7 @@ impl RuntimeCore {
         let mut slot_idx: Option<usize> = None;
         let mut thumb_idx: Option<usize> = None;
         let mut strip_idx: Option<usize> = None;
+        let mut hover_strip_idx: Option<usize> = None;
         for j in track_idx..track_end {
             let node = &self.tree.nodes[j];
             if self.subtree_exiting(j) || self.scene.store().is_node_animating(node.id) {
@@ -198,16 +199,32 @@ impl RuntimeCore {
                         return None;
                     }
                 }
-                Some("press-hover" | "arrow-start" | "arrow-end") => return None,
+                Some("press-hover")
+                    if node.parent() == Some(track_idx) || node.parent() == slot_idx =>
+                {
+                    if hover_strip_idx.replace(j).is_some() {
+                        return None;
+                    }
+                }
+                Some("arrow-start" | "arrow-end") => return None,
                 _ => {}
             }
         }
         let slot_idx = slot_idx?;
         let thumb_idx = thumb_idx?;
-        let press_idx = match strip_idx {
-            Some(si) => si,
-            None if snap.spec.thumb_only => slot_idx,
-            None => track_idx,
+        let hit_start = content.hit_slot.min(self.hit.hits.len());
+        let press_idx = if let Some(hsi) = hover_strip_idx
+            && self.hit.hits[hit_start..]
+                .iter()
+                .any(|&(id, _)| id == self.tree.nodes[hsi].id)
+        {
+            hsi
+        } else {
+            match strip_idx {
+                Some(si) => si,
+                None if snap.spec.thumb_only => slot_idx,
+                None => track_idx,
+            }
         };
 
         // Prove actual emitted suffix slot(s) in `self.instances` (never infer from sibling order).
@@ -376,13 +393,17 @@ impl RuntimeCore {
             return;
         }
         if let Some(driver) = driver {
+            let now = self.now_clock();
             driver.commit_pose_scroll(
                 at,
                 eval.slot_local_rect,
                 eval.thumb_local_rect,
                 chrome.overlay,
-                self.clock,
+                now,
             );
+            if driver.post_pose_hold_wake_at(now).is_some() {
+                self.sync_retained_scroll_hold_wake();
+            }
         }
 
         self.scene.land_frame(
@@ -515,6 +536,8 @@ impl RuntimeCore {
         }
         self.paint.keep.off_once = true;
         self.build();
+        let _ = self.write_drawn_rects();
+        self.sync_captured_drawn_rects_latest();
     }
 
     /// Retires a failed staged `PoseOnly` frame and reconciles full paint + scroll chrome so
@@ -528,5 +551,31 @@ impl RuntimeCore {
             bridge.note_pose_submit_failed(encoded_frame_id, reason);
         }
         self.reconcile_retired_pose_frame();
+    }
+
+    /// Returns `true` when any node inside viewport `viewport_idx`'s sibling `"scroll-bar"`
+    /// subtree currently has an active property animation or delayed pulse in `Scene`.
+    pub(super) fn scroll_chrome_animating(&self, viewport_idx: usize) -> bool {
+        let Some(outer_idx) = self.tree.nodes.get(viewport_idx).and_then(|n| n.parent()) else {
+            return false;
+        };
+        let n_nodes = self.tree.nodes.len();
+        for j in (outer_idx + 1)..n_nodes {
+            if !self.is_descendant_of(j, outer_idx) {
+                break;
+            }
+            if self.tree.nodes[j].parent() == Some(outer_idx)
+                && self.tree.nodes[j].key.as_deref() == Some("scroll-bar")
+            {
+                let mut k = j;
+                while k < n_nodes && (k == j || self.is_descendant_of(k, j)) {
+                    if self.scene.store().is_node_animating(self.tree.nodes[k].id) {
+                        return true;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        false
     }
 }

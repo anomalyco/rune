@@ -8,9 +8,11 @@ use std::ops::{Deref, DerefMut};
 
 use crate::cold::{Cold, Empty};
 use crate::el::{
-    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
-    LayoutTxFn, MagicTapFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
-    SelectionCopy, SystemContextMenuActionFn, SystemContextMenuBuildFn, VirtualDocumentCopy, VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
+    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
+    DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
+    PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
+    SelectionCopy, SystemContextMenuActionFn, SystemContextMenuBuildFn, VirtualDocumentCopy,
+    VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
 };
 
 /// One custom accessibility action registered via [`crate::El::a11y_action`].
@@ -37,10 +39,18 @@ pub(crate) fn mod_chord_bits(mods: crate::Mods, platform: crate::KeyPlatform) ->
         bits |= PRIMARY;
     }
     if mods.ctrl {
-        bits |= if platform == crate::KeyPlatform::Mac { CTRL } else { PRIMARY };
+        bits |= if platform == crate::KeyPlatform::Mac {
+            CTRL
+        } else {
+            PRIMARY
+        };
     }
     if mods.logo {
-        bits |= if platform == crate::KeyPlatform::Mac { PRIMARY } else { SUPER };
+        bits |= if platform == crate::KeyPlatform::Mac {
+            PRIMARY
+        } else {
+            SUPER
+        };
     }
     if mods.alt {
         bits |= ALT;
@@ -64,9 +74,17 @@ pub(crate) struct IntersectionObserver {
 impl IntersectionObserver {
     pub(crate) fn same_spec(&self, other: &Self) -> bool {
         self.root == other.root
-            && self.root_margin.iter().zip(other.root_margin.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && self
+                .root_margin
+                .iter()
+                .zip(other.root_margin.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
             && self.thresholds.len() == other.thresholds.len()
-            && self.thresholds.iter().zip(other.thresholds.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && self
+                .thresholds
+                .iter()
+                .zip(other.thresholds.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -130,7 +148,10 @@ pub(crate) struct HandlersRare {
     /// `El::a11y_action`: custom accessibility actions (VoiceOver's Actions rotor, AT-SPI
     /// Action interface, web mirror action buttons), boxed so elements without them pay one
     /// pointer inside `Cold<HandlersRare>`.
-    #[allow(clippy::box_collection, reason = "boxed so an element without custom actions pays one pointer, not a Vec's three")]
+    #[allow(
+        clippy::box_collection,
+        reason = "boxed so an element without custom actions pays one pointer, not a Vec's three"
+    )]
     pub custom_a11y_actions: Option<Box<Vec<CustomA11yAction>>>,
     /// `El::on_magic_tap`: iOS VoiceOver two-finger double tap (Magic Tap) handler.
     pub on_magic_tap: Option<MagicTapFn>,
@@ -160,7 +181,10 @@ pub(crate) struct HandlersRare {
     pub on_middle_press: Option<PressFn>,
     /// `El::on_press_with`: pointer-only modifier-chord press handlers (`Alt+click`, `Cmd+click`,
     /// etc.), boxed so elements without them pay one pointer inside `Cold<HandlersRare>`.
-    #[allow(clippy::box_collection, reason = "boxed so an element without modified-press handlers pays one pointer, not a Vec's three")]
+    #[allow(
+        clippy::box_collection,
+        reason = "boxed so an element without modified-press handlers pays one pointer, not a Vec's three"
+    )]
     pub modified_presses: Option<Box<Vec<ModifiedPress>>>,
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     pub on_any_press: Option<AnyPressFn>,
@@ -216,6 +240,8 @@ pub(crate) struct HandlersRare {
     /// `on_far_from_bottom` / `on_scroll_tail_gap`: its distance threshold in points, whether it
     /// clamps against the viewport/frame height or stays fixed, and its handler.
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
+    /// `El::on_near_top` / `El::on_near_top_if`: top-distance threshold in points and handler.
+    pub on_near_top: Option<(f32, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_fully_visible_rows: Option<VisibleRowsFn>,
     pub on_visible_rows_detail: Option<VisibleRowsDetailFn>,
@@ -280,11 +306,14 @@ impl EdgeDrags {
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
-        self.0.iter().zip(other.0.iter()).all(|(a, b)| match (a, b) {
-            (None, None) => true,
-            (Some((wa, fa)), Some((wb, fb))) => wa == wb && std::rc::Rc::ptr_eq(fa, fb),
-            _ => false,
-        })
+        self.0
+            .iter()
+            .zip(other.0.iter())
+            .all(|(a, b)| match (a, b) {
+                (None, None) => true,
+                (Some((wa, fa)), Some((wb, fb))) => wa == wb && std::rc::Rc::ptr_eq(fa, fb),
+                _ => false,
+            })
     }
 }
 
@@ -343,9 +372,11 @@ impl LongPressSpec {
 impl Handlers {
     #[inline]
     pub(crate) fn has_long_press(&self) -> bool {
-        self.rare
-            .get()
-            .is_some_and(|r| r.long_press.as_deref().is_some_and(LongPressSpec::has_handler))
+        self.rare.get().is_some_and(|r| {
+            r.long_press
+                .as_deref()
+                .is_some_and(LongPressSpec::has_handler)
+        })
     }
 
     #[inline]
@@ -386,7 +417,9 @@ impl Handlers {
                     || r.drag_out.is_some()
                     || r.app_drag.is_some()
                     || r.pointer_lock.is_some()
-                    || r.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+                    || r.long_press
+                        .as_deref()
+                        .is_some_and(LongPressSpec::has_handler)
             })
     }
 
@@ -405,7 +438,9 @@ impl Handlers {
                     || r.on_drag.is_some()
                     || r.drag_out.is_some()
                     || r.app_drag.is_some()
-                    || r.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+                    || r.long_press
+                        .as_deref()
+                        .is_some_and(LongPressSpec::has_handler)
                     || r.system_context_menu.is_some()
                     || r.modal.is_some()
                     || r.control_click_presses
@@ -481,6 +516,7 @@ impl Empty for HandlersRare {
         on_growth_settled: None,
         on_anim_complete: None,
         on_far_from_bottom: None,
+        on_near_top: None,
         on_visible_rows: None,
         on_fully_visible_rows: None,
         on_visible_rows_detail: None,

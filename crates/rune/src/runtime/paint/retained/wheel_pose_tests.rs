@@ -1,0 +1,416 @@
+//! Regression tests for non-virtual logical threshold anchoring, `O(1)` IEEE-754 `f64`
+//! `far_from_bottom` cut calculation, same-gesture re-arm across `false`-returning observers,
+//! `WheelEase` gate/late-failure rollback precision, hidden/fractional-DPI `drawn_rect_into`, and
+//! straddling translucent rounded-clip layer composition + headless GPU parity.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::present::{
+    PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
+};
+use crate::{Color, Cx, El, Env, GesturePhase, Live, Runtime, ScrollSpec, WheelEvent, col, el};
+
+const BG: Color = Color {
+    r: 0.07,
+    g: 0.09,
+    b: 0.12,
+    a: 1.0,
+};
+const CARD_A: Color = Color {
+    r: 0.16,
+    g: 0.21,
+    b: 0.29,
+    a: 1.0,
+};
+const CARD_B: Color = Color {
+    r: 0.20,
+    g: 0.27,
+    b: 0.36,
+    a: 1.0,
+};
+
+fn settle<S>(rt: &mut Runtime<S>) {
+    let _ = rt.frame(0.0);
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+}
+#[test]
+fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_rollback() {
+    // 1. `far_from_bottom_offset_cut` solves `1024.0001220703125 - y > 1024.0` in exact `O(1)`
+    //    without an 8,388,608-step `f64` ULP walk.
+    let m = 1024.0001220703125_f64;
+    let t = 1024.0_f64;
+    let cut = super::drawn_rects::far_from_bottom_offset_cut(m, t);
+    assert!(
+        m - cut.next_down() > t,
+        "every y < cut must satisfy m - y > t"
+    );
+    assert!(!(m - cut > t), "y == cut must satisfy !(m - y > t)");
+
+    // 2. Non-virtual scroller at logical `st.offset = 79.7` whose snapped `base_scroll_offset.y`
+    //    is `80.0` with `on_near_top_if(80.0)` returning `false`.
+    struct NonVirtState {
+        views: Rc<Cell<u64>>,
+        near_events: Vec<bool>,
+    }
+
+    fn non_virt_view(s: &NonVirtState, _: &mut Cx<NonVirtState>) -> El {
+        s.views.set(s.views.get() + 1);
+        let rows = (0..24usize).map(|i| {
+            el().key(format!("nv-{i}"))
+                .size(180.0, 28.0)
+                .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(11)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 720.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("nv-scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 150.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .on_near_top_if(80.0, |st: &mut NonVirtState, near| {
+                    st.near_events.push(near);
+                    false
+                })
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        NonVirtState {
+            views: Rc::new(Cell::new(0)),
+            near_events: Vec::new(),
+        },
+        non_virt_view,
+        (240.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    // Frame 0 queues initial `Action::NearTop(true)`: `has_pending_input()` / `stale()` is true!
+    let _ = rt.frame(0.0);
+    assert!(rt.core().has_pending_input() && rt.core().stale());
+    let _ = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.near_events, vec![true]);
+
+    // Scroll precisely to logical `79.7` (snaps `base_scroll_offset.y` to `80.0` at 1.0x DPI).
+    rt.wheel_event(
+        WheelEvent::new(0.0, -79.7)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    settle(&mut rt);
+    let content = rt.present_layer_content(RetainedLayerId(11)).unwrap();
+    assert!(content.virtual_window.is_none(), "non-virtual scroller");
+    assert_eq!(
+        content.base_scroll_offset.y, 80.0,
+        "snapped base_scroll_offset is 80.0"
+    );
+    assert_eq!(content.painted_coverage.threshold_bounds.max_pt, 80.0);
+    assert!(!content.painted_coverage.threshold_bounds.max_inclusive);
+
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("non-virtual scroller at logical 79.7 must arm on (-inf, 80.0)");
+    let views0 = rt.state.views.get();
+
+    // `79.7 -> 79.9` stays `< 80.0` and steps cleanly in `PoseOnly`.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -0.2)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Moved)
+            .precise(true)
+            .notch(false),
+    );
+    let _ = rt
+        .present_step_pose_headless([240, 190])
+        .expect("79.9 < 80.0 must step PoseOnly");
+    assert_eq!(rt.state.near_events, vec![true]);
+
+    // `79.9 -> 80.2` crosses `80.0`: must reject via `OutsidePaintedCoverage` and arm re-arm!
+    rt.wheel_event(
+        WheelEvent::new(0.0, -0.3)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Moved)
+            .precise(true)
+            .notch(false),
+    );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "threshold crossing on non-virtual scroller must request same-gesture re-arm"
+    );
+
+    // Frame A paints at `80.2` and queues `Action::NearTop(false)`: `wants_pending_pose_arm()`
+    // waits while `Action::NearTop` is queued without burning `last_arm_attempted_rev`!
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(rt.core().has_pending_input() && rt.core().stale());
+    assert!(!rt.core().wants_pending_pose_arm());
+    let rev_after_a = rt
+        .core()
+        .paint
+        .present
+        .as_deref()
+        .unwrap()
+        .base_stream_rev();
+
+    // Frame B drains `Action::NearTop(false)` (returning `false` -> 0 rebuilds, same `base_stream_rev`):
+    // `wants_pending_pose_arm()` becomes `true` so unchanged-frame host skip does not lock out arming!
+    let _ = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.near_events, vec![true, false]);
+    assert_eq!(rt.state.views.get(), views0, "0 view rebuilds");
+    assert_eq!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .base_stream_rev(),
+        rev_after_a
+    );
+    assert!(rt.core().wants_pending_pose_arm());
+    let _ = rt.present_arm_pose_headless([240, 190]).expect(
+        "must re-arm on [80.0, +inf) on same base_stream_rev after false-returning observer",
+    );
+
+    // 3. Active `WheelEase` hitting read-only preflight `OutsidePaintedCoverage` at host gate
+    //    records `OutsidePaintedCoverage` once and requests same-gesture re-arm; late
+    //    `step_retained_pose_only` failure rolls back exact presenter delta without double-counting.
+    rt.wheel_event(
+        WheelEvent::new(0.0, 24.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    let preflight = rt.core().can_pose_only_frame();
+    assert_eq!(preflight, Err(PoseRejectReason::OutsidePaintedCoverage));
+    let rej0 = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::OutsidePaintedCoverage);
+    rt.core_mut()
+        .record_pose_gate_rejection(false, false, preflight, false, false);
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::OutsidePaintedCoverage),
+        rej0 + 1,
+        "gate rejection on active WheelEase must record OutsidePaintedCoverage once"
+    );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "gate OutsidePaintedCoverage on active WheelEase must arm same-gesture re-arm"
+    );
+    settle(&mut rt);
+
+    // Late `AtlasOrBindingChanged` inside `step_retained_pose_only` rolls back exact presenter
+    // offset and records `AtlasOrBindingChanged` once (zero double-counting).
+    let _ = rt.present_arm_pose_headless([240, 190]).unwrap();
+    let before_y = rt
+        .present_latest_frame()
+        .unwrap()
+        .layer(RetainedLayerId(11))
+        .unwrap()
+        .scroll_offset
+        .y;
+    rt.wheel_event(
+        WheelEvent::new(0.0, 12.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    let atlas_rej0 = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::AtlasOrBindingChanged);
+    assert_eq!(
+        rt.core_mut().step_retained_pose_only([240, 190], 999, 1),
+        Err(PoseRejectReason::AtlasOrBindingChanged)
+    );
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::AtlasOrBindingChanged),
+        atlas_rej0 + 1,
+        "late rollback must not double-count rejection telemetry"
+    );
+    let after_rollback_y = rt
+        .present_latest_frame()
+        .unwrap()
+        .layer(RetainedLayerId(11))
+        .unwrap()
+        .scroll_offset
+        .y;
+    assert!(
+        (after_rollback_y - before_y).abs() <= 1e-5,
+        "WheelEase rollback must restore exact presenter scroll_offset ({before_y} vs {after_rollback_y})"
+    );
+}
+
+#[test]
+fn drawn_rect_into_skips_hidden_matches_fractional_dpi_and_straddling_rounded_opacity_card_matches_gpu()
+ {
+    struct HiddenDrawnState {
+        visible_rect: Live<[f32; 4]>,
+        hidden_rect: Live<[f32; 4]>,
+    }
+
+    fn hidden_drawn_view(s: &HiddenDrawnState, _: &mut Cx<HiddenDrawnState>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(12)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 500.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("hd-scroll")
+                .absolute(10.0, 12.0)
+                .size(180.0, 140.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    el().key("vis-row")
+                        .size(160.0, 30.0)
+                        .fill(CARD_A)
+                        .drawn_rect_into(&s.visible_rect),
+                )
+                .child(
+                    el().key("hid-row")
+                        .size(160.0, 30.0)
+                        .hidden(true)
+                        .drawn_rect_into(&s.hidden_rect),
+                )
+                .child(el().size(160.0, 360.0).fill(CARD_B))
+                .retained_layer(spec),
+        )
+    }
+
+    // 1.5x fractional DPI: settled scroll offset `20.3` snaps to `(20.3 * 1.5).round() / 1.5 = 30.0 / 1.5 = 20.0`,
+    // and hidden node stays `[0.0; 4]` across `PoseOnly` and `reconcile_retired_pose_frame()`.
+    let mut rt = Runtime::new(
+        HiddenDrawnState {
+            visible_rect: Live::new([0.0; 4]),
+            hidden_rect: Live::new([0.0; 4]),
+        },
+        hidden_drawn_view,
+        (220.0, 180.0),
+        Env::new(true, 1.5),
+    );
+    settle(&mut rt);
+    let vis0 = rt.state.visible_rect.get();
+    assert_eq!(rt.state.hidden_rect.get(), [0.0; 4]);
+
+    let _ = rt.present_arm_pose_headless([330, 270]).unwrap();
+    rt.wheel_event(WheelEvent::new(0.0, -20.3).at(80.0, 80.0).precise(true));
+    let _ = rt.present_step_pose_headless([330, 270]).unwrap();
+    assert_eq!(
+        rt.state.hidden_rect.get(),
+        [0.0; 4],
+        "hidden descendant drawn_rect_into must remain [0.0; 4] across PoseOnly"
+    );
+    let expected_snapped_dy = (-20.3_f32 * 1.5).round() / 1.5;
+    assert!(
+        (rt.state.visible_rect.get()[1] - (vis0[1] + expected_snapped_dy)).abs() <= 1e-4,
+        "settled 1.5x drawn_rect_into must match rendered device-pixel rounding"
+    );
+
+    rt.core_mut().reconcile_retired_pose_frame();
+    assert_eq!(rt.state.hidden_rect.get(), [0.0; 4]);
+    assert!((rt.state.visible_rect.get()[1] - (vis0[1] + expected_snapped_dy)).abs() <= 1e-4);
+
+    // Translucent rounded-clipped card (`.radius(8.0).clip_rounded(8.0).opacity(0.5)`) straddling
+    // `outer_clip_px`: balanced `Kind::Layer` scopes under CPU composition + headless GPU parity.
+    fn translucent_round_view(with_retained: &bool, _: &mut Cx<bool>) -> El {
+        let cards = (0..8usize).map(|i| {
+            el().key(format!("tr-card-{i}"))
+                .size(160.0, 44.0)
+                .fill(CARD_A)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .opacity(0.5)
+                .child(el().size(120.0, 24.0).fill(Color::WHITE))
+        });
+        let mut sc = col()
+            .key("tr-scroll")
+            .absolute(20.0, 20.0)
+            .size(180.0, 120.0)
+            .scroll(ScrollSpec::default())
+            .gap(6.0)
+            .children(cards);
+        if *with_retained {
+            sc = sc.retained_layer(RetainedLayerSpec::new(RetainedLayerId(13)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 450.0), 0.0),
+            ));
+        }
+        el().w_full().h_full().fill(BG).child(sc)
+    }
+
+    let mut ret_rt = Runtime::new(
+        true,
+        translucent_round_view,
+        (220.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    let mut ref_rt = Runtime::new(
+        false,
+        translucent_round_view,
+        (220.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut ret_rt);
+    settle(&mut ref_rt);
+    // Scroll 14 pt so `tr-card-0` (`44 pt` tall with `8 pt` rounded corners + `0.5` opacity)
+    // straddles the top edge of `outer_clip_px` (`y = 20.0`).
+    ret_rt.wheel_event(WheelEvent::new(0.0, -14.0).at(80.0, 60.0).precise(true));
+    ref_rt.wheel_event(WheelEvent::new(0.0, -14.0).at(80.0, 60.0).precise(true));
+    settle(&mut ret_rt);
+    settle(&mut ref_rt);
+
+    let mut depth = 0i32;
+    for inst in &ret_rt.instances {
+        match inst.kind() {
+            Some(rune_paint::Kind::Layer) => depth += 1,
+            Some(rune_paint::Kind::LayerEnd) => {
+                depth -= 1;
+                assert!(depth >= 0, "unmatched Kind::LayerEnd in composed stream");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(depth, 0, "composed Kind::Layer scopes must stay balanced");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = crate::render::Gpu::test_headless() {
+        let mut r_ret = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+        let mut r_ref = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+        let t_ret = crate::render::Offscreen::new(&gpu.device, 220, 160);
+        let t_ref = crate::render::Offscreen::new(&gpu.device, 220, 160);
+        r_ret.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t_ret, &mut ret_rt);
+        r_ref.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t_ref, &mut ref_rt);
+        let px_ret = t_ret.read(&gpu.device);
+        let px_ref = t_ref.read(&gpu.device);
+        let max_diff = px_ret
+            .iter()
+            .zip(&px_ref)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "straddling .radius(8).clip_rounded(8).opacity(0.5) card must match plain GPU render (max_diff={max_diff})"
+        );
+    }
+}

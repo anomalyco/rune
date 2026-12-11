@@ -300,6 +300,13 @@ fn validate_pose_input(
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
     }
+    if !armed
+        .painted_coverage
+        .threshold_bounds
+        .admits(f64::from(input.sample.scroll_offset.y))
+    {
+        return Err(PoseRejectReason::OutsidePaintedCoverage);
+    }
     armed.validate_virtual_sample(input)?;
     Ok(())
 }

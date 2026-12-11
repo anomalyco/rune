@@ -179,6 +179,8 @@ pub(crate) struct ScrollState {
     pub(super) at_bottom: Option<bool>,
     /// State last sent to `El::on_far_from_bottom`.
     pub(super) far_from_bottom: Option<bool>,
+    /// State last sent to `El::on_near_top`.
+    pub(super) near_top: Option<bool>,
     /// Whether the last frame drew the content's bottom on the viewport's (see `stuck_offset`).
     pub(super) held: bool,
     /// Content shrank out from under a reader who had scrolled up, clamping them to its new

@@ -19,13 +19,16 @@ mod chrome_tests;
 mod coverage;
 #[cfg(test)]
 mod coverage_tests;
-#[cfg(test)]
-mod pose_focus_hold_tests;
+mod drawn_rects;
 mod fallback;
 pub(in crate::runtime::paint) mod keep;
 #[cfg(test)]
 mod keep_tests;
 mod pose;
+#[cfg(test)]
+mod pose_focus_hold_tests;
+#[cfg(test)]
+mod timeline_pose_tests;
 mod touch_pose;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,11 +36,13 @@ mod virtual_pose_gpu_tests;
 #[cfg(test)]
 mod virtual_pose_tests;
 mod virtual_window;
+mod wheel_pose;
+#[cfg(test)]
+mod wheel_pose_tests;
 
 pub(in crate::runtime::paint) use fallback::BakedRetainedFallback;
 #[cfg(test)]
 pub(in crate::runtime::paint) use fallback::repack_fade_for_clip;
-use fallback::apply_composite_shifts;
 
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
 #[derive(Clone, Copy)]
@@ -204,6 +209,7 @@ impl RuntimeCore {
     /// `PaintKeep::keep_swap()` runs.
     #[inline]
     pub(in crate::runtime::paint) fn begin_retained_paint(&mut self) {
+        self.paint.keep.retained.clear_drawn_rects();
         let mut swapped_base = false;
         if let Some(bridge) = self.paint.present.as_deref_mut() {
             swapped_base = bridge.has_base_stream();
@@ -525,7 +531,11 @@ impl RuntimeCore {
         }
         if self.paint.element_shaders.len() > cap.shader_start
             || self.paint.layer_masks.len() > cap.mask_start
-            || self.paint.layer_drop_shadows.iter().any(|ds| ds.layer_instance as usize >= inst_start)
+            || self
+                .paint
+                .layer_drop_shadows
+                .iter()
+                .any(|ds| ds.layer_instance as usize >= inst_start)
         {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
         }
@@ -545,8 +555,14 @@ impl RuntimeCore {
                 }
                 _ => {}
             }
-            // Reject both soft-clip fades (`fade[0..3]`) and rounded clips (`fade[3]`).
-            if !matches!(inst.kind(), Some(Kind::LayerEnd)) && inst.fade != [0; 4] {
+            // Outer inherited fades/rounded clips and root scroll fades are rejected up front in
+            // `detect_subtree_traits`; once `cap.children_active` reset outer `clip` to `NO_CLIP`,
+            // any `inst.fade != [0; 4]` in `slice` is strictly content-local and translates with
+            // `projection.xy`.
+            if !cap.children_active
+                && !matches!(inst.kind(), Some(Kind::LayerEnd))
+                && inst.fade != [0; 4]
+            {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
         }
@@ -632,8 +648,15 @@ impl RuntimeCore {
             &cap,
             content_idx,
             key,
-            [inst_start, hit_start, wheel_start, help_start, overlay_start],
+            [
+                inst_start,
+                hit_start,
+                wheel_start,
+                help_start,
+                overlay_start,
+            ],
         );
+        self.capture_retained_drawn_rects(&cap, base_scroll_offset);
 
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
@@ -669,7 +692,12 @@ impl RuntimeCore {
         );
         let mut overlay_local_rects =
             bridge.take_pooled_overlay_local_rects(self.hit.overlay_hits.len() - overlay_start);
-        overlay_local_rects.extend(self.hit.overlay_hits.drain(overlay_start..).map(to_local_rect));
+        overlay_local_rects.extend(
+            self.hit
+                .overlay_hits
+                .drain(overlay_start..)
+                .map(to_local_rect),
+        );
         let overlay_occluders = bridge.take_pooled_overlay_occluders();
         self.hit.invalidate_grids();
 
@@ -709,55 +737,5 @@ impl RuntimeCore {
                 content_hash,
             }),
         });
-    }
-
-    /// Populates `overlay_occluders` topmost-first (fail-closed past 512), commits all captured
-    /// retained layers to the presenter, and composites the active `PresentedFrame` into
-    /// `self.instances` and live `.hit()` `self.hit.overlay_hits`.
-    pub(in crate::runtime::paint) fn finish_retained_paint(&mut self) {
-        if self.paint.present.is_none() || self.paint.is_snapshot() {
-            return;
-        }
-        self.populate_overlay_occluders();
-        self.certify_captured_scroll_chrome();
-
-        let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
-        let scale = self.env.scale;
-        let now_s = self.present_clock_s();
-        let track_marks = self.track_marks;
-        let Some(mut bridge) = self.paint.present.take() else {
-            return;
-        };
-        let frame = bridge.commit_captures(vp, scale, now_s);
-        if bridge.contents.is_empty() {
-            bridge.clear_base_stream();
-        } else if let Some(mut frame) = frame {
-            self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
-            bridge.save_base_and_composite(
-                &frame,
-                &mut self.instances,
-                &mut self.marks,
-                &mut self.hit.overlay_hits,
-                track_marks,
-                {
-                    #[cfg(feature = "media")]
-                    { self.surfaces.iter().map(|s| s.before_instance) }
-                    #[cfg(not(feature = "media"))]
-                    { std::iter::empty::<u32>() }
-                },
-                self.paint.element_shaders.iter().map(|e| e.layer_instance),
-                self.paint.layer_masks.iter().map(|m| m.layer_instance),
-            );
-            apply_composite_shifts(
-                &bridge,
-                &mut self.surfaces,
-                &mut self.paint.element_shaders,
-                &mut self.paint.layer_masks,
-            );
-            for ds in &mut self.paint.layer_drop_shadows { ds.layer_instance = bridge.shifts.offset_for(ds.layer_instance); }
-            for bf in &mut self.paint.backdrop_filters { bf.instance = bridge.shifts.offset_for(bf.instance); }
-            self.paint.keep.cycles.apply_retained_shifts(&bridge.shifts);
-        }
-        self.paint.present = Some(bridge);
     }
 }

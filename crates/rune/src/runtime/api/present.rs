@@ -270,6 +270,9 @@ impl<S: 'static> Runtime<S> {
         &mut self,
         target_size_px: [u32; 2],
     ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
+        if !self.core().retained_scroll_observers_settled() {
+            return Err(crate::present::PoseRejectReason::UnsupportedSubtree);
+        }
         let frame = self
             .present_latest_frame()
             .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;

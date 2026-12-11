@@ -44,6 +44,15 @@ struct RetainedKeepSlot {
     overlay_len: usize,
 }
 
+/// Captured read-only `El::drawn_rect_into` group for one active retained layer.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime::paint) struct RetainedDrawnRectGroup {
+    pub(in crate::runtime::paint) layer_id: RetainedLayerId,
+    pub(in crate::runtime::paint) base_scroll_offset: rune_motion::Vec2,
+    start: usize,
+    len: usize,
+}
+
 /// Previous-frame retained-capture metadata and pooled raw hit/wheel/help/overlay slices stored on
 /// `PaintKeep`. Stays completely empty (0 heap allocations) when a window has no retained layers.
 #[derive(Default)]
@@ -58,6 +67,8 @@ pub(in crate::runtime::paint) struct RetainedKeepState {
     prev_help: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
     cur_overlay: Vec<[f32; 4]>,
     prev_overlay: Vec<[f32; 4]>,
+    drawn_rect_groups: Vec<RetainedDrawnRectGroup>,
+    drawn_rect_entries: Vec<([f32; 4], crate::Live<[f32; 4]>)>,
     node_unpainted: bool,
 }
 
@@ -85,7 +96,61 @@ impl RetainedKeepState {
         self.cur_wheel.clear();
         self.cur_help.clear();
         self.cur_overlay.clear();
+        self.clear_drawn_rects();
         self.node_unpainted = false;
+    }
+
+    /// Clears captured descendant `El::drawn_rect_into` bindings at the start of a real paint pass,
+    /// retaining allocated capacity for steady-state reuse.
+    #[inline]
+    pub(in crate::runtime::paint) fn clear_drawn_rects(&mut self) {
+        self.drawn_rect_groups.clear();
+        self.drawn_rect_entries.clear();
+    }
+
+    /// Appends captured descendant `(base_rect, target_live)` bindings for `layer_id`.
+    pub(in crate::runtime::paint) fn push_drawn_rect_group(
+        &mut self,
+        layer_id: RetainedLayerId,
+        base_scroll_offset: rune_motion::Vec2,
+        entries: impl IntoIterator<Item = ([f32; 4], crate::Live<[f32; 4]>)>,
+    ) {
+        let start = self.drawn_rect_entries.len();
+        self.drawn_rect_entries.extend(entries);
+        let len = self.drawn_rect_entries.len() - start;
+        if len > 0 {
+            self.drawn_rect_groups.push(RetainedDrawnRectGroup {
+                layer_id,
+                base_scroll_offset,
+                start,
+                len,
+            });
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn drawn_rect_groups(&self) -> &[RetainedDrawnRectGroup] {
+        &self.drawn_rect_groups
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn drawn_rect_slice(
+        &self,
+        group: &RetainedDrawnRectGroup,
+    ) -> &[([f32; 4], crate::Live<[f32; 4]>)] {
+        let end = group
+            .start
+            .saturating_add(group.len)
+            .min(self.drawn_rect_entries.len());
+        let start = group.start.min(end);
+        &self.drawn_rect_entries[start..end]
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn all_drawn_rects_unsubscribed(&self) -> bool {
+        self.drawn_rect_entries
+            .iter()
+            .all(|(_, live)| !live.source.has_active_subscribers())
     }
 
     /// Marks that the node currently being painted omitted lines or imagery in an active scrollable
@@ -117,7 +182,10 @@ impl RetainedKeepState {
             }
         };
         shrink_tight_vec(&mut self.cur_slots, slot_cap);
-        shrink_tight_clear(&mut self.prev_slots, twin_floor(self.cur_slots.len(), slot_cap));
+        shrink_tight_clear(
+            &mut self.prev_slots,
+            twin_floor(self.cur_slots.len(), slot_cap),
+        );
         shrink_tight_vec(&mut self.cur_hits, cap);
         shrink_tight_clear(&mut self.prev_hits, twin_floor(self.cur_hits.len(), cap));
         shrink_tight_vec(&mut self.cur_wheel, cap);
@@ -125,7 +193,12 @@ impl RetainedKeepState {
         shrink_tight_vec(&mut self.cur_help, cap);
         shrink_tight_clear(&mut self.prev_help, twin_floor(self.cur_help.len(), cap));
         shrink_tight_vec(&mut self.cur_overlay, cap);
-        shrink_tight_clear(&mut self.prev_overlay, twin_floor(self.cur_overlay.len(), cap));
+        shrink_tight_clear(
+            &mut self.prev_overlay,
+            twin_floor(self.cur_overlay.len(), cap),
+        );
+        shrink_tight_vec(&mut self.drawn_rect_groups, slot_cap);
+        shrink_tight_vec(&mut self.drawn_rect_entries, cap);
         self.node_unpainted = false;
     }
 
@@ -146,6 +219,8 @@ impl RetainedKeepState {
             + vb(&self.prev_help)
             + vb(&self.cur_overlay)
             + vb(&self.prev_overlay)
+            + vb(&self.drawn_rect_groups)
+            + vb(&self.drawn_rect_entries)
     }
 
     #[cfg(test)]
@@ -160,7 +235,13 @@ impl RetainedKeepState {
     }
 
     #[cfg(test)]
-    pub(in crate::runtime::paint) fn seed_peak_for_test(&mut self, slots: usize, hits: usize, live_slots: usize, live_hits: usize) {
+    pub(in crate::runtime::paint) fn seed_peak_for_test(
+        &mut self,
+        slots: usize,
+        hits: usize,
+        live_slots: usize,
+        live_hits: usize,
+    ) {
         let dummy_slot = RetainedKeepSlot {
             layer_id: RetainedLayerId(1),
             content_idx: 0,
@@ -275,7 +356,14 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
     hit_base: usize,
     shift_pt: Option<[f32; 2]>,
 ) {
-    let shift_rect = |rect: [f32; 4], d: [f32; 2]| [rect[0] + d[0], rect[1] + d[1], rect[2] + d[0], rect[3] + d[1]];
+    let shift_rect = |rect: [f32; 4], d: [f32; 2]| {
+        [
+            rect[0] + d[0],
+            rect[1] + d[1],
+            rect[2] + d[0],
+            rect[3] + d[1],
+        ]
+    };
     let mut found_marker = false;
     {
         let prev = prev_paint_slices(&rt.paint, r);
@@ -290,9 +378,19 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
             }
         }
         if let Some(d) = shift_pt {
-            rt.hit.hits.extend(prev.hits.iter().map(|&(id, rect)| (id, shift_rect(rect, d))));
-            rt.hit.wheel_hits.extend(prev.wheel.iter().map(|&(id, rect)| (id, shift_rect(rect, d))));
-            rt.hit.overlay_hits.extend(prev.overlay.iter().map(|&rect| shift_rect(rect, d)));
+            rt.hit.hits.extend(
+                prev.hits
+                    .iter()
+                    .map(|&(id, rect)| (id, shift_rect(rect, d))),
+            );
+            rt.hit.wheel_hits.extend(
+                prev.wheel
+                    .iter()
+                    .map(|&(id, rect)| (id, shift_rect(rect, d))),
+            );
+            rt.hit
+                .overlay_hits
+                .extend(prev.overlay.iter().map(|&rect| shift_rect(rect, d)));
         } else {
             rt.hit.hits.extend_from_slice(prev.hits);
             rt.hit.wheel_hits.extend_from_slice(prev.wheel);
@@ -302,8 +400,16 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
             let r_hits0 = r.hits(&rt.paint.keep.prev_rec_extras)[0] as usize;
             let seq = |sq: usize| sq + hit_base - r_hits0;
             let sr = |rect: [f32; 4]| shift_pt.map_or(rect, |d| shift_rect(rect, d));
-            rt.hit.help_hits.extend(prev.help.iter().map(|&(id, rect, sq, l)| (id, sr(rect), seq(sq), l)));
-            rt.hit.drop_hits.extend(prev.drop.iter().map(|&(id, rect, sq)| (id, sr(rect), seq(sq))));
+            rt.hit.help_hits.extend(
+                prev.help
+                    .iter()
+                    .map(|&(id, rect, sq, l)| (id, sr(rect), seq(sq), l)),
+            );
+            rt.hit.drop_hits.extend(
+                prev.drop
+                    .iter()
+                    .map(|&(id, rect, sq)| (id, sr(rect), seq(sq))),
+            );
         }
     }
     if found_marker {
@@ -473,8 +579,13 @@ impl RuntimeCore {
             return false;
         };
         let ex = &self.paint.keep.prev_rec_extras;
-        let (r_hits, r_wheel, r_help, r_overlay, r_drop) =
-            (r.hits(ex), r.wheel(ex), r.help(ex), r.overlay(ex), r.drop_hits(ex));
+        let (r_hits, r_wheel, r_help, r_overlay, r_drop) = (
+            r.hits(ex),
+            r.wheel(ex),
+            r.help(ex),
+            r.overlay(ex),
+            r.drop_hits(ex),
+        );
         if r.inst[1] < r.inst[0]
             || (r.inst[1] as usize) > content.instances.len()
             || r_hits[1] < r_hits[0]
@@ -538,9 +649,22 @@ impl RuntimeCore {
         if cull_same {
             return true;
         }
-        let shifted = |b: [f32; 4]| [b[0] + shift_px[0], b[1] + shift_px[1], b[2] + shift_px[0], b[3] + shift_px[1]];
+        let shifted = |b: [f32; 4]| {
+            [
+                b[0] + shift_px[0],
+                b[1] + shift_px[1],
+                b[2] + shift_px[0],
+                b[3] + shift_px[1],
+            ]
+        };
         if any_seen {
-            cull_changed_edges_safe(bounds, shifted(bounds), slot.cull_rect_px, cap.cull_rect_px, shift_px)
+            cull_changed_edges_safe(
+                bounds,
+                shifted(bounds),
+                slot.cull_rect_px,
+                cap.cull_rect_px,
+                shift_px,
+            )
         } else {
             r.inst[0] == r.inst[1]
                 && (cull[0] > cull[2] || box_strictly_outside(shifted(cull), cap.cull_rect_px))
@@ -559,7 +683,13 @@ impl RuntimeCore {
         if !self.paint.keep.recording || self.paint.keep.in_lifted {
             return;
         }
-        let [inst_start, hit_start, wheel_start, help_start, overlay_start] = starts;
+        let [
+            inst_start,
+            hit_start,
+            wheel_start,
+            help_start,
+            overlay_start,
+        ] = starts;
         let drop_start = cap.drop_start.min(self.hit.drop_hits.len());
         let slot_idx = self.paint.keep.retained.cur_slots.len();
         if slot_idx >= MAX_RETAINED_KEEP_SLOTS {

@@ -15,7 +15,11 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 
 #[inline]
 pub(super) fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
-    if opt.is_some() { std::mem::size_of::<T>() } else { 0 }
+    if opt.is_some() {
+        std::mem::size_of::<T>()
+    } else {
+        0
+    }
 }
 
 /// Bitpacked subtree flags collected in one pass by [`seal_memo_el`].
@@ -131,6 +135,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_growth_settled.is_some())
             + usize::from(r.on_anim_complete.is_some())
             + usize::from(r.on_far_from_bottom.is_some())
+            + usize::from(r.on_near_top.is_some())
             + usize::from(r.on_visible_rows.is_some())
             + usize::from(r.on_fully_visible_rows.is_some())
             + usize::from(r.on_visible_rows_detail.is_some())
@@ -258,7 +263,10 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
         }
         if let Some(fr) = r.virtual_grid_full_rows.as_deref() {
-            bytes = bytes.saturating_add(fr.len().saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()));
+            bytes = bytes.saturating_add(
+                fr.len()
+                    .saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()),
+            );
         }
         if let Some(target) = &r.help_cut_target {
             bytes = bytes.saturating_add(target.capacity());
@@ -454,7 +462,9 @@ pub(super) fn seal_memo_el(
         }
     }
     if let Some(ex) = el.vis.cold.extra_get() {
-        if !shared.is_some_and(|r| crate::el::VisualColdSlot::extra_ptr_eq(&el.vis.cold, &r.vis.cold)) {
+        if !shared
+            .is_some_and(|r| crate::el::VisualColdSlot::extra_ptr_eq(&el.vis.cold, &r.vis.cold))
+        {
             bytes = bytes.saturating_add(std::mem::size_of_val(ex));
         }
         if let Some(vc) = ex.cold.get() {
@@ -466,11 +476,16 @@ pub(super) fn seal_memo_el(
                     flags.insert_if(SealFlags::HAS_SURFACE, true);
                 }
             }
-            if !shared.is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold)) {
+            if !shared
+                .is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold))
+            {
                 bytes = bytes.saturating_add(std::mem::size_of_val(vc));
                 if let Some(vr) = vc.rare.get()
                     && !shared.is_some_and(|r| {
-                        r.vis.cold.get().is_some_and(|svc| crate::cold::Cold::ptr_eq(&vc.rare, &svc.rare))
+                        r.vis
+                            .cold
+                            .get()
+                            .is_some_and(|svc| crate::cold::Cold::ptr_eq(&vc.rare, &svc.rare))
                     })
                 {
                     bytes = bytes
@@ -486,7 +501,9 @@ pub(super) fn seal_memo_el(
         }
         if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.handlers, &r.handlers)) {
             let shared_rare = shared.is_some_and(|r| {
-                r.handlers.get().is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.rare, &sh.rare))
+                r.handlers
+                    .get()
+                    .is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.rare, &sh.rare))
             });
             bytes = bytes.saturating_add(handlers_heap_bytes(h, shared_rare));
         }
@@ -549,5 +566,9 @@ pub(super) fn seal_memo_el(
         max_sub = max_sub.max(cs.max_sub);
     }
 
-    SubtreeSeal { flags, own_bytes: bytes, max_sub }
+    SubtreeSeal {
+        flags,
+        own_bytes: bytes,
+        max_sub,
+    }
 }

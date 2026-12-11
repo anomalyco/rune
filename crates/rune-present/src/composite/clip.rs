@@ -117,3 +117,48 @@ pub fn intersect_instance_clip(inner: [f32; 4], outer_clip_px: [f32; 4]) -> [f32
     };
     [x0, y0, x1.max(x0), y1.max(y0)]
 }
+
+/// Intersects a translated top-level retained `Instance`'s clip with `outer_clip_px` while
+/// preserving content-local soft-edge fades (`fade[0..3]`) and rounded clip corners (`fade[3]`).
+///
+/// Returns `Some(cut)` (leaving `inst.clip` and `inst.fade` untouched) whenever `outer_clip_px`
+/// non-trivially tightens a rounded clip (`fade[3] != 0`) or an active soft-faded edge
+/// (`widths[e].abs() > 0.0`), signaling that the caller must enclose the layer slice once in an
+/// outer `Kind::Layer` clipped to `outer_clip_px` rather than recentering corner arcs or
+/// double-quantizing 7-bit fade offsets. When only unfaded edges are tightened (e.g. horizontal
+/// `truncate_fade` text clipped vertically at top/bottom), narrows `inst.clip = cut` in place with
+/// `inst.fade` preserved bit-exact and returns `None`.
+#[inline]
+pub fn clip_faded_instance_to_outer_rect(
+    inst: &mut Instance,
+    outer_clip_px: [f32; 4],
+) -> Option<[f32; 4]> {
+    if matches!(inst.kind(), Some(Kind::LayerEnd)) {
+        return None;
+    }
+    let shifted_clip = inst.clip;
+    let cut = intersect_instance_clip(shifted_clip, outer_clip_px);
+    if inst.fade == [0; 4] {
+        inst.clip = cut;
+        return None;
+    }
+    if cut[2] <= cut[0] || cut[3] <= cut[1] {
+        inst.clip = cut;
+        inst.fade = [0; 4];
+        return None;
+    }
+    if cut == shifted_clip {
+        return None;
+    }
+    if inst.fade[3] != 0 {
+        return Some(cut);
+    }
+    let (widths, _) = rune_paint::unpack_fade(inst.fade);
+    for e in 0..4 {
+        if cut[e].to_bits() != shifted_clip[e].to_bits() && widths[e].abs() > 0.0 {
+            return Some(cut);
+        }
+    }
+    inst.clip = cut;
+    None
+}
