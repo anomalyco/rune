@@ -105,13 +105,32 @@ class FakeNode {
 
     dispatchEvent(event) {
         event.target ??= this;
+        let immediateStopped = false;
+        const origStop = event.stopImmediatePropagation;
+        event.stopImmediatePropagation = () => {
+            immediateStopped = true;
+            origStop?.call(event);
+        };
         const all = [...(this.listeners.get(event.type) ?? [])];
         const caps = this._captureListeners.get(event.type);
         if (caps && caps.size > 0) {
-            for (const handler of all) if (caps.has(handler)) handler(event);
-            for (const handler of all) if (!caps.has(handler)) handler(event);
+            for (const handler of all) {
+                if (caps.has(handler)) {
+                    handler(event);
+                    if (immediateStopped) return;
+                }
+            }
+            for (const handler of all) {
+                if (!caps.has(handler)) {
+                    handler(event);
+                    if (immediateStopped) return;
+                }
+            }
         } else {
-            for (const handler of all) handler(event);
+            for (const handler of all) {
+                handler(event);
+                if (immediateStopped) return;
+            }
         }
     }
 
@@ -9747,23 +9766,25 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
     }
 });
 
-test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on consume/bubble, and preserves forwarded wheelDelta', () => {
+test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches safely, handles stopImmediatePropagation, and preserves forwarded wheelDelta', () => {
     const { win, canvas, h } = setup();
     const out = new Float64Array(5);
     const seen = [];
     // Simulate winit's bubble-phase wheel listener registered before bridge.mount by unshifting it.
     const canvasWheels = canvas.listeners.get('wheel') ?? [];
-    canvasWheels.unshift(() => {
+    const syncWinitConsumer = event => {
+        if (event.deltaMode !== 0) return;
         const buf = new Float64Array(5);
-        const ok = bridge.takeWheelMeta(h, buf);
+        const ok = bridge.takeWheelMeta(h, -event.deltaX, -event.deltaY, buf);
         seen.push({ ok, vals: [...buf] });
-    });
+    };
+    canvasWheels.unshift(syncWinitConsumer);
     canvas.listeners.set('wheel', canvasWheels);
     try {
-        assert.equal(bridge.takeWheelMeta(h, out), false);
+        assert.equal(bridge.takeWheelMeta(h, 0, -100, out), false);
         assert.ok(Number.isNaN(out[0]));
 
-        // 1. Direct canvas wheel captures metadata in capture phase before winit runs, and consume clears it.
+        // 1. Direct canvas wheel captures metadata in capture phase before winit runs, and consume removes it.
         canvas.dispatchEvent({
             type: 'wheel',
             target: canvas,
@@ -9777,11 +9798,28 @@ test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on con
         assert.equal(seen.length, 1);
         assert.equal(seen[0].ok, true);
         assert.deepEqual(seen[0].vals, [0, 0, 100, 0, -120]);
-        assert.equal(bridge.takeWheelMeta(h, out), false, 'consume must clear lastWheelMeta');
+        assert.equal(bridge.takeWheelMeta(h, 0, -100, out), false, 'consume must remove matched wheel metadata');
         assert.ok(Number.isNaN(out[0]));
 
-        // 2. Absent legacy wheelDelta fields (e.g. Firefox or spec-only WheelEvent) write NaN in lanes 3..4.
+        // 2. Absent legacy wheelDelta fields on DOM_DELTA_PIXEL write NaN in lanes 3..4;
+        //    DOM_DELTA_LINE (1) and DOM_DELTA_PAGE (2) are ignored and never pollute the queue.
         seen.length = 0;
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 42,
+            preventDefault() {},
+        });
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].ok, true);
+        assert.equal(seen[0].vals[0], 0);
+        assert.equal(seen[0].vals[1], 0);
+        assert.equal(seen[0].vals[2], 42);
+        assert.ok(Number.isNaN(seen[0].vals[3]));
+        assert.ok(Number.isNaN(seen[0].vals[4]));
+
         canvas.dispatchEvent({
             type: 'wheel',
             target: canvas,
@@ -9790,17 +9828,6 @@ test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on con
             deltaY: 3,
             preventDefault() {},
         });
-        assert.equal(seen.length, 1);
-        assert.equal(seen[0].ok, true);
-        assert.equal(seen[0].vals[0], 1);
-        assert.equal(seen[0].vals[1], 0);
-        assert.equal(seen[0].vals[2], 3);
-        assert.ok(Number.isNaN(seen[0].vals[3]));
-        assert.ok(Number.isNaN(seen[0].vals[4]));
-
-        // 3. Unconsumed metadata (e.g. DOM_DELTA_PAGE dropped by winit) is cleared in bubble phase
-        //    so stale metadata can never leak into a later event.
-        canvasWheels.shift(); // temporarily remove simulated winit consumer
         canvas.dispatchEvent({
             type: 'wheel',
             target: canvas,
@@ -9811,16 +9838,122 @@ test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on con
             wheelDeltaY: -120,
             preventDefault() {},
         });
-        assert.equal(bridge.takeWheelMeta(h, out), false, 'bubble cleanup must clear unconsumed wheel metadata');
+        assert.equal(bridge.takeWheelMeta(h, 0, -3, out), false, 'DOM_DELTA_LINE must not be queued');
+        assert.equal(bridge.takeWheelMeta(h, 0, -1, out), false, 'DOM_DELTA_PAGE must not be queued');
 
-        // Re-attach simulated winit consumer and verify forwarded wheel events from a11y,
-        // nativeViews, and clickThroughEmpty preserve the original wheelDeltaX/wheelDeltaY
-        // even when global WheelEvent does not copy legacy wheelDelta properties.
-        canvasWheels.unshift(() => {
-            const buf = new Float64Array(5);
-            const ok = bridge.takeWheelMeta(h, buf);
-            seen.push({ ok, vals: [...buf] });
+        // 3. Queued multi-event delivery: when winit queues multiple wheel events while its runner
+        //    is busy (so bubble phase completes before Rust consumes either), both stay in FIFO
+        //    order and match their respective logical (-deltaX, -deltaY) within 0.05 px.
+        canvasWheels.shift(); // remove synchronous consumer to simulate queued winit delivery
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 100,
+            wheelDeltaX: 0,
+            wheelDeltaY: -120,
+            preventDefault() {},
         });
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 80,
+            wheelDeltaX: 0,
+            wheelDeltaY: -120,
+            preventDefault() {},
+        });
+        // Mismatched delta (and tolerance > 0.05 px or non-finite) returns false without wiping valid entries.
+        assert.equal(bridge.takeWheelMeta(h, 0, -40, out), false, 'mismatched delta must be rejected');
+        assert.ok(Number.isNaN(out[0]));
+        assert.equal(bridge.takeWheelMeta(h, 0, -100.06, out), false, 'delta outside 0.05 px tolerance must be rejected');
+        assert.equal(bridge.takeWheelMeta(h, Number.NaN, -100, out), false, 'non-finite expected delta must be rejected');
+
+        // Consume event1 (with minor DPR rounding within 0.05 px) then event2 in FIFO order.
+        assert.equal(bridge.takeWheelMeta(h, 0, -100.03, out), true, 'event1 must survive bubble phase for queued delivery');
+        assert.deepEqual([...out], [0, 0, 100, 0, -120]);
+        assert.equal(bridge.takeWheelMeta(h, 0, -80, out), true, 'event2 must follow event1 in FIFO order');
+        assert.deepEqual([...out], [0, 0, 80, 0, -120]);
+        assert.equal(bridge.takeWheelMeta(h, 0, -80, out), false);
+
+        // 4. stopImmediatePropagation():
+        //    4a. An earlier bubble listener stops propagation of event1 so winit never receives it;
+        //        when event2 is later consumed, stale event1 ahead of it is discarded.
+        let blockNext = true;
+        const stopListener = event => {
+            if (blockNext) {
+                blockNext = false;
+                event.stopImmediatePropagation();
+            }
+        };
+        canvasWheels.unshift(stopListener);
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 50,
+            wheelDeltaX: 0,
+            wheelDeltaY: -150,
+            preventDefault() {},
+        });
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 120,
+            wheelDeltaX: 0,
+            wheelDeltaY: -120,
+            preventDefault() {},
+        });
+        canvasWheels.shift(); // remove stopListener
+        assert.equal(bridge.takeWheelMeta(h, 0, -120, out), true, 'event2 must match past stale stopped event1');
+        assert.deepEqual([...out], [0, 0, 120, 0, -120]);
+        assert.equal(bridge.takeWheelMeta(h, 0, -50, out), false, 'older unmatched event1 ahead of match must be discarded');
+
+        //    4b. When winit queues an event and calls stopImmediatePropagation(), the entry remains consumable.
+        const winitStopAndQueue = event => { event.stopImmediatePropagation(); };
+        canvasWheels.unshift(winitStopAndQueue);
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 66.67,
+            wheelDeltaX: 0,
+            wheelDeltaY: -120,
+            preventDefault() {},
+        });
+        canvasWheels.shift();
+        assert.equal(bridge.takeWheelMeta(h, 0, -66.67, out), true);
+        assert.deepEqual([...out], [0, 0, 66.67, 0, -120]);
+
+        // 5. Bounded FIFO cap (64): pushing 70 events drops the oldest 6 and retains the newest 64.
+        for (let i = 1; i <= 70; i++) {
+            canvas.dispatchEvent({
+                type: 'wheel',
+                target: canvas,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: i,
+                wheelDeltaX: 0,
+                wheelDeltaY: -120,
+                preventDefault() {},
+            });
+        }
+        assert.equal(bridge.takeWheelMeta(h, 0, -1, out), false, 'oldest overflowed entry must be dropped');
+        assert.equal(bridge.takeWheelMeta(h, 0, -6, out), false, '6th overflowed entry must be dropped');
+        assert.equal(bridge.takeWheelMeta(h, 0, -7, out), true, '7th entry is oldest retained within cap 64');
+        assert.equal(out[2], 7);
+        assert.equal(bridge.takeWheelMeta(h, 0, -70, out), true, 'newest entry must match and clear older entries');
+        assert.equal(out[2], 70);
+        assert.equal(bridge.takeWheelMeta(h, 0, -70, out), false);
+
+        // 6. Forwarded wheel events from a11y and nativeViews preserve original wheelDeltaX/wheelDeltaY,
+        //    do not double-push through the canvas capture listener, and survive queued delivery.
         const savedWheelEvent = globalThis.WheelEvent;
         Object.defineProperty(globalThis, 'WheelEvent', {
             value: class FakeWheelEvent {
@@ -9840,7 +9973,8 @@ test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on con
             writable: true,
         });
         try {
-            // 4a. Forwarded wheel from a11y overlay layer.
+            // 6a. Synchronous consume from a11y overlay layer (no double-push).
+            canvasWheels.unshift(syncWinitConsumer);
             seen.length = 0;
             h.a11y.dispatchEvent({
                 type: 'wheel',
@@ -9857,13 +9991,13 @@ test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on con
             assert.equal(seen.length, 1);
             assert.equal(seen[0].ok, true);
             assert.deepEqual(seen[0].vals, [0, 0, 80, 0, -120], 'a11y forwarded wheel must preserve original wheelDeltaY');
-            assert.equal(bridge.takeWheelMeta(h, out), false, 'forwarded wheel must clear metadata in finally');
+            assert.equal(bridge.takeWheelMeta(h, 0, -80, out), false, 'forwarded wheel must not double-push metadata');
 
-            // 4b. Forwarded wheel from nativeViews overlay layer.
+            // 6b. Queued delivery from nativeViews overlay layer (consumed after dispatch returns).
+            canvasWheels.shift();
             const clipEl = globalThis.document.createElement('div');
             const containerEl = globalThis.document.createElement('div');
             bridge.attachNativeView(h, 1, clipEl, containerEl);
-            seen.length = 0;
             h.nativeViews.dispatchEvent({
                 type: 'wheel',
                 target: containerEl,
@@ -9874,10 +10008,9 @@ test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on con
                 wheelDeltaY: 0,
                 preventDefault() {},
             });
-            assert.equal(seen.length, 1);
-            assert.equal(seen[0].ok, true);
-            assert.deepEqual(seen[0].vals, [0, 100, 0, -120, 0], 'nativeViews forwarded wheel must preserve original wheelDeltaX');
-            assert.equal(bridge.takeWheelMeta(h, out), false);
+            assert.equal(bridge.takeWheelMeta(h, -100, 0, out), true, 'forwarded nativeViews wheel must survive queued delivery');
+            assert.deepEqual([...out], [0, 100, 0, -120, 0], 'nativeViews forwarded wheel must preserve original wheelDeltaX');
+            assert.equal(bridge.takeWheelMeta(h, -100, 0, out), false, 'forwarded nativeViews wheel must not double-push');
         } finally {
             Object.defineProperty(globalThis, 'WheelEvent', { value: savedWheelEvent, configurable: true, writable: true });
         }
@@ -9885,7 +10018,7 @@ test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on con
         bridge.destroy(h);
     }
 
-    // 5. fitHeight mode also clears unconsumed wheel metadata in bubble phase and cleans up on destroy.
+    // 7. fitHeight mode retains queued wheel metadata until consumed, and destroy clears queue & listeners.
     const fit = setup({ fitHeight: true });
     try {
         fit.canvas.dispatchEvent({
@@ -9898,11 +10031,23 @@ test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on con
             wheelDeltaY: -120,
             preventDefault() {},
         });
-        assert.equal(bridge.takeWheelMeta(fit.h, out), false, 'fitHeight bubble cleanup must clear unconsumed wheel metadata');
+        assert.equal(bridge.takeWheelMeta(fit.h, 0, -100, out), true, 'fitHeight must retain queued wheel metadata');
+        assert.deepEqual([...out], [0, 0, 100, 0, -120]);
+
+        fit.canvas.dispatchEvent({
+            type: 'wheel',
+            target: fit.canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 90,
+            wheelDeltaX: 0,
+            wheelDeltaY: -120,
+            preventDefault() {},
+        });
     } finally {
         bridge.destroy(fit.h);
     }
     assert.equal((fit.canvas.listeners.get('wheel') ?? []).length, 0, 'destroy must remove canvas wheel listeners');
-    assert.equal(bridge.takeWheelMeta(fit.h, out), false);
+    assert.equal(bridge.takeWheelMeta(fit.h, 0, -90, out), false, 'destroy must clear queued wheel metadata');
     void win;
 });

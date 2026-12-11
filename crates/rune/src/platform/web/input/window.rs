@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use winit::event::{ElementState, TouchPhase, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::window::Window;
 
 use super::{performance_now, sync_key, sync_secondary, sync_wheel};
@@ -12,9 +12,15 @@ use crate::platform::web_math;
 
 impl Running {
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
-        let wheel_meta = matches!(event, WindowEvent::MouseWheel { .. })
-            .then(|| super::take_web_wheel_meta(&self.input.handle))
-            .flatten();
+        let wheel_meta = match event {
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. } => {
+                let scale = window.scale_factor();
+                (scale.is_finite() && scale > 0.0)
+                    .then(|| super::take_web_wheel_meta(&self.input.handle, pos.x / scale, pos.y / scale))
+                    .flatten()
+            }
+            _ => None,
+        };
         if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;

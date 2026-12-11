@@ -134,16 +134,28 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
         scroll_offset(&rt, "board"),
     );
 
-    // Fallback when legacy wheelDelta is absent or zero on Windows/Linux: exact 100/120 multiples
-    // classify as notches, while macOS without wheelDelta and non-multiples remain precise.
-    let synth_100 = web_px_input(0.0, 100.0, None, None, 1.0, plain, false);
-    assert!(synth_100.notch && !synth_100.precise && synth_100.ticks == Some(-1.0));
-    let synth_120 = web_px_input(0.0, -240.0, Some(0.0), Some(0.0), 1.0, plain, false);
-    assert!(synth_120.notch && !synth_120.precise && synth_120.ticks == Some(2.0));
-    let synth_mac = web_px_input(0.0, 100.0, None, None, 1.0, plain, true);
-    assert!(!synth_mac.notch && synth_mac.precise && synth_mac.ticks.is_none());
-    let synth_diag = web_px_input(100.0, 100.0, None, None, 1.0, plain, false);
-    assert!(!synth_diag.notch && synth_diag.precise && synth_diag.ticks.is_none());
+    // Dual-axis diagonal events (even exact 100/120 multiples with -120 wheelDelta on both axes)
+    // and DOM_DELTA_PIXEL events without legacy wheelDelta fields must NEVER classify as notches.
+    let reject_cases = [
+        (100.0_f32, 100.0_f32, Some(-120.0_f32), Some(-120.0_f32), false),
+        (100.0, 100.0, Some(-120.0), Some(-120.0), true),
+        (100.0, 100.0, Some(0.0), Some(-120.0), false),
+        (0.2, 100.0, Some(0.0), Some(-120.0), false),
+        (0.0, 100.0, Some(-120.0), Some(-120.0), false),
+        (0.0, 100.0, Some(-120.0), Some(0.0), false),
+        (0.0, 100.0, None, None, false),
+        (0.0, 100.0, None, None, true),
+        (0.0, -240.0, None, None, false),
+        (0.0, -240.0, Some(0.0), Some(0.0), false),
+        (100.0, 0.0, None, None, false),
+    ];
+    for (dx, dy, wdx, wdy, is_mac) in reject_cases {
+        let input = web_px_input(dx, dy, wdx, wdy, 1.0, plain, is_mac);
+        assert!(
+            !input.notch && input.precise && input.ticks.is_none(),
+            "dual-axis or absent wheelDelta must stay precise: dx={dx}, dy={dy}, wdx={wdx:?}, wdy={wdy:?}, mac={is_mac}: {input:?}",
+        );
+    }
 }
 
 #[test]
@@ -181,10 +193,10 @@ fn web_trackpad_pixel_deltas_stay_precise_and_land_immediately_without_ease() {
     assert_eq!(scroll_offset(&rt, "board").0, 43.0);
     assert!(!rt.frame(DT));
 
-    // WheelLock::DeltaKind mixed run: once a run is Precise, a subsequent synthetic 100 px
+    // WheelLock::DeltaKind mixed run: once a run is Precise, a subsequent mid-swipe notched
     // frame within RUN_IDLE stays precise (1:1, no ease) rather than oscillating into glide.
-    let stray = web_px_input(0.0, 100.0, None, None, 1.0, plain, false);
-    assert!(stray.notch, "standalone synthetic 100 px classifies as notch");
+    let stray = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, plain, false);
+    assert!(stray.notch && !stray.precise && stray.ticks == Some(-1.0));
     assert_eq!(web_wheel(rt.core_mut(), stray, false, false), (true, None));
     assert_eq!(scroll_offset(&rt, "board").0, 143.0, "active precise run must stay 1:1");
     assert!(!rt.frame(DT), "active precise run must not start WheelEase");
@@ -337,4 +349,97 @@ fn web_ctrl_wheel_pinch_stays_pinch_and_ctrl_alt_wheel_scrolls_as_notch() {
     assert!(settle_frames(&mut rt, 60));
     assert_eq!(rt.state.pinches.len(), 1);
     assert!((scroll_offset(&rt, "board").0 - 100.0).abs() < 1e-2);
+}
+
+#[test]
+fn latched_precise_trackpad_run_never_triggers_scroll_x_wheel() {
+    #[derive(Default)]
+    struct Seen {
+        events: Vec<(bool, bool, Option<f32>)>,
+    }
+    fn standalone_strip_view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        col()
+            .key("strip")
+            .size(300.0, 100.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .on_wheel(|s: &mut Seen, ev, _| {
+                s.events.push((ev.precise, ev.notch, ev.ticks));
+                false
+            })
+            .child(el().w(900.0).h(100.0))
+    }
+
+    // 1. Standalone scroll_x_wheel strip (no vertical scroller to mask via wheel_vertical_run):
+    //    once a trackpad swipe latches WheelLock::DeltaKind as Precise, a mid-swipe notched event
+    //    within RUN_IDLE has notch cleared, precise set to true, ticks cleared, and never scrolls X.
+    let mut rt = Runtime::new(Seen::default(), standalone_strip_view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 50.0);
+
+    let trackpad = web_px_input(0.0, 12.0, Some(0.0), Some(-36.0), 1.0, Mods::default(), false);
+    assert!(trackpad.precise && !trackpad.notch && trackpad.ticks.is_none());
+    assert_eq!(web_wheel(rt.core_mut(), trackpad, false, false), (true, None));
+    rt.frame(DT);
+    assert_eq!(rt.state.events, [(true, false, None)]);
+    assert_eq!(scroll_offset(&rt, "strip").1, 0.0);
+
+    let mid_swipe_notch = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, Mods::default(), false);
+    assert!(!mid_swipe_notch.precise && mid_swipe_notch.notch && mid_swipe_notch.ticks == Some(-1.0));
+    assert_eq!(web_wheel(rt.core_mut(), mid_swipe_notch, false, false), (true, None));
+    rt.frame(DT);
+    assert_eq!(
+        rt.state.events,
+        [(true, false, None), (true, false, None)],
+        "latched Precise run must clear notch/ticks and set precise=true on mid-swipe event",
+    );
+    assert!(settle_frames(&mut rt, 10));
+    assert_eq!(
+        scroll_offset(&rt, "strip").1,
+        0.0,
+        "latched trackpad run must never trigger El::scroll_x_wheel",
+    );
+
+    // After RUN_IDLE expires, a genuine discrete mouse-wheel notch triggers scroll_x_wheel normally.
+    rt.frame(1.0);
+    let real_notch = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, Mods::default(), false);
+    assert_eq!(web_wheel(rt.core_mut(), real_notch, false, false), (true, None));
+    rt.frame(DT);
+    assert_eq!(rt.state.events.last().copied(), Some((false, true, Some(-1.0))));
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_offset(&rt, "strip").1 - 100.0).abs() < 1e-2);
+
+    // 2. Strip inside vertical page (no on_wheel handler): a mid-swipe notched event during a
+    //    latched trackpad run scrolls the outer page 1:1 with zero ease and leaves strip at 0.
+    fn nested_strip_view(_: &(), _: &mut Cx<()>) -> El {
+        let strip = col()
+            .key("strip")
+            .w_full()
+            .h(100.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .child(el().w(900.0).h(100.0));
+        col()
+            .key("page")
+            .size(300.0, 300.0)
+            .scroll(ScrollSpec::default())
+            .child(col().w_full().h(1000.0).child(strip))
+    }
+    let mut nested = Runtime::new((), nested_strip_view, (300.0, 300.0), Env::new(true, 1.0));
+    nested.frame(0.0);
+    nested.pointer_move(50.0, 50.0);
+
+    // Start at top with an unmoved upward trackpad swipe so wheel_vertical_run does NOT latch page;
+    // then reverse downward with a mid-swipe notched event within RUN_IDLE.
+    let up_trackpad = web_px_input(0.0, -12.0, Some(0.0), Some(36.0), 1.0, Mods::default(), false);
+    assert_eq!(web_wheel(nested.core_mut(), up_trackpad, false, false), (true, None));
+    assert_eq!(scroll_offset(&nested, "page").0, 0.0);
+    assert_eq!(scroll_offset(&nested, "strip").1, 0.0);
+    assert!(!nested.frame(DT));
+
+    let down_stray = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, Mods::default(), false);
+    assert_eq!(web_wheel(nested.core_mut(), down_stray, false, false), (true, None));
+    assert_eq!(scroll_offset(&nested, "strip").1, 0.0, "strip must not hijack latched trackpad run");
+    assert_eq!(scroll_offset(&nested, "page").0, 100.0, "outer page must scroll 1:1 immediately");
+    assert!(!nested.frame(DT), "latched trackpad run must not start WheelEase");
 }

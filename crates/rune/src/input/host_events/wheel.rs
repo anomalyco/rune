@@ -197,19 +197,13 @@ pub(crate) fn decode_web_wheel_meta(buf: &[f64; 5]) -> Option<WebWheelMeta> {
     })
 }
 
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-fn exact_step(v: f32, step: f32) -> Option<f32> {
-    let a = v.abs();
-    if a < step - 0.01 {
-        return None;
-    }
-    let n = (a / step).round();
-    ((a - n * step).abs() < 0.01).then_some(n.copysign(v))
-}
-
 /// Classifies whether a browser `MouseScrollDelta::PixelDelta` came from a discrete notched mouse
 /// wheel (as Chromium and WebKit/Safari emit with `deltaMode === 0`) rather than a continuous
 /// touchpad/trackpad or free-spinning wheel.
+///
+/// Requires single-axis motion (`delta_x == 0.0` XOR `delta_y == 0.0`) with legacy
+/// `wheelDeltaX`/`wheelDeltaY` present on that axis as a non-zero multiple of `120` (excluding
+/// Blink/WebKit's continuous `wheelDelta ≈ -3 * delta` trackpad formula).
 ///
 /// Returns `Some(ticks)` in Rune's vertical tick sign convention (positive = wheel up / content
 /// down, matching `LineDelta`; `0.0` for horizontal-only notches) when discrete, or `None` to
@@ -218,7 +212,6 @@ fn exact_step(v: f32, step: f32) -> Option<f32> {
 pub(crate) fn web_pixel_delta_notch_ticks(
     delta: MouseScrollDelta,
     mods: crate::Mods,
-    is_mac: bool,
     meta: Option<WebWheelMeta>,
 ) -> Option<f32> {
     let MouseScrollDelta::PixelDelta(_) = delta else {
@@ -231,42 +224,41 @@ pub(crate) fn web_pixel_delta_notch_ticks(
     if meta.delta_mode != 0 || !meta.delta_x.is_finite() || !meta.delta_y.is_finite() {
         return None;
     }
-    if meta.delta_x == 0.0 && meta.delta_y == 0.0 {
+    // Require strictly single-axis CSS pixel delta so dual-axis diagonal events such as
+    // `(100, 100)` / `(-120, -120)` or sub-pixel diagonals never classify as a mouse notch.
+    if (meta.delta_x == 0.0) == (meta.delta_y == 0.0) {
         return None;
     }
-    let wdx = meta.wheel_delta_x.filter(|v| v.is_finite()).unwrap_or(0.0);
-    let wdy = meta.wheel_delta_y.filter(|v| v.is_finite()).unwrap_or(0.0);
-    if wdx != 0.0 || wdy != 0.0 {
-        let is_120_multiple = |wd: f32| {
-            let a = wd.abs();
-            a >= 119.99 && (a - (a / 120.0).round() * 120.0).abs() < 0.01
-        };
-        if (wdx != 0.0 && !is_120_multiple(wdx)) || (wdy != 0.0 && !is_120_multiple(wdy)) {
-            return None;
-        }
-        // Reject diagonal trackpad deltas where one axis had a tiny sub-pixel delta whose rounded
-        // `wheelDelta` became zero while the other landed on a multiple of 120.
-        if meta.delta_x != 0.0 && meta.delta_y != 0.0 && (wdx == 0.0 || wdy == 0.0) {
-            return None;
-        }
-        // Reject Blink/WebKit's continuous trackpad formula (`wheelDelta ≈ -3 * delta`, e.g. a
-        // fast 40 px swipe producing `wheelDeltaY = -120`).
-        if (wdx != 0.0 && (wdx + 3.0 * meta.delta_x).abs() <= 0.55)
-            || (wdy != 0.0 && (wdy + 3.0 * meta.delta_y).abs() <= 0.55)
-        {
-            return None;
-        }
-        return Some(clean_zero(wdy / 120.0));
+    // Require legacy `wheelDeltaX`/`wheelDeltaY` to be present (Chromium & WebKit/Safari expose
+    // them on `DOM_DELTA_PIXEL`; Firefox uses `DOM_DELTA_LINE`).
+    let (wdx, wdy) = match (meta.wheel_delta_x, meta.wheel_delta_y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => (x, y),
+        (Some(x), None) if x.is_finite() && meta.delta_y == 0.0 => (x, 0.0),
+        (None, Some(y)) if y.is_finite() && meta.delta_x == 0.0 => (0.0, y),
+        _ => return None,
+    };
+    // Require single-axis `wheelDelta` aligned with the active CSS delta axis.
+    if (wdx == 0.0) == (wdy == 0.0) {
+        return None;
     }
-    // Fallback when legacy `wheelDeltaX`/`wheelDeltaY` are absent or zero (e.g. headless/synthetic
-    // `WheelEvent` or spec-only browser) on Windows/Linux: single-axis exact multiples of the
-    // standard 100 px or 120 px Chromium/Windows pixel wheel step.
-    if !is_mac && (meta.delta_x == 0.0) != (meta.delta_y == 0.0) {
-        let d = if meta.delta_y != 0.0 { meta.delta_y } else { meta.delta_x };
-        let step_ticks = exact_step(d, 100.0).or_else(|| exact_step(d, 120.0))?;
-        return Some(if meta.delta_y != 0.0 { clean_zero(-step_ticks) } else { 0.0 });
+    if (meta.delta_x != 0.0 && wdx == 0.0) || (meta.delta_y != 0.0 && wdy == 0.0) {
+        return None;
     }
-    None
+    let (d, wd) = if meta.delta_y != 0.0 {
+        (meta.delta_y, wdy)
+    } else {
+        (meta.delta_x, wdx)
+    };
+    let a = wd.abs();
+    if a < 119.99 || (a - (a / 120.0).round() * 120.0).abs() >= 0.01 {
+        return None;
+    }
+    // Reject Blink/WebKit's continuous trackpad formula (`wheelDelta ≈ -3 * delta`, e.g. a
+    // fast 40 px swipe producing `wheelDeltaY = -120`).
+    if (wd + 3.0 * d).abs() <= 0.55 {
+        return None;
+    }
+    Some(clean_zero(wdy / 120.0))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -311,7 +303,7 @@ pub(crate) fn web_mouse_wheel_input_with_meta(
             pinch: false,
         },
     );
-    if let Some(ticks) = web_pixel_delta_notch_ticks(delta, mods, is_mac, meta) {
+    if let Some(ticks) = web_pixel_delta_notch_ticks(delta, mods, meta) {
         input.precise = false;
         input.notch = true;
         input.ticks = Some(ticks);

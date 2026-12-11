@@ -4,6 +4,8 @@ const MAX_TOUCH_TIMESTAMPS = 64;
 const TOUCH_RING_MASK = MAX_TOUCH_TIMESTAMPS - 1;
 // 10 W3C Pointer Events Level 3 telemetry lanes + raw pointerId + timeStamp.
 const TOUCH_SAMPLE_STRIDE = 12;
+const MAX_WHEEL_META = 64;
+const WHEEL_META_DELTA_EPS = 0.05;
 // Matches `KeyPlatform::from_browser_platform` (`crates/rune-edit/src/keys.rs`): prefers
 // `navigator.userAgentData.platform` (skipping empty or case-insensitive "unknown"), falling back
 // to `navigator.platform`.
@@ -481,9 +483,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         fullScreen: false,
-        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, lastWheelMeta: null, wheelMetaBuf: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
+        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
-        forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
+        forwarding: false, forwardingWheel: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
         visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, resettingScroll: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false,
@@ -1580,17 +1582,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             meta: event.metaKey,
         });
     };
-    // Capture raw WheelEvent metadata (`deltaMode`, `deltaX`, `deltaY`, `wheelDeltaX`,
-    // `wheelDeltaY`) synchronously before winit's bubble-phase canvas listener maps
-    // `DOM_DELTA_PIXEL` into `MouseScrollDelta::PixelDelta` and discards wheel tick units.
+    // Capture raw `DOM_DELTA_PIXEL` `WheelEvent` metadata (`deltaMode`, `deltaX`, `deltaY`,
+    // `wheelDeltaX`, `wheelDeltaY`) synchronously in a bounded FIFO queue before winit's
+    // bubble-phase canvas listener runs or queues the wheel while its runner is busy.
     listen(canvas, 'wheel', event => {
-        if (!h.forwarding) recordWheelMeta(h, event);
+        if (!h.forwardingWheel) recordWheelMeta(h, event);
     }, { capture: true, passive: true });
     if (!fitHeight) {
         // Ctrl+wheel (a touchpad's pinch) is the browser's zoom unless Rune pinched something with
         // it: Rune hears the wheel first (winit's listener is older) and says so (`syncWheel`).
         listen(canvas, 'wheel', event => {
-            h.lastWheelMeta = null;
             forwardPageWheel(event);
             const used = h.wheelUsed;
             h.wheelUsed = false;
@@ -1635,7 +1636,6 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         }
     } else {
         listen(canvas, 'wheel', event => {
-            h.lastWheelMeta = null;
             forwardPageWheel(event);
         }, { passive: true });
     }
@@ -2938,13 +2938,13 @@ export function syncWheel(h, used) {
     h.wheelUsed = used;
 }
 
-// Consumes the raw `WheelEvent` metadata captured before winit's canvas listener ran, writing
+// Consumes the oldest queued `DOM_DELTA_PIXEL` `WheelEvent` metadata whose logical pixel delta
+// `(-deltaX, -deltaY)` matches `(expectedDeltaX, expectedDeltaY)` within `0.05` px, discarding
+// any older unmatched/stale entries ahead of the match. Writes
 // `[deltaMode, deltaX, deltaY, wheelDeltaX, wheelDeltaY]` into `out` (`NaN` for absent legacy
-// `wheelDelta*` fields) and clearing it so stale metadata never leaks into later events.
-export function takeWheelMeta(h, out) {
-    const meta = h.lastWheelMeta;
-    h.lastWheelMeta = null;
-    if (!meta) {
+// `wheelDelta*` fields) and returns `true` on match, or writes `NaN`s and returns `false`.
+export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
+    const clearOut = () => {
         if (out && out.length >= 5) {
             out[0] = Number.NaN;
             out[1] = Number.NaN;
@@ -2952,8 +2952,28 @@ export function takeWheelMeta(h, out) {
             out[3] = Number.NaN;
             out[4] = Number.NaN;
         }
+    };
+    const queue = h?.wheelMetaQueue;
+    if (!queue || queue.length === 0 || !Number.isFinite(expectedDeltaX) || !Number.isFinite(expectedDeltaY)) {
+        clearOut();
         return false;
     }
+    let matchIdx = -1;
+    for (let i = 0; i < queue.length; i++) {
+        const entry = queue[i];
+        if (entry[0] === 0
+            && Math.abs(-entry[1] - expectedDeltaX) <= WHEEL_META_DELTA_EPS
+            && Math.abs(-entry[2] - expectedDeltaY) <= WHEEL_META_DELTA_EPS) {
+            matchIdx = i;
+            break;
+        }
+    }
+    if (matchIdx < 0) {
+        clearOut();
+        return false;
+    }
+    const meta = queue[matchIdx];
+    queue.splice(0, matchIdx + 1);
     if (out && out.length >= 5) {
         out[0] = meta[0];
         out[1] = meta[1];
@@ -3099,28 +3119,18 @@ function placeField(field, [x, y, w, height], shiftY = 0) {
 }
 
 function recordWheelMeta(h, event) {
-    if (!event) {
-        h.lastWheelMeta = null;
-        return;
-    }
+    if (!event) return;
     const mode = typeof event.deltaMode === 'number' && Number.isFinite(event.deltaMode) && event.deltaMode >= 0
         ? Math.trunc(event.deltaMode)
         : 0;
+    if (mode !== 0) return;
     const dx = typeof event.deltaX === 'number' && Number.isFinite(event.deltaX) ? event.deltaX : 0;
     const dy = typeof event.deltaY === 'number' && Number.isFinite(event.deltaY) ? event.deltaY : 0;
     const wdx = typeof event.wheelDeltaX === 'number' && Number.isFinite(event.wheelDeltaX) ? event.wheelDeltaX : Number.NaN;
     const wdy = typeof event.wheelDeltaY === 'number' && Number.isFinite(event.wheelDeltaY) ? event.wheelDeltaY : Number.NaN;
-    let buf = h.wheelMetaBuf;
-    if (!buf) {
-        buf = new Float64Array(5);
-        h.wheelMetaBuf = buf;
-    }
-    buf[0] = mode;
-    buf[1] = dx;
-    buf[2] = dy;
-    buf[3] = wdx;
-    buf[4] = wdy;
-    h.lastWheelMeta = buf;
+    const queue = h.wheelMetaQueue;
+    if (queue.length >= MAX_WHEEL_META) queue.shift();
+    queue.push([mode, dx, dy, wdx, wdy]);
 }
 
 function forwardWheelToCanvas(h, event) {
@@ -3145,13 +3155,15 @@ function forwardWheelToCanvas(h, event) {
         : Object.assign({ type: 'wheel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
     // Record the original event's raw wheel metadata before dispatching the synthetic WheelEvent,
     // because `new WheelEvent(...)` does not carry legacy `wheelDeltaX` / `wheelDeltaY`.
+    // Guard with `forwardingWheel` so the canvas capture listener does not double-push.
     recordWheelMeta(h, event);
     h.forwarding = true;
+    h.forwardingWheel = true;
     let notCancelled;
     try { notCancelled = h.canvas.dispatchEvent(forwarded); }
     finally {
+        h.forwardingWheel = false;
         h.forwarding = false;
-        h.lastWheelMeta = null;
     }
     if (notCancelled === false || forwarded.defaultPrevented) event.preventDefault();
 }
@@ -5678,8 +5690,8 @@ export function destroy(h) {
     h.touchLen = 0;
     h.pointerMoveTelemetry.length = 0;
     h.lastPointerTelemetry = null;
-    h.lastWheelMeta = null;
-    h.wheelMetaBuf = null;
+    h.wheelMetaQueue.length = 0;
+    h.forwardingWheel = false;
     h.activeTouchId = null;
     cancelA11y(h);
     for (const remove of h.listeners) remove();
