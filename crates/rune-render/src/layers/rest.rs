@@ -186,7 +186,15 @@ impl Renderer {
             pool("layer-spare", &mut l.spare.iter().map(Self::target_bytes)),
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
             pool("glyph-atlas", &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes)),
-            pool("image-pages", &mut self.images.iter().flatten().map(|p| texture_bytes(&p.0))),
+            {
+                let mut n = 0usize;
+                let mut bytes = 0u64;
+                self.for_each_unique_image_texture(|_, t| {
+                    n += 1;
+                    bytes += texture_bytes(t);
+                });
+                format!("image-pages {n} {bytes}\n")
+            },
             self.format_residency_pools(),
         ].concat();
         *POOLS.lock().unwrap_or_else(|e| e.into_inner()) = out;

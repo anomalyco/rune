@@ -31,7 +31,7 @@ fn store_mips_if_current_inner(
     ticket: u64,
     mips: Arc<crate::Decoded>,
 ) -> bool {
-    let (width, height) = (mips.mips[0].width, mips.mips[0].height);
+    let [width, height] = mips.size().unwrap_or([0, 0]);
     let replaced = {
         let mut frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
         if inner.ticket.load(Ordering::Acquire) != ticket {
@@ -290,7 +290,7 @@ impl Pixels {
         if let Some(motion) = &mips.motion {
             motion.attach_source(&self.source);
         }
-        let (width, height) = (mips.mips[0].width, mips.mips[0].height);
+        let [width, height] = mips.size().unwrap_or([0, 0]);
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
@@ -309,7 +309,7 @@ impl Pixels {
 
     /// Stores initial `with_gpu_only(true)` decoded pixels without notifying subscribers.
     pub(crate) fn store_gpu_only(&self, handle: Arc<crate::GpuOnlyImage>, decoded: Arc<crate::Decoded>) {
-        let (width, height) = (decoded.mips[0].width, decoded.mips[0].height);
+        let [width, height] = decoded.size().unwrap_or([0, 0]);
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
@@ -324,7 +324,7 @@ impl Pixels {
     /// Installs re-decoded `with_gpu_only(true)` CPU pixels without bumping `frame.generation`
     /// when dimensions are unchanged so other atlases with valid GPU slots never re-upload.
     pub(crate) fn restore_gpu_only(&self, handle: Arc<crate::GpuOnlyImage>, decoded: Arc<crate::Decoded>) {
-        let (width, height) = (decoded.mips[0].width, decoded.mips[0].height);
+        let [width, height] = decoded.size().unwrap_or([0, 0]);
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(frame.data, FrameData::GpuOnly { .. }) {

@@ -10,6 +10,7 @@ pub(crate) mod animated;
 mod app_icon;
 mod atlas;
 mod avif;
+mod blocks;
 mod cache;
 #[doc(hidden)]
 pub mod color_info;
@@ -33,6 +34,7 @@ mod icc;
 mod icc_tests;
 mod image;
 mod jxl;
+pub(crate) mod ktx2;
 mod limits;
 mod lottie;
 #[cfg(test)]
@@ -56,6 +58,9 @@ mod tests;
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
+#[doc(hidden)]
+pub use blocks::BlockPageMeta;
+pub use blocks::{BlockFormat, Blocks};
 pub use cache::{ImageCache, RgbaError};
 pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
@@ -172,6 +177,16 @@ pub(crate) struct MipChain {
 }
 
 impl MipChain {
+    pub(crate) fn empty() -> Self {
+        Self {
+            mip0: Mip { width: 0, height: 0, pixels: Box::new([]) },
+            mip1: None,
+            _base_lease: procwatch::Lease::empty(&IMAGE_CACHES_GAUGE),
+            sub: OnceLock::new(),
+            single_level: true,
+        }
+    }
+
     pub(crate) fn from_mip0(mip0: Mip) -> Self {
         let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
         Self { mip0, mip1: None, _base_lease: lease, sub: OnceLock::new(), single_level: false }
@@ -208,7 +223,7 @@ impl MipChain {
 
     #[inline]
     pub(crate) fn first(&self) -> Option<&Mip> {
-        Some(&self.mip0)
+        (!self.is_empty()).then_some(&self.mip0)
     }
 
     #[inline]
@@ -314,17 +329,57 @@ impl std::ops::Index<usize> for MipChain {
 pub(crate) struct Decoded {
     /// The image, or an animation's first frame (mip 0 eager, sub-mips lazy).
     pub mips: MipChain,
+    /// Block-compressed mip chain (ASTC LDR or BC7) when loaded from KTX2 or `ImageCache::blocks`.
+    pub blocks: Option<Box<blocks::BlockMipChain>>,
     /// An animation's other frames and timing.
     pub motion: Option<Box<animated::Motion>>,
     /// Intrinsic logical dimensions in CSS pixels when distinct from mip 0 (SVG documents).
     pub intrinsic: Option<[f32; 2]>,
-    /// Colour gamut of the stored 8-bit pixels (`Srgb` or `DisplayP3`).
+    /// Colour gamut of the stored pixels (`Srgb`, `DisplayP3`, or `Bt2020`).
     pub gamut: ColorGamut,
 }
 impl Decoded {
+    pub(crate) fn from_blocks(chain: blocks::BlockMipChain, gamut: ColorGamut) -> Self {
+        Self {
+            mips: MipChain::empty(),
+            blocks: Some(Box::new(chain)),
+            motion: None,
+            intrinsic: None,
+            gamut,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn size(&self) -> Option<[u32; 2]> {
+        if let Some(b) = self.blocks.as_deref() {
+            Some(b.size)
+        } else {
+            self.mips.first().map(|m| [m.width, m.height])
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_non_empty(&self) -> bool {
+        self.blocks.is_some() || !self.mips.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn mip_count(&self) -> usize {
+        self.blocks.as_deref().map_or_else(|| self.mips.len(), blocks::BlockMipChain::mip_count)
+    }
+
+    #[inline]
+    pub(crate) fn select_level(&self, drawn: [f32; 2]) -> Option<usize> {
+        self.blocks
+            .as_deref()
+            .map_or_else(|| self.mips.select_level(drawn), |b| b.select_level(drawn))
+    }
+
     pub(crate) fn decoded_bytes(&self) -> usize {
-        self.mips
-            .materialized_bytes()
+        self.blocks
+            .as_deref()
+            .map_or(0, |b| b.total_bytes)
+            .saturating_add(self.mips.materialized_bytes())
             .saturating_add(self.motion.as_deref().map_or(0, animated::Motion::decoded_bytes))
     }
 }

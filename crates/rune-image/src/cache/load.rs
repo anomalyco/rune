@@ -93,6 +93,19 @@ impl ImageCache {
     /// assert_eq!(first.wait(), Ok([16, 16]));
     /// # }
     /// ```
+    /// Registers a caller-supplied block-compressed mip chain (`ASTC` LDR or `BC7`) under a
+    /// 32-byte content `key` without opening a file or expanding blocks to RGBA.
+    ///
+    /// Validation completes synchronously without spawning a decoder worker, and a live cache hit
+    /// for `key` returns immediately in O(1).
+    pub fn blocks(&self, key: ImageId, blocks: crate::Blocks) -> Image {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-blocks\0");
+        hash.update(&key);
+        let id = *hash.finalize().as_bytes();
+        self.request_lazy(id, || Input::Blocks(Box::new(blocks)))
+    }
+
     pub fn load_keyed(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-keyed\0");

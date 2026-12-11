@@ -53,7 +53,7 @@ pub(crate) fn mip_chain_with_options(
     } else {
         MipChain::from_mip0(mip0)
     };
-    Ok(Decoded { mips, motion: None, intrinsic, gamut })
+    Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut })
 }
 
 /// Eagerly builds every mip level down to `1 × 1` into a flat `Vec<Mip>` (used by bounded
@@ -384,7 +384,7 @@ impl<'a> MipSteps<'a> {
     }
 
     pub(super) fn finish(self) -> Decoded {
-        Decoded { mips: MipChain::from_eager(self.mips), motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
+        Decoded { mips: MipChain::from_eager(self.mips), blocks: None, motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
     }
 }
 

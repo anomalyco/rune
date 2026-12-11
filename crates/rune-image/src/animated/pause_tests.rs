@@ -18,6 +18,7 @@ fn eager_image(seed: u8, colors: &[[u8; 4]], ends: Vec<f64>) -> Image {
     let first = chains.next().unwrap();
     let decoded = Decoded {
         mips: first,
+        blocks: None,
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, None))),
         intrinsic: None,
         gamut: ColorGamut::Srgb,

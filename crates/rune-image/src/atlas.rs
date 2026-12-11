@@ -10,9 +10,11 @@ use crate::place::ImageFilter;
 use crate::slots::{Slot, Slots};
 
 mod allocate;
+mod blocks;
 mod lifecycle;
 mod upload;
 
+pub use blocks::BlockUpload;
 pub use crate::shelf::ImagePage;
 pub use upload::{DirtyAtlasRect, DirtyImages};
 
@@ -265,6 +267,30 @@ impl ImageAtlas {
             Chain(&'a crate::MipChain),
             Slice(&'a [crate::Mip]),
             Raw(&'a [u8]),
+        }
+        enum BlockDispatch {
+            Retained(Arc<crate::Decoded>),
+            GpuOnly(Arc<crate::GpuOnlyImage>, Option<Arc<crate::Decoded>>, crate::blocks::BlockGpuOnlyMeta),
+        }
+        let block_dispatch = match &data {
+            FrameData::Mips(decoded) if decoded.blocks.is_some() => Some(BlockDispatch::Retained(Arc::clone(decoded))),
+            FrameData::GpuOnly { handle, decoded } if handle.meta.block.is_some() => Some(BlockDispatch::GpuOnly(
+                Arc::clone(handle),
+                decoded.clone(),
+                handle.meta.block.unwrap(),
+            )),
+            _ => None,
+        };
+        if let Some(dispatch) = block_dispatch {
+            return match dispatch {
+                BlockDispatch::Retained(decoded) => {
+                    let blocks = decoded.blocks.as_deref().unwrap();
+                    self.place_block_image(pixels, drawn, filter, limit, generation, data, blocks, decoded.gamut)
+                }
+                BlockDispatch::GpuOnly(handle, decoded, bmeta) => {
+                    self.place_block_gpu_only(pixels, drawn, filter, limit, generation, data, &handle, decoded.as_ref(), bmeta)
+                }
+            };
         }
         let source: MipSource<'_> = match &data {
             FrameData::Mips(decoded) => {

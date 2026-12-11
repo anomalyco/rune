@@ -1,0 +1,358 @@
+//! End-to-end GPU (`Rgba8UnormSrgb`, `Rgba16Float` wide-color) and CPU (`CpuPainter`) tests
+//! for KTX2 and `ImageCache::blocks` ASTC LDR / BC7 block-compressed images (#6106).
+
+use std::sync::Arc;
+
+use crate::render::{Gpu, Offscreen, Renderer, cpu_boot};
+use crate::{
+    BlockFormat, Blocks, Color, ColorGamut, Env, ImageCache, ImageFilter, ImageLimits, Pixels,
+    Runtime, el, row,
+};
+
+fn astc_void_extent(rgba: [u8; 4], srgb: bool) -> [u8; 16] {
+    let mut blk = [0u8; 16];
+    let lo: u64 = 0xFFFF_FFFF_FFFF_FDFC;
+    blk[0..8].copy_from_slice(&lo.to_le_bytes());
+    let expand = |c: u8| -> u16 { (u16::from(c) << 8) | u16::from(c) };
+    let r = if srgb { (u16::from(rgba[0]) << 8) | 0x80 } else { expand(rgba[0]) };
+    let g = if srgb { (u16::from(rgba[1]) << 8) | 0x80 } else { expand(rgba[1]) };
+    let b = if srgb { (u16::from(rgba[2]) << 8) | 0x80 } else { expand(rgba[2]) };
+    let a = expand(rgba[3]);
+    blk[8..10].copy_from_slice(&r.to_le_bytes());
+    blk[10..12].copy_from_slice(&g.to_le_bytes());
+    blk[12..14].copy_from_slice(&b.to_le_bytes());
+    blk[14..16].copy_from_slice(&a.to_le_bytes());
+    blk
+}
+
+fn bc7_solid_mode6(rgba: [u8; 4]) -> [u8; 16] {
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    let mut pos = 0u32;
+    let mut push = |val: u32, bits: u32| {
+        let v = u64::from(val) & ((1u64 << bits) - 1);
+        if pos + bits <= 64 {
+            lo |= v << pos;
+        } else if pos >= 64 {
+            hi |= v << (pos - 64);
+        } else {
+            lo |= v << pos;
+            hi |= v >> (64 - pos);
+        }
+        pos += bits;
+    };
+    push(0b100_0000, 7);
+    for &c in &rgba {
+        push(u32::from(c >> 1), 7);
+        push(u32::from(c >> 1), 7);
+    }
+    push(u32::from(rgba[0] & 1), 1);
+    push(u32::from(rgba[0] & 1), 1);
+    push(0, 3);
+    for _ in 1..16 {
+        push(0, 4);
+    }
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&lo.to_le_bytes());
+    out[8..16].copy_from_slice(&hi.to_le_bytes());
+    out
+}
+
+fn build_uncompressed_ktx2(
+    vk_format: u32,
+    width: u32,
+    height: u32,
+    levels: &[Vec<u8>],
+    primaries: u8,
+    transfer: u8,
+    premultiplied: bool,
+) -> Vec<u8> {
+    let mut dfd = Vec::new();
+    dfd.extend_from_slice(&28u32.to_le_bytes());
+    dfd.extend_from_slice(&0u32.to_le_bytes());
+    dfd.extend_from_slice(&((24u32 << 16) | 2u32).to_le_bytes());
+    let w2 = (u32::from(primaries) << 8)
+        | (u32::from(transfer) << 16)
+        | (u32::from(premultiplied) << 24);
+    dfd.extend_from_slice(&w2.to_le_bytes());
+    dfd.extend_from_slice(&[0u8; 12]);
+
+    let level_count = levels.len();
+    let dfd_offset = 80 + level_count * 24;
+    let data_base = (dfd_offset + dfd.len()).next_multiple_of(16);
+    let mut index = vec![(0u64, 0u64, 0u64); level_count];
+    let mut data = Vec::new();
+    for lv in (0..level_count).rev() {
+        while !(data_base + data.len()).is_multiple_of(16) {
+            data.push(0);
+        }
+        let off = (data_base + data.len()) as u64;
+        data.extend_from_slice(&levels[lv]);
+        let len = levels[lv].len() as u64;
+        index[lv] = (off, len, len);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\xABKTX 20\xBB\r\n\x1A\n");
+    out.extend_from_slice(&vk_format.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(level_count as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(dfd_offset as u32).to_le_bytes());
+    out.extend_from_slice(&(dfd.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    for (off, len, uncomp) in index {
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&uncomp.to_le_bytes());
+    }
+    out.extend_from_slice(&dfd);
+    while out.len() < data_base {
+        out.push(0);
+    }
+    out.extend_from_slice(&data);
+    out
+}
+
+fn fill_blocks(w: u32, h: u32, blk: [u8; 16]) -> Vec<u8> {
+    let n = w.div_ceil(4) as usize * h.div_ceil(4) as usize;
+    let mut out = Vec::with_capacity(n * 16);
+    for _ in 0..n {
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+#[test]
+fn astc_gpu_upload_no_expansion_gpu_only_and_software_fallback_parity() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let cache = ImageCache::new(Arc::new(|| {}));
+    // 512x288 ASTC 4x4 sRGB 10-level mip chain (distinct solid colour per mip level: 196,752 B).
+    let mip_colors: [[u8; 4]; 10] = [
+        [220, 40, 60, 255],
+        [40, 200, 80, 255],
+        [30, 110, 230, 255],
+        [240, 190, 20, 255],
+        [180, 50, 210, 255],
+        [60, 210, 200, 255],
+        [120, 120, 120, 255],
+        [200, 100, 50, 255],
+        [50, 100, 200, 255],
+        [255, 255, 255, 255],
+    ];
+    let mut levels = Vec::with_capacity(10);
+    let mut w = 512u32;
+    let mut h = 288u32;
+    for color in mip_colors {
+        levels.push(fill_blocks(w, h, astc_void_extent(color, true)));
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    let ktx = build_uncompressed_ktx2(158, 512, 288, &levels, 1, 2, false);
+    let img = cache.load_with_limits(ktx.clone(), ImageLimits::new().with_gpu_only(true));
+    assert_eq!(img.wait(), Ok([512, 288]));
+    assert_eq!(img.decoded_bytes(), 196_752);
+
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = Renderer::new(&gpu.device, format);
+    let has_astc = gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+
+    let mut rt = Runtime::new(
+        img.clone(),
+        |img, _| el().size(512.0, 288.0).pixels(img.pixels()).image_filter(ImageFilter::Nearest),
+        (512.0, 288.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(false);
+    let target = Offscreen::with_format(&gpu.device, 512, 288, format);
+    for _ in 0..3 {
+        rt.frame(0.0);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    }
+    assert_eq!(img.decoded_bytes(), 0, "with_gpu_only(true) drops block bytes after frame 1");
+    if has_astc {
+        assert_eq!(renderer.image_texture_bytes(), 196_752);
+    } else {
+        assert_eq!(renderer.image_texture_bytes(), 512 * 288 * 4);
+    }
+    let native_px = target.read(&gpu.device);
+    assert!((i32::from(native_px[0]) - 220).abs() <= 1);
+    assert!((i32::from(native_px[1]) - 40).abs() <= 1);
+    assert!((i32::from(native_px[2]) - 60).abs() <= 1);
+
+    // Draw at 128x72 (Linear) -> picks level 2 ([30, 110, 230, 255]) from the same GPU texture!
+    let img_retained = cache.load(ktx);
+    assert_eq!(img_retained.wait(), Ok([512, 288]));
+    let mut rt_lv2 = Runtime::new(
+        img_retained.clone(),
+        |img, _| el().size(128.0, 72.0).pixels(img.pixels()).image_filter(ImageFilter::Linear),
+        (128.0, 72.0),
+        Env::new(true, 1.0),
+    );
+    rt_lv2.set_srgb_blend(false);
+    rt_lv2.frame(0.0);
+    let target_lv2 = Offscreen::with_format(&gpu.device, 128, 72, format);
+    let mut ren_lv2 = Renderer::new(&gpu.device, format);
+    ren_lv2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_lv2, &mut rt_lv2);
+    let lv2_px = target_lv2.read(&gpu.device);
+    assert!((i32::from(lv2_px[0]) - 30).abs() <= 1, "level 2 r={}", lv2_px[0]);
+    assert!((i32::from(lv2_px[1]) - 110).abs() <= 1, "level 2 g={}", lv2_px[1]);
+    assert!((i32::from(lv2_px[2]) - 230).abs() <= 1, "level 2 b={}", lv2_px[2]);
+
+    // Force software fallback by disabling ASTC feature via test hook: readback matches within 1/255
+    // and gauge grows by RGBA bytes (128 * 72 * 4 = 36,864).
+    let mut ren_fb = Renderer::new(&gpu.device, format);
+    ren_fb.set_disabled_compression_features(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let mut rt_fb = Runtime::new(
+        img_retained,
+        |img, _| el().size(128.0, 72.0).pixels(img.pixels()).image_filter(ImageFilter::Linear),
+        (128.0, 72.0),
+        Env::new(true, 1.0),
+    );
+    rt_fb.set_srgb_blend(false);
+    rt_fb.frame(0.0);
+    ren_fb.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_lv2, &mut rt_fb);
+    assert_eq!(ren_fb.image_texture_bytes(), 128 * 72 * 4);
+    let fb_px = target_lv2.read(&gpu.device);
+    for ch in 0..4 {
+        assert!((i32::from(fb_px[ch]) - i32::from(lv2_px[ch])).abs() <= 1);
+    }
+
+    // CpuPainter also draws the ASTC image cleanly via software decode (never blank!).
+    let scene = cpu_boot::Scene::new(&rt_fb.instances, &rt_fb.text.atlas, &rt_fb.images, (128, 72), [0.0; 4]).srgb_blend(true);
+    let mut cpu_bgra = vec![0u8; 128 * 72 * 4];
+    cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_bgra, 128, 72), 1).unwrap();
+    // cpu_boot::Target writes BGRA8.
+    assert!((i32::from(cpu_bgra[2]) - 30).abs() <= 2);
+    assert!((i32::from(cpu_bgra[1]) - 110).abs() <= 2);
+    assert!((i32::from(cpu_bgra[0]) - 230).abs() <= 2);
+}
+
+#[test]
+fn display_p3_and_premul_vs_straight_block_images_match_pixels() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // (a) 4x4 Display P3 red void-extent ASTC KTX2 on Rgba16Float wide-colour surface.
+    let p3_blk = astc_void_extent([255, 0, 0, 255], true).to_vec();
+    let p3_ktx = build_uncompressed_ktx2(158, 4, 4, &[p3_blk], 10, 2, false);
+    let p3_img = cache.load(p3_ktx);
+    assert_eq!(p3_img.wait(), Ok([4, 4]));
+    assert_eq!(p3_img.gamut(), ColorGamut::DisplayP3);
+
+    let p3_pixels = Pixels::new();
+    p3_pixels.set_gamut(4, 4, [255, 0, 0, 255].repeat(16), ColorGamut::DisplayP3);
+
+    let mut rt = Runtime::new(
+        (p3_img, p3_pixels),
+        |(ktx, px), _| {
+            row()
+                .size(16.0, 8.0)
+                .fill(Color::BLACK)
+                .child(el().size(8.0, 8.0).pixels(ktx.pixels()).image_filter(ImageFilter::Nearest))
+                .child(el().size(8.0, 8.0).pixels(px).image_filter(ImageFilter::Nearest))
+        },
+        (16.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let mut renderer = Renderer::new(&gpu.device, format);
+    let target = Offscreen::with_format(&gpu.device, 16, 8, format);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let bytes = target.read(&gpu.device);
+    let sample = |x: u32, y: u32| -> [f32; 4] {
+        let at = ((y * 16 + x) * 8) as usize;
+        [
+            half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32(),
+            half::f16::from_le_bytes([bytes[at + 2], bytes[at + 3]]).to_f32(),
+            half::f16::from_le_bytes([bytes[at + 4], bytes[at + 5]]).to_f32(),
+            half::f16::from_le_bytes([bytes[at + 6], bytes[at + 7]]).to_f32(),
+        ]
+    };
+    let ktx_p3 = sample(4, 4);
+    let ref_p3 = sample(12, 4);
+    assert!((ktx_p3[0] - 1.2249).abs() < 0.005, "P3 red r={}", ktx_p3[0]);
+    assert!((ktx_p3[1] - (-0.0421)).abs() < 0.005, "P3 red g={}", ktx_p3[1]);
+    assert!((ktx_p3[2] - (-0.0196)).abs() < 0.005, "P3 red b={}", ktx_p3[2]);
+    for c in 0..4 {
+        assert!((ktx_p3[c] - ref_p3[c]).abs() < 0.003);
+    }
+
+    // (b) Translucent edge: straight alpha vs linear-light premultiplied sRGB over white & black.
+    // Straight colour [255, 255, 255, 128] -> linear premul sRGB-encoded is [188, 188, 188, 128].
+    let straight_blk = bc7_solid_mode6([254, 254, 254, 128]);
+    let premul_blk = bc7_solid_mode6([188, 188, 188, 128]);
+    let straight_img = cache.blocks(
+        [1u8; 32],
+        Blocks {
+            format: BlockFormat::Bc7,
+            size: [8, 8],
+            levels: vec![Arc::from(fill_blocks(8, 8, straight_blk))],
+            gamut: ColorGamut::Srgb,
+            srgb: true,
+            premultiplied: false,
+        },
+    );
+    let premul_img = cache.blocks(
+        [2u8; 32],
+        Blocks {
+            format: BlockFormat::Bc7,
+            size: [8, 8],
+            levels: vec![Arc::from(fill_blocks(8, 8, premul_blk))],
+            gamut: ColorGamut::Srgb,
+            srgb: true,
+            premultiplied: true,
+        },
+    );
+    let ref_pixels = Pixels::from_rgba(8, 8, [254, 254, 254, 128].repeat(64));
+
+    for (fmt, srgb_blend) in [
+        (wgpu::TextureFormat::Rgba8Unorm, true),
+        (wgpu::TextureFormat::Rgba8UnormSrgb, false),
+    ] {
+        for bg in [Color::WHITE, Color::BLACK] {
+            let mut rt_a = Runtime::new(
+                (straight_img.clone(), premul_img.clone(), ref_pixels.clone(), bg),
+                |(s_img, p_img, r_px, bg), _| {
+                    row()
+                        .size(24.0, 8.0)
+                        .fill(*bg)
+                        .child(el().size(8.0, 8.0).pixels(s_img.pixels()).image_filter(ImageFilter::Nearest))
+                        .child(el().size(8.0, 8.0).pixels(p_img.pixels()).image_filter(ImageFilter::Nearest))
+                        .child(el().size(8.0, 8.0).pixels(r_px).image_filter(ImageFilter::Nearest))
+                },
+                (24.0, 8.0),
+                Env::new(true, 1.0),
+            );
+            rt_a.set_srgb_blend(srgb_blend);
+            rt_a.frame(0.0);
+            let mut ren = Renderer::new(&gpu.device, fmt);
+            let off = Offscreen::with_format(&gpu.device, 24, 8, fmt);
+            ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &off, &mut rt_a);
+            let raw = off.read(&gpu.device);
+            let px_at = |x: usize| &raw[(4 * 24 + x) * 4..(4 * 24 + x) * 4 + 4];
+            let s_px = px_at(4);
+            let p_px = px_at(12);
+            let r_px = px_at(20);
+            for c in 0..3 {
+                assert!(
+                    (i32::from(s_px[c]) - i32::from(r_px[c])).abs() <= 2,
+                    "fmt={fmt:?} straight ch {c}: {s_px:?} vs {r_px:?}"
+                );
+                assert!(
+                    (i32::from(p_px[c]) - i32::from(r_px[c])).abs() <= 2,
+                    "fmt={fmt:?} premul ch {c}: {p_px:?} vs {r_px:?}"
+                );
+            }
+        }
+    }
+}

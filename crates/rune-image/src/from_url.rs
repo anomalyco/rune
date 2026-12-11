@@ -199,6 +199,7 @@ pub(super) async fn land_in_slices(
         };
         return Some(Ok(Decoded {
             mips: crate::MipChain::from_mip0_only(mip0),
+            blocks: None,
             motion: None,
             intrinsic,
             gamut: crate::ColorGamut::Srgb,

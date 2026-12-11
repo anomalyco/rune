@@ -212,7 +212,7 @@ impl ImageAtlas {
             }
             Backing::Cpu => {
                 for index in 0..self.pages.len() {
-                    if self.pages[index].is_active() && self.pages[index].data().is_empty() {
+                    if self.pages[index].is_active() && !self.pages[index].is_block() && self.pages[index].data().is_empty() {
                         let buf = self.read_page_rgba(index);
                         *self.pages[index].data_mut() = buf;
                         self.request_reload_missing_gpu_only_slots(index);
@@ -540,6 +540,7 @@ impl ImageAtlas {
     pub fn read_page_rgba(&self, index: usize) -> Vec<u8> {
         let Some(page) = self.pages.get(index) else { return Vec::new() };
         if !page.is_active() { return Vec::new(); }
+        if page.is_block() { return self.read_block_page_rgba(index); }
         if !page.data().is_empty() { return page.data().to_vec(); }
         let mut out = vec![0u8; page.pixel_bytes()];
         let stride = page.width as usize * 4;

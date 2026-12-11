@@ -84,6 +84,8 @@ mod draw_triangle_pinned_tests;
 #[cfg(test)]
 mod external_gpu_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod block_image_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_p3_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_plain_view_tests;
