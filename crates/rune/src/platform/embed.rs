@@ -85,6 +85,7 @@ struct LayerHostCore {
     transparent: bool,
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
+    wide_color_depth: crate::WideColorDepth,
     surface_health: EmbedSurfaceHealth,
     #[cfg(target_os = "android")]
     has_presented: bool,
@@ -157,6 +158,7 @@ impl LayerHostCore {
             transparent,
             wide_color,
             wide_color_blend,
+            wide_color_depth: crate::WideColorDepth::Float16,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "android")]
             has_presented: false,
@@ -310,7 +312,7 @@ impl LayerHostCore {
     fn reblend(&mut self, rt: &mut RuntimeCore) -> bool {
         let Some(attached) = &mut self.surface else { return false };
         let mut alpha = None;
-        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, &mut self.renderer, &mut alpha, rt, None);
+        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, &mut self.renderer, &mut alpha, rt, &mut self.wide_color_depth, None);
         if ok && crate::window::is_wide_color_config(&attached.config) { self.wide_color_blend = if rt.srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear }; }
         if ok { self.damage.reset(); }
         ok
@@ -572,6 +574,10 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.core.surface_health }
     fn renderer_srgb_blend(&self) -> bool { self.core.renderer.srgb_blend() }
     fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }
+    fn needs_depth_reblend(&self) -> bool {
+        self.core.wide_color_depth != self.rt.core().wide_color_depth()
+            && self.core.surface.as_ref().is_some_and(|a| crate::window::is_wide_color_config(&a.config))
+    }
     fn reblend(&mut self) -> bool { self.core.reblend(self.rt.core_mut()) }
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> { self.core.acquire() }
     #[cfg(target_vendor = "apple")]

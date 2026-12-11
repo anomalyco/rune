@@ -107,6 +107,8 @@ impl<S: 'static> Runtime<S> {
         pub fn script_fallback(script: impl Into<crate::ScriptTag>) -> &[String];
         /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
         pub fn srgb_blend() -> bool;
+        /// Requested wide-color drawable depth ([`crate::WideColorDepth::Float16`] by default).
+        pub fn wide_color_depth() -> crate::WideColorDepth;
         /// Whether animated raster images drawn in this runtime are currently paused (`false` by
         /// default).
         pub fn animated_images_paused() -> bool;
@@ -377,6 +379,9 @@ impl<S: 'static> Runtime<S> {
         /// assert!(!rt.srgb_blend());
         /// ```
         pub fn set_srgb_blend(enabled: bool);
+        /// Switches the requested wide-color drawable depth, matching
+        /// [`Tx::set_wide_color_depth`](crate::Tx::set_wide_color_depth).
+        pub fn set_wide_color_depth(depth: crate::WideColorDepth);
         /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
         /// drawn in this runtime without rebuilding the view, matching
         /// [`Tx::set_animated_images_paused`](crate::Tx::set_animated_images_paused) (`false` by

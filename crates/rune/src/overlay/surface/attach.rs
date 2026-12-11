@@ -133,6 +133,7 @@ impl OverlayCore {
             frame_callback_paced,
             wide_color: self.wide_color,
             wide_color_blend: self.wide_color_blend,
+            wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
             frame_latency: backing.window().map_or_else(
                 || crate::window::frame_latency(self.frame_latency),

@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use wgpu::{BufferUsages, Extent3d, Origin3d, TexelCopyBufferLayout, TextureAspect, TextureDimension, TextureFormat, TextureUsages};
 
+use super::format::compact_format_of_mtl;
 use super::resource::TextureRaw;
 
 /// What a write is checked against: a texture's format and shape, its mip-0 extent (depth for a
@@ -14,6 +15,9 @@ use super::resource::TextureRaw;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Target {
     pub(super) format: TextureFormat,
+    /// True when the backing `MTLTexture` is a 4-byte `BGR10_XR` / `BGR10_XR_sRGB` target
+    /// masquerading under `Rgba16Float` in `wgpu::TextureFormat`.
+    pub(super) compact_xr: bool,
     pub(super) dimension: TextureDimension,
     pub(super) size: Extent3d,
     pub(super) mips: u32,
@@ -24,10 +28,19 @@ impl Target {
     pub(super) fn of(texture: &TextureRaw) -> Target {
         Target {
             format: texture.format,
+            compact_xr: compact_format_of_mtl(texture.mtl_format).is_some(),
             dimension: texture.dimension,
             size: texture.size,
             mips: texture.mips,
             samples: texture.sample_count,
+        }
+    }
+
+    pub(super) fn block_copy_size(self, aspect: TextureAspect) -> Option<u32> {
+        if self.compact_xr {
+            Some(4)
+        } else {
+            self.format.block_copy_size(Some(aspect))
         }
     }
 }
@@ -148,7 +161,7 @@ pub(super) fn check_write(place: Place, size: Extent3d, layout: TexelCopyBufferL
     if target.format.aspect_specific_format(aspect).is_none() { return Err(Aspect) }
     if !depth_stencil_copyable(target.format, aspect, Direction::BufferToTexture) { return Err(DepthStencil) }
     if target.samples > 1 { return Err(Multisampled) }
-    let block = target.format.block_copy_size(Some(aspect)).ok_or(Format)?;
+    let block = target.block_copy_size(aspect).ok_or(Format)?;
     let span = linear(target.format, block, layout, size, len as u64)?;
     Ok((!is_empty(size)).then_some(span))
 }
@@ -172,7 +185,7 @@ pub(super) fn check_texel_copy(
     if !place.usage.contains(texture) || !buffer.usage.contains(buffer_usage) { return Err(Usage) }
     if !depth_stencil_copyable(format, aspect, direction) { return Err(DepthStencil) }
     if place.target.samples != 1 { return Err(Multisampled) }
-    let block = format.block_copy_size(Some(aspect)).ok_or(Format)?;
+    let block = place.target.block_copy_size(aspect).ok_or(Format)?;
     let offset_alignment = if format.is_depth_stencil_format() { 4 } else { block };
     if !layout.offset.is_multiple_of(u64::from(offset_alignment)) { return Err(UnalignedOffset) }
     if layout.bytes_per_row.is_some_and(|row| !row.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)) {
@@ -185,7 +198,11 @@ pub(super) fn check_texel_copy(
 /// Checks an encoder copy of `size` from `src` to `dst`; `same` when they are one texture.
 /// False for an empty region, which copies nothing once the rest is valid.
 pub(super) fn check_texture_copy(src: Place, dst: Place, same: bool, size: Extent3d) -> Result<bool, WriteError> {
-    if src.target.format.remove_srgb_suffix() != dst.target.format.remove_srgb_suffix() { return Err(Formats) }
+    if src.target.format.remove_srgb_suffix() != dst.target.format.remove_srgb_suffix()
+        || src.target.compact_xr != dst.target.compact_xr
+    {
+        return Err(Formats);
+    }
     region(src.target, src.mip, src.origin, size, whole_only(src.target))?;
     region(dst.target, dst.mip, dst.origin, size, whole_only(dst.target))?;
     if same {

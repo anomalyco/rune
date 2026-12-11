@@ -202,6 +202,8 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) wide_color_blend: crate::WideColorBlend,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) wide_color_depth: crate::WideColorDepth,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
@@ -335,6 +337,7 @@ impl<S: 'static> App<S> {
             frame_latency: None,
             wide_color: false,
             wide_color_blend: crate::WideColorBlend::Linear,
+            wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
             gpu: None,
             compositor: None,
@@ -544,6 +547,20 @@ impl<S: 'static> App<S> {
     /// blending is active.
     pub fn wide_color_blend(mut self, blend: crate::WideColorBlend) -> Self {
         self.wide_color_blend = blend;
+        self
+    }
+
+    /// Drawable storage format used when [`Self::wide_color`] is enabled (default
+    /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16)).
+    ///
+    /// Pass [`WideColorDepth::Compact`](crate::WideColorDepth::Compact) to halve opaque native
+    /// Metal drawable memory to 4 bytes per pixel using 10-bit extended-range `BGR10_XR_sRGB`
+    /// (for [`WideColorBlend::Linear`](crate::WideColorBlend::Linear)) or `BGR10_XR` (for
+    /// [`WideColorBlend::Srgb`](crate::WideColorBlend::Srgb)) on Apple GPUs (`Apple3+`).
+    /// Ignored when `wide_color` is `false`, on transparent windows, on `GpuBackend::Wgpu`, and on
+    /// non-Metal backends, all of which keep `Rgba16Float`.
+    pub fn wide_color_depth(mut self, depth: crate::WideColorDepth) -> Self {
+        self.wide_color_depth = depth;
         self
     }
 

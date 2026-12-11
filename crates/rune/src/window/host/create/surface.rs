@@ -169,6 +169,7 @@ impl Host {
         let srgb_blend = self.app.rt().srgb_blend();
         let wide_color = self.wide_color;
         let wide_color_blend = self.wide_color_blend;
+        let wide_color_depth = self.wide_color_depth;
         let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
         let prewarm_shaders = self.prewarm_shaders.clone();
@@ -184,7 +185,7 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
-        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, vsync, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, raw_size, max_surface_dim(Some(gpu)));
             let (config, ()) = configure_surface(

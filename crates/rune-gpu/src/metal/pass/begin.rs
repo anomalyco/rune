@@ -160,11 +160,15 @@ impl MetalPass {
             return Self::invalid(rec);
         }
         let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
+        let mut compact_target = None;
         let mut sample_count = None;
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
             let Some(attachment) = attachment else { continue };
             let target = view(attachment.view).raw.clone();
             if i < MAX_COLOR_ATTACHMENTS { color_formats[i] = Some(target.format); }
+            if compact_target.is_none() {
+                compact_target = super::super::format::compact_format_of_mtl(target.mtl_format);
+            }
             sample_count.get_or_insert(target.sample_count.max(1));
             let resolve = attachment.resolve_target.map(|r| view(r).raw.clone());
             // SAFETY: `i < desc.color_attachments.len() <= shared.max_color_attachments <= 8`, checked above.
@@ -227,6 +231,6 @@ impl MetalPass {
         );
         #[cfg(debug_assertions)]
         raw.setLabel(Some(&NSString::from_str(desc.label.unwrap_or("rune metal render pass"))));
-        Self::new(rec, Some(raw), context, keep, occlusion)
+        Self::new(rec, Some(raw), context, compact_target, keep, occlusion)
     }
 }

@@ -251,6 +251,7 @@ impl Host {
                 frame_latency: None,
                 wide_color: false,
                 wide_color_blend: crate::WideColorBlend::Linear,
+                wide_color_depth: crate::WideColorDepth::Float16,
                 vsync,
                 native_handle,
                 hooks,

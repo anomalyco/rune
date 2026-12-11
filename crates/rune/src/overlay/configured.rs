@@ -32,7 +32,7 @@ impl<T: 'static> OverlaySpec<T> {
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
             wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, vsync: true,
+            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
             on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
@@ -142,6 +142,10 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`App::wide_color_blend`](crate::App::wide_color_blend). Defaults to
         /// [`WideColorBlend::Linear`](crate::WideColorBlend::Linear).
         wide_color_blend(blend: crate::WideColorBlend) => wide_color_blend;
+        /// Drawable storage format when [`Self::wide_color`] is enabled, like
+        /// [`App::wide_color_depth`](crate::App::wide_color_depth). Defaults to
+        /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16).
+        wide_color_depth(depth: crate::WideColorDepth) => wide_color_depth;
         /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
         /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on iOS, Android, and the web.
         ///

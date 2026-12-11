@@ -21,6 +21,19 @@ impl RuntimeCore {
         self.paint.srgb_blend()
     }
 
+    /// Sets the requested wide-color drawable depth (`App::wide_color_depth` /
+    /// `Tx::set_wide_color_depth`).
+    pub fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) {
+        if self.paint.set_wide_color_depth(depth) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Currently requested wide-color drawable depth (defaults to [`crate::WideColorDepth::Float16`]).
+    pub fn wide_color_depth(&self) -> crate::WideColorDepth {
+        self.paint.wide_color_depth()
+    }
+
     /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
     /// drawn in this window without rebuilding the view.
     ///

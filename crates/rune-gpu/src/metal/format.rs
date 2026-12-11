@@ -148,6 +148,27 @@ pub(crate) fn try_pixel_format(format: wgpu::TextureFormat) -> Option<MTLPixelFo
     Some(mapped)
 }
 
+/// Maps a compact 4-byte extended-range wide-color format to its `MTLPixelFormat`.
+pub(crate) const fn compact_pixel_format(
+    format: crate::CompactWideColorFormat,
+) -> MTLPixelFormat {
+    match format {
+        crate::CompactWideColorFormat::Bgr10XrSrgb => MTLPixelFormat::BGR10_XR_sRGB,
+        crate::CompactWideColorFormat::Bgr10Xr => MTLPixelFormat::BGR10_XR,
+    }
+}
+
+/// Identifies a compact 4-byte extended-range `MTLPixelFormat` (`BGR10_XR` / `BGR10_XR_sRGB`).
+pub(crate) const fn compact_format_of_mtl(
+    format: MTLPixelFormat,
+) -> Option<crate::CompactWideColorFormat> {
+    match format {
+        MTLPixelFormat::BGR10_XR_sRGB => Some(crate::CompactWideColorFormat::Bgr10XrSrgb),
+        MTLPixelFormat::BGR10_XR => Some(crate::CompactWideColorFormat::Bgr10Xr),
+        _ => None,
+    }
+}
+
 /// Maps `format` to its `MTLVertexFormat`, or `None` when Metal has no hardware vertex format for
 /// it (`Float64*`, which require `wgpu::Features::VERTEX_ATTRIBUTE_64BIT`).
 ///

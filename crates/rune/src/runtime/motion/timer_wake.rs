@@ -491,7 +491,7 @@ impl RuntimeCore {
         self.frame.pending.polled_change |= changed;
         let (dirty_before, pending_picks_before) = (self.commit.dirty, self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()));
         self.run_pick_reads(app, &mut one);
-        let asks_frame = one.frame_work() || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
+        let asks_frame = one.frame_work() || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.wide_color_depth.is_some_and(|d| d != self.paint.wide_color_depth()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
         self.latch_after_picks(app, &mut one);
         let recheck_armed = if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);

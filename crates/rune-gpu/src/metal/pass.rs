@@ -156,6 +156,7 @@ pub(crate) struct MetalPass {
     /// `None` when any attachment/query set was invalid or Metal returned `nil` for the encoder.
     raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
     context: PassContext,
+    compact_target: Option<crate::CompactWideColorFormat>,
     keep: Keep,
     pipeline: Option<Arc<PipelineRaw>>,
     pipeline_invalid: bool,
@@ -184,18 +185,19 @@ pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, PassContext::default(), Keep::default(), None)
+        Self::new(rec, None, PassContext::default(), None, Keep::default(), None)
     }
 
     fn new(
         rec: Arc<Mutex<Rec>>,
         raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
         context: PassContext,
+        compact_target: Option<crate::CompactWideColorFormat>,
         keep: Keep,
         occlusion: Option<Box<OcclusionTracker>>,
     ) -> Self {
         MetalPass {
-            rec, raw, context, keep, pipeline: None, pipeline_invalid: false,
+            rec, raw, context, compact_target, keep, pipeline: None, pipeline_invalid: false,
             raster: RasterState::default(), bindings: PassBindings::new(),
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0, vertex_invalid: 0,
             bind_state: PassBindState::default(), occlusion,
@@ -416,7 +418,7 @@ impl MetalPass {
     pub(super) fn set_pipeline_raw(&mut self, next: &Arc<PipelineRaw>) {
         if self.raw.is_none() { return }
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
-        let Some(state) = &next.state else {
+        let Some(state) = next.state_for_target(|| self.rec.lock().shared_arc(), self.compact_target) else {
             self.pipeline_invalid = true;
             if let Some(prev) = self.pipeline.take() { self.reset_pipeline_hw(&prev); }
             return;

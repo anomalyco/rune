@@ -22,7 +22,7 @@ use objc2_metal::{
 use wgpu::custom::*;
 
 use crate::lazy_init::{LazyInit, SubresourceRange};
-use super::format::{try_pixel_format, try_view_pixel_format};
+use super::format::{compact_pixel_format, try_pixel_format, try_view_pixel_format};
 use super::store::Store;
 use super::{Obj, Owner, Shared, send_sync};
 
@@ -63,6 +63,9 @@ pub(crate) struct TextureRaw {
     /// Mip-0 extent (`depth_or_array_layers` is depth for 3D textures, else array layers).
     pub(super) size: wgpu::Extent3d,
     pub(super) format: wgpu::TextureFormat,
+    /// Actual Metal pixel format backing `raw` (differs from `try_pixel_format(format)` for
+    /// 4-byte extended-range `BGR10_XR` / `BGR10_XR_sRGB` drawables and compact targets).
+    pub(super) mtl_format: MTLPixelFormat,
     pub(super) dimension: wgpu::TextureDimension,
     pub(super) raw_type: MTLTextureType,
     pub(super) sample_count: u32,
@@ -97,6 +100,7 @@ pub(crate) struct ViewRaw {
     /// `None` when the parent texture failed to allocate or `newTextureView` returned `nil`.
     pub(super) raw: Option<Obj<dyn MTLTexture>>,
     pub(super) format: wgpu::TextureFormat,
+    pub(super) mtl_format: MTLPixelFormat,
     pub(super) aspect: wgpu::TextureAspect,
     pub(super) dimension: wgpu::TextureViewDimension,
     pub(super) sample_count: u32,
@@ -338,7 +342,8 @@ impl TextureRaw {
     /// A drawable's texture, which a surface hands out for one frame.
     pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> Self {
         let size = texture_extent(&raw, wgpu::TextureDimension::D2, 1);
-        TextureRaw { raw: Some(raw), size, format, dimension: wgpu::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
+        let mtl_format = raw.pixelFormat();
+        TextureRaw { raw: Some(raw), size, format, mtl_format, dimension: wgpu::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
             layers: 1, mips: 1, usage, drawable: true, shared_storage: false, uses: None, lazy_init: None,
             #[cfg(test)]
             zero_count: AtomicU64::new(0),
@@ -441,7 +446,7 @@ impl MetalTexture {
         } else {
             None
         };
-        let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
+        let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: is_shared, uses, lazy_init,
             #[cfg(test)]
             zero_count: AtomicU64::new(0),
@@ -449,13 +454,47 @@ impl MetalTexture {
         MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }
     }
 
+    /// Allocates a 2D single-sample 4-byte `BGR10_XR` / `BGR10_XR_sRGB` texture on `Apple3+`
+    /// devices matching `desc` (`desc.format` must be `Rgba16Float`).
+    pub(crate) fn new_compact(
+        shared: &Arc<Shared>,
+        desc: &wgpu::TextureDescriptor<'_>,
+        compact: crate::CompactWideColorFormat,
+    ) -> Option<Self> {
+        if !shared.supports_bgr10_xr
+            || desc.format != wgpu::TextureFormat::Rgba16Float
+            || desc.dimension != wgpu::TextureDimension::D2
+            || desc.sample_count.max(1) != 1
+        {
+            return None;
+        }
+        let mtl_format = compact_pixel_format(compact);
+        let layers = desc.size.depth_or_array_layers.max(1);
+        let raw_type = descriptor_texture_type(desc.dimension, layers, 1);
+        let (mtl, is_shared) = device_texture(shared, desc, mtl_format, layers, raw_type, 1)?;
+        let size = texture_extent(&mtl, desc.dimension, layers);
+        let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(AtomicUsize::new(0)));
+        let lazy_init = if is_shared || lazy_clear_texture(desc, is_shared) {
+            Some(LazyInit::new(desc.mip_level_count, layers))
+        } else {
+            None
+        };
+        let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count: 1, layers,
+            mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: is_shared, uses, lazy_init,
+            #[cfg(test)]
+            zero_count: AtomicU64::new(0),
+            owner: None, live: Some(Live::new(&shared.textures)) };
+        Some(MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) })
+    }
+
     /// An invalid texture placeholder when Metal refused allocation (or zero-fill buffer creation).
     pub(super) fn invalid(shared: &Arc<Shared>, desc: &wgpu::TextureDescriptor<'_>) -> Self {
         let sample_count = desc.sample_count.max(1);
         let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
+        let mtl_format = try_pixel_format(desc.format).unwrap_or(MTLPixelFormat::Invalid);
         let raw = TextureRaw {
-            raw: None, size: desc.size, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
+            raw: None, size: desc.size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: false, uses: None, lazy_init: None,
             #[cfg(test)]
             zero_count: AtomicU64::new(0),
@@ -471,8 +510,9 @@ impl MetalTexture {
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let stored_layers = desc.size.depth_or_array_layers.max(1);
         let size = texture_extent(&raw, desc.dimension, stored_layers);
+        let mtl_format = raw.pixelFormat();
         // At least one of each, as Metal's textures have: views count down from these.
-        let raw = TextureRaw { raw: Some(raw), size, format: desc.format, dimension: desc.dimension, raw_type, sample_count,
+        let raw = TextureRaw { raw: Some(raw), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count,
             layers: stored_layers, mips: desc.mip_level_count.max(1), usage: desc.usage, drawable: false, shared_storage: false,
             uses: None, lazy_init: None,
             #[cfg(test)]
@@ -508,7 +548,7 @@ impl MetalTexture {
         let size = texture_extent(&mtl, desc.dimension, layers);
         let uses = desc.usage.contains(wgpu::TextureUsages::COPY_DST).then(|| Arc::new(AtomicUsize::new(0)));
         let raw = TextureRaw {
-            raw: Some(mtl), size, format: desc.format, dimension: desc.dimension, raw_type, sample_count: 1, layers,
+            raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count: 1, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: true, uses,
             lazy_init: Some(LazyInit::new(desc.mip_level_count, layers)), zero_count: AtomicU64::new(0),
             owner: None, live: Some(Live::new(&shared.textures)),
@@ -578,11 +618,18 @@ impl TextureInterface for MetalTexture {
         let dimension = desc.dimension.unwrap_or_else(|| t.view_dimension());
         let mips = desc.mip_level_count.unwrap_or_else(|| t.mips.saturating_sub(desc.base_mip_level)).max(1);
         let layers = desc.array_layer_count.unwrap_or_else(|| t.layers.saturating_sub(desc.base_array_layer)).max(1);
+        let mut view_mtl_format = t.mtl_format;
         let raw = match &t.raw {
             None => None,
             Some(tex) => {
-                let base_format = try_pixel_format(t.format);
-                let view_format = try_view_pixel_format(t.format, desc.format, desc.aspect);
+                let base_format = Some(t.mtl_format);
+                let view_format = if !t.format.is_combined_depth_stencil_format()
+                    && (desc.format.is_none() || desc.format == Some(t.format))
+                {
+                    Some(t.mtl_format)
+                } else {
+                    try_view_pixel_format(t.format, desc.format, desc.aspect)
+                };
                 let (Some(base_format), Some(raw_format)) = (base_format, view_format) else {
                     if let Some(shared) = &self.shared {
                         let name = desc.label.unwrap_or("texture view");
@@ -598,10 +645,11 @@ impl TextureInterface for MetalTexture {
                     let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
                     let device_id = self.shared.as_deref().map(Shared::device_id);
                     return DispatchTextureView::custom(MetalView { raw: Arc::new(ViewRaw {
-                        raw: None, format, aspect: desc.aspect, dimension, sample_count: t.sample_count, usage: t.usage, device_id,
+                        raw: None, format, mtl_format: t.mtl_format, aspect: desc.aspect, dimension, sample_count: t.sample_count, usage: t.usage, device_id,
                         drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
                     }) });
                 };
+                view_mtl_format = raw_format;
                 let raw_type = texture_type(dimension, t.sample_count);
                 let whole = raw_format == base_format && raw_type == t.raw_type && desc.base_mip_level == 0 && mips == t.mips
                     && desc.base_array_layer == 0 && layers == t.layers;
@@ -656,7 +704,7 @@ impl TextureInterface for MetalTexture {
         let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
         let device_id = self.shared.as_deref().map(Shared::device_id);
         DispatchTextureView::custom(MetalView { raw: Arc::new(ViewRaw {
-            raw, format, aspect: desc.aspect, dimension, sample_count: t.sample_count, usage: t.usage, device_id,
+            raw, format, mtl_format: view_mtl_format, aspect: desc.aspect, dimension, sample_count: t.sample_count, usage: t.usage, device_id,
             drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
         }) })
     }

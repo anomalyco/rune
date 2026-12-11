@@ -466,6 +466,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wide_color: bool,
     /// `OverlaySpec::wide_color_blend`, read when the surface is made.
     pub(in crate::overlay) wide_color_blend: crate::WideColorBlend,
+    /// `OverlaySpec::wide_color_depth`, read when the surface is made.
+    pub(in crate::overlay) wide_color_depth: crate::WideColorDepth,
     /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
     /// `OverlaySpec::keyboard_dispatch`.

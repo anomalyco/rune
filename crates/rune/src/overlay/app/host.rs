@@ -184,6 +184,7 @@ pub(super) fn build_parts<T: 'static>(
         frame_latency,
         wide_color,
         wide_color_blend,
+        wide_color_depth,
         vsync,
         keyboard_dispatch,
         pointer_dispatch,
@@ -267,6 +268,8 @@ pub(super) fn build_parts<T: 'static>(
     core.frame_latency = frame_latency;
     core.wide_color = wide_color;
     core.wide_color_blend = wide_color_blend;
+    core.wide_color_depth = wide_color_depth;
+    rt.core_mut().set_wide_color_depth(wide_color_depth);
     core.vsync = vsync;
     core.keyboard_dispatch = keyboard_dispatch;
     core.pointer_dispatch = pointer_dispatch;

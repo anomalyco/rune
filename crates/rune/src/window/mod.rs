@@ -187,7 +187,7 @@ pub(crate) use state::{
 pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::COPY_SRC_IDLE_FRAMES;
-pub use surface::WideColorBlend;
+pub use surface::{WideColorBlend, WideColorDepth};
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
 #[cfg(target_arch = "wasm32")]
