@@ -203,6 +203,7 @@ impl AnyHost for Host {
     fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
     fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
+    fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn apply_app_color_scheme(&mut self) { self.sync_app_color_scheme(); }
@@ -789,12 +790,8 @@ impl Host {
         self.drain_frame_presented_with(false);
         self.frame_presented.reset(); self.clear_retained_present_pending();
         #[cfg(target_os = "windows")]
-        if let Some(w) = self.win.as_mut() {
-            w.native.dxgi_present.reset();
-        }
+        if let Some(w) = self.win.as_mut() { w.native.dxgi_present.reset(); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) {
-            wp.reset();
-        }
+        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) { wp.reset(); }
     }
 }

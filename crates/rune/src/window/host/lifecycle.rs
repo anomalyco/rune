@@ -771,14 +771,19 @@ impl Host {
         crate::window::rest::maybe_trim_heap();
     }
 
-    fn give_back(&mut self, all: bool) {
+    fn give_back(&mut self, all: bool) { self.give_back_with_warning(all, false); }
+
+    pub(in crate::window) fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
         }
         let launcher = self.launcher();
-        if super::app::give_back_app(&mut *self.app, all, launcher) {
-            self.request_active_redraw();
-        }
+        let stale = if memory_warning {
+            super::app::memory_warning_app(&mut *self.app, all, launcher)
+        } else {
+            super::app::give_back_app(&mut *self.app, all, launcher)
+        };
+        if stale { self.request_active_redraw(); }
         if let Some((gpu, renderer)) = &mut self.gpu {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).

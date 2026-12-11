@@ -286,6 +286,16 @@ impl Windows {
         }
     }
 
+    /// Delivers a desktop OS memory-pressure warning to every live host (trimming Rune's own
+    /// caches first, then running `App::on_rest` and `App::on_memory_warning` if registered).
+    pub(super) fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.memory_warning(event_loop);
+            }
+        }
+    }
+
     /// The app was reopened: every `on_reopen` hook runs, then, unless one handled it or the
     /// app is an accessory, the default brings back a window when none shows (`reopen::target`).
     pub(super) fn reopen(&mut self, event_loop: &ActiveEventLoop) {

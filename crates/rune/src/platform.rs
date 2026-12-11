@@ -37,6 +37,8 @@ pub(crate) mod layer_shell;
 pub(crate) mod layer_shell_machine;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod linux_color_scheme;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod memory_pressure;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(all(test, not(target_os = "macos")))]
