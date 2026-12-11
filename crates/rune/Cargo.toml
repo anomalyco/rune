@@ -124,6 +124,11 @@ avif = ["rune-image/avif"]
 # inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL bytes resolve to
 # `Image::error`. No effect on web, where the browser decodes JPEG XL.
 jxl = ["rune-image/jxl"]
+# OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
+# decoded natively via `image/exr` (pure Rust, single-threaded with `rayon` off) with linear-to-
+# sRGB encoding and per-load `ImageLimits` budgets. Off, EXR bytes resolve to `Image::error` and
+# no `exr` crate is linked. No effect on web.
+exr = ["rune-image/exr"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with

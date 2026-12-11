@@ -484,6 +484,15 @@ fn decode_still_raster_image_crate(
     budget: ImageLimits,
     max_px: Option<u32>,
 ) -> Result<DecodedRgba, ImageError> {
+    if crate::exr::is_exr(bytes) {
+        #[cfg(not(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        return Err(ImageError("OpenEXR images need rune's `exr` feature".into()));
+        #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        {
+            let exr_budget = if max_px.is_some() { budget.for_source_decode() } else { budget };
+            let (_w, _h) = crate::exr::dimensions_with_limits(bytes, exr_budget)?;
+        }
+    }
     use image::ImageDecoder;
     let error = |e: image::ImageError| ImageError(e.to_string());
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -499,6 +508,7 @@ fn decode_still_raster_image_crate(
     // stores its pixels as the sensor saw them and says how to turn them upright).
     let mut decoder = reader.into_decoder().map_err(error)?;
     let (dw, dh) = decoder.dimensions();
+    let total_bytes = decoder.total_bytes();
     if let Some(max_px) = max_px {
         if !budget.source_fits_dimensions(dw, dh) {
             return Err(over_budget());
@@ -509,13 +519,13 @@ fn decode_still_raster_image_crate(
         }
         let is_rgb8_downscale = decoder.color_type() == image::ColorType::Rgb8 && (tw, th) != (dw, dh);
         let bpp = if is_rgb8_downscale { 3 } else { 4 };
-        if !budget.source_fits_alloc(dw, dh, bpp) {
+        if !budget.source_fits_alloc(dw, dh, bpp) || total_bytes > source_alloc {
             return Err(over_budget());
         }
-    } else if !budget.fits(dw, dh, 4) {
+    } else if !budget.fits(dw, dh, 4) || total_bytes > source_alloc {
         return Err(over_budget());
     }
-    limits.reserve(decoder.total_bytes()).map_err(error)?;
+    limits.reserve(total_bytes).map_err(error)?;
     decoder.set_limits(limits).map_err(error)?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let icc = decoder.icc_profile().ok().flatten();
@@ -534,6 +544,14 @@ fn decode_still_raster_image_crate(
                 let gamut = icc::apply_rgb(icc.as_deref(), cicp, &mut raw);
                 let (sw, sh, rgba) = mips::downsample_rgb_to_rgba_with_max_source(w, h, &raw, tw, th, source_side)?;
                 (sw, sh, rgba, gamut)
+            }
+            image::DynamicImage::ImageRgb32F(rgb) => {
+                let (sw, sh, rgba) = crate::exr::downsample_linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw(), tw, th)?;
+                (sw, sh, rgba, ColorGamut::Srgb)
+            }
+            image::DynamicImage::ImageRgba32F(rgba) => {
+                let (sw, sh, rgba) = crate::exr::downsample_linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw(), tw, th)?;
+                (sw, sh, rgba, ColorGamut::Srgb)
             }
             other => {
                 let mut raw = other.into_rgba8().into_raw();
@@ -554,8 +572,21 @@ fn decode_still_raster_image_crate(
         if !budget.fits(w, h, 4) {
             return Err(over_budget());
         }
-        let mut raw = image.into_rgba8().into_raw();
-        let gamut = icc::apply_rgba(icc.as_deref(), cicp, &mut raw);
+        let (raw, gamut) = match image {
+            image::DynamicImage::ImageRgb32F(rgb) => (
+                crate::exr::linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw())?,
+                ColorGamut::Srgb,
+            ),
+            image::DynamicImage::ImageRgba32F(rgba) => (
+                crate::exr::linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw())?,
+                ColorGamut::Srgb,
+            ),
+            other => {
+                let mut raw = other.into_rgba8().into_raw();
+                let gamut = icc::apply_rgba(icc.as_deref(), cicp, &mut raw);
+                (raw, gamut)
+            }
+        };
         let (w, h, rgba) = mips::downsample_rgba_to(w, h, raw, w, h)?;
         Ok((w, h, rgba, gamut))
     }

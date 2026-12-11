@@ -40,6 +40,11 @@ pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
 
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(super) fn check_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
+    if crate::exr::is_exr(bytes) {
+        return Err(ImageError(
+            "unsupported image format (web accepts only formats Chrome decodes)".into(),
+        ));
+    }
     probe_dimensions_with_limits(bytes, limits).map(|_| ())
 }
 
@@ -65,6 +70,8 @@ pub(crate) fn probe_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) ->
         }
     } else if jxl::is_jxl(bytes) {
         jxl::dimensions_with_limits(bytes, limits)
+    } else if crate::exr::is_exr(bytes) {
+        crate::exr::dimensions_with_limits(bytes, limits)
     } else if crate::ktx2::is_ktx2(bytes) {
         crate::ktx2::probe_dimensions_with_limits(bytes, limits)
     } else {

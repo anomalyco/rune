@@ -3,7 +3,7 @@ name = "rune-image"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL codecs, and OS app icon rasterization for Rune."
+description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR codecs, and OS app icon rasterization for Rune."
 
 [features]
 default = ["pdf-preview", "png", "svg"]
@@ -34,6 +34,13 @@ avif = ["dep:avif-parse", "dep:libc", "dep:rav1d", "dep:yuv"]
 # per-load pixel budgets handled inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL
 # bytes resolve to `Image::error`. No effect on web, where the browser decodes JPEG XL.
 jxl = ["dep:jxl-oxide"]
+# OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
+# decoded natively via `image/exr` (the pure-Rust `exr` crate with `rayon` off so decoding stays
+# on the caller's decode thread and spawns no pool), clamping linear float samples to `[0, 1]`
+# with sRGB encoding and enforcing per-load `ImageLimits` budgets before source allocation. Off,
+# EXR bytes resolve to `Image::error` and no `exr` crate is linked. No effect on web, where
+# browsers do not decode OpenEXR.
+exr = ["image?/exr"]
 # Exposes internal per-thread mip-build counters to `rune`'s unit test suite (`[dev-dependencies]` only).
 test-hooks = []
 
