@@ -74,9 +74,30 @@ pub fn sample_outer_clip_px(
     }
 }
 
-/// Appends `src` translated by `(dx_px, dy_px)` and clipped to `outer_clip_px`, preserving
-/// content-local soft fades and wrapping any rounded-clip quad that straddles `outer_clip_px` in
-/// a hard-clipped outer `Kind::Layer` scope so rounded corners never recenter onto `outer_clip_px`.
+#[inline]
+fn sample_bounds_px(sample: &LayerSample, s: f32) -> [f32; 4] {
+    if !sample.has_active_motion {
+        [
+            (sample.screen_bounds.x * s).round(),
+            (sample.screen_bounds.y * s).round(),
+            (sample.screen_bounds.w * s).round(),
+            (sample.screen_bounds.h * s).round(),
+        ]
+    } else {
+        [
+            sample.screen_bounds.x * s,
+            sample.screen_bounds.y * s,
+            sample.screen_bounds.w * s,
+            sample.screen_bounds.h * s,
+        ]
+    }
+}
+
+/// Appends `src` translated by `(dx_px, dy_px)` and clipped to `outer_clip_px` at top-level
+/// (`inner_depth == 0`), never inserting per-instance `Kind::Layer` pairs that could corrupt inner
+/// `Kind::Layer`..`Kind::LayerEnd` scopes or multiply layers per glyph. Returns `true` when any
+/// top-level rounded clip or active soft fade straddles `outer_clip_px` and therefore needs a
+/// single outer `Kind::Layer` scope clipped to `outer_clip_px`.
 fn push_transformed_instances(
     src: &[Instance],
     src_marks: Option<&[u32]>,
@@ -85,37 +106,35 @@ fn push_transformed_instances(
     outer_clip_px: [f32; 4],
     out: &mut Vec<Instance>,
     mut out_marks: Option<&mut Vec<u32>>,
-) {
+) -> bool {
     out.reserve(src.len());
     if let Some(m) = out_marks.as_deref_mut() {
         m.reserve(src.len());
     }
     let translate = dx_px != 0.0 || dy_px != 0.0;
+    let mut inner_depth = 0u32;
+    let mut needs_outer_clip_layer = false;
     for (idx, &raw) in src.iter().enumerate() {
         let mut inst = raw;
-        if translate && !matches!(inst.kind(), Some(Kind::LayerEnd)) {
+        let kind = inst.kind();
+        if translate && !matches!(kind, Some(Kind::LayerEnd)) {
             inst.translate(dx_px, dy_px);
         }
-        let mark = src_marks.and_then(|m| m.get(idx).copied()).unwrap_or(0);
-        if let Some(cut) = clip_faded_instance_to_outer_rect(&mut inst, outer_clip_px) {
-            let bounds_px = [cut[0], cut[1], cut[2] - cut[0], cut[3] - cut[1]];
-            out.push(Instance::begin_layer(
-                bounds_px,
-                outer_clip_px,
-                LayerSpec::default(),
-            ));
-            out.push(inst);
-            out.push(Instance::end_layer());
-            if let Some(m) = out_marks.as_deref_mut() {
-                m.extend_from_slice(&[mark, mark, mark]);
-            }
-        } else {
-            out.push(inst);
-            if let Some(m) = out_marks.as_deref_mut() {
-                m.push(mark);
-            }
+        if inner_depth == 0 && clip_faded_instance_to_outer_rect(&mut inst, outer_clip_px).is_some()
+        {
+            needs_outer_clip_layer = true;
+        }
+        match kind {
+            Some(Kind::Layer) => inner_depth = inner_depth.saturating_add(1),
+            Some(Kind::LayerEnd) => inner_depth = inner_depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push(inst);
+        if let Some(m) = out_marks.as_deref_mut() {
+            m.push(src_marks.and_then(|s| s.get(idx).copied()).unwrap_or(0));
         }
     }
+    needs_outer_clip_layer
 }
 
 /// Emits one visible retained layer's translated, clipped GPU instances into `out`.
@@ -123,7 +142,10 @@ fn push_transformed_instances(
 /// Sub-unit group opacity (`CompositingMode::IsolatedGroup`) ALWAYS wraps the unmodified full-alpha
 /// children in `Instance::begin_layer` .. `Instance::end_layer` so overlapping children rasterize
 /// into an isolated offscreen target and composite once at `group_opacity` instead of naively
-/// multiplying child alphas.
+/// multiplying child alphas. When `CompositingMode::Direct` has a content-local rounded clip or
+/// active soft fade straddling `outer_clip_px`, wraps the entire transformed slice once in a single
+/// outer `Kind::Layer` clipped to `outer_clip_px` (`IsolatedGroup` already supplies that outer
+/// `outer_clip_px` layer and emits no extra wrapper).
 pub fn append_sampled_layer_instances(
     sample: &LayerSample,
     content: &RetainedLayerContent,
@@ -142,38 +164,38 @@ pub fn append_sampled_layer_instances(
     let (dx_px, dy_px) = sample_translation_px(sample, content, s);
     let start = out.len();
     let src_marks = content.marks.as_deref().map(Vec::as_slice);
+    let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
 
     match sample.compositing {
         CompositingMode::Direct => {
-            push_transformed_instances(
+            let marks_start = out_marks.as_deref().map_or(0, Vec::len);
+            let needs_outer_clip_layer = push_transformed_instances(
                 &content.instances,
                 src_marks,
                 dx_px,
                 dy_px,
                 outer_clip_px,
                 out,
-                out_marks,
+                out_marks.as_deref_mut(),
             );
+            if needs_outer_clip_layer && out.len() > start {
+                let bounds_px = sample_bounds_px(sample, s);
+                out.insert(
+                    start,
+                    Instance::begin_layer(bounds_px, outer_clip_px, LayerSpec::default()),
+                );
+                out.push(Instance::end_layer());
+                if let Some(marks) = out_marks {
+                    marks.insert(marks_start, root_mark);
+                    marks.push(root_mark);
+                }
+            }
         }
         CompositingMode::IsolatedGroup { group_opacity } => {
             if group_opacity <= 0.0 {
                 return 0;
             }
-            let bounds_px = if !sample.has_active_motion {
-                [
-                    (sample.screen_bounds.x * s).round(),
-                    (sample.screen_bounds.y * s).round(),
-                    (sample.screen_bounds.w * s).round(),
-                    (sample.screen_bounds.h * s).round(),
-                ]
-            } else {
-                [
-                    sample.screen_bounds.x * s,
-                    sample.screen_bounds.y * s,
-                    sample.screen_bounds.w * s,
-                    sample.screen_bounds.h * s,
-                ]
-            };
+            let bounds_px = sample_bounds_px(sample, s);
             let begin = Instance::begin_layer(
                 bounds_px,
                 outer_clip_px,
@@ -185,7 +207,6 @@ pub fn append_sampled_layer_instances(
                     clip_curve: ClipCurve::Circular,
                 },
             );
-            let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
             out.reserve(content.instances.len() + 2);
             out.push(begin);
             if let Some(marks) = out_marks.as_deref_mut() {
@@ -193,7 +214,8 @@ pub fn append_sampled_layer_instances(
                 marks.push(root_mark);
             }
             // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
-            push_transformed_instances(
+            // The enclosing `IsolatedGroup` layer already enforces `outer_clip_px`.
+            let _ = push_transformed_instances(
                 &content.instances,
                 src_marks,
                 dx_px,

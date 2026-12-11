@@ -513,12 +513,10 @@ impl RuntimeCore {
                 )
             };
 
-        let Ok((off_min, off_min_inc, off_max, off_max_inc)) =
-            self.compute_viewport_threshold_bounds(cap.node_index, st)
-        else {
-            painted_coverage.has_pose_blocking_descendants = true;
+        if painted_coverage.has_pose_blocking_descendants {
             return None;
-        };
+        }
+        let tb = painted_coverage.threshold_bounds;
 
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let cert = VirtualWindowCertificate {
@@ -551,16 +549,16 @@ impl RuntimeCore {
             visible_offset_max_excl_pt: vis_off_max_excl,
             visible_bottom_min_excl_pt: vis_bot_min_excl,
             visible_bottom_max_incl_pt: vis_bot_max_incl,
-            offset_min_pt: off_min,
-            offset_max_pt: off_max,
-            offset_min_inclusive: off_min_inc,
-            offset_max_inclusive: off_max_inc,
+            offset_min_pt: tb.min_pt,
+            offset_max_pt: tb.max_pt,
+            offset_min_inclusive: tb.min_inclusive,
+            offset_max_inclusive: tb.max_inclusive,
         };
 
         let vp_size = cap.base_bounds.size();
         if !cert.validate_static(cap.root_node, win_vp, cap.dpi_scale)
             || !cert.admits_scroll_offset(st.x.offset, st.offset, vp_size)
-            || !cert.admits_scroll_offset(
+            || !cert.admits_visual_scroll_offset(
                 f64::from(base_scroll_offset.x),
                 f64::from(base_scroll_offset.y),
                 vp_size,
@@ -572,9 +570,10 @@ impl RuntimeCore {
         Some(cert)
     }
 
-    /// `O(1)` live verification of an [`ArmedPoseLayer`]'s [`VirtualWindowCertificate`] (and any
-    /// non-virtual scroll viewport threshold bounds) against current runtime generations,
-    /// virtual-list state, and candidate `f64` + snapped scroll offsets.
+    /// `O(1)` live verification of an [`ArmedPoseLayer`]'s [`VirtualWindowCertificate`] and
+    /// arm-time logical `f64` [`crate::present::ScrollThresholdBounds`] against current runtime
+    /// generations, observer report states, virtual-list state, and candidate `f64` + snapped
+    /// scroll offsets.
     pub(super) fn verify_armed_virtual_window_live(
         &self,
         armed: &ArmedPoseLayer,
@@ -586,39 +585,29 @@ impl RuntimeCore {
                 .get(&armed.root_node)
                 .map_or((0.0, 0.0), |s| (s.x.offset, s.offset))
         });
+        if let Some(&vi) = self.tree.node_index.get(&armed.root_node)
+            && self.tree.nodes[vi].scroll.is_some()
+        {
+            let Some(st) = self.scroll.scrolls.get(&armed.root_node) else {
+                return Err(PoseRejectReason::GenerationMismatch);
+            };
+            if st.laid().is_some() || st.slack.height() != 0.0 || st.slack.moving() {
+                return Err(PoseRejectReason::UnsupportedSubtree);
+            }
+            let tb = &armed.painted_coverage.threshold_bounds;
+            if st.max.to_bits() != tb.scroll_max_y_pt.to_bits() {
+                return Err(PoseRejectReason::GenerationMismatch);
+            }
+            if !tb.admits(sy) || st.pinned() {
+                return Err(PoseRejectReason::OutsidePaintedCoverage);
+            }
+            if !self.verify_viewport_observers_reported_at(vi, st, sy.clamp(0.0, st.max)) {
+                return Err(PoseRejectReason::UnsupportedSubtree);
+            }
+        }
         let Some(cert) = &armed.virtual_window else {
             if self.commit.virtual_scroll_owner(armed.root_node).is_some() {
                 return Err(PoseRejectReason::UnsupportedSubtree);
-            }
-            if let Some(&vi) = self.tree.node_index.get(&armed.root_node)
-                && self.tree.nodes[vi].scroll.is_some()
-                && let Some(st) = self.scroll.scrolls.get(&armed.root_node)
-            {
-                if st.laid().is_some() || st.slack.height() != 0.0 || st.slack.moving() {
-                    return Err(PoseRejectReason::UnsupportedSubtree);
-                }
-                let (lo, lo_inc, hi, hi_inc) = self
-                    .compute_viewport_threshold_bounds_at(
-                        vi,
-                        st.max,
-                        f64::from(armed.base_scroll_offset.y),
-                        None,
-                    )
-                    .map_err(|()| PoseRejectReason::UnsupportedSubtree)?;
-                let clamped_y = sy.clamp(0.0, st.max);
-                let lo_ok = if lo_inc {
-                    clamped_y >= lo
-                } else {
-                    clamped_y > lo
-                };
-                let hi_ok = if hi_inc {
-                    clamped_y <= hi
-                } else {
-                    clamped_y < hi
-                };
-                if !(lo_ok && hi_ok) || st.pinned() {
-                    return Err(PoseRejectReason::OutsidePaintedCoverage);
-                }
             }
             return Ok(());
         };

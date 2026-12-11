@@ -1,12 +1,11 @@
 //! Direct notched-wheel [`WheelEase`](crate::runtime::scroll_wheel::WheelEase) smooth-glide
-//! stepping, scroll-threshold interval computation, and read-only [`crate::El::drawn_rect_into`]
-//! synchronization on the GPU pose-only retained scroll fast path.
+//! stepping and unified scroll/chrome hold-wake synchronization on the GPU pose-only retained
+//! scroll fast path.
 
 use rune_motion::{NodeId, Vec2};
 
 use crate::present::{
-    ArmedPoseLayer, OpenRetainedCapture, PoseRejectReason, PresentBridge, PropertyUpdate,
-    RetainedLayerId,
+    ArmedPoseLayer, PoseRejectReason, PresentBridge, PropertyUpdate, RetainedLayerId,
 };
 use crate::runtime::scroll_mode::ScrollMode;
 use crate::runtime::scroll_nudge::Nudge;
@@ -16,8 +15,8 @@ use crate::runtime::{AnimSource, RuntimeCore, XMotion, scroll_wheel};
 pub(super) struct WheelEasePoseRollback {
     id: NodeId,
     layer_id: RetainedLayerId,
-    prev_offset: Vec2,
-    delta: Vec2,
+    prev_presenter_offset: Vec2,
+    sent_delta: Vec2,
     clock: f64,
     offset_y: f64,
     mode: ScrollMode,
@@ -305,7 +304,8 @@ impl RuntimeCore {
     }
 
     /// Validates whether `armed` has an active vertical `WheelEase` whose next step remains wholly
-    /// inside [`crate::present::VirtualWindowCertificate`] and `PaintedCoverage`.
+    /// inside [`crate::present::VirtualWindowCertificate`], `ScrollThresholdBounds`, and
+    /// `PaintedCoverage`.
     pub(super) fn can_pose_only_wheel_ease(
         &self,
         armed: &ArmedPoseLayer,
@@ -315,8 +315,8 @@ impl RuntimeCore {
     }
 
     /// Advances an active `WheelEase` on the armed retained viewport by one frame step and stages
-    /// its `ScrollDelta` onto `PresentBridge`, returning a rollback token so any downstream failure
-    /// restores runtime and presenter state verbatim.
+    /// its exact `ScrollDelta` onto `PresentBridge`, returning a rollback token so any downstream
+    /// failure restores runtime and presenter state verbatim.
     pub(super) fn advance_wheel_ease_for_pose(
         &mut self,
         explicit_dt_s: Option<f64>,
@@ -354,7 +354,7 @@ impl RuntimeCore {
             prev_clock + preview.step_s
         };
         let track_hand = self.tracks_hand_scroll_hover();
-        let (rollback, new_offset, delta, moved, deferred_hand) = {
+        let (mut rollback, new_offset, residual_delta, moved, deferred_hand) = {
             let Some(st) = self.scroll.scrolls.get_mut(&preview.id) else {
                 return Err(PoseRejectReason::NoArmedLayer);
             };
@@ -362,15 +362,15 @@ impl RuntimeCore {
             let prev_y = st.offset;
             let prev_offset = Vec2::new(prev_x as f32, prev_y as f32);
             let new_offset = Vec2::new(prev_x as f32, preview.next_y as f32);
-            let delta = Vec2::new(0.0, (preview.next_y - prev_y) as f32);
+            let residual_delta = Vec2::new(0.0, (preview.next_y - prev_y) as f32);
             let moved = (preview.next_y - prev_y).abs() > 1e-6;
             let deferred_hand = (track_hand && preview.dt > 0.0 && (moved || !preview.lands))
                 .then_some((preview.id, next_clock));
             let rollback = WheelEasePoseRollback {
                 id: preview.id,
                 layer_id: armed.layer_id,
-                prev_offset,
-                delta,
+                prev_presenter_offset: prev_offset,
+                sent_delta: Vec2::ZERO,
                 clock: prev_clock,
                 offset_y: prev_y,
                 mode: st.mode,
@@ -391,7 +391,7 @@ impl RuntimeCore {
             if deferred_hand.is_some() {
                 st.hand_moved(next_clock);
             }
-            (rollback, new_offset, delta, moved, deferred_hand)
+            (rollback, new_offset, residual_delta, moved, deferred_hand)
         };
 
         self.clock = next_clock;
@@ -409,18 +409,25 @@ impl RuntimeCore {
             self.animating = true;
         }
 
-        if !self.route_wheel_to_retained_pose(preview.id, new_offset, delta, moved) {
-            self.rollback_wheel_ease_pose(
-                rollback,
-                PoseRejectReason::OutsidePaintedCoverage,
-                false,
-            );
-            return Err(PoseRejectReason::OutsidePaintedCoverage);
+        match self.route_wheel_to_retained_pose_checked(
+            preview.id,
+            new_offset,
+            residual_delta,
+            moved,
+        ) {
+            Ok((prev_presenter_offset, sent_delta)) => {
+                rollback.prev_presenter_offset = prev_presenter_offset;
+                rollback.sent_delta = sent_delta;
+                Ok(Some(WheelEasePoseStep {
+                    rollback,
+                    deferred_hand,
+                }))
+            }
+            Err(reason) => {
+                self.rollback_wheel_ease_pose(rollback, reason, false, false);
+                Err(reason)
+            }
         }
-        Ok(Some(WheelEasePoseStep {
-            rollback,
-            deferred_hand,
-        }))
     }
 
     pub(super) fn rollback_wheel_ease_pose(
@@ -428,6 +435,7 @@ impl RuntimeCore {
         rb: WheelEasePoseRollback,
         reason: PoseRejectReason,
         revert_bridge_delta: bool,
+        invalidate_bridge: bool,
     ) {
         self.clock = rb.clock;
         self.animating = rb.animating;
@@ -441,41 +449,36 @@ impl RuntimeCore {
         if revert_bridge_delta {
             let now_s = self.present_clock_s();
             if let Some(bridge) = self.paint.present.as_deref_mut() {
-                if rb.delta != Vec2::ZERO {
+                if rb.sent_delta != Vec2::ZERO {
                     let _ = bridge.send_property(
                         PropertyUpdate::ScrollDelta {
                             id: rb.layer_id,
-                            delta: Vec2::new(-rb.delta.x, -rb.delta.y),
+                            delta: Vec2::new(-rb.sent_delta.x, -rb.sent_delta.y),
                         },
                         now_s,
                     );
                 }
-                let _ = bridge.invalidate_pose(reason, Some(rb.prev_offset), Vec2::ZERO);
+                if reason == PoseRejectReason::OutsidePaintedCoverage {
+                    bridge.request_same_gesture_rearm();
+                } else {
+                    bridge.clear_lazy_pose_arm();
+                }
+                if invalidate_bridge {
+                    let _ =
+                        bridge.invalidate_pose(reason, Some(rb.prev_presenter_offset), Vec2::ZERO);
+                }
             }
         }
     }
 
-    /// Recomputes and arms the earliest scroll/chrome hold wake across all viewports without
-    /// clobbering unrelated loop or caret wakes.
+    /// Recomputes and arms the earliest scroll/chrome hold wake across all viewports and all
+    /// mounted `scroll_chrome` drivers without clobbering unrelated loop or caret wakes.
     pub(super) fn sync_retained_scroll_hold_wake(&mut self) {
         let now = self.now_clock();
         let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(now))
             .flatten();
-        let chrome_hold_due = self
-            .paint
-            .present
-            .as_deref()
-            .and_then(|b| b.contents.first().map(|c| c.root_node))
-            .and_then(|root| self.tree.node_index.get(&root).copied())
-            .and_then(|vi| {
-                self.tree.nodes[vi]
-                    .cold
-                    .get()
-                    .and_then(|c| c.rare.get())
-                    .and_then(|r| r.scroll_chrome.as_ref())
-                    .and_then(|d| d.post_pose_hold_wake_at(self.clock))
-            });
+        let chrome_hold_due = self.earliest_chrome_hold_wake_at(now);
         let earliest_hold_due = self
             .scroll
             .scrolls
@@ -488,185 +491,43 @@ impl RuntimeCore {
         self.wake_for_scroll_hold(earliest_hold_due);
     }
 
-    /// Updates every captured descendant read-only `El::drawn_rect_into` target inside active
-    /// retained layers to match `frame` via `Live::store_quiet` (zero `live_pending` wakes).
-    pub(super) fn sync_captured_drawn_rects_for_frame(
-        &self,
-        frame: &crate::present::PresentedFrame,
-    ) {
-        for group in self.paint.keep.retained.drawn_rect_groups() {
-            let Some(sample) = frame.layer(group.layer_id) else {
-                continue;
-            };
-            let dx = sample.snapped_translation.x
-                - (sample.snapped_scroll_offset.x - group.base_scroll_offset.x);
-            let dy = sample.snapped_translation.y
-                - (sample.snapped_scroll_offset.y - group.base_scroll_offset.y);
-            for (base, live) in self.paint.keep.retained.drawn_rect_slice(group) {
-                if !live.source.has_active_subscribers() {
-                    live.store_quiet([base[0] + dx, base[1] + dy, base[2], base[3]]);
-                }
-            }
-        }
-    }
-
-    /// Returns `true` when every captured descendant `El::drawn_rect_into` target on the active
-    /// retained layer still has zero visual `El::live_*` subscribers across all windows.
-    #[inline]
-    pub(super) fn captured_drawn_rects_unsubscribed(&self) -> bool {
-        self.paint.keep.retained.all_drawn_rects_unsubscribed()
-    }
-
-    pub(super) fn capture_retained_drawn_rects(
+    /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
+    /// wheel, `WheelEase`, `TouchCoast`, or presenter frame fell back to `Full` at the frame gate.
+    pub(crate) fn record_pose_gate_rejection(
         &mut self,
-        cap: &OpenRetainedCapture,
-        base_scroll_offset: Vec2,
+        wheel_only: bool,
+        other_input: bool,
+        runtime_pose: Result<(), PoseRejectReason>,
+        resize_or_moving: bool,
+        comp_or_srgb: bool,
     ) {
-        let lists = self.node_lists();
-        if lists.drawn_rect.is_empty() {
+        let active_runtime_glide = self.wheel_ease_pose_active() || self.touch_coast_animating();
+        let Some(bridge) = self.paint.present.as_deref_mut() else {
+            return;
+        };
+        if !bridge.can_take_pose_only_frame() && !wheel_only && !active_runtime_glide {
             return;
         }
-        let skip_root = cap.fixed_viewport_box || self.tree.nodes[cap.node_index].scroll.is_some();
-        let mut entries: Vec<([f32; 4], crate::Live<[f32; 4]>)> = Vec::new();
-        for &j in &lists.drawn_rect {
-            let in_posed = if j == cap.node_index {
-                !skip_root
-            } else {
-                j > cap.node_index && self.is_descendant_of(j, cap.node_index)
-            };
-            if !in_posed || self.subtree_exiting(j) {
-                continue;
-            }
-            let Some(&base_rect) = self.paint.drawn.get(j) else {
-                continue;
-            };
-            let Some(live) = self.tree.nodes[j]
-                .handlers
-                .get()
-                .and_then(|h| h.drawn_rect.as_ref())
-            else {
-                continue;
-            };
-            if !live.source.has_active_subscribers() {
-                entries.push((base_rect, live.clone()));
-            }
-        }
-        if !entries.is_empty() {
-            self.paint.keep.retained.push_drawn_rect_group(
-                cap.spec.id,
-                base_scroll_offset,
-                entries,
-            );
-        }
-    }
-
-    /// Computes the admissible vertical scroll-offset interval `(min, min_inc, max, max_inc)`
-    /// around `ref_y` for scroll viewport `viewport_idx`, intersecting detached `stick_bottom`
-    /// (`y < st.max - 1.0`) and declarative root threshold observers (`on_at_bottom`,
-    /// `on_far_from_bottom`, `on_near_top`).
-    pub(super) fn compute_viewport_threshold_bounds_at(
-        &self,
-        viewport_idx: usize,
-        scroll_max_y: f64,
-        ref_y: f64,
-        require_unpinned: Option<&crate::runtime::ScrollState>,
-    ) -> Result<(f64, bool, f64, bool), ()> {
-        let Some(node) = self.tree.nodes.get(viewport_idx) else {
-            return Err(());
+        let reason = match runtime_pose {
+            Err(r) if r != PoseRejectReason::NoArmedLayer => r,
+            _ if resize_or_moving => PoseRejectReason::DragOrResizeActive,
+            _ if comp_or_srgb => PoseRejectReason::CompositorOrEffectPass,
+            _ if other_input => PoseRejectReason::UnrelatedDirtyOrCommit,
+            Err(r) => r,
+            Ok(()) => PoseRejectReason::UnrelatedDirtyOrCommit,
         };
-        let Some(sc) = node.scroll else {
-            return Ok((f64::NEG_INFINITY, true, f64::INFINITY, true));
-        };
-        if !ref_y.is_finite() || !scroll_max_y.is_finite() {
-            return Err(());
+        if reason == PoseRejectReason::OutsidePaintedCoverage {
+            bridge.request_same_gesture_rearm();
         }
-        if let Some(st) = require_unpinned
-            && (st.laid().is_some() || st.slack.height() != 0.0 || st.slack.moving())
+        if active_runtime_glide
+            && matches!(
+                bridge.pose_state(),
+                crate::present::PoseFastPathState::Armed(_)
+            )
         {
-            return Err(());
+            let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
+        } else {
+            bridge.record_pose_rejection(reason);
         }
-        let mut lo = f64::NEG_INFINITY;
-        let mut lo_inc = true;
-        let mut hi = f64::INFINITY;
-        let mut hi_inc = true;
-        let mut intersect_lo = |bound: f64, inc: bool| {
-            if bound > lo {
-                lo = bound;
-                lo_inc = inc;
-            } else if bound == lo {
-                lo_inc &= inc;
-            }
-        };
-        let mut intersect_hi = |bound: f64, inc: bool| {
-            if bound < hi {
-                hi = bound;
-                hi_inc = inc;
-            } else if bound == hi {
-                hi_inc &= inc;
-            }
-        };
-
-        let at_cut = scroll_max_y - crate::runtime::scroll::bottom::AT_BOTTOM;
-        if sc.stick_bottom {
-            if require_unpinned.is_some_and(crate::runtime::ScrollState::pinned) || ref_y >= at_cut
-            {
-                return Err(());
-            }
-            intersect_hi(at_cut, false);
-        }
-
-        if let Some(h) = node.handlers.get() {
-            if h.on_at_bottom.is_some() {
-                if ref_y >= at_cut {
-                    intersect_lo(at_cut, true);
-                } else {
-                    intersect_hi(at_cut, false);
-                }
-            }
-            if let Some((min, basis, _)) = &h.on_far_from_bottom {
-                let thresh = f64::from(self.far_from_bottom_threshold(viewport_idx, *min, basis));
-                if !thresh.is_finite() {
-                    return Err(());
-                }
-                let far_now = scroll_max_y - ref_y > thresh;
-                let mut cut = scroll_max_y - thresh;
-                if far_now {
-                    while cut > f64::NEG_INFINITY && !(scroll_max_y - cut.next_down() > thresh) {
-                        cut = cut.next_down();
-                    }
-                    intersect_hi(cut, false);
-                } else {
-                    while cut < f64::INFINITY && (scroll_max_y - cut > thresh) {
-                        cut = cut.next_up();
-                    }
-                    intersect_lo(cut, true);
-                }
-            }
-            if let Some((threshold, _)) = &h.on_near_top {
-                let thresh = f64::from(threshold.max(0.0));
-                if !thresh.is_finite() {
-                    return Err(());
-                }
-                if ref_y < thresh {
-                    intersect_hi(thresh, false);
-                } else {
-                    intersect_lo(thresh, true);
-                }
-            }
-        }
-
-        if lo > hi || (lo == hi && !(lo_inc && hi_inc)) {
-            return Err(());
-        }
-        Ok((lo, lo_inc, hi, hi_inc))
-    }
-
-    #[inline]
-    pub(super) fn compute_viewport_threshold_bounds(
-        &self,
-        viewport_idx: usize,
-        st: &crate::runtime::ScrollState,
-    ) -> Result<(f64, bool, f64, bool), ()> {
-        self.compute_viewport_threshold_bounds_at(viewport_idx, st.max, st.offset, Some(st))
     }
 }

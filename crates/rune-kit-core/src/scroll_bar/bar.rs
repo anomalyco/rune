@@ -530,6 +530,20 @@ impl Bar {
         }
     }
 
+    /// Ends an expired unrevealed post-`PoseOnly` overlay scroll hold directly into `Phase::Hidden`
+    /// and eases opacity to `0.0` via `style.track.leave` without starting a second hold pulse.
+    pub(super) fn expire_pose_hold(&self, now: f64) {
+        let BarState::Overlay { glide, .. } = self.state.get() else {
+            return;
+        };
+        self.note_now(now);
+        self.state.set(BarState::Overlay { phase: Phase::Hidden, glide });
+        self.hit_gate.set(HitGate::Off);
+        self.hit.snap(0.0);
+        self.hover_hit.snap(0.0);
+        self.fade(Opacity::Set(0.0));
+    }
+
     /// Sets the bar's opacity at once, eases it, or pulses it up and back down after a hold.
     pub(super) fn fade(&self, change: Opacity) {
         match change {

@@ -22,6 +22,84 @@ const SCROLL_STOP_EPS_PT: f64 = 1e-3;
 /// Tolerance in logical points when checking painted coverage boundaries.
 const COVERAGE_EPS_PT: f32 = 1e-3;
 
+/// Exact logical `f64` vertical scroll-offset interval certified at capture/arm time for a
+/// retained scroll viewport's detached `stick_bottom` and declarative threshold observers
+/// (`on_near_top`, `on_far_from_bottom`, `on_at_bottom`) across both virtual and non-virtual
+/// viewports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollThresholdBounds {
+    /// Maximum vertical scroll offset (`ScrollState::max`, pt), or `f64::INFINITY` when
+    /// unconstrained (non-scrolling layer).
+    pub scroll_max_y_pt: f64,
+    /// Lower bound on clamped `scroll_y` (pt), or `f64::NEG_INFINITY` when unconstrained.
+    pub min_pt: f64,
+    /// Upper bound on clamped `scroll_y` (pt), or `f64::INFINITY` when unconstrained.
+    pub max_pt: f64,
+    /// Whether `scroll_y == min_pt` is admitted (`>=` vs `>`).
+    pub min_inclusive: bool,
+    /// Whether `scroll_y == max_pt` is admitted (`<=` vs `<`).
+    pub max_inclusive: bool,
+}
+
+impl Default for ScrollThresholdBounds {
+    #[inline]
+    fn default() -> Self {
+        Self::UNCONSTRAINED
+    }
+}
+
+impl ScrollThresholdBounds {
+    /// Unconstrained interval admitting any finite vertical scroll offset.
+    pub const UNCONSTRAINED: Self = Self {
+        scroll_max_y_pt: f64::INFINITY,
+        min_pt: f64::NEG_INFINITY,
+        max_pt: f64::INFINITY,
+        min_inclusive: true,
+        max_inclusive: true,
+    };
+
+    /// Returns `true` when this descriptor carries an active viewport scroll bound.
+    #[inline]
+    pub fn is_constrained(&self) -> bool {
+        self.scroll_max_y_pt.is_finite()
+            || self.min_pt > f64::NEG_INFINITY
+            || self.max_pt < f64::INFINITY
+    }
+
+    /// `O(1)` check that `scroll_y` (clamped to `[0.0, scroll_max_y_pt]` when finite) stays on the
+    /// armed non-crossing side of every detached `stick_bottom` and threshold observer.
+    #[inline]
+    pub fn admits(&self, scroll_y: f64) -> bool {
+        if !scroll_y.is_finite()
+            || self.scroll_max_y_pt.is_nan()
+            || self.scroll_max_y_pt < 0.0
+            || self.min_pt.is_nan()
+            || self.max_pt.is_nan()
+        {
+            return false;
+        }
+        if !self.is_constrained() {
+            return true;
+        }
+        let sy = if self.scroll_max_y_pt.is_finite() {
+            scroll_y.clamp(0.0, self.scroll_max_y_pt)
+        } else {
+            scroll_y
+        };
+        let lo_ok = if self.min_inclusive {
+            sy >= self.min_pt
+        } else {
+            sy > self.min_pt
+        };
+        let hi_ok = if self.max_inclusive {
+            sy <= self.max_pt
+        } else {
+            sy < self.max_pt
+        };
+        lo_ok && hi_ok
+    }
+}
+
 /// Exact admission certificate captured at paint/arm time for one settled vertical indexed
 /// `virtual_rows` list owned by its enclosing scroll viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]

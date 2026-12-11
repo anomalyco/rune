@@ -118,13 +118,16 @@ pub fn intersect_instance_clip(inner: [f32; 4], outer_clip_px: [f32; 4]) -> [f32
     [x0, y0, x1.max(x0), y1.max(y0)]
 }
 
-/// Intersects a translated retained `Instance`'s clip with `outer_clip_px` while preserving
-/// content-local soft-edge fades (`fade[0..3]`) and rounded clip corners (`fade[3]`).
+/// Intersects a translated top-level retained `Instance`'s clip with `outer_clip_px` while
+/// preserving content-local soft-edge fades (`fade[0..3]`) and rounded clip corners (`fade[3]`).
 ///
-/// Returns `Some(cut)` when `inst` carries a rounded clip (`fade[3] != 0`) that non-trivially
-/// straddles `outer_clip_px` (`cut != inst.clip` and `cut` is non-empty), indicating the caller
-/// must apply `outer_clip_px` on an enclosing `Kind::Layer` scope rather than recentering the
-/// rounded corner arcs onto `cut`.
+/// Returns `Some(cut)` (leaving `inst.clip` and `inst.fade` untouched) whenever `outer_clip_px`
+/// non-trivially tightens a rounded clip (`fade[3] != 0`) or an active soft-faded edge
+/// (`widths[e].abs() > 0.0`), signaling that the caller must enclose the layer slice once in an
+/// outer `Kind::Layer` clipped to `outer_clip_px` rather than recentering corner arcs or
+/// double-quantizing 7-bit fade offsets. When only unfaded edges are tightened (e.g. horizontal
+/// `truncate_fade` text clipped vertically at top/bottom), narrows `inst.clip = cut` in place with
+/// `inst.fade` preserved bit-exact and returns `None`.
 #[inline]
 pub fn clip_faded_instance_to_outer_rect(
     inst: &mut Instance,
@@ -150,27 +153,12 @@ pub fn clip_faded_instance_to_outer_rect(
     if inst.fade[3] != 0 {
         return Some(cut);
     }
-    let (widths, norm_offsets) = rune_paint::unpack_fade(inst.fade);
-    let mut tagged_widths = [0.0f32; 4];
-    let mut origin = cut;
+    let (widths, _) = rune_paint::unpack_fade(inst.fade);
     for e in 0..4 {
-        let w = widths[e];
-        let w_abs = w.abs();
-        let is_stops = ((inst.fade[2] >> (e * 8)) & 0x80) != 0;
-        tagged_widths[e] = if is_stops && w > 0.0 {
-            w + rune_paint::STOP_FADE_BIAS
-        } else {
-            w
-        };
-        if w_abs > 0.0 && shifted_clip[e].abs() < OPEN_EDGE_PX && shifted_clip[e].is_finite() {
-            origin[e] = if e < 2 {
-                shifted_clip[e] - norm_offsets[e] * w_abs
-            } else {
-                shifted_clip[e] + norm_offsets[e] * w_abs
-            };
+        if cut[e].to_bits() != shifted_clip[e].to_bits() && widths[e].abs() > 0.0 {
+            return Some(cut);
         }
     }
     inst.clip = cut;
-    inst.fade = rune_paint::pack_fade(tagged_widths, origin, cut);
     None
 }

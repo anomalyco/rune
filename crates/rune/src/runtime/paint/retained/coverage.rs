@@ -382,6 +382,38 @@ impl RuntimeCore {
             }
         }
 
+        let mut pose_blocked = cap.has_pose_blocking_descendants;
+        let threshold_bounds = if self
+            .tree
+            .nodes
+            .get(cap.node_index)
+            .is_some_and(|n| n.scroll.is_some())
+        {
+            match self
+                .scroll
+                .scrolls
+                .get(&cap.root_node)
+                .ok_or(())
+                .and_then(|st| {
+                    let b = self.compute_viewport_threshold_bounds(cap.node_index, st)?;
+                    Ok((st.max, b))
+                }) {
+                Ok((max_y, (lo, lo_inc, hi, hi_inc))) => crate::present::ScrollThresholdBounds {
+                    scroll_max_y_pt: max_y,
+                    min_pt: lo,
+                    max_pt: hi,
+                    min_inclusive: lo_inc,
+                    max_inclusive: hi_inc,
+                },
+                Err(()) => {
+                    pose_blocked = true;
+                    crate::present::ScrollThresholdBounds::UNCONSTRAINED
+                }
+            }
+        } else {
+            crate::present::ScrollThresholdBounds::UNCONSTRAINED
+        };
+
         PaintedCoverage {
             painted_interval: PopulatedRange::new(
                 tracker.proven_interval.min_x,
@@ -393,10 +425,11 @@ impl RuntimeCore {
             culled_any: tracker.culled_any,
             enclosing_layer_depth: cap.layer_depth,
             has_inner_layers_or_effects,
-            has_pose_blocking_descendants: cap.has_pose_blocking_descendants,
+            has_pose_blocking_descendants: pose_blocked,
             clip_provenance,
             scroll_axes_mask: cap.scroll_axes_mask,
             fixed_viewport_box: cap.fixed_viewport_box,
+            threshold_bounds,
         }
     }
 }

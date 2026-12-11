@@ -356,3 +356,241 @@ fn certificate_enforces_scroll_threshold_interval_open_and_closed_bounds() {
     assert!(cert_closed_lo.admits_scroll_offset(0.0, 2_990.0, vp_size));
     assert!(!cert_closed_lo.admits_scroll_offset(0.0, 2_989.999, vp_size));
 }
+#[test]
+fn composite_straddling_rounded_inner_layer_and_offset_fade_wrap_slice_once_without_corruption() {
+    use std::sync::Arc;
+
+    use rune_paint::{Instance, Kind, LayerSpec, NO_CLIP, pack_clip_radii, pack_fade};
+
+    use crate::composite::append_sampled_layer_instances;
+    use crate::frame::LayerSample;
+    use crate::geom::ClampedEdges;
+    use crate::virtual_window::ScrollThresholdBounds;
+
+    let card_clip = [10.0f32, -8.0, 190.0, 28.0];
+    let mut inner_begin = Instance::begin_layer(
+        [10.0, -8.0, 180.0, 36.0],
+        card_clip,
+        LayerSpec {
+            opacity: 0.5,
+            ..LayerSpec::default()
+        },
+    );
+    inner_begin.fade[3] = pack_clip_radii(card_clip, [8.0; 4]);
+    let fill_a = Instance {
+        rect: [10.0, -8.0, 180.0, 36.0],
+        clip: NO_CLIP,
+        fill: [0.8, 0.2, 0.3, 1.0],
+        params: [0.0, rune_paint::KIND_RECT, 0.0, 1.0],
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let faded_glyph = Instance {
+        rect: [16.0, -4.0, 80.0, 16.0],
+        clip: [16.0, 1.0, 160.0, 20.0],
+        fill: [1.0; 4],
+        params: [0.0, rune_paint::KIND_RECT, 0.0, 1.0],
+        fade: pack_fade(
+            [0.0, 24.0, 0.0, 0.0],
+            [16.0, 0.0, 160.0, 20.0],
+            [16.0, 1.0, 160.0, 20.0],
+        ),
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let orig_fade = faded_glyph.fade;
+    assert_ne!(
+        orig_fade[2] & 0x7f00,
+        0,
+        "top fade has non-zero 7-bit offset"
+    );
+    let inner_end = Instance::end_layer();
+    // Top-level straddling faded quad + balanced inner rounded-clip opacity layer.
+    let raw_slice = vec![faded_glyph, inner_begin, fill_a, inner_end];
+
+    let vp = PresentRect::new(0.0, 0.0, 220.0, 160.0);
+    let bounds = PresentRect::new(0.0, 0.0, 200.0, 150.0);
+    let content = RetainedLayerContent {
+        key: LayerContentKey(9),
+        layer_id: RetainedLayerId(9),
+        root_node: NodeId(9),
+        base_bounds: bounds,
+        base_clip: vp,
+        base_scroll_offset: Vec2::ZERO,
+        dpi_scale: 1.0,
+        instances: Arc::new(raw_slice),
+        marks: Some(Arc::new(vec![11, 22, 22, 22])),
+        z_slot: 0,
+        surface_slot: 0,
+        hit_slot: 0,
+        wheel_slot: 0,
+        help_slot: 0,
+        drop_slot: 0,
+        overlay_slot: 0,
+        overlay_occluders: Vec::new(),
+        occluders_overflowed: false,
+        targets: Vec::new(),
+        wheel_targets: Vec::new(),
+        help_targets: Vec::new(),
+        overlay_local_rects: Vec::new(),
+        glyph_pages_mask: 0,
+        painted_coverage: PaintedCoverage::default(),
+        virtual_window: None,
+        scroll_chrome: None,
+        content_hash: 9,
+    };
+
+    let make_sample = |compositing| LayerSample {
+        id: RetainedLayerId(9),
+        content_id: Some(9),
+        generation: TargetGeneration(1),
+        local_bounds: bounds,
+        screen_bounds: bounds,
+        clip_rect: vp,
+        visible_bounds: Some(bounds),
+        translation: Vec2::ZERO,
+        snapped_translation: Vec2::ZERO,
+        translation_velocity: Vec2::ZERO,
+        scroll_offset: Vec2::ZERO,
+        snapped_scroll_offset: Vec2::ZERO,
+        scroll_velocity: Vec2::ZERO,
+        populated_scroll: Some(PopulatedRange::vertical(0.0, 600.0)),
+        clamped_edges: ClampedEdges::NONE,
+        opacity: 1.0,
+        compositing,
+        has_active_motion: false,
+        pinned_for_composition: false,
+    };
+
+    let assert_balanced = |slice: &[Instance]| {
+        let mut depth = 0i32;
+        let mut opens = 0usize;
+        for inst in slice {
+            match inst.kind() {
+                Some(Kind::Layer) => {
+                    depth += 1;
+                    opens += 1;
+                }
+                Some(Kind::LayerEnd) => {
+                    depth -= 1;
+                    assert!(depth >= 0, "unmatched Kind::LayerEnd");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0, "unclosed Kind::Layer scope");
+        opens
+    };
+
+    // 1. Direct compositing wraps the ENTIRE slice ONCE (1 outer + 1 inner = 2 total opens).
+    let (mut direct_out, mut direct_marks) = (Vec::new(), Vec::new());
+    let n_direct = append_sampled_layer_instances(
+        &make_sample(CompositingMode::Direct),
+        &content,
+        vp,
+        1.0,
+        &mut direct_out,
+        Some(&mut direct_marks),
+    );
+    assert_eq!(n_direct, 6);
+    assert_eq!(direct_marks.len(), 6);
+    assert_eq!(assert_balanced(&direct_out), 2);
+    assert_eq!(direct_out[0].clip, [0.0, 0.0, 200.0, 150.0]);
+    assert_eq!(
+        direct_out[1].fade, orig_fade,
+        "zero double-quantization drift on offset fade"
+    );
+    assert_eq!(
+        direct_out[2].clip, card_clip,
+        "inner rounded layer keeps original corner centers"
+    );
+    assert_eq!(direct_out[2].fade[3], inner_begin.fade[3]);
+
+    // 2. IsolatedGroup already wraps in an outer layer with `outer_clip_px`: emits NO extra layer.
+    let mut iso_out = Vec::new();
+    let n_iso = append_sampled_layer_instances(
+        &make_sample(CompositingMode::IsolatedGroup { group_opacity: 0.5 }),
+        &content,
+        vp,
+        1.0,
+        &mut iso_out,
+        None,
+    );
+    assert_eq!(n_iso, 6);
+    assert_eq!(assert_balanced(&iso_out), 2);
+
+    // 3. Non-virtual `ScrollThresholdBounds` on `PaintedCoverage` enforces open/closed bounds in
+    //    `step_pose_fast_path`.
+    let tb = ScrollThresholdBounds {
+        scroll_max_y_pt: 500.0,
+        min_pt: f64::NEG_INFINITY,
+        max_pt: 80.0,
+        min_inclusive: true,
+        max_inclusive: false,
+    };
+    assert!(tb.admits(79.7));
+    assert!(!tb.admits(80.0));
+    let non_virt_armed = ArmedPoseLayer {
+        layer_id: RetainedLayerId(9),
+        layer_generation: TargetGeneration(1),
+        root_node: NodeId(9),
+        content_key: LayerContentKey(9),
+        scene_gen: SceneGeneration(1),
+        surface_gen: SurfaceGeneration(1),
+        device_gen: DeviceGeneration(1),
+        viewport: vp,
+        dpi_scale: 1.0,
+        base_bounds: bounds,
+        prefix_end: 0,
+        retained_len: 1,
+        total_instances: 1,
+        base_scroll_offset: Vec2::new(0.0, 80.0),
+        painted_coverage: PaintedCoverage::proven(
+            PopulatedRange::vertical(0.0, 600.0),
+            PresentRect::new(0.0, 0.0, 200.0, 600.0),
+            false,
+            0,
+            false,
+        )
+        .with_scroll_axes(false, true)
+        .with_fixed_viewport_box(true)
+        .with_threshold_bounds(tb),
+        virtual_window: None,
+        scroll_chrome: None,
+        atlas_epoch: 1,
+        binding_epoch: 1,
+        last_frame_id: FrameId(1),
+        last_scroll_offset: Vec2::new(0.0, 79.7),
+        last_translation: Vec2::ZERO,
+    };
+    let mut state = PoseFastPathState::Full;
+    let mut tel = PoseTelemetry::default();
+    assert_eq!(
+        step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(non_virt_armed), &mut tel),
+        PoseFastPathEffect::None
+    );
+    let mut crossing_sample = make_sample(CompositingMode::Direct);
+    crossing_sample.scroll_offset = Vec2::new(0.0, 80.2);
+    crossing_sample.snapped_scroll_offset = Vec2::new(0.0, 80.0);
+    let eff = step_pose_fast_path(
+        &mut state,
+        PoseFastPathEvent::BeginPose(PoseFrameInput {
+            frame_id: FrameId(2),
+            scene_gen: SceneGeneration(1),
+            surface_gen: SurfaceGeneration(1),
+            device_gen: DeviceGeneration(1),
+            viewport: vp,
+            dpi_scale: 1.0,
+            target_size_px: [220, 160],
+            atlas_epoch: 1,
+            binding_epoch: 1,
+            sample: crossing_sample,
+        }),
+        &mut tel,
+    );
+    assert!(matches!(
+        eff,
+        PoseFastPathEffect::RequestFullCommit {
+            reason: PoseRejectReason::OutsidePaintedCoverage,
+            ..
+        }
+    ));
+}

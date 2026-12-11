@@ -98,6 +98,27 @@ impl RuntimeCore {
         self.wake_for_motion(at);
     }
 
+    /// Earliest pending post-`PoseOnly` overlay scrollbar fade-out deadline (`hold_until > now`)
+    /// across all mounted `scroll_chrome` drivers (`None` when none are waiting).
+    pub(in crate::runtime) fn earliest_chrome_hold_wake_at(&mut self, now: f64) -> Option<f64> {
+        let indices = self.node_lists().on_scroll_offset.clone();
+        indices
+            .into_iter()
+            .filter_map(|i| {
+                self.tree
+                    .nodes
+                    .get(i)?
+                    .cold
+                    .get()?
+                    .rare
+                    .get()?
+                    .scroll_chrome
+                    .as_ref()?
+                    .post_pose_hold_wake_at(now)
+            })
+            .min_by(f64::total_cmp)
+    }
+
     /// Arms or slides the dedicated scroll hover/nudge hold wake (`scroll_hold_wake`) without
     /// disturbing unrelated caret-blink, ambient-loop, or animated-image wakes.
     pub(in crate::runtime) fn wake_for_scroll_hold(&mut self, due: Option<f64>) {
@@ -326,7 +347,18 @@ impl RuntimeCore {
             && !told_scroll
             && !filled_text
             && shadow_landed.is_empty();
+        let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
         if self.try_skip_idle_build(motion_clean) {
+            let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
+                .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
+                .flatten();
+            let scroll_hold_wake = [hold_wake, phased_hold_wake, chrome_hold_wake]
+                .into_iter()
+                .flatten()
+                .min_by(f64::total_cmp);
+            if scroll_hold_wake.is_some() {
+                self.wake_for_scroll_hold(scroll_hold_wake);
+            }
             return false;
         }
         self.paint.begin_frame();
@@ -455,10 +487,11 @@ impl RuntimeCore {
         }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
+        let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
         let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
             .flatten();
-        let scroll_hold_wake = [hold_wake, phased_hold_wake]
+        let scroll_hold_wake = [hold_wake, phased_hold_wake, chrome_hold_wake]
             .into_iter()
             .flatten()
             .min_by(f64::total_cmp);

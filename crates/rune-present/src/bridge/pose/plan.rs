@@ -52,6 +52,13 @@ impl PresentBridge {
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
+        if !content
+            .painted_coverage
+            .threshold_bounds
+            .admits(f64::from(sample.scroll_offset.y))
+        {
+            return Err(PoseRejectReason::OutsidePaintedCoverage);
+        }
         if let Some(cert) = &content.virtual_window {
             if !cert.validate_static(content.root_node, frame.viewport, frame.dpi_scale) {
                 return Err(PoseRejectReason::GenerationMismatch);

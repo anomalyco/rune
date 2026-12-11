@@ -19,6 +19,7 @@ mod chrome_tests;
 mod coverage;
 #[cfg(test)]
 mod coverage_tests;
+mod drawn_rects;
 mod fallback;
 pub(in crate::runtime::paint) mod keep;
 #[cfg(test)]
@@ -36,6 +37,8 @@ mod virtual_pose_gpu_tests;
 mod virtual_pose_tests;
 mod virtual_window;
 mod wheel_pose;
+#[cfg(test)]
+mod wheel_pose_tests;
 
 pub(in crate::runtime::paint) use fallback::BakedRetainedFallback;
 #[cfg(test)]

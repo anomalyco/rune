@@ -5,14 +5,14 @@
 //! entry point returns on one null check with zero allocations, zero extra GPU buffers, and zero
 //! frame-time cost.
 
-use crate::present::{FrameId, PosePlan, PoseRejectReason};
-use crate::render::pose::StagedPoseOp;
-use crate::time::Instant;
 use super::{
     Running,
     gpu::Draw,
     web_math::present::{WebPoseArmGate, can_attempt_web_pose_arm},
 };
+use crate::present::{FrameId, PosePlan, PoseRejectReason};
+use crate::render::pose::StagedPoseOp;
+use crate::time::Instant;
 
 impl Running {
     /// Synchronizes the canvas surface's configure generation with the lazy `InlinePresenter`
@@ -43,7 +43,10 @@ impl Running {
 
     /// Executes one zero-rebuild pose-only runtime step on a web `Draw::Gpu` canvas, latching
     /// exactly one `PresentedFrame` and returning its validated [`PosePlan`].
-    pub(super) fn try_step_retained_pose_only(&mut self, now: Instant) -> Result<PosePlan, PoseRejectReason> {
+    pub(super) fn try_step_retained_pose_only(
+        &mut self,
+        now: Instant,
+    ) -> Result<PosePlan, PoseRejectReason> {
         self.sync_retained_present_meta();
         let compositor_draws_own = self.app.compositor_draws_own();
         let armed_meta = self
@@ -65,19 +68,33 @@ impl Running {
             && armed_meta.is_some_and(|(lid, ck)| side.renderer.can_preflight_pose(lid, ck, sz));
         let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();
         if gpu_lost {
+            self.app
+                .rt_mut()
+                .invalidate_armed_pose_from_host(PoseRejectReason::SurfaceOrDeviceLost);
             return Err(PoseRejectReason::SurfaceOrDeviceLost);
         }
         if compositor_draws_own || checking_gpu {
+            self.app
+                .rt_mut()
+                .invalidate_armed_pose_from_host(PoseRejectReason::CompositorOrEffectPass);
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
         if !gpu_ok {
+            self.app
+                .rt_mut()
+                .invalidate_armed_pose_from_host(PoseRejectReason::AtlasOrBindingChanged);
             return Err(PoseRejectReason::AtlasOrBindingChanged);
         }
-        let gap = now.saturating_duration_since(self.clock.last()).as_secs_f64();
+        let gap = now
+            .saturating_duration_since(self.clock.last())
+            .as_secs_f64();
         let dt_s = crate::frame::clock::split(gap, true).total();
-        self.app
-            .rt_mut()
-            .step_retained_pose_only_with_coast(dt_s, target_size, atlas_epoch, binding_epoch)
+        self.app.rt_mut().step_retained_pose_only_with_coast(
+            dt_s,
+            target_size,
+            atlas_epoch,
+            binding_epoch,
+        )
     }
 
     /// Validates and stages a [`PosePlan`] for `prepare_render`. Returns
@@ -110,9 +127,7 @@ impl Running {
                         && !side.renderer.checking_gpu()
                         && side.renderer.can_execute_pose_plan(&plan)
             );
-        if gpu_ready
-            && let Draw::Gpu(side) = &mut self.draw
-        {
+        if gpu_ready && let Draw::Gpu(side) = &mut self.draw {
             side.renderer
                 .stage_pose_op(&side.gpu.device, StagedPoseOp::PoseOnly(plan));
             return (Some(plan.encoded_frame_id), true);
@@ -157,6 +172,9 @@ impl Running {
             has_layer_masks: !rt.paint.layer_masks().is_empty(),
             has_materials: !rt.paint.materials().is_empty(),
             has_pending_captures: rt.has_pending_frame_captures(),
+            has_pending_input_or_stale: rt.has_pending_input()
+                || rt.stale()
+                || !rt.retained_scroll_observers_settled(),
         }) {
             return false;
         }
@@ -174,7 +192,9 @@ impl Running {
                 return None;
             };
             let rev = bridge.base_stream_rev();
-            if side.renderer.is_armed_for(plan.layer_id, plan.content_key, rev, size)
+            if side
+                .renderer
+                .is_armed_for(plan.layer_id, plan.content_key, rev, size)
                 && bridge.armed_pose_layer().is_some()
             {
                 return None;
@@ -182,9 +202,7 @@ impl Running {
             Some((plan, rev))
         });
         let Some((plan, base_stream_rev)) = arm_plan else {
-            if deferred_for_rev
-                && let Some(bridge) = rt.paint.present.as_deref_mut()
-            {
+            if deferred_for_rev && let Some(bridge) = rt.paint.present.as_deref_mut() {
                 bridge.note_arm_deferred_for_current_rev();
             }
             return false;
@@ -308,10 +326,14 @@ impl Running {
             let start = rt.wall_start?;
             Some(due.saturating_duration_since(start).as_secs_f64())
         });
-        [rt.wake_deadline(), self.in_canvas.earliest_deadline(), present_deadline]
-            .into_iter()
-            .flatten()
-            .min_by(f64::total_cmp)
+        [
+            rt.wake_deadline(),
+            self.in_canvas.earliest_deadline(),
+            present_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(f64::total_cmp)
     }
 
     /// Evaluates [`super::web_math::present::decide_web_frame_path`] at `WebFrameHost::gate`,
@@ -320,7 +342,9 @@ impl Running {
         &mut self,
         touch: super::web_math::present::WebFrameTouch,
     ) -> super::web_math::present::WebFrameDecision {
-        use super::web_math::present::{WebFrameDecision, WebFrameTouch, WebPoseGate, decide_web_frame_path};
+        use super::web_math::present::{
+            WebFrameDecision, WebFrameTouch, WebPoseGate, decide_web_frame_path,
+        };
         let has_active_retained = self.app.rt().has_active_retained_layers();
         let (checking_gpu, srgb_matches) = match &self.draw {
             Draw::Gpu(side) => (
@@ -356,7 +380,11 @@ impl Running {
                 touch == WebFrameTouch::Full,
                 runtime_pose,
                 false,
-                compositor_draws_own || compositor_animating || !srgb_matches || checking_gpu || in_canvas_dirty,
+                compositor_draws_own
+                    || compositor_animating
+                    || !srgb_matches
+                    || checking_gpu
+                    || in_canvas_dirty,
             );
         }
         decision

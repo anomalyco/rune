@@ -24,7 +24,7 @@ use crate::types::{
     DeviceGeneration, FrameId, RetainedLayerId, SceneGeneration, SurfaceGeneration,
     TargetGeneration, sanitize_scale,
 };
-use crate::virtual_window::VirtualWindowCertificate;
+use crate::virtual_window::{ScrollThresholdBounds, VirtualWindowCertificate};
 
 /// Phase 1 resource bound: at most one armed retained pose layer per window.
 pub const POSE_MAX_ARMED_LAYERS: usize = 1;
@@ -96,6 +96,9 @@ pub struct PaintedCoverage {
     /// `true` when the scroll viewport's own stationary box (background, border, shadows) and root
     /// wheel/hit targets remained in the fixed non-posed prefix `0..prefix_end`.
     pub fixed_viewport_box: bool,
+    /// Certified logical `f64` vertical scroll-offset interval preserving detached `stick_bottom`
+    /// and root scroll-threshold observers for both virtual and non-virtual viewports.
+    pub threshold_bounds: ScrollThresholdBounds,
 }
 
 impl PaintedCoverage {
@@ -126,6 +129,7 @@ impl PaintedCoverage {
             clip_provenance: ClipProvenance::ProvenFixedRect,
             scroll_axes_mask,
             fixed_viewport_box: false,
+            threshold_bounds: ScrollThresholdBounds::UNCONSTRAINED,
         }
     }
 
@@ -141,6 +145,13 @@ impl PaintedCoverage {
     #[inline]
     pub const fn with_fixed_viewport_box(mut self, fixed: bool) -> Self {
         self.fixed_viewport_box = fixed;
+        self
+    }
+
+    /// Attaches certified logical `f64` vertical scroll-threshold bounds.
+    #[inline]
+    pub const fn with_threshold_bounds(mut self, threshold_bounds: ScrollThresholdBounds) -> Self {
+        self.threshold_bounds = threshold_bounds;
         self
     }
 

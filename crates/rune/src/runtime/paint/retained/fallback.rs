@@ -73,6 +73,7 @@ impl RuntimeCore {
             self.paint.keep.cycles.apply_retained_shifts(&bridge.shifts);
         }
         self.paint.present = Some(bridge);
+        self.sync_captured_drawn_rects_latest();
     }
 
     /// Applies the layer's live fallback translation, scroll offset, outer rectangular clip, and

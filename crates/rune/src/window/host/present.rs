@@ -82,9 +82,15 @@ impl Host {
             return Err(PoseRejectReason::SurfaceOrDeviceLost);
         };
         if has_alpha || compositor_draws_own {
+            self.app
+                .rt_mut()
+                .invalidate_armed_pose_from_host(PoseRejectReason::CompositorOrEffectPass);
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
         if !gpu_ok {
+            self.app
+                .rt_mut()
+                .invalidate_armed_pose_from_host(PoseRejectReason::AtlasOrBindingChanged);
             return Err(PoseRejectReason::AtlasOrBindingChanged);
         }
         self.app
@@ -158,7 +164,10 @@ impl Host {
             return false;
         }
         let rt = self.app.rt();
-        if !rt.surfaces.is_empty()
+        if rt.has_pending_input()
+            || rt.stale()
+            || !rt.retained_scroll_observers_settled()
+            || !rt.surfaces.is_empty()
             || !rt.paint.element_shaders().is_empty()
             || !rt.paint.layer_masks().is_empty()
             || !rt.paint.backdrop_filters().is_empty()

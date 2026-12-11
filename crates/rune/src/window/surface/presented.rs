@@ -645,6 +645,7 @@ impl Presented {
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
+            && !rt.wants_pending_pose_arm()
             && !super::pacing::timer_wants_frame_core(rt, next_tick)
             && self.same_surface(rt, config, surface)
     }
@@ -670,6 +671,7 @@ impl Presented {
         surface: PresentedSurface,
     ) -> bool {
         self.shown
+            && !rt.wants_pending_pose_arm()
             && !rt.has_pending_input()
             && !rt.keys_queued()
             && !rt.drag_ends_pending()

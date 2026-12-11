@@ -27,7 +27,8 @@ impl ScrollBarStyle {
             && self.track.tint == rune::Spring::NONE;
         let scroll_view_pill = matches!(self.track.show, ShowMode::Overlay | ShowMode::Always)
             && self.track.thumb_only
-            && (self.width - self.hover_width).abs() <= 1e-4;
+            && (self.width - self.hover_width).abs() <= 1e-4
+            && (self.track.area_reveals || self.track.hold.is_zero());
         !self.track.x
             && self.arrows.is_none()
             && self.track.arrow == 0.0
@@ -167,8 +168,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
         if let BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, .. } = self.bar.state.get()
             && now >= hold_until
         {
-            self.bar.note_now(now);
-            self.bar.let_go();
+            self.bar.expire_pose_hold(now);
             return true;
         }
         false

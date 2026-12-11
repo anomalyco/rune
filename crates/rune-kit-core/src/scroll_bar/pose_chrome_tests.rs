@@ -539,6 +539,105 @@ fn scroll_view_and_hover_target_certify_once_settled_advance_hold_and_fade_out_a
     }
 }
 
+#[test]
+fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_at_800ms() {
+    #[derive(Clone)]
+    struct HoldState {
+        views: Rc<Cell<u64>>,
+    }
+
+    fn hold_view(s: &HoldState, _: &mut Cx<HoldState>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let style = ScrollBarStyle::scroll_view(&k).hover_target();
+        let rows = (0..32usize).map(|i| {
+            el().key(format!("hs-row-{i}")).w_full().h(28.0).fill(if i % 2 == 0 { ROW_EVEN } else { ROW_ODD })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 960.0), 0.0));
+        let scroller = style.fill_viewport(
+            col()
+                .key("hs-scroll")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .children(rows)
+                .retained_layer(spec),
+        );
+        el().w_full().h_full().fill(WINDOW_BG).child(
+            col()
+                .key("hs-pane")
+                .absolute(20.0, 20.0)
+                .size(220.0, 160.0)
+                .fill(VIEWPORT_BG)
+                .scroll_bar_hover("hs-scroll")
+                .child(scroller),
+        )
+    }
+
+    let bar_opacity = |rt: &Runtime<HoldState>| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("scroll-bar")).expect("scroll-bar").opacity
+    };
+
+    let mut rt =
+        Runtime::new(HoldState { views: Rc::new(Cell::new(0)) }, hold_view, (280.0, 220.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    let _ = rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    for _ in 0..25 {
+        let _ = rt.frame(1.0 / 60.0);
+    }
+    assert!(bar_opacity(&rt) > 0.999);
+
+    let _ = rt.present_arm_pose_headless([280, 220]).expect("settled scroll_view bar must arm");
+    rt.wheel_event(WheelEvent::new(0.0, -96.0).at(100.0, 100.0).precise(false).notch(true));
+    let mut clock_s = 25.0 / 60.0;
+    for _ in 0..10 {
+        let _ = rt.present_step_pose_headless([280, 220]).expect("WheelEase step in PoseOnly");
+        clock_s += 1.0 / 120.0;
+    }
+
+    // Simulate an unrevealed `Phase::HeldScrolled { hold_until: clock_s + 0.80 }` bar entering the
+    // 100 ms `HAND_HOLD` Full frame without any new pointer-leave event on that frame (so
+    // `try_skip_idle_build` / `step_motion` must preserve `post_pose_hold_wake_at`!).
+    let bar = kept("#0/hs-pane/hs-scroll-scroll-area");
+    bar.target.set(false);
+    bar.inside.set(false);
+    assert!(!bar.revealed(), "bar is now unrevealed while still in Phase::HeldScrolled");
+
+    // Advance past remaining WheelEase + the 100 ms `HAND_HOLD` deadline (`0.14 s`), plus an extra
+    // idle `0.05 s` frame hitting `try_skip_idle_build(true)`.
+    let _ = rt.frame(0.14);
+    clock_s += 0.14;
+    let _ = rt.frame(0.05);
+    clock_s += 0.05;
+    assert!(
+        bar_opacity(&rt) > 0.99,
+        "thumb must stay visible at opacity 1.0 after the 100 ms HAND_HOLD frame while hold_until is pending"
+    );
+    let wake = rt
+        .wake_deadline()
+        .expect("100 ms HAND_HOLD and idle-skip frames must NOT drop the 800 ms post-PoseOnly hold_until wake");
+    assert!(
+        wake > clock_s + 0.45 && wake < clock_s + 0.85,
+        "wake_deadline {wake} must target ~800 ms hold_until (now={clock_s})"
+    );
+
+    // Advance past `hold_until` (`+0.70 s`): `poll_expired_pose_hold` transitions straight to
+    // `Phase::Hidden` + `Opacity::Set(0.0)` (`200 ms` `CSS_FADE`), NOT a second 800 ms hold!
+    let _ = rt.frame(0.70);
+    let _ = rt.frame(0.08);
+    let mid_opacity = bar_opacity(&rt);
+    assert!(
+        mid_opacity > 0.01 && mid_opacity < 0.99,
+        "at +80 ms after hold_until, bar must be mid-200 ms CSS_FADE (not stuck in a second 800 ms pulse): {mid_opacity}"
+    );
+    for _ in 0..24 {
+        let _ = rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(bar_opacity(&rt), 0.0, "bar must complete fade-out to 0.0 after 200 ms CSS_FADE");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_parity {
     use rune::present::{POSE_CHROME_QUAD_BYTES, POSE_PROJECTION_UNIFORM_BYTES};

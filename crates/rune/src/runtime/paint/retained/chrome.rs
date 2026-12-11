@@ -104,7 +104,7 @@ impl RuntimeCore {
         if st.slack.height().abs() > 1e-5 {
             return None;
         }
-        let snap = driver.snapshot_vertical_native(self.clock)?;
+        let snap = driver.snapshot_vertical_native(self.now_clock())?;
         let s = if self.env.scale.is_finite() && self.env.scale > 0.0 {
             self.env.scale
         } else {
@@ -393,14 +393,15 @@ impl RuntimeCore {
             return;
         }
         if let Some(driver) = driver {
+            let now = self.now_clock();
             driver.commit_pose_scroll(
                 at,
                 eval.slot_local_rect,
                 eval.thumb_local_rect,
                 chrome.overlay,
-                self.clock,
+                now,
             );
-            if driver.post_pose_hold_wake_at(self.clock).is_some() {
+            if driver.post_pose_hold_wake_at(now).is_some() {
                 self.sync_retained_scroll_hold_wake();
             }
         }
@@ -535,6 +536,8 @@ impl RuntimeCore {
         }
         self.paint.keep.off_once = true;
         self.build();
+        let _ = self.write_drawn_rects();
+        self.sync_captured_drawn_rects_latest();
     }
 
     /// Retires a failed staged `PoseOnly` frame and reconciles full paint + scroll chrome so
