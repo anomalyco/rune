@@ -394,6 +394,101 @@ fn virtual_rows_ancestor_focus_group_container_focus_and_erased_labels() {
 }
 
 #[test]
+fn virtual_rows_no_focus_follows_group_and_per_item() {
+    struct FollowsApp {
+        group_manual: bool,
+        pressed: Vec<usize>,
+    }
+
+    fn view(s: &FollowsApp, _: &mut Cx<FollowsApp>) -> El {
+        let mut list = col()
+            .key("list")
+            .w_full()
+            .role(if s.group_manual { "tablist" } else { "listbox" })
+            .focus_group();
+        list = if s.group_manual {
+            list.no_focus_follows()
+        } else {
+            list.focus_follows()
+        };
+        col().size(240.0, VP_H).child(
+            col()
+                .key("vp")
+                .w_full()
+                .h(VP_H)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    list.growth(GrowthSpec::default())
+                        .virtual_rows(
+                            COUNT,
+                            ROW_H,
+                            |_: &FollowsApp, i| Cow::Owned(format!("row-{i}")),
+                            |s: &FollowsApp, i| {
+                                let mut row = el()
+                                    .w_full()
+                                    .h(ROW_H)
+                                    .role(if s.group_manual { "tab" } else { "option" })
+                                    .focusable(true)
+                                    .on_press(move |s: &mut FollowsApp| s.pressed.push(i));
+                                if !s.group_manual && matches!(i, 1 | 199) {
+                                    row = row.no_focus_follows();
+                                }
+                                row
+                            },
+                        )
+                        .virtual_overscan(0.0, 0.0),
+                ),
+        )
+    }
+
+    // Group-level no_focus_follows() on a virtual tablist suppresses auto-press on both mounted
+    // and unmounted tab rows.
+    let mut manual_rt = Runtime::new(
+        FollowsApp { group_manual: true, pressed: Vec::new() },
+        view,
+        (240.0, VP_H),
+        Env::new(true, 1.0),
+    );
+    manual_rt.frame(0.0);
+    manual_rt.update(|_, tx| tx.focus("row-0", true));
+    manual_rt.frame(0.0);
+    assert_eq!(manual_rt.presented_focus_key(), Some("row-0"));
+    press(&mut manual_rt, Key::Down);
+    assert_eq!(manual_rt.presented_focus_key(), Some("row-1"));
+    press(&mut manual_rt, Key::End);
+    assert_eq!(manual_rt.presented_focus_key(), Some("row-199"));
+    assert!(manual_rt.state.pressed.is_empty(), "manual virtual tablist must not auto-press");
+
+    // Per-item no_focus_follows() inside a focus_follows() virtual listbox skips auto-press on
+    // opted-out mounted (row-1) and unmounted (row-199) rows while auto-pressing normal rows.
+    let mut mixed_rt = Runtime::new(
+        FollowsApp { group_manual: false, pressed: Vec::new() },
+        view,
+        (240.0, VP_H),
+        Env::new(true, 1.0),
+    );
+    mixed_rt.frame(0.0);
+    mixed_rt.update(|_, tx| tx.focus("row-0", true));
+    mixed_rt.frame(0.0);
+    assert_eq!(mixed_rt.presented_focus_key(), Some("row-0"));
+    press(&mut mixed_rt, Key::Down);
+    assert_eq!(mixed_rt.presented_focus_key(), Some("row-1"));
+    assert!(mixed_rt.state.pressed.is_empty(), "opted-out mounted row must not auto-press");
+    press(&mut mixed_rt, Key::Down);
+    assert_eq!(mixed_rt.presented_focus_key(), Some("row-2"));
+    assert_eq!(mixed_rt.state.pressed, [2]);
+    press(&mut mixed_rt, Key::End);
+    assert_eq!(mixed_rt.presented_focus_key(), Some("row-199"));
+    assert_eq!(mixed_rt.state.pressed, [2], "opted-out unmounted row must not auto-press");
+    press(&mut mixed_rt, Key::Up);
+    assert_eq!(mixed_rt.presented_focus_key(), Some("row-198"));
+    assert_eq!(mixed_rt.state.pressed, [2, 198]);
+    press(&mut mixed_rt, Key::Home);
+    assert_eq!(mixed_rt.presented_focus_key(), Some("row-0"));
+    assert_eq!(mixed_rt.state.pressed, [2, 198, 0]);
+}
+
+#[test]
 fn el_and_node_sizes_unchanged() {
     let (el_size, node_size) = (std::mem::size_of::<El>(), std::mem::size_of::<Node>());
     #[cfg(target_pointer_width = "64")]

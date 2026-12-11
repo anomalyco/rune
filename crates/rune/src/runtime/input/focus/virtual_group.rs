@@ -379,12 +379,11 @@ impl RuntimeCore {
         target: usize,
         tx: &mut Tx,
     ) {
-        let group_follows = self
+        let action = self
             .live(group_path)
-            .is_some_and(|g| self.tree.nodes[g].focus.follows);
-        let n = &self.tree.nodes[target];
-        let follows = n.role() == "radio" || n.role() == "tab" || group_follows;
-        let action = follows.then(|| n.handlers.on_press.clone()).flatten();
+            .is_some_and(|g| self.roving_follows(g, target))
+            .then(|| self.tree.nodes[target].handlers.on_press.clone())
+            .flatten();
         self.focus_and_reveal(app, target, tx);
         if let Some(f) = action {
             f(app.states(), tx);
@@ -416,12 +415,12 @@ impl RuntimeCore {
                     .scroll_to
                     .push(crate::runtime::ScrollReveal::into_view(None, target_path));
             }
-            let group_follows = self
+            if let Some(f) = self
                 .live(group_path)
-                .is_some_and(|g| self.tree.nodes[g].focus.follows);
-            let n = &self.tree.nodes[target];
-            let follows = n.role() == "radio" || n.role() == "tab" || group_follows;
-            if let Some(f) = follows.then(|| n.handlers.on_press.clone()).flatten() {
+                .is_some_and(|g| self.roving_follows(g, target))
+                .then(|| self.tree.nodes[target].handlers.on_press.clone())
+                .flatten()
+            {
                 f(app.states(), tx);
                 if self.is_node_local_only(target) {
                     tx.local_only = true;
