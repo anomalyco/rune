@@ -736,7 +736,7 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
         live_leases: Arc<AtomicUsize>,
         tail_publishes: AtomicUsize,
         head_enqueues: AtomicUsize,
-        shared_tex: Arc<u64>,
+        shared_tex: crate::GpuImageHandle,
         target_id: Mutex<Option<crate::ImageId>>,
     }
 
