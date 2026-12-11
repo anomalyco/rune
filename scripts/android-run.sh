@@ -48,8 +48,8 @@ fi
 PLATFORM_DIR="$(ls -1d "$SDK"/platforms/android-* 2>/dev/null | sort -V | tail -n 1)"
 BUILD_TOOLS="$(ls -1d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
 ANDROID_JAR="$PLATFORM_DIR/android.jar"
-if [ ! -f "$ANDROID_JAR" ] || [ ! -x "$BUILD_TOOLS/aapt2" ] || [ ! -x "$BUILD_TOOLS/d8" ]; then
-  echo "Android SDK platform or build-tools (aapt2, d8) missing under $SDK" >&2
+if [ ! -f "$ANDROID_JAR" ] || [ ! -x "$BUILD_TOOLS/aapt2" ] || [ ! -x "$BUILD_TOOLS/d8" ] || [ ! -x "$BUILD_TOOLS/zipalign" ] || [ ! -x "$BUILD_TOOLS/apksigner" ]; then
+  echo "Android SDK platform or build-tools (aapt2, d8, zipalign, apksigner) missing under $SDK" >&2
   exit 1
 fi
 
@@ -122,15 +122,29 @@ echo "Packaging APK..."
 cp "$OUT/dex/classes.dex" "$OUT/apk/classes.dex"
 cp "$SO_PATH" "$OUT/apk/lib/$ABI/lib${LIB_STEM}.so"
 
-(cd "$OUT/apk" && zip -q -r "$OUT/unaligned.apk" classes.dex "lib/$ABI/lib${LIB_STEM}.so")
+# Store native libraries uncompressed (-0) so zipalign -P 16 aligns them on 16 KiB page
+# boundaries for Android 16 KiB page-size devices while keeping classes.dex compressed.
+(
+  cd "$OUT/apk"
+  zip -q "$OUT/unaligned.apk" classes.dex
+  zip -q -0 "$OUT/unaligned.apk" "lib/$ABI/lib${LIB_STEM}.so"
+)
 
-"$BUILD_TOOLS/zipalign" -f -p 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
+ZIPALIGN_HELP="$("$BUILD_TOOLS/zipalign" 2>&1 || true)"
+if ! printf '%s\n' "$ZIPALIGN_HELP" | grep -Eq '(^|[[:space:]])-P([[:space:]]|<)'; then
+  echo "error: $BUILD_TOOLS/zipalign does not support -P 16 (16 KiB native library page alignment); install Android SDK Build-Tools 35.0.0 or newer" >&2
+  exit 1
+fi
+
+"$BUILD_TOOLS/zipalign" -f -P 16 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT/aligned.apk"
 
 KEYSTORE="$OUT/debug.keystore"
 keytool -genkeypair -noprompt   -keystore "$KEYSTORE"   -storepass android -keypass android   -alias androiddebugkey   -keyalg RSA -keysize 2048 -validity 10000   -dname "CN=Rune Debug,O=Rune,C=US" >/dev/null 2>&1
 
 APK="$OUT/${PKG}-${ABI}.apk"
 "$BUILD_TOOLS/apksigner" sign   --ks "$KEYSTORE"   --ks-pass pass:android   --key-pass pass:android   --out "$APK"   "$OUT/aligned.apk"
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
 
 echo "Built APK: $APK"
 if [ "$BUILD_ONLY" -eq 1 ]; then

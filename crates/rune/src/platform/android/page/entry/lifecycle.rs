@@ -549,6 +549,49 @@ impl<S: 'static> TypedPage<S> {
         stale || rt.core().stale()
     }
 
+    pub(in super::super) fn run_on_quit_inner(&mut self, env: StackEnv, wake: &Waker) {
+        let Some(f) = self.on_quit.take() else {
+            return;
+        };
+        self.ensure_runtime_inner(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.update(f);
+            #[cfg(target_os = "android")]
+            self.clipboard.flush_core(rt.core_mut());
+            #[cfg(not(target_os = "android"))]
+            crate::clipboard::flush_memory(rt.core_mut());
+        }
+    }
+
+    pub(in super::super) fn quit_cleanup_timeout_inner(&self) -> Option<std::time::Duration> {
+        self.on_quit_cleanup.map(|h| h.timeout)
+    }
+
+    pub(in super::super) fn run_on_quit_cleanup_inner(
+        &mut self,
+        cleanup: crate::QuitCleanup,
+        env: StackEnv,
+        wake: &Waker,
+    ) {
+        let Some(hook) = self.on_quit_cleanup.take() else {
+            return;
+        };
+        self.ensure_runtime_inner(env, wake);
+        let Some(rt) = &mut self.rt else {
+            return;
+        };
+        let mut token = Some(cleanup);
+        rt.update(|s, tx| {
+            if let Some(cleanup) = token.take() {
+                (hook.f)(s, cleanup, tx);
+            }
+        });
+        #[cfg(target_os = "android")]
+        self.clipboard.flush_core(rt.core_mut());
+        #[cfg(not(target_os = "android"))]
+        crate::clipboard::flush_memory(rt.core_mut());
+    }
+
     pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {

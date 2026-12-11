@@ -177,7 +177,11 @@ impl<S: 'static> App<S> {
     /// hook once and advance its timeout on the virtual runtime clock across
     /// [`Runtime::frame`](crate::Runtime::frame) steps (inspect with
     /// [`Runtime::quit_cleanup_status`](crate::Runtime::quit_cleanup_status)). Replaces any
-    /// earlier `on_quit_cleanup` on this app. Compiles as a no-op on the web.
+    /// earlier `on_quit_cleanup` on this app. On Android final Activity destruction
+    /// (`Activity.onDestroy()` when not recreating for a configuration change, or when a parked
+    /// host is abandoned), `on_quit` and `on_quit_cleanup` run synchronously on the UI thread with
+    /// the wait bounded by an ANR-safe ceiling (2 seconds) before teardown completes. Compiles as
+    /// a no-op on the web.
     ///
     /// ```no_run
     /// use std::time::Duration;

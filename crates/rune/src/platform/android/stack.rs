@@ -41,6 +41,7 @@ use super::surface::AndroidSurface;
 pub(crate) mod inspect;
 mod lifecycle;
 mod saved_state;
+mod shutdown;
 
 /// Outcome of handling an Android system Back press on the top page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -701,30 +702,6 @@ impl PageStack {
             stale = true;
         }
         stale
-    }
-
-    /// Runs `on_close` on all visible pages (top-to-bottom) and drops every page.
-    pub(crate) fn shutdown(&mut self) {
-        let visible = std::mem::take(&mut self.visible_stack);
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        for slot in visible.into_iter().rev() {
-            if let Some(Some(page)) = self.slots.get_mut(slot) {
-                page.cancel_frame_captures(crate::CaptureError::WindowClosed);
-                page.cancel_file_dialogs();
-                page.cancel_user_presence();
-                page.run_on_close(env.clone(), &wake);
-                page.mark_closed();
-            }
-        }
-        #[cfg(target_os = "android")]
-        {
-            self.pending_pick_owner = None;
-            self.pending_presence_owner = None;
-        }
-        self.slots.clear();
-        self.pending_saved_states.clear();
-        self.handle_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     #[cfg(test)]

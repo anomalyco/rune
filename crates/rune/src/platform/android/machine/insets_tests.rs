@@ -6,6 +6,7 @@ fn run(state: &mut State, event: Event) -> Vec<Effect> {
 
 fn frame_done() -> Event {
     Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: None,

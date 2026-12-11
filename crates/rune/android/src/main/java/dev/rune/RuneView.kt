@@ -79,7 +79,7 @@ open class RuneView @JvmOverloads constructor(
     context: Context,
     libName: String,
     retainedHostToken: Long = 0L,
-) : SurfaceView(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
+) : SurfaceView(context), SurfaceHolder.Callback2, Choreographer.FrameCallback {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
@@ -1758,8 +1758,20 @@ open class RuneView @JvmOverloads constructor(
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (detached) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        }
         voteHighRefreshRate(holder.surface)
         nativeSurfaceChanged(width, height, density())
+    }
+
+    override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+        if (detached) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        } else {
+            nativeWake()
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -2404,6 +2416,9 @@ open class RuneView @JvmOverloads constructor(
         syncHourCycle()
         syncTextScale()
         syncLocales()
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        }
         nativeResume()
     }
 

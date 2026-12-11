@@ -41,6 +41,7 @@ fn machine_translates_clamps_ignores_nan_and_cancels_on_pause_or_destroy() {
     run(
         &mut s,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: None,

@@ -14,7 +14,7 @@ use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::time::Instant;
 use crate::window::Missed;
 
-use super::{AcquireOutcome, AndroidSurface, acquire_guarded, can_offload_present};
+use super::{AcquireOutcome, AndroidSurface, acquire_guarded, can_offload_surface_present};
 
 struct PreparedPageFrame {
     frame: wgpu::SurfaceTexture,
@@ -112,10 +112,11 @@ impl AndroidSurface {
         capture_sink: crate::frame::capture::ReplySink,
     ) -> Instant {
         let offload = prepared.capture.is_none()
-            && can_offload_present(
+            && can_offload_surface_present(
                 if self.is_vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Noop },
                 renderer.submits_plainly(),
                 self.gpu.is_lost(),
+                self.surface_presented,
             );
         if offload && self.present.is_none() {
             self.present = crate::frame::present_worker::PresentWorker::spawn();
@@ -145,6 +146,7 @@ impl AndroidSurface {
         crate::render::gpu_events::presented();
         if !self.gpu.is_lost() {
             self.has_presented = true;
+            self.surface_presented = true;
             renderer.warm_effects(&self.gpu.device);
             crate::render::flush_pipeline_cache_async(&self.gpu.device);
         }

@@ -24,6 +24,7 @@ fn has(effects: &[Effect], target: Effect) -> bool {
 
 fn frame_done() -> Event {
     Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: None,
