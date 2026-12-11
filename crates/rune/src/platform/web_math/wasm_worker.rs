@@ -466,7 +466,7 @@ pub(crate) enum WorkerEvent<J> {
     InitFailed { worker: Attempt, now: f64 },
     Crashed { worker: Attempt, now: f64 },
     PostFailed { request_id: Attempt, now: f64 },
-    ReplyFrame { worker: Attempt, frame: Vec<u8>, now: f64 },
+    ReplyFrame { worker: Attempt, frame: Vec<u8>, fatal: bool, now: f64 },
     Due { attempt: Attempt, now: f64 },
     Dispose,
 }
@@ -522,6 +522,10 @@ impl<J: Clone> WorkerMachine<J> {
             WorkerState::Busy { .. } => WasmWorkerStatus::Busy,
             WorkerState::Disposed => WasmWorkerStatus::Disposed,
         }
+    }
+
+    pub(crate) fn is_disposed(&self) -> bool {
+        matches!(self.state, WorkerState::Disposed)
     }
 
     pub(crate) fn pending_count(&self) -> usize {
@@ -641,6 +645,7 @@ impl<J: Clone> WorkerMachine<J> {
                 }
             }
             (WorkerState::Ready { worker }, WorkerEvent::Crashed { worker: w, now })
+            | (WorkerState::Ready { worker }, WorkerEvent::ReplyFrame { worker: w, fatal: true, now, .. })
                 if w == worker =>
             {
                 fx.push(WorkerEffect::Kill { worker });
@@ -648,11 +653,15 @@ impl<J: Clone> WorkerMachine<J> {
             }
             (
                 WorkerState::Busy { worker, job, request_id, due },
-                WorkerEvent::ReplyFrame { worker: w, frame, now },
+                WorkerEvent::ReplyFrame { worker: w, frame, fatal, now },
             ) if w == worker => {
                 match parse_header(&frame) {
                     Ok(header) if header.request_id != request_id.0 => {
-                        self.state = WorkerState::Busy { worker, job, request_id, due };
+                        if fatal {
+                            self.crash_busy(worker, job, WasmWorkerError::WorkerCrashed, now, &mut fx);
+                        } else {
+                            self.state = WorkerState::Busy { worker, job, request_id, due };
+                        }
                     }
                     Ok(_) => match decode_reply_frame(&frame, self.config.max_output_bytes) {
                         Ok(decoded) => {
@@ -660,15 +669,23 @@ impl<J: Clone> WorkerMachine<J> {
                                 WireKind::ReplyOk => Ok(decoded.payload),
                                 WireKind::ReplyErr | WireKind::Request => Err(WasmWorkerError::GuestFailed),
                             };
-                            fx.push(WorkerEffect::Complete { job, result });
-                            self.dispatch(worker, now, &mut fx);
+                            if fatal {
+                                fx.push(WorkerEffect::Kill { worker });
+                                fx.push(WorkerEffect::Complete { job, result });
+                                self.restart(now, &mut fx);
+                            } else {
+                                fx.push(WorkerEffect::Complete { job, result });
+                                self.dispatch(worker, now, &mut fx);
+                            }
                         }
                         Err(WireError::OutputTooLarge { len, max }) => {
-                            fx.push(WorkerEffect::Complete {
-                                job,
-                                result: Err(WasmWorkerError::OutputTooLarge { len, max }),
-                            });
-                            self.dispatch(worker, now, &mut fx);
+                            let err = WasmWorkerError::OutputTooLarge { len, max };
+                            if fatal {
+                                self.crash_busy(worker, job, err, now, &mut fx);
+                            } else {
+                                fx.push(WorkerEffect::Complete { job, result: Err(err) });
+                                self.dispatch(worker, now, &mut fx);
+                            }
                         }
                         Err(wire_err) => {
                             self.crash_busy(worker, job, WasmWorkerError::Wire(wire_err), now, &mut fx);
@@ -775,6 +792,38 @@ impl<J: Clone> WorkerMachine<J> {
             self.state = WorkerState::Idle;
         } else {
             self.spawn(now, fx);
+        }
+    }
+}
+
+/// Runs `first` and any synchronous follow-up events, skipping remaining non-completion
+/// effects if a reentrant callback disposes the machine mid-loop.
+pub(crate) fn drive_machine<J: Clone>(
+    first: WorkerEvent<J>,
+    mut step: impl FnMut(WorkerEvent<J>) -> Effects<WorkerEffect<J>>,
+    mut is_disposed: impl FnMut() -> bool,
+    mut on_dispose: impl FnMut(),
+    mut run: impl FnMut(WorkerEffect<J>, &mut VecDeque<WorkerEvent<J>>),
+) {
+    let mut events = VecDeque::from([first]);
+    while let Some(event) = events.pop_front() {
+        let is_dispose = matches!(event, WorkerEvent::Dispose);
+        let effects = step(event);
+        if is_dispose {
+            on_dispose();
+        }
+        for effect in effects {
+            if !is_dispose && is_disposed() {
+                events.clear();
+                if let WorkerEffect::Complete { job, .. } = effect {
+                    run(
+                        WorkerEffect::Complete { job, result: Err(WasmWorkerError::Disposed) },
+                        &mut events,
+                    );
+                }
+                continue;
+            }
+            run(effect, &mut events);
         }
     }
 }

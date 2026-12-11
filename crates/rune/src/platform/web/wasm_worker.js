@@ -135,9 +135,12 @@ function makeReply(kind, id, payload) {
   if (len > 0) out.set(payload, 16);
   return out;
 }
-function sendReply(kind, id, payload) {
+function sendReply(kind, id, payload, fatal) {
   const frame = makeReply(kind, id, payload);
-  self.postMessage({ kind: 'res', frame: frame.buffer }, [frame.buffer]);
+  self.postMessage(
+    fatal ? { kind: 'res', frame: frame.buffer, fatal: true } : { kind: 'res', frame: frame.buffer },
+    [frame.buffer],
+  );
 }
 self.onmessage = async (ev) => {
   const msg = ev && ev.data;
@@ -177,7 +180,7 @@ self.onmessage = async (ev) => {
       return;
     }
     if (!inst) {
-      sendReply(3, id, null);
+      sendReply(3, id, null, true);
       return;
     }
     try {
@@ -209,7 +212,7 @@ self.onmessage = async (ev) => {
       sendReply(2, id, copy);
     } catch (_) {
       inst = null;
-      sendReply(3, id, null);
+      sendReply(3, id, null, true);
     }
   }
 };
@@ -233,7 +236,7 @@ function parseContentLength(headers) {
         const trimmed = part.trim();
         if (!/^\d+$/.test(trimmed)) continue;
         const n = Number(trimmed);
-        if (Number.isFinite(n) && (maxVal === null || n > maxVal)) maxVal = n;
+        if (!Number.isNaN(n) && (maxVal === null || n > maxVal)) maxVal = n;
     }
     return maxVal;
 }
@@ -265,6 +268,14 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
         }
     };
 
+    const cancelActiveReader = () => {
+        if (!activeReader) return;
+        const reader = activeReader;
+        activeReader = null;
+        try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+        try { reader.releaseLock(); } catch {}
+    };
+
     const abort = () => {
         if (aborted) return;
         aborted = true;
@@ -272,12 +283,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
             try { clearTimeout(timer); } catch {}
             timer = null;
         }
-        if (activeReader) {
-            const reader = activeReader;
-            activeReader = null;
-            try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
-            try { reader.releaseLock(); } catch {}
-        }
+        cancelActiveReader();
         if (controller) {
             try { controller.abort(); } catch {}
         }
@@ -290,6 +296,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
             return;
         }
         timer = setTimeout(() => {
+            cancelActiveReader();
             if (controller) {
                 try { controller.abort(); } catch {}
             }
@@ -322,6 +329,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                 const chunks = [];
                 let total = 0;
                 let completed = false;
+                let overflow = false;
                 try {
                     while (!aborted && !settled) {
                         const step = await reader.read();
@@ -338,9 +346,9 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                                 : new Uint8Array(step.value);
                         if (chunk.byteLength === 0) continue;
                         if (total + chunk.byteLength > cap) {
+                            overflow = true;
                             if (controller) { try { controller.abort(); } catch {} }
-                            finish(null);
-                            return;
+                            break;
                         }
                         chunks.push(chunk);
                         total += chunk.byteLength;
@@ -353,6 +361,10 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                     try { reader.releaseLock(); } catch {}
                 }
                 if (aborted || settled) return;
+                if (overflow) {
+                    finish(null);
+                    return;
+                }
                 bytes = new Uint8Array(total);
                 let offset = 0;
                 for (const c of chunks) {
@@ -462,7 +474,7 @@ export function spawnWorker(
                     if (typeof onError === 'function') onError();
                     return;
                 }
-                if (typeof onReply === 'function') onReply(new Uint8Array(data.frame));
+                if (typeof onReply === 'function') onReply(new Uint8Array(data.frame), Boolean(data.fatal));
             }
         };
 

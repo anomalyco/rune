@@ -215,20 +215,32 @@ test('generated worker script executes real WebAssembly module over RW01 binary 
     assert.equal(dec1.requestId, 1);
     assert.equal(new TextDecoder().decode(dec1.payload), 'aBc');
 
-    // 3. Output exceeding maxOutputBytes (4096 > 64) returns ReplyErr.
+    // 3. Output exceeding maxOutputBytes (4096 > 64) returns non-fatal ReplyErr.
     const reqBigOut = encodeWireFrame(WIRE_KIND_REQUEST, 2, new Uint8Array([0xfe]));
     await fakeSelf.onmessage({ data: { kind: 'req', frame: reqBigOut.buffer } });
-    const decBigOut = decodeWireFrame(new Uint8Array(posted.shift().msg.frame), 64);
+    const resBigOut = posted.shift();
+    assert.equal(Boolean(resBigOut.msg.fatal), false);
+    const decBigOut = decodeWireFrame(new Uint8Array(resBigOut.msg.frame), 64);
     assert.equal(decBigOut.ok, true);
     assert.equal(decBigOut.kind, WIRE_KIND_REPLY_ERR);
     assert.equal(decBigOut.requestId, 2);
 
-    // 4. Guest trap returns ReplyErr and invalidates instance for subsequent calls.
+    // 4. Guest trap returns fatal ReplyErr and invalidates instance so subsequent calls also signal fatal.
     const reqTrap = encodeWireFrame(WIRE_KIND_REQUEST, 3, new Uint8Array([0xff]));
     await fakeSelf.onmessage({ data: { kind: 'req', frame: reqTrap.buffer } });
-    const decTrap = decodeWireFrame(new Uint8Array(posted.shift().msg.frame), 64);
+    const resTrap = posted.shift();
+    assert.equal(resTrap.msg.fatal, true);
+    const decTrap = decodeWireFrame(new Uint8Array(resTrap.msg.frame), 64);
     assert.equal(decTrap.kind, WIRE_KIND_REPLY_ERR);
     assert.equal(decTrap.requestId, 3);
+
+    const reqAfterTrap = encodeWireFrame(WIRE_KIND_REQUEST, 4, new TextEncoder().encode('ok'));
+    await fakeSelf.onmessage({ data: { kind: 'req', frame: reqAfterTrap.buffer } });
+    const resAfterTrap = posted.shift();
+    assert.equal(resAfterTrap.msg.fatal, true);
+    const decAfterTrap = decodeWireFrame(new Uint8Array(resAfterTrap.msg.frame), 64);
+    assert.equal(decAfterTrap.kind, WIRE_KIND_REPLY_ERR);
+    assert.equal(decAfterTrap.requestId, 4);
 
     // 5. Missing required export emits init_err.
     const emptyWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -284,7 +296,7 @@ test('spawnWorker creates and revokes Blob URL cleanly on terminate and failure'
             64,
             () => { readyCount += 1; },
             () => {},
-            (bytes) => { replies.push(bytes); },
+            (bytes, fatal) => { replies.push({ bytes, fatal }); },
             () => { errCount += 1; },
         );
         assert.ok(handle);
@@ -304,7 +316,14 @@ test('spawnWorker creates and revokes Blob URL cleanly on terminate and failure'
         const repFrame = encodeWireFrame(WIRE_KIND_REPLY_OK, 5, new Uint8Array([7]));
         workers[0].onmessage({ data: { kind: 'res', frame: repFrame.buffer } });
         assert.equal(replies.length, 1);
-        assert.equal(decodeWireFrame(replies[0], 64).requestId, 5);
+        assert.equal(replies[0].fatal, false);
+        assert.equal(decodeWireFrame(replies[0].bytes, 64).requestId, 5);
+
+        const fatalFrame = encodeWireFrame(WIRE_KIND_REPLY_ERR, 6, new Uint8Array(0));
+        workers[0].onmessage({ data: { kind: 'res', frame: fatalFrame.buffer, fatal: true } });
+        assert.equal(replies.length, 2);
+        assert.equal(replies[1].fatal, true);
+        assert.equal(decodeWireFrame(replies[1].bytes, 64).requestId, 6);
 
         // Terminate is idempotent, detaches listeners, terminates Worker, and revokes Blob URL once.
         terminateWorkerHandle(handle);
@@ -368,8 +387,38 @@ test('fetchWasmModule enforces HTML rejection, byte caps, \\0asm magic, and abor
         assert.equal(got, null);
     });
 
-    // 3. Streaming chunk overflow cancels reader and rejects cleanly.
+    // 3a. Oversized Content-Length rejects before reading body or buffering ArrayBuffer.
+    let bodyCancelledOnHeader = false;
+    let bodyReadCalled = false;
+    let arrayBufferCalled = false;
+    let abortedOnHeader = false;
+    await withGlobals({
+        fetch: async (_url, init) => {
+            init.signal.addEventListener('abort', () => { abortedOnHeader = true; });
+            return {
+                ok: true,
+                headers: new Headers({ 'content-type': 'application/wasm', 'content-length': '99999999' }),
+                body: {
+                    cancel() { bodyCancelledOnHeader = true; return Promise.resolve(); },
+                    getReader() { bodyReadCalled = true; throw new Error('must not read body'); },
+                },
+                async arrayBuffer() { arrayBufferCalled = true; throw new Error('must not buffer'); },
+            };
+        },
+    }, async () => {
+        let got = undefined;
+        const h = fetchWasmModule('huge.wasm', 1024, 5000, (b) => { got = b; });
+        await h.promise;
+        assert.equal(got, null);
+        assert.equal(bodyReadCalled, false);
+        assert.equal(arrayBufferCalled, false);
+        assert.equal(bodyCancelledOnHeader, true);
+        assert.equal(abortedOnHeader, true);
+    });
+
+    // 3b. Streaming chunk overflow cancels reader BEFORE invoking onDone(null).
     let readerCancelled = false;
+    let cancelledBeforeDone = false;
     await withGlobals({
         fetch: async () => ({
             ok: true,
@@ -391,10 +440,33 @@ test('fetchWasmModule enforces HTML rejection, byte caps, \\0asm magic, and abor
         }),
     }, async () => {
         let got = undefined;
-        const h = fetchWasmModule('mod.wasm', 16, 5000, (b) => { got = b; });
+        const h = fetchWasmModule('mod.wasm', 16, 5000, (b) => {
+            got = b;
+            cancelledBeforeDone = readerCancelled;
+        });
         await h.promise;
         assert.equal(got, null);
         assert.equal(readerCancelled, true);
+        assert.equal(cancelledBeforeDone, true);
+    });
+
+    // 3c. Fallback arrayBuffer() path enforces cap when body stream is unavailable.
+    await withGlobals({
+        fetch: async () => ({
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/wasm' }),
+            body: null,
+            async arrayBuffer() {
+                const oversized = new Uint8Array(32);
+                oversized.set([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+                return oversized.buffer;
+            },
+        }),
+    }, async () => {
+        let got = undefined;
+        const h = fetchWasmModule('fallback.wasm', 16, 5000, (b) => { got = b; });
+        await h.promise;
+        assert.equal(got, null);
     });
 
     // 4. Non-wasm bytes rejected.

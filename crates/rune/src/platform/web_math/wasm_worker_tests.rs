@@ -211,7 +211,7 @@ fn stale_request_id_and_stale_worker_replies_are_discarded() {
     // Reply with mismatched request_id from current worker is discarded; job 10 stays Busy.
     let stale_req_frame = encode_reply_frame(r1.0 + 5, true, b"stale", 64).unwrap();
     assert!(
-        collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: stale_req_frame, now: 130.0 })
+        collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: stale_req_frame, fatal: false, now: 130.0 })
             .is_empty()
     );
     assert_eq!(m.status(), WasmWorkerStatus::Busy);
@@ -221,7 +221,7 @@ fn stale_request_id_and_stale_worker_replies_are_discarded() {
     assert!(
         collect_fx(
             &mut m,
-            WorkerEvent::ReplyFrame { worker: Attempt(w1.0 + 1), frame: wrong_worker_frame, now: 135.0 }
+            WorkerEvent::ReplyFrame { worker: Attempt(w1.0 + 1), frame: wrong_worker_frame, fatal: false, now: 135.0 }
         )
         .is_empty()
     );
@@ -229,7 +229,7 @@ fn stale_request_id_and_stale_worker_replies_are_discarded() {
 
     // Matching worker + matching request_id completes job 10 and transitions to Ready.
     let good_frame = encode_reply_frame(r1.0, true, b"ok-10", 64).unwrap();
-    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: good_frame, now: 140.0 });
+    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: good_frame, fatal: false, now: 140.0 });
     assert_eq!(fx, vec![WorkerEffect::Complete { job: 10, result: Ok(b"ok-10".to_vec()) }]);
     assert_eq!(m.status(), WasmWorkerStatus::Ready);
     assert_eq!(m.pending_count(), 0);
@@ -272,7 +272,7 @@ fn request_deadline_timeout_terminates_worker_and_respawns_for_next_job() {
 
     // Late reply from killed w1 is ignored.
     let late = encode_reply_frame(r1.0, true, b"too-late", 64).unwrap();
-    assert!(collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: late, now: 270.0 }).is_empty());
+    assert!(collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: late, fatal: false, now: 270.0 }).is_empty());
 
     // w2 comes up, runs job 2 with a strictly newer request ID, and succeeds.
     let fx = collect_fx(&mut m, WorkerEvent::Ready { worker: w2, now: 300.0 });
@@ -281,7 +281,7 @@ fn request_deadline_timeout_terminates_worker_and_respawns_for_next_job() {
     assert!(r2.0 > r1.0);
 
     let reply2 = encode_reply_frame(r2.0, true, b"ok-2", 64).unwrap();
-    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w2, frame: reply2, now: 310.0 });
+    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w2, frame: reply2, fatal: false, now: 310.0 });
     assert_eq!(fx, vec![WorkerEffect::Complete { job: 2, result: Ok(b"ok-2".to_vec()) }]);
     assert_eq!(m.status(), WasmWorkerStatus::Ready);
 }
@@ -375,7 +375,7 @@ fn caps_queue_full_lazy_fetch_guest_error_and_output_cap() {
 
     // Output cap breach fails job 1 cleanly with OutputTooLarge and advances to job 2.
     let big_reply = encode_reply_frame(r1.0, true, b"12345", 16).unwrap();
-    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: big_reply, now: 70.0 });
+    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: big_reply, fatal: false, now: 70.0 });
     assert_eq!(
         fx[0],
         WorkerEffect::Complete {
@@ -387,7 +387,7 @@ fn caps_queue_full_lazy_fetch_guest_error_and_output_cap() {
 
     // Guest error reply completes job 2 with GuestFailed and leaves worker Ready.
     let guest_err = encode_reply_frame(r2.0, false, b"", 4).unwrap();
-    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: guest_err, now: 80.0 });
+    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: guest_err, fatal: false, now: 80.0 });
     assert_eq!(fx, vec![WorkerEffect::Complete { job: 2, result: Err(WasmWorkerError::GuestFailed) }]);
     assert_eq!(m.status(), WasmWorkerStatus::Ready);
 
@@ -480,7 +480,7 @@ fn corrupt_wire_frame_and_worker_crash_or_post_failed_terminate_and_recover() {
     assert!(matches!(collect_fx(&mut m, WorkerEvent::Ready { worker: w1, now: 10.0 })[0], WorkerEffect::Post { job: 1, .. }));
 
     // Corrupt frame kills worker and completes job 1 with Wire error.
-    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: b"BAD".to_vec(), now: 15.0 });
+    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w1, frame: b"BAD".to_vec(), fatal: false, now: 15.0 });
     assert_eq!(
         fx,
         vec![
@@ -520,7 +520,7 @@ fn corrupt_wire_frame_and_worker_crash_or_post_failed_terminate_and_recover() {
     let fx = collect_fx(&mut m, WorkerEvent::Ready { worker: w4, now: 45.0 });
     let WorkerEffect::Post { request_id: r4, .. } = fx[0] else { panic!("expected Post") };
     let reply = encode_reply_frame(r4.0, true, b"ok", 32).unwrap();
-    assert_eq!(collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w4, frame: reply, now: 50.0 }), vec![WorkerEffect::Complete { job: 4, result: Ok(b"ok".to_vec()) }]);
+    assert_eq!(collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w4, frame: reply, fatal: false, now: 50.0 }), vec![WorkerEffect::Complete { job: 4, result: Ok(b"ok".to_vec()) }]);
     assert_eq!(m.status(), WasmWorkerStatus::Ready);
 
     let fx = collect_fx(&mut m, WorkerEvent::Crashed { worker: w4, now: 60.0 });
@@ -545,7 +545,7 @@ fn corrupt_wire_frame_and_worker_crash_or_post_failed_terminate_and_recover() {
     let fx = collect_fx(&mut m, WorkerEvent::Ready { worker: w6, now: 85.0 });
     let WorkerEffect::Post { request_id: r6, .. } = fx[0] else { panic!("expected Post") };
     let echoed_req = encode_request_frame(r6.0, b"hi", 32).unwrap();
-    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w6, frame: echoed_req, now: 90.0 });
+    let fx = collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w6, frame: echoed_req, fatal: false, now: 90.0 });
     assert_eq!(
         fx,
         vec![
@@ -556,4 +556,222 @@ fn corrupt_wire_frame_and_worker_crash_or_post_failed_terminate_and_recover() {
             },
         ]
     );
+}
+
+#[test]
+fn guest_trap_kills_worker_and_respawns_fresh_instance_for_next_request() {
+    let cfg = WasmWorkerConfig::default()
+        .with_max_input_bytes(64)
+        .with_max_output_bytes(64)
+        .with_max_backoff_ms(1_000);
+    let mut m = WorkerMachine::<u32>::new_ready(cfg);
+
+    // 1. Fatal guest trap while job 2 is queued kills w1, fails job 1 with GuestFailed,
+    //    and immediately respawns a fresh worker w2 for job 2.
+    let fx = collect_fx(&mut m, WorkerEvent::Enqueue { job: 1, input_len: 4, now: 0.0 });
+    let WorkerEffect::Spawn { worker: w1 } = fx[0] else { panic!("expected Spawn") };
+    assert!(collect_fx(&mut m, WorkerEvent::Enqueue { job: 2, input_len: 4, now: 1.0 }).is_empty());
+    let fx = collect_fx(&mut m, WorkerEvent::Ready { worker: w1, now: 10.0 });
+    let WorkerEffect::Post { request_id: r1, job: 1, .. } = fx[0] else { panic!("expected Post job 1") };
+
+    let trap_reply = encode_reply_frame(r1.0, false, b"", 64).unwrap();
+    let fx = collect_fx(
+        &mut m,
+        WorkerEvent::ReplyFrame { worker: w1, frame: trap_reply, fatal: true, now: 20.0 },
+    );
+    assert_eq!(fx[0], WorkerEffect::Kill { worker: w1 });
+    assert_eq!(fx[1], WorkerEffect::Complete { job: 1, result: Err(WasmWorkerError::GuestFailed) });
+    let WorkerEffect::Spawn { worker: w2 } = fx[2] else {
+        panic!("expected immediate respawn w2 after guest trap, got {fx:?}");
+    };
+    assert_ne!(w2, w1);
+    assert_eq!(m.status(), WasmWorkerStatus::Starting);
+
+    let fx = collect_fx(&mut m, WorkerEvent::Ready { worker: w2, now: 30.0 });
+    let WorkerEffect::Post { worker, request_id: r2, job } = fx[0] else { panic!("expected Post job 2") };
+    assert_eq!((worker, job), (w2, 2));
+    assert!(r2.0 > r1.0);
+    let ok2 = encode_reply_frame(r2.0, true, b"recovered", 64).unwrap();
+    let fx = collect_fx(
+        &mut m,
+        WorkerEvent::ReplyFrame { worker: w2, frame: ok2, fatal: false, now: 40.0 },
+    );
+    assert_eq!(fx, vec![WorkerEffect::Complete { job: 2, result: Ok(b"recovered".to_vec()) }]);
+    assert_eq!(m.status(), WasmWorkerStatus::Ready);
+
+    // 2. Fatal guest trap with an empty queue kills w2 and returns to Idle so the next request
+    //    cleanly spawns a fresh worker w3 instead of sticking on the dead instance.
+    let fx = collect_fx(&mut m, WorkerEvent::Enqueue { job: 3, input_len: 4, now: 50.0 });
+    let WorkerEffect::Post { request_id: r3, job: 3, .. } = fx[0] else { panic!("expected Post job 3") };
+    let trap3 = encode_reply_frame(r3.0, false, b"", 64).unwrap();
+    let fx = collect_fx(
+        &mut m,
+        WorkerEvent::ReplyFrame { worker: w2, frame: trap3, fatal: true, now: 60.0 },
+    );
+    assert_eq!(
+        fx,
+        vec![
+            WorkerEffect::Kill { worker: w2 },
+            WorkerEffect::Complete { job: 3, result: Err(WasmWorkerError::GuestFailed) },
+        ]
+    );
+    assert_eq!(m.status(), WasmWorkerStatus::Idle);
+
+    let fx = collect_fx(&mut m, WorkerEvent::Enqueue { job: 4, input_len: 4, now: 70.0 });
+    let WorkerEffect::Spawn { worker: w3 } = fx[0] else {
+        panic!("expected fresh Spawn w3 on next request after trap, got {fx:?}");
+    };
+    assert_ne!(w3, w2);
+    let fx = collect_fx(&mut m, WorkerEvent::Ready { worker: w3, now: 80.0 });
+    let WorkerEffect::Post { request_id: r4, job: 4, .. } = fx[0] else { panic!("expected Post job 4") };
+    let ok4 = encode_reply_frame(r4.0, true, b"fresh", 64).unwrap();
+    assert_eq!(
+        collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w3, frame: ok4, fatal: false, now: 90.0 }),
+        vec![WorkerEffect::Complete { job: 4, result: Ok(b"fresh".to_vec()) }]
+    );
+    assert_eq!(m.status(), WasmWorkerStatus::Ready);
+
+    // 3. Non-fatal ReplyErr keeps the live worker Ready without respawning.
+    let fx = collect_fx(&mut m, WorkerEvent::Enqueue { job: 5, input_len: 4, now: 100.0 });
+    let WorkerEffect::Post { request_id: r5, job: 5, .. } = fx[0] else { panic!("expected Post job 5") };
+    let soft_err = encode_reply_frame(r5.0, false, b"", 64).unwrap();
+    assert_eq!(
+        collect_fx(&mut m, WorkerEvent::ReplyFrame { worker: w3, frame: soft_err, fatal: false, now: 110.0 }),
+        vec![WorkerEffect::Complete { job: 5, result: Err(WasmWorkerError::GuestFailed) }]
+    );
+    assert_eq!(m.status(), WasmWorkerStatus::Ready);
+}
+
+#[test]
+fn reentrant_dispose_during_timeout_skips_queued_spawn_and_timer() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Harness {
+        machine: WorkerMachine<u32>,
+        spawns: Vec<Attempt>,
+        kills: Vec<Attempt>,
+        timers: Vec<Attempt>,
+        completions: Vec<(u32, Result<Vec<u8>, WasmWorkerError>)>,
+        disposed_hooks: usize,
+        dispose_on_job: Option<u32>,
+    }
+
+    fn drive_harness(cell: &Rc<RefCell<Harness>>, first: WorkerEvent<u32>) {
+        drive_machine(
+            first,
+            |ev| cell.borrow_mut().machine.step(ev),
+            || cell.borrow().machine.is_disposed(),
+            || cell.borrow_mut().disposed_hooks += 1,
+            |effect, _events| match effect {
+                WorkerEffect::Spawn { worker } => cell.borrow_mut().spawns.push(worker),
+                WorkerEffect::Kill { worker } => cell.borrow_mut().kills.push(worker),
+                WorkerEffect::Timer { attempt, .. } => cell.borrow_mut().timers.push(attempt),
+                WorkerEffect::Complete { job, result } => {
+                    let should_dispose = {
+                        let mut h = cell.borrow_mut();
+                        h.completions.push((job, result));
+                        h.dispose_on_job == Some(job)
+                    };
+                    if should_dispose {
+                        drive_harness(cell, WorkerEvent::Dispose);
+                    }
+                }
+                WorkerEffect::FetchModule { .. }
+                | WorkerEffect::AbortFetch { .. }
+                | WorkerEffect::Post { .. } => {}
+            },
+        );
+    }
+
+    // 1. Request timeout emits [Kill(w1), Complete(job 1), Spawn(w2), Timer(w2)].
+    //    When job 1's completion callback reentrantly disposes the worker, Spawn(w2) and
+    //    Timer(w2) must be skipped so no zombie worker or timer is created.
+    let cfg = WasmWorkerConfig::default()
+        .with_init_deadline_ms(500)
+        .with_request_deadline_ms(250)
+        .with_max_backoff_ms(1_000);
+    let cell = Rc::new(RefCell::new(Harness {
+        machine: WorkerMachine::new_ready(cfg.clone()),
+        spawns: Vec::new(),
+        kills: Vec::new(),
+        timers: Vec::new(),
+        completions: Vec::new(),
+        disposed_hooks: 0,
+        dispose_on_job: None,
+    }));
+
+    drive_harness(&cell, WorkerEvent::Enqueue { job: 1, input_len: 4, now: 0.0 });
+    drive_harness(&cell, WorkerEvent::Enqueue { job: 2, input_len: 4, now: 1.0 });
+    let w1 = cell.borrow().spawns[0];
+    drive_harness(&cell, WorkerEvent::Ready { worker: w1, now: 10.0 });
+    let r1 = match cell.borrow().machine.state() {
+        WorkerState::Busy { request_id, .. } => *request_id,
+        other => panic!("expected Busy, got {other:?}"),
+    };
+
+    {
+        let mut h = cell.borrow_mut();
+        h.timers.clear();
+        h.dispose_on_job = Some(1);
+    }
+    drive_harness(&cell, WorkerEvent::Due { attempt: r1, now: 260.0 });
+
+    {
+        let h = cell.borrow();
+        assert!(h.machine.is_disposed());
+        assert_eq!(h.machine.status(), WasmWorkerStatus::Disposed);
+        assert_eq!(h.spawns, vec![w1], "disposed worker must never execute queued Spawn");
+        assert!(h.timers.is_empty(), "disposed worker must never arm queued Timer");
+        assert!(h.kills.contains(&w1));
+        assert_eq!(h.disposed_hooks, 1);
+        assert_eq!(
+            h.completions,
+            vec![
+                (1, Err(WasmWorkerError::RequestTimedOut)),
+                (2, Err(WasmWorkerError::Disposed)),
+            ]
+        );
+    }
+
+    // 2. InitTimedOut drains multiple queued jobs and would arm a backoff timer on the 2nd
+    //    failure. Reentrant dispose in job 10's callback must still complete job 11 with
+    //    Disposed and skip the backoff Timer.
+    let cell2 = Rc::new(RefCell::new(Harness {
+        machine: WorkerMachine::new_ready(cfg),
+        spawns: Vec::new(),
+        kills: Vec::new(),
+        timers: Vec::new(),
+        completions: Vec::new(),
+        disposed_hooks: 0,
+        dispose_on_job: None,
+    }));
+    drive_harness(&cell2, WorkerEvent::Enqueue { job: 9, input_len: 4, now: 0.0 });
+    let first_w = cell2.borrow().spawns[0];
+    drive_harness(&cell2, WorkerEvent::Due { attempt: first_w, now: 500.0 });
+
+    drive_harness(&cell2, WorkerEvent::Enqueue { job: 10, input_len: 4, now: 600.0 });
+    drive_harness(&cell2, WorkerEvent::Enqueue { job: 11, input_len: 4, now: 601.0 });
+    let second_w = cell2.borrow().spawns[1];
+    {
+        let mut h = cell2.borrow_mut();
+        h.timers.clear();
+        h.completions.clear();
+        h.dispose_on_job = Some(10);
+    }
+    drive_harness(&cell2, WorkerEvent::Due { attempt: second_w, now: 1_100.0 });
+
+    {
+        let h = cell2.borrow();
+        assert!(h.machine.is_disposed());
+        assert_eq!(h.spawns, vec![first_w, second_w]);
+        assert!(h.timers.is_empty(), "backoff timer must be skipped after reentrant dispose");
+        assert_eq!(
+            h.completions,
+            vec![
+                (10, Err(WasmWorkerError::InitTimedOut)),
+                (11, Err(WasmWorkerError::Disposed)),
+            ]
+        );
+    }
 }

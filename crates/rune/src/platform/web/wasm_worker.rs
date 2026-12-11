@@ -7,7 +7,6 @@
 //! exponential backoff after crashes or hangs, and deterministically terminates on `Drop`.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -25,7 +24,7 @@ pub use super::web_math::wasm_worker::{
     decode_request_frame, encode_reply_frame, encode_request_frame, validate_module_url,
     validate_wasm_bytes,
 };
-use super::web_math::wasm_worker::{WorkerEffect, WorkerEvent, WorkerMachine};
+use super::web_math::wasm_worker::{WorkerEffect, WorkerEvent, WorkerMachine, drive_machine};
 
 #[wasm_bindgen(module = "/src/platform/web/wasm_worker.js")]
 extern "C" {
@@ -95,7 +94,7 @@ fn defer_drop<T: 'static>(value: T) {
 struct LiveWorkerClosures {
     _on_ready: Closure<dyn FnMut()>,
     _on_init_err: Closure<dyn FnMut()>,
-    _on_reply: Closure<dyn FnMut(js_sys::Uint8Array)>,
+    _on_reply: Closure<dyn FnMut(js_sys::Uint8Array, bool)>,
     _on_error: Closure<dyn FnMut()>,
 }
 
@@ -254,11 +253,11 @@ impl Drop for WasmWorker {
 }
 
 fn drive(cell: &Rc<RefCell<Inner>>, first: WorkerEvent<PendingJob>) {
-    let mut events = VecDeque::from([first]);
-    while let Some(event) = events.pop_front() {
-        let is_dispose = matches!(event, WorkerEvent::Dispose);
-        let effects = cell.borrow_mut().machine.step(event);
-        if is_dispose {
+    drive_machine(
+        first,
+        |event| cell.borrow_mut().machine.step(event),
+        || cell.borrow().machine.is_disposed(),
+        || {
             let (old_timer, old_fetch, old_live) = {
                 let mut st = cell.borrow_mut();
                 (st.timer.take(), st.fetch.take(), st.live.take())
@@ -266,75 +265,73 @@ fn drive(cell: &Rc<RefCell<Inner>>, first: WorkerEvent<PendingJob>) {
             drop(old_timer);
             drop(old_fetch);
             drop(old_live);
-        }
-        for effect in effects {
-            match effect {
-                WorkerEffect::FetchModule { attempt } => {
-                    start_fetch(cell, attempt);
-                }
-                WorkerEffect::AbortFetch { attempt } => {
-                    let old_fetch = {
-                        let mut st = cell.borrow_mut();
-                        if st.fetch.as_ref().is_some_and(|f| f.attempt == attempt) {
-                            st.fetch.take()
-                        } else {
-                            None
-                        }
-                    };
-                    drop(old_fetch);
-                }
-                WorkerEffect::Spawn { worker } => {
-                    if !spawn(cell, worker) {
-                        events.push_back(WorkerEvent::SpawnFailed { worker, now: now_ms_js() });
+        },
+        |effect, events| match effect {
+            WorkerEffect::FetchModule { attempt } => {
+                start_fetch(cell, attempt);
+            }
+            WorkerEffect::AbortFetch { attempt } => {
+                let old_fetch = {
+                    let mut st = cell.borrow_mut();
+                    if st.fetch.as_ref().is_some_and(|f| f.attempt == attempt) {
+                        st.fetch.take()
+                    } else {
+                        None
                     }
-                }
-                WorkerEffect::Kill { worker } => {
-                    let (old_live, old_timer) = {
-                        let mut st = cell.borrow_mut();
-                        let live = if st.live.as_ref().is_some_and(|l| l.id == worker) {
-                            st.live.take()
-                        } else {
-                            None
-                        };
-                        (live, st.timer.take())
-                    };
-                    drop(old_timer);
-                    drop(old_live);
-                }
-                WorkerEffect::Post { worker, request_id, job } => {
-                    let (handle, max_input_bytes) = {
-                        let st = cell.borrow();
-                        let handle = st
-                            .live
-                            .as_ref()
-                            .filter(|l| l.id == worker)
-                            .map(|l| l.handle.clone());
-                        (handle, st.machine.config().max_input_bytes)
-                    };
-                    let posted = match (handle, encode_request_frame(request_id.0, &job.payload, max_input_bytes)) {
-                        (Some(h), Ok(frame)) => post_worker_request_js(&h, &frame),
-                        _ => false,
-                    };
-                    if !posted {
-                        events.push_back(WorkerEvent::PostFailed { request_id, now: now_ms_js() });
-                    }
-                }
-                WorkerEffect::Timer { attempt, due } => {
-                    arm_timer(cell, attempt, due);
-                }
-                WorkerEffect::Complete { job, result } => {
-                    let cb = job.on_complete.borrow_mut().take();
-                    if let Some(f) = cb {
-                        f(result);
-                    }
-                    let waker = cell.borrow().waker.clone();
-                    if let Some(wake) = waker {
-                        wake();
-                    }
+                };
+                drop(old_fetch);
+            }
+            WorkerEffect::Spawn { worker } => {
+                if !spawn(cell, worker) {
+                    events.push_back(WorkerEvent::SpawnFailed { worker, now: now_ms_js() });
                 }
             }
-        }
-    }
+            WorkerEffect::Kill { worker } => {
+                let (old_live, old_timer) = {
+                    let mut st = cell.borrow_mut();
+                    let live = if st.live.as_ref().is_some_and(|l| l.id == worker) {
+                        st.live.take()
+                    } else {
+                        None
+                    };
+                    (live, st.timer.take())
+                };
+                drop(old_timer);
+                drop(old_live);
+            }
+            WorkerEffect::Post { worker, request_id, job } => {
+                let (handle, max_input_bytes) = {
+                    let st = cell.borrow();
+                    let handle = st
+                        .live
+                        .as_ref()
+                        .filter(|l| l.id == worker)
+                        .map(|l| l.handle.clone());
+                    (handle, st.machine.config().max_input_bytes)
+                };
+                let posted = match (handle, encode_request_frame(request_id.0, &job.payload, max_input_bytes)) {
+                    (Some(h), Ok(frame)) => post_worker_request_js(&h, &frame),
+                    _ => false,
+                };
+                if !posted {
+                    events.push_back(WorkerEvent::PostFailed { request_id, now: now_ms_js() });
+                }
+            }
+            WorkerEffect::Timer { attempt, due } => {
+                arm_timer(cell, attempt, due);
+            }
+            WorkerEffect::Complete { job, result } => {
+                let cb = job.on_complete.borrow_mut().take();
+                if let Some(f) = cb {
+                    f(result);
+                }
+                let waker = cell.borrow().waker.clone();
+                if let Some(wake) = waker {
+                    wake();
+                }
+            }
+        },
+    );
 }
 
 fn start_fetch(cell: &Rc<RefCell<Inner>>, attempt: Attempt) {
@@ -371,12 +368,13 @@ fn start_fetch(cell: &Rc<RefCell<Inner>>, attempt: Attempt) {
         drive(&strong, WorkerEvent::ModuleFetched { attempt, ok, now: now_ms_js() });
     });
     let handle = fetch_wasm_module_js(&url, max_bytes, timeout_ms, on_done.as_ref().unchecked_ref());
-    let prev = cell.borrow_mut().fetch.replace(ActiveFetch {
-        attempt,
-        handle,
-        on_done: Some(on_done),
-    });
-    drop(prev);
+    let active = ActiveFetch { attempt, handle, on_done: Some(on_done) };
+    if matches!(cell.borrow().machine.status(), WasmWorkerStatus::Loading) {
+        let prev = cell.borrow_mut().fetch.replace(active);
+        drop(prev);
+    } else {
+        drop(active);
+    }
 }
 
 fn spawn(cell: &Rc<RefCell<Inner>>, id: Attempt) -> bool {
@@ -403,11 +401,16 @@ fn spawn(cell: &Rc<RefCell<Inner>>, id: Attempt) -> bool {
     });
 
     let weak_reply = Rc::downgrade(cell);
-    let on_reply = Closure::<dyn FnMut(js_sys::Uint8Array)>::new(move |arr: js_sys::Uint8Array| {
-        if let Some(strong) = weak_reply.upgrade() {
-            drive(&strong, WorkerEvent::ReplyFrame { worker: id, frame: arr.to_vec(), now: now_ms_js() });
-        }
-    });
+    let on_reply = Closure::<dyn FnMut(js_sys::Uint8Array, bool)>::new(
+        move |arr: js_sys::Uint8Array, fatal: bool| {
+            if let Some(strong) = weak_reply.upgrade() {
+                drive(
+                    &strong,
+                    WorkerEvent::ReplyFrame { worker: id, frame: arr.to_vec(), fatal, now: now_ms_js() },
+                );
+            }
+        },
+    );
 
     let weak_err = Rc::downgrade(cell);
     let on_error = Closure::<dyn FnMut()>::new(move || {
