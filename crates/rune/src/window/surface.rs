@@ -68,6 +68,14 @@ pub(crate) use pacing::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
 pub(crate) use pacing::acquire;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    )
+))]
+pub(crate) use pacing::UnpacedPresent;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(crate) use pacing::TIMEOUT_RETRY;
 #[cfg(target_os = "macos")]

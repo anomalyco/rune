@@ -1,0 +1,603 @@
+//! Non-idle frame settlement pacing: bounds feedbackless desktop GPU presentation (Xvfb,
+//! llvmpipe, headless Wayland, unblocked software RDP/VNC) with one future deadline on the
+//! validated display refresh grid (60 Hz fallback) while keeping authoritative compositor
+//! feedback (Wayland `wl_surface.frame`, Windows DXGI `Slot`, Metal `DisplayLink`, X11 CPU
+//! backoff) unthrottled and input/timer wakes immediate.
+
+use super::*;
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+use std::time::Duration;
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+mod machine {
+    use super::{Duration, Instant, REFRESH_TTL, VSyncGrid, poll_pace};
+
+    /// Consecutive immediate self-redrawn frames (no compositor wait and sub-refresh inter-present
+    /// spacing) required before switching from authoritative compositor pacing to a single bounded
+    /// refresh deadline. Set to `2` so a real 3-image hardware FIFO swap chain (`FRAME_LATENCY = 2`:
+    /// 1 scanned-out + at most 1 free queued self-redraw before blocking on VBlank) never
+    /// false-triggers, while feedbackless surfaces engage within 2 frames and stay within `<= 61`
+    /// scheduled frames/s at 60 Hz.
+    pub(crate) const UNPACED_STREAK: u8 = 2;
+
+    /// Fallback software-paced frames in `Unpaced` mode before issuing one immediate `Probing`
+    /// redraw when no explicit compositor callback or presentation signal has arrived.
+    pub(crate) const UNPACED_PROBE_INTERVAL: u32 = 120;
+
+    /// Active pacing mode of [`UnpacedPresent`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum UnpacedMode {
+        /// Compositor/driver pacing is authoritative (real Wayland `wl_surface.frame`, Windows
+        /// DXGI `Slot`, hardware X11 FIFO, or Metal `DisplayLink`). Self-redraws request
+        /// immediately with zero software deadlines.
+        #[default]
+        Authoritative,
+        /// Consistently immediate feedbackless non-idle presentation detected: self-redraws arm
+        /// one future deadline on the validated refresh grid (60 Hz fallback when unknown/invalid).
+        Unpaced { paced_frames: u32 },
+        /// One-shot probe from `Unpaced`: issued a single immediate `request_redraw()` to verify
+        /// whether authoritative compositor feedback has returned.
+        Probing,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum FrameWakeKind {
+        #[default]
+        External,
+        SelfImmediate,
+        SelfDeferred { fired_at: Instant },
+    }
+
+    /// Decision returned by [`UnpacedPresent`] when settling a non-idle frame.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum SettlePaceAction {
+        /// Request the next frame immediately (`Window::request_redraw`).
+        ImmediateRedraw,
+        /// Do not request immediately; wake once at `Instant` (input and timers still wake sooner).
+        DeferUntil(Instant),
+    }
+
+    /// Per-frame timing sample fed into [`UnpacedPresent::on_present_non_idle`].
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct PresentTiming {
+        pub(crate) frame_start: Instant,
+        pub(crate) post_acquire: Instant,
+        pub(crate) submitted: Instant,
+        pub(crate) grid: VSyncGrid,
+        pub(crate) external_wake: bool,
+        pub(crate) vsync_enabled: bool,
+        pub(crate) compositor_wait_armed: bool,
+    }
+
+    /// Bounds feedbackless non-idle presentation on desktop non-macOS GPU surfaces with one
+    /// future deadline on the validated display refresh grid (60 Hz fallback) while keeping
+    /// input/timer wakes immediate and handing control seamlessly back when compositor feedback
+    /// returns.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct UnpacedPresent {
+        mode: UnpacedMode,
+        pending_deadline: Option<Instant>,
+        scheduled_wake: FrameWakeKind,
+        current_wake: FrameWakeKind,
+        immediate_streak: u8,
+        last_submitted: Option<Instant>,
+        grid: Option<VSyncGrid>,
+        grid_sampled_at: Option<Instant>,
+    }
+
+    impl UnpacedPresent {
+        #[cfg(test)]
+        pub(crate) fn mode(&self) -> UnpacedMode {
+            self.mode
+        }
+
+        pub(crate) fn deadline(&self) -> Option<Instant> {
+            self.pending_deadline
+        }
+
+        #[cfg_attr(not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        )), allow(dead_code))]
+        pub(crate) fn cached_grid(&self) -> Option<VSyncGrid> {
+            self.grid
+        }
+
+        pub(crate) fn needs_grid_sample(&self, now: Instant) -> bool {
+            match (self.grid, self.grid_sampled_at) {
+                (Some(_), Some(at)) => now.saturating_duration_since(at) >= REFRESH_TTL,
+                _ => true,
+            }
+        }
+
+        /// Consumes a due deferred self-redraw deadline at `now`, returning `true` when the host
+        /// should now request a redraw.
+        pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+            if self.pending_deadline.is_some_and(|at| now >= at) {
+                self.pending_deadline = None;
+                self.scheduled_wake = FrameWakeKind::SelfDeferred { fired_at: now };
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Latches the wake origin when a frame enters `gate()` and cancels any superseded future
+        /// self-redraw deadline (for example when user input or a timer woke the window early).
+        pub(crate) fn on_frame_begin(&mut self, external_wake: bool) {
+            self.pending_deadline = None;
+            self.current_wake = if external_wake {
+                FrameWakeKind::External
+            } else {
+                self.scheduled_wake
+            };
+            self.scheduled_wake = FrameWakeKind::External;
+        }
+
+        /// Clears pending self-redraw state when settling idle, hidden, covered, or missed.
+        pub(crate) fn on_idle(&mut self) {
+            self.pending_deadline = None;
+            self.scheduled_wake = FrameWakeKind::External;
+            self.current_wake = FrameWakeKind::External;
+            self.immediate_streak = 0;
+            self.last_submitted = None;
+            self.grid = None;
+            self.grid_sampled_at = None;
+            if matches!(self.mode, UnpacedMode::Unpaced { .. } | UnpacedMode::Probing) {
+                self.mode = UnpacedMode::Unpaced { paced_frames: 0 };
+            }
+        }
+
+        /// Resets to authoritative compositor pacing after a display, monitor, or surface change.
+        pub(crate) fn on_display_changed(&mut self) {
+            *self = Self::default();
+        }
+
+        /// Records an authoritative compositor frame callback or presentation signal (such as a
+        /// Wayland frame/presentation callback or Windows DXGI wait completion), exiting `Unpaced`
+        /// or `Probing` immediately without waiting for the 120-frame fallback probe.
+        ///
+        /// Returns `true` when a deferred self-redraw deadline was cancelled so the caller should
+        /// immediately request a redraw; returns `false` when idle or no deadline was pending.
+        pub(crate) fn on_compositor_feedback(&mut self) -> bool {
+            let was_deferred = self.pending_deadline.take().is_some();
+            self.mode = UnpacedMode::Authoritative;
+            self.scheduled_wake = FrameWakeKind::External;
+            self.current_wake = FrameWakeKind::External;
+            self.immediate_streak = 0;
+            self.grid = None;
+            self.grid_sampled_at = None;
+            was_deferred
+        }
+
+        /// Records explicit authoritative compositor backpressure (such as Win32 DXGI
+        /// `Slot::Take::Later`), handing control seamlessly back with zero double-pacing.
+        pub(crate) fn on_compositor_wait(&mut self, submitted: Instant) {
+            let _ = self.on_compositor_feedback();
+            self.last_submitted = Some(submitted);
+        }
+
+        /// For an unchanged quiet frame that remains active without presenting: if already in
+        /// `Unpaced` mode, arm one future deadline on the cached grid instead of tight-looping;
+        /// otherwise request an immediate redraw so authoritative pacing keeps control.
+        #[cfg_attr(not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        )), allow(dead_code))]
+        pub(crate) fn on_keep_active_unchanged(
+            &mut self,
+            now: Instant,
+            fallback_grid: VSyncGrid,
+        ) -> SettlePaceAction {
+            match self.mode {
+                UnpacedMode::Unpaced { .. } => {
+                    let grid = self.grid.unwrap_or(fallback_grid);
+                    let deadline = poll_pace::next_tick(now, grid);
+                    self.pending_deadline = Some(deadline);
+                    self.scheduled_wake = FrameWakeKind::External;
+                    SettlePaceAction::DeferUntil(deadline)
+                }
+                UnpacedMode::Authoritative | UnpacedMode::Probing => {
+                    self.pending_deadline = None;
+                    self.scheduled_wake = FrameWakeKind::SelfImmediate;
+                    SettlePaceAction::ImmediateRedraw
+                }
+            }
+        }
+
+        /// Updates feedback detection and chooses whether the next non-idle frame requests
+        /// immediately or waits for one future deadline on the validated refresh grid.
+        pub(crate) fn on_present_non_idle(&mut self, sample: PresentTiming) -> SettlePaceAction {
+            if sample.compositor_wait_armed {
+                self.on_compositor_wait(sample.submitted);
+                return SettlePaceAction::ImmediateRedraw;
+            }
+            if !sample.vsync_enabled {
+                self.mode = UnpacedMode::Authoritative;
+                self.pending_deadline = None;
+                self.immediate_streak = 0;
+                self.last_submitted = Some(sample.submitted);
+                self.scheduled_wake = FrameWakeKind::SelfImmediate;
+                return SettlePaceAction::ImmediateRedraw;
+            }
+            let period = sample.grid.interval;
+            if let Some(prev) = self.grid
+                && !poll_pace::periods_match(prev.interval, period)
+            {
+                self.grid = None;
+                self.grid_sampled_at = None;
+                self.mode = UnpacedMode::Authoritative;
+                self.immediate_streak = 0;
+            }
+            if self.needs_grid_sample(sample.submitted) {
+                self.grid = Some(sample.grid);
+                self.grid_sampled_at = Some(sample.submitted);
+            }
+            let slack = Duration::from_millis(1).min(period / 8);
+            // Symmetric with `deferred_wait >= period / 2`: tolerates modest dispatch/acquire
+            // overhead (e.g. ~3 ms on a feedbackless 60 Hz window) while staying well below a
+            // real FIFO or compositor VSync wait.
+            let wait_ceiling = period / 2;
+            let acquire_dur = sample.post_acquire.saturating_duration_since(sample.frame_start);
+            let wake = if sample.external_wake {
+                FrameWakeKind::External
+            } else {
+                self.current_wake
+            };
+            let prev_submitted = self.last_submitted;
+            self.last_submitted = Some(sample.submitted);
+            self.current_wake = FrameWakeKind::External;
+            let is_immediate = |prev: Instant| {
+                let inter_present = sample.submitted.saturating_duration_since(prev);
+                let gap = sample.frame_start.saturating_duration_since(prev);
+                inter_present < period.saturating_sub(slack)
+                    && gap.saturating_add(acquire_dur) < wait_ceiling
+            };
+            match self.mode {
+                UnpacedMode::Authoritative => {
+                    match (wake, prev_submitted) {
+                        (FrameWakeKind::SelfImmediate, Some(prev)) if is_immediate(prev) => {
+                            self.immediate_streak = self.immediate_streak.saturating_add(1);
+                        }
+                        _ => {
+                            self.immediate_streak = 0;
+                        }
+                    }
+                    if self.immediate_streak >= UNPACED_STREAK {
+                        self.arm_deferred(sample.submitted, sample.grid, 0)
+                    } else {
+                        self.arm_immediate(UnpacedMode::Authoritative)
+                    }
+                }
+                UnpacedMode::Probing => {
+                    if wake == FrameWakeKind::SelfImmediate
+                        && prev_submitted.is_some_and(|prev| !is_immediate(prev))
+                    {
+                        self.immediate_streak = 0;
+                        self.grid = None;
+                        self.grid_sampled_at = None;
+                        self.arm_immediate(UnpacedMode::Authoritative)
+                    } else {
+                        self.arm_deferred(sample.submitted, sample.grid, 0)
+                    }
+                }
+                UnpacedMode::Unpaced { paced_frames } => {
+                    let deferred_wait = match wake {
+                        FrameWakeKind::SelfDeferred { fired_at } => sample
+                            .frame_start
+                            .saturating_duration_since(fired_at)
+                            .saturating_add(acquire_dur),
+                        FrameWakeKind::External | FrameWakeKind::SelfImmediate => acquire_dur,
+                    };
+                    if deferred_wait >= period / 2 {
+                        self.immediate_streak = 0;
+                        self.grid = None;
+                        self.grid_sampled_at = None;
+                        return self.arm_immediate(UnpacedMode::Authoritative);
+                    }
+                    let next_count = paced_frames.saturating_add(1);
+                    if next_count >= UNPACED_PROBE_INTERVAL {
+                        self.arm_immediate(UnpacedMode::Probing)
+                    } else {
+                        self.arm_deferred(sample.submitted, sample.grid, next_count)
+                    }
+                }
+            }
+        }
+
+        fn arm_immediate(&mut self, mode: UnpacedMode) -> SettlePaceAction {
+            self.mode = mode;
+            self.pending_deadline = None;
+            self.scheduled_wake = FrameWakeKind::SelfImmediate;
+            SettlePaceAction::ImmediateRedraw
+        }
+
+        fn arm_deferred(
+            &mut self,
+            submitted: Instant,
+            fallback_grid: VSyncGrid,
+            paced_frames: u32,
+        ) -> SettlePaceAction {
+            let grid = self.grid.unwrap_or(fallback_grid);
+            let deadline = poll_pace::next_tick(submitted, grid);
+            self.mode = UnpacedMode::Unpaced { paced_frames };
+            self.pending_deadline = Some(deadline);
+            self.scheduled_wake = FrameWakeKind::External;
+            SettlePaceAction::DeferUntil(deadline)
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+pub(crate) use machine::UnpacedPresent;
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+use machine::{PresentTiming, SettlePaceAction};
+
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn sample_desktop_settle_grid(
+    win: &Win,
+    now: Instant,
+    frame_start: Instant,
+    previous: Option<VSyncGrid>,
+) -> VSyncGrid {
+    #[cfg(target_os = "windows")]
+    {
+        let mhz = win
+            .window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz());
+        crate::platform::win32::vsync_grid(now, mhz, previous).unwrap_or(VSyncGrid {
+            timebase: frame_start,
+            interval: poll_pace::validated_refresh_interval(mhz),
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mhz = poll_pace::window_refresh_mhz(&win.window);
+        poll_pace::monitor_grid(mhz, previous, frame_start).unwrap_or(VSyncGrid {
+            timebase: frame_start,
+            interval: poll_pace::validated_refresh_interval(mhz),
+        })
+    }
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+const fn present_mode_vsync_enabled(mode: wgpu::PresentMode) -> bool {
+    !matches!(mode, wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate)
+}
+
+impl WindowFrame<'_> {
+    /// Latches whether this frame was woken externally (input, timer, app wake, resize) rather
+    /// than purely by a prior self-redraw, cancelling any superseded future self-redraw deadline.
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        )),
+        allow(unused_variables)
+    )]
+    pub(super) fn note_settle_pace_begin(&mut self, external_wake: bool) {
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))]
+        {
+            self.state.external_wake = external_wake;
+            if let Some(l) = self.host.win.as_ref() {
+                let mut pace = l.native.settle_pace.get();
+                pace.on_frame_begin(external_wake);
+                l.native.settle_pace.set(pace);
+            }
+        }
+    }
+
+    /// Schedules the follow-up redraw for a visible, non-idle presented window frame.
+    ///
+    /// - macOS uses `DisplayLink::start_slot`, falling back to `TIMER_FRAME` backoff when no
+    ///   display link can start.
+    /// - Windows pre-arms the DXGI waitable swap-chain handle when uncovered/uncapped; if
+    ///   `Slot` returns `Take::Later`, authoritative DWM backpressure owns the next wake and
+    ///   `UnpacedPresent` stays in `Authoritative` mode. Otherwise (non-DX12, RDP/WARP without
+    ///   blocking slots), `UnpacedPresent` bounds feedbackless loops to one validated refresh
+    ///   deadline.
+    /// - Linux/BSD checks `FrameCap` deferral first, then runs `UnpacedPresent` so real Wayland
+    ///   callbacks and vsynced X11 stay unthrottled while Xvfb/llvmpipe/headless Wayland settle
+    ///   onto one validated refresh deadline.
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        )),
+        allow(unused_variables)
+    )]
+    pub(super) fn schedule_non_idle_redraw(&mut self, now: Instant, submitted: Instant) {
+        let Some(l) = self.host.win.as_mut() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if !crate::platform::display_link::DisplayLink::start_slot(
+            &mut l.native.pacing,
+            &l.window,
+        ) {
+            l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Poll or arm the DXGI waitable handle right after `presented()` only when the
+            // window is uncovered, not minimized, and not currently deferred by `FrameCap`
+            // (`ambient_fps` / `unfocused_fps`). Covered, minimized, or cap-deferred windows
+            // fall back to `l.request_redraw()` so 1 FPS unfocused animations and covered
+            // windows sleep until their cap or reveal instead of waking at VBlank. Otherwise,
+            // `Take::Later` arms the reusable thread-pool wait for VBlank (skipping the wasted
+            // pre-VBlank `RedrawRequested -> Host::paint() -> Gate::Skip` turn while coalescing
+            // input), and `Take::Draw` enters `SlotState::Ready` so `gate()` consumes it
+            // cleanly without re-calling `WaitForSingleObject`.
+            let cap_defers = l.frame_cap_would_defer(submitted);
+            let can_pre_arm = self.host.life.uncovered() && !l.minimized() && !cap_defers;
+            let slot_waited = if can_pre_arm && let Some(surface) = l.surface.as_ref() {
+                l.native.slot.arm_after_present_surface(surface) == slot::Take::Later
+            } else {
+                false
+            };
+            if slot_waited {
+                l.note_settle_pace_compositor_wait(submitted);
+                return;
+            }
+            if cap_defers || !self.host.life.uncovered() || l.minimized() {
+                l.note_settle_pace_idle();
+                l.request_redraw();
+                return;
+            }
+            self.finish_desktop_unpaced_settle(now, submitted);
+        }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        {
+            if l.frame_cap_would_defer(submitted) || !self.host.life.uncovered() || l.minimized() {
+                l.note_settle_pace_idle();
+                l.request_redraw();
+                return;
+            }
+            self.finish_desktop_unpaced_settle(now, submitted);
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android")),
+        )))]
+        l.request_redraw();
+    }
+
+    #[cfg(any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    ))]
+    fn finish_desktop_unpaced_settle(&self, now: Instant, submitted: Instant) {
+        let Some(l) = self.host.win.as_ref() else {
+            return;
+        };
+        let frame_start = self.state.gate_now.unwrap_or(now);
+        let quiet_step = self.state.quiet_step.unwrap_or(Duration::ZERO);
+        let raw_post_acquire = self.state.now.unwrap_or(frame_start);
+        let post_acquire = raw_post_acquire
+            .checked_sub(quiet_step)
+            .map_or(frame_start, |t| t.max(frame_start));
+        let mut pace = l.native.settle_pace.get();
+        let grid = if pace.needs_grid_sample(submitted) {
+            sample_desktop_settle_grid(l, submitted, frame_start, pace.cached_grid())
+        } else {
+            pace.cached_grid().unwrap_or(VSyncGrid {
+                timebase: frame_start,
+                interval: crate::window::surface::TIMER_FRAME,
+            })
+        };
+        let action = pace.on_present_non_idle(PresentTiming {
+            frame_start,
+            post_acquire,
+            submitted,
+            grid,
+            external_wake: self.state.external_wake,
+            vsync_enabled: present_mode_vsync_enabled(l.config.present_mode),
+            compositor_wait_armed: false,
+        });
+        l.native.settle_pace.set(pace);
+        if action == SettlePaceAction::ImmediateRedraw {
+            l.request_redraw();
+        }
+    }
+
+    /// Schedules the follow-up redraw for an unchanged quiet frame that stayed active
+    /// (`UnchangedPacing::KeepActive`).
+    #[cfg_attr(
+        not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android")),
+        )),
+        allow(unused_variables)
+    )]
+    pub(super) fn schedule_quiet_keep_active(
+        &mut self,
+        now: Instant,
+        request_immediate_redraw: bool,
+    ) {
+        let Some(l) = self.host.win.as_mut() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            if !crate::platform::display_link::DisplayLink::start_slot(
+                &mut l.native.pacing,
+                &l.window,
+            ) {
+                l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
+            }
+            if request_immediate_redraw {
+                l.request_redraw();
+            }
+        }
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))]
+        {
+            if request_immediate_redraw || l.frame_cap_would_defer(now) {
+                l.note_settle_pace_idle();
+                l.request_redraw();
+                return;
+            }
+            let mut pace = l.native.settle_pace.get();
+            let fallback = VSyncGrid {
+                timebase: now,
+                interval: crate::window::surface::TIMER_FRAME,
+            };
+            let action = pace.on_keep_active_unchanged(now, fallback);
+            l.native.settle_pace.set(pace);
+            if action == SettlePaceAction::ImmediateRedraw {
+                l.request_redraw();
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android")),
+        )))]
+        l.request_redraw();
+    }
+}
+
+#[cfg(test)]
+#[path = "settle_pace_tests.rs"]
+mod tests;

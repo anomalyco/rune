@@ -443,3 +443,63 @@ fn acquire_reconfigure_failure_emits_surface_configure_failed_and_recovery_reset
     assert_eq!(again, Err(Missed::Unconfigured));
     assert_eq!(crate::sync::lock_unpoisoned(&seen).len(), 2);
 }
+
+#[test]
+fn windows_qpc_validation_rejects_bogus_samples_and_falls_back_to_60hz_without_panicking() {
+    use super::super::poll_pace::{
+        dwm_grid_from_raw, next_vblank_from_raw, validated_refresh_interval,
+    };
+
+    let now = crate::time::now();
+    let freq = 10_000_000i64; // 10 MHz
+    let p60 = 166_667u64;
+
+    // Zero qpcVBlank, non-positive qpc_now, wrapped > i64::MAX, future > period, stale > 1 s,
+    // absurd periods (1 Hz RDP sentinel, 0, i64::MAX), and absurd frequencies all fall back
+    // cleanly to 60 Hz TIMER_FRAME without panicking.
+    let invalid_cases = [
+        (i64::MAX / 2, freq, 0u64, p60, 60u32, 1u32),
+        (0, freq, 1_000_000, p60, 60, 1),
+        (-10, freq, 1_000_000, p60, 60, 1),
+        (1_000_000, freq, i64::MAX as u64 + 1, p60, 60, 1),
+        (1_000_000, freq, 1_000_000, i64::MAX as u64 + 1, 60, 1),
+        (1_000_000, freq, 1_500_000, p60, 60, 1),         // +50 ms future (> 16.67 ms period)
+        (50_000_000, freq, 30_000_000, p60, 60, 1),       // -2 s stale (> 1 s)
+        (1_000_000, freq, 1_000_000, 10_000_000, 1, 1),   // 1 Hz RDP sentinel
+        (1_000_000, freq, 1_000_000, 290, 0, 0),          // 29 us period, no rateRefresh
+        (1_000_000, freq, 1_000_000, i64::MAX as u64, 0, 0),
+        (1_000_000, 0, 1_000_000, p60, 60, 1),            // zero freq
+        (1_000_000, -10_000_000, 1_000_000, p60, 60, 1),  // negative freq
+        (1_000_000, 1, 1_000_000, p60, 60, 1),            // absurd 1 Hz freq
+        (1_000_000, i64::MAX, 1_000_000, p60, 60, 1),     // absurd huge freq
+    ];
+    for (qpc_now, qpc_freq, qpc_vblank, qpc_period, r_num, r_den) in invalid_cases {
+        assert_eq!(
+            dwm_grid_from_raw(now, qpc_now, qpc_freq, qpc_vblank, qpc_period, r_num, r_den),
+            None,
+            "invalid QPC sample ({qpc_now}, {qpc_freq}, {qpc_vblank}, {qpc_period}, {r_num}/{r_den}) must be rejected"
+        );
+        assert_eq!(
+            next_vblank_from_raw(now, qpc_now, qpc_freq, qpc_vblank, qpc_period, r_num, r_den),
+            now + super::TIMER_FRAME
+        );
+    }
+
+    // Valid past and immediate upcoming (<= 1 period) vblanks snap cleanly into the future
+    // without skipping a full refresh or returning a 0 ns spin.
+    let next_past = next_vblank_from_raw(now, 1_000_000, freq, 950_000, p60, 60, 1);
+    assert!(next_past > now + Duration::from_millis(10) && next_past < now + Duration::from_millis(13));
+    let next_upcoming = next_vblank_from_raw(now, 1_000_000, freq, 1_050_000, p60, 60, 1);
+    assert_eq!(next_upcoming, now + Duration::from_millis(5));
+
+    // Refresh-rate validator rejects unknown, 0, 1 Hz RDP sentinel, sub-10 Hz, and >1000 Hz.
+    assert_eq!(validated_refresh_interval(None), super::TIMER_FRAME);
+    assert_eq!(validated_refresh_interval(Some(0)), super::TIMER_FRAME);
+    assert_eq!(validated_refresh_interval(Some(1_000)), super::TIMER_FRAME);
+    assert_eq!(validated_refresh_interval(Some(5_000)), super::TIMER_FRAME);
+    assert_eq!(validated_refresh_interval(Some(2_000_000)), super::TIMER_FRAME);
+    assert_eq!(
+        validated_refresh_interval(Some(120_000)),
+        Duration::from_nanos(1_000_000_000_000 / 120_000)
+    );
+}

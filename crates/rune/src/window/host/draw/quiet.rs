@@ -394,23 +394,7 @@ impl WindowFrame<'_> {
             UnchangedPacing::KeepActive {
                 request_immediate_redraw,
             } => {
-                #[cfg(target_os = "macos")]
-                {
-                    if !crate::platform::display_link::DisplayLink::start_slot(
-                        &mut l.native.pacing,
-                        &l.window,
-                    ) {
-                        l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
-                    }
-                    if request_immediate_redraw {
-                        l.request_redraw();
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = request_immediate_redraw;
-                    l.request_redraw();
-                }
+                self.schedule_quiet_keep_active(now, request_immediate_redraw);
                 true
             }
             UnchangedPacing::CoastToIdle => {

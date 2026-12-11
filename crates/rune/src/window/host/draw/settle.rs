@@ -366,39 +366,10 @@ impl WindowFrame<'_> {
         #[cfg(not(target_os = "macos"))]
         let gesture_active = false;
         if !self.state.hidden && (!self.host.idle || gesture_active || trace_frames) {
-            #[cfg(target_os = "macos")]
-            if !crate::platform::display_link::DisplayLink::start_slot(
-                &mut l.native.pacing,
-                &l.window,
-            ) {
-                l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
+            self.schedule_non_idle_redraw(now, submitted);
+            if let Some(l) = self.host.win.as_ref() {
+                self.host.meter.set_pacing(l.pacing_state(true));
             }
-            #[cfg(target_os = "windows")]
-            {
-                // Poll or arm the DXGI waitable handle right after `presented()` only when the
-                // window is uncovered, not minimized, and not currently deferred by `FrameCap`
-                // (`ambient_fps` / `unfocused_fps`). Covered, minimized, or cap-deferred windows
-                // fall back to `l.request_redraw()` so 1 FPS unfocused animations and covered
-                // windows sleep until their cap or reveal instead of waking at VBlank. Otherwise,
-                // `Take::Later` arms the reusable thread-pool wait for VBlank (skipping the wasted
-                // pre-VBlank `RedrawRequested -> Host::paint() -> Gate::Skip` turn while coalescing
-                // input), and `Take::Draw` enters `SlotState::Ready` so `gate()` consumes it
-                // cleanly without re-calling `WaitForSingleObject`.
-                let can_pre_arm = self.host.life.uncovered()
-                    && !l.minimized()
-                    && !l.frame_cap_would_defer(submitted);
-                let should_redraw = if can_pre_arm && let Some(surface) = l.surface.as_ref() {
-                    l.native.slot.arm_after_present_surface(surface) == slot::Take::Draw
-                } else {
-                    true
-                };
-                if should_redraw {
-                    l.request_redraw();
-                }
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            l.request_redraw();
-            self.host.meter.set_pacing(l.pacing_state(true));
         } else if self.state.hidden {
             l.stop_pacing();
             self.host.meter.set_pacing(l.pacing_state(false));

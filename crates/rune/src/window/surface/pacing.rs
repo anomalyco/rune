@@ -640,6 +640,15 @@ fn acquire_checked_with_timeout_cause<T>(
     }
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    )
+))]
+pub(crate) use crate::window::host::draw::settle_pace::UnpacedPresent;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "pacing_tests.rs"]
 mod tests;

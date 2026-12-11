@@ -192,6 +192,9 @@ impl Host {
                 let Some(outcome) = self.win.as_mut().map(|w| {
                     let outcome = w.native.slot.came_back(ticket);
                     outcome.apply_quiet_timer(&mut w.timer_frame);
+                    if matches!(outcome, crate::window::win32::slot::CameBack::Ready) {
+                        let _ = w.note_settle_pace_compositor_feedback();
+                    }
                     outcome
                 }) else {
                     return;

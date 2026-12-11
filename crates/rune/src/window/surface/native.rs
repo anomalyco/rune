@@ -130,6 +130,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
     /// Enforces opt-in `App::ambient_fps` and `App::unfocused_fps` redraw caps (`frame_cap`).
     pub(in crate::window) frame_cap: std::cell::Cell<crate::window::frame_cap::FrameCap>,
+    /// Bounds feedbackless non-idle presentation onto one validated refresh deadline (`settle_pace`).
+    pub(in crate::window) settle_pace: std::cell::Cell<crate::window::surface::UnpacedPresent>,
     /// `App::float_on_open`: holds fixed size limits until the first paint after the first
     /// frame's compositor callback (`chrome::float_on_open`).
     pub(in crate::window) float_on_open: crate::window::chrome::float_on_open::State,
@@ -181,6 +183,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
     /// Enforces opt-in `App::ambient_fps` and `App::unfocused_fps` redraw caps (`frame_cap`).
     pub(in crate::window) frame_cap: std::cell::Cell<crate::window::frame_cap::FrameCap>,
+    /// Bounds feedbackless non-idle presentation onto one validated refresh deadline (`settle_pace`).
+    pub(in crate::window) settle_pace: std::cell::Cell<crate::window::surface::UnpacedPresent>,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain. Declared before
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]

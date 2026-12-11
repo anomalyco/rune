@@ -244,6 +244,8 @@ impl Win {
         if let Some(pacing) = &mut self.native.pacing { pacing.coast(); }
         #[cfg(target_os = "macos")]
         self.present_with_transaction(false);
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.note_settle_pace_idle();
     }
 
     /// Stops a coasting macOS display link once its keep-alive budget hits zero (zero redraws).
