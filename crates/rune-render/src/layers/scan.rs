@@ -351,6 +351,12 @@ impl Renderer {
                 }
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { cache: None, .. } => return false,
+                Disposition::BlurAtlas { .. } => {
+                    if !self.can_keep_blur_atlas_layer(i) {
+                        return false;
+                    }
+                    any_target = true;
+                }
                 Disposition::Tiled { .. } => {
                     if l.mask.is_some() || l.scroll_fade_blur.is_some() {
                         return false;
@@ -649,6 +655,7 @@ impl Renderer {
                 blend: i.layer_blend(),
                 blend_mode: i.layer_blend_mode(),
                 blur,
+                blur_atlas: false,
                 shader,
                 mask,
                 motion_blur,

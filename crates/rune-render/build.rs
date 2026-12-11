@@ -46,6 +46,8 @@ fn main() {
     let shader_wgsl = read("src/shaders/shader.wgsl");
     let outline_wgsl = read("src/shaders/outline.wgsl");
     let layer_blur_wgsl = read("src/shaders/layer_blur.wgsl");
+    let blur_atlas_wgsl = read("src/shaders/blur_atlas.wgsl");
+    let blur_atlas_composite_wgsl = read("src/shaders/blur_atlas_composite.wgsl");
     let backdrop_blur_wgsl = read("src/shaders/backdrop_blur.wgsl");
     let backdrop_composite_wgsl = read("src/shaders/backdrop_composite.wgsl");
     let surface_alpha_wgsl = read("src/shaders/surface_alpha.wgsl");
@@ -190,6 +192,15 @@ fn main() {
     let glyph_lcd_atlas_full =
         format!("enable dual_source_blending;\n{clip_wgsl}\n{glyph_lcd_atlas_wgsl}");
     let glyph_lcd_atlas_wgsl_hash = blake3::hash(glyph_lcd_atlas_full.as_bytes()).to_hex();
+    let (blur_atlas_vs_hash, blur_atlas_vs_bytes) = opt_dxbc("shaders/dxbc/blur_atlas.vs.dxbc");
+    let (blur_atlas_fs_hash, blur_atlas_fs_bytes) = opt_dxbc("shaders/dxbc/blur_atlas.fs.dxbc");
+    let blur_atlas_wgsl_hash = blake3::hash(blur_atlas_wgsl.as_bytes()).to_hex();
+    let (blur_atlas_comp_vs_hash, blur_atlas_comp_vs_bytes) =
+        opt_dxbc("shaders/dxbc/blur_atlas_composite.vs.dxbc");
+    let (blur_atlas_comp_fs_hash, blur_atlas_comp_fs_bytes) =
+        opt_dxbc("shaders/dxbc/blur_atlas_composite.fs.dxbc");
+    let blur_atlas_comp_full = format!("{clip_wgsl}\n{blur_atlas_composite_wgsl}");
+    let blur_atlas_comp_wgsl_hash = blake3::hash(blur_atlas_comp_full.as_bytes()).to_hex();
 
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
     // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
@@ -256,6 +267,8 @@ fn main() {
     let shader_embed = embed(&shader_wgsl);
     let outline_embed = embed(&outline_wgsl);
     let layer_blur_embed = embed(&layer_blur_wgsl);
+    let blur_atlas_embed = embed(&blur_atlas_wgsl);
+    let blur_atlas_composite_embed = embed(&blur_atlas_composite_wgsl);
     let backdrop_blur_embed = embed(&backdrop_blur_wgsl);
     let backdrop_composite_embed = embed(&backdrop_composite_wgsl);
     let surface_alpha_embed = embed(&surface_alpha_wgsl);
@@ -294,6 +307,8 @@ fn main() {
     write("shader.wgsl", &shader_embed);
     write("outline.wgsl", &outline_embed);
     write("layer_blur.wgsl", &layer_blur_embed);
+    write("blur_atlas.wgsl", &blur_atlas_embed);
+    write("blur_atlas_composite.wgsl", &blur_atlas_composite_embed);
     write("backdrop_blur.wgsl", &backdrop_blur_embed);
     write("backdrop_composite.wgsl", &backdrop_composite_embed);
     write("surface_alpha.wgsl", &surface_alpha_embed);
@@ -315,6 +330,10 @@ fn main() {
          pub(crate) const OUTLINE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/outline.wgsl\"));\n\
          /// Layer blur shader (`layer_blur.wgsl`), embedded once.\n\
          pub(crate) const LAYER_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/layer_blur.wgsl\"));\n\
+         /// Batched blur atlas pass shader (`blur_atlas.wgsl`), embedded once.\n\
+         pub(crate) const BLUR_ATLAS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/blur_atlas.wgsl\"));\n\
+         /// Batched blur atlas composite shader body (`blur_atlas_composite.wgsl`), embedded once.\n\
+         pub(crate) const BLUR_ATLAS_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/blur_atlas_composite.wgsl\"));\n\
          /// Backdrop blur shader (`backdrop_blur.wgsl`), embedded once.\n\
          pub(crate) const BACKDROP_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_blur.wgsl\"));\n\
          /// Backdrop composite shader (`backdrop_composite.wgsl`), embedded once.\n\
@@ -405,6 +424,24 @@ fn main() {
          pub(crate) const GLYPH_LCD_ATLAS_VS_BLAKE3: &str = \"{glyph_lcd_atlas_vs_hash}\";\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const GLYPH_LCD_ATLAS_FS_BLAKE3: &str = \"{glyph_lcd_atlas_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `blur_atlas.wgsl` (`vs_blur_atlas`, `fs_blur_atlas`; empty slices if not yet generated).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BLUR_ATLAS_DXBC_BYTES: [&[u8]; 2] = [{blur_atlas_vs_bytes}, {blur_atlas_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BLUR_ATLAS_WGSL_BLAKE3: &str = \"{blur_atlas_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BLUR_ATLAS_VS_BLAKE3: &str = \"{blur_atlas_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BLUR_ATLAS_FS_BLAKE3: &str = \"{blur_atlas_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `blur_atlas_composite.wgsl` (`vs_blur_atlas_composite`, `fs_blur_atlas_composite`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BLUR_ATLAS_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [{blur_atlas_comp_vs_bytes}, {blur_atlas_comp_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3: &str = \"{blur_atlas_comp_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BLUR_ATLAS_COMPOSITE_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const BLUR_ATLAS_COMPOSITE_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
 
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\

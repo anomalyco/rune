@@ -72,6 +72,9 @@ fn cases() -> Vec<Case> {
     let mut blur = case("rune layer blur", &["rune-render/src/shaders/layer_blur.wgsl"], include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").into());
     blur.constants = [(0.0, 0.0), (0.0, 1.0), (2.0, 0.0), (2.0, 1.0), (3.0, 0.0)].iter().map(|&(m, a)| vec![("MODE", m), ("ADDITIVE", a)]).collect();
     cases.push(blur);
+    cases.push(case("rune blur atlas", &["rune-render/src/shaders/blur_atlas.wgsl"], include_str!("../../../rune-render/src/shaders/blur_atlas.wgsl").into()));
+    cases.push(case("rune blur atlas composite", &["rune-render/src/shaders/clip.wgsl", "rune-render/src/shaders/blur_atlas_composite.wgsl"],
+        format!("{CLIP}\n{}", include_str!("../../../rune-render/src/shaders/blur_atlas_composite.wgsl"))));
     let fx_effects: [(&str, &'static str, &str); 8] = [
         ("glow", "rune-fx/src/shaders/glow.wgsl", include_str!("../../../rune-fx/src/shaders/glow.wgsl")),
         ("pulse", "rune-fx/src/shaders/pulse.wgsl", include_str!("../../../rune-fx/src/shaders/pulse.wgsl")),

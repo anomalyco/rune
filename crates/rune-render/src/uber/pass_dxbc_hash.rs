@@ -23,3 +23,12 @@ pub const GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3: &str = "219a33dea534922fa2182fa19727
 pub const GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3: &str = "bc309e8915e94b393540d524592e5656a532bf3f01c967f8c07979f402e1d849";
 pub const GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3: &str = "3ea62a50ddd15e36406a6eb5dfbb0f85784b64347ef8ef15ac9717d91b1817de";
 pub const GLYPH_LCD_ATLAS_DXBC_ABI_FNV64: u64 = 0xbc5bf311530ef8f0;
+// Populated by `cargo run -p rune --example regen_dxbc` on Windows (falls back to WGSL while empty).
+pub const BLUR_ATLAS_DXBC_WGSL_BLAKE3: &str = "";
+pub const BLUR_ATLAS_DXBC_VS_BLAKE3: &str = "";
+pub const BLUR_ATLAS_DXBC_FS_BLAKE3: &str = "";
+pub const BLUR_ATLAS_DXBC_ABI_FNV64: u64 = 0;
+pub const BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3: &str = "";
+pub const BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3: &str = "";
+pub const BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3: &str = "";
+pub const BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64: u64 = 0;

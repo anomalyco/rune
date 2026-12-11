@@ -50,6 +50,7 @@ impl Layers {
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
         self.drop_shadow.release_targets();
+        self.blur_atlas.release_targets();
         self.release_blur_pool();
         self.spare.clear();
         self.slabs.clear();
@@ -105,12 +106,14 @@ impl Renderer {
         self.layers.motion_blur = None;
         self.layers.scroll_fade_blur.pipelines = None;
         self.layers.drop_shadow.pipelines = None;
+        self.layers.blur_atlas.pipelines = None;
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
             self.layers.tiled.clear();
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
+            self.layers.blur_atlas.release_targets();
             self.layers.release_blur_pool();
             self.layers.spare.clear();
             self.layers.slabs.clear();
@@ -134,6 +137,7 @@ impl Renderer {
     /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).
     pub fn drop_layer_blur(&mut self) {
         self.layers.blur = None;
+        self.layers.blur_atlas.clear_all();
         self.layers.release_blur_pool();
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare)
         {
@@ -153,6 +157,7 @@ impl Renderer {
         self.layers.tiled.clear();
         self.layers.scroll_fade_blur.clear_all();
         self.layers.drop_shadow.clear_all();
+        self.layers.blur_atlas.clear_all();
         self.layers.spare.clear();
         self.layers.slabs.clear();
         self.layers.hazards.clear();
@@ -471,6 +476,7 @@ impl Renderer {
             }
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
+            self.layers.blur_atlas.release_targets();
             self.layers.release_blur_pool();
             if rune_image::gpu_budget_active() {
                 self.prune_images(images);
@@ -618,6 +624,9 @@ impl Renderer {
             t.shader = None;
         }
         self.drop_cached_hit_scratches();
+        if !self.layers.blur_atlas.has_active() {
+            self.layers.blur_atlas.release_targets();
+        }
         if !self.layers.has_active_render_blur() {
             self.layers.release_blur_pool();
         }
@@ -728,6 +737,7 @@ impl Renderer {
             stats.bytes += Self::target_bytes(&rt.target);
         }
         stats.bytes += self.layers.blur_pool.bytes();
+        self.layers.blur_atlas.add_layer_stats(&mut stats);
         self.layers.scroll_fade_blur.add_layer_stats(&mut stats);
         self.layers.drop_shadow.add_layer_stats(&mut stats);
         stats

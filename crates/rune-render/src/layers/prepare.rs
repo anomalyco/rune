@@ -74,6 +74,7 @@ impl Renderer {
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
+            self.layers.blur_atlas.release_targets();
             self.layers.release_blur_pool();
             self.layers.trim_retained(0);
         } else {
@@ -85,6 +86,11 @@ impl Renderer {
             for cand in &tiled_plan.accepted {
                 self.layers.plan[cand.layer_index].planned = Planned::Hidden;
             }
+            let blur_atlas_plan = self.plan_blur_atlas(isolate);
+            if blur_atlas_plan.is_empty() && self.layers.blur_atlas.has_targets() {
+                self.layers.blur_atlas.release_targets();
+            }
+            let (atlas_primary, atlas_work) = blur_atlas_plan.scratch_needs();
             // One disposition per layer, and every change to the target pools it needs, decided on
             // the pools as they are: `commit` then carries the moves out and `paint_layers` draws them.
             let layers = &mut self.layers;
@@ -98,18 +104,20 @@ impl Renderer {
                 max_dim,
                 self.max_texture_dim,
             );
-            // Release shared blur scratch before committing new targets when no layer blurs this
-            // frame so peak texture residency never holds stale scratch alongside new targets.
-            let has_render_blur = self.layers.plan.iter().enumerate().any(|(i, l)| {
-                l.blur > 0.0
-                    && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
-            });
+            // Release shared blur scratch before committing new targets when no layer needs scratch
+            // this frame (including Small-sigma-only frames) so peak residency stays tight.
+            let has_render_blur = atlas_primary.is_some()
+                || self.layers.plan.iter().enumerate().any(|(i, l)| {
+                    l.blur > 0.0
+                        && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
+                });
             if !has_render_blur {
                 self.layers.release_blur_pool();
             }
             self.commit(device);
             self.update_layer_render_reuse(instances, &staging);
-            self.paint_layers(device, &staging);
+            self.paint_layers(device, &staging, atlas_primary, atlas_work);
+            self.prepare_blur_atlas(device, &staging, instances, blur_atlas_plan);
             self.upload_layer_masks(device, &staging);
             self.upload_inline_cutouts(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
@@ -215,8 +223,9 @@ impl Renderer {
             self.rebind_tiled_composites(device);
         }
         self.rebind_scroll_fade_blur_composites(device);
+        self.rebind_blur_atlas_composites(device);
         let layer_fmt = self.layer_format();
-        if self.layers.targets.iter().any(Option::is_some) || !self.layers.tiled.active.is_empty() || self.layers.scroll_fade_blur.has_targets() {
+        if self.layers.targets.iter().any(Option::is_some) || !self.layers.tiled.active.is_empty() || self.layers.scroll_fade_blur.has_targets() || self.layers.blur_atlas.has_targets() {
             self.add_layer_target_format(device, layer_fmt);
             self.add_layer_format(device, self.format);
             for index in 0..self.extra.len() { self.add_layer_format(device, self.extra[index].0); }
@@ -295,11 +304,33 @@ impl Renderer {
 
     /// Draws what each layer's disposition says: its target's descriptor, its blur, and the quad
     /// that composites it.
-    fn paint_layers(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
+    fn paint_layers(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &rune_staging::Staging,
+        blur_atlas_primary: Option<[u32; 2]>,
+        blur_atlas_work: Option<[u32; 2]>,
+    ) {
         let stamp = self.layers.frame_stamp;
         let ctx = self.descriptor_ctx(staging);
-        let mut blur_primary: Option<([f32; 2], [u32; 2])> = None;
-        let mut blur_work: Option<([f32; 2], [u32; 2])> = None;
+        let cap_for = |sz: [u32; 2], existing: Option<[u32; 2]>| -> ([f32; 2], [u32; 2]) {
+            let sz_area = u64::from(sz[0]).saturating_mul(u64::from(sz[1]));
+            let cap = match existing {
+                Some(have)
+                    if have[0] >= sz[0]
+                        && have[1] >= sz[1]
+                        && u64::from(have[0]).saturating_mul(u64::from(have[1])) <= sz_area.saturating_mul(2) =>
+                {
+                    have
+                }
+                _ => sz,
+            };
+            ([sz[0] as f32, sz[1] as f32], cap)
+        };
+        let mut blur_primary: Option<([f32; 2], [u32; 2])> =
+            blur_atlas_primary.map(|sz| cap_for(sz, self.layers.blur_pool.primary_extent()));
+        let mut blur_work: Option<([f32; 2], [u32; 2])> =
+            blur_atlas_work.map(|sz| cap_for(sz, self.layers.blur_pool.work_extent()));
         for index in 0..self.layers.plan.len() {
             let l = self.layers.plan[index];
             if l.blur <= 0.0 {
@@ -348,7 +379,7 @@ impl Renderer {
         for index in 0..self.layers.plan.len() {
             let l = self.layers.plan[index];
             match self.layers.planner.dispositions[index] {
-                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
+                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
                 Disposition::Cached { rect, cache } => {
                     let t = self.layers.targets[index].as_mut().expect("a claimed cache has its target");
                     t.cache = cache;

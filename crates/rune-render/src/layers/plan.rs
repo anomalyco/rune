@@ -30,6 +30,8 @@ pub struct Layer {
     pub blend: Blend,
     pub blend_mode: BlendMode,
     pub blur: f32,
+    /// True when `plan_blur_atlas` packed this layer into the frame's shared blur atlas.
+    pub blur_atlas: bool,
     pub shader: Option<usize>,
     pub mask: Option<usize>,
     pub motion_blur: Option<usize>,
@@ -100,6 +102,8 @@ pub enum Disposition {
     Tiled { rect: [f32; 4] },
     /// Progressive scroll-fade blur backed by strip-sized targets in `Layers::scroll_fade_blur`.
     ScrollFadeBlur { rect: [f32; 4] },
+    /// Batched presence-transition Gaussian blur packed into `Layers::blur_atlas`.
+    BlurAtlas { rect: [f32; 4] },
 }
 
 impl Disposition {
@@ -109,7 +113,8 @@ impl Disposition {
             Self::Render { rect, .. }
             | Self::Cached { rect, .. }
             | Self::Tiled { rect }
-            | Self::ScrollFadeBlur { rect } => rect,
+            | Self::ScrollFadeBlur { rect }
+            | Self::BlurAtlas { rect } => rect,
             Self::Skip | Self::Inline | Self::InlineCutout(_) => [0.0; 4],
         }
     }

@@ -254,6 +254,7 @@ impl Layers {
             if (t.rendered_image_mask & bit) != 0 { t.invalidate_render_reuse(); }
         }
         self.scroll_fade_blur.invalidate_image_reuse();
+        self.blur_atlas.invalidate_image_page(page);
     }
 
     pub fn truncate_glyph_versions(&mut self, len: usize) {
@@ -300,6 +301,9 @@ impl Layers {
                 sh.prune_stale_images(&pb.image_versions);
             }
         }
+        for page in &mut self.blur_atlas.pages {
+            drop_stale_slots(&mut page.capture.images, &mut page.capture.bound_images, &pb.image_versions, None, &mut pb.image_bits);
+        }
     }
 
     /// Releases stale secondary glyph bind groups across live, retained, and spare targets without
@@ -308,6 +312,9 @@ impl Layers {
         let pb = &mut self.page_bindings;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.glyphs, &mut t.bound_glyphs, &pb.glyph_versions, None, &mut pb.glyph_bits);
+        }
+        for page in &mut self.blur_atlas.pages {
+            drop_stale_slots(&mut page.capture.glyphs, &mut page.capture.bound_glyphs, &pb.glyph_versions, None, &mut pb.glyph_bits);
         }
     }
 
@@ -323,6 +330,9 @@ impl Layers {
                 t.cache = None;
                 t.cached_images.clear();
             }
+        }
+        for page in &mut self.blur_atlas.pages {
+            page.capture.clear_bound_images();
         }
     }
 
@@ -375,7 +385,7 @@ impl Layers {
                         cursor = cursor.max((c.end as usize + 1).min(range_end));
                         child = pb.skip_to[child];
                     }
-                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::Skip => {
+                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } | Disposition::Skip => {
                         // Isolated/cached child composites its own texture; skipped child draws nothing.
                         cursor = cursor.max((c.end as usize + 1).min(range_end));
                         child = pb.skip_to[child];
@@ -507,6 +517,20 @@ impl Layers {
                     st.src.needed_glyphs.extend_from_slice(&first_gly);
                 }
             }
+        }
+        for page in self.blur_atlas.active_pages_mut() {
+            page.capture.needed_images.clear();
+            page.capture.needed_glyphs.clear();
+            for cmd in &page.capture_cmds {
+                if let blur_atlas::CaptureCmd::Plain { bind, .. } = *cmd {
+                    match bind {
+                        BatchBind::Image(p) => record_page(p, &mut page.capture.needed_images, &mut pb.image_bits),
+                        BatchBind::Glyph(p) => record_page(p, &mut page.capture.needed_glyphs, &mut pb.glyph_bits),
+                    }
+                }
+            }
+            pb.image_bits.clear_listed(&page.capture.needed_images);
+            pb.glyph_bits.clear_listed(&page.capture.needed_glyphs);
         }
     }
 }

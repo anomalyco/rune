@@ -29,7 +29,7 @@ impl Layers {
             let layer = &self.plan[k];
             let isolated = matches!(
                 self.planner.dispositions.get(k),
-                Some(Disposition::Render { .. } | Disposition::Cached { .. })
+                Some(Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::BlurAtlas { .. })
             );
             if isolated {
                 if (k != start || include_self_blur) && layer.blur > 0.0 {
@@ -84,7 +84,7 @@ impl Layers {
             }
             let l = &self.plan[k];
             let disp = self.planner.dispositions.get(k).copied()?;
-            if matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. }) {
+            if matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. }) {
                 let rect = disp.rect();
                 if !rect.iter().all(|v| v.is_finite())
                     || !l.clip.iter().all(|v| v.is_finite())
@@ -186,7 +186,7 @@ impl Layers {
             }
             let p = &self.plan[k];
             let disp = self.planner.dispositions.get(k).copied();
-            if matches!(disp, Some(Disposition::ScrollFadeBlur { .. })) {
+            if matches!(disp, Some(Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. })) {
                 return true;
             }
             if p.free
@@ -392,7 +392,8 @@ impl Layers {
                 Some(
                     d @ (Disposition::Render { .. }
                     | Disposition::Cached { .. }
-                    | Disposition::ScrollFadeBlur { .. }),
+                    | Disposition::ScrollFadeBlur { .. }
+                    | Disposition::BlurAtlas { .. }),
                 ) => d,
                 Some(
                     Disposition::Inline
@@ -450,7 +451,9 @@ impl Layers {
                 None => None,
             };
             let content = match disp {
-                Disposition::Render { .. } | Disposition::ScrollFadeBlur { .. } => {
+                Disposition::Render { .. }
+                | Disposition::ScrollFadeBlur { .. }
+                | Disposition::BlurAtlas { .. } => {
                     let start = l.begin as usize;
                     let end = (l.end as usize).saturating_add(1);
                     let Some(slice) = instances.get(start..end) else {

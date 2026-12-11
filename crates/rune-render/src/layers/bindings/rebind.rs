@@ -28,7 +28,18 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             { layers.binds += 1; }
         }
+        for page in &mut layers.blur_atlas.pages {
+            page.capture.base = slab::bind_group(
+                device, layout, globals, outlines, atlas, atlas, sampler,
+                slabs.projection_binding(page.capture.slab_slot.index()),
+            );
+            page.capture.clear_bound_pages();
+            page.capture.binding = generation;
+            page.capture.slab_gen = slab_gen;
+        }
         self.layers.scroll_fade_blur.invalidate_render_reuse();
+        self.layers.blur_atlas.invalidate_render_reuse();
+        self.rebind_blur_atlas_composites(device);
         self.layers.forget_descriptors();
     }
 
@@ -74,6 +85,7 @@ impl Renderer {
             self.rebind_tiled_composites(device);
         }
         self.rebind_scroll_fade_blur_composites(device);
+        self.rebind_blur_atlas_composites(device);
     }
 
     /// Drops stale texture views held by warm spare layer targets after an atlas/outline shrink
@@ -159,6 +171,15 @@ impl Renderer {
             t.clear_bound_pages();
             t.slab_gen = slab_gen;
         }
+        for page in &mut layers.blur_atlas.pages {
+            if page.capture.slab_gen == slab_gen { continue; }
+            page.capture.base = slab::bind_group(
+                device, layout, globals, outlines, atlas, atlas, sampler,
+                slabs.projection_binding(page.capture.slab_slot.index()),
+            );
+            page.capture.clear_bound_pages();
+            page.capture.slab_gen = slab_gen;
+        }
     }
 
     /// Binds `t` to the atlas and outline texture this frame draws with, if it was made or parked
@@ -231,6 +252,46 @@ impl Renderer {
             }
             debug_assert!(t.images.len() <= self.images.len());
             debug_assert!(t.glyphs.len() <= self.atlas_pages.len());
+        }
+        for ap in layers.blur_atlas.active_pages_mut() {
+            let slot = &mut ap.capture;
+            drop_stale_slots(&mut slot.images, &mut slot.bound_images, &pb.image_versions, Some(&slot.needed_images), &mut pb.image_bits);
+            for &page in &slot.needed_images {
+                if slot.images.get(page).is_some_and(Option::is_some) { continue; }
+                let Some(Some((texture, _))) = self.images.get(page) else { continue };
+                let ver = pb.image_versions[page];
+                debug_assert_ne!(ver, 0, "live image page must have a non-zero version");
+                if slot.images.len() <= page {
+                    slot.images.resize_with(page + 1, || None);
+                }
+                let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
+                slot.images[page] = Some(slab::image_bind_group_mip(
+                    device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler,
+                    slabs.projection_binding(slot.slab_slot.index()), mip,
+                ));
+                slot.bound_images.push((page, ver));
+                #[cfg(any(test, feature = "test-hooks"))]
+                { page_binds += 1; }
+            }
+            drop_stale_slots(&mut slot.glyphs, &mut slot.bound_glyphs, &pb.glyph_versions, Some(&slot.needed_glyphs), &mut pb.glyph_bits);
+            for &page in &slot.needed_glyphs {
+                if slot.glyphs.get(page).is_some_and(Option::is_some) { continue; }
+                let Some((texture, _)) = self.atlas_pages.get(page) else { continue };
+                let ver = pb.glyph_versions[page];
+                debug_assert_ne!(ver, 0, "live glyph page must have a non-zero version");
+                if slot.glyphs.len() <= page {
+                    slot.glyphs.resize_with(page + 1, || None);
+                }
+                slot.glyphs[page] = Some(slab::bind_group(
+                    device, &self.bind_layout, &self.globals, outlines, texture, texture, &self.image_sampler,
+                    slabs.projection_binding(slot.slab_slot.index()),
+                ));
+                slot.bound_glyphs.push((page, ver));
+                #[cfg(any(test, feature = "test-hooks"))]
+                { page_binds += 1; }
+            }
+            debug_assert!(slot.images.len() <= self.images.len());
+            debug_assert!(slot.glyphs.len() <= self.atlas_pages.len());
         }
         if let Some(cache) = layers.element_shaders.as_ref() {
             let staging = self.uploads.staging.as_ref();

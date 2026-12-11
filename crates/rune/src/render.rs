@@ -206,6 +206,9 @@ pub(crate) use rune_render::report_pinned;
 pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
+pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use rune_render::uber_shader_identity;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[allow(unused_imports)]
