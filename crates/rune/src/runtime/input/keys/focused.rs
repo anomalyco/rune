@@ -197,9 +197,39 @@ impl RuntimeCore {
         pub(crate) fn primary_read_result(id: u64, text: Option<String>) => Action::PrimarySelectionRead(id, text);
         pub(crate) fn formats_result(id: u64, formats: Vec<String>) => Action::ClipboardFormats(id, formats);
         pub(crate) fn format_read_result(id: u64, data: Option<Vec<u8>>) => Action::ClipboardFormatRead(id, data);
-        pub(crate) fn copy_image_result(id: u64, result: Result<(), crate::CopyImageError>) => Action::CopyImageDone(id, result);
         /// Queues a `Tx::open_url_then` callback with what came of its open.
         pub(crate) fn url_opened(f: crate::open_url::OpenedFn, result: Result<(), crate::open_url::OpenUrlError>) => Action::UrlOpened(f, result);
+    }
+
+    /// Queues a `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
+    /// `Tx::copy_image_then` callback with its write outcome, removing the callback immediately so
+    /// unknown or duplicate `id`s are safe no-ops and return `false`.
+    pub(crate) fn copy_image_result(
+        &mut self,
+        id: u64,
+        result: Result<(), crate::CopyImageError>,
+    ) -> bool {
+        let Some(f) = self.edit.take_copy_image_callback(id) else {
+            return false;
+        };
+        self.frame.queue.push(Action::CopyImageDone(f, result));
+        true
+    }
+
+    /// Resolves a callback-bearing [`ClipboardWrite`](crate::ClipboardWrite) drained from
+    /// [`Self::take_copy_request`], queueing its completion callback for the next frame.
+    ///
+    /// Unknown, already-settled, superseded, or not-yet-taken `id`s are safely ignored and return
+    /// `false`. Returns `true` when a pending callback was queued for the next frame.
+    pub(crate) fn complete_copy(
+        &mut self,
+        id: u64,
+        result: Result<(), crate::CopyError>,
+    ) -> bool {
+        if self.copy_request.as_ref().and_then(crate::ClipboardWrite::id) == Some(id) {
+            return false;
+        }
+        self.copy_image_result(id, result.map_err(Into::into))
     }
 
     pub(in crate::runtime) fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
