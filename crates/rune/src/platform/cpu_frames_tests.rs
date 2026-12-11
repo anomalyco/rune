@@ -181,9 +181,9 @@ fn wayland_slots_track_conservative_present_rects_for_scroll_put() {
 
 #[test]
 fn wayland_stale_rects_stay_inline_up_to_cap_and_fall_back_to_all_past_cap() {
-    assert_eq!(MISSED, 8);
+    assert_eq!(MISSED, 32);
 
-    // Exactly MISSED (8) accumulated rectangles stay inline in Fill::Rects in commit order.
+    // Exactly MISSED (32) accumulated rectangles stay inline in Fill::Rects in commit order.
     let mut exact = Slots::default();
     let (first, _) = exact.pick().unwrap();
     exact.committed(first, Put::All);
@@ -208,7 +208,7 @@ fn wayland_stale_rects_stay_inline_up_to_cap_and_fall_back_to_all_past_cap() {
         Some((second, Fill::Rects { from: first, rects: StaleRects::from_slice(&expected) })),
     );
 
-    // One rectangle past MISSED (9 total) promotes the stale slot to Fill::All.
+    // One rectangle past MISSED (33 total) promotes the stale slot to Fill::All.
     let mut overflow = Slots::default();
     let (s0, _) = overflow.pick().unwrap();
     overflow.committed(s0, Put::All);
@@ -401,6 +401,14 @@ fn x11_strip_scratch_reuses_allocation_and_shrinks_oversized_spikes_after_quiet_
     }
     // Reaching STRIP_SHRINK_QUIET_FRAMES consecutive quiet frames shrinks back to the warm cap.
     scratch.end_frame(steady);
+    assert!(scratch.capacity() <= STRIP_RETAIN_BYTES);
+
+    // Consecutive no-damage frames (end_frame(0)) also shrink an oversized spike cleanly.
+    scratch.buf_mut().resize(spike, 5);
+    assert!(scratch.capacity() >= spike);
+    for _ in 0..STRIP_SHRINK_QUIET_FRAMES {
+        scratch.end_frame(0);
+    }
     assert!(scratch.capacity() <= STRIP_RETAIN_BYTES);
 
     // Explicit trim releases an oversized buffer immediately.

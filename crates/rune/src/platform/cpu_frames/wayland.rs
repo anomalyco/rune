@@ -27,9 +27,9 @@ use super::{Canvas, Put};
 /// about to take, and one to paint.
 const SLOTS: usize = 3;
 /// Rectangles a buffer is known to be missing, past which it takes the whole newest frame
-/// (matches `damage::MAX_RECTS` so partial-damage rotations stay inline with zero heap
-/// allocation).
-pub(super) const MISSED: usize = 8;
+/// (stored inline per slot with zero heap allocation).
+pub(super) const MISSED: usize = 32;
+const _: () = assert!(MISSED <= u8::MAX as usize);
 /// The global of a compositor with explicit synchronization: with it, a driver's swap chain puts
 /// an object on the surface beside which no `wl_shm` buffer may be committed (`super`).
 const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";

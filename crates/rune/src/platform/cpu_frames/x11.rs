@@ -613,6 +613,7 @@ impl Frames {
             }
         }
         if self.plan_buf.is_empty() {
+            self.strip_buf.end_frame(0);
             return false;
         }
 

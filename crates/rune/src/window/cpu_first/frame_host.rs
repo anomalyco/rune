@@ -406,6 +406,16 @@ pub(in crate::window) enum CpuPaintOutcome {
     },
 }
 
+/// Clears stale `El::cache()` residency entries when installing a fresh empty [`CpuPainter`]
+/// (for example when reopening a dropped hidden launcher window) and invalidates `rt` if any
+/// entries were present so cached subtrees never elide against an empty painter.
+pub(in crate::window) fn clear_stale_resident_caches(rt: &mut RuntimeCore) {
+    if !rt.text.atlas.resident_caches.is_empty() {
+        rt.text.atlas.resident_caches.clear();
+        rt.invalidate();
+    }
+}
+
 /// Fills queued CPU glyph/icon masks (timed under `GlyphAtlas` when pending) and marks
 /// `frame.first.masks` once.
 pub(in crate::window) fn fill_cpu_masks(painter: &mut CpuPainter, rt: &mut RuntimeCore) {
@@ -612,6 +622,7 @@ pub(in crate::window) fn install_cpu_win(
         rt.set_viewport((w, h), init.scale);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
         rt.set_render_tier(init.render_tier);
+        clear_stale_resident_caches(rt);
         if init.settle_reveal {
             rt.settle_reveal();
         }
