@@ -541,6 +541,7 @@ pub(super) fn prepare_gpu_frame(
         let cycle_ok = tick
             && in_place
             && !rt.cycle_shape_spliced()
+            && side.renderer.core.held_instances(paint, rt.instances.len()).is_some()
             && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color(), swap, atlas, fade_stops).is_ok();
         let armed_cycle = cycle_ok
             && side.renderer.arm_cycle(

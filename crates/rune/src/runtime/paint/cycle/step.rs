@@ -216,12 +216,19 @@ impl RuntimeCore {
         self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
-        self.paint.keep.cycles.shape_spliced = shape_plan.is_some();
+        let spliced_shape = shape_plan.is_some();
+        self.paint.keep.cycles.shape_spliced = spliced_shape;
         if let Some(plan) = shape_plan {
             self.apply_loop_shape_splices(plan);
         }
         for range in &self.paint.keep.cycles.spliced_shape_ranges {
             patched.extend(range.start..range.end);
+        }
+        if spliced_shape {
+            // Advance `cycles.paint` so web `arm_cycle`'s `(paint, size)` cull cache never reuses
+            // pre-splice runs on the next pure dot tick, and a skipped presentation fails closed
+            // to `Damage::plan` via `held_instances`.
+            self.paint.keep.cycles.bump_paint();
         }
         self.record_cycle_rewind();
         if !patched.is_empty() {

@@ -178,8 +178,25 @@ impl RuntimeCore {
                 break;
             }
             let new_len = scratch_end - scratch_start;
+            let base_insts = if retained_active {
+                self.paint.present.as_deref().map_or(self.instances.as_slice(), |b| b.base_instances.as_slice())
+            } else {
+                self.instances.as_slice()
+            };
+            let wrapped_in_layer = base_start > 0
+                && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == KIND_LAYER)
+                && base_insts.get(base_end).is_some_and(|q| q.params[1] == KIND_LAYER_END);
             if new_len != old_len {
-                if has_loops {
+                // Shifting splices sort patches in reverse preorder and shift `PaintKeep` records
+                // by preorder index without shifting `PaintKeep::dot_cycles`, so they require
+                // storage paint order and no lifted, looping, or dot-cycle passes.
+                if has_loops
+                    || self.paint.fast.last_build_tree_order
+                    || self.tree.has_raise
+                    || self.paint.has_lifted_anchors()
+                    || !self.paint.keep.dot_cycles.is_empty()
+                    || !self.paint.host_dot_cycles().is_empty()
+                {
                     ok = false;
                     break;
                 }
@@ -187,14 +204,6 @@ impl RuntimeCore {
                     ok = false;
                     break;
                 }
-                let base_insts = if retained_active {
-                    self.paint.present.as_deref().map_or(self.instances.as_slice(), |b| b.base_instances.as_slice())
-                } else {
-                    self.instances.as_slice()
-                };
-                let wrapped_in_layer = base_start > 0
-                    && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == KIND_LAYER)
-                    && base_insts.get(base_end).is_some_and(|q| q.params[1] == KIND_LAYER_END);
                 if wrapped_in_layer && (old_len <= 1 || new_len <= 1) {
                     ok = false;
                     break;
@@ -203,8 +212,15 @@ impl RuntimeCore {
                     ok = false;
                     break;
                 }
+            } else if wrapped_in_layer && old_len == 1 {
+                ok = false;
+                break;
             }
             apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
+            if slice_overlaps_host_dot_cycles(&scratch[scratch_start..scratch_end], self.paint.host_dot_cycles()) {
+                ok = false;
+                break;
+            }
             patches.push(PreparedSplice {
                 node_idx: i,
                 node_id: n.id,
@@ -241,7 +257,12 @@ impl RuntimeCore {
                 let new_len = new_slice.len();
                 let delta = new_len as isize - old_len as isize;
                 if delta == 0 {
-                    self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
+                    if !new_slice.is_empty() {
+                        self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
+                        if self.track_marks {
+                            self.marks[p.abs_start..p.abs_end].fill(p.mark);
+                        }
+                    }
                 } else {
                     self.instances.splice(p.abs_start..p.abs_end, new_slice.iter().copied());
                     if self.track_marks {

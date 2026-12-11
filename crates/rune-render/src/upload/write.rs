@@ -688,7 +688,6 @@ impl Renderer {
     pub fn last_instances(&self) -> Option<&[Instance]> {
         self.uploads.shadow_instances()
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn held_instances(&self, paint: u64, len: usize) -> Option<&[Instance]> {
         match &self.uploads.baseline {
             Baseline::Shadow {

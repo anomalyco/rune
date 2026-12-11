@@ -263,6 +263,31 @@ pub(super) fn shape_uses_outlines(shape: &crate::Shape) -> bool {
     shape.ops.iter().any(|op| matches!(op, crate::shape::Op::FillDiagram { .. }))
 }
 
+/// Whether any spliced instance in `slice` overlaps an active Core Animation `DotCycle`
+/// (`host_dot_cycles`), which requires `resolve_ca_dot_cycles` in a full `build()` to demote the
+/// covered `CALayer` back to GPU dots.
+#[inline]
+pub(super) fn slice_overlaps_host_dot_cycles(
+    slice: &[Instance],
+    dots: &[HostDotCycleDraw],
+) -> bool {
+    if dots.is_empty() {
+        return false;
+    }
+    slice.iter().any(|q| {
+        let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() else {
+            return false;
+        };
+        let b = intersect([x0, y0, x1, y1], q.clip);
+        b[2] > b[0]
+            && b[3] > b[1]
+            && dots.iter().any(|dc| {
+                let v = [dc.clip[0], dc.clip[1], dc.clip[0] + dc.clip[2], dc.clip[1] + dc.clip[3]];
+                b[2] > v[0] && b[0] < v[2] && b[3] > v[1] && b[1] < v[3]
+            })
+    })
+}
+
 /// Emits GPU instances for a resolved `Shape` using the exact snapping, view-box, trim, and draw
 /// rules shared between [`RuntimeCore::paint_box_shape_and_pixels`] and
 /// [`RuntimeCore::try_splice_dirty_versioned_shapes`].
@@ -412,6 +437,10 @@ impl RuntimeCore {
         }
         let node_id = n.id;
         let node_epoch = n.epoch;
+        if self.paint.keep.in_lifted {
+            self.paint.fast.shape_slots.remove(&node_id);
+            return;
+        }
         let Some((rec_inst0, rec_inh)) = self.paint.keep.recording_header(i) else {
             self.paint.fast.shape_slots.remove(&node_id);
             return;
@@ -486,44 +515,32 @@ impl RuntimeCore {
     }
 
     pub(super) fn splice_frame_preconditions(&self) -> bool {
-        self.tree.built
-            && self.tree.built_matches()
-            && self.paint.keep.is_recording()
-            && !self.paint.fast.last_build_tree_order
-            && self.paint.fast.can_reuse_keep_same_frame()
+        self.quiet_splice_frame_preconditions()
             && !self.paint.fast.had_painted_loop
             && !self.paint.animated_icons_shown()
-            && self.motion.flights().is_empty()
-            && self.motion.flying.is_empty()
-            && !self.tree.has_raise
-            && !self.paint.has_lifted_anchors()
-            && self.paint.paint_rank.is_none()
-            && !self.paint.has_busy_retained_layers()
-            && crate::app_drag::peek_global().is_none()
-            && self.paint.keep.recs_len() == self.tree.nodes.len()
-            && (!self.track_marks || self.marks.len() == self.instances.len())
+            && self.paint.host_dot_cycles().is_empty()
     }
 
     /// Frame preconditions for `try_splice_dirty_versioned_shapes` on a quiet fallback draw
-    /// (`Hold` -> `Live` promotion). Permits active painted loops and animated icons when every
-    /// spliced leaf is zero-shift (`delta == 0`) and disjoint from `CyclePaint` slots so fallback
-    /// quiet draws avoid running a second full `self.build()`.
+    /// (`Hold` -> `Live` promotion). Permits `last_build_tree_order`, `.raise()`, lifted anchors,
+    /// active painted loops, and animated icons when every spliced leaf is zero-shift (`delta == 0`)
+    /// and disjoint from `CyclePaint` slots; shifting (`delta != 0`) splices still require storage
+    /// order and no lifted or looping passes inside `splice.rs`.
     pub(super) fn quiet_splice_frame_preconditions(&self) -> bool {
         self.paint.fast.can_reuse_keep_same_frame() && self.loop_shape_splice_preconditions()
     }
 
-    /// Frame preconditions for zero-shift in-place `VersionedShapeSlot` splicing inside
-    /// `RuntimeCore::loop_step` (permits active painted loops and animated icons because instance
-    /// counts stay unchanged and `CyclePaint` indices are never shifted or reset).
+    /// Frame preconditions for zero-shift (`delta == 0`) in-place `VersionedShapeSlot` splicing
+    /// inside `RuntimeCore::loop_step`. Permits `last_build_tree_order` (`paint_order`, `sticky`,
+    /// `exit_slots`), `.raise()`, lifted anchors, active painted loops, and animated icons because
+    /// Pass-1 lifted nodes never record `PaintKeep` entries (`keep == false` and no `shape_slots`
+    /// entry) and same-length overwrites never shift any sibling, layer, lifted, or cycle range.
     fn loop_shape_splice_preconditions(&self) -> bool {
         self.tree.built
             && self.tree.built_matches()
             && self.paint.keep.is_recording()
-            && !self.paint.fast.last_build_tree_order
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
-            && !self.tree.has_raise
-            && !self.paint.has_lifted_anchors()
             && self.paint.paint_rank.is_none()
             && !self.paint.has_busy_retained_layers()
             && crate::app_drag::peek_global().is_none()
@@ -586,9 +603,15 @@ impl RuntimeCore {
             let Some(inh) = self.paint.inh_scratch.get(i).copied() else { ok = false; break };
             let in_cached_subtree = self.tree.has_cache
                 && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
+            // `slot.in_open_layer` is safe for zero-shift overwrites: turned, blurred, cached,
+            // retained, open-cycle, and self-isolated layers are rejected in this condition,
+            // folded ancestor layers clear `rec_keep` via `unmark_after`, `slot.emit`/`slot.post`
+            // replay exact post-layer clip/fade/rounded/`layer_round`, and `arm_loop_inline` /
+            // `prepare_ui` re-render plain touched layer scopes (or fall back to `Damage::plan`
+            // for shader/mask/motion-blur/scroll-fade-blur scopes).
             if rec_id != n.id || rec_end as usize != i + 1 || !slot.painted || !rec_keep
                 || slot.epoch != n.epoch || slot.inh != rec_inh || slot.scale_bits != scale_bits
-                || slot.srgb != srgb || slot.in_open_layer || slot.in_open_cycle
+                || slot.srgb != srgb || slot.in_open_cycle
                 || slot.in_retained_capture || slot.isolate_sensitive
                 || slot.emit.direct_turn.is_some() || !slot.emit.cover_is_none
                 || inh.turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
@@ -630,11 +653,15 @@ impl RuntimeCore {
             } else {
                 self.instances.as_slice()
             };
-            let wrapped_in_layer = old_len > 0
+            // Reject a lone primitive directly wrapped by `KIND_LAYER..KIND_LAYER_END` because
+            // `apply_rounded_clip_to_instance` (`residual_clip_radii`) can flip `inst.fade[3]`
+            // between zero and non-zero, changing `end_layer`'s `primitives == 1` fold decision.
+            // Multi-primitive (`old_len >= 2`) layers never fold on `delta == 0`.
+            let wrapped_single_in_layer = old_len == 1
                 && base_start > 0
                 && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
                 && base_insts.get(base_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
-            if wrapped_in_layer {
+            if wrapped_single_in_layer {
                 ok = false; break;
             }
             let (spliced_rev, new_shape) = sb.resolve_staged(slot.emit.shape_size, s, mode);
@@ -654,6 +681,12 @@ impl RuntimeCore {
                 ok = false; break;
             }
             apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
+            if slice_overlaps_host_dot_cycles(
+                &scratch[scratch_start..scratch_end],
+                self.paint.host_dot_cycles(),
+            ) {
+                ok = false; break;
+            }
             patches.push(LoopShapePatch {
                 node_idx: i, node_id: n.id, node_epoch: n.epoch, rev: spliced_rev,
                 shape_size: slot.emit.shape_size, staged_shape: new_shape, new_overlaps,
@@ -757,3 +790,8 @@ pub(in crate::runtime::paint) struct LoopShapePlan {
     patches: Vec<LoopShapePatch>,
     scratch: Vec<Instance>,
 }
+
+#[cfg(test)]
+mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_tests;
