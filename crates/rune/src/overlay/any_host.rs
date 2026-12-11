@@ -161,7 +161,7 @@ impl AnyHost for OverlayHost {
             // waited from a turn `frame::turn` said had a frame to draw, and that turn left
             // `dirty` and `idle` as they were, so the gate still does.
             let outcome = live.slot.came_back(ticket);
-            if outcome == crate::window::win32::slot::CameBack::RecreateSurface {
+            if outcome == crate::window::slot::CameBack::RecreateSurface {
                 self.core.recreate_stalled_surface(&mut *self.app);
             }
         }
