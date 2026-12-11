@@ -585,9 +585,6 @@ impl RuntimeCore {
             }
         }
         drop(visit_node);
-        if saw_newly_secured {
-            self.note_in_place_secure_transition();
-        }
         if saw_revealed {
             self.commit.note_revealed();
         }
@@ -600,6 +597,9 @@ impl RuntimeCore {
         }
         if sync_all && !synced_inputs.is_empty() {
             synced_inputs.retain(|_, (_, g)| *g == synced_gen);
+        }
+        if saw_newly_secured {
+            self.note_in_place_secure_transition();
         }
         if reveal_caret {
             self.edit.caret_follow = true;
