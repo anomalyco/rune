@@ -136,7 +136,9 @@ pub(crate) fn cluster_cell_count(cluster: &str) -> Option<u8> {
     ) {
         return None;
     }
-    if is_pua(first) {
+    // Skip PUA icons and Arabic Tatweel (U+0640, Script::Common, Joining_Type=C) so cursive
+    // shaping runs stay unbroken.
+    if is_pua(first) || first == '\u{0640}' {
         return None;
     }
     if is_regional_indicator(first) {
@@ -322,7 +324,7 @@ impl TextSystem {
         for line in layout.lines() {
             for run in line.runs() {
                 let font_px = run.font_size();
-                if run.is_rtl() || crate::is_hidden_size(font_px) || !(font_px.is_finite() && font_px > 0.0) {
+                if crate::is_hidden_size(font_px) || !(font_px.is_finite() && font_px > 0.0) {
                     continue;
                 }
                 let run_range = run.text_range();

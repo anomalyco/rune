@@ -4,8 +4,8 @@ use parley::{Affinity, Cluster, ClusterSide, Layout, PositionedLayoutItem};
 use rune_core::tok::{Family, TextStyle};
 
 use super::*;
-use crate::layout::cursor::cursor_geometry;
-use crate::layout::rich::mono_tab_stops;
+use crate::layout::cursor::{cursor_geometry, range_boxes};
+use crate::layout::rich::{mono_tab_stops, mono_tab_stops_with_styles};
 use crate::{Color, GlyphQuad, RichLayoutOptions, Span, SpanFamily, SpanStyle, TextSystem};
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
@@ -157,6 +157,11 @@ fn make_cjk_mono_system() -> TextSystem {
             ('ｶ', 348),
             ('ｸ', 348),
             ('ﾅ', 348),
+            // RTL Hebrew letters (1x cell = 600) & fullwidth mirrored parens (~1.5x = 900)
+            ('א', 600),
+            ('ש', 600),
+            ('（', 900),
+            ('）', 900),
         ],
     );
     let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
@@ -194,8 +199,8 @@ fn cluster_cell_count_classifies_wide_halfwidth_narrow_and_skips_ascii_pua_compl
         assert_eq!(cluster_cell_count(s), Some(2), "emoji {s:?} must occupy 2 cells");
     }
     assert_eq!(cluster_cell_count("⭐\u{FE0E}"), Some(1));
-    // ASCII, PUA, zero-width controls, and cursive/complex scripts -> None (untouched).
-    for s in ["a", " ", "->", "\u{E0B0}", "\u{200B}", "\u{200E}", "\u{0301}", "ع", "א", "क", "ก"] {
+    // ASCII, PUA, zero-width controls, Arabic Tatweel, and cursive/complex scripts -> None (untouched).
+    for s in ["a", " ", "->", "\u{E0B0}", "\u{200B}", "\u{200E}", "\u{0301}", "\u{0640}", "ع", "א", "क", "ก"] {
         assert_eq!(cluster_cell_count(s), None, "{s:?} must not be quantized");
     }
 }
@@ -255,8 +260,24 @@ fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
                 .expect("right half hit");
             assert_eq!((left_cl.text_range().start, left_side), (byte, ClusterSide::Left));
             assert_eq!((right_cl.text_range().start, right_side), (byte, ClusterSide::Right));
+            let sel = range_boxes(&layout, byte, byte + ch.len_utf8(), false);
+            assert_eq!(sel.len(), 1, "single quantized cluster {ch:?} must emit one selection box");
+            assert_eq!(sel[0].1, 0);
+            assert!(
+                (sel[0].0.x0 as f32 - expected_x).abs() < 1e-2
+                    && (sel[0].0.x1 as f32 - (expected_x + 2.0 * cell_px)).abs() < 1e-2,
+                "selection box for {ch:?} at scale {scale}: expected [{expected_x}, {}), got [{}, {}]",
+                expected_x + 2.0 * cell_px,
+                sel[0].0.x0,
+                sel[0].0.x1,
+            );
             expected_x += 2.0 * cell_px;
         }
+        // Multi-cluster selection across quantized CJK + Hangul spans exact 2-cell boundaries.
+        let multi = range_boxes(&layout, "日".len(), "日本語뷁".len(), false);
+        assert_eq!(multi.len(), 1);
+        assert!((multi[0].0.x0 as f32 - 2.0 * cell_px).abs() < 1e-2);
+        assert!((multi[0].0.x1 as f32 - 8.0 * cell_px).abs() < 1e-2);
         assert!(
             (layout.full_width() - expected_x).abs() < 1e-2,
             "total width at scale {scale}: expected {expected_x}, got {}",
@@ -453,4 +474,86 @@ fn mono_tabs_account_for_double_width_cjk_columns() {
     assert_eq!(mono_tab_stops("日\tx", &[], true, tab4), vec![("日".len(), 2)]);
     assert_eq!(mono_tab_stops("日本\tx", &[], true, tab4), vec![("日本".len(), 4)]);
     assert_eq!(mono_tab_stops("ﾊ\tx", &[], true, tab4), vec![("ﾊ".len(), 3)]);
+
+    // Inline `SpanStyle::family(SpanFamily::Mono)` recognizes mono tab stops (and non-mono
+    // `SpanStyle::family(SpanFamily::Sans)` overrides disable them within their range).
+    let text = "日\tx";
+    let mono_style_span = [SpanStyle::new(0, text.len()).family(SpanFamily::Mono)];
+    assert_eq!(
+        mono_tab_stops_with_styles(text, &[], &mono_style_span, false, tab4),
+        vec![("日".len(), 2)]
+    );
+    let sans_override = [SpanStyle::new(0, text.len()).family(SpanFamily::Sans)];
+    assert!(mono_tab_stops_with_styles(text, &[], &sans_override, true, tab4).is_empty());
+
+    // End-to-end: `日\tx` in an inline `SpanStyle::family(Mono)` span aligns `x` to column 4 (not 3).
+    let mut ts = make_cjk_mono_system();
+    let sans = TextStyle::new(14.0, 400.0).family(Family::Sans);
+    let scale = 2.0;
+    let cell_px = 0.6 * sans.size * scale;
+    let layout = ts.layout_rich_styled(
+        text,
+        &[],
+        &mono_style_span,
+        sans,
+        scale,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert!((cluster_advance_at(&layout, 0) - 2.0 * cell_px).abs() < 1e-3);
+    let x_byte = text.find('x').unwrap();
+    let cur = parley::editing::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
+    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+    assert!(
+        (x_pos - 4.0 * cell_px).abs() < 1e-2,
+        "x in inline SpanStyle::family(Mono) \"日\\tx\" must align to column 4 ({}), got {x_pos}",
+        4.0 * cell_px
+    );
+    assert!(
+        (layout.full_width() - 5.0 * cell_px).abs() < 1e-2,
+        "\"日\\tx\" total width must equal 5*cell ({}), got {}",
+        5.0 * cell_px,
+        layout.full_width()
+    );
+}
+
+#[test]
+fn mono_rtl_wide_punctuation_quantizes_consistently_with_tab_stops() {
+    let mut ts = make_cjk_mono_system();
+    let style = TextStyle::new(14.0, 400.0).family(Family::Mono);
+    let scale = 1.5;
+    let cell_px = 0.6 * style.size * scale;
+    let tab4 = NonZeroU8::new(4).unwrap();
+
+    // Fullwidth `（` between strong RTL Hebrew letters resolves into an RTL run; quantizing it to
+    // 2 cells keeps laid-out advances consistent with `mono_tab_stops` (cols: a=1, ש=1, （=2,
+    // ש=1 -> col 5 -> tab fills 3 cells -> x at col 8).
+    let text = "aש（ש\tx";
+    let paren_byte = text.find('（').unwrap();
+    let tab_byte = text.find('\t').unwrap();
+    let x_byte = text.find('x').unwrap();
+    assert_eq!(mono_tab_stops(text, &[], true, tab4), vec![(tab_byte, 3)]);
+
+    let layout = ts.layout_rich(text, &[], style, scale, None);
+    let paren_cl = Cluster::from_byte_index(&layout, paren_byte).expect("wide paren cluster");
+    assert!(paren_cl.is_rtl(), "wide punctuation between Hebrew letters must stay in an RTL run");
+    assert!(
+        (paren_cl.advance() - 2.0 * cell_px).abs() < 1e-3,
+        "RTL wide punctuation advance must quantize to 2*cell ({}), got {}",
+        2.0 * cell_px,
+        paren_cl.advance()
+    );
+    let cur = parley::editing::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
+    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+    assert!(
+        (x_pos - 8.0 * cell_px).abs() < 1e-2,
+        "x after RTL wide punctuation + tab must align to column 8 ({}), got {x_pos}",
+        8.0 * cell_px
+    );
+    assert!(
+        (layout.full_width() - 9.0 * cell_px).abs() < 1e-2,
+        "total width must equal 9*cell ({}), got {}",
+        9.0 * cell_px,
+        layout.full_width()
+    );
 }

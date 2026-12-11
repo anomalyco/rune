@@ -236,9 +236,10 @@ impl TextSystem {
         let _shape_time = crate::profile::TextScope::enter();
         self.ensure_lazy_pua_fonts(text);
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
+        let flat_styles = super::span::flatten_span_styles(span_styles);
         let first_tab = text.as_bytes().iter().position(|&b| b == b'\t');
-        let tabs = if spec.mono_tab_columns.get() > 1 && first_tab.is_some() { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { Vec::new() };
-        let widen = if tabs.is_empty() { Vec::new() } else { self.mono_tab_widening(&tabs, spans, style, scale) };
+        let tabs = if spec.mono_tab_columns.get() <= 1 || first_tab.is_none() { Vec::new() } else if flat_styles.is_empty() { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { super::rich::mono_tab_stops_with_styles(text, spans, &flat_styles, mono_style, spec.mono_tab_columns) };
+        let widen = if tabs.is_empty() { Vec::new() } else if flat_styles.is_empty() { self.mono_tab_widening(&tabs, spans, style, scale) } else { self.mono_tab_widening_with_styles(&tabs, spans, &flat_styles, style, scale) };
         // Parley has no tab stops and fonts draw a tab as a missing glyph (or nothing): shape it
         // as a space, one byte like the tab, so every byte range still holds. Monospace tabs
         // then widen to the next `mono_tab_columns`-column stop through word spacing.
@@ -251,7 +252,6 @@ impl TextSystem {
             text
         };
         zero_spacing_ranges_into(text, &mut scratch.zero_spacing);
-        let flat_styles = super::span::flatten_span_styles(span_styles);
         let script_runs = crate::fonts::script_fonts::script_runs(text, &self.script_fallbacks);
         let has_mono_span = spans.iter().any(|s| s.mono);
         if self.needs_system_mono(style.family, has_mono_span) {
