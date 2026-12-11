@@ -66,6 +66,7 @@ pub(crate) struct PreparedEmbedFrame {
     encoder: wgpu::CommandEncoder,
     size: (u32, u32),
     format: wgpu::TextureFormat,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 struct AttachedSurface {
@@ -93,6 +94,8 @@ struct LayerHostCore {
     last_system_text_scale: f32,
     #[cfg(target_os = "ios")]
     last_system_hour_cycle: crate::HourCycle,
+    #[cfg(target_vendor = "apple")]
+    had_pending_captures: bool,
 }
 
 impl LayerHostCore {
@@ -171,6 +174,8 @@ impl LayerHostCore {
             last_system_text_scale: crate::platform::text_scale::DEFAULT,
             #[cfg(target_os = "ios")]
             last_system_hour_cycle: crate::HourCycle::H24,
+            #[cfg(target_vendor = "apple")]
+            had_pending_captures: false,
         };
         Ok((core, vp.logical, vp.scale, now))
     }
@@ -349,7 +354,7 @@ impl LayerHostCore {
         let dmg_target = EmbedDamageTarget::for_surface(&attached.surface, &attached.config, has_compositor, false);
         self.damage.prepare(&mut self.renderer, &self.gpu, rt, dmg_target);
         let encoder = self.gpu.device.create_command_encoder(&Default::default());
-        PreparedEmbedFrame { frame, target, encoder, size, format: target_format }
+        PreparedEmbedFrame { frame, target, encoder, size, format: target_format, capture: None }
     }
 
     fn draw_default(&mut self, rt: &mut RuntimeCore, prepared: &mut PreparedEmbedFrame) {
@@ -357,8 +362,15 @@ impl LayerHostCore {
         host_step::draw_ui(&mut self.renderer, &self.gpu, &mut prepared.encoder, &prepared.target, rt, prepared.size, clear);
     }
 
-    fn submit_and_present(&mut self, prepared: PreparedEmbedFrame) -> Instant {
+    fn submit_and_present(
+        &mut self,
+        prepared: PreparedEmbedFrame,
+        capture_sink: crate::frame::capture::ReplySink,
+    ) -> Instant {
         self.renderer.submit(&self.gpu.queue, prepared.encoder);
+        if let Some(batch) = prepared.capture {
+            batch.spawn_native(Arc::clone(&self.gpu), capture_sink);
+        }
         self.gpu.queue.present(prepared.frame);
         crate::render::gpu_events::presented();
         if !self.gpu.is_lost() {
@@ -382,6 +394,7 @@ pub struct LayerHost<S: 'static> {
     core: LayerHostCore,
     compositor: Option<Box<dyn Compositor<S>>>,
     clipboard: Option<crate::clipboard::Client>,
+    frame_capture: crate::frame::capture::CaptureClient,
     wake: Waker,
     rt: Runtime<S>,
 }
@@ -428,7 +441,9 @@ impl<S: 'static> LayerHost<S> {
         rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
         rt.set_system_accent(crate::system_accent());
         core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
+        let mut frame_capture = crate::frame::capture::CaptureClient::default();
+        frame_capture.connect(host_wake.clone());
+        Ok(Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt })
     }
 
     /// Detaches and drops the active GPU swapchain surface while keeping the Rune [`Runtime`],
@@ -513,6 +528,17 @@ impl<S: 'static> LayerHost<S> {
         }
     }
 
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn receive_frame_captures(&mut self) -> bool {
+        self.frame_capture.receive_core(self.rt.core_mut())
+    }
+
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn cancel_frame_captures(&mut self, error: crate::CaptureError) {
+        let (rt, mut app) = self.rt.split_mut();
+        rt.cancel_frame_captures(&mut app, error);
+    }
+
     pub fn runtime(&self) -> &Runtime<S> {
         &self.rt
     }
@@ -577,7 +603,8 @@ impl<S: 'static> LayerHost<S> {
                 self.rt.core_mut().sync_os_hour_cycle(hc);
             }
         }
-        let _ = self.receive_clipboard();
+        _ = self.receive_clipboard();
+        _ = self.receive_frame_captures();
         let out: EmbedFrame = embed_frame::run_embed_frame_at(self, target).into();
         self.flush_clipboard();
         out
@@ -606,14 +633,18 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     fn reblend(&mut self) -> bool { self.core.reblend(self.rt.core_mut()) }
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> { self.core.acquire() }
     #[cfg(target_vendor = "apple")]
-    fn sync_copy_src_before_acquire(&mut self) -> bool { embed_frame::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage, &self.rt.core().instances, self.compositor.is_some()) }
+    fn sync_copy_src_before_acquire(&mut self) -> bool { embed_frame::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage, &self.rt.core().instances, self.compositor.is_some(), self.rt.core().has_pending_frame_captures()) }
     #[cfg(target_vendor = "apple")]
-    fn needs_copy_src_upgrade(&self) -> bool { embed_frame::embed_needs_copy_src_upgrade(&self.core.gpu, self.core.surface.as_ref().map(|a| (&a.config, a.copy_src)), &self.rt.core().instances, self.compositor.is_some()) }
+    fn needs_copy_src_upgrade(&self) -> bool { embed_frame::embed_needs_copy_src_upgrade(&self.core.gpu, self.core.surface.as_ref().map(|a| (&a.config, a.copy_src)), &self.rt.core().instances, self.compositor.is_some(), self.rt.core().has_pending_frame_captures()) }
     #[cfg(target_vendor = "apple")]
     fn upgrade_copy_src(&mut self) -> bool { embed_frame::upgrade_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage) }
     #[cfg(target_vendor = "apple")]
-    fn settle_copy_src(&mut self) { embed_frame::settle_embed_copy_src(self.core.surface.as_mut().map(|a| (&a.config, &mut a.copy_src)), &self.rt.core().instances, self.compositor.is_some()); }
-    fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedEmbedFrame { self.core.prepare_draw(self.rt.core_mut(), drawable, self.compositor.is_some()) }
+    fn settle_copy_src(&mut self) { embed_frame::settle_embed_copy_src(self.core.surface.as_mut().map(|a| (&a.config, &mut a.copy_src)), &self.rt.core().instances, self.compositor.is_some(), self.core.had_pending_captures); }
+    fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedEmbedFrame {
+        #[cfg(target_vendor = "apple")]
+        { self.core.had_pending_captures = self.rt.core().has_pending_frame_captures(); }
+        self.core.prepare_draw(self.rt.core_mut(), drawable, self.compositor.is_some())
+    }
     fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested() }
 
     fn render(&mut self, prepared: &mut PreparedEmbedFrame, dt: f64, update_ms: f64) -> bool {
@@ -629,12 +660,30 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
             self.core.draw_default(self.rt.core_mut(), prepared);
             false
         };
+        let captures = self.rt.core_mut().take_frame_captures();
+        if !captures.is_empty() {
+            let can_copy = self.core.surface.as_ref().is_some_and(|a| a.config.usage.contains(wgpu::TextureUsages::COPY_SRC));
+            let scale = self.rt.core().env.scale;
+            let srgb_blend = self.rt.core().srgb_blend();
+            prepared.capture = crate::frame::capture::encode_gpu_captures(
+                &self.core.gpu.device,
+                &mut prepared.encoder,
+                &prepared.frame.texture,
+                can_copy,
+                prepared.format,
+                srgb_blend,
+                prepared.size,
+                scale,
+                captures,
+                &mut |id, res| self.frame_capture.send(id, res),
+            );
+        }
         self.core.damage.finish(&self.core.renderer);
         animating
     }
 
     fn submit_and_present(&mut self, prepared: PreparedEmbedFrame) -> Instant {
-        self.core.submit_and_present(prepared)
+        self.core.submit_and_present(prepared, self.frame_capture.sink())
     }
 
     fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore) {

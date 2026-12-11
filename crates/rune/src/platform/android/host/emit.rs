@@ -559,7 +559,12 @@ pub(super) fn dispatch_with_target(
                             queued_a11y_events = sync.events;
                             queued_a11y_pane_events = sync.pane_events;
                         }
-                    } else if pre_draw_changed {
+                        if super::inspect::pump_host(env, host) {
+                            for next in machine::step(&mut host.state, Event::Wake) {
+                                apply_view_schedule(env, &host.bridge, next);
+                            }
+                        }
+                    } else if super::inspect::pump_host(env, host) || pre_draw_changed {
                         host.state.pending_wake = true;
                     }
                 }

@@ -42,6 +42,7 @@ use super::text::undo::UndoGestureState;
 
 mod context_menu;
 mod drag_drop;
+mod inspect;
 mod lifecycle;
 mod pointer;
 mod scale;
@@ -84,6 +85,7 @@ pub(super) struct ViewInner {
     pub(super) field_touch: FieldTouchState,
     pub(super) edit_menu: EditMenuState,
     pub(super) undo_gestures: UndoGestureState,
+    pub(in crate::platform::ios::view) inspect: inspect::IosInspectController,
 }
 
 struct ViewCell {
@@ -645,6 +647,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         nv
     };
     let initial_chrome = app.current_system_chrome().to_packed_u16();
+    let inspect = inspect::IosInspectController::from_launch(app.take_inspect_socket(), &waker);
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
         pump: EventPump::new(),
@@ -668,6 +671,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             field_touch: FieldTouchState::default(),
             edit_menu: EditMenuState::default(),
             undo_gestures: UndoGestureState::default(),
+            inspect,
         })),
         text_host: RefCell::new(TextInputHost::default()),
         selection_host: RefCell::new(selection::SelectionUiHost::default()),

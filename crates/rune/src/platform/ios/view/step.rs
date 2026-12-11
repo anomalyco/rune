@@ -28,8 +28,8 @@ use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
 use super::{
-    ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, lifecycle, pointer, retain_live_view,
-    selection, share, uiview,
+    ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, lifecycle, pointer,
+    retain_live_view, selection, share, uiview,
 };
 
 pub(super) enum ActiveModalPicker {
@@ -369,6 +369,9 @@ unsafe fn run_event(
             inner.native_views.detach_all();
         }
         let is_wake = matches!(ev, Event::Wake);
+        if is_wake && !inner.state.destroyed {
+            inspect::pump(inner, slot, &mut queue, false);
+        }
         let effects = machine::step(&mut inner.state, ev);
         for effect in effects {
             match effect {
@@ -400,6 +403,7 @@ unsafe fn run_event(
                         );
                         queue.push_back(Event::WindowDetached);
                     } else {
+                        inner.inspect.ensure_bound(&inner.waker);
                         #[cfg(feature = "accessibility")]
                         if accessibility::is_assistive_running() {
                             inner.a11y.activate();
@@ -416,6 +420,7 @@ unsafe fn run_event(
                 }
                 Effect::DetachSurface => {
                     inner.app.drop_hover_leave();
+                    inner.inspect.detach(&mut *inner.app);
                     selection::cancel_all(inner, selection_ui, false);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {
@@ -605,6 +610,7 @@ unsafe fn run_event(
                         {
                             pending.share = Some(shown);
                         }
+                        inspect::pump(inner, slot, &mut queue, true);
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
                             wake_after_secs: frame.wake_after_secs,
@@ -619,6 +625,7 @@ unsafe fn run_event(
                 }
                 Effect::Shutdown => {
                     slot.mark_destroying();
+                    inner.inspect.shutdown(&mut *inner.app);
                     pending_pointer.teardown = true;
                     *pending_drag_drop_teardown = true;
                     selection::cancel_all(inner, selection_ui, true);

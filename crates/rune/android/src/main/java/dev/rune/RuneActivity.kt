@@ -3,6 +3,7 @@ package dev.rune
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
@@ -116,6 +117,7 @@ open class RuneActivity : Activity() {
         runeView.requestFocus()
         actionBar?.hide()
         if (savedInstanceState == null) {
+            configureInspectSocketFromIntent(intent)
             dispatchViewIntent(intent)
             dispatchShareIntent(intent)
         }
@@ -265,6 +267,22 @@ open class RuneActivity : Activity() {
         setIntent(intent)
         dispatchViewIntent(intent)
         dispatchShareIntent(intent)
+    }
+
+    /**
+     * Forwards the opt-in `dev.rune.INSPECT_SOCKET` string extra to [RuneView.configureInspectSocket]
+     * only when this APK is debuggable (`ApplicationInfo.FLAG_DEBUGGABLE`) and the intent was not
+     * replayed from Recents history.
+     */
+    private fun configureInspectSocketFromIntent(intent: Intent?) {
+        if (intent == null || !::runeView.isInitialized) return
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val endpoint = intent.getStringExtra(EXTRA_INSPECT_SOCKET)
+        if (!endpoint.isNullOrEmpty()) {
+            runeView.configureInspectSocket(endpoint)
+        }
     }
 
     /**
@@ -472,6 +490,7 @@ open class RuneActivity : Activity() {
         const val META_LIB_NAME: String = "dev.rune.lib_name"
         const val DEFAULT_LIB_NAME: String = "rune_app"
         const val KEY_SAVED_STATE: String = "dev.rune.saved_state"
+        const val EXTRA_INSPECT_SOCKET: String = "dev.rune.INSPECT_SOCKET"
         private const val TAG: String = "RuneActivity"
         private const val REQUEST_CODE_DOCUMENT_PICK: Int = 0x5255
         private const val REQUEST_CODE_USER_PRESENCE: Int = 0x5256

@@ -331,7 +331,9 @@ impl<S: 'static> LayerHost<S> {
         let host_wake = wake.clone();
         let mut rt = runtime_for(spec, state, size, Env::new(dark, scale), wake);
         core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
+        let mut frame_capture = crate::frame::capture::CaptureClient::default();
+        frame_capture.connect(host_wake.clone());
+        Ok(Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt })
     }
 
     /// Reattaches a fresh native window handle after [`Self::detach_surface`], keeping the existing

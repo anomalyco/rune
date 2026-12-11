@@ -95,6 +95,8 @@ impl PageEntry {
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        let inspect_deny_input = options.is_inspect_input_denied();
         let exclude_from_capture = app.exclude_from_capture.unwrap_or(false);
         let keep_running = app.keep_running || secondary;
         let color_scheme = app.color_scheme;
@@ -133,6 +135,8 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            inspect_deny_input,
             exclude_from_capture,
             color_scheme,
             handle,
@@ -155,6 +159,10 @@ impl PageEntry {
             rt: None,
             #[cfg(target_os = "android")]
             clipboard: crate::clipboard::Client::default(),
+            #[cfg(target_os = "android")]
+            frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(target_os = "android")]
             ime_window: ImeWindow::default(),
             #[cfg(target_os = "android")]
@@ -184,6 +192,8 @@ impl PageEntry {
         let keep_running = spec.keep_running;
         let start_visible = spec.options.visible;
         let transparent = spec.options.transparent;
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        let inspect_deny_input = spec.options.is_inspect_input_denied();
         let color_scheme = spec.color_scheme;
         let on_close_request = spec.on_close_request;
         let on_close = spec.on_close;
@@ -200,6 +210,8 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            inspect_deny_input,
             exclude_from_capture: false,
             color_scheme,
             handle,
@@ -229,6 +241,10 @@ impl PageEntry {
             rt: None,
             #[cfg(target_os = "android")]
             clipboard: crate::clipboard::Client::default(),
+            #[cfg(target_os = "android")]
+            frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(target_os = "android")]
             ime_window: ImeWindow::default(),
             #[cfg(target_os = "android")]
@@ -272,6 +288,8 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) keep_running: bool,
     pub(super) start_visible: bool,
     pub(super) transparent: bool,
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    pub(super) inspect_deny_input: bool,
     pub(super) exclude_from_capture: bool,
     color_scheme: ColorScheme,
     pub(super) handle: WindowHandle,
@@ -294,6 +312,10 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) rt: Option<HostRuntime<S>>,
     #[cfg(target_os = "android")]
     pub(super) clipboard: crate::clipboard::Client,
+    #[cfg(target_os = "android")]
+    pub(super) frame_capture: crate::frame::capture::CaptureClient,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(target_os = "android")]
     pub(super) ime_window: ImeWindow,
     #[cfg(target_os = "android")]

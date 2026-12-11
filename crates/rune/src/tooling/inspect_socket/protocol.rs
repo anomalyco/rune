@@ -723,12 +723,30 @@ pub(crate) fn hello_result(
 }
 
 /// Builds the `hello` result payload with transport and background-lock metadata.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
 pub(crate) fn hello_result_with_meta(
     default_window: Option<&str>,
     windows: Vec<Value>,
     frame: u64,
     is_stdin: bool,
+    background_locked: bool,
+) -> Value {
+    hello_result_for_transport(
+        default_window,
+        windows,
+        frame,
+        transport_name_for(is_stdin),
+        background_locked,
+    )
+}
+
+/// Builds the `hello` result payload with an explicit wire transport label.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+pub(crate) fn hello_result_for_transport(
+    default_window: Option<&str>,
+    windows: Vec<Value>,
+    frame: u64,
+    transport: &'static str,
     background_locked: bool,
 ) -> Value {
     let rune_rev = (!RUNE_BUILD_REV.is_empty()).then_some(RUNE_BUILD_REV);
@@ -738,7 +756,7 @@ pub(crate) fn hello_result_with_meta(
         "minVersion": PROTOCOL_MIN_VERSION,
         "runeVersion": RUNE_PKG_VERSION,
         "runeRev": rune_rev,
-        "transport": transport_name_for(is_stdin),
+        "transport": transport,
         "backgroundLocked": background_locked,
         "methods": SUPPORTED_METHODS,
         "defaultWindow": default_window,

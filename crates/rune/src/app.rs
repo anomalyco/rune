@@ -256,6 +256,8 @@ pub struct App<S: 'static> {
     pub(crate) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
     pub(crate) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) inspect_socket: Option<String>,
     #[cfg(debug_assertions)]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) dev_state: Option<DevState<S>>,
@@ -382,6 +384,7 @@ impl<S: 'static> App<S> {
             settle_ready: None,
             frame_sink: None,
             gpu_frame_sink: None,
+            inspect_socket: None,
             #[cfg(debug_assertions)]
             dev_state: None,
             saved_state: SavedStateHooks::with_staged_root(),

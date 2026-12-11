@@ -369,7 +369,7 @@ pub(crate) fn missed_after_step(
 ) -> FrameSummary {
     FrameSummary {
         drew: false,
-        animating: retry_now || comp_animating || rt.animating || rt.stale() || rt.has_pending_input() || rt.live_pending() || rt.text.async_fallbacks_ready(),
+        animating: retry_now || comp_animating || rt.animating || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
         wake_after_secs: wake_after_secs(rt),
         cpu_us: t0.elapsed().as_micros() as u64,
     }
@@ -384,7 +384,7 @@ fn frame_summary_presented(
     animating: bool,
 ) -> FrameSummary {
     let cpu_us = submitted.saturating_duration_since(t0).as_micros() as u64;
-    let keep_ticking = animating || rt.stale() || rt.has_pending_input() || rt.live_pending() || rt.text.async_fallbacks_ready();
+    let keep_ticking = animating || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready();
     FrameSummary {
         drew: true,
         animating: keep_ticking,
@@ -591,6 +591,7 @@ pub(super) fn sync_embed_copy_src(
     damage: &mut EmbedDamage,
     instances: &[crate::render::Instance],
     has_compositor: bool,
+    has_pending_captures: bool,
 ) -> bool {
     let Some((surface, config, copy_src)) = attached else { return true };
     let size = (config.width, config.height);
@@ -599,7 +600,7 @@ pub(super) fn sync_embed_copy_src(
         gpu,
         config,
         copy_src,
-        || crate::window::frame_needs_drawable_copy_src(instances, size, has_compositor, false, false),
+        || crate::window::frame_needs_drawable_copy_src(instances, size, has_compositor, has_pending_captures, false),
         None,
     ) {
         Ok(reconfigured) => {
@@ -629,6 +630,7 @@ pub(super) fn embed_needs_copy_src_upgrade(
     attached: Option<(&wgpu::SurfaceConfiguration, crate::window::MetalCopySrc)>,
     instances: &[crate::render::Instance],
     has_compositor: bool,
+    has_pending_captures: bool,
 ) -> bool {
     let Some((config, copy_src)) = attached else { return false };
     gpu.backend() == wgpu::Backend::Metal
@@ -637,7 +639,7 @@ pub(super) fn embed_needs_copy_src_upgrade(
             instances,
             (config.width, config.height),
             has_compositor,
-            false,
+            has_pending_captures,
             false,
         )
 }
@@ -676,6 +678,7 @@ pub(super) fn settle_embed_copy_src(
     attached: Option<(&wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
     instances: &[crate::render::Instance],
     has_compositor: bool,
+    had_pending_captures: bool,
 ) {
     let Some((config, copy_src)) = attached else { return };
     if copy_src.tracks_presented() {
@@ -683,7 +686,7 @@ pub(super) fn settle_embed_copy_src(
             instances,
             (config.width, config.height),
             has_compositor,
-            false,
+            had_pending_captures,
             false,
         );
         copy_src.note_presented(used);

@@ -309,7 +309,6 @@ fn write_json_line<W: Write>(writer: &mut BufWriter<W>, value: &Value) -> io::Re
     writer.flush()
 }
 
-#[cfg(any(unix, windows))]
 #[cold]
 #[inline(never)]
 fn invalid_rpc_reply(e: serde_json::Error) -> CliError {
@@ -322,9 +321,49 @@ fn mcp_stdout_err(e: io::Error) -> CliError {
     CliError::new(format!("MCP stdout write error: {e}"))
 }
 
-/// Sends one newline-delimited JSON-RPC 2.0 request to a local `rune-inspect` socket or Windows
-/// named pipe and reads one bounded JSON reply.
+/// Sends one newline-delimited JSON-RPC 2.0 request over strict loopback TCP
+/// (`tcp://127.0.0.1:<port>` or `tcp://[::1]:<port>`) for `adb forward` / `iproxy` tunnels.
+fn send_inspect_rpc_loopback_tcp(addr_str: &str, request: &Value) -> Result<Value, CliError> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+
+    let addr: SocketAddr = addr_str.parse().map_err(|_| {
+        CliError::usage(format!(
+            "tcp:// inspect endpoint requires a literal loopback address (127.0.0.1:<port> or [::1]:<port>), got {addr_str:?}"
+        ))
+    })?;
+    if !matches!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)) {
+        return Err(CliError::usage(format!(
+            "tcp:// inspect endpoint must target strict loopback (127.0.0.1 or [::1]), refusing {addr}"
+        )));
+    }
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| {
+        error_fmt(format_args!("failed to connect to tcp://{addr}: {e}"))
+    })?;
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(rpc_read_timeout(request))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    {
+        let mut writer = BufWriter::new(&mut stream);
+        write_json_line(&mut writer, request).map_err(|e| {
+            error_fmt(format_args!("failed to write to tcp://{addr}: {e}"))
+        })?;
+    }
+    let mut reader = BufReader::new(stream);
+    let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
+        .map_err(|e| error_fmt(format_args!("failed to read reply from tcp://{addr}: {e}")))?
+        .ok_or_else(|| CliError::new("inspector socket closed before replying"))?;
+    serde_json::from_str(&line).map_err(invalid_rpc_reply)
+}
+
+/// Sends one newline-delimited JSON-RPC 2.0 request to a local `rune-inspect` socket, Windows
+/// named pipe, or strict loopback TCP tunnel (`tcp://127.0.0.1:<port>`) and reads one bounded
+/// JSON reply.
 pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliError> {
+    if let Some(raw) = socket.to_str()
+        && let Some(addr_str) = raw.strip_prefix("tcp://")
+    {
+        return send_inspect_rpc_loopback_tcp(addr_str, request);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
