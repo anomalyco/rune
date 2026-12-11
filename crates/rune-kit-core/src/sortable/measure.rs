@@ -11,8 +11,14 @@ use std::rc::Rc;
 
 use rune::{El, Live, ScrollPos};
 
+use super::ghost::{GhostOptions, PendingGhost, clamp_ghost_window_pos};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
 use super::virtual_rows::VirtualMeasure;
+
+#[inline]
+fn rect_has_size(r: [f32; 4]) -> bool {
+    r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite() && r[2] > 0.0 && r[3] > 0.0
+}
 
 /// Initial threshold for sweeping unreferenced list entries across views. Once reached, only dead
 /// entries (`Rc::strong_count == 1`) are pruned and the next threshold grows with the surviving
@@ -45,15 +51,26 @@ pub(crate) struct MeasuredGroup {
 /// Shared live measurement handles for one [`SortableList`](super::SortableList).
 pub(crate) struct SortableMeasure {
     viewport_rect: Live<[f32; 4]>,
+    list_rect: Live<[f32; 4]>,
     host_rect: Live<[f32; 4]>,
+    ghost_rect: Live<[f32; 4]>,
     ghost_offset: Live<[f32; 2]>,
-    ghost_window_pos: Cell<Option<[f32; 2]>>,
+    ghost_raw_pos: Cell<Option<[f32; 2]>>,
+    ghost_locked_x: Cell<Option<f32>>,
+    ghost_fallback_size: Cell<[f32; 2]>,
+    ghost_last_clamped_size: Cell<[f32; 2]>,
+    ghost_options: Cell<GhostOptions>,
+    ghost_is_custom: Cell<bool>,
+    detached_ghost: RefCell<Option<PendingGhost>>,
     scroll_pos: Cell<ScrollPos>,
     painted_scroll: Cell<[f32; 2]>,
     pointer_dragging: Cell<bool>,
     scroll_resync_pending: Cell<bool>,
     last_list_drawn_rect: Cell<Option<[f32; 4]>>,
     has_viewport: Cell<bool>,
+    has_external_host: Cell<bool>,
+    builtin_host_attached: Cell<bool>,
+    host_uses_list_rect: Cell<bool>,
     host_is_scrolled: Cell<bool>,
     groups: RefCell<Vec<MeasuredGroup>>,
     /// Plain-data mirror of `groups` and per-item drop-onto flags kept between pointer events.
@@ -104,15 +121,26 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
     }
     let measure = Rc::new(SortableMeasure {
         viewport_rect: Live::new([0.0; 4]),
+        list_rect: Live::new([0.0; 4]),
         host_rect: Live::new([0.0; 4]),
+        ghost_rect: Live::new([0.0; 4]),
         ghost_offset: Live::new([0.0; 2]),
-        ghost_window_pos: Cell::new(None),
+        ghost_raw_pos: Cell::new(None),
+        ghost_locked_x: Cell::new(None),
+        ghost_fallback_size: Cell::new([0.0; 2]),
+        ghost_last_clamped_size: Cell::new([0.0; 2]),
+        ghost_options: Cell::new(GhostOptions::default()),
+        ghost_is_custom: Cell::new(false),
+        detached_ghost: RefCell::new(None),
         scroll_pos: Cell::new(ScrollPos::default()),
         painted_scroll: Cell::new([0.0; 2]),
         pointer_dragging: Cell::new(false),
         scroll_resync_pending: Cell::new(false),
         last_list_drawn_rect: Cell::new(None),
         has_viewport: Cell::new(false),
+        has_external_host: Cell::new(false),
+        builtin_host_attached: Cell::new(false),
+        host_uses_list_rect: Cell::new(false),
         host_is_scrolled: Cell::new(false),
         groups: RefCell::new(Vec::new()),
         cache: RefCell::new(SnapshotCache::default()),
@@ -133,6 +161,20 @@ pub fn watch_scroll_viewport(scroll: El, list_key: &str) -> El {
     watch_scroll_inner(scroll, &m)
 }
 
+/// Wires an outer host container `host` so a detached drag ghost returned by
+/// [`SortableList::build_with_ghost`](super::SortableList::build_with_ghost) or
+/// [`SortableList::build_ghost`](super::SortableList::build_ghost) aligns accurately when `host`
+/// is positioned away from the window origin `(0, 0)`.
+///
+/// Mount the detached ghost as a direct child of `host` (outside any scroll viewport clip). When
+/// mounting the ghost at the window root (such as [`crate::root`]), calling `watch_ghost_host` is
+/// optional because detached ghosts default to window origin `(0, 0)`.
+pub fn watch_ghost_host(host: El, list_key: &str) -> El {
+    let m = for_list(list_key);
+    m.has_external_host.set(true);
+    host.drawn_rect_into(m.host_rect())
+}
+
 pub(crate) fn watch_scroll_inner(scroll: El, m: &Rc<SortableMeasure>) -> El {
     m.has_viewport.set(true);
     let rect = m.viewport_rect.clone();
@@ -143,9 +185,20 @@ pub(crate) fn watch_scroll_inner(scroll: El, m: &Rc<SortableMeasure>) -> El {
 }
 
 impl SortableMeasure {
-    /// Live drawn rect handle for the ghost's containing element.
+    /// Live drawn rect handle for the list container element itself.
+    pub(crate) fn list_rect(&self) -> &Live<[f32; 4]> {
+        &self.list_rect
+    }
+
+    /// Live drawn rect handle for the ghost's containing element (built-in host or external
+    /// [`watch_ghost_host`]).
     pub(crate) fn host_rect(&self) -> &Live<[f32; 4]> {
         &self.host_rect
+    }
+
+    /// Live drawn rect handle attached to the mounted floating drag ghost.
+    pub(crate) fn ghost_rect(&self) -> &Live<[f32; 4]> {
+        &self.ghost_rect
     }
 
     /// Live parent-space `[x, y]` offset handle bound to the floating drag ghost.
@@ -153,11 +206,136 @@ impl SortableMeasure {
         &self.ghost_offset
     }
 
-    /// Records whether the ghost's parent element moves with the enclosing scroll container
-    /// (`true` when using an external [`watch_scroll_viewport`], `false` for built-in scrollable
-    /// lists where the ghost sits outside the scroll clip).
-    pub(crate) fn set_host_is_scrolled(&self, scrolled: bool) {
-        self.host_is_scrolled.set(scrolled);
+    /// Latest measured list container rect when non-empty.
+    pub(crate) fn list_rect_snapshot(&self) -> Option<[f32; 4]> {
+        let r = self.list_rect.get();
+        rect_has_size(r).then_some(r)
+    }
+
+    /// Configures ghost positioning options (horizontal axis lock and viewport clamping).
+    pub(crate) fn set_ghost_options(&self, opts: GhostOptions) {
+        self.ghost_options.set(opts);
+    }
+
+    /// Current ghost positioning options.
+    pub(crate) fn ghost_options(&self) -> GhostOptions {
+        self.ghost_options.get()
+    }
+
+    /// Records whether the active ghost uses custom content and its fallback `[w, h]` dimensions
+    /// before the ghost element's first paint populates [`Self::ghost_rect`].
+    pub(crate) fn set_ghost_meta(&self, is_custom: bool, fallback_size: [f32; 2]) {
+        self.ghost_is_custom.set(is_custom);
+        self.ghost_fallback_size.set(fallback_size);
+    }
+
+    /// Caches or clears the detached ghost payload produced by `.inline_ghost(false).build(...)`.
+    pub(crate) fn set_detached_ghost(&self, pending: Option<PendingGhost>) {
+        *self.detached_ghost.borrow_mut() = pending;
+    }
+
+    /// Clones the cached detached ghost payload when it matches `item_id`.
+    pub(crate) fn detached_ghost_for(&self, item_id: &str) -> Option<PendingGhost> {
+        self.detached_ghost.borrow().as_ref().filter(|g| g.item_id == item_id).cloned()
+    }
+
+    /// Configures how the ghost's containing host is tracked for this build.
+    pub(crate) fn configure_host_mode(
+        &self,
+        inline_ghost: bool,
+        has_builtin_scroll: bool,
+        has_external_scroll: bool,
+    ) {
+        if inline_ghost {
+            self.has_external_host.set(false);
+            if has_builtin_scroll {
+                self.builtin_host_attached.set(true);
+                self.host_uses_list_rect.set(false);
+                self.host_is_scrolled.set(false);
+            } else {
+                self.builtin_host_attached.set(false);
+                self.host_uses_list_rect.set(true);
+                self.host_is_scrolled.set(has_external_scroll);
+            }
+        } else {
+            self.host_uses_list_rect.set(false);
+            self.host_is_scrolled.set(false);
+            if self.builtin_host_attached.replace(false) && !self.has_external_host.get() {
+                self.host_rect.set([0.0; 4]);
+            }
+        }
+    }
+
+    fn effective_host_rect(&self) -> [f32; 4] {
+        if self.host_uses_list_rect.get() {
+            self.list_rect.get()
+        } else {
+            self.host_rect.get()
+        }
+    }
+
+    fn clamp_bounds_rect(&self) -> Option<[f32; 4]> {
+        if self.has_viewport.get() {
+            let vr = self.viewport_rect.get();
+            if rect_has_size(vr) {
+                return Some(vr);
+            }
+        }
+        let lr = self.list_rect.get();
+        rect_has_size(lr).then_some(lr)
+    }
+
+    fn current_ghost_size(&self) -> [f32; 2] {
+        let gr = self.ghost_rect.get();
+        if rect_has_size(gr) {
+            [gr[2], gr[3]]
+        } else if !self.ghost_is_custom.get() {
+            self.ghost_fallback_size.get()
+        } else {
+            [0.0, 0.0]
+        }
+    }
+
+    fn scroll_compensation(&self) -> (f32, f32) {
+        if self.host_is_scrolled.get() {
+            let cur = self.scroll_pos.get().offset;
+            let painted = self.painted_scroll.get();
+            (cur[0] - painted[0], cur[1] - painted[1])
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    fn apply_ghost_offset(&self, raw: [f32; 2], locked_x: Option<f32>, adj_x: f32, adj_y: f32) {
+        let opts = self.ghost_options.get();
+        let clamp_bounds = if opts.clamp_to_viewport { self.clamp_bounds_rect() } else { None };
+        let ghost_size = if opts.clamp_to_viewport {
+            let size = self.current_ghost_size();
+            self.ghost_last_clamped_size.set(size);
+            size
+        } else {
+            [0.0, 0.0]
+        };
+        let [gx, gy] = clamp_ghost_window_pos(raw, locked_x, clamp_bounds, ghost_size, opts);
+        let host = self.effective_host_rect();
+        self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
+    }
+
+    /// Recomputes [`Self::ghost_offset`] if viewport clamping is active and the rendered ghost
+    /// dimensions changed since the previous clamp (such as after a custom ghost's first paint).
+    pub(crate) fn refresh_clamped_ghost_if_resized(&self) {
+        if !self.ghost_options.get().clamp_to_viewport {
+            return;
+        }
+        let Some(raw) = self.ghost_raw_pos.get() else {
+            return;
+        };
+        let cur = self.current_ghost_size();
+        let prev = self.ghost_last_clamped_size.get();
+        if (cur[0] - prev[0]).abs() > 0.5 || (cur[1] - prev[1]).abs() > 0.5 {
+            let (adj_x, adj_y) = self.scroll_compensation();
+            self.apply_ghost_offset(raw, self.ghost_locked_x.get(), adj_x, adj_y);
+        }
     }
 
     /// Handles a scroll offset update from [`watch_scroll_inner`], marking any active pointer drag
@@ -180,12 +358,11 @@ impl SortableMeasure {
         if scroll_moved {
             self.scroll_resync_pending.set(true);
             if self.host_is_scrolled.get()
-                && let Some([gx, gy]) = self.ghost_window_pos.get()
+                && let Some(raw) = self.ghost_raw_pos.get()
             {
-                let host = self.host_rect.get();
                 let adj_x = at.offset[0] - prev_painted[0];
                 let adj_y = at.offset[1] - prev_painted[1];
-                self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
+                self.apply_ghost_offset(raw, self.ghost_locked_x.get(), adj_x, adj_y);
             }
         }
     }
@@ -226,7 +403,12 @@ impl SortableMeasure {
         self.pointer_dragging.set(false);
         self.scroll_resync_pending.set(false);
         self.last_list_drawn_rect.set(None);
-        self.ghost_window_pos.set(None);
+        self.ghost_raw_pos.set(None);
+        self.ghost_locked_x.set(None);
+        self.ghost_rect.set([0.0; 4]);
+        self.ghost_fallback_size.set([0.0; 2]);
+        self.ghost_last_clamped_size.set([0.0; 2]);
+        self.ghost_is_custom.set(false);
     }
 
     #[cfg(test)]
@@ -239,27 +421,25 @@ impl SortableMeasure {
         self.pointer_dragging.get()
     }
 
-    /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position, keeping
-    /// the floating ghost glued to the pointer even during same-frame auto-scroll steps.
-    pub(crate) fn update_ghost_offset(&self, ghost_window_pos: Option<[f32; 2]>) {
+    /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position (and optional
+    /// column-locked `x` origin), keeping the floating ghost glued to the pointer even during
+    /// same-frame auto-scroll steps while honouring opt-in axis lock and viewport clamping.
+    pub(crate) fn update_ghost_offset(&self, ghost_window_pos: Option<[f32; 2]>, locked_x: Option<f32>) {
         let Some([gx, gy]) = ghost_window_pos else {
-            self.ghost_window_pos.set(None);
+            self.ghost_raw_pos.set(None);
+            self.ghost_locked_x.set(None);
             return;
         };
         if !gx.is_finite() || !gy.is_finite() {
-            self.ghost_window_pos.set(None);
+            self.ghost_raw_pos.set(None);
+            self.ghost_locked_x.set(None);
             return;
         }
-        self.ghost_window_pos.set(Some([gx, gy]));
-        let host = self.host_rect.get();
-        let (adj_x, adj_y) = if self.host_is_scrolled.get() {
-            let cur = self.scroll_pos.get().offset;
-            let painted = self.painted_scroll.get();
-            (cur[0] - painted[0], cur[1] - painted[1])
-        } else {
-            (0.0, 0.0)
-        };
-        self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
+        let lx = locked_x.filter(|x| x.is_finite());
+        self.ghost_raw_pos.set(Some([gx, gy]));
+        self.ghost_locked_x.set(lx);
+        let (adj_x, adj_y) = self.scroll_compensation();
+        self.apply_ghost_offset([gx, gy], lx, adj_x, adj_y);
     }
 
     /// Replaces the tracked group/item handles for the current view build, seeding each new

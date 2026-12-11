@@ -121,6 +121,7 @@ impl<S: 'static> DragHandlers<S> {
         let (was_pressed, prev_active, prev_target, prev_drop_onto, effects) = {
             let (scroll_x, max_scroll_x) = self.measure.scroll_x_bounds();
             let viewport_rect = src.viewport_rect();
+            let bounds_x = src.horizontal_bounds();
             let scroll_offset = src.scroll_offset();
             let max_scroll = src.max_scroll();
             let st = self.access(s);
@@ -128,7 +129,7 @@ impl<S: 'static> DragHandlers<S> {
             let prev_active = st.is_active();
             let prev_target = st.target().cloned();
             let prev_drop_onto = st.drop_onto_target().map(str::to_owned);
-            let outside_x = st.is_outside_cancel_x(point[0]);
+            let outside_x = st.is_outside_cancel_x(point[0], bounds_x);
             let in_v_edge = viewport_rect
                 .is_some_and(|vr| can_auto_scroll(st.auto_scroll_config(), point[1], vr, scroll_offset, max_scroll));
             let in_h_edge = viewport_rect.is_some_and(|vr| {
@@ -231,7 +232,7 @@ impl<S: 'static> DragHandlers<S> {
             SortableDragPresentation::Indicator => false,
         };
         if update_ghost {
-            self.measure.update_ghost_offset(st.ghost_position());
+            self.measure.update_ghost_offset(st.ghost_position(), st.ghost_locked_x());
         }
         if !visual_changed {
             tx.live_only();
@@ -340,7 +341,8 @@ impl<S: 'static> DragHandlers<S> {
             SortableDragPresentation::Indicator => false,
         };
         if update_ghost {
-            self.measure.update_ghost_offset(self.access(s).ghost_position());
+            let st = self.access(s);
+            self.measure.update_ghost_offset(st.ghost_position(), st.ghost_locked_x());
         }
     }
 }
@@ -416,6 +418,7 @@ impl ItemRef {
 pub(crate) fn wire_scroll_resync_handler<S: 'static>(list: El, handlers: DragHandlers<S>) -> El {
     let ctx = Rc::new(handlers);
     list.chain_on_drawn_layout_tx(move |s: &mut S, rect, tx: &mut Tx| {
+        ctx.measure.refresh_clamped_ghost_if_resized();
         let moved = ctx.measure.note_list_drawn_rect(rect);
         let pending = ctx.measure.take_scroll_resync_pending();
         if !moved && !pending {

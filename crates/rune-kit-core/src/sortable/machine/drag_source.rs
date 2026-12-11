@@ -7,6 +7,7 @@ use super::super::layout::{
 /// Read-only geometry adapter shared by eager [`SortableLayout`] and virtualized row snapshots.
 pub(crate) trait DragSource {
     fn viewport_rect(&self) -> Option<[f32; 4]>;
+    fn horizontal_bounds(&self) -> Option<[f32; 2]>;
     fn scroll_offset(&self) -> f32;
     fn max_scroll(&self) -> f32;
     fn dragged_rect(&self, from_group: Option<&str>, from_index: usize, item_id: &str) -> Option<[f32; 4]>;
@@ -29,6 +30,10 @@ pub(crate) struct LayoutDragSource<'a> {
 impl DragSource for LayoutDragSource<'_> {
     fn viewport_rect(&self) -> Option<[f32; 4]> {
         self.layout.viewport_rect
+    }
+
+    fn horizontal_bounds(&self) -> Option<[f32; 2]> {
+        self.layout.horizontal_bounds()
     }
 
     fn scroll_offset(&self) -> f32 {

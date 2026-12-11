@@ -40,8 +40,9 @@ impl<S: 'static> VirtualCtx<S> {
 
     fn snapshot(&self, index: usize, item_id: &str) -> VirtualDragSnapshot {
         let (viewport_rect, scroll_offset, max_scroll) = self.core.measure.viewport_snapshot();
+        let list_rect = self.core.measure.list_rect_snapshot();
         let dragged_rect = self.core.measure.virtual_measure().item_rect(index, item_id);
-        VirtualDragSnapshot { viewport_rect, scroll_offset, max_scroll, dragged_rect }
+        VirtualDragSnapshot { viewport_rect, list_rect, scroll_offset, max_scroll, dragged_rect }
     }
 }
 
@@ -231,6 +232,7 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
     if is_pointer_dragging {
         let ctx = ctx.clone();
         list = list.chain_on_drawn_layout_tx(move |s: &mut S, rect, tx: &mut Tx| {
+            ctx.core.measure.refresh_clamped_ghost_if_resized();
             let moved = ctx.core.measure.note_list_drawn_rect(rect);
             let pending = ctx.core.measure.take_scroll_resync_pending();
             if !moved && !pending {
@@ -557,7 +559,12 @@ fn handle_virtual_drag<S: 'static>(
         && !vm.has_cached_drag_content(&item.item_id)
         && let Some(idx) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn)
     {
-        vm.cache_drag_content(&item.item_id, (ctx.build_row)(s, idx).content.into_el(SortableHandle::inert()));
+        let built_item = (ctx.build_row)(s, idx);
+        let (drag_el, is_custom) = match (ctx.core.presentation, built_item.ghost) {
+            (SortableDragPresentation::Ghost { .. }, Some(custom)) => (custom.into_el(), true),
+            _ => (built_item.content.into_el(SortableHandle::inert()), false),
+        };
+        vm.cache_drag_content(&item.item_id, drag_el, is_custom);
     }
 
     ctx.core.finish_drag_turn(s, tx, turn, true, true);

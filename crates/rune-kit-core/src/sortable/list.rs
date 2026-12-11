@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::{El, LayoutHandler, Live, ScrollSpec, Spring, Tx, col, el, text};
+use rune::{El, LayoutHandler, Live, ScrollSpec, Spring, Tx, col, el};
 
 use super::handlers::{
     CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler,
@@ -13,12 +13,14 @@ pub use super::items::{
     SortableItem, drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_handle_key, item_key,
     scroll_viewport_key,
 };
-use super::items::{
-    DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, ItemStyleCtx, ScrollWrapOptions, apply_item_slot_a11y,
-    attach_drop_indicator, attach_item_press_handlers, build_ghost_el, collect_selected_ids_from, flat_static_layout,
-    grouped_static_layout, style_item_inner, wrap_with_scroll,
+use super::ghost::{
+    GhostOptions, GhostPayload, ScrollWrapOptions, build_detached_ghost, finalize_eager_ghost, wrap_with_scroll,
 };
-use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
+use super::items::{
+    ItemStyleCtx, apply_item_slot_a11y, attach_drop_indicator, attach_item_press_handlers, build_empty_group_el,
+    build_group_header_el, collect_selected_ids_from, flat_static_layout, grouped_static_layout, style_item_inner,
+};
+use super::labels::{LabelsFn, SortableLabel};
 use super::layout::SortableLayout;
 use super::machine::{
     SortableDropOnto, SortableKeyboardMode, SortableMove, SortableMultiMove, SortablePhase, SortableState,
@@ -74,6 +76,9 @@ pub struct SortableList<S: 'static> {
     decorate_viewport: Option<Box<dyn FnOnce(El) -> El>>,
     keyboard_mode: SortableKeyboardMode,
     presentation: SortableDragPresentation,
+    ghost_lock_x: Option<bool>,
+    ghost_clamp_to_viewport: Option<bool>,
+    inline_ghost: bool,
     allow_drop_onto: bool,
     motion: Option<Spring>,
     snapshot: SortableState,
@@ -105,6 +110,9 @@ impl<S: 'static> SortableList<S> {
             decorate_viewport: None,
             keyboard_mode: SortableKeyboardMode::Standard,
             presentation: SortableDragPresentation::default(),
+            ghost_lock_x: None,
+            ghost_clamp_to_viewport: None,
+            inline_ghost: true,
             allow_drop_onto: false,
             motion: None,
             snapshot: SortableState::default(),
@@ -221,6 +229,17 @@ impl<S: 'static> SortableList<S> {
         /// Configures how pointer-dragged items are presented (default
         /// [`SortableDragPresentation::Lift`]).
         [set] drag_presentation(presentation: SortableDragPresentation) => presentation;
+        /// Locks the floating drag ghost horizontally to the dragged item's column `x` origin in
+        /// [`SortableDragPresentation::Ghost`] (default `false`, unconstrained 2D).
+        [some] ghost_lock_x(lock: bool) => ghost_lock_x;
+        /// Clamps the floating drag ghost inside the scroll viewport's bounds (falling back to the
+        /// list container's bounds when not scrollable) in [`SortableDragPresentation::Ghost`]
+        /// (default `false`, unclamped).
+        [some] ghost_clamp_to_viewport(clamp: bool) => ghost_clamp_to_viewport;
+        /// Controls whether [`Self::build`] mounts the floating drag ghost inside the list/scroll
+        /// container (default `true`). Set `false` when mounting the ghost separately via
+        /// [`Self::build_ghost`], or prefer [`Self::build_with_ghost`] / [`Self::build_layered`].
+        [set] inline_ghost(inline: bool) => inline_ghost;
         /// Sets the default drop-onto-item behaviour for items in this list (default `false`).
         ///
         /// When `true`, pointer-dragging onto the middle 50% band of any non-dragged item targets it
@@ -324,16 +343,62 @@ impl<S: 'static> SortableList<S> {
     }
 
     /// Builds the sortable list element.
-    pub fn build(mut self, k: &Kit) -> El {
+    pub fn build(self, k: &Kit) -> El {
+        let inline = self.inline_ghost;
+        self.build_inner(k, inline, !inline).0
+    }
+
+    /// Builds the sortable list and returns any active floating drag ghost separately as
+    /// `(list, ghost)` without mounting the ghost inside the list or scroll viewport.
+    ///
+    /// Mount `ghost` on an outer host outside any external scroll clip (at the window root such
+    /// as [`crate::root`], or on an offset panel wrapped with
+    /// [`watch_ghost_host`](super::watch_ghost_host)).
+    pub fn build_with_ghost(self, k: &Kit) -> (El, Option<El>) {
+        self.build_inner(k, false, false)
+    }
+
+    /// Like [`Self::build_with_ghost`], pushing any active floating drag ghost onto `layer` for
+    /// mounting at the view root with [`crate::root`].
+    pub fn build_layered(self, k: &Kit, layer: &mut Vec<El>) -> El {
+        let (list, ghost) = self.build_with_ghost(k);
+        if let Some(g) = ghost {
+            layer.push(g);
+        }
+        list
+    }
+
+    /// Builds only the detached floating drag ghost for the active pointer drag, if any.
+    ///
+    /// Works standalone (with items/groups and `.drag_presentation(...)` configured) or paired
+    /// with an earlier `.inline_ghost(false).build(...)` on the same list key.
+    pub fn build_ghost(self, k: &Kit) -> Option<El> {
+        build_detached_ghost(
+            &self.key,
+            self.presentation,
+            self.ghost_lock_x,
+            self.ghost_clamp_to_viewport,
+            self.content,
+            &self.snapshot,
+            k,
+        )
+    }
+
+    fn build_inner(mut self, k: &Kit, inline_ghost: bool, cache_detached: bool) -> (El, Option<El>) {
         let is_virtual = matches!(self.content, ListContent::Virtual(_));
         let effective_scroll = self.resolve_scroll(is_virtual);
         let measure = for_list(&self.key);
         let list_spring = self.motion.unwrap_or(k.motion.control);
         let active_scroll_key =
             effective_scroll.map(|_| scroll_viewport_key(&self.key)).or_else(|| self.external_scroll_key.clone());
-        measure.set_host_is_scrolled(effective_scroll.is_none() && self.external_scroll_key.is_some());
+        measure.configure_host_mode(inline_ghost, effective_scroll.is_some(), self.external_scroll_key.is_some());
+        measure.set_ghost_options(GhostOptions {
+            lock_x: self.ghost_lock_x.unwrap_or(false),
+            clamp_to_viewport: self.ghost_clamp_to_viewport.unwrap_or(false),
+        });
 
         let scroll_opts = ScrollWrapOptions {
+            inline_ghost,
             no_scroll_anchor: self.no_scroll_anchor,
             on_viewport_layout: self.on_viewport_layout.take(),
             decorate_viewport: self.decorate_viewport.take(),
@@ -362,13 +427,16 @@ impl<S: 'static> SortableList<S> {
                     labels: self.labels,
                     measure: measure.clone(),
                     active_scroll_key,
+                    cache_detached,
                     spec,
                     opts: self.virtual_opts,
                 },
                 k,
             );
+            measure.set_detached_ghost(built.pending_ghost);
+            let (inline_el, detached_el) = if inline_ghost { (built.ghost, None) } else { (None, built.ghost) };
             let list = (built.wire_container)(list_base.child(built.body));
-            return wrap_with_scroll(&self.key, list, built.ghost, effective_scroll, scroll_opts, &measure);
+            return (wrap_with_scroll(&self.key, list, inline_el, effective_scroll, scroll_opts, &measure), detached_el);
         }
 
         let (group_cap, static_layout, selected_ids) = match &content {
@@ -390,13 +458,13 @@ impl<S: 'static> SortableList<S> {
         };
         let mut measured_groups = Vec::with_capacity(group_cap);
         let mut body_children = Vec::with_capacity(group_cap);
-        let mut ghost_content: Option<El> = None;
+        let mut ghost_payload: Option<GhostPayload> = None;
 
         match content {
             ListContent::Flat(items) => {
                 let body_rect = Live::new([0.0; 4]);
                 let (group_el, measured_items) =
-                    self.build_items_column(None, items, &body_rect, &ctx, &mut ghost_content);
+                    self.build_items_column(None, items, &body_rect, &ctx, &mut ghost_payload);
                 measured_groups.push(MeasuredGroup {
                     id: None,
                     label: String::new(),
@@ -409,7 +477,7 @@ impl<S: 'static> SortableList<S> {
             }
             ListContent::Grouped(groups) => {
                 for group in groups {
-                    let (group_el, mg) = self.build_group(group, &ctx, &mut ghost_content);
+                    let (group_el, mg) = self.build_group(group, &ctx, &mut ghost_payload);
                     measured_groups.push(mg);
                     body_children.push(group_el);
                 }
@@ -418,14 +486,16 @@ impl<S: 'static> SortableList<S> {
         }
 
         measure.sync_groups(measured_groups);
-
-        let ghost_el = match (self.presentation, ghost_content) {
-            (SortableDragPresentation::Ghost { opacity, .. }, Some(content)) => {
-                measure.update_ghost_offset(self.snapshot.ghost_position());
-                Some(build_ghost_el(&self.key, content, opacity, &self.snapshot, &measure, k))
-            }
-            _ => None,
-        };
+        let (ghost_el, pending_ghost) = finalize_eager_ghost(
+            &self.key,
+            self.presentation,
+            ghost_payload,
+            &self.snapshot,
+            &measure,
+            cache_detached,
+            k,
+        );
+        measure.set_detached_ghost(pending_ghost);
 
         let mut list = self.build_list_container(list_spring).children(body_children);
         if let Some(on_layout) = self.on_layout.take() {
@@ -456,35 +526,23 @@ impl<S: 'static> SortableList<S> {
             measure.reset_scroll_resync();
         }
 
-        wrap_with_scroll(&self.key, list, ghost_el, effective_scroll, scroll_opts, &measure)
+        let (inline_el, detached_el) = if inline_ghost { (ghost_el, None) } else { (None, ghost_el) };
+        (wrap_with_scroll(&self.key, list, inline_el, effective_scroll, scroll_opts, &measure), detached_el)
     }
 
     fn build_group(
         &self,
         group: SortableGroup,
         ctx: &BuildCtx<'_>,
-        ghost_content: &mut Option<El>,
+        ghost_payload: &mut Option<GhostPayload>,
     ) -> (El, MeasuredGroup) {
         let (k, gid, glabel, collapsed) = (ctx.k, group.id, group.label, group.collapsed);
         let (header_rect, body_rect) = (Live::new([0.0; 4]), Live::new([0.0; 4]));
 
         let target_on_header = !self.snapshot.is_target_noop()
             && self.snapshot.target().is_some_and(|t| t.on_header && t.group.as_deref() == Some(gid.as_str()));
-
-        let header_content = group.header.unwrap_or_else(|| {
-            el().w_full().px(8.0).py(4.0).child(text(&glabel).font(k.ty.small_medium).color(k.c.text_muted))
-        });
-        let mut header_el = el()
-            .key(group_header_key(&self.key, &gid))
-            .w_full()
-            .radius(k.radius.sm)
-            .drawn_rect_into(&header_rect)
-            .child(header_content);
-        if target_on_header {
-            header_el = header_el
-                .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
-                .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
-        }
+        let header_el =
+            build_group_header_el(&self.key, &gid, &glabel, group.header, &header_rect, target_on_header, k);
 
         let (items_el, measured_items) = if collapsed {
             let m_items = group
@@ -501,32 +559,19 @@ impl<S: 'static> SortableList<S> {
         } else if group.items.is_empty() {
             let targeted =
                 self.snapshot.target().is_some_and(|t| !t.on_header && t.group.as_deref() == Some(gid.as_str()));
-            let placeholder = group.empty_placeholder.unwrap_or_else(|| {
-                el().w_full()
-                    .min_h(k.text_size(36.0))
-                    .px(10.0)
-                    .py(8.0)
-                    .radius(k.radius.sm)
-                    .border(1.0, k.c.border_muted)
-                    .child(
-                        text(resolve_label(self.labels.as_ref(), SortableLabel::DropItemsHere))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    )
-            });
-            let mut empty_wrap = el()
-                .key(format!("{}-empty-{gid}", self.key))
-                .w_full()
-                .radius(k.radius.sm)
-                .drawn_rect_into(&body_rect)
-                .child(placeholder);
-            if targeted {
-                empty_wrap = empty_wrap.fill(k.c.bg_accent.alpha(0.12)).border(1.5, k.c.border_focus);
-            }
+            let empty_wrap = build_empty_group_el(
+                &self.key,
+                &gid,
+                group.empty_placeholder,
+                self.labels.as_ref(),
+                &body_rect,
+                targeted,
+                k,
+            );
             (Some(empty_wrap), Vec::new())
         } else {
             let (items_col, m_items) =
-                self.build_items_column(Some(gid.as_str()), group.items, &body_rect, ctx, ghost_content);
+                self.build_items_column(Some(gid.as_str()), group.items, &body_rect, ctx, ghost_payload);
             (Some(items_col), m_items)
         };
 
@@ -556,7 +601,7 @@ impl<S: 'static> SortableList<S> {
         items: Vec<SortableItem>,
         body_rect: &Live<[f32; 4]>,
         ctx: &BuildCtx<'_>,
-        ghost_content: &mut Option<El>,
+        ghost_payload: &mut Option<GhostPayload>,
     ) -> (El, Vec<MeasuredItem>) {
         let BuildCtx { measure, scroll_key, static_layout, selected_ids, list_spring, k } = *ctx;
         let count = items.len();
@@ -637,7 +682,10 @@ impl<S: 'static> SortableList<S> {
             let content = item.content.into_el(handle);
 
             if is_pointer_dragged && matches!(self.presentation, SortableDragPresentation::Ghost { .. }) {
-                *ghost_content = Some(content.clone());
+                *ghost_payload = Some(match item.ghost {
+                    Some(custom) => GhostPayload { content: custom.into_el(), is_custom: true },
+                    None => GhostPayload { content: content.clone(), is_custom: false },
+                });
             }
 
             let inner = style_item_inner(

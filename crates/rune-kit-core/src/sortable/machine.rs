@@ -12,8 +12,8 @@ use super::layout::{SortableLayout, find_item_rect};
 pub(crate) use super::types::PointerCommit;
 use super::types::{DropOntoTarget, ReleaseGuard};
 pub use super::types::{
-    SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove, SortableMultiMove,
-    SortablePhase, SortableReveal, SortableTarget,
+    SortableCancelXPolicy, SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove,
+    SortableMultiMove, SortablePhase, SortableReveal, SortableTarget,
 };
 
 mod drag_source;
@@ -25,13 +25,18 @@ pub(crate) use drag_source::{DragSource, LayoutDragSource};
 /// Points the pointer travels before a press on a sortable item becomes a drag.
 pub(super) const SLOP: f32 = 4.0;
 
+#[inline]
+fn sanitize_non_neg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 /// App-owned sortable list state (`SortableState::new()`), driven by an explicit state machine.
 #[derive(Debug, PartialEq)]
 pub struct SortableState {
     pub(super) phase: SortablePhase,
     pub(super) guard: ReleaseGuard,
     pub(super) auto_scroll: AutoScrollConfig,
-    pub(super) cancel_x: Option<f32>,
+    pub(super) cancel_x: Option<SortableCancelXPolicy>,
     pub(super) last_announcement: Option<String>,
     pub(super) start_scroll_offset: f32,
     pub(super) current_scroll_offset: f32,
@@ -124,9 +129,31 @@ impl SortableState {
     }
 
     /// Cancels a pointer drop while the pointer is farther than `max_dx` points horizontally from
-    /// where the press began. Negative values clamp to `0.0`.
+    /// where the press began. Negative or non-finite values clamp to `0.0`.
     pub fn cancel_outside_x(mut self, max_dx: f32) -> Self {
-        self.cancel_x = Some(if max_dx.is_finite() { max_dx.max(0.0) } else { 0.0 });
+        self.cancel_x = Some(SortableCancelXPolicy::StartDelta(sanitize_non_neg(max_dx)));
+        self
+    }
+
+    /// Cancels a pointer drop while the pointer's `x` coordinate lies outside
+    /// `[left - margin, right + margin]` of the list or scroll viewport's visible horizontal
+    /// bounds. Negative or non-finite values clamp to `0.0`.
+    ///
+    /// Prefer this over [`Self::cancel_outside_x`] for lists with edge-aligned drag handles
+    /// ([`SortableItem::with_handle`](super::SortableItem::with_handle)) so dragging across the
+    /// list never cancels prematurely while leaving either edge cancels symmetrically.
+    pub fn cancel_outside_bounds_x(mut self, margin: f32) -> Self {
+        self.cancel_x = Some(SortableCancelXPolicy::ContainerBounds(sanitize_non_neg(margin)));
+        self
+    }
+
+    /// Sets (or clears with `None`) the horizontal pointer-drag cancel policy.
+    /// Negative or non-finite distances clamp to `0.0`.
+    pub fn cancel_outside_x_policy(mut self, policy: Option<SortableCancelXPolicy>) -> Self {
+        self.cancel_x = policy.map(|p| match p {
+            SortableCancelXPolicy::StartDelta(v) => SortableCancelXPolicy::StartDelta(sanitize_non_neg(v)),
+            SortableCancelXPolicy::ContainerBounds(v) => SortableCancelXPolicy::ContainerBounds(sanitize_non_neg(v)),
+        });
         self
     }
 
@@ -149,18 +176,36 @@ impl SortableState {
         self.step(SortableEvent::Cancel, &SortableLayout::default())
     }
 
-    /// Returns whether `pointer_x` is outside [`Self::cancel_outside_x`] for the active drag.
-    pub(crate) fn is_outside_cancel_x(&self, pointer_x: f32) -> bool {
-        let Some(max) = self.cancel_x else {
+    /// Returns whether `pointer_x` is outside the configured horizontal cancel policy for the
+    /// active drag.
+    pub(crate) fn is_outside_cancel_x(&self, pointer_x: f32, bounds_x: Option<[f32; 2]>) -> bool {
+        let Some(policy) = self.cancel_x else {
             return false;
         };
-        let start_x = match &self.phase {
-            SortablePhase::Pressed { start_point, .. } | SortablePhase::PointerDragging { start_point, .. } => {
-                start_point[0]
+        match policy {
+            SortableCancelXPolicy::StartDelta(max) => {
+                let start_x = match &self.phase {
+                    SortablePhase::Pressed { start_point, .. }
+                    | SortablePhase::PointerDragging { start_point, .. } => start_point[0],
+                    _ => return false,
+                };
+                (pointer_x - start_x).abs() > max
             }
-            _ => return false,
-        };
-        (pointer_x - start_x).abs() > max
+            SortableCancelXPolicy::ContainerBounds(margin) => {
+                if !matches!(self.phase, SortablePhase::Pressed { .. } | SortablePhase::PointerDragging { .. }) {
+                    return false;
+                }
+                let bounds = bounds_x.or_else(|| {
+                    self.dragged_rect
+                        .filter(|r| r[0].is_finite() && r[2].is_finite() && r[2] > 0.0)
+                        .map(|r| [r[0], r[0] + r[2]])
+                });
+                let Some([left, right]) = bounds else {
+                    return false;
+                };
+                pointer_x < left - margin || pointer_x > right + margin
+            }
+        }
     }
 
     /// Computes elapsed seconds since the previous auto-scroll frame sample on `clock_secs`.

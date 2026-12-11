@@ -68,6 +68,55 @@ impl SortableLayout {
         }
         None
     }
+
+    /// Effective visible horizontal `[left, right]` span of the list container in window points.
+    ///
+    /// Combines measured group/item horizontal bounds with [`Self::viewport_rect`] (intersecting
+    /// them when both are present) so container-bounds horizontal cancel checks work accurately
+    /// for standalone lists, narrow lists inside wider viewports, and horizontally scrolled lists.
+    pub fn horizontal_bounds(&self) -> Option<[f32; 2]> {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut include = |r: [f32; 4]| {
+            if let Some([l, r_edge]) = rect_x_bounds(r) {
+                min_x = min_x.min(l);
+                max_x = max_x.max(r_edge);
+            }
+        };
+        for g in &self.groups {
+            if let Some(hr) = g.header_rect {
+                include(hr);
+            }
+            if let Some(br) = g.body_rect {
+                include(br);
+            }
+            if !g.collapsed {
+                for it in &g.items {
+                    include(it.rect);
+                }
+            }
+        }
+        let list_x = (min_x.is_finite() && max_x.is_finite() && max_x > min_x).then_some([min_x, max_x]);
+        let vp_x = self.viewport_rect.and_then(rect_x_bounds);
+        intersect_x_bounds(list_x, vp_x)
+    }
+}
+
+pub(crate) fn rect_x_bounds(r: [f32; 4]) -> Option<[f32; 2]> {
+    (r[0].is_finite() && r[2].is_finite() && r[2] > 0.0).then_some([r[0], r[0] + r[2]])
+}
+
+pub(crate) fn intersect_x_bounds(list_x: Option<[f32; 2]>, viewport_x: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    match (list_x, viewport_x) {
+        (Some([l0, l1]), Some([v0, v1])) => {
+            let left = l0.max(v0);
+            let right = l1.min(v1);
+            if left < right { Some([left, right]) } else { Some([v0, v1]) }
+        }
+        (Some(l), None) => Some(l),
+        (None, Some(v)) => Some(v),
+        (None, None) => None,
+    }
 }
 
 /// Converts a pre-removal visual insertion `gap` (`0..=group_len`) into the post-removal
