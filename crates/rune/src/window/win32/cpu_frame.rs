@@ -56,41 +56,84 @@ pub(super) enum Shown {
     Copied((u32, u32)),
 }
 
+/// Outcome of attempting to copy the first painted CPU frame into a visible window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstCopy {
+    /// `cpu.shown` was not [`Shown::Waiting`] (already copied, or `render` just failed).
+    Skipped,
+    /// Full-window first copy succeeded and advanced to [`Shown::Copied`].
+    Copied,
+    /// `cpu.shown` was [`Shown::Waiting`] and presenting the first frame failed.
+    Failed,
+}
+
 impl Shown {
     /// Advances `self` after `render` attempts to present a painted frame of `size`.
     ///
-    /// When `self` is [`Shown::Copied`], calls `present` with `Blit::Rects` (or `Blit::All` on size
-    /// change or an OS-owed repaint) and transitions to [`Shown::Copied`] only when `present`
-    /// returns `true`. A failed present drops back to [`Shown::Nothing`] (uncopied) rather than
-    /// [`Shown::Waiting`] so `copy_first` does not issue a second `BitBlt` in the same frame; the
-    /// next frame then promotes `Nothing -> Waiting` and retries a full `Blit::All` copy.
+    /// Returns `(next, present_failed)`. When `self` is [`Shown::Copied`], calls `present` with
+    /// `Blit::Rects` (or `Blit::All` on size change or an OS-owed repaint) and transitions to
+    /// [`Shown::Copied`] only when `present` returns `true`. A failed present drops back to
+    /// [`Shown::Nothing`] (uncopied) with `present_failed = true` rather than [`Shown::Waiting`]
+    /// so `copy_first` does not issue a second `BitBlt` in the same frame; the retry redraw then
+    /// promotes `Nothing -> Waiting` and retries a full `Blit::All` copy.
     fn advance_render<'a>(
         self,
         size: (u32, u32),
         owed: bool,
         rects: &'a [[u32; 4]],
         present: impl FnOnce(Blit<'a>) -> bool,
-    ) -> Self {
+    ) -> (Self, bool) {
         match self {
             Self::Copied(prev) => {
                 let blit = if prev == size && !owed { Blit::Rects(rects) } else { Blit::All };
-                if present(blit) { Self::Copied(size) } else { Self::Nothing }
+                if present(blit) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
             }
-            Self::Waiting | Self::Nothing => Self::Waiting,
+            Self::Waiting | Self::Nothing => (Self::Waiting, false),
         }
     }
 
     /// Advances `self` after `copy_first` attempts a full-window present of `size`.
     ///
-    /// Transitions `Waiting -> Copied(size)` only when `present` returns `true`; a failed present
-    /// keeps [`Shown::Waiting`] (uncopied) so the next frame retries `Blit::All`.
-    fn advance_first(self, size: (u32, u32), present: impl FnOnce() -> bool) -> (Self, bool) {
-        if matches!(self, Self::Waiting) && present() {
-            (Self::Copied(size), true)
-        } else {
-            (self, false)
+    /// Transitions `Waiting -> Copied(size)` with [`FirstCopy::Copied`] only when `present`
+    /// returns `true`; a failed present keeps [`Shown::Waiting`] (uncopied) and returns
+    /// [`FirstCopy::Failed`] so the caller holds any reveal cloak and schedules a retry redraw.
+    /// Non-waiting states return [`FirstCopy::Skipped`] without calling `present`.
+    fn advance_first(self, size: (u32, u32), present: impl FnOnce() -> bool) -> (Self, FirstCopy) {
+        if !matches!(self, Self::Waiting) {
+            return (self, FirstCopy::Skipped);
+        }
+        if present() { (Self::Copied(size), FirstCopy::Copied) } else { (self, FirstCopy::Failed) }
+    }
+
+    /// Advances `self` after `copy_last` attempts an OS-owed full-window present while handing
+    /// over. Returns `(next, present_failed)`; non-copied states skip without calling `present`.
+    fn advance_last(self, present: impl FnOnce((u32, u32)) -> bool) -> (Self, bool) {
+        match self {
+            Self::Copied(size) => {
+                if present(size) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
+            }
+            Self::Waiting | Self::Nothing => (self, false),
         }
     }
+}
+
+/// Whether the initial show path may lift the reveal cloak (`copy_first` must have succeeded).
+const fn should_lift_show_cloak(first: FirstCopy) -> bool {
+    matches!(first, FirstCopy::Copied)
+}
+
+/// Whether a visible window with a held cloak may lift it (the current frame must be copied).
+const fn should_lift_held_cloak(shown: Shown) -> bool {
+    matches!(shown, Shown::Copied(_))
+}
+
+/// Computes `(animating, rests)` for [`CpuFrameBackend::settle_flags`].
+///
+/// A failed present forces `animating = true` and `rests = false` so `Presented::settle_core`
+/// leaves the window non-idle and invalidates `Presented`, letting `after_settle` arm a
+/// next-vblank retry redraw instead of resting with stale pixels.
+const fn settle_flags_for(moving: bool, rests: bool, present_failed: bool) -> (bool, bool) {
+    (moving || present_failed, rests && !present_failed)
 }
 
 /// A window's frame buffer, as big as the window's display (or the window, if larger): a new one
@@ -138,21 +181,37 @@ impl Cpu {
     }
 }
 
-/// The last frame copied to the window, whole, again (`draw_cpu`).
-fn copy_last(cpu: &mut Cpu, window: &Window) {
-    let (Shown::Copied(size), Buffer::Ready(dib)) = (cpu.shown, &cpu.buffer) else { return };
-    let copied = crate::platform::win32::hwnd(window).is_some_and(|hwnd| dib.present(hwnd, size, Blit::All));
-    if !copied { cpu.shown = Shown::Nothing; }
+/// The last frame copied to the window, whole, again (`draw_cpu`). Returns `true` when
+/// `Dib::present` failed and the caller must schedule a retry redraw.
+fn copy_last(cpu: &mut Cpu, window: &Window) -> bool {
+    let Buffer::Ready(dib) = &cpu.buffer else { return false };
+    let (next, failed) = cpu.shown.advance_last(|size| {
+        crate::platform::win32::hwnd(window).is_some_and(|hwnd| dib.present(hwnd, size, Blit::All))
+    });
+    cpu.shown = next;
+    failed
 }
 
 /// The first frame, painted while the window was hidden, into the window that now shows, whole
 /// (nothing composes the window before its cloak lifts).
-fn copy_first(cpu: &mut Cpu, window: &Window, size: (u32, u32)) {
-    let (Shown::Waiting, Buffer::Ready(dib)) = (cpu.shown, &cpu.buffer) else { return };
-    let Some(hwnd) = crate::platform::win32::hwnd(window) else { return };
-    let (next, copied) = cpu.shown.advance_first(size, || dib.present(hwnd, size, Blit::All));
+fn copy_first(cpu: &mut Cpu, window: &Window, size: (u32, u32)) -> FirstCopy {
+    if !matches!(cpu.shown, Shown::Waiting) { return FirstCopy::Skipped; }
+    let Buffer::Ready(dib) = &cpu.buffer else { return FirstCopy::Failed };
+    let (next, outcome) = cpu.shown.advance_first(size, || {
+        crate::platform::win32::hwnd(window).is_some_and(|hwnd| dib.present(hwnd, size, Blit::All))
+    });
     cpu.shown = next;
-    if copied { crate::marks::mark("frame.first.copied"); }
+    if outcome == FirstCopy::Copied { crate::marks::mark("frame.first.copied"); }
+    outcome
+}
+
+/// Schedules a retry redraw after a `Dib::present` failure on an early-return path (`copy_last`).
+fn schedule_present_retry(host: &mut Host) {
+    host.idle = false;
+    if let Some(l) = host.win.as_mut() {
+        l.presented = None;
+        l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME));
+    }
 }
 
 fn unpause_handover(win: Option<&mut Win>) {
@@ -314,11 +373,14 @@ impl Host {
     /// changed, and only those rectangles go to the window. While handing over, the GPU draws the
     /// same instances too.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
-        run_cpu_frame(self, resizing, Win32CpuFrame);
+        run_cpu_frame(self, resizing, Win32CpuFrame::default());
     }
 }
 
-struct Win32CpuFrame;
+#[derive(Default)]
+struct Win32CpuFrame {
+    present_failed: bool,
+}
 
 impl CpuFrameBackend for Win32CpuFrame {
     fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate {
@@ -330,14 +392,19 @@ impl CpuFrameBackend for Win32CpuFrame {
         // Handing over: input that comes gives way to nothing. The CPU draws it now and the
         // hand-over waits for a frame at rest; otherwise, with the GPU's frame not finished yet,
         // nothing new until it is (a repaint the system asks for meanwhile gets the last frame).
+        let mut copy_last_failed = false;
         if let Some(w) = host.win.as_mut() && let SurfaceMode::HandingOver { cpu, done, paused, since, readback, .. } = &mut w.native.mode {
             if host.app.rt().has_pending_input() {
                 if !*paused { crate::marks::mark("gpu.window.paused"); }
                 (*done, *readback, *paused, *since) = (None, None, true, crate::time::now());
             } else if done.is_some() {
-                if owed { copy_last(cpu, &w.window); }
-                return Gate::Skip;
+                copy_last_failed = owed && copy_last(cpu, &w.window);
+                if !copy_last_failed { return Gate::Skip; }
             }
+        }
+        if copy_last_failed {
+            schedule_present_retry(host);
+            return Gate::Skip;
         }
         let launcher = host.launcher();
         let Some(l) = host.win.as_ref() else { return Gate::Skip };
@@ -467,10 +534,13 @@ impl CpuFrameBackend for Win32CpuFrame {
         let (width, height) = (l.config.width, l.config.height);
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return false };
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
+        let mut present_failed = false;
         if let Buffer::Ready(dib) = &cpu.buffer {
-            cpu.shown = cpu.shown.advance_render((width, height), state.owed, rects, |blit| {
+            let (next, failed) = cpu.shown.advance_render((width, height), state.owed, rects, |blit| {
                 crate::platform::win32::hwnd(&l.window).is_some_and(|hwnd| dib.present(hwnd, (width, height), blit))
             });
+            cpu.shown = next;
+            present_failed |= failed;
         }
         if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) {
             let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
@@ -489,19 +559,27 @@ impl CpuFrameBackend for Win32CpuFrame {
                 crate::platform::win32::apply_window_skip_taskbar(&l.window, &host.windows_window);
                 crate::marks::mark("window.visible");
             }
-            copy_first(cpu, &l.window, (width, height));
-            l.native.cloak.lift(&l.window, host.native_handle.is_concealed());
-            crate::marks::mark("window.shown");
+            if should_lift_show_cloak(copy_first(cpu, &l.window, (width, height))) {
+                l.native.cloak.lift(&l.window, host.native_handle.is_concealed());
+                crate::marks::mark("window.shown");
+            } else {
+                present_failed = true;
+            }
         } else if l.window.is_visible() == Some(true) {
             // A frame after the show that came before the first copy.
-            copy_first(cpu, &l.window, (width, height));
-            if l.native.cloak.held() {
+            let first = copy_first(cpu, &l.window, (width, height));
+            present_failed |= first == FirstCopy::Failed;
+            if l.native.cloak.held() && should_lift_held_cloak(cpu.shown) {
                 let inner = l.window.inner_size();
                 if crate::platform::win32::Cloak::size_matches((width, height), (inner.width, inner.height), max_surface_dim(None)) {
                     l.native.cloak.lift(&l.window, host.native_handle.is_concealed());
+                    if first == FirstCopy::Copied {
+                        crate::marks::mark("window.shown");
+                    }
                 }
             }
         }
+        self.present_failed = present_failed;
         false
     }
 
@@ -527,7 +605,11 @@ impl CpuFrameBackend for Win32CpuFrame {
 
     fn settle_flags(&self, host: &Host, state: &CpuFrameState, info: &StepInfo) -> (bool, bool) {
         let async_pending = host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
-        (info.animating || host.window_motion_moving(), !state.hidden && !async_pending)
+        settle_flags_for(
+            info.animating || host.window_motion_moving(),
+            !state.hidden && !async_pending,
+            self.present_failed,
+        )
     }
 
     fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, _now: Instant) {
@@ -546,62 +628,128 @@ impl CpuFrameBackend for Win32CpuFrame {
 
 #[cfg(test)]
 mod tests {
-    use super::{Blit, Shown};
+    use super::{
+        BackoffEvent, Blit, FirstCopy, Shown, TIMER_FRAME, settle_flags_for,
+        should_lift_held_cloak, should_lift_show_cloak,
+    };
+    use crate::window::surface::Backoff;
 
     #[test]
     fn failed_present_leaves_shown_uncopied_and_retries_full_copy_next_frame() {
         let rects = [[0, 0, 16, 16]];
 
-        // Successful steady-state present advances to Copied using Blit::Rects.
+        // Successful steady-state present advances to Copied using Blit::Rects with no retry.
         let mut saw_rects = false;
-        let shown = Shown::Copied((64, 48)).advance_render((64, 48), false, &rects, |blit| {
+        let (shown, failed) = Shown::Copied((64, 48)).advance_render((64, 48), false, &rects, |blit| {
             saw_rects = matches!(blit, Blit::Rects(r) if r == rects.as_slice());
             true
         });
         assert!(saw_rects);
+        assert!(!failed);
         assert_eq!(shown, Shown::Copied((64, 48)));
 
-        // Failed present must not transition to Copied; it drops to Nothing (uncopied) so
-        // copy_first does not issue a second BitBlt in the same frame.
-        let failed = Shown::Copied((64, 48)).advance_render((64, 48), false, &rects, |_| false);
-        assert_eq!(failed, Shown::Nothing);
+        // Failed present must not transition to Copied; it drops to Nothing (uncopied) and flags
+        // retry so copy_first does not issue a second BitBlt in the same frame.
+        let (failed_shown, present_failed) =
+            Shown::Copied((64, 48)).advance_render((64, 48), false, &rects, |_| false);
+        assert!(present_failed);
+        assert_eq!(failed_shown, Shown::Nothing);
 
         // copy_first in the same frame is a no-op on Shown::Nothing (single-BitBlt invariant).
         let mut same_frame_called = false;
-        let (after_same_frame, copied) = failed.advance_first((64, 48), || {
+        let (after_same_frame, outcome) = failed_shown.advance_first((64, 48), || {
             same_frame_called = true;
             true
         });
         assert!(!same_frame_called);
-        assert!(!copied);
+        assert_eq!(outcome, FirstCopy::Skipped);
         assert_eq!(after_same_frame, Shown::Nothing);
 
         // Next frame promotes Nothing -> Waiting without blitting in advance_render, then
-        // copy_first retries Blit::All; if that fails it stays Waiting, and once it succeeds it
-        // transitions to Copied.
+        // copy_first retries Blit::All; if that fails it stays Waiting and flags retry, and once
+        // it succeeds it transitions to Copied.
         let mut next_render_called = false;
-        let waiting = after_same_frame.advance_render((64, 48), false, &rects, |_| {
+        let (waiting, waiting_failed) = after_same_frame.advance_render((64, 48), false, &rects, |_| {
             next_render_called = true;
             true
         });
         assert!(!next_render_called);
+        assert!(!waiting_failed);
         assert_eq!(waiting, Shown::Waiting);
 
-        let (still_waiting, copied) = waiting.advance_first((64, 48), || false);
-        assert!(!copied);
+        let (still_waiting, first_fail) = waiting.advance_first((64, 48), || false);
+        assert_eq!(first_fail, FirstCopy::Failed);
         assert_eq!(still_waiting, Shown::Waiting);
 
-        let (recovered, copied) = still_waiting.advance_first((64, 48), || true);
-        assert!(copied);
+        let (recovered, first_ok) = still_waiting.advance_first((64, 48), || true);
+        assert_eq!(first_ok, FirstCopy::Copied);
         assert_eq!(recovered, Shown::Copied((64, 48)));
 
-        // Size change or OS-owed repaint uses Blit::All and also stays uncopied on failure.
+        // Size change or OS-owed repaint uses Blit::All and also flags retry on failure.
         let mut saw_all = false;
-        let resized_fail = Shown::Copied((64, 48)).advance_render((80, 48), false, &rects, |blit| {
-            saw_all = matches!(blit, Blit::All);
+        let (resized_fail, resized_present_failed) =
+            Shown::Copied((64, 48)).advance_render((80, 48), false, &rects, |blit| {
+                saw_all = matches!(blit, Blit::All);
+                false
+            });
+        assert!(saw_all);
+        assert!(resized_present_failed);
+        assert_eq!(resized_fail, Shown::Nothing);
+
+        // copy_last drops Copied -> Nothing and flags retry on failure; non-copied states skip.
+        let (last_ok, last_ok_failed) = Shown::Copied((64, 48)).advance_last(|size| {
+            assert_eq!(size, (64, 48));
+            true
+        });
+        assert!(!last_ok_failed);
+        assert_eq!(last_ok, Shown::Copied((64, 48)));
+
+        let (last_fail, last_failed) = Shown::Copied((64, 48)).advance_last(|_| false);
+        assert!(last_failed);
+        assert_eq!(last_fail, Shown::Nothing);
+
+        let mut skip_called = false;
+        let (last_skip, skip_failed) = Shown::Nothing.advance_last(|_| {
+            skip_called = true;
             false
         });
-        assert!(saw_all);
-        assert_eq!(resized_fail, Shown::Nothing);
+        assert!(!skip_called);
+        assert!(!skip_failed);
+        assert_eq!(last_skip, Shown::Nothing);
+    }
+
+    #[test]
+    fn failed_present_schedules_retry_and_holds_reveal_cloak() {
+        // An idle visible window settles idle when present succeeds, but a failed present forces
+        // moving=true and rests=false so settle invalidates Presented and after_settle arms a
+        // retry redraw deadline instead of leaving stale pixels on an idle window.
+        assert_eq!(settle_flags_for(false, true, false), (false, true));
+        assert_eq!(settle_flags_for(false, true, true), (true, false));
+
+        // Arming the retry backoff deadline wakes the loop to request a redraw.
+        let now = crate::time::now();
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.deadline(), None);
+        drop(backoff.step(BackoffEvent::At(now + TIMER_FRAME)));
+        assert_eq!(backoff.deadline(), Some(now + TIMER_FRAME));
+
+        // Failed initial copy_first must keep the reveal cloak held until a retry copy succeeds.
+        let (still_waiting, failed_first) = Shown::Waiting.advance_first((64, 48), || false);
+        assert_eq!(failed_first, FirstCopy::Failed);
+        assert!(!should_lift_show_cloak(failed_first));
+        assert!(!should_lift_held_cloak(still_waiting));
+        assert_eq!(settle_flags_for(false, true, failed_first == FirstCopy::Failed), (true, false));
+
+        // A skipped first copy (e.g. after advance_render failed on the same frame) must also keep
+        // any held cloak in place until a subsequent copy succeeds.
+        assert!(!should_lift_show_cloak(FirstCopy::Skipped));
+        assert!(!should_lift_held_cloak(Shown::Nothing));
+
+        // Once the retry copy_first succeeds, the reveal cloak may lift and the idle window rests.
+        let (copied, ok_first) = still_waiting.advance_first((64, 48), || true);
+        assert_eq!(ok_first, FirstCopy::Copied);
+        assert!(should_lift_show_cloak(ok_first));
+        assert!(should_lift_held_cloak(copied));
+        assert_eq!(settle_flags_for(false, true, ok_first == FirstCopy::Failed), (false, true));
     }
 }
