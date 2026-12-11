@@ -269,6 +269,16 @@ impl PaintKeep {
         self.scan_flags.get(i).is_some_and(|&f| f & bit != 0)
     }
 
+    /// Returns `true` when `node_idx`'s subtree is not recorded as shift-safe (`SHIFT_VIS` cleared
+    /// or `PaintKeep` recording inactive), so retained fallback must fail closed instead of
+    /// translating previously emitted instances.
+    #[inline]
+    pub(in crate::runtime::paint) fn subtree_shift_vis_cleared(&self, node_idx: usize) -> bool {
+        !self.recording
+            || self.in_lifted
+            || self.shift.get(node_idx).is_none_or(|sr| (sr.flags & shift::SHIFT_VIS) == 0)
+    }
+
 
     #[inline(always)]
     pub(in crate::runtime::paint) fn prev_inh_clips_of(&self, h: &Inh) -> ([f32; 4], [f32; 4]) {

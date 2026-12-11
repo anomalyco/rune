@@ -1,10 +1,12 @@
 use std::hash::Hasher;
 
 use super::*;
+use crate::present::{RetainedLayerId, RetainedLayerSpec};
+use crate::render::KIND_RECT;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::{
     Color, Cx, El, Env, LineCap, LineJoin, Runtime, ScrollSpec, Shadow, Shape, ShapeGradient,
-    StrokeStyle, canvas, col, el,
+    StrokeStyle, WheelCurve, WheelEvent, canvas, col, el,
 };
 
 fn assert_instances_byte_identical<S: 'static>(copied: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
@@ -392,5 +394,237 @@ fn styled_square_dashed_view_box_and_gradient_shapes_match_fresh_across_scrolls(
                 "{label}: CPU raster diverged",
             );
         }
+    }
+}
+
+#[test]
+fn retained_fallback_expanded_stroke_integer_shift_matches_fresh_bit_exact() {
+    struct State {
+        y: f32,
+        ty: f32,
+        use_retained: bool,
+        late_fallback: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        // 2.000012-px square-cap stroke at local y=4 expands via `push_expanded_stroke` to
+        // local bottom y = 4.0 + 1.000006 = 5.0000057. At origin y=144 (`[128, 256)` binade),
+        // `144.0_f32 + 5.0000057_f32 = 149.0_f32`; translating by `-32.0` yields `117.0_f32`,
+        // whereas fresh placement at y=112 (`[64, 128)` binade) yields `117.00000763_f32`.
+        let stroke = Shape::new().line(
+            [4.0, 4.0],
+            [60.0, 4.0],
+            2.000012,
+            LineCap::Square,
+            Color { r: 0.95, g: 0.55, b: 0.25, a: 0.6 },
+        );
+        let mut card = el()
+            .key("card")
+            .absolute(20.0, s.y)
+            .size(120.0, 40.0)
+            .child(canvas(stroke).key("stroke").size(120.0, 40.0));
+        if s.late_fallback {
+            card = card.on_drop_text(|_: &mut State, _, _| {});
+        } else {
+            card = card.clip_rounded(4.0);
+        }
+        if s.use_retained {
+            card = card.retained_layer(
+                RetainedLayerSpec::new(RetainedLayerId(1))
+                    .with_translation(rune_motion::Vec2::new(0.0, s.ty)),
+            );
+        }
+        el().size(200.0, 220.0)
+            .clip_soft(0.0)
+            .fill(Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 })
+            .child(card)
+    }
+
+    let vp = (200.0, 220.0);
+    let expected_y = 112.0_f32 + (4.0_f32 + 2.000012_f32 * 0.5_f32);
+    let wrong_shifted_y = (144.0_f32 + (4.0_f32 + 2.000012_f32 * 0.5_f32)) - 32.0_f32;
+    assert_ne!(
+        expected_y.to_bits(),
+        wrong_shifted_y.to_bits(),
+        "test precondition: 144 -> 112 f32 shift must differ by 1 ULP from fresh placement",
+    );
+
+    for late_fallback in [true, false] {
+        let label = if late_fallback {
+            "retained late fallback 144 -> 112"
+        } else {
+            "retained early fallback 144 -> 112"
+        };
+        let mut retained = Runtime::new(
+            State { y: 144.0, ty: 0.0, use_retained: true, late_fallback },
+            view,
+            vp,
+            Env::new(true, 1.0),
+        );
+        retained.paint.keep.force_copy = true;
+        retained.frame(0.0);
+        assert!(
+            retained.present_layer_content(RetainedLayerId(1)).is_none(),
+            "{label}: frame 0 must take retained fallback",
+        );
+
+        // Apply integer shift -32 px (144 -> 112): fallback must fail closed and paint fresh.
+        retained.state.ty = -32.0;
+        retained.invalidate();
+        retained.frame(1.0 / 60.0);
+        assert!(
+            retained.present_layer_content(RetainedLayerId(1)).is_none(),
+            "{label}: shifted frame must remain on retained fallback",
+        );
+
+        let mut fresh = Runtime::new(
+            State { y: 112.0, ty: 0.0, use_retained: false, late_fallback },
+            view,
+            vp,
+            Env::new(true, 1.0),
+        );
+        fresh.paint.keep.off_once = true;
+        fresh.frame(0.0);
+
+        let tris: Vec<&Instance> = retained
+            .instances
+            .iter()
+            .filter(|q| q.params[1] == KIND_TRIANGLE)
+            .collect();
+        assert!(tris.len() >= 2, "{label}: expected expanded stroke KIND_TRIANGLE instances");
+        assert_eq!(
+            retained.instances.iter().filter(|q| q.params[1] == KIND_SEGMENT).count(),
+            0,
+            "{label}: square-cap stroke must expand to KIND_TRIANGLE",
+        );
+        assert!(
+            tris.iter()
+                .flat_map(|q| [q.radii[1], q.radii[3], q.uv[1]])
+                .any(|y| y.to_bits() == expected_y.to_bits()),
+            "{label}: expected fresh f32 vertex {expected_y} (0x{:08x}), not translated {wrong_shifted_y}",
+            expected_y.to_bits(),
+        );
+        assert_instances_byte_identical(&retained, &fresh, label);
+        assert_eq!(
+            cpu_render_frame(&retained, vp, 1.0),
+            cpu_render_frame(&fresh, vp, 1.0),
+            "{label}: CPU raster diverged from fresh paint",
+        );
+    }
+}
+
+#[test]
+fn expanded_stroke_fractional_device_pixel_glide_matches_fresh_instances_and_cpu_raster() {
+    let view = |_: &(), _: &mut Cx<()>| {
+        let thin = Shape::new().line(
+            [4.0, 4.0],
+            [60.0, 4.0],
+            2.000012,
+            LineCap::Square,
+            Color { r: 0.95, g: 0.55, b: 0.25, a: 0.6 },
+        );
+        let pts: Vec<[f32; 2]> = (0..=10)
+            .map(|i| {
+                let t = i as f32;
+                [10.0 + t * 18.0, 36.0 + (t * 0.73).sin() * 20.0]
+            })
+            .collect();
+        let style = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Miter);
+        let curved = Shape::new().stroke_styled(
+            pts,
+            false,
+            4.5,
+            style,
+            Color { r: 0.35, g: 0.85, b: 0.65, a: 0.5 },
+        );
+        col()
+            .key("scroll")
+            .size(320.0, 260.0)
+            .fill(Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 })
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                el().size(320.0, 1400.0)
+                    .child(canvas(thin).key("thin").size(80.0, 24.0).absolute(20.0, 144.0))
+                    .child(canvas(curved).key("curved").size(220.0, 72.0).absolute(20.0, 176.0))
+                    .child(
+                        el().key("marker")
+                            .size(96.0, 28.0)
+                            .absolute(180.0, 144.0)
+                            .fill(Color { r: 0.25, g: 0.55, b: 0.85, a: 0.85 }),
+                    ),
+            )
+    };
+
+    let marker_y = |rt: &Runtime<()>, scale: f32| -> f32 {
+        rt.instances
+            .iter()
+            .find(|q| {
+                q.params[1] == KIND_RECT
+                    && (q.fill[3] - 0.85).abs() < 0.02
+                    && (q.rect[2] - 96.0 * scale).abs() < 1.0
+                    && (q.rect[3] - 28.0 * scale).abs() < 1.0
+            })
+            .expect("marker KIND_RECT must remain visible")
+            .rect[1]
+    };
+
+    let vp = (320.0, 260.0);
+    for scale in [1.0f32, 1.25, 1.5] {
+        let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
+        for r in &mut rts {
+            r.set_system_reduced_motion(false);
+            r.set_wheel_glide(true);
+            r.set_wheel_curve(WheelCurve::FastStart);
+            r.frame(0.0);
+            r.pointer_move(100.0, 100.0);
+            r.frame(1.0 / 120.0);
+        }
+        let [mut strict, mut copy, mut fresh] = rts;
+        strict.set_paint_keep_strict(true);
+        copy.paint.keep.force_copy = true;
+
+        let mut prev_y = marker_y(&copy, scale);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 100.0).notch(true));
+        }
+
+        let mut frac_steps = 0usize;
+        for step in 1..=60 {
+            strict.frame(1.0 / 120.0);
+            let moving = copy.frame(1.0 / 120.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 120.0);
+
+            let y = marker_y(&copy, scale);
+            let dy = y - prev_y;
+            prev_y = y;
+            if dy.fract() != 0.0 {
+                frac_steps += 1;
+            }
+
+            let label = format!("fractional glide scale={scale} step={step} dy={dy}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
+            assert_eq!(
+                copy.instances.iter().filter(|q| q.params[1] == KIND_SEGMENT).count(),
+                0,
+                "{label}: expanded strokes must emit KIND_TRIANGLE, not KIND_SEGMENT",
+            );
+            assert!(
+                copy.instances.iter().filter(|q| q.params[1] == KIND_TRIANGLE).count() >= 6,
+                "{label}: expected expanded stroke KIND_TRIANGLE instances",
+            );
+            assert_instances_byte_identical(&copy, &fresh, &label);
+            assert_eq!(
+                cpu_render_frame(&copy, vp, scale),
+                cpu_render_frame(&fresh, vp, scale),
+                "{label}: CPU raster diverged from fresh paint",
+            );
+            if !moving {
+                break;
+            }
+        }
+        assert!(
+            frac_steps >= 3,
+            "scale={scale}: expected actual fractional device-pixel glide steps (dy.fract() != 0.0), got {frac_steps}",
+        );
     }
 }
