@@ -45,6 +45,7 @@ pub fn parse_android_manifest(xml: &str) -> Result<ParsedAndroidManifest, CliErr
         .ok_or_else(|| CliError::new("missing `package` attribute on `<manifest>`"))?
         .trim()
         .to_string();
+    validate_android_package_id(&package)?;
 
     let min_sdk = find_opening_tag(&clean, "uses-sdk")
         .and_then(|tag| extract_attr(tag, "android:minSdkVersion"))
@@ -138,6 +139,73 @@ pub fn resolve_activity_name(package: &str, raw_name: &str) -> String {
     } else {
         raw_name.to_string()
     }
+}
+
+/// Validates an Android application / package identifier (e.g. `dev.rune.hello`).
+///
+/// Requires at least two dot-separated ASCII identifier segments (`[A-Za-z][A-Za-z0-9_]*`)
+/// and rejects leading dashes, whitespace, and shell metacharacters.
+pub fn validate_android_package_id(app_id: &str) -> Result<(), CliError> {
+    if app_id.is_empty() || app_id.starts_with('-') {
+        return Err(error_fmt(format_args!(
+            "invalid Android package id '{app_id}': must be a dot-separated identifier (for example `dev.rune.app`)"
+        )));
+    }
+    let mut segments = 0usize;
+    for seg in app_id.split('.') {
+        let mut bytes = seg.bytes();
+        let Some(first) = bytes.next() else {
+            return Err(error_fmt(format_args!(
+                "invalid Android package id '{app_id}': empty segment"
+            )));
+        };
+        if !first.is_ascii_alphabetic()
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(error_fmt(format_args!(
+                "invalid Android package id '{app_id}': segment '{seg}' must match [A-Za-z][A-Za-z0-9_]*"
+            )));
+        }
+        segments += 1;
+    }
+    if segments < 2 {
+        return Err(error_fmt(format_args!(
+            "invalid Android package id '{app_id}': must contain at least one '.' separator"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates an Android activity class name (e.g. `dev.rune.RuneActivity`, `.MainActivity`, or
+/// `com.example.Outer$Inner`), rejecting empty names, leading dashes, and shell metacharacters.
+pub fn validate_android_activity_name(activity: &str) -> Result<(), CliError> {
+    if activity.is_empty() || activity.starts_with('-') {
+        return Err(error_fmt(format_args!(
+            "invalid Android activity name '{activity}': must be a valid Java/Kotlin class name"
+        )));
+    }
+    let body = activity.strip_prefix('.').unwrap_or(activity);
+    if body.is_empty() {
+        return Err(error_fmt(format_args!(
+            "invalid Android activity name '{activity}': missing class name"
+        )));
+    }
+    for seg in body.split('.') {
+        let mut bytes = seg.bytes();
+        let Some(first) = bytes.next() else {
+            return Err(error_fmt(format_args!(
+                "invalid Android activity name '{activity}': empty segment"
+            )));
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_')
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        {
+            return Err(error_fmt(format_args!(
+                "invalid Android activity name '{activity}': segment '{seg}' contains disallowed characters"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn find_tag_end(slice: &str) -> Option<usize> {

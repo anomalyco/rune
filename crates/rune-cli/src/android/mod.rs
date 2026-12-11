@@ -31,7 +31,8 @@ use std::fmt;
 use crate::CliError;
 use crate::args::usage_fmt;
 
-pub use cli::{ANDROID_HELP, AndroidBuildArgs, AndroidCommand, AndroidRunArgs, parse_android};
+pub use cli::{AndroidBuildArgs, AndroidCommand, AndroidRunArgs};
+pub(crate) use cli::{ANDROID_HELP, parse_android};
 
 /// Supported Android native ABIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -11,6 +11,7 @@ use crate::CliError;
 use crate::android::config::{ResolvedAndroidConfig, SigningConfig, resolve_android_config};
 use crate::android::manifest::{
     DEFAULT_ACTIVITY, DEFAULT_MIN_SDK, load_android_manifest, resolve_activity_name,
+    validate_android_activity_name,
 };
 use crate::android::metadata::query_cargo_metadata;
 use crate::android::plan::{
@@ -104,7 +105,7 @@ pub fn run_install_and_launch(args: &AndroidRunArgs) -> Result<(), CliError> {
             &result.app_id,
             &result.activity,
             args.inspect_socket.as_deref(),
-        );
+        )?;
         run_checked_command(adb, &launch_args, &[], "adb shell am start")?;
         println!(
             "Launched {}/{} (view logs: adb logcat -s Rune)",
@@ -130,6 +131,7 @@ fn execute_build(
         .map(|raw| resolve_activity_name(&manifest_info.package, raw))
         .or(manifest_info.launcher_activity)
         .unwrap_or_else(|| DEFAULT_ACTIVITY.to_string());
+    validate_android_activity_name(&activity)?;
 
     let cargo = cargo_program();
     let cargo_info = query_cargo_metadata(

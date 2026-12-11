@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::CliError;
 use crate::android::config::ResolvedAndroidConfig;
+use crate::android::manifest::{validate_android_activity_name, validate_android_package_id};
 use crate::android::toolchain::NdkAbiTools;
 use crate::android::{AndroidAbi, HostOs};
 use crate::args::error_fmt;
@@ -267,13 +268,48 @@ pub fn build_adb_install_args(serial: Option<&str>, apk: &Path) -> Vec<OsString>
     args
 }
 
-/// Constructs `adb [-s <serial>] shell am start -n <app_id>/<activity>` arguments.
+/// Validates an `--inspect-socket` address passed to `adb shell am start`.
+///
+/// Accepts strict socket address characters (`localabstract:<name>`, `127.0.0.1:<port>`,
+/// `[::1]:<port>`, or simple Unix paths) while rejecting empty values, leading dashes,
+/// whitespace, control characters (including NUL/newlines), and shell metacharacters.
+pub fn validate_inspect_socket(sock: &str) -> Result<(), CliError> {
+    if sock.is_empty() || sock.starts_with('-') {
+        return Err(error_fmt(format_args!(
+            "invalid --inspect-socket value '{sock}': must be a non-empty socket address"
+        )));
+    }
+    let valid = sock.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'.' | b':' | b'/' | b'-' | b'[' | b']')
+    });
+    if !valid {
+        return Err(error_fmt(format_args!(
+            "invalid --inspect-socket value '{sock}': contains disallowed characters for adb shell"
+        )));
+    }
+    Ok(())
+}
+
+/// Wraps a validated value in POSIX single quotes for safe passage through `adb shell`
+/// (`/system/bin/sh`), preventing glob expansion (such as `[::1]`) and `$` variable expansion.
+pub fn posix_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Constructs validated and shell-safe `adb [-s <serial>] shell am start -n '<app_id>/<activity>'` arguments.
 pub fn build_adb_launch_args(
     serial: Option<&str>,
     app_id: &str,
     activity: &str,
     inspect_socket: Option<&str>,
-) -> Vec<OsString> {
+) -> Result<Vec<OsString>, CliError> {
+    validate_android_package_id(app_id)?;
+    validate_android_activity_name(activity)?;
+    if let Some(sock) = inspect_socket {
+        validate_inspect_socket(sock)?;
+    }
+
     let mut args = Vec::new();
     if let Some(id) = serial {
         args.push(OsString::from("-s"));
@@ -283,13 +319,15 @@ pub fn build_adb_launch_args(
     args.push(OsString::from("am"));
     args.push(OsString::from("start"));
     args.push(OsString::from("-n"));
-    args.push(OsString::from(format!("{app_id}/{activity}")));
+    args.push(OsString::from(posix_single_quote(&format!(
+        "{app_id}/{activity}"
+    ))));
     if let Some(sock) = inspect_socket {
         args.push(OsString::from("--es"));
         args.push(OsString::from("dev.rune.INSPECT_SOCKET"));
-        args.push(OsString::from(sock));
+        args.push(OsString::from(posix_single_quote(sock)));
     }
-    args
+    Ok(args)
 }
 
 /// Recursively collects `.kt` and `.java` files from Rune's Kotlin host dir and extra consumer sources.

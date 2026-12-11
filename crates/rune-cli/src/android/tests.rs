@@ -596,9 +596,73 @@ fn abi_matrix_and_command_builders_cover_universal_split_and_cross_platform_cp()
         "com.ordo.app",
         "com.ordo.app.MainActivity",
         Some("localabstract:rune-inspect"),
-    );
-    assert!(launch.contains(&OsString::from("com.ordo.app/com.ordo.app.MainActivity")));
+    )
+    .unwrap();
+    assert!(launch.contains(&OsString::from("'com.ordo.app/com.ordo.app.MainActivity'")));
     assert!(launch.contains(&OsString::from("dev.rune.INSPECT_SOCKET")));
+    assert!(launch.contains(&OsString::from("'localabstract:rune-inspect'")));
+
+    // IPv6 loopback and inner-class `$` activity names are safely POSIX single-quoted.
+    let ipv6_launch = build_adb_launch_args(
+        None,
+        "com.ordo.app",
+        "com.ordo.app.Outer$Inner",
+        Some("[::1]:9222"),
+    )
+    .unwrap();
+    assert!(ipv6_launch.contains(&OsString::from("'com.ordo.app/com.ordo.app.Outer$Inner'")));
+    assert!(ipv6_launch.contains(&OsString::from("'[::1]:9222'")));
+
+    // Malicious app_id, activity, and inspect_socket values must be rejected before adb shell.
+    for bad_pkg in [
+        "",
+        "singleword",
+        "-evil.pkg",
+        "com.app;id",
+        "com.app$(whoami)",
+        "com.app`id`",
+        "com.app/evil",
+        "com.app\nrm -rf /",
+        "com..app",
+    ] {
+        assert!(
+            build_adb_launch_args(None, bad_pkg, "dev.rune.RuneActivity", None).is_err(),
+            "expected bad app_id to be rejected: {bad_pkg:?}"
+        );
+    }
+    for bad_act in [
+        "",
+        ".",
+        "-n",
+        "dev.rune.Act;reboot",
+        "dev.rune.Act|id",
+        "dev.rune.Act $(id)",
+        "dev.rune..Act",
+        "dev.rune.Act'quote",
+    ] {
+        assert!(
+            build_adb_launch_args(None, "com.ordo.app", bad_act, None).is_err(),
+            "expected bad activity to be rejected: {bad_act:?}"
+        );
+    }
+    for bad_sock in [
+        "",
+        "-evil",
+        "localabstract:sock;id",
+        "localabstract:sock|cat /etc/hosts",
+        "localabstract:sock$(id)",
+        "localabstract:sock`id`",
+        "localabstract:sock with space",
+        "localabstract:sock\nid",
+        "localabstract:sock\0null",
+        "localabstract:sock'quote",
+    ] {
+        assert!(
+            build_adb_launch_args(None, "com.ordo.app", "dev.rune.RuneActivity", Some(bad_sock))
+                .is_err(),
+            "expected bad inspect_socket to be rejected: {bad_sock:?}"
+        );
+    }
 
     let rune_kt = tmp.path().join("rune-kt");
     let extra = tmp.path().join("extra");
