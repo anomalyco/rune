@@ -276,7 +276,7 @@ fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
 fn builtin_streaming_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     #[cfg(feature = "syntax")]
     {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
+        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
         if code.is_empty() {
             return Rc::from([]);
         }
@@ -297,7 +297,7 @@ fn builtin_streaming_certified_spans(
 ) -> rune::text::CertifiedSpans {
     #[cfg(feature = "syntax")]
     {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
+        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
             return rune::text::CertifiedSpans::new();
         };
         if code.is_empty() {
@@ -320,7 +320,7 @@ fn builtin_streaming_color_spans(
 ) -> Rc<[rune::ColorSpan]> {
     #[cfg(feature = "syntax")]
     {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
+        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
             return Rc::from([]);
         };
         if code.is_empty() {

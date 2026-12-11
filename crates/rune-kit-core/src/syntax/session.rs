@@ -58,12 +58,12 @@ const _: fn() = || {
 };
 
 fn resolve_lang(lang: Option<&str>) -> Lang {
-    lang.and_then(Lang::from_name).unwrap_or(Lang::PLAIN)
+    lang.map_or(Lang::PLAIN, Lang::from_name_or_auto)
 }
 
 impl SyntaxSession {
-    /// Creates a session for an optional language name or alias (unknown or `None` becomes plain
-    /// text with zero lexer allocation) using [`SessionConfig::default`].
+    /// Creates a session for an optional language name or alias (`None` and explicit plain tags
+    /// become plain text; unrecognized code tags use [`Lang::AUTO`]) using [`SessionConfig::default`].
     pub fn new(lang: Option<&str>, src: &str) -> Self {
         Self::with_config(lang, src, SessionConfig::default())
     }

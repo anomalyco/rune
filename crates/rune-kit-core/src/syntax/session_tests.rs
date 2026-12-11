@@ -48,12 +48,70 @@ fn syntax_session_highlights_past_128_kib_and_merges_adjacent_kinds() {
 }
 
 #[test]
-fn syntax_session_unknown_lang_evict_and_long_line_plain() {
-    let mut unknown = SyntaxSession::new(Some("not-a-real-lang"), "hello\nworld");
-    assert_eq!(unknown.lang_name(), "plain");
-    assert!(!unknown.is_pending());
-    assert_eq!(unknown.line_status(0), Some(LineStatus::Plain));
-    assert!(unknown.line_highlights(0).unwrap().highlights.is_empty());
+fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
+    for plain_tag in [None, Some(""), Some("text"), Some("plain"), Some("log"), Some("csv")] {
+        let mut plain = SyntaxSession::new(plain_tag, "hello\nworld");
+        assert_eq!(plain.lang_name(), "plain");
+        assert!(!plain.is_pending());
+        assert_eq!(plain.line_status(0), Some(LineStatus::Plain));
+        assert!(plain.line_highlights(0).unwrap().highlights.is_empty());
+    }
+
+    // Unrecognized code paths and language tags resolve to `Lang::AUTO` (`"auto"`).
+    for auto_path in [
+        "src/effect.blood", "src/kernel.mojo", "src/main.odin", "src/Basic.lean",
+        "prisma/schema.prisma", "policy.cue", "scripts/build.nu", "src/main.v", "config.kdl",
+        "scene.ron", "wit/world.wit", "rpc.capnp", "rtl/alu.sv", "app.coffee", "app.cr",
+        "main.d", "Main.hx", "init.luau", "sources/coin.move", "src/Main.purs", "app.raku",
+        "views/page.templ", "src/hello.🔥",
+    ] {
+        assert_eq!(lang_for_path(auto_path), Some("auto"), "{auto_path}");
+    }
+    assert_eq!(lang_for_path("shaders/blur.wgsl"), Some("wgsl"));
+    assert_eq!(lang_for_path("math/solve.jl"), Some("julia"));
+    assert_eq!(lang_for_path("contracts/Vault.sol"), Some("solidity"));
+    for plain_path in [
+        "notes.txt", "server.log", "data.csv", "data.tsv", "Cargo.lock", ".env", ".env.local",
+        "app.env", "app.ini", "app.cfg", "app.conf", ".gitignore", "LICENSE", "README",
+        "AUTHORS", "CHANGELOG", "CODEOWNERS",
+    ] {
+        assert_eq!(lang_for_path(plain_path), None, "{plain_path}");
+    }
+
+    let mut blood = SyntaxSession::for_path(
+        "src/effect.blood",
+        "@derive(Debug)\npub fn greet<'a>(s: &'a str) -> Option<u32> { Some(0x2A) }\n",
+    );
+    assert_eq!(blood.lang_name(), "auto");
+    blood.flush();
+    let l0 = blood.line_highlights(0).unwrap();
+    let l1 = blood.line_highlights(1).unwrap();
+    assert_eq!(l0.status, LineStatus::Ready);
+    assert_eq!(l0.highlights[0], (0..7, Paint::Kind(Syntax::Attribute)));
+    assert!(l1.highlights.iter().any(|(_, p)| *p == Paint::Kind(Syntax::Keyword)));
+    assert!(l1.highlights.iter().any(|(_, p)| *p == Paint::Kind(Syntax::Function)));
+    assert!(l1.highlights.iter().any(|(_, p)| *p == Paint::Kind(Syntax::Type)));
+    assert!(l1.highlights.iter().any(|(_, p)| *p == Paint::Kind(Syntax::Number)));
+    for pair in super::paths::non_code_extensions().windows(2) {
+        assert!(pair[0] < pair[1], "NON_CODE_EXTENSIONS out of order: {:?} >= {:?}", pair[0], pair[1]);
+    }
+    #[cfg(feature = "studio")]
+    {
+        use crate::diff::{DiffState, FileDiff, LineRef, Side};
+        let blood_diff = DiffState::new(vec![FileDiff::from_texts(
+            "src/effect.blood",
+            "",
+            "pub fn greet(x: u32) -> bool { true }\n",
+        )]);
+        assert!(!blood_diff.line_highlights(0, LineRef::new(Side::New, 1), "pub fn greet(x: u32) -> bool { true }").runs.is_empty());
+
+        let plain_diff = DiffState::new(vec![FileDiff::from_texts(
+            "docs/notes.txt",
+            "",
+            "pub fn greet(x: u32) -> bool { true }\n",
+        )]);
+        assert!(plain_diff.line_highlights(0, LineRef::new(Side::New, 1), "pub fn greet(x: u32) -> bool { true }").runs.is_empty());
+    }
 
     let long_src = format!("let x = {}0; /* open\nstill */ let y = 1;\n", "1 + ".repeat(200));
     let mut s =

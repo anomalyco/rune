@@ -1,23 +1,56 @@
 //! The language Desktop's diffs and file views colour a file as, from its name.
 
-/// The Highlights language name for the file at `path` (`/` or `\` separated), as Desktop picks
-/// it: the whole file name (`Makefile`, `CMakeLists.txt`), else a two-part extension
-/// (`component.ts`), else the extension, matched case-sensitively. `None` when Desktop draws
-/// the file plain: an unknown name, or a language Highlights has no lexer for (`.m` is Wolfram
-/// there, `.pl` Prolog).
+/// The Highlights language name for the file at `path` (`/` or `\` separated): the whole file
+/// name (`Makefile`, `CMakeLists.txt`), else a two-part extension (`component.ts`), else the
+/// extension, matched case-sensitively against Desktop's table, falling back to `"auto"`
+/// (`Lang::AUTO`) for unrecognized code-like file extensions (`.blood`,
+/// `.mojo`, `.odin`, `.lean`, `.prisma`, `.cue`, `.nu`, `.v`, `.kdl`, `.ron`, `.wit`, ...).
+///
+/// Returns `None` for extensionless prose files (`LICENSE`, `README`, `AUTHORS`, `CHANGELOG`,
+/// `CODEOWNERS`), dotfiles without a base name (`.gitignore`, `.env`), and plain-text, tabular,
+/// lock, flat-config, or binary extensions (`.txt`, `.log`, `.csv`, `.tsv`, `.lock`, `.ini`,
+/// `.cfg`, `.conf`, ...).
 pub fn lang_for_path(path: &str) -> Option<&'static str> {
     let name = path.rsplit(['/', '\\']).next()?;
-    let found = lookup(name).or_else(|| {
-        // The extension after the name's first dot, when it has two parts (`a.component.ts`).
-        let (_, rest) = name.split_once('.')?;
-        rest.contains('.').then(|| lookup(rest)).flatten()
-    });
-    let found = found.or_else(|| lookup(name.rsplit_once('.')?.1))?;
-    Some(found).filter(|l| !l.is_empty())
+    if name.is_empty() || name.starts_with(".env.") {
+        return None;
+    }
+    // Only treat an exact `PATHS` hit on `name` as a whole-filename match when `name` has a dot
+    // (`CMakeLists.txt`) or uppercase/non-extension casing (`Makefile`, `CODEOWNERS`, `R`, `P`),
+    // or has no dot at all (`dockerfile`, `makefile`).
+    if let Some(found) = lookup(name) {
+        return (!found.is_empty()).then_some(found);
+    }
+    let trimmed = name.strip_prefix('.').unwrap_or(name);
+    let (stem, rest) = trimmed.split_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    if rest.contains('.')
+        && let Some(found) = lookup(rest)
+        && !found.is_empty()
+    {
+        return Some(found);
+    }
+    let ext = rest.rsplit_once('.').map_or(rest, |(_, e)| e);
+    if let Some(found) = lookup(ext)
+        && !found.is_empty()
+    {
+        return Some(found);
+    }
+    is_code_extension(ext).then_some("auto")
 }
 
 fn lookup(key: &str) -> Option<&'static str> {
     PATHS.binary_search_by(|(k, _)| (*k).cmp(key)).ok().map(|i| PATHS[i].1)
+}
+
+fn is_code_extension(ext: &str) -> bool {
+    if ext.is_empty() || ext.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let lower = || ext.bytes().map(|b| b.to_ascii_lowercase());
+    NON_CODE_EXTENSIONS.binary_search_by(|k| k.bytes().cmp(lower())).is_err()
 }
 
 /// File names and extensions Desktop's diffs and file views name a language by (Pierre's
@@ -96,3 +129,29 @@ const PATHS: [(&str, &str); 357] = [
     ("xslt", ""), ("yaml", "yaml"), ("yml", "yml"), ("zig", "zig"), ("zs", ""),
     ("zsh", "zsh"), ("🔥", ""),
 ];
+
+#[cfg(all(test, feature = "syntax"))]
+pub(super) fn non_code_extensions() -> &'static [&'static str] {
+    &NON_CODE_EXTENSIONS
+}
+
+const NON_CODE_EXTENSIONS: [&str; 182] = [
+    "7z", "a", "aac", "adoc", "ai", "apk", "arrow", "asc", "asciidoc", "avi", "avif", "avro",
+    "bak", "bib", "bin", "bmp", "bz2", "cer", "cfg", "changelog", "citation", "class", "conf",
+    "config", "copying", "crt", "csv", "dat", "db", "deb", "der", "desktop", "device", "dist",
+    "dll", "dmg", "doc", "dockerignore", "docx", "ds_store", "dta", "dylib", "editorconfig",
+    "env", "eot", "eps", "epub", "err", "eslintignore", "example", "exe", "feather", "feature",
+    "flac", "gif", "gitattributes", "gitignore", "gitkeep", "gitmodules", "gpg", "gz",
+    "htaccess", "http", "icns", "ico", "ignore", "ini", "ipa", "iso", "jar", "jpeg", "jpg",
+    "key", "lib", "license", "local", "lock", "lockb", "log", "logs", "lz4", "m4a", "m4v",
+    "mailmap", "man", "mdc", "mediawiki", "mkv", "mov", "mp3", "mp4", "msi", "news", "notice",
+    "npmignore", "o", "obj", "ogg", "old", "opus", "orc", "org", "orig", "otf", "out", "p12",
+    "parquet", "patents", "path", "pdf", "pem", "pfx", "pkg", "plain", "plist", "png", "po",
+    "pod", "pot", "potx", "ppt", "pptx", "prettierignore", "properties", "psd", "psv", "pub",
+    "pyc", "pyd", "pyo", "qmldir", "rar", "readme", "reg", "rej", "rest", "rlib", "rmeta",
+    "rpm", "rst", "rtf", "sample", "service", "sha256", "sha512", "sig", "snap", "so", "socket",
+    "sqlite", "sqlite3", "ssv", "sum", "swo", "swp", "tar", "target", "temp", "texi", "text",
+    "tgz", "tif", "tiff", "timer", "tmp", "todo", "tsv", "ttf", "txt", "war", "wav", "webm",
+    "webp", "whl", "wiki", "woff", "woff2", "xls", "xlsx", "xz", "zip", "zst",
+];
+
