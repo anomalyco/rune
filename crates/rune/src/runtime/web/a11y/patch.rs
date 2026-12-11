@@ -128,18 +128,22 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     if aria.multiline() { obj.insert("ml".into(), json!(true)); }
     if aria.read_only() { obj.insert("ro".into(), json!(true)); }
     if aria.invalid() { obj.insert("inv".into(), json!(true)); }
+    if let Some(so) = aria.sorted_aria() { obj.insert("so".into(), json!(so)); }
     if let Some(rd) = aria.role_description.as_deref() { obj.insert("rd".into(), json!(rd)); }
     if let Some(ph) = aria.placeholder.as_deref() { obj.insert("ph".into(), json!(ph)); }
-    if let Some(hp) = aria.has_popup { obj.insert("hp".into(), json!(hp)); }
-    if let Some(or) = aria.orientation { obj.insert("or".into(), json!(or)); }
-    if let Some(ac) = aria.auto_complete { obj.insert("ac".into(), json!(ac)); }
-    if let Some(cu) = aria.current { obj.insert("cu".into(), json!(cu)); }
+    if let Some(ks) = aria.shortcut.as_deref() { obj.insert("ks".into(), json!(ks)); }
+    if let Some(hp) = aria.has_popup { obj.insert("hp".into(), json!(hp.as_aria())); }
+    if let Some(or) = aria.orientation { obj.insert("or".into(), json!(or.as_aria())); }
+    if let Some(ac) = aria.auto_complete { obj.insert("ac".into(), json!(ac.as_aria())); }
+    if let Some(cu) = aria.current { obj.insert("cu".into(), json!(cu.as_aria())); }
     if let Some(ct) = aria.controls.as_deref() { obj.insert("ct".into(), json!(ct)); }
     if let Some(ow) = aria.owns.as_deref() { obj.insert("ow".into(), json!(ow)); }
     if let Some(rc) = aria.row_count { obj.insert("rc".into(), json!(rc)); }
     if let Some(cc) = aria.column_count { obj.insert("cc".into(), json!(cc)); }
     if let Some(ri) = aria.row_index { obj.insert("ri".into(), json!(ri)); }
     if let Some(ci) = aria.column_index { obj.insert("ci".into(), json!(ci)); }
+    if let Some(rs) = aria.row_span { obj.insert("rs".into(), json!(rs.get())); }
+    if let Some(cs) = aria.column_span { obj.insert("cs".into(), json!(cs.get())); }
     if let Some(st) = aria.list_start { obj.insert("st".into(), json!(st)); }
     if let Some(dir) = it.dir {
         obj.insert("dir".into(), json!(dir));

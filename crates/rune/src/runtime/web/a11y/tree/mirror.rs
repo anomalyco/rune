@@ -124,14 +124,16 @@ impl RuntimeCore {
             aria.set_required(m.required());
             aria.set_read_only(m.read_only);
             aria.set_invalid(m.invalid());
+            aria.sorted = m.sorted;
             aria.role_description = self.a11y_role_description(i).map(str::to_owned);
-            aria.current = m.current.map(crate::Current::as_aria);
+            aria.shortcut = m.shortcut.as_deref().and_then(normalize_aria_keyshortcuts);
+            aria.current = m.current;
             // Password inputs are exposed strictly as secure textboxes, never as comboboxes with
             // popup/autocomplete/controls relations (matching HTML <input type="password">).
             if !secure {
-                aria.has_popup = m.has_popup.map(crate::HasPopup::as_aria);
-                aria.orientation = m.orientation.map(crate::Orientation::as_aria);
-                aria.auto_complete = m.auto_complete.map(crate::AutoComplete::as_aria);
+                aria.has_popup = m.has_popup;
+                aria.orientation = m.orientation;
+                aria.auto_complete = m.auto_complete;
                 aria.controls = self.mirror_related_id(i, m.controls.as_deref());
                 aria.owns = self.mirror_related_id(i, m.owns.as_deref());
             }
@@ -139,6 +141,8 @@ impl RuntimeCore {
             aria.column_count = m.column_count;
             aria.row_index = m.row_index;
             aria.column_index = m.column_index;
+            aria.row_span = m.row_span.filter(|r| r.get() > 1);
+            aria.column_span = m.column_span.filter(|c| c.get() > 1);
             if n.role() == "list" { aria.list_start = m.list_start.filter(|&s| s != 1); }
         }
         // Use non-reparenting `aria-controls` (space-separated unique IDs) in the HTML mirror so
@@ -162,5 +166,207 @@ impl RuntimeCore {
             if !inp.placeholder.is_empty() { aria.placeholder = Some(inp.placeholder.clone()); }
         }
         aria
+    }
+}
+
+fn mac_modifier_glyph(c: char) -> Option<&'static str> {
+    match c {
+        '⌘' => Some("Meta"),
+        '⌥' => Some("Alt"),
+        '⇧' => Some("Shift"),
+        '⌃' => Some("Control"),
+        _ => None,
+    }
+}
+
+fn normalize_key_token(tok: &str) -> &str {
+    match tok {
+        "⎋" => return "Escape",
+        "⏎" | "↩" | "↵" | "⌤" => return "Enter",
+        "⌫" => return "Backspace",
+        "⌦" => return "Delete",
+        "⇥" => return "Tab",
+        "␣" => return "Space",
+        "↑" => return "ArrowUp",
+        "↓" => return "ArrowDown",
+        "←" => return "ArrowLeft",
+        "→" => return "ArrowRight",
+        "⇞" => return "PageUp",
+        "⇟" => return "PageDown",
+        "↖" => return "Home",
+        "↘" => return "End",
+        _ => {}
+    }
+    if tok.len() <= 10 && tok.is_ascii() {
+        let mut buf = [0u8; 10];
+        for (dst, &b) in buf.iter_mut().zip(tok.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..tok.len()]) {
+            return match lower {
+                "ctrl" | "control" => "Control",
+                "cmd" | "command" | "meta" | "super" => "Meta",
+                "alt" | "opt" | "option" => "Alt",
+                "shift" => "Shift",
+                "esc" | "escape" => "Escape",
+                "return" | "enter" => "Enter",
+                "backspace" => "Backspace",
+                "del" | "delete" => "Delete",
+                "tab" => "Tab",
+                "space" | "spacebar" => "Space",
+                "ins" | "insert" => "Insert",
+                "home" => "Home",
+                "end" => "End",
+                "pgup" | "pageup" => "PageUp",
+                "pgdn" | "pagedown" => "PageDown",
+                "up" | "arrowup" => "ArrowUp",
+                "down" | "arrowdown" => "ArrowDown",
+                "left" | "arrowleft" => "ArrowLeft",
+                "right" | "arrowright" => "ArrowRight",
+                _ => tok,
+            };
+        }
+    }
+    tok
+}
+
+fn split_chord_parts(chord: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = chord;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('+') {
+            parts.push("+");
+            rest = after.strip_prefix('+').unwrap_or(after);
+            continue;
+        }
+        match rest.find('+') {
+            Some(idx) => {
+                let head = &rest[..idx];
+                let tail = &rest[idx + 1..];
+                parts.push(head);
+                if tail.is_empty() {
+                    parts.push("+");
+                    break;
+                }
+                rest = tail;
+            }
+            None => {
+                parts.push(rest);
+                break;
+            }
+        }
+    }
+    parts
+}
+
+/// Normalizes platform shortcut hints (`"Ctrl+S"`, `"⌘S"`, `"⇧⌘K"`, `"Opt+Return"`) into
+/// WAI-ARIA `aria-keyshortcuts` tokens (`"Control+S"`, `"Meta+S"`, `"Shift+Meta+K"`,
+/// `"Alt+Enter"`). Returns `None` for blank input.
+pub(crate) fn normalize_aria_keyshortcuts(raw: &str) -> Option<String> {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut chords: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let mut chord = words[i].to_owned();
+        while i + 2 < words.len() && words[i + 1] == "+" {
+            chord.push('+');
+            chord.push_str(words[i + 2]);
+            i += 2;
+        }
+        chords.push(chord);
+        i += 1;
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    for chord in &chords {
+        let mut tokens: Vec<&str> = Vec::new();
+        for part in split_chord_parts(chord) {
+            let mut rem = part;
+            while let Some(c) = rem.chars().next() {
+                if let Some(mod_name) = mac_modifier_glyph(c) {
+                    tokens.push(mod_name);
+                    rem = &rem[c.len_utf8()..];
+                } else {
+                    break;
+                }
+            }
+            if !rem.is_empty() {
+                tokens.push(normalize_key_token(rem));
+            }
+        }
+        if tokens.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for (idx, tok) in tokens.iter().enumerate() {
+            if idx > 0 {
+                out.push('+');
+            }
+            out.push_str(tok);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_aria_keyshortcuts;
+
+    #[test]
+    fn normalizes_modifiers_named_keys_and_compact_mac_glyphs() {
+        assert_eq!(normalize_aria_keyshortcuts(""), None);
+        assert_eq!(normalize_aria_keyshortcuts("   \t\n "), None);
+
+        // Modifier spellings (case-insensitive)
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl+S").as_deref(), Some("Control+S"));
+        assert_eq!(normalize_aria_keyshortcuts("ctrl+shift+p").as_deref(), Some("Control+Shift+p"));
+        assert_eq!(normalize_aria_keyshortcuts("Cmd+S").as_deref(), Some("Meta+S"));
+        assert_eq!(normalize_aria_keyshortcuts("Command+S").as_deref(), Some("Meta+S"));
+        assert_eq!(normalize_aria_keyshortcuts("Meta+S").as_deref(), Some("Meta+S"));
+        assert_eq!(normalize_aria_keyshortcuts("Super+S").as_deref(), Some("Meta+S"));
+        assert_eq!(normalize_aria_keyshortcuts("Opt+A").as_deref(), Some("Alt+A"));
+        assert_eq!(normalize_aria_keyshortcuts("Option+A").as_deref(), Some("Alt+A"));
+        assert_eq!(normalize_aria_keyshortcuts("⌥+A").as_deref(), Some("Alt+A"));
+        assert_eq!(normalize_aria_keyshortcuts("⇧+Tab").as_deref(), Some("Shift+Tab"));
+
+        // Named keys and glyphs
+        assert_eq!(normalize_aria_keyshortcuts("Esc").as_deref(), Some("Escape"));
+        assert_eq!(normalize_aria_keyshortcuts("⎋").as_deref(), Some("Escape"));
+        assert_eq!(normalize_aria_keyshortcuts("⏎").as_deref(), Some("Enter"));
+        assert_eq!(normalize_aria_keyshortcuts("↩").as_deref(), Some("Enter"));
+        assert_eq!(normalize_aria_keyshortcuts("Return").as_deref(), Some("Enter"));
+        assert_eq!(normalize_aria_keyshortcuts("⌫").as_deref(), Some("Backspace"));
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl+Del").as_deref(), Some("Control+Delete"));
+        assert_eq!(normalize_aria_keyshortcuts("Opt+Space").as_deref(), Some("Alt+Space"));
+
+        // Compact Mac glyph chords
+        assert_eq!(normalize_aria_keyshortcuts("⌘S").as_deref(), Some("Meta+S"));
+        assert_eq!(normalize_aria_keyshortcuts("⇧⌘K").as_deref(), Some("Shift+Meta+K"));
+        assert_eq!(normalize_aria_keyshortcuts("⌃⌥⇧⌘P").as_deref(), Some("Control+Alt+Shift+Meta+P"));
+        assert_eq!(normalize_aria_keyshortcuts("⇧⌘⏎").as_deref(), Some("Shift+Meta+Enter"));
+        assert_eq!(normalize_aria_keyshortcuts("⌘⌫").as_deref(), Some("Meta+Backspace"));
+        assert_eq!(normalize_aria_keyshortcuts("⌥⎋").as_deref(), Some("Alt+Escape"));
+        assert_eq!(normalize_aria_keyshortcuts("⌘F12").as_deref(), Some("Meta+F12"));
+
+        // Spaced separators, multi-shortcut lists, and literal '+' key
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl + Shift + K").as_deref(), Some("Control+Shift+K"));
+        assert_eq!(normalize_aria_keyshortcuts("⌘ + S").as_deref(), Some("Meta+S"));
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl+S Meta+S").as_deref(), Some("Control+S Meta+S"));
+        assert_eq!(normalize_aria_keyshortcuts("⌘K ⌘S").as_deref(), Some("Meta+K Meta+S"));
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl++").as_deref(), Some("Control++"));
+        assert_eq!(normalize_aria_keyshortcuts("⌘+").as_deref(), Some("Meta++"));
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl + +").as_deref(), Some("Control++"));
+        assert_eq!(normalize_aria_keyshortcuts("+").as_deref(), Some("+"));
+
+        // Already-canonical WAI-ARIA tokens are preserved unchanged
+        assert_eq!(
+            normalize_aria_keyshortcuts("Control+Alt+Meta+Shift+S").as_deref(),
+            Some("Control+Alt+Meta+Shift+S"),
+        );
     }
 }
