@@ -26,6 +26,14 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
     for _ in 0..8 { if !rt.frame(1.0 / 120.0) { break; } }
 }
 
+fn step_trio<S: 'static>(strict: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: &mut Runtime<S>, x: f32, y: f32, delta: f32) {
+    for r in [&mut *strict, &mut *copy, &mut *fresh] { r.wheel(x, y, delta); }
+    strict.frame(1.0 / 120.0);
+    copy.frame(1.0 / 120.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 120.0);
+}
+
 #[test]
 fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_match_fresh() {
     struct State {
@@ -85,11 +93,7 @@ fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_m
         let (mut max_kept, mut saw_fractional_segment, mut calls_after_warmup) = (0usize, false, None);
         for step in 0..14 {
             // 0.37 pt/frame produces fractional pixel scroll offsets on every scale.
-            for r in [&mut strict, &mut copy, &mut fresh] { r.wheel(120.0, 110.0, -0.37); }
-            strict.frame(1.0 / 120.0);
-            copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
-            fresh.frame(1.0 / 120.0);
+            step_trio(&mut strict, &mut copy, &mut fresh, 120.0, 110.0, -0.37);
 
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict PaintKeep mismatch");
             assert_matches_fresh(&mut copy, &mut fresh, &format!("canvas_with scale={scale} step={step}"));
@@ -137,53 +141,27 @@ fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_f
         strict.set_paint_keep_strict(true);
         let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
-        for r in [&mut strict, &mut copy, &mut fresh] {
-            r.set_system_reduced_motion(false);
-            r.frame(0.0);
-        }
+        for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.frame(0.0); }
         copy.paint.keep.force_copy = true;
 
         let vb_idx = node_idx_by_key(&copy, "vb-2");
-        assert_eq!(
-            copy.paint.keep.shift[vb_idx].flags & HAS_UNBOXED_SHAPE,
-            0,
-            "scale={scale}: view_box canvas_with must not be classified as HAS_UNBOXED_SHAPE"
-        );
+        assert_eq!(copy.paint.keep.shift[vb_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: view_box canvas_with must not be HAS_UNBOXED_SHAPE");
         assert!(copy.instances.iter().any(|q| q.params[1] == KIND_RECT));
         assert!(copy.instances.iter().any(|q| q.params[1] == KIND_RADIAL));
         assert!(copy.instances.iter().any(|q| q.params[1] == KIND_TRIANGLE));
 
-        let mut max_kept = 0usize;
-        let mut saw_frac_rect = false;
+        let (mut max_kept, mut saw_frac_rect) = (0usize, false);
         for step in 0..14 {
-            for r in [&mut strict, &mut copy, &mut fresh] {
-                r.wheel(120.0, 110.0, -0.37);
-            }
-            strict.frame(1.0 / 120.0);
-            copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
-            fresh.frame(1.0 / 120.0);
-
+            step_trio(&mut strict, &mut copy, &mut fresh, 120.0, 110.0, -0.37);
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}");
             assert_matches_fresh(&mut copy, &mut fresh, &format!("view_box scale={scale} step={step}"));
-
-            if copy
-                .instances
-                .iter()
-                .any(|q| q.params[1] == KIND_RECT && !whole(q.rect[1]))
-            {
+            if copy.instances.iter().any(|q| q.params[1] == KIND_RECT && !whole(q.rect[1])) {
                 saw_frac_rect = true;
                 max_kept = max_kept.max(copy.paint.keep.last_kept);
             }
         }
-        assert!(
-            saw_frac_rect,
-            "scale={scale}: view_box Op::Rect must glide smoothly at fractional coordinates with RigidGlide"
-        );
-        assert!(
-            max_kept > 0,
-            "scale={scale}: view_box canvas_with must hit PaintKeep shift copy on fractional scroll"
-        );
+        assert!(saw_frac_rect, "scale={scale}: view_box Op::Rect must glide smoothly at fractional coordinates with RigidGlide");
+        assert!(max_kept > 0, "scale={scale}: view_box canvas_with must hit PaintKeep shift copy on fractional scroll");
     }
 }
 
@@ -213,37 +191,19 @@ fn view_box_sub_quantum_rect_is_preserved_and_matches_fresh_across_fractional_sc
         strict.set_paint_keep_strict(true);
         let mut copy = Runtime::new((), view, (200.0, 180.0), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (200.0, 180.0), Env::new(true, scale));
-        for r in [&mut strict, &mut copy, &mut fresh] {
-            r.set_system_reduced_motion(false);
-            r.frame(0.0);
-        }
+        for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.frame(0.0); }
         copy.paint.keep.force_copy = true;
 
         let expected_w = TINY_W * scale;
         let has_tiny = |rt: &Runtime<()>| {
-            rt.instances.iter().any(|q| {
-                q.params[1] == KIND_RECT
-                    && q.rect[2] > 0.0
-                    && (q.rect[2] - expected_w).abs() < 1e-5
-            })
+            rt.instances.iter().any(|q| q.params[1] == KIND_RECT && q.rect[2] > 0.0 && (q.rect[2] - expected_w).abs() < 1e-5)
         };
         assert!(has_tiny(&copy), "scale={scale}: sub-1/64 view_box rect must never collapse to zero");
         let tiny_idx = node_idx_by_key(&copy, "tiny-1");
-        assert_ne!(
-            copy.paint.keep.shift[tiny_idx].flags & HAS_UNBOXED_SHAPE,
-            0,
-            "scale={scale}: sub-1/64 off-grid view_box rect must fail closed on PaintKeep shift"
-        );
+        assert_ne!(copy.paint.keep.shift[tiny_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: sub-1/64 off-grid view_box rect must fail closed");
 
         for step in 0..8 {
-            for r in [&mut strict, &mut copy, &mut fresh] {
-                r.wheel(100.0, 90.0, -0.37);
-            }
-            strict.frame(1.0 / 120.0);
-            copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
-            fresh.frame(1.0 / 120.0);
-
+            step_trio(&mut strict, &mut copy, &mut fresh, 100.0, 90.0, -0.37);
             assert!(has_tiny(&copy), "scale={scale} step={step}: sub-1/64 rect dropped under scroll");
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}");
             assert_matches_fresh(&mut copy, &mut fresh, &format!("tiny-vb scale={scale} step={step}"));
@@ -306,13 +266,7 @@ fn expanded_stroke_coincident_world_grid_width_2_000012_fails_closed_at_160_144_
     assert_matches_fresh(&mut copy, &mut fresh, "coincident expanded stroke dy=-32.5");
 
     for step in 0..6 {
-        for r in [&mut strict, &mut copy, &mut fresh] {
-            r.wheel(120.0, 120.0, -0.5);
-        }
-        strict.frame(1.0 / 120.0);
-        copy.frame(1.0 / 120.0);
-        fresh.paint.keep.off_once = true;
-        fresh.frame(1.0 / 120.0);
+        step_trio(&mut strict, &mut copy, &mut fresh, 120.0, 120.0, -0.5);
         assert_eq!(strict.paint_keep_mismatches(), 0, "step={step} strict mismatch");
         assert_matches_fresh(&mut copy, &mut fresh, &format!("coincident expanded stroke step={step}"));
     }
@@ -379,20 +333,10 @@ fn unboxed_rect_shape_and_expanded_stroke_fail_closed_on_fractional_scroll_with_
 
         let rect_idx = node_idx_by_key(&copy, "unboxed-rect-2");
         let stroke_idx = node_idx_by_key(&copy, "expanded-stroke-3");
-        assert_ne!(
-            copy.paint.keep.shift[rect_idx].flags & HAS_UNBOXED_SHAPE,
-            0,
-            "scale={scale}: unboxed Op::Rect must stay flagged HAS_UNBOXED_SHAPE"
-        );
-        assert_ne!(
-            copy.paint.keep.shift[stroke_idx].flags & HAS_UNBOXED_SHAPE,
-            0,
-            "scale={scale}: expanded stroke with unquantized vertices must stay flagged HAS_UNBOXED_SHAPE"
-        );
+        assert_ne!(copy.paint.keep.shift[rect_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: unboxed Op::Rect must stay HAS_UNBOXED_SHAPE");
+        assert_ne!(copy.paint.keep.shift[stroke_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: expanded stroke must stay HAS_UNBOXED_SHAPE");
 
-        for r in [&mut strict, &mut copy, &mut fresh] {
-            r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 4_200.0));
-        }
+        for r in [&mut strict, &mut copy, &mut fresh] { r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 4_200.0)); }
         strict.frame(1.0 / 120.0);
         copy.frame(1.0 / 120.0);
         fresh.paint.keep.off_once = true;
@@ -401,13 +345,7 @@ fn unboxed_rect_shape_and_expanded_stroke_fail_closed_on_fractional_scroll_with_
         assert_matches_fresh(&mut copy, &mut fresh, &format!("fail-closed jump scale={scale}"));
 
         for step in 0..10 {
-            for r in [&mut strict, &mut copy, &mut fresh] {
-                r.wheel(130.0, 120.0, -0.45);
-            }
-            strict.frame(1.0 / 120.0);
-            copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
-            fresh.frame(1.0 / 120.0);
+            step_trio(&mut strict, &mut copy, &mut fresh, 130.0, 120.0, -0.45);
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}");
             assert_matches_fresh(&mut copy, &mut fresh, &format!("fail-closed scale={scale} step={step}"));
         }

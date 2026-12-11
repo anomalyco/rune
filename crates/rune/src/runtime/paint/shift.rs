@@ -21,7 +21,7 @@ mod verify;
 pub(super) use verify::check_shifted;
 pub(super) use replay::{copy_kept_visible, copy_shifted, remap_kept_inh_cold_one};
 #[cfg(test)]
-use super::reclip::near_rect;
+use super::reclip::{near_coord, near_rect};
 
 pub(super) const ANY_SEEN: u16 = 1 << 0;
 pub(super) const SHIFT_VIS: u16 = 1 << 1;
