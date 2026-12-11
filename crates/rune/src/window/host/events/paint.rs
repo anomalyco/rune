@@ -64,7 +64,7 @@ impl Host {
         // A new accent, scroller style, light/dark, contrast, reduced-motion or double-click
         // preference asks every window to redraw.
         #[cfg(target_os = "windows")]
-        let mut windows_tablet_changed = false;
+        let windows_tablet_changed;
         {
             let rt = self.app.rt_mut();
             rt.set_system_accent(crate::system_accent());

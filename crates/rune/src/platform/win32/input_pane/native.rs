@@ -49,7 +49,7 @@ struct ITipInvocationVtbl {
 // `IUnknown_Vtbl` followed by `Toggle(HWND) -> HRESULT` matching `{37c994e7-432b-4834-a2f7-dce1f13b834b}`.
 unsafe impl Interface for ITipInvocation {
     type Vtable = ITipInvocationVtbl;
-    const IID: GUID = GUID::from_u128(0x37c994e7_432b_4834_a2f7-dce1f13b834b);
+    const IID: GUID = GUID::from_u128(0x37c994e7_432b_4834_a2f7_dce1f13b834b);
 }
 
 impl ITipInvocation {
@@ -395,12 +395,12 @@ impl InputPane {
             (s.hwnd, guard)
         };
 
-        let live_pane_rect = pane_guard.as_ref().map(|guard| {
+        let live_pane_rect = pane_guard.as_ref().and_then(|guard| {
             // SAFETY: live STA `IFrameworkInputPane` on this thread; `RefCell` is not borrowed
             // and `guard` retains `Rc<ComApartment>` past `Release`.
             unsafe { guard.value.Location() }
                 .ok()
-                .map_or(ScreenRect::EMPTY, screen_rect_from_win)
+                .map(screen_rect_from_win)
         });
         drop(pane_guard);
 

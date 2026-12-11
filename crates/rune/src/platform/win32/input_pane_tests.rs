@@ -464,6 +464,62 @@ fn live_location_prevents_toggle_inversion_and_recovers_from_failures() {
 }
 
 #[test]
+fn failed_location_probe_skips_toggle_in_both_directions() {
+    let client = ScreenRect::new(0, 0, 1920, 1080);
+    let pane = ScreenRect::new(0, 680, 1920, 1080);
+    let mut s = State::default();
+
+    // When `Location()` fails (`live_pane_rect: None`), tapping an editable field must fail safely
+    // by skipping `TogglePane` so an already-visible touch keyboard is never accidentally hidden.
+    assert!(s.needs_live_location_probe(true, true, true));
+    let fx: Vec<_> = step(
+        &mut s,
+        Event::SyncFocus {
+            window_focused: true,
+            editable: true,
+            field_tap: true,
+            live_pane_rect: None,
+            client,
+            dpi_scale: 1.0,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert!(fx.is_empty());
+    assert_eq!(s.visibility, PaneVisibility::Hidden);
+
+    // Likewise, blurring a Rune-invoked visible pane when `Location()` fails skips `TogglePane`
+    // so an already-dismissed keyboard is never accidentally re-opened.
+    s.visibility = PaneVisibility::Visible {
+        invoked_by_rune: true,
+    };
+    s.pane_rect = pane;
+    s.inset = 400.0;
+    assert!(s.needs_live_location_probe(true, false, false));
+    let fx: Vec<_> = step(
+        &mut s,
+        Event::SyncFocus {
+            window_focused: true,
+            editable: false,
+            field_tap: false,
+            live_pane_rect: None,
+            client,
+            dpi_scale: 1.0,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert!(fx.is_empty());
+    assert_eq!(
+        s.visibility,
+        PaneVisibility::Visible {
+            invoked_by_rune: true
+        }
+    );
+    assert_eq!(s.inset, 400.0);
+}
+
+#[test]
 fn com_apartment_classification_and_panic_guard() {
     assert_eq!(classify_com_init_hr(0), ComInit::NeedsUninit); // S_OK
     assert_eq!(classify_com_init_hr(1), ComInit::NeedsUninit); // S_FALSE

@@ -258,7 +258,7 @@ impl RuntimeCore {
     }
 
     /// Updates `keyboard_inset` and returns whether it changed (matching [`Self::set_keyboard_inset`]).
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(any(target_arch = "wasm32", target_os = "windows", test))]
     pub(crate) fn sync_keyboard_inset(&mut self, points: f32) -> bool {
         if !self.host.set_keyboard_inset(points) {
             return false;

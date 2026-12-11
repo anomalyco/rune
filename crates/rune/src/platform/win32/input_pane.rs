@@ -380,26 +380,30 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
             // Editable field is focused inside our focused window.
             if field_tap && !state.hardware_keyboard_active {
-                if let Some(live) = live_pane_rect
-                    && !live.is_empty()
-                {
-                    // Pane is already visible on screen: sync its rect and do NOT call `Toggle`
-                    // (which would hide it).
-                    let invoked_by_rune = matches!(
-                        state.visibility,
-                        PaneVisibility::ShowPending
-                            | PaneVisibility::Visible {
-                                invoked_by_rune: true
-                            }
-                    );
-                    state.visibility = PaneVisibility::Visible { invoked_by_rune };
-                    state.pane_rect = live;
-                    state.inset = keyboard_inset_from_rects(client, live, dpi_scale);
-                    return effects;
-                }
-                if state.visibility == PaneVisibility::Hidden {
-                    state.visibility = PaneVisibility::ShowPending;
-                    effects.push(Effect::TogglePane);
+                match live_pane_rect {
+                    Some(live) if !live.is_empty() => {
+                        // Pane is already visible on screen: sync its rect and do NOT call `Toggle`
+                        // (which would hide it).
+                        let invoked_by_rune = matches!(
+                            state.visibility,
+                            PaneVisibility::ShowPending
+                                | PaneVisibility::Visible {
+                                    invoked_by_rune: true
+                                }
+                        );
+                        state.visibility = PaneVisibility::Visible { invoked_by_rune };
+                        state.pane_rect = live;
+                        state.inset = keyboard_inset_from_rects(client, live, dpi_scale);
+                    }
+                    Some(_) if state.visibility == PaneVisibility::Hidden => {
+                        // Live `Location()` confirmed the pane is hidden: safe to invoke `Toggle`.
+                        state.visibility = PaneVisibility::ShowPending;
+                        effects.push(Effect::TogglePane);
+                    }
+                    // Probe failed (`None`) or pane is already pending/visible: fail safely by
+                    // skipping `Toggle` so a failed `Location()` call can never hide an
+                    // already-visible touch keyboard.
+                    Some(_) | None => {}
                 }
             }
         }
