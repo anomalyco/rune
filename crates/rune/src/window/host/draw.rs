@@ -33,9 +33,6 @@ use crate::window::surface::{
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 
 mod frame;
-#[path = "draw/gpu_telemetry.rs"]
-mod gpu_reports;
-#[path = "draw/observed_damage.rs"]
 pub(super) mod gpu_telemetry;
 mod quiet;
 mod quiet_app;
@@ -328,11 +325,6 @@ impl Host {
         #[cfg(target_os = "macos")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
             return self.draw_cpu(resizing);
-        }
-        // Loop-only draws can bypass the damage planner. A fallback from an earlier
-        // attempt (including a missed present) must never be attributed to this one.
-        if let Some(l) = self.win.as_mut() {
-            l.damage.synthetic_present = false;
         }
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
         let saved_attempt = frame_scope.saved_attempt();

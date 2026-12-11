@@ -341,6 +341,7 @@ impl WindowFrame<'_> {
         }
         let window_moving = self.host.window_motion_moving();
         let trace_frames = self.host.has_trace_frames();
+        let record_moving = Presented::records_active_ticks(self.host.is_x11_window());
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
@@ -358,7 +359,7 @@ impl WindowFrame<'_> {
             surface.swap,
             self.state.pose_plan.is_none(),
         );
-        self.host.idle = Presented::settle_surface(
+        self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
@@ -367,6 +368,7 @@ impl WindowFrame<'_> {
             next_tick,
             rests,
             self.host.app.compositor_draws_own(),
+            record_moving,
         );
         if !self.state.hidden {
             let _ = rest::step(

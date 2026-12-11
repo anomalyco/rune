@@ -192,7 +192,7 @@ impl WindowFrame<'_> {
                         && !self.host.app.compositor_draws_own()
                         && !window_frame_pending
                         && !frame_moving
-                        && (self.from_display_tick
+                        && ((self.from_display_tick && self.may_skip_native_present(l))
                             || (!renderer.async_pipelines_pending()
                                 && self.desktop_quiet_redraw(l)))
                         && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
@@ -247,28 +247,18 @@ impl WindowFrame<'_> {
         }
     }
 
-    // An unsolicited expose must redraw even if the last frame still matches. X11 coalesces
-    // Expose with a requested paint; Wayland retains the committed buffer until we replace it.
-    fn desktop_quiet_redraw(&self, _win: &Win) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            !self.host.idle
-                && self.host.life.uncovered()
-                && !_win.native.cloak.held()
-                && !crate::platform::win32::repaint_owed(&_win.window)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use crate::window::surface::Redraw;
-            !self.host.idle
-                && self.host.life.uncovered()
-                && (self.host.wayland
-                    || !matches!(_win.redraw.get(), Redraw::Painting | Redraw::PaintingAgain))
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        {
-            false
-        }
+    fn desktop_quiet_redraw(&self, win: &Win) -> bool {
+        cfg!(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        )) && !self.host.idle
+            && self.host.life.uncovered()
+            && self.may_skip_native_present(win)
     }
 
     pub(super) fn run_step_quiet(&mut self) -> StepInfo {
@@ -350,7 +340,7 @@ impl WindowFrame<'_> {
             return false;
         };
         let surface = quiet_app::presented_surface(l, self.state.corners);
-        if !l.surface_ok || surface.swap == 0 {
+        if !l.surface_ok || surface.swap == 0 || !self.may_skip_native_present(l) {
             return false;
         }
         #[cfg(x11)]
@@ -470,20 +460,6 @@ impl WindowFrame<'_> {
             UnchangedPacing::KeepActive {
                 request_immediate_redraw,
             } => {
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
-                if self.state.quiet_tick
-                    && !request_immediate_redraw
-                    && !l.frame_cap_would_defer(now)
-                {
-                    // Nothing was submitted to pace the next animation step. Reuse the
-                    // claimed slot and wait for a refresh instead of polling it in a loop.
-                    let mhz = l.cached_display_hz().map(|hz| (hz * 1000.0).round() as u32);
-                    let interval = crate::window::poll_pace::validated_refresh_interval(mhz);
-                    l.backoff_step(BackoffEvent::At(now + interval));
-                } else {
-                    self.schedule_quiet_keep_active(now, request_immediate_redraw);
-                }
-                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 self.schedule_quiet_keep_active(now, request_immediate_redraw);
                 true
             }

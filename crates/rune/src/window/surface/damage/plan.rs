@@ -351,6 +351,10 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
     ) -> InlineImagePlan {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.synthetic_present = false;
+        }
         if size.0 == 0 || size.1 == 0 {
             self.shape = None;
             return InlineImagePlan {
@@ -501,6 +505,10 @@ impl Damage {
 
     /// A new swap chain: the next frame draws whole.
     pub(crate) fn reset(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.synthetic_present = false;
+        }
         self.shape = None;
     }
 

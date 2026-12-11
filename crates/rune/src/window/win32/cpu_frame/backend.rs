@@ -83,24 +83,17 @@ impl CpuFrameBackend for Win32CpuFrame {
             return Gate::Skip;
         };
         let now = crate::time::now();
-        let armed = l.backing_off(now);
+        if !owed && !handing && !cover_owed && !state.resizing && l.backing_off(now) {
+            return Gate::Skip;
+        }
         if !owed
             && !handing
             && !cover_owed
             && !state.resizing
             && !hidden
             && let SurfaceMode::Cpu { cpu, .. } = &mut l.native.mode
+            && cpu.pacing.step(Event::Redraw(now)) != Effect::Draw
         {
-            match cpu.pacing.step(Event::Redraw { now, armed }) {
-                Effect::Draw => {}
-                Effect::WakeAt(at) => {
-                    l.backoff_step(BackoffEvent::At(at));
-                    return Gate::Skip;
-                }
-                Effect::None => return Gate::Skip,
-            }
-        }
-        if !owed && !handing && !state.resizing && armed {
             return Gate::Skip;
         }
         l.timer_frame.drawn();
@@ -418,7 +411,8 @@ impl CpuFrameBackend for Win32CpuFrame {
         let scale_bits = (l.window.scale_factor() as f32).to_bits();
         let minimized = l.minimized();
         let on_cpu = matches!(l.native.mode, SurfaceMode::Cpu { .. });
-        let allow_async = !state.resizing && !host.app.rt().has_pending_after_presented() && on_cpu;
+        let needs_present = host.app.rt().has_pending_after_presented();
+        let allow_async = !state.resizing && !needs_present && on_cpu;
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) =
             &mut l.native.mode
         else {
@@ -437,7 +431,7 @@ impl CpuFrameBackend for Win32CpuFrame {
             let mut full_copied_hwnd = None;
             let (next, outcome) = cpu.shown.advance_render(
                 (width, height),
-                state.owed,
+                state.owed || needs_present,
                 cpu.shown_scale_bits != scale_bits,
                 cpu.backing_lost,
                 upload.present_rects,
@@ -461,6 +455,7 @@ impl CpuFrameBackend for Win32CpuFrame {
             );
             if cpu.shown == Shown::Copied((width, height))
                 && !state.owed
+                && !needs_present
                 && !cpu.backing_lost
                 && cpu.shown_scale_bits == scale_bits
                 && outcome == PresentOutcome::Empty
@@ -551,6 +546,10 @@ impl CpuFrameBackend for Win32CpuFrame {
         self.outcome == CpuRender::Unchanged
     }
 
+    fn after_presented_ready(&self, state: &CpuFrameState) -> bool {
+        state.presented
+    }
+
     fn painter_of(win: &mut Win) -> Option<&mut CpuPainter> {
         match &mut win.native.mode {
             SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } => {
@@ -590,7 +589,16 @@ impl CpuFrameBackend for Win32CpuFrame {
     fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, _now: Instant) {
         let Some(l) = host.win.as_mut() else { return };
         let active = !state.hidden && !host.idle;
-        let pace_frame = active || state.presented;
+        let pace_frame = active
+            || state.presented
+            || (self.unchanged()
+                && win32_cpu_rest_visible(
+                    host.life,
+                    l.minimized(),
+                    state.hidden,
+                    host.native_handle.is_concealed(),
+                    l.native.cloak.held(),
+                ));
         let mhz = pace_frame
             .then(|| l.cached_display_hz())
             .flatten()
@@ -606,12 +614,10 @@ impl CpuFrameBackend for Win32CpuFrame {
             } else {
                 Event::Stop
             };
-            if let Effect::WakeAt(at) = cpu.pacing.step(event) {
-                l.backoff_step(BackoffEvent::At(at));
-            }
+            cpu.pacing.step(event);
         }
         if !active {
-            l.stop_pacing();
+            l.clear_frame_cap_deferred();
         }
         host.meter.set_pacing(l.pacing_state(active));
     }

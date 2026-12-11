@@ -1,0 +1,450 @@
+//! Submit the encoded window frame and record its presentation.
+
+use super::*;
+
+#[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::window::host) fn submit_and_present_window(
+    host: &mut Host,
+    prepared: PreparedWindowFrame,
+    looped: Option<&Vec<u32>>,
+    profile: &mut FrameProfile,
+    encoded: &mut Option<Instant>,
+    drawable: &mut Option<u64>,
+    present_returned: &mut Option<Instant>,
+    encoded_present_frame_id_out: &mut Option<crate::present::FrameId>,
+    #[cfg(target_os = "macos")] transactional: bool,
+    info: &StepInfo,
+) -> Instant {
+    // macOS: the first frame of a window already on screen is taken as finished when it is
+    // presented. The GPU takes 9,000 to 18,000 µs over it (an M4's, by the command buffer's own
+    // GPU times), and the UI thread has AppKit's launch work, the next frame and input to get
+    // to meanwhile. A frame a hidden window prepares still waits for the GPU: a reveal shows it.
+    #[cfg(target_os = "macos")]
+    let waits = host.launcher()
+        || !host.life.shown()
+        || std::env::var_os("RUNE_FIRST_FRAME_WAITS").is_some();
+    #[cfg(not(target_os = "macos"))]
+    let waits = true;
+    // Unpack so `frame` (the live `wgpu::SurfaceTexture`) can always be dropped BEFORE any
+    // terminal surface/GPU teardown runs (`note_frame_texture_released`).
+    let PreparedWindowFrame {
+        frame,
+        view,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        mut encoder,
+        size,
+        whole_why,
+        present_rect,
+        mut capture,
+        encoded_present_frame_id,
+        pose_only,
+        ..
+    } = prepared;
+    if host.poll_device_for_terminal_loss()
+        || host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost())
+    {
+        crate::window::host::draw::gpu_telemetry::on_gpu_submit_aborted(host);
+        if let Some(fid) = encoded_present_frame_id {
+            host.retire_failed_retained_frame(
+                fid,
+                pose_only,
+                crate::present::PoseRejectReason::SurfaceOrDeviceLost,
+            );
+        }
+        *encoded_present_frame_id_out = None;
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
+                host.frame_capture.send(id, res)
+            });
+        }
+        drop((encoder, view, frame));
+        host.note_frame_texture_released();
+        return crate::time::now();
+    }
+    #[cfg(target_os = "linux")]
+    let readback = {
+        let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+            crate::window::host::draw::gpu_telemetry::on_gpu_submit_aborted(host);
+            if let Some(batch) = capture.take() {
+                batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
+                    host.frame_capture.send(id, res)
+                });
+            }
+            drop((encoder, view, frame));
+            host.note_frame_texture_released();
+            return crate::time::now();
+        };
+        crate::window::linux::handover::readback(l, gpu, &mut encoder, &frame)
+    };
+    let Some((gpu, renderer)) = host.gpu.as_mut() else {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
+                host.frame_capture.send(id, res)
+            });
+        }
+        drop((encoder, view, frame));
+        host.note_frame_texture_released();
+        return crate::time::now();
+    };
+    {
+        let _submit = StageGuard::enter(FrameStage::Submit);
+        renderer.submit(&gpu.queue, encoder);
+    }
+    renderer.finish_gpu_timer_submit(&gpu.queue);
+    // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
+    // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
+    // either `Terminal` or `Recover`.
+    drop(view);
+    let terminal_lost = host.poll_device_for_terminal_loss();
+    let gpu_lost = host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
+    if !crate::render::loss_latch::should_present_after_submit(gpu_lost, terminal_lost) {
+        if let Some(fid) = encoded_present_frame_id {
+            host.retire_failed_retained_frame(
+                fid,
+                pose_only,
+                crate::present::PoseRejectReason::SurfaceOrDeviceLost,
+            );
+        }
+        *encoded_present_frame_id_out = None;
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
+                host.frame_capture.send(id, res)
+            });
+        }
+        drop(frame);
+        host.note_frame_texture_released();
+        return crate::time::now();
+    }
+    let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
+                host.frame_capture.send(id, res)
+            });
+        }
+        drop(frame);
+        host.note_frame_texture_released();
+        return crate::time::now();
+    };
+    if let Some(batch) = capture.take() {
+        batch.spawn_native(gpu.clone(), host.frame_capture.sink());
+    }
+    profile.mark_submitted();
+    crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
+    *encoded = host.frame_reports.stamp();
+    let mut present_stage = StageGuard::enter(FrameStage::Present);
+    l.window.pre_present_notify();
+    #[cfg(target_os = "macos")]
+    {
+        let rt = host.app.rt();
+        let (draws, scale) = crate::system_material::present_draws(rt);
+        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        let (dc_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.clock);
+        let native = &mut l.native;
+        native.dot_cycles.present(dc_draws, scale, rt_clock, || {
+            native.native_views.present(nv_draws, scale, || {
+                native
+                    .materials
+                    .present(draws, scale, || gpu.queue.present(frame))
+            })
+        });
+    }
+    #[cfg(target_os = "windows")]
+    if !gpu.forces_whole_frames()
+        && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
+        // SAFETY: only names the rectangles the next present changed.
+        && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }
+    {
+        let mut buf = [windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        }; crate::render::MAX_RECTS];
+        for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
+            *d = windows::Win32::Foundation::RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+        }
+        hal.set_present_rects(&buf[..rects.len()]);
+    }
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    if host.wayland
+        && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
+    {
+        damage::vulkan_present::set_present_rects(surface, rects);
+    }
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    if host.wayland
+        && let Some(blur) = l.native.wayland_backdrop.as_mut()
+    {
+        let rt = host.app.rt();
+        blur.sync_frame_materials(
+            host.window_backdrop,
+            host.options.transparent,
+            l.surface.is_some().then_some(l.config.alpha_mode),
+            false,
+            (l.config.width, l.config.height),
+            rt.window_scale(),
+            rt.paint.wayland_material_blurs(),
+            rt.paint.has_materials(),
+            false,
+        );
+    }
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    if host.wayland
+        && (host.frame_presented.wanted()
+            || host.app.rt().has_pending_after_presented()
+            || host.after_presented.has_pending_wayland_presentation()
+            || host.app.rt().wants_present_feedback())
+    {
+        if l.native.wayland_present.is_none() && !l.native.wayland_present_probed {
+            l.native.wayland_present_probed = true;
+            l.native.wayland_present =
+                crate::platform::wayland::presentation::SurfacePresentation::for_window(&l.window);
+        }
+        if let Some(wp) = l.native.wayland_present.as_mut() {
+            *drawable = wp.request_feedback();
+        }
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    )))]
+    let _ = drawable;
+    #[cfg(target_os = "windows")]
+    if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) {
+        let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
+        l.native.native_views.sync(hwnd, nv_draws);
+    }
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    let materials_ok = {
+        let rt = host.app.rt();
+        let draws = crate::system_material::windows_present_draws(rt);
+        let dark = rt.env.system_dark;
+        let native = &mut l.native;
+        native
+            .materials
+            .present(draws, dark, native.mode.handover_mut(), || {
+                gpu.queue.present(frame);
+            })
+    };
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "windows-system-material")
+    )))]
+    gpu.queue.present(frame);
+    present_stage.end();
+    // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
+    host.note_frame_texture_released();
+    *present_returned = host.frame_reports.stamp();
+    let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+        return crate::time::now();
+    };
+    #[cfg(x11)]
+    if !host.wayland {
+        crate::platform::x11::resize_sync::ack_after_present(&l.window);
+    }
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    if !materials_ok {
+        host.app.rt_mut().paint.set_windows_acrylic_materials(false);
+        l.request_redraw();
+    }
+    // A window that opened on the CPU is the GPU's from this frame (`linux::handover`).
+    #[cfg(target_os = "linux")]
+    crate::window::linux::handover::handed(l, gpu, readback);
+    #[cfg(target_os = "windows")]
+    l.native.slot.presented_surface(l.surface.as_ref());
+    #[cfg(target_os = "windows")]
+    if (host.frame_presented.wanted()
+        || host.app.rt().has_pending_after_presented()
+        || host.app.rt().wants_present_feedback())
+        && !gpu.is_lost()
+        && let Some(surface) = l.surface.as_ref()
+    {
+        let hz = crate::window::host::draw::display_hz(l);
+        *drawable = l
+            .native
+            .dxgi_present
+            .record_present(surface, crate::time::now(), hz);
+    }
+    let mut idle_wait = FrameIdleWait::default();
+    #[cfg(target_os = "windows")]
+    let mut terminal_commit_error = None;
+    // A swap chain made again on a handed-over window's visual takes over now (`cpu_frame`).
+    #[cfg(target_os = "windows")]
+    if matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
+        && idle_wait.wait_live(
+            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || gpu.is_lost(),
+        )
+        && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
+    {
+        if let Err(error) = handover.commit() {
+            let msg = format!("the window's new swap chain couldn't take over: {error}");
+            terminal_commit_error = crate::window::host::create::handle_rebind_commit_failure(
+                l,
+                handover,
+                host.terminal_loss.is_terminal(),
+                error,
+            );
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                Some(host.native_handle.key()),
+                &msg,
+            );
+        } else {
+            l.native.mode = handover::SurfaceMode::Handed { handover };
+        }
+    }
+    // Synchronized drag resize exit (`RUNE_RESIZE_SYNC=1`): once this normal flip-model frame
+    // finishes on the GPU, re-attach DirectComposition and free drag resources.
+    #[cfg(target_os = "windows")]
+    let drag_exit_completed = if l.native.resize_sync.is_leaving() {
+        Some(idle_wait.wait_live(
+            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || gpu.is_lost(),
+        ))
+    } else {
+        None
+    };
+    // The frame landed with this present; later ones needn't wait for a transaction.
+    #[cfg(target_os = "macos")]
+    if !FrameMove::moving(&host.frame_move) {
+        l.present_with_transaction(false);
+    }
+    if !l.first_frame.ready() && !waits && l.first_frame.deadline().is_none() {
+        if !gpu.is_lost() {
+            l.first_frame.gpu_done();
+            gpu.queue
+                .on_submitted_work_done(|| crate::marks::mark("frame.first.gpu_done"));
+        }
+    } else if !l.first_frame.ready()
+        && idle_wait.wait_live(
+            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || gpu.is_lost(),
+        )
+    {
+        l.first_frame.gpu_done();
+        crate::marks::mark("frame.first.gpu_done");
+        #[cfg(target_os = "windows")]
+        crate::platform::win32::unidle_d3d_threads_soon();
+    }
+    // The window shows once the GPU has finished a frame matching its current size.
+    #[cfg(target_os = "windows")]
+    if l.surface_ok
+        && l.native.cloak.held()
+        && {
+            let inner = l.window.inner_size();
+            crate::platform::win32::Cloak::size_matches(
+                (l.config.width, l.config.height),
+                (inner.width, inner.height),
+                crate::window::surface::max_surface_dim(Some(gpu)),
+            )
+        }
+        && idle_wait.wait_live(
+            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || gpu.is_lost(),
+        )
+    {
+        l.native
+            .cloak
+            .lift(&l.window, host.native_handle.is_concealed());
+        crate::marks::mark("window.shown");
+    }
+    // The frame reached the screen only if the device stayed alive through submit, present, and
+    // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
+    let present_ok =
+        finalize_present_retries(gpu.is_lost() || !l.surface_ok, &mut l.surface_retries);
+    if present_ok {
+        if pose_only && let Some(fid) = encoded_present_frame_id {
+            host.note_retained_pose_submit_succeeded(fid);
+        }
+        *encoded_present_frame_id_out = encoded_present_frame_id;
+    } else {
+        if let Some(fid) = encoded_present_frame_id {
+            host.retire_failed_retained_frame(
+                fid,
+                pose_only,
+                crate::present::PoseRejectReason::SurfaceOrDeviceLost,
+            );
+        }
+        *encoded_present_frame_id_out = None;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(reason) = terminal_commit_error {
+        host.fail_terminal_rebind_commit(reason);
+        return crate::time::now();
+    }
+    let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+        return crate::time::now();
+    };
+    if present_ok {
+        #[cfg(all(target_os = "windows", feature = "media"))]
+        l.native
+            .video_layers
+            .drawn(l.native.mode.handover(), |key| {
+                renderer.surface_drew_isolated(key)
+            });
+        l.note_gpu_frame_presented();
+        #[cfg(target_os = "macos")]
+        if let Some(shadow) = &l.native.shadow {
+            shadow.presented(transactional);
+        }
+        renderer.warm_effects(&gpu.device);
+        #[cfg(target_os = "linux")]
+        crate::render::flush_pipeline_cache_async(&gpu.device);
+        let damage = present_rect.as_deref().map(|rects| {
+            if l.damage.synthetic_present && whole_why.is_none() {
+                &[][..]
+            } else {
+                rects
+            }
+        });
+        submit_gpu_subtree_captures(host);
+        host.app
+            .rt_mut()
+            .record_gpu_present_damage(present_rect.as_deref(), whole_why);
+        crate::window::host::draw::gpu_telemetry::on_gpu_frame_presented(
+            host, damage, whole_why, size,
+        );
+    } else {
+        host.app
+            .rt_mut()
+            .fail_gpu_subtree_captures(&mut host.subtree_readbacks, "GPU device lost");
+    }
+    #[cfg(feature = "frame-profile")]
+    profile.build_frame(
+        host,
+        info.animating,
+        looped,
+        present_rect.map(|r| r.to_vec()),
+    );
+    #[cfg(not(feature = "frame-profile"))]
+    let _ = (looped, info);
+    #[cfg(target_os = "windows")]
+    if let Some(completed) = drag_exit_completed {
+        host.finish_resize_sync_exit_frame(completed);
+    }
+    crate::time::now()
+}

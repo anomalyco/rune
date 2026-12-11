@@ -18,7 +18,8 @@ pub(super) enum CpuPacing {
 }
 
 pub(super) enum Event {
-    Redraw { now: Instant, armed: bool },
+    Redraw(Instant),
+    Due(Instant),
     Settled { until: Instant, idle: bool },
     Stop,
 }
@@ -27,52 +28,91 @@ pub(super) enum Event {
 pub(super) enum Effect {
     None,
     Draw,
-    WakeAt(Instant),
 }
 
 impl CpuPacing {
+    fn deadline(&self) -> Option<Instant> {
+        match *self {
+            Self::Animating { until }
+            | Self::Cooldown {
+                until,
+                pending_redraw: true,
+            } => Some(until),
+            _ => None,
+        }
+    }
+
     pub(super) fn step(&mut self, event: Event) -> Effect {
         match event {
-            Event::Redraw { now, armed } => match self {
+            Event::Redraw(now) => match self {
                 Self::Cooldown {
                     until,
                     pending_redraw,
                 } if now < *until => {
-                    if *pending_redraw && armed {
-                        Effect::None
-                    } else {
-                        *pending_redraw = true;
-                        Effect::WakeAt(*until)
-                    }
+                    *pending_redraw = true;
+                    Effect::None
                 }
-                Self::Animating { until } if now < *until => {
-                    if armed {
-                        Effect::None
-                    } else {
-                        Effect::WakeAt(*until)
-                    }
-                }
+                Self::Animating { until } if now < *until => Effect::None,
                 _ => {
                     *self = Self::Idle;
                     Effect::Draw
                 }
             },
-            Event::Settled { until, idle: true } => {
-                *self = Self::Cooldown {
-                    until,
-                    pending_redraw: false,
+            Event::Due(now) if self.deadline().is_some_and(|at| now >= at) => {
+                *self = Self::Idle;
+                Effect::Draw
+            }
+            Event::Due(_) => Effect::None,
+            Event::Settled { until, idle } => {
+                *self = if idle {
+                    Self::Cooldown {
+                        until,
+                        pending_redraw: false,
+                    }
+                } else {
+                    Self::Animating { until }
                 };
                 Effect::None
-            }
-            Event::Settled { until, idle: false } => {
-                *self = Self::Animating { until };
-                Effect::WakeAt(until)
             }
             Event::Stop => {
                 *self = Self::Idle;
                 Effect::None
             }
         }
+    }
+}
+
+impl super::Win {
+    pub(in crate::window) fn cpu_pace_deadline(&self) -> Option<Instant> {
+        match &self.native.mode {
+            super::SurfaceMode::Cpu { cpu, .. } | super::SurfaceMode::HandingOver { cpu, .. } => {
+                cpu.pacing.deadline()
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::window) fn take_cpu_pace_due(&mut self, now: Instant) -> bool {
+        match &mut self.native.mode {
+            super::SurfaceMode::Cpu { cpu, .. } | super::SurfaceMode::HandingOver { cpu, .. } => {
+                cpu.pacing.step(Event::Due(now)) == Effect::Draw
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop the old monitor's phase and cooldown. Return whether an outstanding
+    /// redraw needs rescheduling when the window is still visible.
+    pub(in crate::window) fn reset_cpu_pacing(&mut self) -> bool {
+        if let super::SurfaceMode::Cpu { cpu, .. } | super::SurfaceMode::HandingOver { cpu, .. } =
+            &mut self.native.mode
+        {
+            let pending = cpu.pacing.deadline().is_some();
+            cpu.pacing.step(Event::Stop);
+            cpu.grid = RefreshGrid::default();
+            return pending;
+        }
+        false
     }
 }
 

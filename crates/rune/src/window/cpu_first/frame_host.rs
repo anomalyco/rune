@@ -180,6 +180,9 @@ pub(in crate::window) trait CpuFrameBackend {
     fn unchanged(&self) -> bool {
         false
     }
+    fn after_presented_ready(&self, _state: &CpuFrameState) -> bool {
+        true
+    }
     fn painter_of(win: &mut Win) -> Option<&mut CpuPainter>;
     fn after_submit(&mut self, _host: &mut Host, _info: &StepInfo) {}
     fn settle_flags(&self, host: &Host, state: &CpuFrameState, info: &StepInfo) -> (bool, bool);
@@ -331,7 +334,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         if let Some(plan) = prepared.as_ref() {
             let rt = self.host.app.rt_mut();
             rt.record_presented_damage_u32(&plan.present_rects);
-            if B::RECORD_AFTER_PRESENTED {
+            if B::RECORD_AFTER_PRESENTED && self.backend.after_presented_ready(&self.state) {
                 let ids = rt.take_after_presented();
                 self.host
                     .record_window_presented(ids, Some(WaitKind::NextTurn { ready: false }));
@@ -398,22 +401,24 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
                 info.update_ms,
                 hidden,
             );
+            self.host.app.inspect_frame();
         }
-        self.host.app.inspect_frame();
         let (animating, rests) = self.backend.settle_flags(self.host, &self.state, info);
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
         let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
         let rt = self.host.app.rt();
-        self.host.idle = Presented::settle_core(
+        self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             rt,
             &l.config,
+            crate::window::surface::PresentedSurface::default(),
             animating,
             next_tick,
             rests,
             false,
+            cfg!(target_os = "macos"),
         );
         note_cpu_frame_rest(
             &mut self.host.rest,

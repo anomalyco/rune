@@ -25,4 +25,20 @@ fn unchanged_diff_marks_the_placeholder_before_it_becomes_a_present_rect() {
         }
     );
     assert!(damage.synthetic_present);
+    let whole = damage.plan_with(
+        None,
+        &[],
+        (0, 0),
+        [0.; 4],
+        1,
+        GlyphAtlas::default(),
+        [0.; 2],
+        true,
+        false,
+    );
+    assert!(matches!(whole, Plan::All("empty")));
+    assert!(!damage.synthetic_present);
+    damage.synthetic_present = true;
+    damage.reset();
+    assert!(!damage.synthetic_present);
 }
