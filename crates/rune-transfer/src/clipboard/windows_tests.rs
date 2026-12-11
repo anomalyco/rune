@@ -620,3 +620,62 @@ fn encode_drag_mime_maps_html_rtf_plain_and_preserves_custom_types() {
     assert_eq!(custom.target.registered_name(), Some("application/x-rune-note"));
     assert_eq!(custom.bytes.as_slice(), b"payload-1".as_slice());
 }
+
+#[test]
+fn windows_url_formats_encode_utf16le_ascii_fallback_and_round_trip() {
+    use super::offer::MIME_URI_LIST;
+    use super::windows::{
+        WIN_FORMAT_URL_A, WIN_FORMAT_URL_W, decode_url_a, decode_url_w, encode_drag_url,
+        encode_url_a, encode_url_w, win_format_name_to_mime,
+    };
+
+    assert_eq!(win_format_name_to_mime(WIN_FORMAT_URL_W), MIME_URI_LIST);
+    assert_eq!(win_format_name_to_mime(WIN_FORMAT_URL_A), MIME_URI_LIST);
+
+    // ASCII URL produces both UniformResourceLocatorW (UTF-16LE + NUL) and UniformResourceLocator (ASCII + NUL).
+    let ascii_url = "https://example.com/docs?q=1#top";
+    let wide = encode_url_w(ascii_url).expect("UTF-16LE URL");
+    let expected_wide: Vec<u8> = ascii_url
+        .encode_utf16()
+        .chain([0u16])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(wide, expected_wide);
+    assert_eq!(&wide[wide.len() - 2..], &[0u8, 0u8], "UniformResourceLocatorW must be UTF-16LE NUL-terminated");
+    assert_eq!(decode_url_w(&wide).as_deref(), Some(ascii_url));
+
+    let ansi = encode_url_a(ascii_url).expect("ASCII URL");
+    assert_eq!(ansi, b"https://example.com/docs?q=1#top\0");
+    assert_eq!(decode_url_a(&ansi).as_deref(), Some(ascii_url));
+
+    let ascii_drag = encode_drag_url(ascii_url);
+    assert_eq!(ascii_drag.len(), 2);
+    assert_eq!(ascii_drag[0].target, WinClipboardTarget::UrlW);
+    assert_eq!(ascii_drag[0].target.registered_name(), Some(WIN_FORMAT_URL_W));
+    assert_eq!(ascii_drag[0].bytes, expected_wide);
+    assert_eq!(ascii_drag[1].target, WinClipboardTarget::UrlA);
+    assert_eq!(ascii_drag[1].target.registered_name(), Some(WIN_FORMAT_URL_A));
+    assert_eq!(ascii_drag[1].bytes, ansi);
+
+    // Non-ASCII URL encodes UniformResourceLocatorW only (omitting ANSI UniformResourceLocator).
+    let unicode_url = "https://example.com/café";
+    let wide_u = encode_url_w(unicode_url).expect("unicode UTF-16LE URL");
+    assert_eq!(decode_url_w(&wide_u).as_deref(), Some(unicode_url));
+    assert_eq!(encode_url_a(unicode_url), None);
+    let unicode_drag = encode_drag_url(unicode_url);
+    assert_eq!(unicode_drag.len(), 1);
+    assert_eq!(unicode_drag[0].target, WinClipboardTarget::UrlW);
+    assert_eq!(unicode_drag[0].bytes, wide_u);
+
+    // Unsafe, local file://, or malformed URLs are rejected on encode and decode.
+    for bad in ["file:///C:/secret.txt", "javascript:alert(1)", "not a url", "https://a.com/\r\nb"] {
+        assert_eq!(encode_url_w(bad), None, "{bad:?}");
+        assert_eq!(encode_url_a(bad), None, "{bad:?}");
+        assert!(encode_drag_url(bad).is_empty(), "{bad:?}");
+        let bad_w: Vec<u8> = bad.encode_utf16().chain([0u16]).flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_url_w(&bad_w), None, "{bad:?}");
+        let mut bad_a = bad.as_bytes().to_vec();
+        bad_a.push(0);
+        assert_eq!(decode_url_a(&bad_a), None, "{bad:?}");
+    }
+}

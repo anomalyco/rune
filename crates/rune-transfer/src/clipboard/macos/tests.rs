@@ -482,3 +482,91 @@ fn read_all_preserves_offered_types_for_custom_and_undecoded_pasteboards() {
     pb.clearContents();
     assert!(read(&pb, true).is_none(), "cleared pasteboard returns None");
 }
+
+#[test]
+fn web_urls_write_public_url_and_url_name_and_round_trip() {
+    assert_eq!(
+        validated_web_url_string("https://example.com/docs?q=1#top").map(|s| s.to_string()),
+        Some("https://example.com/docs?q=1#top".to_owned()),
+    );
+    assert_eq!(
+        validated_web_url_string("https://example.com/café").map(|s| s.to_string()),
+        Some("https://example.com/caf%C3%A9".to_owned()),
+    );
+    for bad in [
+        "",
+        "not a url",
+        "file:///tmp/a.txt",
+        "javascript:alert(1)",
+        "https://[bad/",
+        "https://example.com/\r\nevil",
+    ] {
+        assert!(
+            validated_web_url_string(bad).is_none(),
+            "invalid URL must be safely rejected without crashing: {bad:?}"
+        );
+    }
+
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+    let content = ClipboardContent::default()
+        .with_url_and_title("https://example.com/docs", "Example Docs");
+    write(&pb, &content).unwrap();
+
+    // SAFETY: `pb` is a live private `NSPasteboard` and AppKit type constants are immutable statics.
+    unsafe {
+        assert_eq!(
+            pb.stringForType(NSPasteboardTypeURL).map(|s| s.to_string()),
+            Some("https://example.com/docs".to_owned()),
+        );
+        assert_eq!(
+            pb.stringForType(&NSString::from_str(UTI_URL_NAME))
+                .map(|s| s.to_string()),
+            Some("Example Docs".to_owned()),
+        );
+        assert_eq!(
+            pb.stringForType(NSPasteboardTypeString).map(|s| s.to_string()),
+            Some("https://example.com/docs".to_owned()),
+        );
+    }
+    assert!(available_formats(&pb).iter().any(|t| t == MIME_URI_LIST));
+    assert_eq!(
+        read_format(&pb, MIME_URI_LIST).as_deref(),
+        Some(b"https://example.com/docs\r\n".as_slice()),
+    );
+
+    let back = read(&pb, true).expect("URL round-trip");
+    assert_eq!(back.text(), "https://example.com/docs");
+    assert_eq!(back.url(), Some("https://example.com/docs"));
+    assert_eq!(back.url_title(), Some("Example Docs"));
+
+    // Raw text/uri-list offer with an https:// line maps to native public.url + plain fallback,
+    // without putting a literal "text/uri-list" type on the macOS pasteboard.
+    let offer = ClipboardOffer::new().mime(MIME_URI_LIST, b"https://example.com/from-offer\r\n".to_vec());
+    write_offer(&pb, &offer).unwrap();
+    // SAFETY: `pb` is a live private `NSPasteboard` and AppKit type constants are immutable statics.
+    unsafe {
+        assert_eq!(
+            pb.stringForType(NSPasteboardTypeURL).map(|s| s.to_string()),
+            Some("https://example.com/from-offer".to_owned()),
+        );
+        assert_eq!(
+            pb.stringForType(NSPasteboardTypeString).map(|s| s.to_string()),
+            Some("https://example.com/from-offer".to_owned()),
+        );
+    }
+    assert!(
+        pb.dataForType(&NSString::from_str(MIME_URI_LIST)).is_none(),
+        "macOS pasteboard should use public.url rather than literal text/uri-list"
+    );
+    let back_offer = read(&pb, true).expect("offer URL round-trip");
+    assert_eq!(back_offer.url(), Some("https://example.com/from-offer"));
+
+    // File copies keep files() populated and url() empty.
+    let files = [PathBuf::from("/fixtures/a.txt")];
+    write(&pb, &ClipboardContent::default().with_files(files.clone())).unwrap();
+    let file_back = read(&pb, true).expect("file round-trip");
+    assert_eq!(file_back.files(), &files[..]);
+    assert_eq!(file_back.url(), None);
+}

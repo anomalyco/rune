@@ -354,3 +354,31 @@ fn supported_overlay_reflects_desktop_platforms_and_backing_capabilities() {
             && cfg!(x11));
     assert_eq!(supported_overlay_backing(false, false, false), expected_window);
 }
+
+#[test]
+fn drag_item_url_and_url_with_title_validate_and_track_non_empty() {
+    let link = DragItem::new().url("  https://example.com/docs?q=1  ");
+    assert!(!link.is_empty());
+    assert_eq!(link.url_str(), Some("https://example.com/docs?q=1"));
+    assert_eq!(link.url_title(), None);
+
+    let titled = DragItem::new().url_with_title("https://example.com", "  Rune\nDocs\0 ");
+    assert!(!titled.is_empty());
+    assert_eq!(titled.url_str(), Some("https://example.com"));
+    assert_eq!(titled.url_title(), Some("Rune Docs"));
+
+    // Replacing with url() clears the prior title.
+    let replaced = titled.url("https://example.org");
+    assert_eq!(replaced.url_str(), Some("https://example.org"));
+    assert_eq!(replaced.url_title(), None);
+
+    // Invalid, local file://, and script URLs are ignored.
+    let bad = DragItem::new()
+        .url("file:///etc/passwd")
+        .url("javascript:alert(1)")
+        .url("https://example.com/\r\nevil")
+        .url_with_title("not-a-url", "Ignored");
+    assert!(bad.is_empty());
+    assert_eq!(bad.url_str(), None);
+    assert_eq!(bad.url_title(), None);
+}

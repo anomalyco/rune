@@ -31,6 +31,8 @@ struct ClipboardExtras {
     rtf: Option<Wiped>,
     image: Option<ClipboardImage>,
     files: Vec<PathBuf>,
+    url: Option<Wiped>,
+    url_title: Option<Wiped>,
     web_files: Vec<WebFile>,
     custom: Vec<(String, Arc<[u8]>)>,
     offered_types: Vec<String>,
@@ -57,6 +59,8 @@ impl PartialEq for ClipboardContent {
             && self.rtf() == other.rtf()
             && self.image() == other.image()
             && self.files() == other.files()
+            && self.url() == other.url()
+            && self.url_title() == other.url_title()
             && self.web_files() == other.web_files()
             && self.custom_slice() == other.custom_slice()
     }
@@ -76,6 +80,8 @@ pub struct ReadForms {
     /// [`ClipboardImage`] its pasteboard read produced instead of copying its PNG).
     pub image: Option<ClipboardImage>,
     pub files: Vec<PathBuf>,
+    pub url: Option<String>,
+    pub url_title: Option<String>,
     pub offered_types: Vec<String>,
 }
 
@@ -90,11 +96,24 @@ impl ClipboardContent {
     /// those advertised types with `has_plain() == false` and `text_forms() == None`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn from_read_forms(forms: ReadForms) -> Option<Self> {
-        let ReadForms { text, html, rtf, png, image, files, offered_types } = forms;
+        let ReadForms { text, html, rtf, png, image, files, url, url_title, offered_types } = forms;
         let html = html.filter(|h| !h.is_empty() && h.len() <= super::html::MAX_RICH_BYTES);
         let rtf = rtf.filter(|r| !r.is_empty() && r.len() <= super::html::MAX_RICH_BYTES);
         let image = image.or_else(|| png.and_then(ClipboardImage::from_png));
-        if text.is_none() && html.is_none() && rtf.is_none() && image.is_none() && files.is_empty() {
+        let url = url
+            .as_deref()
+            .and_then(super::uri_list::sanitize_url)
+            .map(str::to_owned);
+        let url_title = url
+            .as_ref()
+            .and_then(|_| url_title.as_deref().and_then(super::uri_list::sanitize_url_title));
+        if text.is_none()
+            && html.is_none()
+            && rtf.is_none()
+            && image.is_none()
+            && files.is_empty()
+            && url.is_none()
+        {
             return (!offered_types.is_empty())
                 .then(|| Self::default().with_offered_types(offered_types).into_offered_only());
         }
@@ -102,6 +121,7 @@ impl ClipboardContent {
         if let Some(html) = html { content = content.with_html(html); }
         if let Some(rtf) = rtf { content = content.with_rtf(rtf); }
         if let Some(image) = image { content = content.with_image(image); }
+        if let Some(url) = url { content = content.with_url_only(url, url_title); }
         Some(content.with_offered_types(offered_types))
     }
     #[cold]
@@ -134,6 +154,44 @@ impl ClipboardContent {
         if iter.peek().is_some() {
             self.extras_mut().files.extend(iter);
         }
+        self
+    }
+    /// Adds a non-file URL (`https://...`, `mailto:...`, etc.), written in the OS's native URL
+    /// format (`public.url` on macOS, `UniformResourceLocatorW` and `UniformResourceLocator` on
+    /// Windows, `text/uri-list` on Linux).
+    ///
+    /// When plain text is empty, populates it with the sanitized URL so plain-text paste targets
+    /// still receive the link string. Invalid, local `file://`, or script URLs are ignored.
+    pub fn with_url(mut self, url: impl AsRef<str>) -> Self {
+        if let Some(clean) = super::uri_list::sanitize_url(url.as_ref()) {
+            let owned = clean.to_owned();
+            if self.text.is_empty() {
+                self.text = Wiped(owned.clone());
+            }
+            let extras = self.extras_mut();
+            extras.url = Some(Wiped(owned));
+            extras.url_title = None;
+        }
+        self
+    }
+    /// Like [`Self::with_url`], with an optional display title (`public.url-name` on macOS).
+    pub fn with_url_and_title(mut self, url: impl AsRef<str>, title: impl AsRef<str>) -> Self {
+        if let Some(clean) = super::uri_list::sanitize_url(url.as_ref()) {
+            let owned = clean.to_owned();
+            if self.text.is_empty() {
+                self.text = Wiped(owned.clone());
+            }
+            let title = super::uri_list::sanitize_url_title(title.as_ref()).map(Wiped);
+            let extras = self.extras_mut();
+            extras.url = Some(Wiped(owned));
+            extras.url_title = title;
+        }
+        self
+    }
+    pub(super) fn with_url_only(mut self, url: String, title: Option<String>) -> Self {
+        let extras = self.extras_mut();
+        extras.url = Some(Wiped(url));
+        extras.url_title = title.map(Wiped);
         self
     }
     /// Adds or replaces an arbitrary MIME type (for example `x-special/gnome-copied-files` or
@@ -201,6 +259,16 @@ impl ClipboardContent {
     pub fn files(&self) -> &[PathBuf] {
         self.extras.as_deref().map_or(&[], |e| e.files.as_slice())
     }
+    /// The non-file URL on the clipboard (`public.url` on macOS, `UniformResourceLocatorW` /
+    /// `UniformResourceLocator` on Windows, non-`file://` `text/uri-list` on Linux), if any.
+    /// Like images and files, only pastes to a hook or `Tx::read_clipboard` carry it.
+    pub fn url(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.url.as_deref()).map(String::as_str)
+    }
+    /// Optional display title accompanying [`Self::url`] (`public.url-name` on macOS), if any.
+    pub fn url_title(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.url_title.as_deref()).map(String::as_str)
+    }
     /// The browser files a paste or drop on the web offered the focused field, at most
     /// [`MAX_WEB_FILES`](super::MAX_WEB_FILES), with no paths and no bytes read: call
     /// `WebFile::read` (wasm32) for the ones the app takes. Like the image, only hooks hear them (a
@@ -218,13 +286,14 @@ impl ClipboardContent {
         }
         self
     }
-    /// HTML, RTF, an image, files, or custom MIME forms beside the text.
+    /// HTML, RTF, an image, files, a URL, or custom MIME forms beside the text.
     pub fn is_rich(&self) -> bool {
         self.extras.as_deref().is_some_and(|e| {
             e.html.is_some()
                 || e.rtf.is_some()
                 || e.image.is_some()
                 || !e.files.is_empty()
+                || e.url.is_some()
                 || !e.web_files.is_empty()
                 || !e.custom.is_empty()
         })
@@ -267,6 +336,8 @@ impl ClipboardContent {
         if let Some(extras) = self.extras.as_deref_mut() {
             extras.image = None;
             extras.files.clear();
+            extras.url = None;
+            extras.url_title = None;
             extras.web_files.clear();
             extras.custom.clear();
         }
@@ -298,6 +369,7 @@ impl std::fmt::Debug for ClipboardContent {
             .field("rtf", &ex.and_then(|e| e.rtf.as_ref()).map(|r| r.len()))
             .field("image", &ex.and_then(|e| e.image.as_ref()))
             .field("files", &ex.map_or(0, |e| e.files.len()))
+            .field("url", &ex.and_then(|e| e.url.as_ref()).map(|u| u.len()))
             .field("web_files", &ex.map_or(0, |e| e.web_files.len()))
             .field("custom", &ex.map_or(0, |e| e.custom.len()))
             .finish()
