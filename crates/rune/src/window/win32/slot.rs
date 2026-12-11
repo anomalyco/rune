@@ -25,6 +25,8 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::PTP_WAIT;
 
 #[cfg(target_os = "windows")]
+mod poll;
+#[cfg(target_os = "windows")]
 mod tp_wait;
 
 #[cfg(target_os = "windows")]
@@ -34,9 +36,7 @@ use tp_wait::{
     unpack_result,
 };
 #[cfg(all(test, target_os = "windows"))]
-use tp_wait::{
-    TpContext, WAIT_FAILED_OUTCOME, pack_result, relative_filetime, tp_wait_callback,
-};
+use tp_wait::{TpContext, WAIT_FAILED_OUTCOME, pack_result, relative_filetime, tp_wait_callback};
 
 /// Persistent wake sink invoked on the Win32 thread-pool thread with the completed wait's
 /// monotonic ticket.
@@ -106,7 +106,10 @@ impl OwedWait {
         match self {
             Self::Fresh => Self::Fresh,
             Self::Continuing { started, .. } | Self::AfterDebtPaid { started, .. } => {
-                Self::Continuing { timeouts: 0, started }
+                Self::Continuing {
+                    timeouts: 0,
+                    started,
+                }
             }
         }
     }
@@ -145,7 +148,11 @@ impl OwedWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitKind {
     /// Ordinary backpressure wait toward `timeout_budget(probes)`.
-    Normal { timeouts: u32, probes: u32, surplus: u32 },
+    Normal {
+        timeouts: u32,
+        probes: u32,
+        surplus: u32,
+    },
     /// Post-debt-repayment wait (`surplus == 0`): a signal draws normally, whereas
     /// `AFTER_DEBT_RECOVERY_TIMEOUTS` consecutive timeouts request swap-chain recreation.
     AfterDebtPaid { timeouts: u32 },
@@ -177,10 +184,18 @@ pub(crate) enum SlotState {
     Probing { probes: u32, surplus: u32 },
     /// A frame was presented: the next draw must first repay `surplus` unpaid-present releases
     /// (if any) and then take one permit for itself from the waitable semaphore.
-    Owed { wait: OwedWait, probes: u32, surplus: u32 },
+    Owed {
+        wait: OwedWait,
+        probes: u32,
+        surplus: u32,
+    },
     /// `Owed`, and the reusable thread-pool wait is currently armed for `ticket`, having first
     /// entered `Waiting` at `started`.
-    Waiting { ticket: u64, kind: WaitKind, started: Instant },
+    Waiting {
+        ticket: u64,
+        kind: WaitKind,
+        started: Instant,
+    },
 }
 
 /// One surface's swap chain, as the next frame sees it: an app window's or an overlay's.
@@ -330,7 +345,15 @@ impl Slot {
     /// Creates a slot with a persistent wake sink reused across all wait cycles with zero
     /// per-frame heap allocation.
     pub(crate) fn with_wake(wake: SlotWake) -> Self {
-        Self { wake: Some(wake), ..Self::default() }
+        Self {
+            wake: Some(wake),
+            ..Self::default()
+        }
+    }
+
+    /// A fallback probe must acquire and present to test swap-chain liveness.
+    pub(crate) fn probing(&self) -> bool {
+        matches!(self.state, SlotState::Probing { .. })
     }
 
     /// Whether a thread-pool wait is currently armed for swap-chain room.
@@ -370,7 +393,11 @@ impl Slot {
     /// Ensures `self.bound` holds a duplicated handle to `object`. Returns `false` when
     /// `DuplicateHandle` fails so callers never consume a permit or record unbound claims/debt.
     fn ensure_bound(&mut self, object: HANDLE) -> bool {
-        if self.bound.as_ref().is_some_and(|b| b.matches_object(object)) {
+        if self
+            .bound
+            .as_ref()
+            .is_some_and(|b| b.matches_object(object))
+        {
             return true;
         }
         match BoundHandle::duplicate_from(object) {
@@ -390,14 +417,19 @@ impl Slot {
         kind: WaitKind,
         started: Instant,
     ) -> Take {
-        if self.tp.as_ref().is_some_and(|tp| !tp.matches_object(object)) {
+        if self
+            .tp
+            .as_ref()
+            .is_some_and(|tp| !tp.matches_object(object))
+        {
             self.tp = None;
         }
         let need_new_tp = match (&self.tp, &wake_override) {
             (Some(tp), Some(w)) => !Arc::ptr_eq(&tp.context().wake, w),
-            (Some(tp), None) => {
-                self.wake.as_ref().is_none_or(|w| !Arc::ptr_eq(&tp.context().wake, w))
-            }
+            (Some(tp), None) => self
+                .wake
+                .as_ref()
+                .is_none_or(|w| !Arc::ptr_eq(&tp.context().wake, w)),
             (None, _) => true,
         };
         let tp = if need_new_tp {
@@ -417,7 +449,11 @@ impl Slot {
         let ticket = next_ticket(&mut self.next_ticket);
         tp.arm(ticket, timeout_ms);
         self.last_wait_us = None;
-        self.state = SlotState::Waiting { ticket, kind, started };
+        self.state = SlotState::Waiting {
+            ticket,
+            kind,
+            started,
+        };
         Take::Later
     }
 
@@ -434,229 +470,49 @@ impl Slot {
     }
 
     #[cfg(test)]
-    pub(crate) fn arm_after_present(&mut self, waitable: Option<HANDLE>) -> Take { self.poll_or_arm(waitable, WAIT_MS, None, true) }
-    #[cfg(test)]
-    pub(crate) fn arm_after_present_with_timeout(&mut self, waitable: Option<HANDLE>, timeout_ms: u32) -> Take { self.poll_or_arm(waitable, timeout_ms, None, true) }
-    #[cfg(test)]
-    pub(crate) fn take_persistent(&mut self, waitable: Option<HANDLE>) -> Take { self.poll_or_arm(waitable, WAIT_MS, None, false) }
-    #[cfg(test)]
-    pub(crate) fn take_persistent_with_timeout(&mut self, waitable: Option<HANDLE>, timeout_ms: u32) -> Take { self.poll_or_arm(waitable, timeout_ms, None, false) }
-    #[cfg(test)]
-    pub(crate) fn take(&mut self, waitable: Option<HANDLE>, wake: impl Fn() + Send + 'static) -> Take { self.take_with_timeout(waitable, WAIT_MS, wake) }
-    #[cfg(test)]
-    pub(crate) fn take_with_timeout(&mut self, waitable: Option<HANDLE>, timeout_ms: u32, wake: impl Fn() + Send + 'static) -> Take {
-        let wake = std::sync::Mutex::new(wake);
-        let sink: SlotWake = Arc::new(move |_| { (wake.lock().unwrap_or_else(|e| e.into_inner()))(); });
-        self.poll_or_arm(waitable, timeout_ms, Some(sink), false)
+    pub(crate) fn arm_after_present(&mut self, waitable: Option<HANDLE>) -> Take {
+        self.poll_or_arm(waitable, WAIT_MS, None, true)
     }
-
-    fn poll_or_arm(
+    #[cfg(test)]
+    pub(crate) fn arm_after_present_with_timeout(
         &mut self,
         waitable: Option<HANDLE>,
         timeout_ms: u32,
-        wake_override: Option<SlotWake>,
-        preserve_ready: bool,
     ) -> Take {
-        let Some(object) = waitable else {
-            self.clear_to_free();
-            return Take::Draw;
-        };
-        // Claims, waits, probes, and unpaid debt belong strictly to one kernel semaphore object
-        // (`CompareObjectHandles`). In-place `ResizeBuffers` duplicates match; a replaced kernel
-        // object drops stale claims/debt cleanly before proceeding on the new swap chain.
-        if self.bound.as_ref().is_some_and(|b| !b.matches_object(object)) {
-            let was_owed_take = !preserve_ready && matches!(self.state, SlotState::Owed { .. });
-            self.clear_to_free();
-            if was_owed_take {
-                self.state = SlotState::Owed { wait: OwedWait::Fresh, probes: 0, surplus: 0 };
-            }
-        }
-        match self.state {
-            SlotState::Free => {
-                if !preserve_ready {
-                    self.last_wait_us = None;
-                    if !self.ensure_bound(object) {
-                        self.clear_to_free();
-                        return Take::Draw;
-                    }
-                    match poll_once(object) {
-                        PollOnce::Signalled => self.state = SlotState::Claimed,
-                        PollOnce::TimedOut => self.bound = None,
-                        PollOnce::Failed => self.clear_to_free(),
-                    }
-                }
-                Take::Draw
-            }
-            SlotState::Ready => {
-                if !preserve_ready {
-                    self.state = SlotState::Claimed;
-                }
-                Take::Draw
-            }
-            SlotState::Claimed | SlotState::Probing { .. } => Take::Draw,
-            SlotState::Waiting { .. } => {
-                if self.tp.as_ref().is_some_and(|tp| tp.matches_object(object)) {
-                    Take::Later
-                } else {
-                    self.clear_to_free();
-                    Take::Draw
-                }
-            }
-            SlotState::Owed { wait, probes, surplus } => {
-                if !self.ensure_bound(object) {
-                    self.clear_to_free();
-                    return Take::Draw;
-                }
-                // Repay all unpaid probe/direct-present debt (`surplus`) BEFORE claiming a permit
-                // for the next draw so late releases never authorize an over-budget draw.
-                let (effective_wait, effective_probes, debt_just_cleared) =
-                    match repay_surplus(object, surplus) {
-                        RepayResult::Failed => {
-                            self.clear_to_free();
-                            return Take::Draw;
-                        }
-                        RepayResult::Pending { remaining, repaid_any } => {
-                            let (w, p) = if repaid_any { (wait.reset_timeouts(), 0) } else { (wait, probes) };
-                            let (timeouts, started) = w.timeouts_and_started();
-                            return self.arm_waiting(object, timeout_ms, wake_override, WaitKind::Normal { timeouts, probes: p, surplus: remaining }, started);
-                        }
-                        RepayResult::Cleared { repaid_any } => {
-                            if repaid_any {
-                                (wait.reset_timeouts(), 0, true)
-                            } else {
-                                (wait, probes, false)
-                            }
-                        }
-                    };
-                match poll_once(object) {
-                    PollOnce::Signalled => {
-                        self.last_wait_us = effective_wait.elapsed_us(crate::time::now());
-                        self.state =
-                            if preserve_ready { SlotState::Ready } else { SlotState::Claimed };
-                        Take::Draw
-                    }
-                    PollOnce::TimedOut => {
-                        let (kind, started) = if debt_just_cleared {
-                            (WaitKind::AfterDebtPaid { timeouts: 0 }, effective_wait.started_or_now())
-                        } else if let OwedWait::AfterDebtPaid { timeouts, started } = effective_wait {
-                            (WaitKind::AfterDebtPaid { timeouts }, started)
-                        } else {
-                            let (timeouts, started) = effective_wait.timeouts_and_started();
-                            (WaitKind::Normal { timeouts, probes: effective_probes, surplus: 0 }, started)
-                        };
-                        self.arm_waiting(object, timeout_ms, wake_override, kind, started)
-                    }
-                    PollOnce::Failed => {
-                        self.clear_to_free();
-                        Take::Draw
-                    }
-                }
-            }
-        }
+        self.poll_or_arm(waitable, timeout_ms, None, true)
     }
-
-    /// The armed wait came back for `ticket`.
-    pub(crate) fn came_back(&mut self, ticket: u64) -> CameBack {
-        let SlotState::Waiting { ticket: active, kind, started } = self.state else {
-            return CameBack::Stale;
-        };
-        if ticket == 0 || ticket != active {
-            return CameBack::Stale;
-        }
-        let Some(tp) = self.tp.as_ref() else {
-            self.clear_to_free();
-            return CameBack::Failed;
-        };
-        let (done_ticket, outcome) = unpack_result(tp.context().completed.load(Ordering::Acquire));
-        if done_ticket != active || outcome == WAIT_PENDING {
-            return CameBack::Stale;
-        }
-        match outcome {
-            WAIT_SIGNALLED => match kind {
-                WaitKind::AfterDebtPaid { .. } | WaitKind::Normal { surplus: 0, .. } => {
-                    self.last_wait_us = Some(elapsed_us(started, crate::time::now()));
-                    self.state = SlotState::Ready;
-                    CameBack::Ready
-                }
-                WaitKind::Normal { surplus, .. } => {
-                    // The signalled threadpool wait already consumed one permit: apply it to
-                    // `surplus` first, repay any extra available debt, and only authorize `Ready`
-                    // if debt reaches 0 AND one more permit is available for the new draw.
-                    let remaining = match repay_surplus(tp.dup, surplus - 1) {
-                        RepayResult::Cleared { .. } => 0,
-                        RepayResult::Pending { remaining, .. } => remaining,
-                        RepayResult::Failed => {
-                            self.clear_to_free();
-                            return CameBack::Failed;
-                        }
-                    };
-                    if remaining == 0 {
-                        match poll_once(tp.dup) {
-                            PollOnce::Signalled => {
-                                self.last_wait_us = Some(elapsed_us(started, crate::time::now()));
-                                self.state = SlotState::Ready;
-                                return CameBack::Ready;
-                            }
-                            PollOnce::TimedOut => {}
-                            PollOnce::Failed => {
-                                self.clear_to_free();
-                                return CameBack::Failed;
-                            }
-                        }
-                    }
-                    let wait = if remaining == 0 {
-                        OwedWait::AfterDebtPaid { timeouts: 0, started }
-                    } else {
-                        OwedWait::Continuing { timeouts: 0, started }
-                    };
-                    self.state = SlotState::Owed { wait, probes: 0, surplus: remaining };
-                    CameBack::DebtPaid
-                }
-            },
-            WAIT_TIMED_OUT => match kind {
-                WaitKind::AfterDebtPaid { timeouts } => {
-                    const AFTER_DEBT_RECOVERY_TIMEOUTS: u32 = 5;
-                    let next = timeouts.saturating_add(1);
-                    if next >= AFTER_DEBT_RECOVERY_TIMEOUTS {
-                        // Probe retired and 500 ms passed with no older signal: ask the host to
-                        // recreate the swap chain with a fresh semaphore (never mint an uncharged permit).
-                        self.last_wait_us = Some(elapsed_us(started, crate::time::now()));
-                        self.state = SlotState::Owed {
-                            wait: OwedWait::Continuing { timeouts: 0, started },
-                            probes: 0,
-                            surplus: 0,
-                        };
-                        CameBack::RecreateSurface
-                    } else {
-                        self.state = SlotState::Owed {
-                            wait: OwedWait::AfterDebtPaid { timeouts: next, started },
-                            probes: 0,
-                            surplus: 0,
-                        };
-                        CameBack::TimedOut
-                    }
-                }
-                WaitKind::Normal { timeouts, probes, surplus } => {
-                    let next_timeouts = timeouts.saturating_add(1);
-                    if next_timeouts >= timeout_budget(probes) {
-                        self.state =
-                            SlotState::Probing { probes: probes.saturating_add(1), surplus };
-                        CameBack::Probe
-                    } else {
-                        self.state = SlotState::Owed {
-                            wait: OwedWait::Continuing { timeouts: next_timeouts, started },
-                            probes,
-                            surplus,
-                        };
-                        CameBack::TimedOut
-                    }
-                }
-            },
-            _ => {
-                self.clear_to_free();
-                CameBack::Failed
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn take_persistent(&mut self, waitable: Option<HANDLE>) -> Take {
+        self.poll_or_arm(waitable, WAIT_MS, None, false)
+    }
+    #[cfg(test)]
+    pub(crate) fn take_persistent_with_timeout(
+        &mut self,
+        waitable: Option<HANDLE>,
+        timeout_ms: u32,
+    ) -> Take {
+        self.poll_or_arm(waitable, timeout_ms, None, false)
+    }
+    #[cfg(test)]
+    pub(crate) fn take(
+        &mut self,
+        waitable: Option<HANDLE>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Take {
+        self.take_with_timeout(waitable, WAIT_MS, wake)
+    }
+    #[cfg(test)]
+    pub(crate) fn take_with_timeout(
+        &mut self,
+        waitable: Option<HANDLE>,
+        timeout_ms: u32,
+        wake: impl Fn() + Send + 'static,
+    ) -> Take {
+        let wake = std::sync::Mutex::new(wake);
+        let sink: SlotWake = Arc::new(move |_| {
+            (wake.lock().unwrap_or_else(|e| e.into_inner()))();
+        });
+        self.poll_or_arm(waitable, timeout_ms, Some(sink), false)
     }
 
     /// A frame was presented on `surface`. Preserves consecutive fallback-probe count when granted
@@ -669,7 +525,11 @@ impl Slot {
     #[cfg(test)]
     pub(crate) fn presented(&mut self) {
         if matches!(self.state, SlotState::Free) {
-            self.state = SlotState::Owed { wait: OwedWait::Fresh, probes: 0, surplus: 0 };
+            self.state = SlotState::Owed {
+                wait: OwedWait::Fresh,
+                probes: 0,
+                surplus: 0,
+            };
             return;
         }
         self.presented_waitable(None);
@@ -700,20 +560,27 @@ impl Slot {
 
     fn presented_waitable(&mut self, waitable: Option<HANDLE>) {
         if let Some(object) = waitable
-            && self.bound.as_ref().is_some_and(|b| !b.matches_object(object))
+            && self
+                .bound
+                .as_ref()
+                .is_some_and(|b| !b.matches_object(object))
         {
             self.clear_to_free();
         }
         let (probes, surplus) = match self.state {
             SlotState::Claimed | SlotState::Ready => {
-                if let Some(object) = waitable && !self.ensure_bound(object) {
+                if let Some(object) = waitable
+                    && !self.ensure_bound(object)
+                {
                     self.clear_to_free();
                     return;
                 }
                 (0, 0)
             }
             SlotState::Probing { probes, surplus } => {
-                if let Some(object) = waitable && !self.ensure_bound(object) {
+                if let Some(object) = waitable
+                    && !self.ensure_bound(object)
+                {
                     self.clear_to_free();
                     return;
                 }
@@ -723,11 +590,15 @@ impl Slot {
                 if waitable.is_none() {
                     return;
                 }
-                let Some(surplus) = self.apply_direct_debit(waitable, 0) else { return; };
+                let Some(surplus) = self.apply_direct_debit(waitable, 0) else {
+                    return;
+                };
                 (0, surplus)
             }
             SlotState::Owed { surplus, .. } => {
-                let Some(surplus) = self.apply_direct_debit(waitable, surplus) else { return; };
+                let Some(surplus) = self.apply_direct_debit(waitable, surplus) else {
+                    return;
+                };
                 (0, surplus)
             }
             SlotState::Waiting { ticket, kind, .. } => {
@@ -740,7 +611,9 @@ impl Slot {
                     WaitKind::AfterDebtPaid { .. } => 0,
                 };
                 if already_signalled {
-                    if let Some(object) = waitable && !self.ensure_bound(object) {
+                    if let Some(object) = waitable
+                        && !self.ensure_bound(object)
+                    {
                         self.clear_to_free();
                         return;
                     }
@@ -753,7 +626,11 @@ impl Slot {
                 }
             }
         };
-        self.state = SlotState::Owed { wait: OwedWait::Fresh, probes, surplus };
+        self.state = SlotState::Owed {
+            wait: OwedWait::Fresh,
+            probes,
+            surplus,
+        };
     }
 
     /// The swap chain was configured in place (`ResizeBuffers`): on success it is the same swap
@@ -777,22 +654,36 @@ impl Slot {
     }
 
     #[cfg(test)]
-    pub(crate) fn state(&self) -> SlotState { self.state }
+    pub(crate) fn state(&self) -> SlotState {
+        self.state
+    }
     #[cfg(test)]
     pub(crate) fn active_ticket(&self) -> Option<u64> {
-        match self.state { SlotState::Waiting { ticket, .. } => Some(ticket), _ => None }
+        match self.state {
+            SlotState::Waiting { ticket, .. } => Some(ticket),
+            _ => None,
+        }
     }
     #[cfg(test)]
     pub(crate) fn tp_matches_handle(&self, handle: HANDLE) -> bool {
         self.tp.as_ref().is_some_and(|tp| tp.matches_object(handle))
     }
     #[cfg(test)]
-    pub(crate) fn tp_wait_raw(&self) -> Option<PTP_WAIT> { self.tp.as_ref().map(|tp| tp.tp) }
+    pub(crate) fn tp_wait_raw(&self) -> Option<PTP_WAIT> {
+        self.tp.as_ref().map(|tp| tp.tp)
+    }
     #[cfg(test)]
     pub(crate) fn inject_test_outcome(&self, outcome: u8) {
-        let SlotState::Waiting { ticket, .. } = self.state else { panic!("expected SlotState::Waiting"); };
-        let tp = self.tp.as_ref().expect("expected ReusableTpWait while Waiting");
-        tp.context().completed.store(pack_result(ticket, outcome), Ordering::Release);
+        let SlotState::Waiting { ticket, .. } = self.state else {
+            panic!("expected SlotState::Waiting");
+        };
+        let tp = self
+            .tp
+            .as_ref()
+            .expect("expected ReusableTpWait while Waiting");
+        tp.context()
+            .completed
+            .store(pack_result(ticket, outcome), Ordering::Release);
     }
 }
 

@@ -41,8 +41,14 @@ impl DamageWholeReasons {
         match reason {
             "most of it changed" => self.most_changed = self.most_changed.saturating_add(1),
             "many changed" => self.many_changed = self.many_changed.saturating_add(1),
-            "reordered" => self.reordered = self.reordered.saturating_add(1),
+            "reordered" | "layer" | "backdrop blur" | "effect" | "surface" => {
+                self.reordered = self.reordered.saturating_add(1);
+            }
             "surface forces whole"
+            | "apple tbdr area"
+            | "apple tbdr size"
+            | "low fill rate uma area"
+            | "damage gate"
             | "legacy intel dx12"
             | "dx12 warp"
             | "whole frames"
@@ -53,8 +59,17 @@ impl DamageWholeReasons {
             | "drag resize sync" => {
                 self.surface_forces_whole = self.surface_forces_whole.saturating_add(1);
             }
-            "kept behind" | "no previous frame" | "a new swap chain" | "first" | "size"
-            | "clear" | "no copy or blit" | "empty" => {
+            "new size, colour or swap chain"
+            | "scroll"
+            | "scroll blit"
+            | "kept behind"
+            | "no previous frame"
+            | "a new swap chain"
+            | "first"
+            | "size"
+            | "clear"
+            | "no copy or blit"
+            | "empty" => {
                 self.kept_behind_or_init = self.kept_behind_or_init.saturating_add(1);
             }
             "glyph atlas" | "glyph atlas reset" | "glyph atlas fill" | "fade stops" => {
@@ -324,7 +339,10 @@ pub fn damage_area_pct(rects: &[[i32; 4]], size: (u32, u32)) -> u8 {
         let h = (y1 - y0) as u64;
         area = area.saturating_add(w.saturating_mul(h));
     }
-    let clamped = area.min(total_px);
-    let pct = clamped.saturating_mul(100).saturating_add(total_px / 2) / total_px;
-    pct.min(100) as u8
+    if area == 0 {
+        return 0;
+    }
+    let area = u128::from(area.min(total_px));
+    let total = u128::from(total_px);
+    ((area * 100 + total / 2) / total).max(1) as u8
 }

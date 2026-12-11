@@ -22,18 +22,32 @@ fn instances_digest(instances: &[crate::render::Instance]) -> [u64; 2] {
     let mut h1 = (bytes.len() as u64).wrapping_mul(K2) ^ K0;
     let (chunks, rem) = bytes.as_chunks::<16>();
     for chunk in chunks {
-        let a = u64::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
-        let b = u64::from_ne_bytes([chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15]]);
+        let a = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let b = u64::from_ne_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
         h0 = (h0 ^ a).rotate_left(27).wrapping_mul(K1).wrapping_add(b);
-        h1 = (h1 ^ b).rotate_left(31).wrapping_mul(K2).wrapping_add(a ^ K0);
+        h1 = (h1 ^ b)
+            .rotate_left(31)
+            .wrapping_mul(K2)
+            .wrapping_add(a ^ K0);
     }
     if !rem.is_empty() {
         let mut tail = [0u8; 16];
         tail[..rem.len()].copy_from_slice(rem);
-        let a = u64::from_ne_bytes([tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7]]);
-        let b = u64::from_ne_bytes([tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15]]);
+        let a = u64::from_ne_bytes([
+            tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+        ]);
+        let b = u64::from_ne_bytes([
+            tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15],
+        ]);
         h0 = (h0 ^ a).rotate_left(27).wrapping_mul(K1).wrapping_add(b);
-        h1 = (h1 ^ b).rotate_left(31).wrapping_mul(K2).wrapping_add(a ^ K0);
+        h1 = (h1 ^ b)
+            .rotate_left(31)
+            .wrapping_mul(K2)
+            .wrapping_add(a ^ K0);
     }
     let mix = |mut x: u64| {
         x ^= x >> 30;
@@ -42,7 +56,10 @@ fn instances_digest(instances: &[crate::render::Instance]) -> [u64; 2] {
         x = x.wrapping_mul(K2);
         x ^ (x >> 31)
     };
-    [mix(h0 ^ h1.rotate_left(17)), mix(h1 ^ h0.rotate_left(43) ^ K0)]
+    [
+        mix(h0 ^ h1.rotate_left(17)),
+        mix(h1 ^ h0.rotate_left(43) ^ K0),
+    ]
 }
 
 /// Host surface presentation state beyond `wgpu::SurfaceConfiguration` that changes output pixels
@@ -59,7 +76,11 @@ pub(crate) struct PresentedSurface {
 
 #[inline]
 fn canon_f32_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
 }
 
 #[inline]
@@ -81,7 +102,10 @@ fn same_element_shader(
         && a.element_rect.map(canon_f32_bits) == b.element_rect.map(canon_f32_bits)
         && canon_f32_bits(a.scale) == canon_f32_bits(b.scale)
         && canon_f32_bits(a.time) == canon_f32_bits(b.time)
-        && a.params.iter().zip(&b.params).all(|(x, y)| x.map(canon_f32_bits) == y.map(canon_f32_bits))
+        && a.params
+            .iter()
+            .zip(&b.params)
+            .all(|(x, y)| x.map(canon_f32_bits) == y.map(canon_f32_bits))
         && a.textures.iter().zip(&b.textures).all(|(x, y)| {
             x.page == y.page
                 && x.flags == y.flags
@@ -297,7 +321,8 @@ impl Presented {
             return digest;
         }
         #[cfg(test)]
-        self.digest_computations.set(self.digest_computations.get() + 1);
+        self.digest_computations
+            .set(self.digest_computations.get() + 1);
         let digest = instances_digest(&rt.instances);
         if key.0 != 0 {
             self.digest_cache.set(Some((key, digest)));
@@ -330,7 +355,7 @@ impl Presented {
         Self::settle_core(this, rt.core(), config, moving, next_tick, rests, composed)
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows", target_os = "linux", target_os = "macos")))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     #[inline(always)]
     pub(crate) fn settle_core(
         this: &mut Option<Self>,
@@ -353,7 +378,7 @@ impl Presented {
         )
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn settle_surface(
         this: &mut Option<Self>,
@@ -365,8 +390,50 @@ impl Presented {
         rests: bool,
         composed: bool,
     ) -> bool {
+        Self::settle_with_policy(
+            this,
+            rt,
+            config,
+            surface,
+            moving,
+            next_tick,
+            rests,
+            composed,
+            Self::records_active_ticks(false),
+        )
+    }
+
+    /// Windows and Wayland step active redraws before acquire; macOS does so on its display link.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::window) const fn records_active_ticks(is_x11: bool) -> bool {
+        !is_x11
+            && cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                )
+            ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_with_policy(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        moving: bool,
+        next_tick: Option<crate::time::Instant>,
+        rests: bool,
+        composed: bool,
+        record_moving: bool,
+    ) -> bool {
         let idle = Self::runtime_idle(rt, moving, next_tick);
-        if Self::should_record_settle(rests, idle, cfg!(any(test, target_os = "macos"))) {
+        if Self::should_record_settle(rests, idle, record_moving) {
             Self::record_surface_inner(this, rt, config, surface, composed, idle);
         } else {
             Self::invalidate(this);
@@ -486,14 +553,25 @@ impl Presented {
             p.instances_len = rt.instances.len();
             p.instances_digest = p.digest_for(rt);
             #[cfg(feature = "media")]
-            p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
+            p.surfaces.extend(
+                rt.surfaces
+                    .iter()
+                    .map(crate::native_surface::SurfaceDraw::stamp),
+            );
             p.materials.extend_from_slice(rt.system_materials());
-            p.native_views.extend(rt.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
-            p.host_dot_cycles.extend_from_slice(rt.paint.host_dot_cycles());
+            p.native_views.extend(
+                rt.native_views()
+                    .iter()
+                    .map(crate::native_view::NativeViewDraw::stamp),
+            );
+            p.host_dot_cycles
+                .extend_from_slice(rt.paint.host_dot_cycles());
             p.element_shaders.extend_from_slice(rt.element_shaders());
             p.layer_masks.extend_from_slice(rt.layer_masks());
-            p.layer_motion_blurs.extend_from_slice(rt.layer_motion_blurs());
-            p.layer_drop_shadows.extend_from_slice(rt.layer_drop_shadows());
+            p.layer_motion_blurs
+                .extend_from_slice(rt.layer_motion_blurs());
+            p.layer_drop_shadows
+                .extend_from_slice(rt.layer_drop_shadows());
             p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
         }
         p.clear = clear;
@@ -538,7 +616,13 @@ impl Presented {
         animating: bool,
         next_tick: Option<crate::time::Instant>,
     ) -> bool {
-        self.unchanged_surface(rt, config, PresentedSurface::default(), animating, next_tick)
+        self.unchanged_surface(
+            rt,
+            config,
+            PresentedSurface::default(),
+            animating,
+            next_tick,
+        )
     }
 
     pub(crate) fn unchanged_surface(
@@ -658,18 +742,32 @@ impl Presented {
             && self.materials.as_slice() == rt.system_materials()
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
             && self.native_views.len() == rt.native_views().len()
-            && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
+            && self
+                .native_views
+                .iter()
+                .zip(rt.native_views())
+                .all(|(shown, draw)| *shown == draw.stamp())
             && {
                 #[cfg(feature = "media")]
                 {
                     self.surfaces.len() == rt.surfaces.len()
-                        && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
+                        && self
+                            .surfaces
+                            .iter()
+                            .zip(&rt.surfaces)
+                            .all(|(shown, draw)| *shown == draw.stamp())
                 }
                 #[cfg(not(feature = "media"))]
-                { true }
+                {
+                    true
+                }
             }
             && self.element_shaders.len() == rt.element_shaders().len()
-            && self.element_shaders.iter().zip(rt.element_shaders()).all(|(shown, draw)| same_element_shader(shown, draw))
+            && self
+                .element_shaders
+                .iter()
+                .zip(rt.element_shaders())
+                .all(|(shown, draw)| same_element_shader(shown, draw))
             && self.layer_masks.as_slice() == rt.layer_masks()
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
             && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
@@ -687,9 +785,9 @@ impl Presented {
     }
 }
 
-#[cfg(all(test, feature = "media"))]
-#[path = "presented_tests.rs"]
-mod tests;
 #[cfg(test)]
 #[path = "presented_surface_tests.rs"]
 mod surface_tests;
+#[cfg(all(test, feature = "media"))]
+#[path = "presented_tests.rs"]
+mod tests;

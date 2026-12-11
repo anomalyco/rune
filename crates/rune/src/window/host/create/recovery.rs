@@ -82,7 +82,8 @@ pub(in crate::window) fn on_rebind_commit_failure(
             match surface_retries.loss_retry(now, crate::gpu::fallback::Policy::Pinned, false) {
                 Some(at) => RebindCommitFailure::RetryAt(at),
                 None => {
-                    let _ = surface_retries.attempt(now, crate::gpu::fallback::Policy::Pinned, false);
+                    let _ =
+                        surface_retries.attempt(now, crate::gpu::fallback::Policy::Pinned, false);
                     RebindCommitFailure::LatchTerminal
                 }
             }
@@ -131,9 +132,9 @@ pub(in crate::window) fn handle_rebind_commit_failure(
             win.request_redraw();
             None
         }
-        RebindCommitFailure::LatchTerminal => {
-            Some(format!("the window's new swap chain couldn't take over: {error}"))
-        }
+        RebindCommitFailure::LatchTerminal => Some(format!(
+            "the window's new swap chain couldn't take over: {error}"
+        )),
     }
 }
 
@@ -216,10 +217,17 @@ pub(in crate::window) const fn plan_reattach_target(
         && matches!(input.policy, crate::gpu::fallback::Policy::Automatic)
         && rune_gpu::present_policy::warp_handover_prefers_hwnd(input.env_swapchain);
     if prefer_warp_hwnd {
-        return ReattachTargetPlan::WarpHwndFallback { drop_existing: has_existing };
+        return ReattachTargetPlan::WarpHwndFallback {
+            drop_existing: has_existing,
+        };
     }
-    if !matches!(input.swapchain_kind, wgpu::Dx12SwapchainKind::DxgiFromVisual) {
-        return ReattachTargetPlan::PlainHwnd { drop_existing: has_existing };
+    if !matches!(
+        input.swapchain_kind,
+        wgpu::Dx12SwapchainKind::DxgiFromVisual
+    ) {
+        return ReattachTargetPlan::PlainHwnd {
+            drop_existing: has_existing,
+        };
     }
     let desired_topmost = match input.desired_handover {
         super::gpu::DcompHandoverPlan::Create { topmost } => Some(topmost),
@@ -234,13 +242,17 @@ pub(in crate::window) const fn plan_reattach_target(
         {
             ReattachTargetPlan::ReuseHandover
         }
-        (Some(_), Some(topmost)) => {
-            ReattachTargetPlan::ReconstructHandover { drop_existing: true, topmost }
-        }
-        (None, Some(topmost)) => {
-            ReattachTargetPlan::ReconstructHandover { drop_existing: false, topmost }
-        }
-        (_, None) => ReattachTargetPlan::PlainHwnd { drop_existing: has_existing },
+        (Some(_), Some(topmost)) => ReattachTargetPlan::ReconstructHandover {
+            drop_existing: true,
+            topmost,
+        },
+        (None, Some(topmost)) => ReattachTargetPlan::ReconstructHandover {
+            drop_existing: false,
+            topmost,
+        },
+        (_, None) => ReattachTargetPlan::PlainHwnd {
+            drop_existing: has_existing,
+        },
     }
 }
 
@@ -267,8 +279,13 @@ impl Host {
     /// window exhausts its bounded `SurfaceRetries` budget on repeated first-present DComp commit
     /// failures.
     pub(in crate::window) fn fail_terminal_rebind_commit(&mut self, reason: String) {
-        self.app.rt_mut().fail_gpu_subtree_captures(&mut self.subtree_readbacks, &reason);
-        self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::SurfaceFailed, reason);
+        self.app
+            .rt_mut()
+            .fail_gpu_subtree_captures(&mut self.subtree_readbacks, &reason);
+        self.latch_loss_latch(
+            crate::render::loss_latch::GpuFailureKind::SurfaceFailed,
+            reason,
+        );
     }
 
     /// Revalidates this window's GPU and DirectComposition surface after a Windows session
@@ -278,12 +295,13 @@ impl Host {
     /// visuals mark the surface invalid and request a redraw (or remain suspended while `0x0` /
     /// minimized) so normal bounded recovery rebuilds them cleanly.
     pub(in crate::window) fn revalidate_surface(&mut self) {
-        if let Some(w) = self.win.as_ref() {
+        if let Some(w) = self.win.as_mut() {
             w.invalidate_display_hz();
         }
         let terminal_latched = self.poll_gpu_loss();
         let gpu_lost = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost());
-        let (cpu_draws, minimized, inner_size, handover_valid, surface_ok) = match self.win.as_ref() {
+        let (cpu_draws, minimized, inner_size, handover_valid, surface_ok) = match self.win.as_ref()
+        {
             Some(w) => {
                 let s = w.window.inner_size();
                 let cpu_draws = w.native.mode.cpu_draws();
@@ -292,7 +310,13 @@ impl Host {
                 } else {
                     w.native.mode.is_handover_valid()
                 };
-                (cpu_draws, w.minimized(), (s.width, s.height), handover_valid, w.surface_ok && w.surface.is_some())
+                (
+                    cpu_draws,
+                    w.minimized(),
+                    (s.width, s.height),
+                    handover_valid,
+                    w.surface_ok && w.surface.is_some(),
+                )
             }
             None => (false, false, (0, 0), true, true),
         };

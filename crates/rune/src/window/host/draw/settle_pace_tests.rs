@@ -121,7 +121,11 @@ fn unpaced_present_bounds_feedbackless_60hz_and_schedules_zero_idle_redraws() {
 
         // Settling idle clears any pending deadline and schedules 0 self-redraws.
         pace.on_idle();
-        assert_eq!(pace.deadline(), None, "idle window must arm zero self-redraw deadlines");
+        assert_eq!(
+            pace.deadline(),
+            None,
+            "idle window must arm zero self-redraw deadlines"
+        );
         assert!(!pace.take_due(end_2s + Duration::from_secs(10)));
     }
 }
@@ -135,8 +139,16 @@ fn unpaced_present_bounds_feedbackless_60hz_with_3ms_acquire_dispatch_delay() {
             Duration::from_micros(1_500),
             Duration::from_micros(500),
         ),
-        (Duration::ZERO, Duration::from_millis(3), Duration::from_millis(2)),
-        (Duration::from_millis(3), Duration::ZERO, Duration::from_millis(4)),
+        (
+            Duration::ZERO,
+            Duration::from_millis(3),
+            Duration::from_millis(2),
+        ),
+        (
+            Duration::from_millis(3),
+            Duration::ZERO,
+            Duration::from_millis(4),
+        ),
     ];
 
     for (dispatch_delay, acquire_delay, work) in cases {
@@ -217,7 +229,11 @@ fn unpaced_present_bounds_feedbackless_60hz_with_3ms_acquire_dispatch_delay() {
         );
 
         pace.on_idle();
-        assert_eq!(pace.deadline(), None, "idle window must arm zero self-redraw deadlines");
+        assert_eq!(
+            pace.deadline(),
+            None,
+            "idle window must arm zero self-redraw deadlines"
+        );
     }
 }
 
@@ -253,7 +269,11 @@ fn unpaced_present_allows_immediate_input_wake_and_ignores_external_bursts() {
     let input_at = now + Duration::from_millis(4);
     assert!(input_at < pending);
     pace.on_frame_begin(true);
-    assert_eq!(pace.deadline(), None, "immediate input wake must cancel stale deferred deadline");
+    assert_eq!(
+        pace.deadline(),
+        None,
+        "immediate input wake must cancel stale deferred deadline"
+    );
     let after_input = pace.on_present_non_idle(PresentTiming {
         frame_start: input_at,
         post_acquire: input_at,
@@ -363,9 +383,8 @@ fn wayland_presented_none_feedback_exits_unpaced_immediately() {
     // Late `Presented(None)` arriving while idle exits Unpaced without requesting a redraw.
     let (mut idle_pace, _) = enter_unpaced_60hz(t0);
     idle_pace.on_idle();
-    let woke_while_idle =
-        has_wayland_presented_feedback(&[(6, PresentedOutcome::Presented(None))])
-            && idle_pace.on_compositor_feedback();
+    let woke_while_idle = has_wayland_presented_feedback(&[(6, PresentedOutcome::Presented(None))])
+        && idle_pace.on_compositor_feedback();
     assert!(
         !woke_while_idle,
         "late Presented(None) while idle must never wake an idle window"
@@ -438,7 +457,10 @@ fn unpaced_present_hands_control_back_without_double_pacing_when_compositor_resu
             }
         }
     }
-    assert!(probe_triggered, "must periodically probe for restored compositor feedback");
+    assert!(
+        probe_triggered,
+        "must periodically probe for restored compositor feedback"
+    );
     probe.on_frame_begin(false);
     let real_vsync = due + TIMER_FRAME;
     let handoff = probe.on_present_non_idle(PresentTiming {
@@ -519,7 +541,11 @@ fn hardware_fifo_high_refresh_and_no_vsync_never_false_trigger_unpaced() {
     for i in 0..20u32 {
         let external = i == 0;
         hz240.on_frame_begin(external);
-        let start = if external { now } else { now + Duration::from_micros(3_200) };
+        let start = if external {
+            now
+        } else {
+            now + Duration::from_micros(3_200)
+        };
         let submitted = start + Duration::from_micros(967);
         let act = hz240.on_present_non_idle(PresentTiming {
             frame_start: start,
@@ -553,4 +579,22 @@ fn hardware_fifo_high_refresh_and_no_vsync_never_false_trigger_unpaced() {
         assert_eq!(no_vsync.deadline(), None);
         now += Duration::from_micros(200);
     }
+}
+#[test]
+fn unchanged_active_redraw_deadline_allows_earlier_external_frame() {
+    let now = crate::time::now();
+    let grid = grid_240hz(now);
+    let mut pace = UnpacedPresent::default();
+    pace.on_keep_active_unchanged(now, grid);
+    let due = pace.deadline().expect("unchanged frame needs another tick");
+    assert_eq!(due, now + grid.interval);
+    assert!(!pace.take_due(now));
+
+    pace.on_frame_begin(true);
+    assert_eq!(pace.deadline(), None);
+    assert!(!pace.take_due(due));
+
+    pace.on_keep_active_unchanged(due, grid);
+    assert!(pace.take_due(due + grid.interval));
+    assert_eq!(pace.deadline(), None);
 }
