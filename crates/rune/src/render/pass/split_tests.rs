@@ -449,14 +449,17 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
 fn gpu_draw_backdrop_blur_skips_composite_when_encode_batch_misses_first_bind() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let size = (160u32, 96u32);
+    let size = (192u32, 96u32);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    // Separate the two sigma=8 blurs by 48 px (> 26 px blur reach + 1 px pad) so they share one
+    // batch, and give both visible composite alpha so stale white pyramid pixels would show on
+    // the solid-black frame-2 target if composited.
     let instances = [
         Instance {
-            rect: [12.0, 16.0, 56.0, 56.0],
+            rect: [16.0, 16.0, 56.0, 56.0],
             radii: [0.0; 4],
-            fill: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
             border: [0.0; 4],
             params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
             uv: [0.0; 4],
@@ -464,9 +467,9 @@ fn gpu_draw_backdrop_blur_skips_composite_when_encode_batch_misses_first_bind() 
             fade: [0; 4],
         },
         Instance {
-            rect: [92.0, 16.0, 56.0, 56.0],
+            rect: [120.0, 16.0, 56.0, 56.0],
             radii: [0.0; 4],
-            fill: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
             border: [0.0; 4],
             params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
             uv: [0.0; 4],
@@ -512,7 +515,7 @@ fn gpu_draw_backdrop_blur_skips_composite_when_encode_batch_misses_first_bind() 
         passes_after_frame1,
         "skipped encode_batch must not record pyramid passes",
     );
-    for (label, x, y) in [("first batch member", 40u32, 44u32), ("second batch member", 120u32, 44u32)] {
+    for (label, x, y) in [("first batch member", 44u32, 44u32), ("second batch member", 148u32, 44u32)] {
         let i = ((y * size.0 + x) * 4) as usize;
         assert_eq!(
             &px[i..i + 4],
