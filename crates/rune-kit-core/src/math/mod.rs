@@ -23,6 +23,8 @@ use rune::{Color, Direction, El, Pixels, Waker, col, el};
 
 mod cache;
 mod raster;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod raster_web;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sandbox;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
