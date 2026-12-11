@@ -141,6 +141,7 @@ mod element_shader_suite {
     use crate::render::*;
     use rune_render::element_shader::abi::{UniformBlock, build_base, build_pipeline};
     use rune_render::element_shader::*;
+    mod prewarm_pending_tests;
     mod tests;
     #[cfg(not(target_arch = "wasm32"))]
     mod worker_tests;

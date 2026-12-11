@@ -551,7 +551,8 @@ impl RuntimeCore {
                     time,
                     params,
                     param_count,
-                );
+                )
+                .with_pending(shader.pending_mode());
                 marker.params[3] = crate::render::LAYER_SHADER_PARAM;
                 marker.uv = crate::render::pack_u64_f32(draw.state_hash);
                 self.paint.element_shaders.push(draw);

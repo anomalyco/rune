@@ -111,6 +111,7 @@ pub struct App<S: 'static> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    pub(crate) prewarm_shaders: Vec<crate::ShaderSpec>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) accessory: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -270,6 +271,7 @@ impl<S: 'static> App<S> {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_shaders: Vec::new(),
             accessory: false,
             standard_menus: false,
             keep_running: false,
@@ -392,6 +394,7 @@ impl<S: 'static> App<S> {
             };
             let (mut overlay, handle) = crate::overlay::OverlayHost::new(spec, state, &self.spec, defaults);
             overlay.set_prewarm_effects(self.prewarm_effects);
+            overlay.inherit_prewarm_shaders(&self.prewarm_shaders);
             if let Some(latch) = &self.gpu_loss_latch {
                 overlay.set_gpu_loss_latch(Some(Arc::clone(latch)));
             }

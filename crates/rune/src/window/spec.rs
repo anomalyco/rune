@@ -308,6 +308,9 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         prewarm_effects(effects: impl Into<crate::PrewarmEffects>);
+        /// Register custom [`ShaderSpec`](crate::ShaderSpec)s this window compiles ahead of their
+        /// first use, like [`App::prewarm_shaders`].
+        prewarm_shaders(specs: impl IntoIterator<Item = crate::ShaderSpec>);
         on_focus(f: fn(&mut S, bool, &mut crate::Tx));
         on_modifiers(f: fn(&mut S, crate::Mods, &mut crate::Tx));
         /// This window going off screen and back, like `App::on_visibility`.

@@ -67,6 +67,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) unfocused_period: Option<Option<std::time::Duration>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) prewarm_shaders: Option<Vec<crate::ShaderSpec>>,
     pub(crate) resize_anchor: ResizeAnchor,
     pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) fit_content_height: bool,
@@ -173,7 +175,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
             color_scheme: ColorScheme::System, window_backdrop: WindowBackdrop::None,
             srgb_blend: None, font_smoothing: None, vsync: None, ambient_period: None,
-            unfocused_period: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
+            unfocused_period: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
             fit_content_height: false, open_inactive: false, keep_running: false,
             on_created: None, on_ready: None, on_frame_encoded: None, on_frame_presented: None,
             on_frame_drawn: None, on_frame_stage: None, on_frame_observation: None, compositor: None,
@@ -391,6 +393,14 @@ impl<S: 'static> SharedWindowSpec<S> {
         self.options.position = None;
         self.placement.logical_position = None;
         self.placement.centered = true;
+        self
+    }
+
+    /// Registers custom [`ShaderSpec`](crate::ShaderSpec)s this shared window compiles ahead of
+    /// their first use, overriding the list inherited from [`App::prewarm_shaders`](crate::App::prewarm_shaders). Ignored on
+    /// `wasm32`.
+    pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }
 

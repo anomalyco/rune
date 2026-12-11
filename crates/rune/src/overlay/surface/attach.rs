@@ -126,6 +126,7 @@ impl OverlayCore {
             #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             { false }
         };
+        let prewarm_shaders = self.prewarm_shaders.clone();
         let params = crate::window::SurfaceParams {
             srgb_blend,
             frame_callback_paced,
@@ -137,6 +138,7 @@ impl OverlayCore {
                 |w| crate::window::window_frame_latency(self.frame_latency, w),
             ),
             prewarm_effects: self.prewarm_effects,
+            prewarm_shaders: &prewarm_shaders,
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let layer_scale = match &backing {

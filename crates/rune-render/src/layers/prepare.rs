@@ -46,7 +46,7 @@ impl Renderer {
         let had_unclosed = !self.layers.stack.is_empty();
         debug_assert!(!use_scoped || !had_unclosed, "scoped layer scan encountered unclosed layer");
         hide_unclosed(&mut self.layers.plan, &mut self.layers.stack, instances.len());
-        let isolate = self.check_layer_features(device);
+        let (isolate, shader_waiting_isolation) = self.check_layer_features(device);
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
             self.layers.cache_budget = next;
@@ -162,7 +162,7 @@ impl Renderer {
         });
         self.layers.cache_render_pending.store(pending_cache, std::sync::atomic::Ordering::Relaxed);
         self.layers.record_pages(instances);
-        self.layers.record_hazards(instances);
+        self.layers.record_hazards(instances, shader_waiting_isolation);
         self.refresh_layer_bindings(device);
         if before > 0 || !self.layers.plan.is_empty() { self.position_layer_surfaces(queue); }
         self.layers.plan_guard = if had_unclosed || self.layers.plan.is_empty() {
@@ -290,9 +290,9 @@ impl Renderer {
     /// Builds and checks the pipelines this frame's layers need (`breaker`), and plans the frame
     /// without the ones the device refused or hasn't taken yet: a dissolve as source-over, a blur
     /// unblurred. Whether layers can isolate; when they can't, each group draws in its parent.
-    fn check_layer_features(&mut self, device: &wgpu::Device) -> bool {
-        // Validate/compile any custom element shaders first; invalid or pending shaders clear
-        // `l.shader` so the layer falls back to drawing unshaded cleanly.
+    fn check_layer_features(&mut self, device: &wgpu::Device) -> (bool, bool) {
+        // Validate/compile any custom element shaders first: broken shaders fall back unshaded,
+        // while pending shaders either fall back unshaded (default) or hide the layer until ready.
         let has_shaders = self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some());
         if has_shaders {
             #[cfg(target_arch = "wasm32")]
@@ -301,21 +301,37 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             let sync_compile = self.layers.sync_element_shaders;
             let cache = self.layers.element_shaders.get_or_insert_with(|| element_shader::Cache::new(device, layer_fmt));
-            for l in &mut self.layers.plan {
-                if l.planned == Planned::Hidden { continue; }
-                let Some(idx) = l.shader else { continue };
-                let spec = &self.layers.pending_shaders[idx].spec;
+            for i in 0..self.layers.plan.len() {
+                if self.layers.plan[i].planned == Planned::Hidden { continue; }
+                if self.layers.plan[i].parent.is_some_and(|p| self.layers.plan[p].planned == Planned::Hidden) {
+                    self.layers.plan[i].planned = Planned::Hidden;
+                    self.layers.plan[i].shader = None;
+                    continue;
+                }
+                let Some(idx) = self.layers.plan[i].shader else { continue };
+                let draw = &self.layers.pending_shaders[idx];
+                let spec = &draw.spec;
+                let pending = draw.pending;
                 #[cfg(target_arch = "wasm32")]
-                let ready = cache.prepare_pipeline(device, spec, &wake).is_some();
+                let status = cache.prepare_pipeline_status(device, spec, &wake);
                 #[cfg(not(target_arch = "wasm32"))]
-                let ready = match (&self.frame_wake, sync_compile) {
+                let status = match (&self.frame_wake, sync_compile) {
                     (Some(wake), false) => {
-                        cache.prepare_pipeline_async(device, spec, &mut self.element_shader_worker, wake).is_some()
+                        cache.prepare_pipeline_async(device, spec, &mut self.element_shader_worker, wake)
                     }
-                    _ => cache.prepare_pipeline_sync_with_worker(device, spec, &mut self.element_shader_worker).is_some(),
+                    _ => cache.prepare_pipeline_sync_with_worker(device, spec, &mut self.element_shader_worker),
                 };
-                if !ready {
-                    l.shader = None;
+                match status {
+                    element_shader::PipelineStatus::Ready(_) => {}
+                    element_shader::PipelineStatus::Pending => {
+                        self.layers.plan[i].shader = None;
+                        if pending == element_shader::ShaderPending::Hidden {
+                            self.layers.plan[i].planned = Planned::Hidden;
+                        }
+                    }
+                    element_shader::PipelineStatus::Broken => {
+                        self.layers.plan[i].shader = None;
+                    }
                 }
             }
         } else if let Some(cache) = &mut self.layers.element_shaders {
@@ -329,7 +345,7 @@ impl Renderer {
         let isolation = shown().any(|(index, _)| self.isolates(index));
         let plus_lighter = shown().any(|(_, l)| l.blend == Blend::PlusLighter);
         let blur = shown().any(|(_, l)| l.blur > 0.0);
-        if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return false; }
+        if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return (false, false); }
         self.check_features(device, |feature| match feature {
             breaker::Feature::Isolation => isolation,
             breaker::Feature::PlusLighter => plus_lighter,
@@ -337,12 +353,30 @@ impl Renderer {
         });
         let working = |feature| self.breakers.health(feature).working();
         let (isolate, add, blur) = (working(breaker::Feature::Isolation), working(breaker::Feature::PlusLighter), working(breaker::Feature::LayerBlur));
-        for l in &mut self.layers.plan {
-            if !add { l.blend = Blend::SourceOver; }
-            if !blur { l.blur = 0.0; }
-            if !isolate { l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.blend_mode = BlendMode::Normal; }
+        let isolation_checking = matches!(self.breakers.health(breaker::Feature::Isolation), breaker::Health::Checking { .. });
+        let mut shader_waiting_isolation = false;
+        for i in 0..self.layers.plan.len() {
+            if !add { self.layers.plan[i].blend = Blend::SourceOver; }
+            if !blur { self.layers.plan[i].blur = 0.0; }
+            if !isolate {
+                if self.layers.plan[i].planned != Planned::Hidden {
+                    let parent_hidden = self.layers.plan[i].parent.is_some_and(|p| self.layers.plan[p].planned == Planned::Hidden);
+                    let ready_shader = if isolation_checking { self.layers.plan[i].shader } else { None };
+                    if ready_shader.is_some() {
+                        shader_waiting_isolation = true;
+                    }
+                    let hide_pending = ready_shader.is_some_and(|idx| {
+                        self.layers.pending_shaders[idx].pending == element_shader::ShaderPending::Hidden
+                    });
+                    if parent_hidden || hide_pending {
+                        self.layers.plan[i].planned = Planned::Hidden;
+                    }
+                }
+                let l = &mut self.layers.plan[i];
+                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.blend_mode = BlendMode::Normal;
+            }
         }
         if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); }
-        isolate
+        (isolate, shader_waiting_isolation)
     }
 }

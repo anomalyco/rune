@@ -11,7 +11,7 @@ use super::{
 
 /// What a host asks of every surface it configures and the renderer that draws into it.
 #[derive(Clone, Copy)]
-pub(crate) struct SurfaceParams {
+pub(crate) struct SurfaceParams<'a> {
     pub(crate) srgb_blend: bool,
     /// The host gates each present on a compositor frame callback (Wayland).
     pub(crate) frame_callback_paced: bool,
@@ -21,6 +21,7 @@ pub(crate) struct SurfaceParams {
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     pub(crate) frame_latency: u32,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    pub(crate) prewarm_shaders: &'a [crate::ShaderSpec],
 }
 
 /// Configures `surface` on `gpu` at `size`. `adjust` sets what the host decides from the
@@ -31,7 +32,7 @@ pub(crate) fn configure_surface<T>(
     gpu: &Gpu,
     surface: &wgpu::Surface<'_>,
     size: (u32, u32),
-    params: &SurfaceParams,
+    params: &SurfaceParams<'_>,
     unsupported: &str,
     adjust: impl FnOnce(&mut wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>) -> Result<T, SurfaceSetupError>,
     refused: impl FnOnce() -> String,
@@ -57,7 +58,7 @@ pub(crate) fn build_renderer(
     gpu: &Gpu,
     config: &wgpu::SurfaceConfiguration,
     existing: Option<Renderer>,
-    params: &SurfaceParams,
+    params: &SurfaceParams<'_>,
     marks: bool,
 ) -> Result<Renderer, SurfaceSetupError> {
     if marks { crate::marks::mark("gpu.surface"); }
@@ -78,6 +79,7 @@ pub(crate) fn build_renderer(
     renderer.attach_gpu(gpu);
     renderer.set_srgb_blend(effective_srgb_blend);
     renderer.set_prewarm_effects(params.prewarm_effects);
+    renderer.set_prewarm_shaders(params.prewarm_shaders.iter().cloned());
     Ok(renderer)
 }
 

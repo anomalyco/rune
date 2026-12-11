@@ -366,6 +366,10 @@ impl RuntimeCore {
         if !gpu_reads.is_empty() {
             self.host.companion.push_gpu_resource_reads(gpu_reads);
         }
+        let prewarm_shaders = tx.take_cold(|cold| &mut cold.prewarm_shaders);
+        if !prewarm_shaders.is_empty() {
+            self.host.companion.push_prewarm_shaders(prewarm_shaders);
+        }
         if let Some(mode) = tx.take_cold(|cold| &mut cold.font_smoothing) { self.set_font_smoothing(mode); }
         if tx.take_cold(|cold| &mut cold.fonts_added) { self.follow_font_families(); }
         if let Some((sans, mono)) = tx.take_cold(|cold| &mut cold.font_families) { self.set_font_families(&sans, &mono); }

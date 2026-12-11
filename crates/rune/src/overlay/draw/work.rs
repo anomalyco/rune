@@ -372,6 +372,15 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
             overlay.core.note_frame_texture_released(overlay.app);
             frame::record_presented(overlay.prewarm);
             crate::render::gpu_events::presented();
+            if let (Some(renderer), Some(gpu)) = (overlay.core.renderer.as_mut(), overlay.core.gpu.as_ref())
+                && !gpu.is_lost()
+            {
+                if overlay.prewarm {
+                    renderer.warm_element_shaders(&gpu.device);
+                } else {
+                    renderer.warm_effects(&gpu.device);
+                }
+            }
             return crate::time::now();
         }
         Err(back) => back,
@@ -449,10 +458,14 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     live.slot.presented();
     frame::record_presented(overlay.prewarm);
     crate::render::gpu_events::presented();
-    if !overlay.prewarm && !gpu.is_lost() {
-        renderer.warm_effects(&gpu.device);
-        #[cfg(target_os = "linux")]
-        crate::render::flush_pipeline_cache_async(&gpu.device);
+    if !gpu.is_lost() {
+        if overlay.prewarm {
+            renderer.warm_element_shaders(&gpu.device);
+        } else {
+            renderer.warm_effects(&gpu.device);
+            #[cfg(target_os = "linux")]
+            crate::render::flush_pipeline_cache_async(&gpu.device);
+        }
     }
     // `frame` was consumed by `queue.present`: release texture tracking before post-present poll.
     overlay.core.note_frame_texture_released(overlay.app);

@@ -426,6 +426,14 @@ impl RuntimeCore {
         self.host.companion.has_pending_gpu_resource_reads()
     }
 
+    /// Drains any custom [`ShaderSpec`](crate::ShaderSpec)s queued via [`Tx::prewarm_shader`] or
+    /// [`Tx::prewarm_shaders`].
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
+        self.host.companion.take_prewarm_shaders()
+    }
+
     /// On headless/non-hosted runtimes, fulfills queued [`Tx::read_gpu_resources`] callbacks in
     /// the current dispatch turn with the runtime's cached snapshot (or `None`).
     pub(in crate::runtime) fn run_headless_gpu_resource_reads(
