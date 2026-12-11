@@ -589,8 +589,10 @@ pub(crate) fn run(
     match act {
         A11yAct::Focus(link) => {
             host.log_event(|| format!("a11y focus {path}"));
-            host.set_focus(app, Some(path), true);
-            if let Some(k) = link { host.set_link_focus(k); }
+            match link {
+                Some(k) => host.set_focus_link(app, path, k),
+                None => host.set_focus(app, Some(path), true),
+            }
             true
         }
         A11yAct::Step(delta) => {

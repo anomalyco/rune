@@ -67,7 +67,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         source, live, live_reflow,
         #[cfg(debug_assertions)]
         live_source: _,
-        positioned, links, helps, on_link, on_link_secondary, on_link_hover, advance_in,
+        positioned, links, helps, on_link, on_link_secondary, on_link_hover, on_link_focus, advance_in,
         caret, caret_style, selection_style, uncopied, rings,
         hanging_indent, line_layouts, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements,
@@ -92,6 +92,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && a.on_link.is_some() == on_link.is_some()
         && a.on_link_secondary.is_some() == on_link_secondary.is_some()
         && a.on_link_hover.is_some() == on_link_hover.is_some()
+        && a.on_link_focus.is_some() == on_link_focus.is_some()
         && a.caret == *caret
         && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
         && a.selection_style == *selection_style

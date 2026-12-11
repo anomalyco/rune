@@ -13,7 +13,7 @@ use std::rc::Rc;
 use crate::states::States;
 use crate::{
     A11yActionHandler, Cx, EditLens, El, Env, InputPress, InputPressHandler, Key, KeyEvent, Link,
-    LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyEvent, MagnifyHandler, Mods,
+    LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyEvent, MagnifyHandler, Mods,
     PhysicalInput, PhysicalInputHandler, PhysicalKeyCode, PointerEvent, PointerHandler,
     PointerPress, Runtime, StateAccess, TextEdit, TextStyle, Tx, WheelEvent, WheelHandler,
     accesskit, col, el, text, text_input,
@@ -54,6 +54,7 @@ fn extra_handles_sizes_reexports_clone_ptr_eq_and_debug() {
     assert_eq!(size_of::<LinkHandler>(), rc_size);
     assert_eq!(size_of::<LinkSecondaryHandler>(), rc_size);
     assert_eq!(size_of::<LinkHoverHandler>(), rc_size);
+    assert_eq!(size_of::<LinkFocusHandler>(), rc_size);
 
     fn assert_same<A: 'static, B: 'static>() {
         assert_eq!(TypeId::of::<A>(), TypeId::of::<B>());
@@ -62,11 +63,13 @@ fn extra_handles_sizes_reexports_clone_ptr_eq_and_debug() {
     assert_same::<crate::el::LinkHandler, LinkHandler>();
     assert_same::<crate::el::LinkSecondaryHandler, LinkSecondaryHandler>();
     assert_same::<crate::el::LinkHoverHandler, LinkHoverHandler>();
+    assert_same::<crate::el::LinkFocusHandler, LinkFocusHandler>();
 
     let ip = InputPressHandler::any(|_, _| false);
     let lk = LinkHandler::any(|_, _| {});
     let ls = LinkSecondaryHandler::any(|_, _, _| {});
     let lh = LinkHoverHandler::any(|_, _, _| {});
+    let lf = LinkFocusHandler::any(|_, _, _| {});
 
     assert!(ip.ptr_eq(&ip.clone()));
     assert!(!ip.ptr_eq(&InputPressHandler::any(|_, _| false)));
@@ -76,11 +79,14 @@ fn extra_handles_sizes_reexports_clone_ptr_eq_and_debug() {
     assert!(!ls.ptr_eq(&LinkSecondaryHandler::any(|_, _, _| {})));
     assert!(lh.ptr_eq(&lh.clone()));
     assert!(!lh.ptr_eq(&LinkHoverHandler::any(|_, _, _| {})));
+    assert!(lf.ptr_eq(&lf.clone()));
+    assert!(!lf.ptr_eq(&LinkFocusHandler::any(|_, _, _| {})));
 
     assert!(format!("{ip:?}").contains("InputPressHandler"));
     assert!(format!("{lk:?}").contains("LinkHandler"));
     assert!(format!("{ls:?}").contains("LinkSecondaryHandler"));
     assert!(format!("{lh:?}").contains("LinkHoverHandler"));
+    assert!(format!("{lf:?}").contains("LinkFocusHandler"));
 }
 
 #[test]
@@ -152,6 +158,20 @@ fn extra_handles_new_any_from_erased_and_call() {
     lh_any.call(StateAccess::new(States::one(&mut app)), None, None, &mut tx);
     lh_erased.call(StateAccess::new(States::one(&mut app)), Some("h2"), Some(rect), &mut tx);
 
+    let lf_new = LinkFocusHandler::new(|s: &mut App, id, r, _| {
+        s.log.push(format!("lf:new:{id:?}:{}", r.is_some()));
+    });
+    let al = any_log.clone();
+    let lf_any = LinkFocusHandler::any(move |id, r, _| {
+        al.borrow_mut().push(format!("lf:any:{id:?}:{}", r.is_some()));
+    });
+    let lf_erased = LinkFocusHandler::from_erased(|s, id, r, _| {
+        s.downcast::<App>().log.push(format!("lf:erased:{id:?}:{}", r.is_some()));
+    });
+    lf_new.call(StateAccess::new(States::one(&mut app)), Some("f1"), Some(rect), &mut tx);
+    lf_any.call(StateAccess::new(States::one(&mut app)), None, None, &mut tx);
+    lf_erased.call(StateAccess::new(States::one(&mut app)), Some("f2"), Some(rect), &mut tx);
+
     assert_eq!(
         app.log,
         [
@@ -163,11 +183,13 @@ fn extra_handles_new_any_from_erased_and_call() {
             "ls:erased:s3:10",
             "lh:new:Some(\"h1\"):true",
             "lh:erased:Some(\"h2\"):true",
+            "lf:new:Some(\"f1\"):true",
+            "lf:erased:Some(\"f2\"):true",
         ]
     );
     assert_eq!(
         *any_log.borrow(),
-        ["ip:any:1", "lk:any:u2", "ls:any:s2:20", "lh:any:None:false"]
+        ["ip:any:1", "lk:any:u2", "ls:any:s2:20", "lh:any:None:false", "lf:any:None:false"]
     );
 }
 
@@ -177,31 +199,36 @@ fn extra_setters_and_empty_chains_move_single_rc_and_noop_on_non_targets() {
     let lk = LinkHandler::any(|_, _| {});
     let ls = LinkSecondaryHandler::any(|_, _, _| {});
     let lh = LinkHoverHandler::any(|_, _, _| {});
+    let lf = LinkFocusHandler::any(|_, _, _| {});
 
-    // Plain `el()` is neither text nor input: all four setters are no-ops and do not retain the Rc.
+    // Plain `el()` is neither text nor input: all five setters are no-ops and do not retain the Rc.
     let mut plain = el()
         .on_input_press_handler(ip.clone())
         .on_link_handler(lk.clone())
         .on_link_secondary_handler(ls.clone())
-        .on_link_hover_handler(lh.clone());
+        .on_link_hover_handler(lh.clone())
+        .on_link_focus_handler(lf.clone());
     assert!(plain.text.is_none());
     assert!(plain.cold.get_mut_if_some().is_none());
     assert_eq!(Rc::strong_count(&ip.0), 1);
     assert_eq!(Rc::strong_count(&lk.0), 1);
     assert_eq!(Rc::strong_count(&ls.0), 1);
     assert_eq!(Rc::strong_count(&lh.0), 1);
+    assert_eq!(Rc::strong_count(&lf.0), 1);
 
     // `text(...)` ignores `on_input_press_handler` and moves link handler Rcs directly.
     let t = text("hello")
         .on_input_press_handler(ip.clone())
         .on_link_handler(lk.clone())
         .on_link_secondary_handler(ls.clone())
-        .on_link_hover_handler(lh.clone());
+        .on_link_hover_handler(lh.clone())
+        .on_link_focus_handler(lf.clone());
     assert_eq!(Rc::strong_count(&ip.0), 1);
     let tc = &t.text.as_ref().expect("text spec").cold;
     assert!(Rc::ptr_eq(&tc.on_link.as_ref().expect("on_link").0, &lk.0));
     assert!(Rc::ptr_eq(&tc.on_link_secondary.as_ref().expect("on_link_secondary").0, &ls.0));
     assert!(Rc::ptr_eq(&tc.on_link_hover.as_ref().expect("on_link_hover").0, &lh.0));
+    assert!(Rc::ptr_eq(&tc.on_link_focus.as_ref().expect("on_link_focus").0, &lf.0));
 
     // `text_input(...)` moves `InputPressHandler`'s Rc directly with zero extra allocation.
     let edit = TextEdit::new("abc");

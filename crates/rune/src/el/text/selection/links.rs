@@ -1,4 +1,4 @@
-//! Link builders: pressable byte ranges, link cursor, click, secondary and hover callbacks.
+//! Link builders: pressable byte ranges, link cursor, click, secondary, hover and focus callbacks.
 
 use super::*;
 
@@ -88,6 +88,51 @@ impl El {
     ) -> Self {
         if let Some(t) = &mut self.text {
             t.cold.on_link_hover = Some(LinkHoverFn(Rc::new(move |s, id, rect, tx| {
+                f(downcast::<S>(s), id, rect, tx)
+            })));
+        }
+        self
+    }
+    /// Called when keyboard or programmatic focus enters, switches between, or leaves this text's
+    /// [`Link`] spans: `(Some(id), Some([left, top, width, height]))` in window points for the
+    /// focused link's first drawn line box on enter or switch (or `(Some(id), None)` when the
+    /// link has no drawn line box), and `(None, None)` when focus leaves this text's links (Tab
+    /// or Shift+Tab leaves the text, focus moves elsewhere or blurs, or the text or link
+    /// unmounts, rebuilds, or becomes disabled/inert).
+    ///
+    /// Fires once per transition: moving from one link to another inside the same text calls the
+    /// handler directly with the new link without an intervening `(None, None)`. Switching between
+    /// links in two different text elements leaves the first before entering the second. Read
+    /// [`Tx::focus_visible`] inside the handler to tell whether keyboard focus visuals show.
+    /// Texts without `on_link_focus` pay no extra work.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Key, KeyEvent, Link, Mods, Runtime, col, text};
+    /// # #[derive(Default)] struct S { focused: Option<(String, [f32; 4])> }
+    /// # fn view(_: &S, _: &mut Cx<S>) -> El {
+    /// col().size(240.0, 80.0).child(
+    ///     text("Open the docs")
+    ///         .link(Link::new(9..13, "https://example.com/docs"))
+    ///         .on_link_focus(|s: &mut S, url, rect, _| {
+    ///             s.focused = url.zip(rect).map(|(u, r)| (u.to_owned(), r));
+    ///         }),
+    /// )
+    /// # }
+    /// # let mut rt = Runtime::new(S::default(), view, (240.0, 80.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    /// # rt.frame(0.0);
+    /// # assert_eq!(rt.state.focused.as_ref().map(|(u, _)| u.as_str()), Some("https://example.com/docs"));
+    /// # rt.update(|_, tx| tx.blur());
+    /// # rt.frame(0.0);
+    /// # assert!(rt.state.focused.is_none());
+    /// ```
+    pub fn on_link_focus<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<&str>, Option<[f32; 4]>, &mut Tx) + 'static,
+    ) -> Self {
+        if let Some(t) = &mut self.text {
+            t.cold.on_link_focus = Some(LinkFocusFn(Rc::new(move |s, id, rect, tx| {
                 f(downcast::<S>(s), id, rect, tx)
             })));
         }

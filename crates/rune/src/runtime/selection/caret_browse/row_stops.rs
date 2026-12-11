@@ -209,8 +209,7 @@ impl RuntimeCore {
 
     /// Focuses and reveals inner control `ctrl`, entering its inline links at the appropriate end.
     fn focus_row_control(&mut self, app: &mut dyn AppDriver, ctrl: usize, back: bool, tx: &mut Tx) {
-        self.focus_and_reveal(app, ctrl, tx);
-        self.edit.enter_links(&self.tree.nodes[ctrl], back);
+        self.focus_and_reveal_links(app, ctrl, back, tx);
     }
 
     fn focus_control_or_nested(

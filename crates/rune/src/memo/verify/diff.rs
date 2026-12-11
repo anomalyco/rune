@@ -352,6 +352,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.on_link.is_some() == rb.on_link.is_some()
         && ra.on_link_secondary.is_some() == rb.on_link_secondary.is_some()
         && ra.on_link_hover.is_some() == rb.on_link_hover.is_some()
+        && ra.on_link_focus.is_some() == rb.on_link_focus.is_some()
         && ra.caret == rb.caret && ra.caret_style == rb.caret_style && ra.selection_style == rb.selection_style
         && ra.uncopied == rb.uncopied && ra.rings == rb.rings && ra.hanging_indent == rb.hanging_indent
         && ra.line_layouts == rb.line_layouts && ra.middle_truncate == rb.middle_truncate

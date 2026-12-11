@@ -1,13 +1,13 @@
 //! Single-`Rc` type-erased handles and additive `El` setters for text-input hooks
 //! (`on_input_press`, `on_input_paste`, `on_input_copy`, `on_pill_press`, `on_pill_secondary`,
 //! `field_menu`), root clipboard paste (`on_paste`, `on_paste_content`), and inline link events
-//! (`on_link`, `on_link_secondary`, `on_link_hover`).
+//! (`on_link`, `on_link_secondary`, `on_link_hover`, `on_link_focus`).
 
 use std::rc::Rc;
 
 use crate::el::{
     El, FieldMenuBuildFn, FieldMenuPickFn, InputCopyFn, InputPasteFn, InputPress, InputPressFn,
-    LinkFn, LinkHandlerFn, LinkHoverFn, LinkHoverHandlerFn, LinkSecondaryFn,
+    LinkFn, LinkFocusFn, LinkFocusHandlerFn, LinkHandlerFn, LinkHoverFn, LinkHoverHandlerFn, LinkSecondaryFn,
     LinkSecondaryHandlerFn, PasteFn, PillPressFn, PointerPress, Tx,
 };
 use crate::states::{StateAccess, downcast};
@@ -39,6 +39,12 @@ define_erased_handler! {
     ///
     /// Fits [`El::on_link_hover_handler`].
     "a" LinkHoverHandler(LinkHoverHandlerFn): fn(id: Option<&str>, rect: Option<[f32; 4]>, tx: &mut Tx);
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature
+    /// `(&mut S, Option<&str>, Option<[f32; 4]>, &mut Tx)`.
+    ///
+    /// Fits [`El::on_link_focus_handler`].
+    "a" LinkFocusHandler(LinkFocusHandlerFn): fn(id: Option<&str>, rect: Option<[f32; 4]>, tx: &mut Tx);
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, &ClipboardContent, &mut Tx) -> bool`.
@@ -197,6 +203,10 @@ impl El {
         /// [`El::on_link_hover`] accepting a pre-erased [`LinkHoverHandler`] without an extra `Rc`
         /// allocation. No-op when this element has no text content.
         [text_cold(LinkHoverFn)] on_link_hover_handler(handler: LinkHoverHandler) => on_link_hover;
+
+        /// [`El::on_link_focus`] accepting a pre-erased [`LinkFocusHandler`] without an extra `Rc`
+        /// allocation. No-op when this element has no text content.
+        [text_cold(LinkFocusFn)] on_link_focus_handler(handler: LinkFocusHandler) => on_link_focus;
 
         /// [`El::on_input_paste`] accepting a pre-erased [`InputPasteHandler`] without an extra `Rc`
         /// allocation. No-op when this element is not a [`text_input`](crate::text_input).

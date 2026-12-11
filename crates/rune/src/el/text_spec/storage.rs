@@ -1,7 +1,7 @@
 //! Cold text fields, their empty defaults, and retained heap accounting.
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
-use crate::el::{Align, LinkFn, LinkHoverFn, LinkSecondaryFn};
+use crate::el::{Align, LinkFn, LinkFocusFn, LinkHoverFn, LinkSecondaryFn};
 use crate::text::Link;
 
 use super::{LineFill, TextShadow, TextSpec, TextStroke};
@@ -78,6 +78,7 @@ pub(crate) struct TextRare {
     pub(crate) on_link: Option<LinkFn>,
     pub(crate) on_link_secondary: Option<LinkSecondaryFn>,
     pub(crate) on_link_hover: Option<LinkHoverFn>,
+    pub(crate) on_link_focus: Option<LinkFocusFn>,
     pub(crate) advance_in: Option<(crate::text::Run, usize)>,
     pub(crate) caret: Option<Color>,
     pub(crate) caret_style: Option<crate::CaretStyle>,
@@ -159,7 +160,7 @@ impl Empty for TextRare {
         #[cfg(debug_assertions)]
         live_source: None,
         positioned: None, links: Vec::new(), helps: Vec::new(),
-        on_link: None, on_link_secondary: None, on_link_hover: None,
+        on_link: None, on_link_secondary: None, on_link_hover: None, on_link_focus: None,
         advance_in: None, caret: None, caret_style: None, selection_style: None,
         uncopied: Vec::new(), rings: Vec::new(),
         hanging_indent: crate::text::HangingIndent::None, line_layouts: Vec::new(),

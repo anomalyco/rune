@@ -79,7 +79,8 @@ pub(super) struct SubtreeSeal {
 fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
     let link_closures = usize::from(tr.on_link.is_some())
         + usize::from(tr.on_link_secondary.is_some())
-        + usize::from(tr.on_link_hover.is_some());
+        + usize::from(tr.on_link_hover.is_some())
+        + usize::from(tr.on_link_focus.is_some());
     tr.retained_bytes()
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
 }
