@@ -9,7 +9,7 @@ use std::ops::{Deref, DerefMut};
 use crate::cold::{Cold, Empty};
 use crate::el::{
     A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
-    LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
+    LayoutTxFn, MagicTapFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
     SelectionCopy, VirtualDocumentCopy, VisibleRowsFn, WindowFocusFn,
 };
 
@@ -102,6 +102,8 @@ pub(crate) struct HandlersRare {
     /// pointer inside `Cold<HandlersRare>`.
     #[allow(clippy::box_collection, reason = "boxed so an element without custom actions pays one pointer, not a Vec's three")]
     pub custom_a11y_actions: Option<Box<Vec<CustomA11yAction>>>,
+    /// `El::on_magic_tap`: iOS VoiceOver two-finger double tap (Magic Tap) handler.
+    pub on_magic_tap: Option<MagicTapFn>,
     pub on_paste: Option<PasteFn>,
     pub on_window_focus: Option<WindowFocusFn>,
     /// `El::on_spellcheck`: the app's spell checking setting and what flips it.
@@ -340,6 +342,7 @@ impl Empty for HandlersRare {
     const EMPTY: &'static Self = &HandlersRare {
         on_a11y_action: None,
         custom_a11y_actions: None,
+        on_magic_tap: None,
         on_paste: None,
         on_window_focus: None,
         on_spellcheck: None,

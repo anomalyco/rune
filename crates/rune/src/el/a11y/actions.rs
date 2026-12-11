@@ -81,4 +81,38 @@ impl El {
     ) -> Self {
         self.a11y_action_handler_inner(id.into(), label.into(), crate::el::TxHandler::new(f))
     }
+
+    /// Handle iOS VoiceOver's Magic Tap gesture (two-finger double tap,
+    /// `accessibilityPerformMagicTap`) when VoiceOver focus is on this element or any of its
+    /// descendants.
+    ///
+    /// Use this on a screen or media-player container for its primary toggle action (such as
+    /// playing or pausing playback, or starting and stopping a recording). When VoiceOver
+    /// delivers a Magic Tap, Rune walks live, enabled, modal-allowed ancestors starting from the
+    /// focused element innermost-first and calls `f`. Return `true` to consume the gesture and
+    /// stop outer ancestors, [`App::on_magic_tap`](crate::App::on_magic_tap), and iOS's system
+    /// default from running; return `false` to decline and continue bubbling.
+    ///
+    /// No-op on Android, desktop, and web (where hosts never send Magic Tap); headless tests may
+    /// trigger it via [`Runtime::perform_magic_tap`](crate::Runtime::perform_magic_tap).
+    ///
+    /// ```
+    /// # use rune::{col, el, text};
+    /// # struct Player { playing: bool }
+    /// let _player = col().key("player")
+    ///     .on_magic_tap(|s: &mut Player, _| {
+    ///         s.playing = !s.playing;
+    ///         true
+    ///     })
+    ///     .child(el().key("title").child(text("Now Playing")));
+    /// ```
+    pub fn on_magic_tap<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &mut crate::el::Tx) -> bool + 'static,
+    ) -> Self {
+        self.handlers.on_magic_tap = Some(std::rc::Rc::new(move |s, tx| {
+            f(crate::states::downcast::<S>(s), tx)
+        }));
+        self
+    }
 }

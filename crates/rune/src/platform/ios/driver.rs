@@ -104,6 +104,8 @@ pub(super) trait IosApp {
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
+    #[cfg(feature = "accessibility")]
+    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool;
     fn take_file_dialog(&mut self) -> Option<IosModalPick>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
@@ -685,6 +687,21 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             mods: Mods::default(),
         });
         true
+    }
+
+    #[cfg(feature = "accessibility")]
+    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool {
+        let Some(host) = &mut self.host else {
+            return false;
+        };
+        let handled = match target {
+            Some(node_id) => host.runtime_mut().perform_magic_tap_node(node_id),
+            None => host.runtime_mut().perform_magic_tap(),
+        };
+        if handled {
+            host.flush_clipboard();
+        }
+        handled
     }
 
     fn take_file_dialog(&mut self) -> Option<IosModalPick> {

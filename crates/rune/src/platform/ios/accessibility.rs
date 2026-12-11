@@ -79,6 +79,10 @@ pub(super) unsafe fn register_view_methods(builder: &mut ClassBuilder) {
             sel!(accessibilityPerformEscape),
             view_accessibility_escape as extern "C" fn(*mut AnyObject, Sel) -> Bool,
         );
+        builder.add_method(
+            sel!(accessibilityPerformMagicTap),
+            view_accessibility_magic_tap as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+        );
     }
 }
 
@@ -232,6 +236,13 @@ pub(super) struct IosAccessibilityHost {
     elements_by_node: HashMap<u64, Retained<AnyObject>>,
     live_ids: FxHashSet<u64>,
     cached_array: Option<Retained<AnyObject>>,
+    /// AccessKit node currently holding UIKit VoiceOver focus in this `RuneView`, if any.
+    /// Used by `RuneView`'s `accessibilityPerformMagicTap` so direct view delivery still
+    /// targets VoiceOver-focused non-keyboard-focusable elements (e.g. static labels).
+    voiceover_focus: Option<NodeId>,
+    /// Suppresses duplicate container-chain dispatch when `RuneAccessibilityElement`'s
+    /// `accessibilityPerformMagicTap` just declined and UIKit walks up to `RuneView`.
+    magic_tap_declined_by_element: bool,
 }
 
 impl IosAccessibilityHost {
@@ -241,6 +252,8 @@ impl IosAccessibilityHost {
             elements_by_node: HashMap::default(),
             live_ids: FxHashSet::default(),
             cached_array: None,
+            voiceover_focus: None,
+            magic_tap_declined_by_element: false,
         }
     }
 
@@ -253,6 +266,8 @@ impl IosAccessibilityHost {
         self.elements_by_node = HashMap::default();
         self.live_ids = FxHashSet::default();
         self.cached_array = None;
+        self.voiceover_focus = None;
+        self.magic_tap_declined_by_element = false;
     }
 
     pub(super) fn request_settings_refresh(&self) {
@@ -362,6 +377,12 @@ impl IosAccessibilityHost {
         }
         let live_ids = &self.live_ids;
         self.elements_by_node.retain(|id, _| live_ids.contains(id));
+        if self
+            .voiceover_focus
+            .is_some_and(|id| !live_ids.contains(&id.0))
+        {
+            self.voiceover_focus = None;
+        }
         self.cached_array = Some(Retained::into_super(Retained::into_super(
             Retained::into_super(arr),
         )));
@@ -447,6 +468,21 @@ extern "C" fn view_accessibility_escape(this: *mut AnyObject, _cmd: Sel) -> Bool
     if ok { Bool::YES } else { Bool::NO }
 }
 
+extern "C" fn view_accessibility_magic_tap(this: *mut AnyObject, _cmd: Sel) -> Bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: UIKit invokes `accessibilityPerformMagicTap` on a `RuneView`;
+        // `retain_live_view` checks `WakeSlot::can_retain` so calling this mid-`dealloc` never
+        // resurrects `this`.
+        let Some(view) = (unsafe { retain_live_view(this) }) else {
+            return Bool::NO;
+        };
+        // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+        let ok = unsafe { dispatch_a11y_magic_tap(&view, None) };
+        if ok { Bool::YES } else { Bool::NO }
+    }))
+    .unwrap_or(Bool::NO)
+}
+
 unsafe fn dispatch_a11y_activate(view_ptr: *mut AnyObject, node_id: NodeId) -> bool {
     // SAFETY: caller guarantees `view_ptr` is a live `RuneView` on the main thread.
     unsafe {
@@ -503,10 +539,22 @@ unsafe fn dispatch_a11y_custom_action(
 
 unsafe fn dispatch_a11y_element_focused(view_ptr: *mut AnyObject, node_id: NodeId) {
     // SAFETY: caller guarantees `view_ptr` is a live `RuneView` on the main thread.
-    let _ = unsafe {
+    let _focused: Option<()> = unsafe {
         with_inner_mut(view_ptr, |_, _, inner| {
+            inner.a11y.voiceover_focus = Some(node_id);
             for req in inner.a11y.adapter.focus_actions(node_id) {
                 inner.a11y.adapter.queue_action(req);
+            }
+        })
+    };
+}
+
+unsafe fn dispatch_a11y_element_lost_focus(view_ptr: *mut AnyObject, node_id: NodeId) {
+    // SAFETY: caller guarantees `view_ptr` is a live `RuneView` on the main thread.
+    let _unfocused: Option<()> = unsafe {
+        with_inner_mut(view_ptr, |_, _, inner| {
+            if inner.a11y.voiceover_focus == Some(node_id) {
+                inner.a11y.voiceover_focus = None;
             }
         })
     };
@@ -551,6 +599,60 @@ unsafe fn dispatch_a11y_escape(view: &Retained<AnyObject>) -> bool {
         unsafe { step_view_retained(view, Event::Wake) };
     }
     had_modal || sent
+}
+
+unsafe fn mark_magic_tap_declined_by_element(view: &Retained<AnyObject>) {
+    let view_ptr = Retained::as_ptr(view).cast_mut();
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let clear_slot = unsafe {
+        with_inner_mut(view_ptr, |_, slot, inner| {
+            inner.a11y.magic_tap_declined_by_element = true;
+            Arc::clone(slot)
+        })
+    };
+    if let Some(slot) = clear_slot {
+        main_queue::on_main(move || {
+            if let Some(live) = slot.upgrade() {
+                let ptr = Retained::as_ptr(&live).cast_mut();
+                // SAFETY: main-queue dispatch with a strongly retained live `RuneView`.
+                let _cleared: Option<()> = unsafe {
+                    with_inner_mut(ptr, |_, _, inner| {
+                        inner.a11y.magic_tap_declined_by_element = false;
+                    })
+                };
+            }
+        });
+    }
+}
+
+unsafe fn dispatch_a11y_magic_tap(
+    view: &Retained<AnyObject>,
+    target: Option<NodeId>,
+) -> bool {
+    let view_ptr = Retained::as_ptr(view).cast_mut();
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let handled = unsafe {
+        with_inner_mut(view_ptr, |_, _, inner| {
+            if target.is_none()
+                && std::mem::take(&mut inner.a11y.magic_tap_declined_by_element)
+            {
+                return false;
+            }
+            inner.a11y.magic_tap_declined_by_element = false;
+            let effective_target = target.or(inner.a11y.voiceover_focus);
+            inner.app.perform_magic_tap(effective_target)
+        })
+    }
+    .unwrap_or(false);
+    if target.is_some() && !handled {
+        // SAFETY: `ViewCell` borrow has ended; `view` is a strongly retained live `RuneView`.
+        unsafe { mark_magic_tap_declined_by_element(view) };
+    }
+    if handled {
+        // SAFETY: `ViewCell` borrow has ended; wake `RuneView` to commit the Magic Tap turn.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+    handled
 }
 
 unsafe fn dispatch_a11y_status_changed(view: &Retained<AnyObject>) {

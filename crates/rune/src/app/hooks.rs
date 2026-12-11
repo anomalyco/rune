@@ -161,6 +161,27 @@ impl<S: 'static> App<S> {
         /// is open, Return and Escape go to the input method, not `on_key`. Supported on native
         /// windows, mobile, and Web (through the hidden textarea proxy while `El::ime_cursor` is drawn).
         on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime;
+        /// iOS: fallback handler for VoiceOver's Magic Tap gesture (two-finger double tap,
+        /// `accessibilityPerformMagicTap`) when no live, enabled, modal-allowed ancestor of the
+        /// VoiceOver-focused element handles it via
+        /// [`El::on_magic_tap`](crate::El::on_magic_tap).
+        ///
+        /// Return `true` when the app handled the gesture (for example toggling playback or
+        /// recording); return `false` so UIKit runs its system default behavior. No-op on Android,
+        /// desktop, and web; headless tests may invoke it via
+        /// [`Runtime::perform_magic_tap`](crate::Runtime::perform_magic_tap).
+        ///
+        /// ```
+        /// use rune::{App, AppSpec, el};
+        ///
+        /// struct Player { playing: bool }
+        /// let spec = AppSpec::new("Player", (390.0, 844.0), || Player { playing: false }, |_, _| el());
+        /// let _app = App::new(spec).on_magic_tap(|s, _| {
+        ///     s.playing = !s.playing;
+        ///     true
+        /// });
+        /// ```
+        on_magic_tap(f: fn(&mut S, &mut Tx) -> bool) => runtime.on_magic_tap;
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
         /// and Windows when opted in via [`Self::in_window_popup_menus`].
