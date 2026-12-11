@@ -279,6 +279,8 @@ impl Empty for ElRare {
             fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0,
             anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false,
             drag_auto_scroll: None,
+            overscroll_x: crate::el::OverscrollBehavior::Auto,
+            overscroll_y: crate::el::OverscrollBehavior::Auto,
         },
         growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
         virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,

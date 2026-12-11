@@ -124,7 +124,7 @@ pub use el::{
     IntoPressHandler, IntoTextStr, JustifyItems,
     JustifySelf, KeyHandler, LayoutHandler, LineFill, LinkHandler, LinkHoverHandler,
     LinkSecondaryHandler, LiveRegion, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS,
-    MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, PasteContentHandler,
+    MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior, PasteContentHandler,
     PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler,
     PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
     PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,

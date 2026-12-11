@@ -366,18 +366,33 @@ impl RuntimeCore {
             }
         }
         let across = self.wheel_x_target(ev.x, ev.y, dx, dy, start);
-        if precise
-            && dx.abs() > dy.abs()
-            && across.is_none()
-            && let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start)
-        {
-            if rubber_band && self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none() {
-                return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+        if dx.abs() > dy.abs() && across.is_none() {
+            if let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start) {
+                let behavior = self.viewport_overscroll(edge, true);
+                if precise {
+                    if rubber_band
+                        && behavior.allows_rubber_band()
+                        && (self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none()
+                            || behavior.stops_chaining())
+                    {
+                        return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+                    }
+                    self.scroll
+                        .wheel_lock
+                        .set_owner(gesture, WheelOwner::default());
+                    return None;
+                }
+                if behavior.stops_chaining() {
+                    return None;
+                }
+            } else if self.scroll_chain_contained(ev.x, ev.y, true, start) {
+                if precise {
+                    self.scroll
+                        .wheel_lock
+                        .set_owner(gesture, WheelOwner::default());
+                }
+                return None;
             }
-            self.scroll
-                .wheel_lock
-                .set_owner(gesture, WheelOwner::default());
-            return None;
         }
         Some((self.scroll.wheel_lock.repick(gesture, across), dx, dy))
     }
