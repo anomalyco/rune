@@ -332,7 +332,7 @@ impl Measurement<'_> {
     ) {
         *self.memo = emptied;
         self.abandon_build_staging();
-        let location = panic_recovery::take_captured_location();
+        let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
         let context = panic_recovery::format_panic_context(self.window_key.as_deref(), element_context);
         self.panic.note_view_panic(panic_recovery::panic_message(&*payload), location, context, self.clock);
     }
@@ -393,7 +393,7 @@ impl Measurement<'_> {
                 (root, cx, memo)
             }
             Err(payload) => {
-                let location = panic_recovery::take_captured_location();
+                let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
                 drop(loc_guard);
                 drop(memo);
                 self.abandon_build_staging();

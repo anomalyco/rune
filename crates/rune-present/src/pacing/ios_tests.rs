@@ -922,3 +922,66 @@ fn post_foreground_stall_trips_watchdog_effect_and_emits_diagnostic_while_idle_s
     assert_eq!(report2.trip_count, 2);
     assert_eq!(diags.lock().unwrap_or_else(|e| e.into_inner()).len(), 1, "step_pure must not emit global diagnostics");
 }
+#[test]
+fn late_native_tick_while_paused_after_foreground_preserves_watchdog_rearm_until_resumed_tick() {
+    let t0 = now();
+    let mut p = Pacer::new();
+
+    // Establish live native cadence first.
+    let _ = collect(&mut p, Event::Resume { now: t0 });
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
+
+    // Pause for background, then receive Foreground while still paused.
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    let fg_at = t(t0, Duration::from_secs(30));
+    assert!(collect(&mut p, Event::Foreground { now: fg_at }).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+
+    // A late in-flight NativeTick arriving while still paused must NOT clear the pending
+    // post-foreground watchdog re-arm.
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+
+    // Subsequent Resume must still arm the 250 ms PostForeground watchdog timer.
+    let resume_at = t(fg_at, Duration::from_millis(4));
+    let (wd, delay) = expect_timer(&collect(&mut p, Event::Resume { now: resume_at }));
+    assert_eq!(delay, WATCHDOG_TIMEOUT);
+    assert_eq!(
+        p.state(),
+        State::Watching {
+            attempt: wd,
+            armed_at: resume_at,
+            due: t(resume_at, WATCHDOG_TIMEOUT),
+            reason: WatchdogReason::PostForeground,
+        }
+    );
+
+    // Pausing before a live resumed tick arrives, receiving another late NativeTick while paused,
+    // and resuming again still arms the watchdog and trips if native ticks stall.
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+
+    let resume2 = t(resume_at, Duration::from_millis(10));
+    let (wd2, delay2) = expect_timer(&collect(&mut p, Event::Resume { now: resume2 }));
+    assert_eq!(delay2, WATCHDOG_TIMEOUT);
+    let (_fb, _, report) = expect_watchdog_trip(&collect(
+        &mut p,
+        Event::TimerFired {
+            attempt: wd2,
+            now: t(resume2, WATCHDOG_TIMEOUT),
+        },
+    ));
+    assert_eq!(report.reason, WatchdogReason::PostForeground);
+    assert!(report.had_native_tick);
+
+    // Once a live resumed tick arrives, ordinary idle pause/resume returns to zero-timer.
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    assert_eq!(p.state(), State::NativePaused);
+    assert!(collect(&mut p, Event::Resume { now: t(resume2, Duration::from_secs(1)) }).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
+}

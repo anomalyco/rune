@@ -29,7 +29,7 @@ use super::{AppDriver, CommitWhy, Env, RuntimeCore};
 mod location;
 pub(crate) use location::{LocationScopeGuard, format_panic_context, take_captured_location};
 #[cfg(test)]
-pub(crate) use location::{hook_install_attempts_on_this_thread, record_location_for_test};
+pub(crate) use location::{hook_install_attempts_on_this_thread, record_location_for_test, record_location_into_active_slot_for_test};
 
 /// Window (in unscaled runtime clock seconds) after a recovery attempt during which a second
 /// panic is flagged as a rapid repeat ([`PanicReport::is_repeat`]) so the fallback stays
@@ -179,7 +179,7 @@ impl PanicReport {
             out.push_str(loc);
         }
         if self.count > 1 {
-            let _ = write!(&mut out, " (repeated {}x)", self.count);
+            write!(&mut out, " (repeated {}x)", self.count).ok();
         }
         out
     }
@@ -566,7 +566,7 @@ impl RuntimeCore {
         payload: Box<dyn Any + Send>,
     ) {
         let message = panic_message(&*payload);
-        let location = take_captured_location();
+        let location = take_captured_location(self.panic_location_capture_enabled());
         let context = format_panic_context(self.window_key(), element_context);
         let now = self.now_clock();
         self.commit.panic.set_flag(PanicRecovery::FLAG_CAUGHT_IN_FRAME, true);

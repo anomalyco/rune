@@ -397,10 +397,14 @@ fn step_raw(
             *state = State::NativeRunning;
             (Effects::none(), None)
         }
-        (
-            State::Paused | State::PausedPostForeground | State::FallbackPaused { .. },
-            Event::NativeTick,
-        ) => {
+        (State::PausedPostForeground, Event::NativeTick) => {
+            *had_native_tick = true;
+            // A late native tick arriving while still paused does not confirm live cadence after
+            // resume; keep `PausedPostForeground` so the next `Event::Resume` still arms the
+            // 250 ms post-foreground watchdog.
+            (Effects::none(), None)
+        }
+        (State::Paused | State::FallbackPaused { .. }, Event::NativeTick) => {
             *had_native_tick = true;
             *state = State::NativePaused;
             (Effects::none(), None)
