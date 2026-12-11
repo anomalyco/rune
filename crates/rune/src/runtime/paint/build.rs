@@ -744,7 +744,7 @@ impl RuntimeCore {
                 self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),
-                    radii, w, h, sc, scale_ratio: 1.0,
+                    radii, w, h, sc, scale_ratio: 1.0, baked_stroke_scale: 1.0,
                     o: o * hairline_alpha,
                     base_own, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,

@@ -613,6 +613,20 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
                     .drag_payload(RowId(13))
                     .drag_threshold(4.0),
             )
+            .child(
+                el().key("card_thin")
+                    .absolute(400.0, 260.0)
+                    .size(100.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .screen_box(true)
+                    .scale(1.5)
+                    .radius(8.0)
+                    .border(1.0, rgb(1.0, 1.0, 1.0))
+                    .outline(1.0, 1.0, rgb(1.0, 0.5, 0.2))
+                    .fill(rgb(0.3, 0.4, 0.8))
+                    .drag_payload(RowId(14))
+                    .drag_threshold(4.0),
+            )
     }
 
     let mut rt = Runtime::new((), view, (600.0, 400.0), Env::new(true, 1.0));
@@ -626,6 +640,19 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
         live_card.radii,
     );
     assert!(approx_eq(live_card.params[0], 3.0), "live 1.5x card border width 2 must draw 3, got {}", live_card.params[0]);
+
+    let live_thin = find_rect_instance(&rt.instances, [200.0, 130.0, 150.0, 60.0]).expect("live 1pt border card rect");
+    let live_thin_bw = live_thin.params[0];
+    assert!(
+        approx_eq(live_thin_bw, 1.5),
+        "live 1.5x card with 1pt border at 1x DPI must draw 1.5px, got {live_thin_bw}",
+    );
+    let live_thin_outline = find_rect_instance(&rt.instances, [197.0, 127.0, 156.0, 66.0]).expect("live 1pt outline rect");
+    let live_thin_ow = live_thin_outline.params[0];
+    assert!(
+        approx_eq(live_thin_ow, 1.5),
+        "live 1.5x card with 1pt outline at 1x DPI must draw 1.5px, got {live_thin_ow}",
+    );
 
     // "card": 100x40 screen_box(true).scale(1.5) under 0.5x ancestor -> drawn at [40, 30, 150, 60].
     // Grab at (120, 50) -> grab_offset = [80, 20]; drag to (280, 220) -> ghost at [200, 200, 150, 60].
@@ -707,5 +734,37 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
 
     rt.cancel_pointer();
     rt.frame(6.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // "card_thin": 1x DPI 1.0pt border + 1.0pt outline (offset 1.0pt) at 1.5x screen_box scale
+    // draws 1.5px live (line_width snaps 1.0pt -> 1px before scaling by 1.5x). Drag preview must
+    // match live paint (1.5px) instead of snapping pre-scaled 1.5pt down to 1px.
+    rt.pointer_down(250.0, 150.0);
+    rt.pointer_move(250.0, 240.0);
+    rt.frame(7.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 220.0, 150.0, 60.0], "screen_box 1pt border ghost rect");
+    let preview_thin = &rt.instances[baseline..];
+    let card_thin_ghost = find_rect_instance(preview_thin, [200.0, 220.0, 150.0, 60.0])
+        .expect("screen_box(true).scale(1.5) 1pt border ghost rect");
+    assert!(
+        approx_eq(card_thin_ghost.params[0], live_thin_bw),
+        "dragged 1.5x 1pt border at 1x DPI must match live {live_thin_bw}px (not snapped 1px), got {}",
+        card_thin_ghost.params[0],
+    );
+    let outline_thin_ghost = find_rect_instance(preview_thin, [197.0, 217.0, 156.0, 66.0])
+        .expect("screen_box(true).scale(1.5) 1pt outline ghost rect must match live offset and width");
+    assert!(
+        approx_eq(outline_thin_ghost.params[0], live_thin_ow),
+        "dragged 1.5x 1pt outline at 1x DPI must match live {live_thin_ow}px (not snapped 1px), got {}",
+        outline_thin_ghost.params[0],
+    );
+    assert!(
+        outline_thin_ghost.radii.iter().all(|&r| approx_eq(r, 15.0)),
+        "dragged 1.5x 1pt outline must match live outer radius 15, got {:?}",
+        outline_thin_ghost.radii,
+    );
+
+    rt.cancel_pointer();
+    rt.frame(8.0 / 60.0);
     assert_eq!(rt.app_drag_preview_rect(), None);
 }
