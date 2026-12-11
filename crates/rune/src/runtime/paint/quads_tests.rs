@@ -621,7 +621,7 @@ fn exact_live_bytes(tq: &TextQuads) -> usize {
 
 fn side_lens(tq: &TextQuads, node: NodeId, piece: usize) -> Option<(usize, usize)> {
     tq.entries
-        .get(&(node, piece))
+        .get(&Slot::rest(node, piece))
         .map(|e| (e.extra_styles.len(), e.extra_uvs.len()))
 }
 

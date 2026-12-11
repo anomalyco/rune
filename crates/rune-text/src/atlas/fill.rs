@@ -12,6 +12,12 @@ mod readback;
 use crate::*;
 use rune_core::machine::Effects;
 
+/// Coverage mode for RGB LCD subpixel atlas masks (3 texels per pixel, `-1/3, 0, +1/3`).
+pub(crate) const COVERAGE_LCD_RGB: u32 = 3;
+/// Coverage mode for BGR LCD subpixel atlas masks queued for CPU `fill_masks` (3 texels per
+/// pixel, outer R/B subpixels swapped inside parallel CPU workers).
+pub(crate) const COVERAGE_LCD_BGR: u32 = 5;
+
 /// One mask the renderer fills: its outline record and hint, scale (px per font unit), dilation
 /// radius (px) and pen relative to the mask's top-left texel (px, y down).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,6 +29,20 @@ pub struct Fill {
     pub pen: [f32; 2],
     /// The coverage function (`text::Outline::coverage`).
     pub coverage: u32,
+}
+
+impl Fill {
+    /// Whether this fill writes a 3-texel-per-pixel horizontal LCD subpixel mask (RGB or BGR).
+    #[inline]
+    pub const fn is_lcd(self) -> bool {
+        self.coverage == COVERAGE_LCD_RGB || self.coverage == COVERAGE_LCD_BGR
+    }
+
+    /// Whether this fill writes a BGR-swapped 3-texel-per-pixel horizontal LCD subpixel mask.
+    #[inline]
+    pub const fn is_lcd_bgr(self) -> bool {
+        self.coverage == COVERAGE_LCD_BGR
+    }
 }
 
 /// Where an atlas entry's texels are.
@@ -181,7 +201,7 @@ impl Atlas {
         }
         self.rasterized += 1;
         self.touch(page as u16, w * h);
-        let g = AtlasGlyph::new(page, ax, ay, w, h, left, top, fill.coverage == 3);
+        let g = AtlasGlyph::new(page, ax, ay, w, h, left, top, fill.is_lcd());
         self.map.insert(key, Residency::Pending(g, fill));
         self.outline_fills = true;
         self.queue(page, key);
@@ -255,9 +275,65 @@ impl Atlas {
         self.fills.iter().any(|q| !q.is_empty())
     }
 
+    /// Flushes any queued CPU-only fills (currently `COVERAGE_LCD_BGR`, which GPU `FillPass` does
+    /// not render) into their atlas pages and marks touched pages dirty for upload. Returns `true`
+    /// when any mask was flushed.
+    #[doc(hidden)]
+    pub fn flush_cpu_only_fills(&mut self) -> bool {
+        if !self.has_pending_fills() {
+            return false;
+        }
+        let mut cpu_bgr = Vec::new();
+        let (fills, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
+        for (page, keys) in fills.iter_mut().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            keys.retain(|&key| {
+                let Some(entry) = map.get_mut(&key) else {
+                    return true;
+                };
+                if let Residency::Pending(g, fill) = *entry
+                    && usize::from(g.page) == page
+                    && fill.is_lcd_bgr()
+                {
+                    let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
+                    let mut bytes = Vec::with_capacity(g.texels() as usize);
+                    crate::outline::fill_mask(
+                        outlines,
+                        &fill,
+                        [rect[0], rect[1]],
+                        rect[2],
+                        rect[3],
+                        &mut bytes,
+                    );
+                    for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
+                    cpu_bgr.push((page, rect, bytes));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if cpu_bgr.is_empty() {
+            return false;
+        }
+        for (page, rect, bytes) in cpu_bgr {
+            self.write_cpu_fill(page, rect, &bytes);
+        }
+        if !self.has_pending_fills() {
+            self.fills.clear();
+            self.step_outline_epoch(OutlineEpochEvent::FillsDrained {
+                has_records: self.outlines.has_records(),
+            });
+        }
+        true
+    }
+
     /// Each page's queued fills, stepped as run: the renderer draws them before the frame.
     #[doc(hidden)]
     pub fn take_fills(&mut self) -> Vec<(usize, Vec<QueuedFill>)> {
+        self.flush_cpu_only_fills();
         self.take_fills_as(ResidencyEvent::FillRan)
     }
 
@@ -280,8 +356,10 @@ impl Atlas {
                 // A key whose page went since may live on another page now, queued there.
                 let Some(entry) = self.map.get_mut(&key) else { continue };
                 if let Residency::Pending(g, fill) = *entry && usize::from(g.page) == page {
-                    fills.push(QueuedFill { rect: [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)], fill });
-                    let _ = entry.step(ran);
+                    debug_assert!(!matches!(ran, ResidencyEvent::FillRan) || !fill.is_lcd_bgr());
+                    let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
+                    fills.push(QueuedFill { rect, fill });
+                    for _ in entry.step(ran) {}
                 }
             }
             if !fills.is_empty() { out.push((page, fills)); }

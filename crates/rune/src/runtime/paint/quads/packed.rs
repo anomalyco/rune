@@ -98,6 +98,8 @@ impl CachedQuads<'_> {
         }
         if dy != 0.0 {
             rect[1] += dy;
+        } else {
+            rect[1] += 0.0;
         }
         let sidx = (q.meta & STYLE_IDX_MASK) as usize;
         let style = if sidx == 0 {
@@ -169,6 +171,71 @@ impl CachedQuads<'_> {
 }
 
 pub(super) type StyleMap = HashMap<([u32; 4], u32), u16>;
+
+/// Quantized glide phase bucket and whole-pixel floor carry for `TextQuads` reuse across
+/// `Emit::Atlas` subpixel glides (`GLIDE_PHASES = 4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime::paint) struct GlideKey {
+    pub(in crate::runtime::paint) phase: u8,
+    pub(in crate::runtime::paint) carry: [i8; 2],
+}
+
+impl GlideKey {
+    pub(in crate::runtime::paint) const REST: Self = Self {
+        phase: 0,
+        carry: [0, 0],
+    };
+}
+
+/// Upper bound on `GlideKey::phase` values (`0..GLIDE_PHASE_SLOTS`).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) const GLIDE_PHASE_SLOTS: u8 =
+    crate::text::GLIDE_PHASES * crate::text::GLIDE_PHASES;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) const GLIDE_PHASE_SLOTS: u8 = 25;
+
+/// Quantizes an `Emit::Atlas` subpixel glide (device px) into its `GLIDE_PHASES` phase bucket
+/// and whole-pixel carry, matching `rune_text::atlas::glyph_emit::place`. Returns `None` on
+/// non-finite or out-of-range inputs.
+#[inline]
+pub(in crate::runtime::paint) fn quantize_glide(glide: [f32; 2]) -> Option<GlideKey> {
+    if !glide[0].is_finite() || !glide[1].is_finite() {
+        return None;
+    }
+    let n = crate::text::GLIDE_PHASES as f32;
+    let (qx_f, qy_f) = ((glide[0] * n).round(), (glide[1] * n).round());
+    if qx_f.abs() > 64.0 || qy_f.abs() > 64.0 {
+        return None;
+    }
+    let (qx, qy) = (qx_f as i32, qy_f as i32);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let steps = i32::from(crate::text::GLIDE_PHASES);
+        let (cx, cy) = (qx.div_euclid(steps) as i8, qy.div_euclid(steps) as i8);
+        let (px, py) = (qx.rem_euclid(steps) as u8, qy.rem_euclid(steps) as u8);
+        Some(GlideKey {
+            phase: (py << 2) | px,
+            carry: [cx, cy],
+        })
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        // Browser `platform_face` glyphs ignore `glide`, so keep `carry == [0, 0]` and key
+        // directly on `q ∈ -2..=2` (5 buckets per axis, 0 for rest).
+        let map_q = |q: i32| match q {
+            0 => Some(0u8),
+            1 => Some(1),
+            2 => Some(2),
+            -1 => Some(3),
+            -2 => Some(4),
+            _ => None,
+        };
+        Some(GlideKey {
+            phase: map_q(qy)? * 5 + map_q(qx)?,
+            carry: [0, 0],
+        })
+    }
+}
 
 /// Half of `f32::EPSILON` (`2^-24`), bounding `0.5 * ULP(v) <= |v| * 2^-24` for normal `f32`.
 const HALF_F32_EPS: f64 = (f32::EPSILON as f64) * 0.5;
@@ -591,17 +658,24 @@ pub(super) fn y_half_dist_for_test(sum: f32) -> f64 {
     y_half_dist(sum)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn translation_delta(
     meta: &QuadMeta,
+    entry_carry: [i8; 2],
     instances: &[GlyphQuad],
     origin: [f32; 2],
+    carry: [i8; 2],
     clip: [f32; 4],
     tk: f32,
     raster: f32,
 ) -> Option<[f32; 2]> {
+    let dc = [
+        f32::from(i16::from(carry[0]) - i16::from(entry_carry[0])),
+        f32::from(i16::from(carry[1]) - i16::from(entry_carry[1])),
+    ];
     let same_x = origin[0].to_bits() == meta.origin[0].to_bits();
     let same_y = origin[1].to_bits() == meta.origin[1].to_bits();
-    if same_x && same_y {
+    if same_x && same_y && dc == [0.0, 0.0] {
         return Some([0.0, 0.0]);
     }
     if instances.is_empty() || tk != 1.0 || raster != 1.0 {
@@ -609,7 +683,7 @@ pub(super) fn translation_delta(
     }
     let m = meta.margin;
     let dx = if same_x {
-        0.0
+        dc[0]
     } else {
         match valid_axis_delta(
             meta.origin[0],
@@ -617,7 +691,7 @@ pub(super) fn translation_delta(
             meta.min_half_dist[0],
             meta.dyadic_pens[0],
         )? {
-            AxisDelta::Proven(d) => d,
+            AxisDelta::Proven(d) => d + dc[0],
             AxisDelta::Dyadic(d) => {
                 let ltr = meta.ltr_unindented
                     && meta.origin[0] >= meta.lead[0]
@@ -625,12 +699,27 @@ pub(super) fn translation_delta(
                 let safe = ltr
                     || (meta.bounds[0] > m && meta.bounds[0] + d > m)
                     || (meta.bounds[2] < -m && meta.bounds[2] + d < -m);
-                safe.then_some(d)?
+                safe.then_some(d + dc[0])?
             }
         }
     };
     let dy = if same_y {
-        0.0
+        if dc[1] != 0.0 {
+            let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
+            let safe_fast = lead
+                || (meta.bounds[1] > m && meta.bounds[1] + dc[1] > m)
+                || (meta.bounds[3] < -m && meta.bounds[3] + dc[1] < -m);
+            if !safe_fast
+                && instances.iter().any(|q| {
+                    let y0 = q.rect[1] + dc[1];
+                    let y1 = y0 + q.rect[3];
+                    y0 == 0.0 && y1 + 1.0 >= clip[1] && y0 - 1.0 <= clip[3]
+                })
+            {
+                return None;
+            }
+        }
+        dc[1]
     } else {
         match valid_axis_delta(
             meta.origin[1],
@@ -639,40 +728,42 @@ pub(super) fn translation_delta(
             meta.dyadic_pens[1],
         )? {
             AxisDelta::Proven(d) => {
+                let dy = d + dc[1];
                 let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
                 let safe_fast = lead
-                    || (meta.bounds[1] > m && meta.bounds[1] + d > m)
-                    || (meta.bounds[3] < -m && meta.bounds[3] + d < -m);
+                    || (meta.bounds[1] > m && meta.bounds[1] + dy > m)
+                    || (meta.bounds[3] < -m && meta.bounds[3] + dy < -m);
                 // Proven clearance guarantees no `.5` tie flips sign across `Y = 0`; only a
                 // visible glyph with `a.top == 0` landing on exact `y0 == ±0.0` could flip sign.
                 if !safe_fast
                     && instances.iter().any(|q| {
-                        let y0 = q.rect[1] + d;
+                        let y0 = q.rect[1] + dy;
                         let y1 = y0 + q.rect[3];
                         y0 == 0.0 && y1 + 1.0 >= clip[1] && y0 - 1.0 <= clip[3]
                     })
                 {
                     return None;
                 }
-                d
+                dy
             }
             AxisDelta::Dyadic(d) => {
+                let dy = d + dc[1];
                 let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
                 let safe_fast = lead
-                    || (meta.bounds[1] > m && meta.bounds[1] + d > m)
-                    || (meta.bounds[3] < -m && meta.bounds[3] + d < -m);
+                    || (meta.bounds[1] > m && meta.bounds[1] + dy > m)
+                    || (meta.bounds[3] < -m && meta.bounds[3] + dy < -m);
                 if !safe_fast
                     && instances.iter().any(|q| {
                         let (y0, y1) = (q.rect[1], q.rect[1] + q.rect[3]);
-                        y0.min(y0 + d) <= m
-                            && y1.max(y1 + d) >= -m
-                            && y1 + d + 1.0 >= clip[1]
-                            && y0 + d - 1.0 <= clip[3]
+                        y0.min(y0 + dy) <= m
+                            && y1.max(y1 + dy) >= -m
+                            && y1 + dy + 1.0 >= clip[1]
+                            && y0 + dy - 1.0 <= clip[3]
                     })
                 {
                     return None;
                 }
-                d
+                dy
             }
         }
     };
