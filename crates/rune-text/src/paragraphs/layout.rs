@@ -74,7 +74,9 @@ impl TextSystem {
         }
         self.follow_language();
         self.follow_script_fonts();
+        self.follow_family_features();
         let whole = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key_with_proof(effective_proof, scale));
+        let whole = hash::mix_family_features_hash(whole, self.family_features_hash);
         // Lines with no strong character take the element's flow, so it keys the whole too.
         let whole = if forced.unwrap_or(spec.plaintext_flow()) == Flow::Rtl { whole ^ 0x3c6e_f372_fe94_f82b } else { whole };
         let blocks = spec.blocks;

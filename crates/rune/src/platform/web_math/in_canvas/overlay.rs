@@ -21,6 +21,7 @@ pub(crate) struct WebOverlayDefaults {
     pub(crate) families: (&'static str, &'static str),
     pub(crate) emoji_family: Option<String>,
     pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) family_features: crate::text::FamilyFeatureMap,
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
@@ -36,6 +37,7 @@ impl Default for WebOverlayDefaults {
             families: ("Inter", "IBM Plex Mono"),
             emoji_family: None,
             script_fallbacks: Default::default(),
+            family_features: Default::default(),
             font_smoothing: crate::FontSmoothing::default(),
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::default(),
@@ -85,6 +87,9 @@ impl PendingWebOverlay {
         }
         if spec.runtime.script_fallbacks.is_empty() {
             spec.runtime.script_fallbacks = defaults.script_fallbacks.clone();
+        }
+        if spec.runtime.family_features.is_empty() {
+            spec.runtime.family_features = defaults.family_features.clone();
         }
         spec.runtime.font_smoothing = spec.font_smoothing.unwrap_or(defaults.font_smoothing);
         spec.runtime.wheel_glide = spec.wheel_glide.unwrap_or(defaults.wheel_glide);

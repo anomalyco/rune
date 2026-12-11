@@ -525,8 +525,7 @@ const FEATURE_CACHE_MAX_BYTES: usize = 4096;
 pub(crate) struct ParsedStyleFeatures {
     features: std::rc::Rc<[parley::FontFeature]>,
     ligated: Option<std::rc::Rc<[parley::FontFeature]>>,
-    tracked: bool,
-    stripped: bool,
+    explicit_trak: Option<bool>,
 }
 
 impl ParsedStyleFeatures {
@@ -546,7 +545,7 @@ pub(crate) enum ResolvedFeatures {
     Cached(ParsedStyleFeatures),
     Owned {
         features: Vec<parley::FontFeature>,
-        tracked: bool,
+        explicit_trak: Option<bool>,
     },
 }
 
@@ -569,12 +568,18 @@ impl ResolvedFeatures {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn tracked(&self) -> bool {
+        self.explicit_trak().unwrap_or(true)
+    }
+
+    #[inline]
+    pub(crate) fn explicit_trak(&self) -> Option<bool> {
         match self {
-            Self::Empty => true,
-            Self::Cached(p) => p.tracked,
-            Self::Owned { tracked, .. } => *tracked,
+            Self::Empty => None,
+            Self::Cached(p) => p.explicit_trak,
+            Self::Owned { explicit_trak, .. } => *explicit_trak,
         }
     }
 
@@ -582,7 +587,7 @@ impl ResolvedFeatures {
     pub(crate) fn stripped(&self) -> bool {
         match self {
             Self::Empty => false,
-            Self::Cached(p) => p.stripped,
+            Self::Cached(p) => p.explicit_trak.is_some(),
             Self::Owned { .. } => true,
         }
     }
@@ -623,10 +628,10 @@ impl FeatureCache {
         // Match Parley's `FontFeatures::Source` stop-at-first-error boundary on malformed CSS.
         let mut features: Vec<parley::FontFeature> =
             parley::FontFeature::parse_css_list(css).map_while(Result::ok).collect();
-        let tracked = features.iter().rev().find(|f| f.tag == TRAK_TAG).is_none_or(|f| f.value != 0);
-        let listed = features.len();
-        features.retain(|f| f.tag != TRAK_TAG);
-        let stripped = features.len() != listed;
+        let explicit_trak = features.iter().rev().find(|f| f.tag == TRAK_TAG).map(|f| f.value != 0);
+        if explicit_trak.is_some() {
+            features.retain(|f| f.tag != TRAK_TAG);
+        }
         let feature_count = features.len();
         let ligated = (!features.is_empty()).then(|| {
             let mut v = Vec::with_capacity(LIGATURES_ON.len() + features.len());
@@ -637,8 +642,7 @@ impl FeatureCache {
         let parsed = ParsedStyleFeatures {
             features: std::rc::Rc::from(features),
             ligated,
-            tracked,
-            stripped,
+            explicit_trak,
         };
         let cost = parsed.heap_bytes();
         if feature_count <= FEATURE_CACHE_MAX_FEATURES && cost <= FEATURE_CACHE_MAX_BYTES {
@@ -667,24 +671,24 @@ impl FeatureCache {
             }
             return ResolvedFeatures::Cached(self.get_or_parse(style_features));
         }
-        let (mut features, mut tracked) = if style_features.is_empty() {
-            (Vec::with_capacity(element_features.len()), true)
+        let (mut features, mut explicit_trak) = if style_features.is_empty() {
+            (Vec::with_capacity(element_features.len()), None)
         } else {
             let parsed = self.get_or_parse(style_features);
             let mut v = Vec::with_capacity(parsed.features.len() + element_features.len());
             v.extend_from_slice(&parsed.features);
-            (v, parsed.tracked)
+            (v, parsed.explicit_trak)
         };
         for &(tag, value) in element_features {
             let ptag = parley::setting::Tag::new(&tag);
             if ptag == TRAK_TAG {
-                tracked = value != 0;
+                explicit_trak = Some(value != 0);
             } else if let Some(existing) = features.iter_mut().find(|f| f.tag == ptag) {
                 existing.value = value;
             } else {
                 features.push(parley::FontFeature::new(ptag, value));
             }
         }
-        ResolvedFeatures::Owned { features, tracked }
+        ResolvedFeatures::Owned { features, explicit_trak }
     }
 }

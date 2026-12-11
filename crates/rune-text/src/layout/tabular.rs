@@ -85,10 +85,11 @@ struct TabularKey {
     optical_size: OpticalSizeKey,
     italic: bool,
     scale_bits: u32,
+    family_features_hash: u64,
 }
 
 impl TabularKey {
-    fn from_text(text: &str, style: TextStyle, scale: f32) -> Option<Self> {
+    fn from_text(text: &str, style: TextStyle, scale: f32, family_features_hash: u64) -> Option<Self> {
         let bytes = text.as_bytes();
         if bytes.is_empty() || bytes.len() > MAX_TABULAR_LEN || !scale.is_finite() || scale <= 0.0 {
             return None;
@@ -124,6 +125,7 @@ impl TabularKey {
             optical_size: OpticalSizeKey::from(style.optical_size),
             italic: style.italic,
             scale_bits: scale.to_bits(),
+            family_features_hash,
         })
     }
 
@@ -329,7 +331,8 @@ impl TextSystem {
         slot: &mut Option<Rc<TabularGlyphs>>,
     ) -> Rc<Layout<Ink>> {
         self.follow_language();
-        let Some(key) = TabularKey::from_text(text, style, scale) else {
+        self.follow_family_features();
+        let Some(key) = TabularKey::from_text(text, style, scale, self.family_features_hash) else {
             *slot = None;
             return self.layout_live(text, style, scale);
         };
@@ -594,11 +597,13 @@ impl TextSystem {
                 }
             }
             let face = &base.faces[ri].face;
+            let fam_feats = self.face_family_features(&face.font.data, face.font.index);
             if !tables::verify_run_tables(
                 face.font.data.as_ref(),
                 face.font.index,
                 &mask[range],
                 style,
+                fam_feats.as_deref().unwrap_or(&[]),
                 &run_digit_gids,
                 &run_fixed_gids,
             ) {

@@ -170,9 +170,13 @@ impl TextSystem {
         wrap_anywhere: bool,
         element_features: &[([u8; 4], u16)],
     ) -> Option<Rc<AsciiLine>> {
+        self.follow_family_features();
         let key = {
             let mut h = hash::KeyHasher::default();
             (hash::text_hash("", &[], style, scale, None), wrap_anywhere, element_features).hash(&mut h);
+            if self.family_features_hash != 0 {
+                self.family_features_hash.hash(&mut h);
+            }
             h.finish()
         };
         if let Some(m) = self.ascii.get(&key) { return m.clone(); }
@@ -222,6 +226,8 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn fill_paragraphs(&mut self, laid: &ParagraphLayout, budget: std::time::Duration, rows: (f32, f32), reach: f32) -> Option<(Rc<ParagraphLayout>, bool)> {
         self.follow_language();
+        self.follow_script_fonts();
+        self.follow_family_features();
         if laid.shaped_epoch != self.shaped_epoch {
             return None;
         }

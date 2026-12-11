@@ -76,7 +76,8 @@ impl TextSystem {
             let families = chosen.families.as_ref().map_or(families, |(sans, mono)| (sans.as_str(), mono.as_str()));
             let emoji = chosen.emoji.as_ref().and_then(|e| e.as_deref());
             let (_, scripts) = super::script_fonts::chosen_snapshot();
-            measure::note_fonts_with_emoji(fonts, families, emoji, &scripts);
+            let (_, family_feats) = super::family_features::chosen_snapshot();
+            measure::note_fonts_with_emoji(fonts, families, emoji, &scripts, &family_feats);
             let mut text = TextSystem::new_local(fonts, families);
             text.apply_emoji_family(emoji);
             text.chosen = chosen.epoch;
@@ -234,6 +235,7 @@ impl TextSystem {
     pub fn sync_external_fonts(&mut self) {
         self.follow_language();
         self.follow_script_fonts();
+        self.follow_family_features();
     }
 
     /// Drops every layout, run and measurement shaped so far, for new families or a new
@@ -252,6 +254,8 @@ impl TextSystem {
         self.last_paragraphs = None;
         self.primary_traks.clear();
         self.primary_axes.clear();
+        self.primary_family_features.clear();
+        self.family_feature_blobs.clear();
         self.glyph_cache.clear();
     }
 
@@ -273,6 +277,7 @@ impl TextSystem {
         }
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
             || self.script_fonts_behind()
+            || self.family_features_behind()
             || self.full_faces_behind()
             || (self.lazy_pua_behind() && self.has_unresolved_fallback)
             || self.async_fallbacks_ready()
@@ -300,6 +305,7 @@ impl TextSystem {
             c
         });
         changed |= self.follow_script_fonts();
+        changed |= self.follow_family_features();
         changed |= self.follow_lazy_pua_registration();
         changed
     }

@@ -128,7 +128,8 @@ impl RunLayout {
 impl TextSystem {
     /// `run` shaped as one line in `style`, cached as [`Self::end_commit`] keeps layouts.
     pub fn run_layout(&mut self, run: &Run, style: TextStyle, scale: f32) -> Rc<RunLayout> {
-        let key = run.key(style, scale);
+        self.follow_family_features();
+        let key = hash::mix_family_features_hash(run.key(style, scale), self.family_features_hash);
         let g = self.generation;
         if let Some(Entry { value: r, used, .. }) = self.runs.get_mut(&key) {
             *used = g;

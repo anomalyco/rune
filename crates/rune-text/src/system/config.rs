@@ -11,6 +11,7 @@ use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::default_fonts::DEFAULT_FONTS;
 use crate::fonts::face_weights;
 use crate::fonts::families::normalize_emoji_family;
+use crate::fonts::family_features::{FamilyFeatureMap, normalize_family_feature_key, normalize_feature_list};
 use crate::fonts::script_fonts::{ScriptFallbackMap, ScriptTag, parse_script_families};
 use crate::fonts::system_fonts::LoadedFiles;
 use crate::{TextMeasurer, TextSystem};
@@ -55,6 +56,7 @@ pub struct FontConfig {
     system_fonts: Option<bool>,
     emoji_family: Option<String>,
     script_fallbacks: ScriptFallbackMap,
+    family_features: FamilyFeatureMap,
     language: Option<Language>,
     measurer: Option<Rc<dyn TextMeasurer>>,
 }
@@ -76,6 +78,7 @@ impl fmt::Debug for FontConfig {
             .field("system_fonts", &self.system_fonts)
             .field("emoji_family", &self.emoji_family)
             .field("script_fallbacks", &self.script_fallbacks)
+            .field("family_features", &self.family_features)
             .field("language", &self.language)
             .field("has_measurer", &self.measurer.is_some())
             .finish()
@@ -96,6 +99,7 @@ impl FontConfig {
             system_fonts: None,
             emoji_family: None,
             script_fallbacks: ScriptFallbackMap::new(),
+            family_features: FamilyFeatureMap::new(),
             language: None,
             measurer: None,
         }
@@ -167,6 +171,31 @@ impl FontConfig {
             self.script_fallbacks.remove(&key);
         } else {
             self.script_fallbacks.insert(key, names);
+        }
+        self
+    }
+
+    /// Registers default OpenType features (CSS `font-feature-settings`) for `family` on this
+    /// instance. Features apply only to runs shaped with a face of `family` and layer under
+    /// explicit style, element, and span features.
+    pub fn family_features(mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+        let feats = crate::layout::span::parse_css_features(css.as_ref());
+        self.family_feature_list(family, feats)
+    }
+
+    /// Registers default OpenType `(tag, value)` features for `family` on this instance.
+    pub fn family_feature_list(
+        mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) -> Self {
+        if let Some(key) = normalize_family_feature_key(family.as_ref()) {
+            let feats = normalize_feature_list(features);
+            if feats.is_empty() {
+                self.family_features.remove(&key);
+            } else {
+                self.family_features.insert(key, feats);
+            }
         }
         self
     }
@@ -258,6 +287,7 @@ impl TextSystem {
             true,
             config.system_fonts,
             config.script_fallbacks,
+            config.family_features,
             config.language,
             config.emoji_family,
             config.measurer,

@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::fonts::family_features::FamilyFeatureMap;
 use super::fonts::script_fonts::ScriptFallbackMap;
 use super::TextSystem;
 // For `tests`, which take this module's names with `use super::*`.
@@ -54,6 +55,7 @@ struct Fonts {
     families: (String, String),
     emoji_family: Option<String>,
     script_fallbacks: ScriptFallbackMap,
+    family_features: FamilyFeatureMap,
     /// Zero for the process-wide state; a thread's own [`THREAD_FONTS`] or a [`with_families`] /
     /// [`with_fonts`] scope's own non-zero number otherwise.
     scope: u64,
@@ -167,16 +169,19 @@ fn ensure_fonts(slot: &mut Option<Fonts>) -> &mut Fonts {
         families: ("Inter".to_owned(), "ui-monospace".to_owned()),
         emoji_family: None,
         script_fallbacks: ScriptFallbackMap::new(),
+        family_features: FamilyFeatureMap::new(),
         scope: 0,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_fonts(
     slot: &mut Option<Fonts>,
     fonts: &[&'static [u8]],
     families: (&str, &str),
     emoji_family: Option<&str>,
     script_fallbacks: &ScriptFallbackMap,
+    family_features: &FamilyFeatureMap,
     preferred_fg: Option<u64>,
     new_scope: impl FnOnce() -> u64,
 ) -> u64 {
@@ -187,6 +192,7 @@ fn apply_fonts(
                 && f.families.1 == families.1
                 && f.emoji_family.as_deref() == emoji_family
                 && f.script_fallbacks == *script_fallbacks
+                && f.family_features == *family_features
         })
     {
         return slot.as_ref().expect("same_fonts implies Some").fonts_generation;
@@ -206,6 +212,7 @@ fn apply_fonts(
         families,
         emoji_family,
         script_fallbacks: script_fallbacks.clone(),
+        family_features: family_features.clone(),
         scope,
     });
     fonts_generation
@@ -224,26 +231,29 @@ pub(crate) fn active_fonts_snapshot() -> (Vec<&'static [u8]>, (String, String), 
 /// Called by every [`TextSystem::new`]; the next measurement uses these fonts.
 pub(crate) fn note_fonts(fonts: &[&'static [u8]], families: (&str, &str)) {
     let (_, scripts) = super::fonts::script_fonts::chosen_snapshot();
-    note_fonts_with_emoji(fonts, families, None, &scripts);
+    let (_, family_feats) = super::fonts::family_features::chosen_snapshot();
+    note_fonts_with_emoji(fonts, families, None, &scripts, &family_feats);
 }
 
 /// Called by [`TextSystem::for_window`]; the next measurement uses these fonts, families,
-/// chosen emoji family, and script fallbacks without double-bumping `font_epoch`.
+/// chosen emoji family, script fallbacks, and per-family default features without double-bumping
+/// `font_epoch`.
 pub(crate) fn note_fonts_with_emoji(
     fonts: &[&'static [u8]],
     families: (&str, &str),
     emoji_family: Option<&str>,
     script_fallbacks: &ScriptFallbackMap,
+    family_features: &FamilyFeatureMap,
 ) {
     if OVERRIDE.with_borrow(Option::is_some) {
         OVERRIDE.with_borrow_mut(|slot| {
-            apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, None, || 0);
+            apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, family_features, None, || 0);
         });
         return;
     }
-    let global_fg = with_global(|slot| apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, None, || 0));
+    let global_fg = with_global(|slot| apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, family_features, None, || 0));
     THREAD_FONTS.with_borrow_mut(|slot| {
-        apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, Some(global_fg), || SCOPES.fetch_add(1, Ordering::Relaxed));
+        apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, family_features, Some(global_fg), || SCOPES.fetch_add(1, Ordering::Relaxed));
     });
 }
 
@@ -310,6 +320,31 @@ pub(crate) fn note_script_fallbacks(map: &ScriptFallbackMap) {
         if f.script_fallbacks != *map {
             f.generation += 1;
             f.script_fallbacks = map.clone();
+        }
+    });
+}
+
+fn apply_family_features_slot(slot: &mut Option<Fonts>, map: &FamilyFeatureMap) {
+    let Some(f) = slot.as_mut() else { return };
+    if f.family_features != *map {
+        f.generation += 1;
+        f.family_features = map.clone();
+    }
+}
+
+/// Called by [`TextSystem::set_family_features`] / [`crate::set_family_features`]; the next
+/// measurement uses these per-family default OpenType features.
+pub(crate) fn note_family_features(map: &FamilyFeatureMap) {
+    if OVERRIDE.with_borrow(Option::is_some) {
+        OVERRIDE.with_borrow_mut(|slot| apply_family_features_slot(slot, map));
+        return;
+    }
+    THREAD_FONTS.with_borrow_mut(|slot| apply_family_features_slot(slot, map));
+    with_global(|slot| {
+        let f = ensure_fonts(slot);
+        if f.family_features != *map {
+            f.generation += 1;
+            f.family_features = map.clone();
         }
     });
 }
@@ -441,6 +476,7 @@ pub fn with_families(sans: &str, mono: &str) -> FamiliesGuard {
             families: (sans.to_owned(), mono.to_owned()),
             emoji_family: f.emoji_family.clone(),
             script_fallbacks: f.script_fallbacks.clone(),
+            family_features: f.family_features.clone(),
             scope,
         }
     });
@@ -503,6 +539,7 @@ pub fn with_fonts(fonts: &[&'static [u8]], families: (&str, &str)) -> FontsGuard
         families: (families.0.to_owned(), families.1.to_owned()),
         emoji_family: None,
         script_fallbacks: ScriptFallbackMap::new(),
+        family_features: FamilyFeatureMap::new(),
         scope,
     };
     let previous = OVERRIDE.with_borrow_mut(|o| o.replace(seeded));
@@ -535,24 +572,26 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
         let current = font_epoch();
         if m.as_ref().is_none_or(|m| m.generation != current) {
             let faces = crate::fonts::full_faces::count() as u64;
-            let (base_epoch, fonts_generation, fonts, (sans, mono), emoji_family, script_fallbacks) = with_state(|slot| {
+            let (base_epoch, fonts_generation, fonts, (sans, mono), emoji_family, script_fallbacks, family_features) = with_state(|slot| {
                 let f = ensure_fonts(slot);
-                (epoch_of(f), f.fonts_generation, f.fonts.clone(), f.families.clone(), f.emoji_family.clone(), f.script_fallbacks.clone())
+                (epoch_of(f), f.fonts_generation, f.fonts.clone(), f.families.clone(), f.emoji_family.clone(), f.script_fallbacks.clone(), f.family_features.clone())
             });
             let epoch = combine_face_epoch(base_epoch, faces);
             match m.as_mut() {
-                // Only the families, emoji family, script fallbacks, or runtime-added faces changed: the loaded fonts stay.
+                // Only the families, emoji family, script fallbacks, family features, or runtime-added faces changed: the loaded fonts stay.
                 Some(m) if m.fonts_generation == fonts_generation => {
                     m.text.follow_full_faces();
                     m.text.apply_families(&sans, &mono);
                     m.text.apply_emoji_family(emoji_family.as_deref());
                     m.text.apply_script_fallbacks(&script_fallbacks);
+                    m.text.apply_family_features(&family_features);
                     m.generation = epoch;
                 }
                 _ => {
                     let mut text = TextSystem::new_local(&fonts, (&sans, &mono));
                     text.apply_emoji_family(emoji_family.as_deref());
                     text.apply_script_fallbacks(&script_fallbacks);
+                    text.apply_family_features(&family_features);
                     *m = Some(Measurer { generation: epoch, fonts_generation, text, calls: 0 });
                 }
             }

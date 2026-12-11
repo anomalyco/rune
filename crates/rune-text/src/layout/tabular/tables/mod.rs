@@ -31,6 +31,7 @@ pub(super) fn verify_run_tables(
     font_index: u32,
     run_mask: &[u8],
     style: TextStyle,
+    family_defaults: &[([u8; 4], u16)],
     observed_digits: &[[u32; 10]],
     observed_fixed: &[(usize, u32)],
 ) -> bool {
@@ -81,7 +82,7 @@ pub(super) fn verify_run_tables(
         return false;
     }
 
-    let active_tags = active_feature_tags(style);
+    let active_tags = active_feature_tags(style, family_defaults);
 
     if font.table_data(Tag::new(b"GSUB")).is_some() {
         let Ok(gsub) = font.gsub() else { return false };
@@ -111,7 +112,7 @@ pub(super) fn verify_run_tables(
 
 /// Active OpenType feature tags for plain Latin/Common LTR shaping in `style`, matching
 /// HarfRust's defaults plus `shape.rs`'s overrides.
-fn active_feature_tags(style: TextStyle) -> Vec<Tag> {
+fn active_feature_tags(style: TextStyle, family_defaults: &[([u8; 4], u16)]) -> Vec<Tag> {
     let mut tags: Vec<Tag> = [
         b"abvm", b"blwm", b"calt", b"ccmp", b"clig", b"curs", b"dist", b"kern", b"liga", b"locl",
         b"ltra", b"ltrm", b"mark", b"mkmk", b"rand", b"rclt", b"rlig", b"rvrn",
@@ -120,6 +121,16 @@ fn active_feature_tags(style: TextStyle) -> Vec<Tag> {
     .map(Tag::new)
     .collect();
 
+    for &(raw, value) in family_defaults {
+        let tag = Tag::new(&raw);
+        if value != 0 {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        } else {
+            tags.retain(|&t| t != tag);
+        }
+    }
     for feat in parley::FontFeature::parse_css_list(style.features).flatten() {
         let tag = Tag::new(&feat.tag.to_bytes());
         if feat.value != 0 {

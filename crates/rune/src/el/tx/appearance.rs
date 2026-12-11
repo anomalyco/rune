@@ -122,6 +122,38 @@ impl Tx {
         cold.script_fallbacks = Some(crate::text::build_script_map(entries));
     }
 
+    /// Sets (or clears when `css` parses to no features) the default OpenType features for
+    /// `family` across every window and overlay on this thread, invalidating shaped layouts and
+    /// updating [`rune::text::measure`](crate::text::measure) and
+    /// [`rune::text::font_epoch`](crate::text::font_epoch).
+    ///
+    /// Features apply **only** to runs shaped with a face of `family`, layered under explicit
+    /// `TextStyle::features`, `El::font_features`, and `SpanStyle` features, so stylistic sets
+    /// never leak onto fallback fonts or a user-selected system font.
+    pub fn set_family_features(&mut self, family: impl AsRef<str>, css: impl AsRef<str>) {
+        let feats = crate::text::parse_css_features(css.as_ref());
+        self.set_family_feature_list(family, feats);
+    }
+
+    /// Sets (or clears when `features` is empty) the default OpenType `(tag, value)` features for
+    /// `family` across every window and overlay on this thread.
+    pub fn set_family_feature_list(
+        &mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) {
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            let feats = crate::text::normalize_feature_list(features);
+            self.cold_mut().family_feature_updates.push((key, feats));
+        }
+    }
+
+    /// Clears any default OpenType features registered for `family` across every window and
+    /// overlay on this thread.
+    pub fn clear_family_features(&mut self, family: impl AsRef<str>) {
+        self.set_family_feature_list(family, std::iter::empty());
+    }
+
     /// Registers font bytes (TTF, OTF, TTC, or variable font) into the process-wide font
     /// collection at runtime, returning the registered family names in registration order.
     ///
