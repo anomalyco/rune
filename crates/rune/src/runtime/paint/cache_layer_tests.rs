@@ -653,3 +653,62 @@ fn cached_material_clipped_out_with_shadow_is_not_listed_on_paint_or_elide_and_r
     assert!(rt.system_materials().is_empty(), "elide pass must drop cached material once it leaves the clip");
     assert!(rt.paint.windows_material_draws().is_empty());
 }
+
+/// A loop reduced motion holds, dropped by an element inside `El::cache()`, comes to rest in the
+/// cached picture too: the commit's frame paints it at rest, and the cache keeps that raster.
+/// Each frame's raster is marked resident, as a renderer does.
+#[test]
+fn a_held_loop_dropped_inside_a_cache_rests_in_the_cached_picture() {
+    use rune_motion::LoopSpec;
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    type S = (u8, bool);
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.reduced_motion(true);
+        let mut held = crate::el().key("held").absolute(10.0, 10.0).size(20.0, 8.0).fill(RED);
+        if s.1 {
+            held = if s.0 == 0 { held.looping(LoopSpec::scale(1.0, 0.0, 0.5, 1.0)) } else { held.looping(LoopSpec::slide(1.4, [0.0, 0.0], [2.0, 0.0])) };
+        }
+        let working = crate::el().key("working").absolute(170.0, 100.0).size(8.0, 8.0).fill(Color::WHITE).a11y_hidden()
+            .looping(LoopSpec::cycle(crate::Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)], still: 0.5, fps: 30.0 }).essential(true));
+        crate::el().size(200.0, 120.0)
+            .child(crate::el().key("cache").size(160.0, 80.0).cache().child(held)
+                .child(crate::el().absolute(100.0, 10.0).size(20.0, 20.0).fill(Color::WHITE)))
+            .child(working)
+    }
+    // The red bar as paint last emitted it: `None` on a frame the cache reused its raster.
+    fn bar(rt: &Runtime<S>) -> Option<[f32; 4]> {
+        rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[0] > 0.9 && q.fill[1] < 0.1 && q.fill[3] > 0.9).map(|q| q.rect)
+    }
+    fn frame(rt: &mut Runtime<S>, dt: f64) -> Option<[f32; 4]> {
+        rt.frame(dt);
+        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+        if let Some(sig) = rt.paint.node_caches.get(&id).map(|c| c.signature) {
+            rt.text.atlas.resident_caches.insert(id.0, sig);
+        }
+        bar(rt)
+    }
+    for kind in 0..2u8 {
+        let mut rested = Runtime::new((kind, false), view, (200.0, 120.0), Env::new(true, 1.0));
+        let rest = frame(&mut rested, 0.0).expect("the bar paints");
+
+        let mut rt = Runtime::new((kind, true), view, (200.0, 120.0), Env::new(true, 1.0));
+        let held = frame(&mut rt, 0.0).expect("the bar paints");
+        assert_ne!(held, rest, "kind {kind}: the held pose is not the resting one");
+        assert_eq!(frame(&mut rt, 1.0 / 60.0), None, "kind {kind}: held still, the cache reuses its raster");
+
+        rt.update(|s, _| s.1 = false);
+        // The raster shows the bar as paint last emitted it.
+        let mut shown = held;
+        let mut painted = 0;
+        for _ in 0..60 {
+            if let Some(now) = frame(&mut rt, 1.0 / 60.0) {
+                shown = now;
+                painted += 1;
+            }
+        }
+        assert!(painted >= 1, "kind {kind}: the commit's frame repaints the cache");
+        assert_eq!(shown, rest, "kind {kind}: the cached picture ends at the resting pose");
+        assert_eq!(frame(&mut rt, 1.0 / 60.0), None, "kind {kind}: rested, the cache reuses its raster again");
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+    }
+}

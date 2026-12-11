@@ -399,6 +399,7 @@ fn packed_paint_rec_preserves_clips_transforms_dot_cycles_and_scroll_shift_parit
                         color: ACCENT,
                         fps: 30.0,
                         dots: TEST_DOTS,
+                        essential: false,
                     }),
                 );
             }

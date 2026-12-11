@@ -736,7 +736,11 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// a `HoverCard` or custom [`TabItem::decorate`] tips.
         [set] help_when_truncated(enabled: bool) => core.help_when_truncated;
         /// What a busy tab shows (default the kit's spinner at 14 points).
-        [set] busy_indicator(f: fn(&Kit) -> El) => core.busy;
+        [some] busy_indicator(f: fn(&Kit) -> El) => core.busy;
+        /// Whether the kit's busy indicator keeps sweeping while the window reduces motion
+        /// ([`crate::Spinner::essential`]); off by default. A custom [`Self::busy_indicator`]
+        /// decides for itself, whichever is set first.
+        [set] busy_essential(on: bool) => core.busy_essential;
         /// The tab list's accessible name (default "Tabs").
         /// What a screen reader hears of each tab beyond its title, in the app's language: its
         /// close button's name and its status. English by default.

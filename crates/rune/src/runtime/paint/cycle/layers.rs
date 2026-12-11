@@ -191,7 +191,7 @@ impl RuntimeCore {
             return;
         };
         if !self.paint.keep.cycles.check_cycle_nesting(info.node) { return; }
-        if self.reduced_motion || !n.a11y.hidden || !info.visible || !info.loop_vis || info.blocked_layer
+        if self.motion.loop_held(n.id, self.reduced_motion) || !n.a11y.hidden || !info.visible || !info.loop_vis || info.blocked_layer
             || self.paint.keep.cycles.open.is_some() || !self.motion.flying.is_empty()
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0
             || node_takes_input(n) || node_blocks_cycle(n)
@@ -224,7 +224,7 @@ impl RuntimeCore {
             return;
         };
         if !self.paint.keep.cycles.check_cycle_nesting(info.node) { return; }
-        if !info.eligible || self.reduced_motion || !n.a11y.hidden
+        if !info.eligible || self.motion.loop_held(n.id, self.reduced_motion) || !n.a11y.hidden
             || self.paint.keep.cycles.open.is_some()
             || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0

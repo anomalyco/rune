@@ -309,3 +309,22 @@ fn gradient_loop_bounce_and_hover_seconds_reject_bad_values() {
         );
     }
 }
+
+#[test]
+fn loop_takes_a_trailing_essential_modifier() {
+    use super::parse_loop;
+    use rune::LoopSpec;
+    for (src, base) in [
+        ("spin:2", LoopSpec::rotation(2.0)),
+        ("slide:2:0.5:0", LoopSpec::slide(2.0, [0.0, 0.0], [0.5, 0.0])),
+        ("blink:2:0.2", LoopSpec::opacity(2.0, 0.0, 0.2, 1.0)),
+    ] {
+        assert_eq!(parse_loop(src), Ok(base), "{src}: held under reduced motion by default");
+        assert_eq!(parse_loop(&format!("{src}:essential")), Ok(base.essential(true)));
+        assert_eq!(parse_loop(&format!("{src}: essential ")), Ok(base.essential(true)));
+    }
+    for bad in ["essential", "spin:essential", "spin:2:essential:essential", "spin:2:vital"] {
+        let err = parse_loop(bad).expect_err(bad);
+        assert!(err.contains(bad), "the error quotes the whole prop: {err}");
+    }
+}

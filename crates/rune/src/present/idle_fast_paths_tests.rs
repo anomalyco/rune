@@ -77,6 +77,7 @@ fn dot_cycle_spinner(color: Color) -> El {
             color,
             fps: 30.0,
             dots: TEST_DOTS,
+            essential: false,
         })
 }
 

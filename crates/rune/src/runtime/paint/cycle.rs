@@ -99,13 +99,14 @@ pub(in crate::runtime::paint) fn valid_stops(curve: crate::Cycle) -> Option<(f32
 
 /// Whether `n` carries an active hidden `OpacityCycle` whose stops dip below `1.0`, so paint
 /// keeps its isolation layer even at a peak stop `v == 1.0` for structural parity with `loop_step`.
+/// `held` is its track's `LoopTrack::held`: reduced motion holds the cycle at its still pose.
 #[inline]
 pub(in crate::runtime::paint) fn cycle_isolates(
     n: &Node,
-    reduced_motion: bool,
+    held: bool,
     loop_value: Option<f32>,
 ) -> bool {
-    !reduced_motion
+    !held
         && n.a11y.hidden
         && loop_value.is_some()
         && matches!(

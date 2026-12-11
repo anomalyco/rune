@@ -319,7 +319,7 @@ impl RuntimeCore {
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || paint_pose_springing(store, id)
-            || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)));
+            || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
         let mut elements: Vec<_> = self.tree.nodes
             .iter()
@@ -471,7 +471,7 @@ impl RuntimeCore {
                     trace_name: n.trace_name,
                     trace_namespace: n.trace_namespace,
                     loop_phase: self.motion.loop_track(n.id).map(|l| {
-                        if self.reduced_motion && !l.is_finite() { 0.0 }
+                        if l.held(self.reduced_motion) && !l.is_finite() { 0.0 }
                         else { l.phase(self.scene.store().node_time(n.id)) }
                     }),
                     focusable: self.can_focus(i),
@@ -758,7 +758,7 @@ impl RuntimeCore {
             || anchor_ancestors(&self.tree.nodes, i).any(|p| {
                 let id = self.tree.nodes[p].id;
                 paint_pose_springing(store, id)
-                    || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)))
+                    || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion)
             });
         Some(Pose {
             rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),

@@ -714,6 +714,7 @@ fn retained_layer_keeps_gpu_dot_cycle_descendant_and_repaints_on_scroll_shift() 
                         color: ACCENT,
                         fps: 30.0,
                         dots: &DOTS,
+                        essential: false,
                     }),
             );
         let list = col()

@@ -455,10 +455,10 @@ fn rotation_fps_paces_interval_normalizes_preserves_phase_and_keeps_default() {
     assert_eq!(LoopTrack::new(LoopSpec::rotation(1.0).fps(0.25), 0.0).frame_interval(), Some(1.0));
     for raw in [Cycle::DISPLAY_RATE, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert_eq!(paced.fps(raw), plain, "raw {raw:?} returns to continuous rotation");
-        let literal = LoopSpec { period: 1.0, delay: 0.0, kind: LoopKind::RotationPaced { fps: raw } };
+        let literal = LoopSpec { period: 1.0, delay: 0.0, kind: LoopKind::RotationPaced { fps: raw }, essential: false };
         assert_eq!(LoopTrack::new(literal, 0.0).frame_interval(), None, "literal {raw:?} normalizes");
     }
-    let small_literal = LoopSpec { period: 1.0, delay: 0.0, kind: LoopKind::RotationPaced { fps: 0.25 } };
+    let small_literal = LoopSpec { period: 1.0, delay: 0.0, kind: LoopKind::RotationPaced { fps: 0.25 }, essential: false };
     assert_eq!(LoopTrack::new(small_literal, 0.0).frame_interval(), Some(1.0));
 
     // Retiming between paced, continuous, and other periods/rates preserves presented phase.
@@ -589,6 +589,7 @@ fn slide_fps_paces_normalizes_preserves_easing_phase_and_times() {
             period: 2.0,
             delay: 0.0,
             kind: LoopKind::SlidePaced { from: [0.0, 0.0], to: [-0.5, 0.0], easing: Easing::LINEAR, fps: raw },
+            essential: false,
         };
         assert_eq!(LoopTrack::new(lit, 0.0).frame_interval(), None, "literal {raw:?}");
     }
@@ -596,6 +597,7 @@ fn slide_fps_paces_normalizes_preserves_easing_phase_and_times() {
         period: 2.0,
         delay: 0.0,
         kind: LoopKind::SlidePaced { from: [0.0, 0.0], to: [-0.5, 0.0], easing: Easing::LINEAR, fps: 0.1 },
+        essential: false,
     };
     assert_eq!(LoopTrack::new(small_lit, 0.0).frame_interval(), Some(1.0));
 
@@ -694,6 +696,119 @@ fn slide_piecewise_dwell_remaining_handles_lead_mid_wrap_delay_retime_and_coolin
     let flat = LoopTrack::new(LoopSpec::slide(4.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Piecewise(ALL_FLAT)), 0.0);
     assert!((flat.dwell_remaining(0.0).unwrap() - 4.0).abs() < 1e-9);
     assert!((flat.dwell_remaining(1.0).unwrap() - 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn essential_builder_defaults_off_and_survives_fps_and_easing() {
+    const BEATS: &[Beat] = &[Beat::new(0.0).opacity(0.2), Beat::new(1.0).opacity(1.0)];
+    const SHADOWS: &[ShadowBeat] = &[ShadowBeat::new(0.0), ShadowBeat::new(1.0)];
+    let specs = [
+        LoopSpec::sequence(Sequence::new(BEATS)),
+        LoopSpec::shadow(ShadowSequence::new(SHADOWS)),
+        LoopSpec::cycle(Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 0.2), (1.0, 1.0)], still: 0.5, fps: 30.0 }),
+        LoopSpec::opacity(1.0, 0.0, 0.2, 1.0),
+        LoopSpec::scale(1.0, 0.0, 0.9, 1.1),
+        LoopSpec::rotation(1.0),
+        LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]),
+    ];
+    for spec in specs {
+        assert!(!spec.essential, "{:?} defaults to held under reduced motion", spec.kind);
+        assert!(spec.held(true) && !spec.held(false));
+        let on = spec.essential(true);
+        assert!(on.essential && !on.held(true) && !on.held(false));
+        assert_ne!(on, spec, "the flag is part of the spec a commit compares");
+        assert_eq!(on.essential(false), spec);
+        // Pacing and easing rewrite `kind` only, in either order.
+        assert!(on.fps(24.0).essential && on.fps(Cycle::DISPLAY_RATE).essential && on.easing(Easing::LINEAR).essential);
+        assert_eq!(spec.fps(24.0).essential(true), on.fps(24.0));
+        assert_eq!(spec.easing(Easing::LINEAR).essential(true), on.easing(Easing::LINEAR));
+        assert!(!LoopTrack::new(on, 0.0).held(true) && LoopTrack::new(spec, 0.0).held(true));
+    }
+}
+
+#[test]
+fn essential_tracks_sample_as_if_motion_were_not_reduced() {
+    let cycle = Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)], still: 0.5, fps: 30.0 };
+    const BEATS: &[Beat] = &[Beat::new(0.0).opacity(0.2).scale(0.8), Beat::new(1.0).opacity(1.0).scale(1.2).easing(Easing::LINEAR)];
+    const SHADOWS: &[ShadowBeat] = &[ShadowBeat::new(0.0).blur(2.0), ShadowBeat::new(1.0).blur(10.0).easing(Easing::LINEAR)];
+    let specs = [
+        LoopSpec::cycle(cycle),
+        LoopSpec::opacity(1.0, 0.0, 0.2, 1.0),
+        LoopSpec::rotation(1.0).fps(30.0),
+        LoopSpec::scale(1.0, 0.0, 0.9, 1.1),
+        LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]).easing(Easing::LINEAR),
+        LoopSpec::sequence(Sequence::new(BEATS).repeating()),
+        LoopSpec::sequence(Sequence::new(BEATS)),
+        LoopSpec::shadow(ShadowSequence::new(SHADOWS).repeating()),
+    ];
+    for spec in specs {
+        let (held, kept) = (LoopTrack::new(spec, 0.0), LoopTrack::new(spec.essential(true), 0.0));
+        let now = 0.3;
+        // An essential track ignores the window's flag; a held one differs from its running self.
+        assert_eq!(kept.sample_at(now, now, true), kept.sample_at(now, now, false), "{:?}", spec.kind);
+        assert_eq!(kept.scale(now, true), kept.scale(now, false));
+        assert_eq!(kept.offset(now, true), kept.offset(now, false));
+        assert_eq!(kept.pose(now, true), kept.pose(now, false));
+        assert_eq!(kept.shadow_pose(now, true), kept.shadow_pose(now, false));
+        assert_eq!(kept.sample_at(now, now, false), held.sample_at(now, now, false));
+        let moved = held.sample_at(now, now, true) != held.sample_at(now, now, false)
+            || held.scale(now, true) != held.scale(now, false)
+            || held.offset(now, true) != held.offset(now, false)
+            || held.pose(now, true) != held.pose(now, false)
+            || held.shadow_pose(now, true) != held.shadow_pose(now, false);
+        assert!(moved, "{:?}: a held track holds its calm pose", spec.kind);
+        assert!(!kept.held_still(now, true) && !held.held_still(now, false));
+    }
+}
+
+#[test]
+fn held_still_waits_for_the_cooling_envelope_on_kinds_that_use_it() {
+    let cycle = Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 0.2), (1.0, 1.0)], still: 0.5, fps: 30.0 };
+    const BEATS: &[Beat] = &[Beat::new(0.0).scale(0.8), Beat::new(1.0).scale(1.2)];
+    const SHADOWS: &[ShadowBeat] = &[ShadowBeat::new(0.0).blur(2.0), ShadowBeat::new(1.0).blur(10.0)];
+    for (spec, enveloped) in [
+        (LoopSpec::cycle(cycle), false),
+        (LoopSpec::rotation(1.0), false),
+        (LoopSpec::rotation(1.0).fps(30.0), false),
+        (LoopSpec::opacity(1.0, 0.0, 0.2, 1.0), false),
+        // One-shots hold their end pose (or let go) whatever the envelope does.
+        (LoopSpec::sequence(Sequence::new(BEATS)), false),
+        (LoopSpec::sequence(Sequence::new(BEATS).release()), false),
+        (LoopSpec::shadow(ShadowSequence::new(SHADOWS)), false),
+        (LoopSpec::shadow(ShadowSequence::new(SHADOWS).release()), false),
+        (LoopSpec::scale(1.0, 0.0, 0.9, 1.1), true),
+        (LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]), true),
+        (LoopSpec::sequence(Sequence::new(BEATS).repeating()), true),
+        (LoopSpec::shadow(ShadowSequence::new(SHADOWS).repeating()), true),
+    ] {
+        let mut track = LoopTrack::new(spec, 0.0);
+        assert!(track.held_still(1.0, true), "{:?}: settled", spec.kind);
+        track.enabled(false, 1.0);
+        assert_eq!(track.held_still(1.05, true), !enveloped, "{:?}: cooling", spec.kind);
+        let pose = |t: f64| (track.sample_at(t, t, true), track.scale(t, true), track.offset(t, true), track.pose(t, true), track.shadow_pose(t, true));
+        if enveloped {
+            // The held pose is what moves while it cools, so a step can't skip the node.
+            assert_ne!(pose(1.02), pose(1.08), "{:?}: the held pose cools", spec.kind);
+        } else {
+            assert_eq!(pose(1.02), pose(1.08), "{:?}: the held pose ignores the envelope", spec.kind);
+            assert_eq!(pose(1.02), pose(9.0));
+        }
+        assert!(track.held_still(9.0, true), "{:?}: cooled", spec.kind);
+        assert!(!track.held_still(9.0, false) && !LoopTrack::new(spec.essential(true), 0.0).held_still(9.0, true));
+    }
+}
+
+#[test]
+fn reduced_motion_lands_a_finite_slide_unless_it_is_essential() {
+    let spec = LoopSpec::slide(1.0, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+    let held = LoopTrack::with_times(spec, 2, 0.0);
+    let kept = LoopTrack::with_times(spec.essential(true), 2, 0.0);
+    assert_eq!(held.offset(0.25, true), Some([2.0, 0.0]), "a held finite slide rests at its end pose");
+    assert_eq!(kept.offset(0.25, true), Some([0.5, 0.0]), "an essential one plays out");
+    assert!(kept.active(1.5) && !kept.active(2.0));
+    let mut landed = kept;
+    landed.finish();
+    assert_eq!(landed.offset(0.25, true), Some([2.0, 0.0]), "an explicit settle still lands it");
 }
 
 #[test]

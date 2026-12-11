@@ -278,7 +278,10 @@ impl paint_state::PaintState {
     /// only the clip and soft edges) and an ordinary frame draw the same picture. Only for what a
     /// step can move, on desktop targets (where `loop_step` runs): a window sliding sideways over
     /// content that slides back inside it, and that content. What the content holds still snaps.
-    /// Any other slide, and every slide on the web, snaps as before.
+    /// Any other slide, and every slide on the web, snaps as before. So does a pair reduced
+    /// motion holds either half of (`LoopTrack::held`): both halves run, or neither glides, asked
+    /// of the window and of its content alike, so a pair with one essential half is drawn by
+    /// ordinary frames.
     #[inline]
     pub(in crate::runtime::paint) fn slide_glides(
         nodes: &[Node],
@@ -286,16 +289,18 @@ impl paint_state::PaintState {
         reduced_motion: bool,
         i: usize,
     ) -> bool {
-        if cfg!(target_arch = "wasm32") || reduced_motion || motion.loops_is_empty() { return false; }
+        if cfg!(target_arch = "wasm32") || motion.loops_is_empty() { return false; }
         let n = &nodes[i];
         if !slides(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
-        Self::slide_pair(nodes, motion, i) || n.parent().is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
+        let window = if Self::slide_pair(nodes, motion, i) { Some(i) } else { n.parent().filter(|&p| p + 1 == i && Self::slide_pair(nodes, motion, p)) };
+        window.is_some_and(|w| !motion.loop_held(nodes[w].id, reduced_motion) && !motion.loop_held(nodes[w + 1].id, reduced_motion))
     }
 
     /// Node `i` is a window a step could move, by its shape alone: it clips and slides sideways,
-    /// and its only child holds everything under it and slides back, sideways. Shape only, decided
-    /// before paint: a pair `slide_fits` then refuses (in a layer, over input, out of sight) still
-    /// glides, drawn by ordinary frames, so its picture doesn't change with whether a step ran.
+    /// and its only child holds everything under it and slides back, sideways. Shape only (never
+    /// whether reduced motion holds a half, which `slide_glides` asks), decided before paint: a
+    /// pair `slide_fits` then refuses (in a layer, over input, out of sight) still glides, drawn
+    /// by ordinary frames, so its picture doesn't change with whether a step ran.
     #[inline]
     pub(in crate::runtime::paint) fn slide_pair(
         nodes: &[Node],

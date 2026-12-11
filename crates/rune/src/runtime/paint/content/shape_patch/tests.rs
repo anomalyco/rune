@@ -674,6 +674,7 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
                             color: Color::WHITE,
                             fps: 30.0,
                             dots: DOTS,
+                            essential: false,
                         }),
                 ),
             )

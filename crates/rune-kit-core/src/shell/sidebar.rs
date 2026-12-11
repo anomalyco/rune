@@ -325,7 +325,7 @@ impl SidebarSection {
 
 /// What a [`SidebarRow`]'s status slot shows.
 pub enum RowStatus {
-    /// Working: a small spinner.
+    /// Working: a small spinner ([`SidebarRow::busy_essential`] keeps it sweeping under reduced motion).
     Busy,
     /// Waiting on the user: a dot in the warning colour.
     Attention,
@@ -360,6 +360,7 @@ pub struct SidebarRow {
     badge: Option<String>,
     trailing: Option<El>,
     status: Option<RowStatus>,
+    busy_essential: bool,
     close: Option<Apply>,
     selected: bool,
     depth: u8,
@@ -388,6 +389,7 @@ impl SidebarRow {
             badge: None,
             trailing: None,
             status: None,
+            busy_essential: false,
             close: None,
             selected: false,
             depth: 0,
@@ -433,6 +435,9 @@ impl SidebarRow {
         [some] trailing(e: El) => trailing;
         /// A 20 point slot at the row's end, after everything else.
         [some] status(s: RowStatus) => status;
+        /// Whether a [`RowStatus::Busy`] spinner keeps sweeping while the window reduces motion
+        /// ([`Spinner::essential`]); off by default.
+        [set] busy_essential(on: bool) => busy_essential;
         [set] selected(s: bool) => selected;
         /// Nesting level: each indents the row by [`INDENT`].
         [set] depth(d: u8) => depth;
@@ -670,7 +675,7 @@ impl SidebarRow {
         if self.status.is_some() || self.close.is_some() {
             let dot = |color| el().size(7.0, 7.0).radius(3.5).fill(color);
             let status = self.status.map(|s| match s {
-                RowStatus::Busy => Spinner::new().size(k.text_size(12.0)).color(c.icon_muted).build(k),
+                RowStatus::Busy => Spinner::new().size(k.text_size(12.0)).color(c.icon_muted).essential(self.busy_essential).build(k),
                 RowStatus::Attention => dot(c.warning.icon),
                 RowStatus::Unread => dot(c.bg_accent),
                 RowStatus::Other(e) => e,

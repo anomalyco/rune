@@ -187,9 +187,9 @@ impl paint_state::PaintState {
         reduced_motion: bool,
         i: usize,
     ) -> bool {
-        if cfg!(target_arch = "wasm32") || reduced_motion { return false; }
+        if cfg!(target_arch = "wasm32") { return false; }
         let n = &nodes[i];
-        if !sideways(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
+        if !sideways(n.looping.as_deref()) || !motion.has_loop(n.id) || motion.loop_held(n.id, reduced_motion) { return false; }
         if Self::slide_pair(nodes, motion, i)
             || n.parent().is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
         {

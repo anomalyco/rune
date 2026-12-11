@@ -230,7 +230,8 @@ fn reduced_motion_keeps_rotating_icon_resting_and_unfiltered() {
     let glyph = rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("icon glyph");
     assert_eq!(glyph.params[0], 0.0, "holds calm 0-radian pose");
     assert_eq!(glyph.uv[2], 0.0, "stays on crisp 1:1 resting icon path");
-    assert_eq!(rt.core_mut().loop_step(1.0 / 60.0), Err("a rotation paint didn't record"));
+    // A loop reduced motion holds still is not one a step has to draw.
+    assert_eq!(rt.core_mut().loop_step(1.0 / 60.0), Err("no loop"));
 }
 
 #[test]

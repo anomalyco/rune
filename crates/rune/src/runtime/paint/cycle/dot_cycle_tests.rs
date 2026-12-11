@@ -47,7 +47,7 @@ fn test_dots() -> &'static [DotCycleDot] {
 fn spinner_el(color: Color, fps: f32) -> El {
     el().size(16.0, 16.0)
         .pixel_snap(false)
-        .dot_cycle(DotCycle { view: 16.0, color, fps, dots: test_dots() })
+        .dot_cycle(DotCycle { view: 16.0, color, fps, dots: test_dots(), essential: false })
 }
 
 fn gpu_dot_instances<S: 'static>(rt: &Runtime<S>) -> Vec<crate::render::Instance> {
@@ -478,6 +478,29 @@ fn dot_cycle_raised_modal_fallback_keeps_paint_keep_sound() {
 }
 
 #[test]
+fn essential_dot_cycle_keeps_its_core_animation_offload_under_reduced_motion() {
+    fn view(essential: &bool, cx: &mut Cx<bool>) -> El {
+        cx.reduced_motion(true);
+        el().size(80.0, 80.0).child(spinner_el(Color::WHITE, 30.0).dot_cycle(DotCycle {
+            view: 16.0, color: Color::WHITE, fps: 30.0, dots: test_dots(), essential: *essential,
+        }).key("s"))
+    }
+    for essential in [false, true] {
+        let mut rt = Runtime::new(essential, view, (80.0, 80.0), Env::new(true, 1.0));
+        rt.core_mut().paint.set_native_dot_cycles(true);
+        assert!(!rt.frame(0.0));
+        let hosted = rt.core().paint.host_dot_cycles();
+        assert_eq!(hosted.len(), usize::from(essential), "essential={essential}: only a running cycle is offloaded");
+        assert!(hosted.iter().all(|d| d.spec.essential));
+        // Held, the dots draw on the GPU at their still opacities; offloaded, none do. Neither wakes.
+        let dots = gpu_dot_instances(&rt);
+        assert_eq!(dots.len(), if essential { 0 } else { 25 });
+        assert!(dots.iter().all(|q| q.params[3] == 0.35 || q.params[3] == 0.64), "held dots rest at `still`");
+        assert_eq!(rt.wake_deadline(), None);
+    }
+}
+
+#[test]
 fn clear_of_soft_fade_matches_shader_edge_order_and_fails_closed() {
     use super::dot_cycle::clear_of_soft_fade;
     use crate::render::{NO_CLIP, STOP_FADE_BIAS, pack_fade};
@@ -562,7 +585,7 @@ fn dot_cycle_ca_rejects_truncate_fade_text_and_out_of_rect_dots() {
                 .size(32.0, 16.0)
                 .pixel_snap(false)
                 .truncate_fade()
-                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: test_dots() }),
+                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: test_dots(), essential: false }),
         )
     }
 
@@ -596,7 +619,7 @@ fn dot_cycle_ca_rejects_truncate_fade_text_and_out_of_rect_dots() {
                 .absolute(20.0, 10.0)
                 .size(16.0, 16.0)
                 .pixel_snap(false)
-                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: *dots }),
+                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: *dots, essential: false }),
         )
     }
     for dots in [OVERHANG_RIGHT, OVERHANG_LEFT] {
