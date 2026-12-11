@@ -108,6 +108,28 @@ impl CompactStyle {
         self.set_grid_lines(column as i16 + 1, 1, 1, 1);
     }
 
+    /// Spans all explicit columns of a grid container (`grid-column: 1 / -1`) while leaving
+    /// `grid-row` automatic so CSS Grid auto-placement puts the item on its own full row in
+    /// document order.
+    #[inline(always)]
+    pub fn set_grid_column_full(&mut self) {
+        if !self.is_full() {
+            self.modify_box_model(|bm| {
+                bm.grid_column = Line {
+                    start: CompactGridPlacement::Line(1),
+                    end: CompactGridPlacement::Line(-1),
+                };
+            });
+        } else {
+            self.modify_cold(|s| {
+                s.grid_column = Line {
+                    start: line(1),
+                    end: line(-1),
+                };
+            });
+        }
+    }
+
     /// Places the item at 1-based lines `col` / `row`, spanning `cols` / `rows` tracks.
     #[inline(always)]
     fn set_grid_lines(&mut self, col: i16, cols: u16, row: i16, rows: u16) {

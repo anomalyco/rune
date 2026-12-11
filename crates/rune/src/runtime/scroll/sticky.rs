@@ -132,7 +132,7 @@ fn virtual_sticky_section<'a>(
     let key = nodes[node].key.as_deref()?;
     let v = virtuals.get(nodes[parent].path.as_str())?;
     let row_idx = v.index_of(key)?;
-    Some((v, v.prefix(row_idx), v.section_end(row_idx)?))
+    Some((v, v.item_offset(row_idx), v.section_end(row_idx)?))
 }
 
 fn ancestors_through(nodes: &[Node], start: usize, stop: usize) -> impl Iterator<Item = usize> + '_ {

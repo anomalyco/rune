@@ -381,6 +381,9 @@ fn precheck_nested(
         if spec.cols_for_width(inner_node.local.w, v.pad_left, v.pad_right, v.grid_col_gap) != v.grid_cols {
             return None;
         }
+        if v.has_grid_full_rows() && (inner_node.local.w - v.grid_avail_w).abs() > 0.5 {
+            return None;
+        }
     }
     let scroll_idx = m.committed_node(&v.scroll_path)?;
     let scroll_node = m.nodes.get(scroll_idx)?;

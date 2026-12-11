@@ -112,8 +112,18 @@ impl VirtualList {
         let prev_rows = self.measured.len();
         let added = new.len();
         places::assert_row_count_fits_u32(prev_len.saturating_add(added));
-        let partial_grid_row = self.grid_cols > 0 && prev_len % self.grid_cols != 0;
-        let added_rows = if self.grid_cols > 0 {
+        let partial_grid_row = self.grid_cols > 0
+            && prev_rows > 0
+            && !self.is_grid_full_row(prev_len - 1)
+            && self.row_item_range(prev_rows - 1).len() < self.grid_cols;
+        let new_row_map = if self.grid_cols > 0 && self.grid_full_rows.is_some() {
+            Some(GridRowMap::build(prev_len + added, self.grid_cols, self.grid_full_rows.as_deref()))
+        } else {
+            None
+        };
+        let added_rows = if let Some(ref map) = new_row_map {
+            map.row_count(prev_len + added, self.grid_cols).saturating_sub(prev_rows)
+        } else if self.grid_cols > 0 {
             (prev_len + added).div_ceil(self.grid_cols).saturating_sub(prev_rows)
         } else {
             added
@@ -144,10 +154,20 @@ impl VirtualList {
         self.measured.resize(prev_rows + added_rows, OptExtent::NONE);
         if track_known { self.known.resize(prev_rows + added_rows, OptExtent::NONE); }
         if track_estimates { self.estimates.resize(prev_rows + added_rows, OptExtent::NONE); }
+        if let Some(map) = new_row_map {
+            self.grid_row_map = map;
+        }
         if self.extents.has_stale() {
             self.extents.append_stale(added_rows);
         } else {
             self.extents.append_default(added_rows);
+        }
+        if self.grid_row_map.is_active() {
+            for r in prev_rows..prev_rows + added_rows {
+                if let Some(h) = self.grid_full_row_height(r) {
+                    self.extents.set_extent(r, f64::from(h));
+                }
+            }
         }
         self.keys_gen = self.keys_gen.wrapping_add(1);
         self.keys_fresh = true;

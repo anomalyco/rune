@@ -39,7 +39,6 @@ impl VirtualList {
             return changed;
         }
         let cols = self.grid_cols;
-        let len = self.keys.len();
         let mut changed = false;
         let mut any_known = false;
         let mut dirty = DirtyExtents::new(rows);
@@ -48,10 +47,8 @@ impl VirtualList {
         }
         for r in 0..rows {
             let new_h = if cols > 0 {
-                let lo = r * cols;
-                let hi = (lo + cols).min(len);
                 let mut max_h: Option<f32> = None;
-                for i in lo..hi {
+                for i in self.row_item_range(r) {
                     if let Some(h) = normalize_known_height(height_at(i), whole_rows) {
                         max_h = Some(max_h.map_or(h, |acc| acc.max(h)));
                     }

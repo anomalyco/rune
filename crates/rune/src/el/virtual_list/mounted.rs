@@ -152,7 +152,6 @@ impl VirtualList {
     pub(crate) fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
         let max = self.max_offset();
         let offset = if pinned { max } else { offset.min(max) };
-        let cols = self.grid_cols.max(1);
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (mut full_start, full_end) = self.overscan(offset);
         if pinned {
@@ -161,20 +160,20 @@ impl VirtualList {
         let (mut start, mut end) = match budget {
             SelectBudget::Scroll(shown) if !pinned => {
                 let budget_px = vp * f64::from(INDEXED_BUDGET.min(self.overscan_vp()));
-                self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, budget_px)
+                self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
             }
             SelectBudget::PinnedFirst(shown) if pinned => {
                 let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
                 let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
                 let any_visible = !shown.is_empty() && (first..last).any(|r| {
-                    let first_k = r * cols;
+                    let first_k = self.first_item_of_row(r);
                     first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
                 });
                 if any_visible {
                     (full_start, full_end)
                 } else {
                     let budget_px = vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()));
-                    self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, budget_px)
+                    self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
                 }
             }
             SelectBudget::PinnedFill(shown) if pinned => {
@@ -183,7 +182,7 @@ impl VirtualList {
                 } else {
                     0.0
                 };
-                self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, budget_px)
+                self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
             }
             _ => (full_start, full_end),
         };
@@ -225,7 +224,6 @@ impl VirtualList {
         offset: f64,
         start: usize,
         end: usize,
-        cols: usize,
         pad: f64,
         gap: f64,
         vp: f64,
@@ -234,7 +232,7 @@ impl VirtualList {
         budget: f64,
     ) -> (usize, usize) {
         let row_mounted = |r: usize| {
-            let first_k = r * cols;
+            let first_k = self.first_item_of_row(r);
             first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
         };
         // The viewport's own rows always mount; the overscan takes new rows up to `budget`.
@@ -327,6 +325,9 @@ impl VirtualList {
         self.layout_origin = 0.0;
         self.tail_omitted = 0.0;
         self.grid_measured_width = None;
+        self.grid_full_rows = None;
+        self.grid_row_map.clear();
+        self.grid_avail_w = 0.0;
         self.set_pos = None;
         self.eager_set_items = None;
         self.shown.clear();
@@ -384,6 +385,11 @@ impl VirtualList {
             .as_ref()
             .filter(|h| Rc::strong_count(h) == 1)
             .map_or(0, |h| h.len().saturating_mul(size_of::<usize>()));
+        let full_rows = self
+            .grid_full_rows
+            .as_ref()
+            .filter(|f| Rc::strong_count(f) == 1)
+            .map_or(0, |f| f.len().saturating_mul(size_of::<GridFullRow>()));
         [
             self.keys.capacity().saturating_mul(size_of::<RowKey>()),
             self.places.keys_heap_bytes(),
@@ -399,6 +405,8 @@ impl VirtualList {
             drawn,
             strings,
             sticky,
+            full_rows,
+            self.grid_row_map.estimated_bytes(),
             self.selection.estimated_bytes(),
         ]
         .into_iter()

@@ -273,38 +273,92 @@ impl super::VirtualList {
     }
 
     #[inline]
+    pub(crate) fn has_grid_full_rows(&self) -> bool {
+        self.grid_row_map.is_active()
+    }
+
+    #[inline]
+    pub(crate) fn is_grid_full_row(&self, item: usize) -> bool {
+        self.grid_row_map.is_full_row_item(item)
+    }
+
+    #[inline]
+    pub(crate) fn grid_full_row_height(&self, row: usize) -> Option<f32> {
+        self.grid_row_map.full_row_height(row)
+    }
+
+    /// Explicit inner width (points) applied to in-flow full-width grid rows when the container's
+    /// inner width exceeds the fixed grid column tracks; `0.0` when the tracks already fill the
+    /// container or this grid has no full-width rows.
+    #[inline]
+    pub(crate) fn grid_full_row_width(&self) -> f32 {
+        if !self.has_grid_full_rows() || !self.grid_avail_w.is_finite() || self.grid_avail_w <= 0.0 {
+            return 0.0;
+        }
+        let inner = (self.grid_avail_w - self.pad_left - self.pad_right).max(0.0);
+        let cols = self.grid_cols.max(1);
+        let tracks = cols as f32 * self.grid_cell_w
+            + cols.saturating_sub(1) as f32 * self.grid_col_gap;
+        if inner > tracks { inner } else { 0.0 }
+    }
+
+    #[inline]
     pub(crate) fn row_count(&self) -> usize {
-        if self.grid_cols > 0 { self.keys.len().div_ceil(self.grid_cols) } else { self.keys.len() }
+        self.grid_row_map.row_count(self.keys.len(), self.grid_cols)
     }
 
     #[inline]
     pub(crate) fn row_of_item(&self, item: usize) -> usize {
-        item.checked_div(self.grid_cols).unwrap_or(item)
+        self.grid_row_map.row_of_item(item, self.grid_cols)
+    }
+
+    #[inline]
+    pub(crate) fn row_item_range(&self, row: usize) -> std::ops::Range<usize> {
+        self.grid_row_map.row_item_range(row, self.keys.len(), self.grid_cols)
+    }
+
+    #[inline]
+    pub(crate) fn first_item_of_row(&self, row: usize) -> usize {
+        self.row_item_range(row).start
     }
 
     #[inline]
     pub(crate) fn item_range_of_rows(&self, rows: std::ops::Range<usize>) -> std::ops::Range<usize> {
-        if self.grid_cols > 0 {
-            let len = self.keys.len();
-            (rows.start.saturating_mul(self.grid_cols)).min(len)
-                ..(rows.end.saturating_mul(self.grid_cols)).min(len)
-        } else {
-            rows
+        if self.grid_cols == 0 {
+            return rows;
         }
+        let len = self.keys.len();
+        if !self.grid_row_map.is_active() {
+            return (rows.start.saturating_mul(self.grid_cols)).min(len)
+                ..(rows.end.saturating_mul(self.grid_cols)).min(len);
+        }
+        let total = self.row_count();
+        let start_row = rows.start.min(total);
+        let end_row = rows.end.min(total);
+        if start_row >= end_row {
+            let i = self.first_item_of_row(start_row);
+            return i..i;
+        }
+        self.row_item_range(start_row).start..self.row_item_range(end_row - 1).end
     }
 
     #[inline]
     pub(crate) fn mounted_row_range(&self) -> std::ops::Range<usize> {
-        let Some(cols) = std::num::NonZeroUsize::new(self.grid_cols) else {
+        if self.grid_cols == 0 {
             return self.range.clone();
-        };
+        }
+        let rows = self.row_count();
         if self.range.is_empty() {
-            let r = (self.range.start / cols).min(self.row_count());
+            let r = if self.range.start >= self.keys.len() {
+                rows
+            } else {
+                self.row_of_item(self.range.start).min(rows)
+            };
             r..r
         } else {
-            let rows = self.row_count();
-            (self.range.start / cols).min(rows)
-                ..self.range.end.div_ceil(cols.get()).min(rows)
+            let start = self.row_of_item(self.range.start).min(rows);
+            let end = (self.row_of_item(self.range.end - 1) + 1).min(rows);
+            start..end
         }
     }
 
@@ -330,11 +384,25 @@ impl super::VirtualList {
         self.extents.extent_of(r).unwrap_or_else(|| f64::from(self.estimate))
     }
 
+    #[cfg(test)]
     pub(crate) fn set_grid_cols(&mut self, cols: usize) -> bool {
-        if self.grid_cols == cols {
+        self.set_grid_layout(cols, self.grid_full_rows.clone())
+    }
+
+    pub(crate) fn set_grid_layout(
+        &mut self,
+        cols: usize,
+        full_rows: Option<std::rc::Rc<[super::GridFullRow]>>,
+    ) -> bool {
+        let cols_changed = self.grid_cols != cols;
+        let full_rows_changed = self.grid_full_rows != full_rows;
+        if !cols_changed && !full_rows_changed {
             return false;
         }
         self.grid_cols = cols;
+        self.grid_full_rows = full_rows;
+        self.grid_row_map =
+            super::GridRowMap::build(self.keys.len(), self.grid_cols, self.grid_full_rows.as_deref());
         let rows = self.row_count();
         self.measured = vec![super::OptExtent::NONE; rows];
         self.known.clear();
@@ -345,8 +413,11 @@ impl super::VirtualList {
         self.heights_cache.known_count = 0;
         self.heights_cache.estimates_count = 0;
         let prev_ext_gen = self.extents.extents_gen();
-        self.extents = super::RowExtentIndex::with_gap(rows, f64::from(self.estimate), f64::from(self.gap));
-        self.extents.advance_extents_gen_from(prev_ext_gen);
+        let mut extents =
+            super::RowExtentIndex::with_gap(rows, f64::from(self.estimate), f64::from(self.gap));
+        self.grid_row_map.apply_heights(&mut extents);
+        extents.advance_extents_gen_from(prev_ext_gen);
+        self.extents = extents;
         self.layout_gen = self.layout_gen.wrapping_add(1);
         self.reported_visible = None;
         true

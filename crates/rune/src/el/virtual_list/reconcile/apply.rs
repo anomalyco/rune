@@ -242,7 +242,7 @@ impl VirtualList {
         if let Some(r) = anchor_row {
             total.merge(self.reconcile_range(r..r + 1, state, 1));
         }
-        if let Some(h) = self.pinned_header
+        if let Some(h) = self.pinned_header.map(|i| self.row_of_item(i))
             && h < rows
         {
             total.merge(self.reconcile_range(h..h + 1, state, 1));

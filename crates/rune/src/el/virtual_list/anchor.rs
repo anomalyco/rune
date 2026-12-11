@@ -234,15 +234,12 @@ impl VirtualList {
         let pad = self.pad_start_f64();
         let rows = self.row_count();
         let first_row = self.extents.first_ending_after_with_pad(pad, list_offset);
-        let cols = self.grid_cols.max(1);
         for r in first_row..rows {
             let row_start = pad + self.prefix(r);
             if !row_start.is_finite() || row_start >= limit {
                 break;
             }
-            let lo = r * cols;
-            let hi = (lo + cols).min(self.keys.len());
-            if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i)) {
+            if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i)) {
                 let rel = top + row_start - scroll_offset;
                 if rel < f64::from(self.viewport) {
                     return Some(ScrollAnchor::from_viewport_offset(
@@ -265,6 +262,7 @@ impl VirtualList {
             .and_then(OptExtent::to_option)
             .or_else(|| self.known_height(row))
             .or_else(|| self.row_estimate(row))
+            .or_else(|| self.grid_full_row_height(row))
         {
             Some(h) => self.extents.set_extent(row, f64::from(h)),
             None => self.extents.clear_extent(row),
@@ -282,6 +280,7 @@ impl VirtualList {
                 .to_option()
                 .or_else(|| self.known_height(r))
                 .or_else(|| self.row_estimate(r))
+                .or_else(|| self.grid_full_row_height(r))
                 .map(f64::from);
             builder.push(explicit);
         }

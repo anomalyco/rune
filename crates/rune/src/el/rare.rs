@@ -179,6 +179,9 @@ pub(crate) struct ElRare {
     pub(crate) virtual_axis: Option<crate::el::virtual_list::VirtualAxis>,
     /// 2D wrapped virtual grid configuration (`El::virtual_grid` / `El::virtual_grid_cols`).
     pub(crate) virtual_grid: Option<crate::el::virtual_list::VirtualGridSpec>,
+    /// Sorted, deduplicated full-width row entries (`El::virtual_grid_full_rows` /
+    /// `El::virtual_grid_sections`).
+    pub(crate) virtual_grid_full_rows: Option<Rc<[crate::el::virtual_list::GridFullRow]>>,
     /// Rows `El::virtual_rows` builds at layout time, in place of `children`.
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
@@ -281,6 +284,7 @@ impl Empty for ElRare {
             drag_auto_scroll: None,
         },
         growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
+        virtual_grid_full_rows: None,
         virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,
         virtual_selection_skip_eager: false, virtual_overscan: None, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,

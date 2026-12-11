@@ -1,7 +1,7 @@
 //! Replacing a [`VirtualList`]'s rows: keys that stay carry their measured, known and estimated
 //! extents, birth commit and anchor exclusion; new keys are born at the commit.
 
-use super::{OptExtent, Places, RowExtentIndex, RowKey, VirtualList, extent_index};
+use super::{GridRowMap, OptExtent, Places, RowExtentIndex, RowKey, VirtualList, extent_index};
 
 impl VirtualList {
     /// Replaces the rows. Keys that stay keep their measured height and birth; new ones are born
@@ -28,12 +28,14 @@ impl VirtualList {
     ) -> (Option<(String, f64)>, Vec<(usize, String)>) {
         let n = keys.len();
         let grid_cols = self.grid_cols;
-        let row_len = if grid_cols > 0 { n.div_ceil(grid_cols) } else { n };
+        let new_row_map = GridRowMap::build(n, grid_cols, self.grid_full_rows.as_deref());
+        let row_len = new_row_map.row_count(n, grid_cols);
         if self.keys.is_empty() {
             let (places, renamed) = Places::from_keys_deduping(&mut keys);
             if n > 0 { self.keys_fresh = true; self.held = false; }
-            let extents = RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap));
-            self.finish_rekey(keys, places, vec![OptExtent::NONE; row_len], Vec::new(), Vec::new(), Vec::new(), vec![commit; n], extents);
+            let mut extents = RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap));
+            new_row_map.apply_heights(&mut extents);
+            self.finish_rekey(keys, places, vec![OptExtent::NONE; row_len], Vec::new(), Vec::new(), Vec::new(), vec![commit; n], extents, new_row_map);
             return (None, renamed);
         }
         self.materialize_pending();
@@ -86,11 +88,13 @@ impl VirtualList {
             measured = vec![OptExtent::NONE; row_len];
             known = Vec::new();
             estimates = Vec::new();
-            RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap))
+            let mut extents = RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap));
+            new_row_map.apply_heights(&mut extents);
+            extents
         } else {
             extents_builder.finish(f64::from(self.estimate), f64::from(self.gap))
         };
-        self.finish_rekey(keys, places, measured, known, estimates, row_no_anchor, born, extents);
+        self.finish_rekey(keys, places, measured, known, estimates, row_no_anchor, born, extents, new_row_map);
         (anchor, renamed)
     }
 
@@ -130,10 +134,10 @@ impl VirtualList {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_rekey(&mut self, keys: Vec<RowKey>, places: Places, measured: Vec<OptExtent>, known: Vec<OptExtent>, estimates: Vec<OptExtent>, row_no_anchor: Vec<bool>, born: Vec<u64>, mut extents: RowExtentIndex) {
+    fn finish_rekey(&mut self, keys: Vec<RowKey>, places: Places, measured: Vec<OptExtent>, known: Vec<OptExtent>, estimates: Vec<OptExtent>, row_no_anchor: Vec<bool>, born: Vec<u64>, mut extents: RowExtentIndex, grid_row_map: GridRowMap) {
         extents.advance_extents_gen_from(self.extents.extents_gen());
         self.places = places; self.measured = measured; self.known = known; self.estimates = estimates; self.row_no_anchor = row_no_anchor; self.born = born;
-        self.keys = keys; self.extents = extents;
+        self.keys = keys; self.extents = extents; self.grid_row_map = grid_row_map;
         self.keys_gen = self.keys_gen.wrapping_add(1); self.layout_gen = self.layout_gen.wrapping_add(1);
         self.heights_cache.clear_stamp(); self.heights_cache.clear_reconcile(); self.recount_height_layers(); self.reported_visible = None;
         #[cfg(debug_assertions)]

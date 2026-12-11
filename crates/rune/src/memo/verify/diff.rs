@@ -543,7 +543,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         above, above_boundary, portal: _, span_y_of, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize,
         transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion,
-        sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid,
+        sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_grid_full_rows,
         virtual_rows: _, virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager,
         virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates,
         virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items,
@@ -565,6 +565,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && opt_box_eq(&a.sticky, sticky)
         && a.scroll_edges == *scroll_edges && opt_box_eq(&a.growth, growth)
         && opt_f32_eq(a.virtual_estimate, *virtual_estimate) && a.virtual_axis == *virtual_axis && a.virtual_grid == *virtual_grid
+        && a.virtual_grid_full_rows == *virtual_grid_full_rows
         && a.virtual_rows_version == *virtual_rows_version && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager && a.virtual_overscan == *virtual_overscan
         && a.virtual_row_heights.is_some() == virtual_row_heights.is_some()

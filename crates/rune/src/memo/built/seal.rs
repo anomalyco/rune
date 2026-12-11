@@ -239,6 +239,9 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
         if let Some(sh) = r.virtual_sticky_headers.as_deref() {
             bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
         }
+        if let Some(fr) = r.virtual_grid_full_rows.as_deref() {
+            bytes = bytes.saturating_add(fr.len().saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()));
+        }
         if let Some(target) = &r.help_cut_target {
             bytes = bytes.saturating_add(target.capacity());
         }
