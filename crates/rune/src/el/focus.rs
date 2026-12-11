@@ -20,6 +20,20 @@ pub(crate) enum PressFocus {
     OnPress,
 }
 
+/// Roving [`El::focus_group`] auto-activation policy on a group or an individual item
+/// ([`El::focus_follows`] / [`El::no_focus_follows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusFollows {
+    /// Default policy: `tab` and `radio` items auto-press on roving focus moves; other roles do
+    /// not unless their group sets [`FocusFollows::Always`].
+    Default,
+    /// Auto-press on roving focus moves (and, on a group, keep focus synced to `focus_selected`).
+    Always,
+    /// Manual activation: roving focus moves never press (`tab`/`radio` included), and on an item
+    /// opts it out of a `focus_follows()` group's auto-press and selection-to-focus sync.
+    Never,
+}
+
 #[derive(Clone)]
 pub(crate) struct FocusSpec {
     pub physical: Option<crate::input::physical_input::Handler>,
@@ -77,7 +91,8 @@ pub(crate) struct FocusSpec {
     pub fill: Option<Color>,
     /// `focus_border`: replaces the element's border colour while it shows keyboard focus.
     pub border: Option<Color>,
-    pub follows: bool,
+    /// [`crate::El::focus_follows`] / [`crate::El::no_focus_follows`].
+    pub follows: FocusFollows,
     pub return_to: Option<String>,
     /// [`crate::El::press_focuses_below`].
     pub below: bool,
@@ -141,7 +156,7 @@ impl crate::cold::Empty for FocusSpec {
         highlight: None,
         fill: None,
         border: None,
-        follows: false,
+        follows: FocusFollows::Default,
         return_to: None,
         below: false,
         hover_below: false,
@@ -412,9 +427,36 @@ impl El {
         /// button, a toolbar. The press still reaches `on_press` and the other handlers, and a
         /// scroll still cancels it as usual. Focusable descendants still take focus normally.
         [focus_bool(preserve_on_press.focus)] preserve_focus_on_press(enabled: bool);
-        /// On a focus group: arrow keys and type-select also press the item they focus, so
-        /// selection follows focus (a source list). Radio and tab items always do.
-        [focus(follows)] focus_follows() => true;
+        /// On a [`El::focus_group`] (or an individual roving item): arrow keys, Home, End and
+        /// type-select also press the item they focus, so selection follows focus (a source list),
+        /// and app-driven [`El::focus_selected`] changes move focus in that group. Radio and tab
+        /// items auto-press by default unless opted out with [`El::no_focus_follows`].
+        [focus(follows)] focus_follows() => FocusFollows::Always;
+        /// Opt out of roving auto-activation on a [`El::focus_group`] or an individual roving item
+        /// (WAI-ARIA manual activation).
+        ///
+        /// - On a `focus_group` container (such as a `tablist` or `radiogroup`): arrow keys, Home,
+        ///   End and type-select move roving focus without calling `on_press` — including for
+        ///   `tab` and `radio` items — and app-driven `focus_selected` changes do not move focus.
+        ///   Focused `tab` items with `on_press` then activate on `Enter` or `Space`, matching
+        ///   WAI-ARIA Tabs with Manual Activation.
+        /// - On an individual item inside a `focus_group` (such as an overflow menu button inside a
+        ///   [`El::focus_follows`] group, or a single `tab`/`radio` item): moving roving focus
+        ///   onto this item never fires its `on_press`, and group selection sync leaves focus on
+        ///   it.
+        ///
+        /// ```
+        /// use rune::{El, el, row};
+        ///
+        /// struct App { active: usize }
+        /// let _tabs: El = row()
+        ///     .role("tablist")
+        ///     .focus_group()
+        ///     .no_focus_follows()
+        ///     .child(el().key("a").role("tab").focusable(true).on_press(|s: &mut App| s.active = 0))
+        ///     .child(el().key("b").role("tab").focusable(true).on_press(|s: &mut App| s.active = 1));
+        /// ```
+        [focus(follows)] no_focus_follows() => FocusFollows::Never;
         /// A menu or list row's highlight: painted while focused from the keyboard or pointer,
         /// and moving the pointer over the row focuses it, so keys and mouse share one
         /// highlight (NSMenu). Use instead of `hover` and `focus_ring`.

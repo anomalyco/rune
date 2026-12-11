@@ -716,6 +716,9 @@ fn count_focus_input_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
 mod disabled_request_tests;
 
 #[cfg(test)]
+mod follows_tests;
+
+#[cfg(test)]
 mod keyboard_only_tests;
 
 #[cfg(test)]

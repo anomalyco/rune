@@ -683,9 +683,10 @@ impl RuntimeCore {
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
-                    let n = &self.tree.nodes[target];
-                    let follows = n.role() == "radio" || n.role() == "tab" || self.tree.nodes[g].focus.follows;
-                    let action = follows.then(|| n.handlers.on_press.clone()).flatten();
+                    let action = self
+                        .roving_follows(g, target)
+                        .then(|| self.tree.nodes[target].handlers.on_press.clone())
+                        .flatten();
                     self.focus_and_reveal(app, target, tx);
                     if let Some(f) = action {
                         f(app.states(), tx);
