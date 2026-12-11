@@ -294,7 +294,7 @@ fn apply_init_decides_commit_noop_or_hidden_across_startup_states() {
     // Starting with shared.set_visible(false) already synced from document.hidden must still yield
     // CommitHidden on the startup init snapshot.
     let (mut pre_hidden_rt, pre_hidden_shared, _) = test_runtime();
-    pre_hidden_shared.core.set_visible(false);
+    pre_hidden_shared.set_visible(false);
     let pre_hidden_outcome = {
         let (core, mut app) = pre_hidden_rt.split_mut();
         apply_init(core, &mut app, &pre_hidden_shared, &hidden_init, true, false)
