@@ -1287,6 +1287,11 @@ mod tests {
         assert!(!attrs2.contains_key("invalid"));
         assert_eq!((s2, e2), (prefix_usv + 11, total_usv));
 
+        assert_eq!(field.text_attribute_value(prefix_usv, "invalid").unwrap(), "");
+        assert_eq!(field.text_attribute_value(prefix_usv + 6, "invalid").unwrap(), "spelling");
+        assert_eq!(field.text_attribute_value(prefix_usv + 10, "invalid").unwrap(), "spelling");
+        assert_eq!(field.text_attribute_value(prefix_usv + 11, "invalid").unwrap(), "");
+
         // Visual-line granularity stays unified across spelling-split segments.
         assert_eq!(
             field.string_at_offset(prefix_usv, Granularity::Line).unwrap(),
@@ -1334,5 +1339,7 @@ mod tests {
         let (ta, ts, te) = tfield.text_attribute_run(8, false).unwrap();
         assert_eq!(ta.get("invalid").map(String::as_str), Some("spelling"));
         assert_eq!((ts, te), (3, 8));
+        assert_eq!(tfield.text_attribute_value(8, "invalid").unwrap(), "spelling");
+        assert_eq!(tfield.text_attribute_value(0, "invalid").unwrap(), "");
     }
 }

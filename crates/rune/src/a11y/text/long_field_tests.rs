@@ -361,3 +361,118 @@ fn elided_field_over_64kib_still_emits_visible_drawn_and_spelling_runs() {
         .collect();
     assert_eq!(err_words, vec!["wrnog"]);
 }
+
+#[test]
+fn long_field_spelling_splits_past_512_runs_without_dropping_marks() {
+    let _guard = crate::spell::with_test_misspelled(|text: &str| {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(pos) = text[at..].find("wrnog") {
+            let start = at + pos;
+            let end = start + "wrnog".len();
+            out.push((start, end));
+            at = end;
+        }
+        out
+    });
+
+    struct ManyMixed {
+        edit: TextEdit,
+    }
+    fn view(s: &ManyMixed, _: &mut Cx<ManyMixed>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(440.0, 5100.0).child(
+            text_input(&s.edit, style)
+                .key("many_mixed")
+                .label("Many mixed")
+                .w(400.0)
+                .h(5000.0)
+                .spellcheck(true)
+                .on_edit(|s: &mut ManyMixed| &mut s.edit),
+        )
+    }
+
+    let mixed_lines = 220usize;
+    let mut body = "ok wrnog ok\n".repeat(mixed_lines);
+    body.push_str(&"clean filler line of text\n".repeat(2600));
+    assert!(body.len() > RUN_MAX_BYTES);
+
+    let mut rt = Runtime::new(
+        ManyMixed { edit: TextEdit::new(body) },
+        view,
+        (440.0, 5100.0),
+        Env::new(true, 1.0),
+    );
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+
+    let idx = node_index_by_key(&rt, "many_mixed");
+    assert!(rt.core().a11y_uses_long_field(idx));
+    let tree = rt.accessibility_tree();
+    let (_, node) = ak_node(&tree, "many_mixed");
+    let val = node.value().expect("long field value");
+    let box_node = node
+        .children()
+        .iter()
+        .find_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+        .filter(|n| n.class_name() == Some(LINES_BOX_CLASS))
+        .expect("missing \x1frune-lines container");
+    let lines: Vec<&accesskit::Node> = box_node
+        .children()
+        .iter()
+        .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+        .filter(|n| n.class_name() == Some(LINE_CLASS))
+        .collect();
+    assert!(
+        lines.len() > 512,
+        "220 mixed lines must emit > 512 split runs (got {})",
+        lines.len(),
+    );
+    let err_words: Vec<&str> = lines
+        .iter()
+        .filter(|n| n.is_spelling_error())
+        .map(|n| {
+            let (a, b) = n.author_id().and_then(|s| s.split_once(':')).expect("line span");
+            &val[a.parse::<usize>().unwrap()..b.parse::<usize>().unwrap()]
+        })
+        .collect();
+    assert_eq!(err_words.len(), mixed_lines);
+    assert!(err_words.iter().all(|&w| w == "wrnog"));
+}
+
+#[test]
+fn split_lines_for_spelling_preserves_leading_errors_under_tight_budget() {
+    let text = "a bad b bad c bad d";
+    let n = text.len();
+    let line = super::runs::Line {
+        range: 0..n,
+        text: None,
+        raw_offsets: None,
+        rect: [0.0, 0.0, n as f32 * 8.0, 16.0],
+        lengths: vec![1; n],
+        positions: (0..n).map(|k| k as f32 * 8.0).collect(),
+        widths: vec![8.0; n],
+        word_starts: Vec::new(),
+        rtl: false,
+        continues_line: false,
+        spelling_error: false,
+    };
+    let misspelled = [(2, 5), (8, 11), (14, 17)];
+    let split = super::spelling::split_lines_for_spelling_with(
+        Some(text),
+        vec![line],
+        &misspelled,
+        4,
+        true,
+    );
+    assert!(split.len() <= 4);
+    assert_eq!(split.first().unwrap().range.start, 0);
+    assert_eq!(split.last().unwrap().range.end, n);
+    assert!(split.windows(2).all(|w| w[0].range.end == w[1].range.start && w[1].continues_line));
+    let errs: Vec<&str> = split
+        .iter()
+        .filter(|l| l.spelling_error)
+        .map(|l| &text[l.range.clone()])
+        .collect();
+    assert_eq!(errs, vec!["bad"]);
+}

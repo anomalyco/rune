@@ -243,9 +243,33 @@ pub(super) fn split_lines_for_spelling_with(
             out.push(line);
             continue;
         }
-        if out.len() + segments.len() + remaining > max_runs {
-            out.push(line);
-            continue;
+        let budget = max_runs.saturating_sub(out.len() + remaining);
+        if segments.len() > budget {
+            if budget < 2 || !segments[..budget - 1].iter().any(|s| s.err) {
+                out.push(line);
+                continue;
+            }
+            let last = segments.last().unwrap();
+            let (tail_c_end, tail_b_end, tail_sp_end) = (last.c_end, last.b_end, last.sp_end);
+            let mut keep = budget - 1;
+            while keep > 0 && !segments[keep - 1].err {
+                keep -= 1;
+            }
+            let (tail_c_start, tail_b_start, tail_sp_start) = (
+                segments[keep].c_start,
+                segments[keep].b_start,
+                segments[keep].sp_start,
+            );
+            segments.truncate(keep);
+            segments.push(Segment {
+                c_start: tail_c_start,
+                c_end: tail_c_end,
+                b_start: tail_b_start,
+                b_end: tail_b_end,
+                sp_start: tail_sp_start,
+                sp_end: tail_sp_end,
+                err: false,
+            });
         }
         for (seg_idx, seg) in segments.iter().enumerate() {
             let (mut min_p, mut max_p) = (f32::INFINITY, f32::NEG_INFINITY);

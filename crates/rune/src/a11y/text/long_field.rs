@@ -8,12 +8,14 @@ use std::hash::{Hash, Hasher};
 use super::RUN_MAX_BYTES;
 use super::runs::{self, DrawnText, Line, build_visual_line, push_piece_lines_in, push_span_chunks};
 use super::spelling;
-use super::super::tree::{LINES_BOX_CLASS, LINE_CLASS, Walk, drawn_line_id, lines_box_id, round};
+use super::super::tree::{LINES_BOX_CLASS, LINE_CLASS, LINK_BASE, Walk, drawn_line_id, lines_box_id, round};
 use crate::runtime::caret_index;
 use crate::runtime::semantic::SemanticView;
 
 /// Cap on drawn visual lines published for one long field, applied before building cluster arrays.
 const MAX_DRAWN_LINES: usize = 512;
+/// Hard sub-ID capacity for drawn line / spelling-split segments under one node (`drawn_line_id`).
+const MAX_DRAWN_RUNS: usize = LINK_BASE as usize - 2;
 
 #[allow(clippy::too_many_arguments)]
 fn fold_line_preedit(
@@ -255,7 +257,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                         None,
                         drawn,
                         &elided_misspelled,
-                        MAX_DRAWN_LINES,
+                        MAX_DRAWN_RUNS,
                         false,
                     );
                 }
@@ -280,13 +282,13 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                     None,
                     drawn,
                     &misspelled,
-                    MAX_DRAWN_LINES,
+                    MAX_DRAWN_RUNS,
                     false,
                 );
             }
         }
     }
-    drawn.truncate(MAX_DRAWN_LINES);
+    drawn.truncate(MAX_DRAWN_RUNS);
 
     let preedit_info = input.edit.preedit().map(|(p, cur)| {
         let r = input.edit.range();

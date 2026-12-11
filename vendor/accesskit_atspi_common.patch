@@ -194,10 +194,10 @@ index 066ab9f..081a4fe 100644
  #[cfg(feature = "simplified-api")]
 diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
-index 0000000..2d66548
+index 0000000..393b488
 --- /dev/null
 +++ b/src/long_text.rs
-@@ -0,0 +1,1338 @@
+@@ -0,0 +1,1345 @@
 +// Rune (vendor/accesskit_atspi_common.patch): a text field too long for its toolkit to publish
 +// text runs (Rune stops at 64 KiB) keeps its AT-SPI Text / EditableText interfaces and selection.
 +// The toolkit marks such a field by putting its selection on the field itself, as UTF-8 byte
@@ -1487,6 +1487,11 @@ index 0000000..2d66548
 +        assert!(!attrs2.contains_key("invalid"));
 +        assert_eq!((s2, e2), (prefix_usv + 11, total_usv));
 +
++        assert_eq!(field.text_attribute_value(prefix_usv, "invalid").unwrap(), "");
++        assert_eq!(field.text_attribute_value(prefix_usv + 6, "invalid").unwrap(), "spelling");
++        assert_eq!(field.text_attribute_value(prefix_usv + 10, "invalid").unwrap(), "spelling");
++        assert_eq!(field.text_attribute_value(prefix_usv + 11, "invalid").unwrap(), "");
++
 +        // Visual-line granularity stays unified across spelling-split segments.
 +        assert_eq!(
 +            field.string_at_offset(prefix_usv, Granularity::Line).unwrap(),
@@ -1534,10 +1539,12 @@ index 0000000..2d66548
 +        let (ta, ts, te) = tfield.text_attribute_run(8, false).unwrap();
 +        assert_eq!(ta.get("invalid").map(String::as_str), Some("spelling"));
 +        assert_eq!((ts, te), (3, 8));
++        assert_eq!(tfield.text_attribute_value(8, "invalid").unwrap(), "spelling");
++        assert_eq!(tfield.text_attribute_value(0, "invalid").unwrap(), "");
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index cfcc46a..9993e19 100644
+index cfcc46a..7968862 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -9,8 +9,8 @@
@@ -2083,13 +2090,22 @@ index cfcc46a..9993e19 100644
              let offset = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
              let (target_node, target_tree) =
                  tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
-@@ -1483,6 +1851,14 @@ impl PlatformNode {
+@@ -1483,6 +1851,23 @@ impl PlatformNode {
  
      pub fn text_attribute_value(&self, offset: i32, attribute_name: &str) -> Result<String> {
          self.resolve_for_text(|node| {
 +            if let Some((text, _)) = long_text(&node) {
-+                text.byte_at_offset(offset, long_content_key(&node))
++                let key = long_content_key(&node);
++                let at = text
++                    .byte_at_offset(offset, key)
 +                    .ok_or(Error::IndexOutOfRange)?;
++                if attribute_name == "invalid" {
++                    let state = long_drawn_state(&node, text);
++                    let (_, _, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
++                    if is_err {
++                        return Ok("spelling".into());
++                    }
++                }
 +                return Ok(ATTRIBUTE_GETTERS
 +                    .get(attribute_name)
 +                    .and_then(|getter| (*getter)(&node))
@@ -2098,7 +2114,7 @@ index cfcc46a..9993e19 100644
              let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
              Ok(ATTRIBUTE_GETTERS
                  .get(attribute_name)
-@@ -1512,8 +1888,15 @@ impl PlatformNode {
+@@ -1512,8 +1897,15 @@ impl PlatformNode {
  
      pub fn character_extents(&self, offset: i32, coord_type: CoordType) -> Result<AtspiRect> {
          self.resolve_for_text_with_context(|node, _, context| {
@@ -2116,7 +2132,7 @@ index cfcc46a..9993e19 100644
                  let window_bounds = context.read_root_window_bounds();
                  let new_origin = window_bounds.accesskit_point_to_atspi_point(
                      bounds.origin(),
-@@ -1536,6 +1919,12 @@ impl PlatformNode {
+@@ -1536,6 +1928,12 @@ impl PlatformNode {
                  coord_type,
              );
              let point = node.transform().inverse() * point;
@@ -2129,7 +2145,7 @@ index cfcc46a..9993e19 100644
              node.text_position_at_point(point)
                  .to_global_usv_index()
                  .try_into()
-@@ -1545,6 +1934,11 @@ impl PlatformNode {
+@@ -1545,6 +1943,11 @@ impl PlatformNode {
  
      pub fn n_selections(&self) -> Result<i32> {
          self.resolve_for_text(|node| {
@@ -2141,7 +2157,7 @@ index cfcc46a..9993e19 100644
              match node.text_selection().filter(|range| !range.is_degenerate()) {
                  Some(_) => Ok(1),
                  None => Ok(0),
-@@ -1558,6 +1952,15 @@ impl PlatformNode {
+@@ -1558,6 +1961,15 @@ impl PlatformNode {
          }
  
          self.resolve_for_text(|node| {
@@ -2157,7 +2173,7 @@ index cfcc46a..9993e19 100644
              node.text_selection()
                  .filter(|range| !range.is_degenerate())
                  .map_or(Ok((-1, -1)), |range| {
-@@ -1588,6 +1991,25 @@ impl PlatformNode {
+@@ -1588,6 +2000,25 @@ impl PlatformNode {
          }
  
          self.resolve_for_text_with_context(|node, tree, context| {
@@ -2183,7 +2199,7 @@ index cfcc46a..9993e19 100644
              // Simply collapse the selection to the position of the caret if a caret is
              // visible, otherwise set the selection to 0.
              let selection_end = node
-@@ -1618,6 +2040,29 @@ impl PlatformNode {
+@@ -1618,6 +2049,29 @@ impl PlatformNode {
          }
  
          self.resolve_for_text_with_context(|node, tree, context| {
@@ -2213,7 +2229,7 @@ index cfcc46a..9993e19 100644
              let range = text_range_from_offsets(&node, start_offset, end_offset)
                  .ok_or(Error::IndexOutOfRange)?;
              let (target_node, target_tree) =
-@@ -1639,7 +2084,17 @@ impl PlatformNode {
+@@ -1639,7 +2093,17 @@ impl PlatformNode {
          coord_type: CoordType,
      ) -> Result<AtspiRect> {
          self.resolve_for_text_with_context(|node, _, context| {
@@ -2232,7 +2248,7 @@ index cfcc46a..9993e19 100644
                  let window_bounds = context.read_root_window_bounds();
                  let new_origin = window_bounds.accesskit_point_to_atspi_point(
                      rect.origin(),
-@@ -1659,6 +2114,31 @@ impl PlatformNode {
+@@ -1659,6 +2123,31 @@ impl PlatformNode {
          include_defaults: bool,
      ) -> Result<(HashMap<&'static str, String>, i32, i32)> {
          self.resolve_for_text(|node| {
@@ -2264,7 +2280,7 @@ index cfcc46a..9993e19 100644
              let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
              let mut result = HashMap::with_capacity(ATTRIBUTE_GETTERS.len());
              for (name, getter) in ATTRIBUTE_GETTERS.entries() {
-@@ -1679,13 +2159,52 @@ impl PlatformNode {
+@@ -1679,13 +2168,52 @@ impl PlatformNode {
                  pos.backward_to_format_start()
              };
              let end = pos.forward_to_format_end();
@@ -2320,7 +2336,7 @@ index cfcc46a..9993e19 100644
                      .try_into()
                      .map_err(|_| Error::TooManyCharacters)?,
              ))
-@@ -1699,6 +2218,23 @@ impl PlatformNode {
+@@ -1699,6 +2227,23 @@ impl PlatformNode {
          scroll_type: ScrollType,
      ) -> Result<bool> {
          self.resolve_for_text_with_context(|node, tree, context| {
@@ -2344,7 +2360,7 @@ index cfcc46a..9993e19 100644
              if let Some(range) = text_range_from_offsets(&node, start_offset, end_offset) {
                  let position = if matches!(
                      scroll_type,
-@@ -1741,7 +2277,17 @@ impl PlatformNode {
+@@ -1741,7 +2286,17 @@ impl PlatformNode {
                  coord_type,
              );
  
@@ -2363,7 +2379,7 @@ index cfcc46a..9993e19 100644
                  let point = Point::new(target_point.x - rect.x0, target_point.y - rect.y0);
                  let (target_node, target_tree) =
                      tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
-@@ -2063,3 +2609,606 @@ pub struct CacheNode {
+@@ -2063,3 +2618,727 @@ pub struct CacheNode {
      pub role: AtspiRole,
      pub states: StateSet,
  }
@@ -2968,6 +2984,127 @@ index cfcc46a..9993e19 100644
 +            assert!(n.table_cell_row_header_cells().unwrap().is_empty(), "{key}");
 +        }
 +        assert_eq!(node_by_key(&adapter, "orphan_cell").table_cell_table().unwrap(), None);
++    }
++
++    #[test]
++    fn text_attribute_value_reports_invalid_spelling_for_misspelled_and_clean_runs() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1), NodeId(2)]);
++
++        // 1. Short field with TextRun children: clean "Hello ", misspelled "wrnog", clean " world".
++        let mut short_field = Node::new(Role::MultilineTextInput);
++        short_field.set_author_id("short_field");
++        short_field.set_value("Hello wrnog world");
++        short_field.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
++        short_field.set_text_selection(TextSelection {
++            anchor: TextPosition {
++                node: NodeId(10),
++                character_index: 0,
++            },
++            focus: TextPosition {
++                node: NodeId(10),
++                character_index: 0,
++            },
++        });
++
++        let make_run = |text: &str, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
++            let mut run = Node::new(Role::TextRun);
++            run.set_value(text);
++            let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
++            let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * 8.0).collect();
++            let widths: Vec<f32> = vec![8.0; lengths.len()];
++            run.set_bounds(Rect::new(x0, 0.0, x0 + lengths.len() as f64 * 8.0, 16.0));
++            run.set_character_lengths(lengths);
++            run.set_character_positions(positions);
++            run.set_character_widths(widths);
++            run.set_word_starts(vec![0]);
++            if is_err {
++                run.set_is_spelling_error();
++            }
++            if let Some(p) = prev {
++                run.set_previous_on_line(p);
++            }
++            if let Some(n) = next {
++                run.set_next_on_line(n);
++            }
++            run
++        };
++
++        // 2. Long/windowed field with `\x1frune-lines` segments: clean, misspelled, clean.
++        let mut long_field = Node::new(Role::MultilineTextInput);
++        long_field.set_author_id("long_field");
++        long_field.set_value("Hello wrnog world");
++        long_field.set_children(vec![NodeId(20)]);
++        long_field.set_text_selection(TextSelection {
++            anchor: TextPosition {
++                node: NodeId(2),
++                character_index: 0,
++            },
++            focus: TextPosition {
++                node: NodeId(2),
++                character_index: 0,
++            },
++        });
++        let mut lbox = Node::new(Role::GenericContainer);
++        lbox.set_class_name("\x1frune-lines");
++        lbox.set_author_id("1234:0");
++        lbox.set_children(vec![NodeId(21), NodeId(22), NodeId(23)]);
++
++        let make_long_seg = |start: usize, end: usize, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
++            let mut ln = Node::new(Role::GenericContainer);
++            ln.set_class_name("\x1frune-line");
++            ln.set_author_id(format!("{start}:{end}"));
++            let len = end - start;
++            ln.set_bounds(Rect::new(x0, 0.0, x0 + len as f64 * 8.0, 16.0));
++            ln.set_character_lengths(vec![1; len]);
++            ln.set_character_positions((0..len).map(|k| k as f32 * 8.0).collect());
++            ln.set_character_widths(vec![8.0; len]);
++            if is_err {
++                ln.set_is_spelling_error();
++            }
++            if let Some(p) = prev {
++                ln.set_previous_on_line(p);
++            }
++            if let Some(n) = next {
++                ln.set_next_on_line(n);
++            }
++            ln
++        };
++
++        let adapter = build_table_adapter(vec![
++            (NodeId(0), root),
++            (NodeId(1), short_field),
++            (NodeId(10), make_run("Hello ", 0.0, false, None, Some(NodeId(11)))),
++            (NodeId(11), make_run("wrnog", 48.0, true, Some(NodeId(10)), Some(NodeId(12)))),
++            (NodeId(12), make_run(" world", 88.0, false, Some(NodeId(11)), None)),
++            (NodeId(2), long_field),
++            (NodeId(20), lbox),
++            (NodeId(21), make_long_seg(0, 6, 0.0, false, None, Some(NodeId(22)))),
++            (NodeId(22), make_long_seg(6, 11, 48.0, true, Some(NodeId(21)), Some(NodeId(23)))),
++            (NodeId(23), make_long_seg(11, 17, 88.0, false, Some(NodeId(22)), None)),
++        ]);
++
++        for key in ["short_field", "long_field"] {
++            let field = node_by_key(&adapter, key);
++            assert_eq!(field.text_attribute_value(0, "invalid").unwrap(), "", "{key} clean start");
++            assert_eq!(field.text_attribute_value(5, "invalid").unwrap(), "", "{key} clean end");
++            assert_eq!(
++                field.text_attribute_value(6, "invalid").unwrap(),
++                "spelling",
++                "{key} misspelled start"
++            );
++            assert_eq!(
++                field.text_attribute_value(10, "invalid").unwrap(),
++                "spelling",
++                "{key} misspelled end"
++            );
++            assert_eq!(field.text_attribute_value(11, "invalid").unwrap(), "", "{key} trailing clean");
++            assert_eq!(field.text_attribute_value(17, "invalid").unwrap(), "", "{key} doc end");
++            assert!(
++                matches!(field.text_attribute_value(99, "invalid"), Err(Error::IndexOutOfRange)),
++                "{key} out of range"
++            );
++        }
 +    }
 +}
 diff --git a/src/text_attributes.rs b/src/text_attributes.rs

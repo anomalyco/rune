@@ -1852,8 +1852,17 @@ impl PlatformNode {
     pub fn text_attribute_value(&self, offset: i32, attribute_name: &str) -> Result<String> {
         self.resolve_for_text(|node| {
             if let Some((text, _)) = long_text(&node) {
-                text.byte_at_offset(offset, long_content_key(&node))
+                let key = long_content_key(&node);
+                let at = text
+                    .byte_at_offset(offset, key)
                     .ok_or(Error::IndexOutOfRange)?;
+                if attribute_name == "invalid" {
+                    let state = long_drawn_state(&node, text);
+                    let (_, _, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
+                    if is_err {
+                        return Ok("spelling".into());
+                    }
+                }
                 return Ok(ATTRIBUTE_GETTERS
                     .get(attribute_name)
                     .and_then(|getter| (*getter)(&node))
@@ -3210,5 +3219,126 @@ mod tests {
             assert!(n.table_cell_row_header_cells().unwrap().is_empty(), "{key}");
         }
         assert_eq!(node_by_key(&adapter, "orphan_cell").table_cell_table().unwrap(), None);
+    }
+
+    #[test]
+    fn text_attribute_value_reports_invalid_spelling_for_misspelled_and_clean_runs() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(2)]);
+
+        // 1. Short field with TextRun children: clean "Hello ", misspelled "wrnog", clean " world".
+        let mut short_field = Node::new(Role::MultilineTextInput);
+        short_field.set_author_id("short_field");
+        short_field.set_value("Hello wrnog world");
+        short_field.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
+        short_field.set_text_selection(TextSelection {
+            anchor: TextPosition {
+                node: NodeId(10),
+                character_index: 0,
+            },
+            focus: TextPosition {
+                node: NodeId(10),
+                character_index: 0,
+            },
+        });
+
+        let make_run = |text: &str, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
+            let mut run = Node::new(Role::TextRun);
+            run.set_value(text);
+            let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
+            let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * 8.0).collect();
+            let widths: Vec<f32> = vec![8.0; lengths.len()];
+            run.set_bounds(Rect::new(x0, 0.0, x0 + lengths.len() as f64 * 8.0, 16.0));
+            run.set_character_lengths(lengths);
+            run.set_character_positions(positions);
+            run.set_character_widths(widths);
+            run.set_word_starts(vec![0]);
+            if is_err {
+                run.set_is_spelling_error();
+            }
+            if let Some(p) = prev {
+                run.set_previous_on_line(p);
+            }
+            if let Some(n) = next {
+                run.set_next_on_line(n);
+            }
+            run
+        };
+
+        // 2. Long/windowed field with `\x1frune-lines` segments: clean, misspelled, clean.
+        let mut long_field = Node::new(Role::MultilineTextInput);
+        long_field.set_author_id("long_field");
+        long_field.set_value("Hello wrnog world");
+        long_field.set_children(vec![NodeId(20)]);
+        long_field.set_text_selection(TextSelection {
+            anchor: TextPosition {
+                node: NodeId(2),
+                character_index: 0,
+            },
+            focus: TextPosition {
+                node: NodeId(2),
+                character_index: 0,
+            },
+        });
+        let mut lbox = Node::new(Role::GenericContainer);
+        lbox.set_class_name("\x1frune-lines");
+        lbox.set_author_id("1234:0");
+        lbox.set_children(vec![NodeId(21), NodeId(22), NodeId(23)]);
+
+        let make_long_seg = |start: usize, end: usize, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
+            let mut ln = Node::new(Role::GenericContainer);
+            ln.set_class_name("\x1frune-line");
+            ln.set_author_id(format!("{start}:{end}"));
+            let len = end - start;
+            ln.set_bounds(Rect::new(x0, 0.0, x0 + len as f64 * 8.0, 16.0));
+            ln.set_character_lengths(vec![1; len]);
+            ln.set_character_positions((0..len).map(|k| k as f32 * 8.0).collect());
+            ln.set_character_widths(vec![8.0; len]);
+            if is_err {
+                ln.set_is_spelling_error();
+            }
+            if let Some(p) = prev {
+                ln.set_previous_on_line(p);
+            }
+            if let Some(n) = next {
+                ln.set_next_on_line(n);
+            }
+            ln
+        };
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), short_field),
+            (NodeId(10), make_run("Hello ", 0.0, false, None, Some(NodeId(11)))),
+            (NodeId(11), make_run("wrnog", 48.0, true, Some(NodeId(10)), Some(NodeId(12)))),
+            (NodeId(12), make_run(" world", 88.0, false, Some(NodeId(11)), None)),
+            (NodeId(2), long_field),
+            (NodeId(20), lbox),
+            (NodeId(21), make_long_seg(0, 6, 0.0, false, None, Some(NodeId(22)))),
+            (NodeId(22), make_long_seg(6, 11, 48.0, true, Some(NodeId(21)), Some(NodeId(23)))),
+            (NodeId(23), make_long_seg(11, 17, 88.0, false, Some(NodeId(22)), None)),
+        ]);
+
+        for key in ["short_field", "long_field"] {
+            let field = node_by_key(&adapter, key);
+            assert_eq!(field.text_attribute_value(0, "invalid").unwrap(), "", "{key} clean start");
+            assert_eq!(field.text_attribute_value(5, "invalid").unwrap(), "", "{key} clean end");
+            assert_eq!(
+                field.text_attribute_value(6, "invalid").unwrap(),
+                "spelling",
+                "{key} misspelled start"
+            );
+            assert_eq!(
+                field.text_attribute_value(10, "invalid").unwrap(),
+                "spelling",
+                "{key} misspelled end"
+            );
+            assert_eq!(field.text_attribute_value(11, "invalid").unwrap(), "", "{key} trailing clean");
+            assert_eq!(field.text_attribute_value(17, "invalid").unwrap(), "", "{key} doc end");
+            assert!(
+                matches!(field.text_attribute_value(99, "invalid"), Err(Error::IndexOutOfRange)),
+                "{key} out of range"
+            );
+        }
     }
 }
