@@ -372,4 +372,99 @@ impl ImageAtlas {
             for page in &mut self.pages { page.shrink_to_fit_rows(); }
         }
     }
+
+    /// Flags high-`y` live slots on sparse shelf pages (`height >= IMAGE_PAGE_START_ROWS * 2`,
+    /// live slot area `< 25%` of `used_rows * width`) whose bottom exceeds `target_packed_rows`
+    /// with `relocate = true` only when the slot actually fits in a lower band below
+    /// `(height / 2).min(slot.y)`, so the next frame packs them down without stranding slots when
+    /// band 0 is full or re-flagging unmovable slots every trim cycle.
+    fn flag_sparse_high_slots(&mut self, deferred: &[bool]) {
+        const MIN_SPARSE_HEIGHT: u32 = super::IMAGE_PAGE_START_ROWS * 2;
+        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        let any_candidate = self.pages.iter().enumerate().any(|(i, page)| {
+            i < IMAGE_ATLAS_MAX_PAGES
+                && page.is_shelf()
+                && page.height >= MIN_SPARSE_HEIGHT
+                && page.live_slots > 0
+                && !held(i)
+        });
+        if !any_candidate {
+            return;
+        }
+        let mut live_area = vec![0u64; self.pages.len()];
+        for slot in self.slots.values() {
+            if let Some(area) = live_area.get_mut(slot.page) {
+                *area = area.saturating_add(slot.area());
+            }
+        }
+        let mut cutoffs = vec![0u32; self.pages.len()];
+        let mut any_flagged = false;
+        for (i, page) in self.pages.iter().enumerate() {
+            if i >= IMAGE_ATLAS_MAX_PAGES
+                || !page.is_shelf()
+                || page.height < MIN_SPARSE_HEIGHT
+                || page.live_slots == 0
+                || page.width == 0
+                || held(i)
+            {
+                continue;
+            }
+            let width = u64::from(page.width);
+            let half_h = page.height / 2;
+            let used_rows = page.shelves.used_rows();
+            let used_area = u64::from(used_rows).saturating_mul(width);
+            let live_rows = page.shelves.live_rows();
+            if used_area > 0 && live_area[i].saturating_mul(4) < used_area {
+                let est_rows = (live_area[i].saturating_mul(2) / width)
+                    .min(u64::from(half_h)) as u32;
+                let target_packed_rows = est_rows
+                    .next_power_of_two()
+                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
+                cutoffs[i] = target_packed_rows;
+                any_flagged = true;
+            } else if used_rows > half_h && live_rows > 0 && live_rows <= half_h {
+                cutoffs[i] = live_rows
+                    .next_power_of_two()
+                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
+                any_flagged = true;
+            }
+        }
+        if !any_flagged {
+            return;
+        }
+        let Self { pages, slots, .. } = self;
+        for slot in slots.values_mut() {
+            let cut = cutoffs.get(slot.page).copied().unwrap_or(0);
+            if cut > 0
+                && slot.y > 0
+                && slot.y.saturating_add(slot.h) > cut
+                && slot.live.strong_count() > 0
+                && pages[slot.page]
+                    .shelves
+                    .can_fit_below(slot.w, slot.h, (pages[slot.page].height / 2).min(slot.y))
+            {
+                slot.relocate = true;
+            }
+        }
+    }
+
+    fn shrink_sparse_tables(&mut self) {
+        let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
+        if self.pages.capacity() > pages_cap {
+            self.pages.shrink_to(pages_cap);
+        }
+        self.slots.shrink_sparse();
+        let starts_cap = (self.starts.len().saturating_mul(2)).max(16);
+        if self.starts.capacity() > starts_cap {
+            self.starts.shrink_to(starts_cap);
+        }
+        let prev_cap = (self.deferred_prev_frame.len().saturating_mul(2)).max(32);
+        if self.deferred_prev_frame.capacity() > prev_cap {
+            self.deferred_prev_frame.shrink_to(prev_cap);
+        }
+        let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
+        if self.deferred_this_frame.capacity() > this_cap {
+            self.deferred_this_frame.shrink_to(this_cap);
+        }
+    }
 }

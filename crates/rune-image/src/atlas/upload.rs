@@ -196,9 +196,11 @@ impl ImageAtlas {
                         && page.dirty.is_none()
                         && page.pending.is_empty()
                     {
-                        for (handle, weak) in deferred {
-                            if let Some(decoded) = weak.upgrade() {
-                                to_release.push((handle, decoded));
+                        for entry in deferred {
+                            if entry.uploaded
+                                && let Some(decoded) = entry.decoded.upgrade()
+                            {
+                                to_release.push((entry.handle, decoded));
                             }
                         }
                     }
@@ -372,128 +374,6 @@ impl ImageAtlas {
             .is_some_and(|p| p.is_active() && p.data().is_empty() && !p.full_upload && p.resized)
     }
 
-    /// Flags high-`y` live slots on sparse shelf pages (`height >= IMAGE_PAGE_START_ROWS * 2`,
-    /// live slot area `< 25%` of `used_rows * width`) whose bottom exceeds `target_packed_rows`
-    /// with `relocate = true` only when the slot actually fits in a lower band below
-    /// `(height / 2).min(slot.y)`, so the next frame packs them down without stranding slots when
-    /// band 0 is full or re-flagging unmovable slots every trim cycle.
-    pub(super) fn flag_sparse_high_slots(&mut self, deferred: &[bool]) {
-        const MIN_SPARSE_HEIGHT: u32 = super::IMAGE_PAGE_START_ROWS * 2;
-        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
-        let any_candidate = self.pages.iter().enumerate().any(|(i, page)| {
-            i < super::IMAGE_ATLAS_MAX_PAGES
-                && page.is_shelf()
-                && page.height >= MIN_SPARSE_HEIGHT
-                && page.live_slots > 0
-                && !held(i)
-        });
-        if !any_candidate {
-            return;
-        }
-        let mut live_area = vec![0u64; self.pages.len()];
-        for slot in self.slots.values() {
-            if let Some(area) = live_area.get_mut(slot.page) {
-                *area = area.saturating_add(slot.area());
-            }
-        }
-        let mut cutoffs = vec![0u32; self.pages.len()];
-        let mut any_flagged = false;
-        for (i, page) in self.pages.iter().enumerate() {
-            if i >= super::IMAGE_ATLAS_MAX_PAGES
-                || !page.is_shelf()
-                || page.height < MIN_SPARSE_HEIGHT
-                || page.live_slots == 0
-                || page.width == 0
-                || held(i)
-            {
-                continue;
-            }
-            let width = u64::from(page.width);
-            let half_h = page.height / 2;
-            let used_rows = page.shelves.used_rows();
-            let used_area = u64::from(used_rows).saturating_mul(width);
-            let live_rows = page.shelves.live_rows();
-            if used_area > 0 && live_area[i].saturating_mul(4) < used_area {
-                let est_rows = (live_area[i].saturating_mul(2) / width)
-                    .min(u64::from(half_h)) as u32;
-                let target_packed_rows = est_rows
-                    .next_power_of_two()
-                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
-                cutoffs[i] = target_packed_rows;
-                any_flagged = true;
-            } else if used_rows > half_h && live_rows > 0 && live_rows <= half_h {
-                cutoffs[i] = live_rows
-                    .next_power_of_two()
-                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
-                any_flagged = true;
-            }
-        }
-        if !any_flagged {
-            return;
-        }
-        let Self { pages, slots, .. } = self;
-        for slot in slots.values_mut() {
-            let cut = cutoffs.get(slot.page).copied().unwrap_or(0);
-            if cut > 0
-                && slot.y > 0
-                && slot.y.saturating_add(slot.h) > cut
-                && slot.live.strong_count() > 0
-                && pages[slot.page]
-                    .shelves
-                    .can_fit_below(slot.w, slot.h, (pages[slot.page].height / 2).min(slot.y))
-            {
-                slot.relocate = true;
-            }
-        }
-    }
-
-    pub(super) fn shrink_sparse_tables(&mut self) {
-        let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
-        if self.pages.capacity() > pages_cap {
-            self.pages.shrink_to(pages_cap);
-        }
-        self.slots.shrink_sparse();
-        let starts_cap = (self.starts.len().saturating_mul(2)).max(16);
-        if self.starts.capacity() > starts_cap {
-            self.starts.shrink_to(starts_cap);
-        }
-        let prev_cap = (self.deferred_prev_frame.len().saturating_mul(2)).max(32);
-        if self.deferred_prev_frame.capacity() > prev_cap {
-            self.deferred_prev_frame.shrink_to(prev_cap);
-        }
-        let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
-        if self.deferred_this_frame.capacity() > this_cap {
-            self.deferred_this_frame.shrink_to(this_cap);
-        }
-    }
-
-    fn record_deferred_gpu_only_releases(&mut self, page_index: usize, (y0, y1): (u32, u32)) {
-        let mut uploaded = Vec::new();
-        for slot in self.slots.values() {
-            if slot.page != page_index || slot.y >= y1 || slot.y.saturating_add(slot.h) <= y0 {
-                continue;
-            }
-            let Some(inner) = slot.live.upgrade() else { continue };
-            let pair = {
-                let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                match &frame.data {
-                    FrameData::GpuOnly { handle, decoded: Some(decoded) } => {
-                        Some((Arc::clone(handle), Arc::downgrade(decoded)))
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(pair) = pair {
-                uploaded.push(pair);
-            }
-        }
-        if !uploaded.is_empty()
-            && let Some(page) = self.pages.get_mut(page_index)
-        {
-            page.deferred_gpu_only_releases.extend(uploaded);
-        }
-    }
-
     fn request_reload_missing_gpu_only_slots(&mut self, page_index: usize) {
         for slot in self.slots.values_mut() {
             if slot.page != page_index {
@@ -566,7 +446,6 @@ impl ImageAtlas {
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
-            let mut uploaded_band = None;
             if let Some((y0, y1)) = rows {
                 let row_bytes = page_w as usize * 4;
                 let max_y = (page.data().len() / row_bytes.max(1)) as u32;
@@ -574,11 +453,8 @@ impl ImageAtlas {
                 if y1 > y0 {
                     upload(0, y0, page_w, y1 - y0, &page.data()[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
                     page.gpu_uploaded = true;
-                    uploaded_band = Some((y0, y1));
+                    page.mark_deferred_gpu_only_uploaded(y0, y1);
                 }
-            }
-            if let Some(band) = uploaded_band {
-                self.record_deferred_gpu_only_releases(index, band);
             }
             self.sync_gauge();
             return;
@@ -825,7 +701,11 @@ impl ImageAtlas {
                 page.full_upload = true;
                 page.resized = false;
                 page.gpu_uploaded = false;
-                page.deferred_gpu_only_releases.clear();
+                if page.data().is_empty() {
+                    page.deferred_gpu_only_releases.clear();
+                } else {
+                    page.reset_deferred_gpu_only_uploaded();
+                }
                 page.dirty = Some((0, page.height));
                 page.dirty_rects.clear();
                 page.dirty_overflow = false;

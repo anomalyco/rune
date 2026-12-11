@@ -423,13 +423,30 @@ fn gpu_only_already_uploaded_atlas_does_not_release_reload_for_waiting_atlas() {
         "already-uploaded atlas1 must leave reloaded pixels for waiting atlas2"
     );
 
-    // Handover window (atlas3) commits release_cpu_pages for its earlier decode: its weak ref
-    // points to the superseded initial decode, so it must NOT release atlas2's newer reload either.
+    // Handover window (atlas3) places and uploads a neighboring slot on the SAME shelf row band
+    // before committing release_cpu_pages: uploading the neighbor's band must NOT capture or
+    // release `img`'s freshly reloaded decode (which only atlas2 is waiting to upload), while
+    // still releasing the neighbor's decode that atlas3 actually wrote and uploaded.
+    let neighbor_color = [15, 220, 110, 255];
+    let neighbor_png = encode_solid_png(32, 16, neighbor_color);
+    let neighbor = cache.load_with_limits(neighbor_png, limits);
+    assert_eq!(neighbor.wait(), Ok([32, 16]));
+    while rx.try_recv().is_ok() {}
+    let p3_neighbor = atlas3.place(neighbor.pixels(), [32.0, 16.0]).unwrap();
+    assert_eq!(p3_neighbor.page, p3.page);
+    assert_eq!(p3_neighbor.rect[1], p3.rect[1], "neighbor shares the same shelf row band");
+    assert_ne!(p3_neighbor.rect[0], p3.rect[0]);
+    atlas3.drain_page_uploads(p3.page, false, |_, _, _, _, _| {});
     atlas3.release_cpu_pages();
     assert_eq!(
         img.decoded_bytes(),
         32 * 16 * 4,
-        "handover atlas3 must not release a newer reload belonging to waiting atlas2"
+        "neighboring-slot upload on same row band must not release waiting atlas2's fresh reload"
+    );
+    assert_eq!(
+        neighbor.decoded_bytes(),
+        0,
+        "neighboring slot actually written and uploaded by atlas3 must release its CPU pixels"
     );
 
     // Window 2 places and uploads immediately using the preserved reload, then releases CPU pixels.

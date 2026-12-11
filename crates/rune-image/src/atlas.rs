@@ -430,6 +430,9 @@ impl ImageAtlas {
                 } else {
                     page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, &mut on_copy_row);
                 }
+                if let FrameData::GpuOnly { handle, decoded: Some(decoded) } = &data {
+                    page.record_cpu_gpu_only_write(slot_rect, handle, decoded);
+                }
             } else if let Some(rects) = partial {
                 let bytes: &[u8] = match source {
                     MipSource::Chain(chain) => &chain.get(level)?.pixels,
