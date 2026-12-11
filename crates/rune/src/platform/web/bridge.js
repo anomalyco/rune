@@ -3574,8 +3574,10 @@ function applyA11yItem(h, el, item, tag, origin) {
         ['aria-multiline', item.ml ? 'true' : undefined],
         ['aria-readonly', item.ro ? 'true' : undefined],
         ['aria-invalid', item.inv ? 'true' : undefined],
+        ['aria-sort', item.so || undefined],
         ['aria-roledescription', item.rd],
         ['aria-placeholder', item.ph],
+        ['aria-keyshortcuts', item.ks || undefined],
         ['aria-haspopup', item.hp],
         ['aria-orientation', item.or],
         ['aria-autocomplete', item.ac],
@@ -3586,6 +3588,8 @@ function applyA11yItem(h, el, item, tag, origin) {
         ['aria-colcount', item.cc !== undefined ? String(item.cc) : undefined],
         ['aria-rowindex', item.ri !== undefined ? String(item.ri) : undefined],
         ['aria-colindex', item.ci !== undefined ? String(item.ci) : undefined],
+        ['aria-rowspan', item.rs !== undefined ? String(item.rs) : undefined],
+        ['aria-colspan', item.cs !== undefined ? String(item.cs) : undefined],
         ['aria-posinset', item.n ? String(item.n[0]) : undefined],
         ['aria-setsize', item.n ? String(item.n[1] ?? -1) : undefined],
     ];
@@ -3917,6 +3921,7 @@ function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
         ['aria-placeholder', f?.ph || undefined],
         ['aria-autocomplete', f?.ac || undefined],
         ['aria-current', f?.cu || undefined],
+        ['aria-keyshortcuts', f?.ks || undefined],
         ['aria-multiline', field.tagName === 'TEXTAREA' && f ? (f.ml ? 'true' : 'false') : undefined],
         [testIdAttr, f?.ti || undefined],
     ];
@@ -4011,7 +4016,9 @@ export function focusA11y(h, json) {
     if (f.rq) el.setAttribute('aria-required', 'true');
     if (f.ml) el.setAttribute('aria-multiline', 'true');
     if (f.inv) el.setAttribute('aria-invalid', 'true');
+    if (f.so) el.setAttribute('aria-sort', f.so);
     if (f.ph) el.setAttribute('aria-placeholder', f.ph);
+    if (f.ks) el.setAttribute('aria-keyshortcuts', f.ks);
     if (f.hp) el.setAttribute('aria-haspopup', f.hp);
     if (f.or) el.setAttribute('aria-orientation', f.or);
     if (f.ac) el.setAttribute('aria-autocomplete', f.ac);
@@ -4022,6 +4029,8 @@ export function focusA11y(h, json) {
     if (f.cc !== undefined) el.setAttribute('aria-colcount', String(f.cc));
     if (f.ri !== undefined) el.setAttribute('aria-rowindex', String(f.ri));
     if (f.ci !== undefined) el.setAttribute('aria-colindex', String(f.ci));
+    if (f.rs !== undefined) el.setAttribute('aria-rowspan', String(f.rs));
+    if (f.cs !== undefined) el.setAttribute('aria-colspan', String(f.cs));
     if (f.ro) el.setAttribute('aria-readonly', 'true');
     if (f.sel) {
         el.setAttribute('data-rune-selection', JSON.stringify(f.sel));

@@ -105,7 +105,8 @@ pub(crate) struct A11yItem {
     /// App-mode scroll viewport offset `[tx, ty]` in CSS pixels (`translate3d(-tx, -ty, 0)`).
     pub scroll: Option<[f32; 2]>,
     /// Extra WAI-ARIA states and relations (`aria-haspopup`, `aria-orientation`,
-    /// `aria-autocomplete`, `aria-multiselectable`, `aria-required`, `aria-controls`, `aria-owns`).
+    /// `aria-autocomplete`, `aria-multiselectable`, `aria-required`, `aria-controls`, `aria-owns`,
+    /// `aria-sort`, `aria-keyshortcuts`, `aria-rowspan`, `aria-colspan`).
     pub aria: MirrorAria,
     /// Explicit HTML `dir` (`"rtl"` or `"ltr"`) when this item's resolved `Flow` flips from its
     /// mirror parent's; `None` when inherited.
@@ -148,18 +149,22 @@ impl MirrorAriaFlags {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MirrorAria {
     pub flags: MirrorAriaFlags,
+    pub sorted: Option<bool>,
+    pub has_popup: Option<crate::HasPopup>,
+    pub orientation: Option<crate::Orientation>,
+    pub auto_complete: Option<crate::AutoComplete>,
+    pub current: Option<crate::Current>,
     pub role_description: Option<String>,
     pub placeholder: Option<String>,
-    pub has_popup: Option<&'static str>,
-    pub orientation: Option<&'static str>,
-    pub auto_complete: Option<&'static str>,
-    pub current: Option<&'static str>,
+    pub shortcut: Option<String>,
     pub controls: Option<String>,
     pub owns: Option<String>,
     pub row_count: Option<u32>,
     pub column_count: Option<u32>,
     pub row_index: Option<u32>,
     pub column_index: Option<u32>,
+    pub row_span: Option<std::num::NonZeroU32>,
+    pub column_span: Option<std::num::NonZeroU32>,
     /// Starting ordinal for an ordered `<ol>` when `start != 1` (HTML `start` attribute).
     pub list_start: Option<u64>,
 }
@@ -213,6 +218,15 @@ impl MirrorAria {
     #[inline]
     pub(crate) fn set_invalid(&mut self, on: bool) {
         self.flags.set(MirrorAriaFlags::INVALID, on);
+    }
+
+    #[inline]
+    pub(crate) const fn sorted_aria(&self) -> Option<&'static str> {
+        match self.sorted {
+            Some(true) => Some("ascending"),
+            Some(false) => Some("descending"),
+            None => None,
+        }
     }
 }
 

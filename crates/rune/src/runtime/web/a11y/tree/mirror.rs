@@ -124,14 +124,16 @@ impl RuntimeCore {
             aria.set_required(m.required());
             aria.set_read_only(m.read_only);
             aria.set_invalid(m.invalid());
+            aria.sorted = m.sorted;
             aria.role_description = self.a11y_role_description(i).map(str::to_owned);
-            aria.current = m.current.map(crate::Current::as_aria);
+            aria.shortcut = m.shortcut.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned);
+            aria.current = m.current;
             // Password inputs are exposed strictly as secure textboxes, never as comboboxes with
             // popup/autocomplete/controls relations (matching HTML <input type="password">).
             if !secure {
-                aria.has_popup = m.has_popup.map(crate::HasPopup::as_aria);
-                aria.orientation = m.orientation.map(crate::Orientation::as_aria);
-                aria.auto_complete = m.auto_complete.map(crate::AutoComplete::as_aria);
+                aria.has_popup = m.has_popup;
+                aria.orientation = m.orientation;
+                aria.auto_complete = m.auto_complete;
                 aria.controls = self.mirror_related_id(i, m.controls.as_deref());
                 aria.owns = self.mirror_related_id(i, m.owns.as_deref());
             }
@@ -139,6 +141,8 @@ impl RuntimeCore {
             aria.column_count = m.column_count;
             aria.row_index = m.row_index;
             aria.column_index = m.column_index;
+            aria.row_span = m.row_span.filter(|r| r.get() > 1);
+            aria.column_span = m.column_span.filter(|c| c.get() > 1);
             if n.role() == "list" { aria.list_start = m.list_start.filter(|&s| s != 1); }
         }
         // Use non-reparenting `aria-controls` (space-separated unique IDs) in the HTML mirror so

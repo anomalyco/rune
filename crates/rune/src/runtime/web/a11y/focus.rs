@@ -54,7 +54,7 @@ impl RuntimeCore {
                     if let Some(o) = item.as_object_mut() {
                         o.insert("f".into(), json!(self.mirror_name_with_help(i, None).0.unwrap_or_default()));
                         if let Some(ac) = self.mirror_aria(i).auto_complete {
-                            o.insert("fac".into(), json!(ac));
+                            o.insert("fac".into(), json!(ac.as_aria()));
                         }
                         let host = &self.tree.nodes[i];
                         if host.input.is_some()
@@ -140,24 +140,28 @@ impl RuntimeCore {
         if aria.multiline() { o.insert("ml".into(), json!(true)); }
         if aria.read_only() { o.insert("ro".into(), json!(true)); }
         if aria.invalid() { o.insert("inv".into(), json!(true)); }
+        if let Some(so) = aria.sorted_aria() { o.insert("so".into(), json!(so)); }
         if let Some(rd) = aria.role_description.as_deref() { o.insert("rd".into(), json!(rd)); }
         if let Some(ph) = aria.placeholder.as_deref() { o.insert("ph".into(), json!(ph)); }
+        if let Some(ks) = aria.shortcut.as_deref() { o.insert("ks".into(), json!(ks)); }
         if n.input.is_some() && in_secure { o.insert("sec".into(), json!(true)); }
         if n.input.is_some() && n.role() != "combobox" && focus_role == "textbox"
             && let Some(ti) = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
         {
             o.insert("ti".into(), json!(ti));
         }
-        if let Some(hp) = aria.has_popup { o.insert("hp".into(), json!(hp)); }
-        if let Some(or) = aria.orientation { o.insert("or".into(), json!(or)); }
-        if let Some(ac) = aria.auto_complete { o.insert("ac".into(), json!(ac)); }
-        if let Some(cu) = aria.current { o.insert("cu".into(), json!(cu)); }
+        if let Some(hp) = aria.has_popup { o.insert("hp".into(), json!(hp.as_aria())); }
+        if let Some(or) = aria.orientation { o.insert("or".into(), json!(or.as_aria())); }
+        if let Some(ac) = aria.auto_complete { o.insert("ac".into(), json!(ac.as_aria())); }
+        if let Some(cu) = aria.current { o.insert("cu".into(), json!(cu.as_aria())); }
         if let Some(ct) = aria.controls.as_deref() { o.insert("ct".into(), json!(ct)); }
         if let Some(ow) = aria.owns.as_deref() { o.insert("ow".into(), json!(ow)); }
         if let Some(rc) = aria.row_count { o.insert("rc".into(), json!(rc)); }
         if let Some(cc) = aria.column_count { o.insert("cc".into(), json!(cc)); }
         if let Some(ri) = aria.row_index { o.insert("ri".into(), json!(ri)); }
         if let Some(ci) = aria.column_index { o.insert("ci".into(), json!(ci)); }
+        if let Some(rs) = aria.row_span { o.insert("rs".into(), json!(rs.get())); }
+        if let Some(cs) = aria.column_span { o.insert("cs".into(), json!(cs.get())); }
         self.web_attach_caret_selection(i, &mut o);
         Value::Object(o)
     }

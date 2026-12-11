@@ -4530,6 +4530,92 @@ test('syncA11y and focusA11y mirror, patch, and clear aria-current on mirror nod
     }
 });
 
+test('syncA11y and focusA11y mirror, update, and clear aria-sort, aria-keyshortcuts, aria-rowspan, and aria-colspan', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'div', o: 'table', p: '#0/tbl', r: [0, 0, 400, 120], rc: 4, cc: 4 },
+            { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', a: 0, r: [0, 0, 120, 24], t: 'Name', so: 'ascending', ks: 'Ctrl+S' },
+            { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', a: 0, r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1, rs: 2, cs: 3 },
+            { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/plain', a: 0, r: [160, 24, 80, 24], t: 'Total', ri: 1, ci: 4 },
+            { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save', ks: 'Ctrl+S' },
+        ]));
+        const hdr = h.a11yNodes.get('div:#0/tbl/hdr');
+        const merged = h.a11yNodes.get('div:#0/tbl/merged');
+        const plain = h.a11yNodes.get('div:#0/tbl/plain');
+        const save = h.a11yNodes.get('button:#0/save');
+        assert.equal(hdr.getAttribute('aria-sort'), 'ascending');
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(merged.getAttribute('aria-rowspan'), '2');
+        assert.equal(merged.getAttribute('aria-colspan'), '3');
+        assert.equal(save.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(plain.getAttribute('aria-sort'), null);
+        assert.equal(plain.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(plain.getAttribute('aria-rowspan'), null);
+        assert.equal(plain.getAttribute('aria-colspan'), null);
+
+        // Incremental patch updates all four attributes.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', r: [0, 0, 120, 24], t: 'Name', so: 'descending', ks: 'Meta+S' },
+                { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1, rs: 3, cs: 4 },
+                { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save', ks: 'Meta+S' },
+            ],
+        }));
+        assert.equal(hdr.getAttribute('aria-sort'), 'descending');
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), 'Meta+S');
+        assert.equal(merged.getAttribute('aria-rowspan'), '3');
+        assert.equal(merged.getAttribute('aria-colspan'), '4');
+        assert.equal(save.getAttribute('aria-keyshortcuts'), 'Meta+S');
+
+        // Incremental patch omitting all four removes their DOM attributes.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', r: [0, 0, 120, 24], t: 'Name' },
+                { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1 },
+                { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save' },
+            ],
+        }));
+        assert.equal(hdr.getAttribute('aria-sort'), null);
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(merged.getAttribute('aria-rowspan'), null);
+        assert.equal(merged.getAttribute('aria-colspan'), null);
+        assert.equal(save.getAttribute('aria-keyshortcuts'), null);
+
+        // Focus proxy mirrors, updates, and clears all four attributes.
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name', so: 'ascending', ks: 'Ctrl+S', rs: 2, cs: 3 }));
+        let proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), 'ascending');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(proxy.getAttribute('aria-rowspan'), '2');
+        assert.equal(proxy.getAttribute('aria-colspan'), '3');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name', so: 'descending', ks: 'Meta+S', rs: 3, cs: 4 }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), 'descending');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Meta+S');
+        assert.equal(proxy.getAttribute('aria-rowspan'), '3');
+        assert.equal(proxy.getAttribute('aria-colspan'), '4');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), null);
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(proxy.getAttribute('aria-rowspan'), null);
+        assert.equal(proxy.getAttribute('aria-colspan'), null);
+
+        // Focused text input mirrors and clears aria-keyshortcuts.
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search', ks: 'Ctrl+K' }));
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), 'Ctrl+K');
+        bridge.focusA11y(h, '');
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('syncA11y renders custom accessibility actions as non-tabbable buttons that dispatch a11y_custom', () => {
     const { h, events: sent } = setup({ page: true });
     try {
