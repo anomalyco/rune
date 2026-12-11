@@ -1,0 +1,1 @@
+- **macOS Core Animation spinners no longer draw too dark.** The `DotCycle` Core Animation host passed linear-light `Color` channels straight to `NSColor colorWithSRGBRed:`, so offloaded spinners drew noticeably darker than the GPU fallback (a mid-grey ink at ~0.21 instead of 0.5). It now sRGB-encodes RGB first, matching the GPU path's `premul_srgb` ink.

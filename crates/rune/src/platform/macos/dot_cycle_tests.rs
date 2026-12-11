@@ -14,7 +14,7 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 use rune_motion::NodeId;
 
-use super::{ANIMATION_KEY, DotCycleLayers, HOST_Z_POSITION, phase_begin_time};
+use super::{ANIMATION_KEY, DotCycleLayers, HOST_Z_POSITION, layer_srgb_components, phase_begin_time};
 use crate::runtime::HostDotCycleDraw;
 use crate::system_material::PresentFlag;
 use crate::{Color, Cycle, DotCycle, DotCycleDot};
@@ -353,4 +353,16 @@ fn host_keeps_top_down_coordinates_for_flipped_and_unflipped_roots() {
         let d0_in_root: CGRect = msg_send![dot_ptrs[0], convertRect: d0_bounds, toLayer: &*unflipped_root];
         assert_approx(d0_in_root.origin.y, 13.0, "post-flip dot0 top y");
     }
+}
+#[test]
+fn layer_color_encodes_linear_ink_to_srgb() {
+    // `Color` is linear light; `colorWithSRGBRed:` takes encoded sRGB, so a linear mid-grey must
+    // reach Core Animation as its sRGB value (~0.5), not as 0.214 (which draws far darker).
+    let grey = crate::color::srgb_decode(0.5);
+    let [r, g, b, a] = layer_srgb_components(Color { r: grey, g: grey, b: grey, a: 0.8 });
+    for (channel, label) in [(r, "r"), (g, "g"), (b, "b")] {
+        assert!((channel - 0.5).abs() < 1e-4, "{label}: expected sRGB 0.5, got {channel}");
+    }
+    assert!((a - 0.8).abs() < 1e-6, "alpha stays straight, not encoded: got {a}");
+    assert_eq!(layer_srgb_components(Color { r: 2.0, g: -1.0, b: 1.0, a: 1.5 }), [1.0, 0.0, 1.0, 1.0]);
 }

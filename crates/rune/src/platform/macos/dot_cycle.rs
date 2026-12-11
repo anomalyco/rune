@@ -154,16 +154,21 @@ unsafe fn new_layer(scale: f64) -> Option<Retained<AnyObject>> {
     Some(layer)
 }
 
-/// Applies `color` (sRGB `[0..1]`) to `layer.backgroundColor`.
+/// Encodes a linear-light [`Color`] into the gamma-encoded sRGB `[r, g, b, a]` that
+/// `NSColor colorWithSRGBRed:green:blue:alpha:` takes, clamped to `[0, 1]`, so a Core Animation
+/// dot matches the GPU fallback's `premul_srgb` ink instead of drawing darker.
+fn layer_srgb_components(color: Color) -> [CGFloat; 4] {
+    let encode = |c: f32| f64::from(crate::color::srgb_encode(c.clamp(0.0, 1.0))) as CGFloat;
+    [encode(color.r), encode(color.g), encode(color.b), f64::from(color.a.clamp(0.0, 1.0)) as CGFloat]
+}
+
+/// Applies linear-light `color` to `layer.backgroundColor` as sRGB.
 ///
 /// # Safety
 /// `layer` must be a live `CALayer` accessed on the main thread.
 unsafe fn set_layer_srgb_color(layer: &AnyObject, color: Color) {
     let Some(ns_color_cls) = AnyClass::get(c"NSColor") else { return };
-    let r = f64::from(color.r.clamp(0.0, 1.0)) as CGFloat;
-    let g = f64::from(color.g.clamp(0.0, 1.0)) as CGFloat;
-    let b = f64::from(color.b.clamp(0.0, 1.0)) as CGFloat;
-    let a = f64::from(color.a.clamp(0.0, 1.0)) as CGFloat;
+    let [r, g, b, a] = layer_srgb_components(color);
     // SAFETY: `ns_color` stays retained across `CGColor` and `setBackgroundColor:`, which retains
     // the resulting `CGColorRef` on `layer`.
     unsafe {
