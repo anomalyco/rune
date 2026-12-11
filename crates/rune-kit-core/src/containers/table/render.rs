@@ -292,7 +292,8 @@ pub(super) fn header_row(
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);
         }
         if c.resizable {
-            cell = cell.child(resize_handle(c.clone(), style.rule, j == last, bind));
+            let next = columns.get(j + 1).filter(|n| n.resizable).cloned();
+            cell = cell.child(resize_handle(c.clone(), next, style.rule, j == last, bind));
         } else if j != last {
             cell = cell.child(el().key("rule").pin(None, Some(8.0), Some(0.0), Some(8.0)).w(1.0).fill(style.rule).a11y_hidden());
         }
@@ -301,16 +302,17 @@ pub(super) fn header_row(
     h
 }
 
-/// The drag target on a header cell's right edge: a hairline that widens the column as it's
-/// dragged, clamped to its bounds. A double click puts the column back.
-fn resize_handle(c: TableColumn, rule: Color, last: bool, bind: &dyn TableBind) -> El {
+/// The drag target on a header cell's right edge: a hairline that trades width between this
+/// column and its resizable right neighbour (or resizes this column alone when trailing or beside
+/// a non-resizable column), clamped to each column's bounds. A double click puts them back.
+fn resize_handle(c: TableColumn, next: Option<TableColumn>, rule: Color, last: bool, bind: &dyn TableBind) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
     let handle = rune_headless::table::aria_resize_handle(row().key("resize"), c.accessible_label())
         .pin(None, Some(6.0), Some(-4.0), Some(6.0))
         .w(9.0)
         .justify_center()
         .cursor(Cursor::ResizeColumn);
-    bind.bind_resize(handle, c).child(line)
+    bind.bind_resize(handle, c, next).child(line)
 }
 
 impl<S: 'static> Table<S> {

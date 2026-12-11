@@ -45,7 +45,7 @@ pub(super) trait TableBind {
     fn bind_header_sort(&self, cell: El, id: String) -> El;
     fn bind_header_secondary_press(&self, cell: El, id: String) -> El;
     fn bind_header_reorder(&self, cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El;
-    fn bind_resize(&self, handle: El, c: TableColumn) -> El;
+    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>) -> El;
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El;
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El;
     fn bind_content_layout(&self, content: El, band: BandParams) -> El;
@@ -117,20 +117,21 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         })
     }
 
-    fn bind_resize(&self, handle: El, c: TableColumn) -> El {
+    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>) -> El {
         let get_mut = self.get_mut.clone();
-        let id = c.id.clone();
+        let left_id = left.id.clone();
+        let right_id = right.as_ref().map(|c| c.id.clone());
         let on_fit = self.on_column_fit.clone();
         handle
             .on_drag({
                 let get_mut = get_mut.clone();
-                move |s: &mut S, d, _tx| get_mut(s).resize_drag(&c, d)
+                move |s: &mut S, d, _tx| get_mut(s).resize_drag(&left, right.as_ref(), d)
             })
             .on_double_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(f) = &on_fit {
-                    f(s, &id, tx);
+                    f(s, &left_id, tx);
                 } else {
-                    get_mut(s).reset_column_width(&id);
+                    get_mut(s).reset_divider_widths(&left_id, right_id.as_deref());
                 }
             })
     }

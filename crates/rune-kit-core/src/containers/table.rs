@@ -5,9 +5,10 @@
 //! (the sort shown in the header, columns the user resized, the selection and the keyboard
 //! cursor). Only the rows on screen are built ([`El::virtual_rows`]), so 100,000 rows cost what
 //! the visible thirty do. A header click sets the sort and calls [`Table::on_sort`], where the
-//! app reorders its rows. Dragging a header's right edge resizes its column within its
-//! [`min`](TableColumn::min) and [`max`](TableColumn::max); a double click on the edge puts it
-//! back. With [`Table::on_reorder`], dragging a header sideways moves its column. The table is
+//! app reorders its rows. Dragging an interior header divider trades width between the two
+//! adjacent resizable columns within each column's [`min`](TableColumn::min) and
+//! [`max`](TableColumn::max), and a double click on the divider puts both back. With
+//! [`Table::on_reorder`], dragging a header sideways moves its column. The table is
 //! one focus stop: Up and Down move the selection, Home and End and Page Up and Page Down jump,
 //! Return opens, and with [`TableState::multi_select`] Shift extends, Cmd-click toggles and Cmd-A
 //! selects every row. An app that draws its own rows can put [`Table::header`] over them and lay
@@ -49,6 +50,8 @@ mod view;
 mod window;
 #[cfg(test)]
 mod custom_tests;
+#[cfg(test)]
+mod resize_tests;
 
 pub use rune_headless::table::SortDir;
 pub use state::TableState;
