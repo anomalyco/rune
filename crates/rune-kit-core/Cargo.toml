@@ -27,7 +27,7 @@ wasmi = { workspace = true, optional = true }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "ErrorEvent", "MessageEvent", "Url", "Window", "Worker"] }
+web-sys = { workspace = true, optional = true, features = ["AbortController", "AbortSignal", "Blob", "BlobPropertyBag", "ErrorEvent", "Headers", "MessageEvent", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "Response", "Url", "Window", "Worker"] }
 
 [features]
 default = ["syntax"]

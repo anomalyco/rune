@@ -248,6 +248,22 @@ impl MathCache {
         dropped
     }
 
+    /// Drops negatively cached `Failed` entries so equations can retry after the web math asset
+    /// base URL changes. Returns `true` if any entry was removed.
+    #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+    pub(super) fn clear_failed(&mut self) -> bool {
+        let MathCache { entries, order, .. } = self;
+        let before = entries.len();
+        entries.retain(|_, v| {
+            if !matches!(v.entry, CacheEntry::Failed) {
+                return true;
+            }
+            let _ = order.remove(v.tick);
+            false
+        });
+        entries.len() != before
+    }
+
     #[cfg(test)]
     pub(super) fn clear_bitmaps(&mut self) {
         drop(self.take_bitmaps());
