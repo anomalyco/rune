@@ -20,6 +20,7 @@ pub mod occlude;
 pub mod prefix;
 mod state;
 pub mod surfaces;
+pub mod worker;
 mod write;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub use block_hash::SHADOW_QUIET_AFTER;

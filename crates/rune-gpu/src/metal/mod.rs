@@ -111,6 +111,8 @@ mod shader;
 mod shader_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod shared_lazy_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod shared_row_copy_tests;
 mod store;
 #[cfg(test)]
 mod store_tests;
@@ -253,9 +255,16 @@ pub fn enabled() -> bool {
     crate::backend::current() == crate::GpuBackend::Metal
 }
 
+/// Whether `device` is this native Metal backend and allocates sampled textures in
+/// `MTLStorageMode::Shared` (physical Apple Silicon unified memory).
+pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
+    device.as_custom::<MetalDevice>().is_some_and(|d| d.shared.shared_textures())
+}
+
 pub fn instance() -> wgpu::Instance {
     rune_staging::set_direct(write_in_place);
     rune_staging::set_direct_texture_rect(write_texture_rect_in_place);
+    rune_staging::set_direct_copy_texture_rows(copy_texture_rows_in_place);
     wgpu::Instance::from_custom(MetalInstance)
 }
 
@@ -280,6 +289,18 @@ fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u
     let Some(shared) = &tex.shared else { return false };
     if !tex.raw.wait_idle(shared) { return false }
     encode::replace_texture_rect(shared, &tex.raw, x, y, width, height, data)
+}
+
+/// Staging's in-place row copier for growing Apple Silicon `MTLStorageMode::Shared` image shelf
+/// textures: copies rows `0..rows` via `getBytes` + `replaceRegion` without `COPY_SRC` or
+/// opening an `MTLBlitCommandEncoder` (#3806, #6107).
+fn copy_texture_rows_in_place(src: &wgpu::Texture, dst: &wgpu::Texture, rows: u32) -> bool {
+    let Some(src_tex) = src.as_custom::<resource::MetalTexture>() else { return false };
+    let Some(dst_tex) = dst.as_custom::<resource::MetalTexture>() else { return false };
+    let (Some(src_shared), Some(dst_shared)) = (&src_tex.shared, &dst_tex.shared) else { return false };
+    if !src_tex.raw.is_shared() || !dst_tex.raw.is_shared() { return false }
+    if !src_tex.raw.wait_idle(src_shared) || !dst_tex.raw.wait_idle(dst_shared) { return false }
+    clear::copy_shared_texture_rows(&src_tex.raw, &dst_tex.raw, rows)
 }
 
 /// Whether Core Animation's `CAEDRMetadata` system tone-mapping metadata is available on this OS

@@ -12,10 +12,12 @@ use crate::slots::{Slot, Slots};
 mod allocate;
 mod blocks;
 mod lifecycle;
+mod standalone;
 mod upload;
 
 pub use blocks::BlockUpload;
 pub use crate::shelf::ImagePage;
+pub use standalone::StandaloneUpload;
 pub use upload::{DirtyAtlasRect, DirtyImages};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
@@ -111,6 +113,9 @@ pub struct ImageAtlas {
     /// Page-backing mode: `Backing::Cpu` keeps `ImagePage::data`; `Backing::Gpu` drops it and
     /// uploads dirty rectangles directly from `Pixels`.
     backing: Backing,
+    /// Active GPU upload-worker device key when running on a live GPU renderer with off-UI-thread
+    /// image uploads enabled (`None` on CPU-only/headless frame-0 or `wasm32`).
+    gpu_device_key: Option<u64>,
     /// Monotonic counter incremented whenever at-rest shelf compaction relocates live slots.
     layout_gen: u64,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
@@ -147,6 +152,21 @@ impl ImageAtlas {
     #[inline]
     pub fn animated_images_paused(&self) -> bool {
         self.anim_clock.is_paused()
+    }
+
+    /// Associates this atlas with a live off-UI-thread GPU upload worker (`Some(device_key)`) or
+    /// clears the association (`None` on CPU fallback or device loss).
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_gpu_device_key(&mut self, key: Option<u64>) {
+        self.gpu_device_key = key;
+    }
+
+    /// Active off-UI-thread GPU upload worker device key associated with this atlas, if any.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gpu_device_key(&self) -> Option<u64> {
+        self.gpu_device_key
     }
 
     /// The atlas origin and size of `pixels`, copying a new frame in when it changed. None while
@@ -282,15 +302,126 @@ impl ImageAtlas {
             )),
             _ => None,
         };
+        let pre_uploaded = pixels.gpu_slot().is_some_and(|g| match self.gpu_device_key {
+            Some(key) => g.get_handle(key, generation).is_some(),
+            None => g.get_any_live_handle(generation).is_some(),
+        });
         if let Some(dispatch) = block_dispatch {
+            let mut block_pre_uploaded = pre_uploaded;
+            if !block_pre_uploaded
+                && self.backing == Backing::Gpu
+                && let Some(device_key) = self.gpu_device_key
+                && crate::gpu_upload::has_live_uploader(device_key)
+                && !self.has_uploaded_block_sibling(pixels.id, generation)
+                && crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key)
+            {
+                if pixels
+                    .gpu_slot()
+                    .is_some_and(|g| g.get_handle(device_key, generation).is_some())
+                {
+                    block_pre_uploaded = true;
+                } else {
+                    return None;
+                }
+            }
             return match dispatch {
                 BlockDispatch::Retained(decoded) => {
                     let blocks = decoded.blocks.as_deref().unwrap();
                     self.place_block_image(pixels, drawn, filter, limit, generation, data, blocks, decoded.gamut)
                 }
-                BlockDispatch::GpuOnly(handle, decoded, bmeta) => {
-                    self.place_block_gpu_only(pixels, drawn, filter, limit, generation, data, &handle, decoded.as_ref(), bmeta)
+                BlockDispatch::GpuOnly(handle, decoded, bmeta) => self.place_block_gpu_only(
+                    pixels,
+                    drawn,
+                    filter,
+                    limit,
+                    generation,
+                    data,
+                    &handle,
+                    decoded.as_ref(),
+                    bmeta,
+                    block_pre_uploaded,
+                ),
+            };
+        }
+        // Standalone per-image multi-mip RGBA8 placement for decoded still images above the
+        // small-image threshold (> 256 px) or explicitly warmed with `Image::warm()`.
+        enum StandaloneDispatch {
+            Retained(Arc<crate::Decoded>),
+            GpuOnly(Arc<crate::GpuOnlyImage>, Option<Arc<crate::Decoded>>),
+        }
+        let standalone_dispatch = match &data {
+            FrameData::Mips(decoded)
+                if decoded.motion.is_none()
+                    && decoded.size().is_some_and(|[bw, bh]| {
+                        pre_uploaded || crate::gpu_upload::is_standalone_size(bw, bh)
+                    }) =>
+            {
+                Some(StandaloneDispatch::Retained(Arc::clone(decoded)))
+            }
+            FrameData::GpuOnly { handle, decoded }
+                if pre_uploaded
+                    || crate::gpu_upload::is_standalone_size(
+                        handle.meta.size[0],
+                        handle.meta.size[1],
+                    ) =>
+            {
+                Some(StandaloneDispatch::GpuOnly(Arc::clone(handle), decoded.clone()))
+            }
+            _ => None,
+        };
+        if let Some(dispatch) = standalone_dispatch {
+            return match dispatch {
+                StandaloneDispatch::Retained(decoded) => {
+                    let base_size = decoded.size()?;
+                    let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
+                    let mut pre = pre_uploaded;
+                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                        return None;
+                    }
+                    self.place_standalone_image(
+                        pixels,
+                        base_size,
+                        decoded.mips.len(),
+                        lv,
+                        mw,
+                        mh,
+                        limit,
+                        generation,
+                        decoded.gamut,
+                        Some(data),
+                        pre,
+                    )
                 }
+                StandaloneDispatch::GpuOnly(handle, Some(decoded)) => {
+                    let base_size = handle.meta.size;
+                    let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
+                    let mut pre = pre_uploaded;
+                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                        return None;
+                    }
+                    self.place_standalone_image(
+                        pixels,
+                        base_size,
+                        decoded.mips.len(),
+                        lv,
+                        mw,
+                        mh,
+                        limit,
+                        generation,
+                        decoded.gamut,
+                        Some(data),
+                        pre,
+                    )
+                }
+                StandaloneDispatch::GpuOnly(handle, None) => self.place_standalone_gpu_only(
+                    pixels,
+                    drawn,
+                    filter,
+                    limit,
+                    generation,
+                    &handle,
+                    pre_uploaded,
+                ),
             };
         }
         let source: MipSource<'_> = match &data {

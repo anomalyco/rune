@@ -14,9 +14,23 @@ pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded
     mip_chain_with_options(width, height, bytes, None, ColorGamut::Srgb, true)
 }
 
-/// Pixel count ceiling (`1024 × 1024`, 4 MiB mip 0) for lazy sub-mip generation. Larger images
-/// build their full mip pyramid eagerly on the decode worker so painting never stalls.
-pub(crate) const LAZY_MIP_MAX_PIXELS: u64 = 1024 * 1024;
+/// Pixel count ceiling (`256 × 256`, 256 KiB mip 0) for lazy sub-mip generation. Larger images
+/// (including `1280 × 720` photo tiles) build their full mip pyramid eagerly on the decode worker
+/// so painting and placement never build sub-mips on the UI thread (#6107).
+pub(crate) const LAZY_MIP_MAX_PIXELS: u64 =
+    (crate::gpu_upload::STANDALONE_IMAGE_THRESHOLD as u64)
+        * (crate::gpu_upload::STANDALONE_IMAGE_THRESHOLD as u64);
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static SUB_MIP_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns and resets how many times `build_sub_mips` ran on the calling thread.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn take_sub_mip_builds_on_current_thread() -> u64 {
+    SUB_MIP_BUILDS.with(|c| c.replace(0))
+}
 
 pub(super) fn mip_chain_with_intrinsic(
     width: u32,
@@ -331,6 +345,8 @@ fn build_mip1_straight(w: u32, h: u32, src: &[u8]) -> Mip {
 pub(crate) fn build_sub_mips(base: &Mip) -> Box<[Mip]> {
     let count = mip_count_for(base.width, base.height).saturating_sub(1);
     if count == 0 { return Box::new([]); }
+    #[cfg(any(test, feature = "test-hooks"))]
+    SUB_MIP_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
     let srgb = &*SRGB;
     let mut out: Vec<Mip> = Vec::with_capacity(count);
     let mut next = Vec::new();

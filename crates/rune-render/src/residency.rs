@@ -366,11 +366,19 @@ impl Renderer {
             let alloc = texture_logical_bytes(tex);
             match images.and_then(|ia| ia.pages.get(idx)) {
                 Some(p) if p.is_active() && p.is_shown() => {
-                    let used = p.block_meta().map_or(p.used_pixel_bytes() as u64, |_| alloc);
+                    let used = if p.block_meta().is_some() || p.standalone_meta().is_some() {
+                        alloc
+                    } else {
+                        p.used_pixel_bytes() as u64
+                    };
                     out.add_pinned(alloc, used.min(alloc), 1);
                 }
                 Some(p) if p.is_active() => {
-                    let used = p.block_meta().map_or(p.used_pixel_bytes() as u64, |_| alloc);
+                    let used = if p.block_meta().is_some() || p.standalone_meta().is_some() {
+                        alloc
+                    } else {
+                        p.used_pixel_bytes() as u64
+                    };
                     out.add_evictable(alloc, used.min(alloc), 1);
                 }
                 Some(_) => out.add_evictable(alloc, 0, 1),

@@ -130,6 +130,8 @@ pub(crate) struct GpuCallbacks {
     uncaptured_logged: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     pipelines: super::pipelines::cache::WeakCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    image_uploader_key: u64,
     #[cfg(target_arch = "wasm32")]
     pipeline_id: Option<super::pipelines::cache::DeviceId>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -162,10 +164,14 @@ impl GpuCallbacks {
         device: &wgpu::Device,
         draws_surfaces: bool,
         pipelines: &super::pipelines::cache::DevicePipelineGuard,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+        device_key: crate::compose::DeviceKey,
     ) -> Self {
         let lost = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
         let pipelines = pipelines.downgrade();
+        #[cfg(not(target_arch = "wasm32"))]
+        let image_uploader_key = device_key.as_u64();
         #[cfg(target_arch = "wasm32")]
         let pipeline_id = pipelines.id();
         #[cfg(not(target_arch = "wasm32"))]
@@ -179,6 +185,7 @@ impl GpuCallbacks {
             device,
             &lost,
             pipelines.clone(),
+            image_uploader_key,
             Arc::clone(&terminal),
             Arc::clone(&clean_drop),
             Arc::clone(&recover),
@@ -191,6 +198,8 @@ impl GpuCallbacks {
             uncaptured_logged: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
             pipelines,
+            #[cfg(not(target_arch = "wasm32"))]
+            image_uploader_key,
             #[cfg(target_arch = "wasm32")]
             pipeline_id,
             #[cfg(not(target_arch = "wasm32"))]
@@ -230,6 +239,7 @@ impl GpuCallbacks {
             device,
             &self.lost,
             self.pipelines.clone(),
+            self.image_uploader_key,
             Arc::clone(&self.terminal),
             Arc::clone(&self.clean_drop),
             Arc::clone(&self.recover),
@@ -257,6 +267,7 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn mark_lost(&self) {
         self.lost.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
@@ -281,6 +292,7 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notify_removed(&self) {
         self.lost.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
@@ -334,6 +346,7 @@ impl GpuCallbacks {
                 device,
                 &self.lost,
                 self.pipelines.clone(),
+                self.image_uploader_key,
                 Arc::clone(&self.terminal),
                 Arc::clone(&self.clean_drop),
                 Arc::clone(&self.recover),
@@ -364,6 +377,7 @@ fn install_lost_callback(
     device: &wgpu::Device,
     lost: &Arc<AtomicBool>,
     pipelines: super::pipelines::cache::WeakCache,
+    image_uploader_key: u64,
     terminal: TerminalLatches,
     clean_drop: Arc<AtomicBool>,
     recover: RecoverHooks,
@@ -373,6 +387,7 @@ fn install_lost_callback(
         // Before anything reads it: a lost device's surface can't be configured, and wgpu
         // reports that failure nowhere (`is_lost`).
         lost_by_callback.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(image_uploader_key);
         if let Some(cache) = pipelines.upgrade() {
             cache.evict();
         }

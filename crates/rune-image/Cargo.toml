@@ -34,6 +34,8 @@ avif = ["dep:avif-parse", "dep:libc", "dep:rav1d", "dep:yuv"]
 # per-load pixel budgets handled inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL
 # bytes resolve to `Image::error`. No effect on web, where the browser decodes JPEG XL.
 jxl = ["dep:jxl-oxide"]
+# Exposes internal per-thread mip-build counters to `rune`'s unit test suite (`[dev-dependencies]` only).
+test-hooks = []
 
 [dependencies]
 blake3 = { workspace = true }

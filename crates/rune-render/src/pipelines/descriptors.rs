@@ -1,7 +1,7 @@
 //! The uber render pipeline descriptor, the sampled textures the CPU fills, and the bind group
 //! the uber shader reads.
 
-use super::{GPU_IMAGE_COPY_ON_GROW, cache};
+use super::cache;
 use crate::{Globals, Renderer, dxbc, metallib};
 
 impl Renderer {
@@ -38,10 +38,16 @@ impl Renderer {
     }
 
     pub fn image_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
-        let usage = if GPU_IMAGE_COPY_ON_GROW {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
-        } else {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::upload::worker::note_texture_created();
+        // On physical Apple Silicon native Metal, omit `COPY_SRC` so shelf pages stay in
+        // `MTLStorageMode::Shared` and grow via direct `Shared -> Shared` row copies with zero
+        // `MTLBlitCommandEncoder` (#3806, #6107). Elsewhere (DX12, Vulkan, WebGPU, GL, Intel/PV
+        // Metal, and wgpu-Metal), include `COPY_SRC` so shelf growth copies GPU-to-GPU.
+        let usage = if device_uses_shared_textures(device) {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
         };
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         Self::texture_with_usage(
@@ -55,6 +61,29 @@ impl Renderer {
         )
     }
 
+    /// Dedicated per-image multi-mip RGBA8 texture (`MTLStorageMode::Shared` on Apple Silicon,
+    /// zero `COPY_SRC`) created and uploaded off the UI thread (#6107).
+    pub(crate) fn standalone_image_texture(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        mip_level_count: u32,
+    ) -> wgpu::Texture {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::upload::worker::note_texture_created();
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image standalone texture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: mip_level_count.max(1),
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: plain_view_formats(device, format),
+        })
+    }
+
     /// Dedicated block-compressed image texture (`ASTC` or `BC7`) holding loaded mip levels.
     pub fn block_image_texture(
         device: &wgpu::Device,
@@ -63,6 +92,8 @@ impl Renderer {
         height: u32,
         mip_level_count: u32,
     ) -> wgpu::Texture {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::upload::worker::note_texture_created();
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image block texture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -198,6 +229,21 @@ impl Renderer {
         ];
         let count = if outline_view.is_some() { 7 } else { 6 };
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
+    }
+}
+
+/// Whether `device` uses Rune's native Apple Metal backend with `MTLStorageMode::Shared`
+/// sampled textures (physical Apple Silicon).
+#[inline]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub(crate) fn device_uses_shared_textures(device: &wgpu::Device) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        rune_gpu::metal::uses_shared_textures(device)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
     }
 }
 

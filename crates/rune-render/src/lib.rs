@@ -170,6 +170,16 @@ pub use shader_check::{ShaderError, ShaderErrorKind};
 pub use uber_wgsl::vulkan_shader_fingerprint;
 #[doc(hidden)]
 pub use upload::UploadPrefixProof;
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub use upload::worker::{
+    clear_half_write_hook, evict_all_resident, install_half_write_hook,
+    set_resident_budget_for_test,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use upload::worker::{ImageUploadThreadCounters, take_image_upload_thread_counters};
+#[cfg(not(target_arch = "wasm32"))]
+pub use upload::worker::evict_image_uploader_by_key;
+pub use upload::worker::ImageUploadGuard;
 pub use upload::{
     UploadPrefixRejectReasons, UploadPrefixStats, is_unit_aligned_image,
     occluder_opaque_box_max_area,

@@ -626,6 +626,12 @@ impl Host {
         });
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        if let Some((gpu, _)) = &self.gpu {
+            self.app
+                .rt_mut()
+                .images
+                .set_gpu_device_key(Some(gpu.device_key().as_u64()));
+        }
         self.app.rt_mut().set_render_tier(gpu_tier);
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();

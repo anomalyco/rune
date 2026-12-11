@@ -58,7 +58,7 @@ impl ImageAtlas {
             .any(|&(p, ..)| p == page)
     }
 
-    fn has_uploaded_block_sibling(&self, source_id: u64, generation: u64) -> bool {
+    pub(super) fn has_uploaded_block_sibling(&self, source_id: u64, generation: u64) -> bool {
         self.pages.iter().any(|p| {
             p.is_active()
                 && p.gpu_uploaded
@@ -195,6 +195,7 @@ impl ImageAtlas {
         handle: &Arc<GpuOnlyImage>,
         decoded: Option<&Arc<Decoded>>,
         bmeta: BlockGpuOnlyMeta,
+        pre_uploaded: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
         if let Some(decoded) = decoded
             && let Some(blocks) = decoded.blocks.as_deref()
@@ -238,7 +239,7 @@ impl ImageAtlas {
         // If another mip level of this same `with_gpu_only(true)` block image is already resident
         // on the GPU, the multi-mip GPU texture already holds every loaded level, so we can bind a
         // view for `level` without reloading from disk.
-        if self.has_uploaded_block_sibling(pixels.id, generation) {
+        if pre_uploaded || self.has_uploaded_block_sibling(pixels.id, generation) {
             let meta = BlockPageMeta {
                 source_id: pixels.id,
                 base_size: handle.meta.size,

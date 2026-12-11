@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::ops::Range;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 #[cfg(debug_assertions)]
@@ -11,7 +12,7 @@ use objc2_foundation::NSString;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitOption, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
-    MTLLoadAction, MTLOrigin, MTLRenderPassDescriptor, MTLSize, MTLStoreAction, MTLTexture,
+    MTLLoadAction, MTLOrigin, MTLRegion, MTLRenderPassDescriptor, MTLSize, MTLStoreAction, MTLTexture,
     MTLTextureUsage,
 };
 use parking_lot::Mutex;
@@ -24,7 +25,7 @@ use crate::texture_clear::{
 };
 
 use super::device::{MetalDevice, Shared};
-use super::encode::{MetalEncoder, Rec, ZEROS};
+use super::encode::{MetalEncoder, Rec, ZEROS, texture_block_copy_size};
 use super::resource::{MetalTexture, TextureRaw};
 
 /// Clears the requested `aspect` of one `(mip, layer)` of a `RenderTarget` texture to zero via a
@@ -564,4 +565,119 @@ pub(super) fn encode_generate_mipmaps(
         rec.keep.push(tex.clone());
     });
     Ok(true)
+}
+
+/// Copies rows `0..rows` of mip 0 from idle `MTLStorageMode::Shared` texture `src` into idle
+/// `MTLStorageMode::Shared` texture `dst` via `getBytes` + `replaceRegion`, zeroing any grown
+/// tail rows `rows..dst.height` without `COPY_SRC` or an `MTLBlitCommandEncoder` (#3806, #6107).
+pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows: u32) -> bool {
+    static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
+    let (Some(src_raw), Some(dst_raw)) = (&src.raw, &dst.raw) else { return false };
+    let src_mtl = src_raw.pixelFormat();
+    let dst_mtl = dst_raw.pixelFormat();
+    if !src.is_shared()
+        || !dst.is_shared()
+        || src.dimension != wgpu::TextureDimension::D2
+        || dst.dimension != wgpu::TextureDimension::D2
+        || src.sample_count != 1
+        || dst.sample_count != 1
+        || src.format != dst.format
+        || src.mtl_format != dst.mtl_format
+        || src_mtl != dst_mtl
+        || src_mtl != src.mtl_format
+        || super::format::compact_format_of_mtl(src_mtl).is_some()
+        || src.format.block_dimensions() != (1, 1)
+    {
+        return false;
+    }
+    let (Some(src_block), Some(dst_block)) = (texture_block_copy_size(src), texture_block_copy_size(dst)) else {
+        return false;
+    };
+    if src_block != dst_block {
+        return false;
+    }
+    let block = dst_block;
+    let width = src_raw.width().min(dst_raw.width());
+    let copy_h = (rows as usize).min(src_raw.height()).min(dst_raw.height());
+    let dst_h = dst_raw.height();
+    let dst_w = dst_raw.width();
+    if width == 0 || copy_h == 0 || width != dst_w {
+        return false;
+    }
+    let Some(row_bytes) = width.checked_mul(block as usize) else {
+        return false;
+    };
+    if row_bytes == 0 || row_bytes > ZEROS {
+        return false;
+    }
+    let src_uninit = src
+        .lazy_init
+        .as_ref()
+        .is_some_and(|l| !l.uninit_in(SubresourceRange::single(0, 0)).is_empty());
+    let copy_and_zero_tail = || {
+        let zero_ptr = NonNull::new(ZERO_BYTES.as_slice().as_ptr().cast_mut())
+            .expect("static slice pointer is non-null")
+            .cast::<core::ffi::c_void>();
+        let zero_strip = ZEROS / row_bytes;
+        debug_assert!(zero_strip >= 1 && zero_strip * row_bytes <= ZEROS);
+        if src_uninit {
+            for y in (0..dst_h).step_by(zero_strip) {
+                let h = zero_strip.min(dst_h - y);
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y, z: 0 },
+                    size: MTLSize { width: dst_w, height: h, depth: 1 },
+                };
+                // SAFETY: `region` is within mip 0 and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
+                unsafe {
+                    dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        region, 0, 0, zero_ptr, row_bytes, 0,
+                    );
+                }
+            }
+            return;
+        }
+        let strip_rows = (ZEROS / row_bytes).clamp(1, 64).min(copy_h);
+        let mut scratch = vec![0u8; row_bytes * strip_rows];
+        let buf_ptr = NonNull::new(scratch.as_mut_ptr())
+            .expect("non-empty Vec pointer is non-null")
+            .cast::<core::ffi::c_void>();
+        for y in (0..copy_h).step_by(strip_rows) {
+            let h = strip_rows.min(copy_h - y);
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y, z: 0 },
+                size: MTLSize { width, height: h, depth: 1 },
+            };
+            // SAFETY: both `src_raw` and `dst_raw` are idle `Shared` 2D textures matching
+            // `row_bytes * h <= scratch.len()`, and `region` is bounded by both extents.
+            unsafe {
+                src_raw.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                    buf_ptr, row_bytes, 0, region, 0, 0,
+                );
+                dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region, 0, 0, buf_ptr, row_bytes, 0,
+                );
+            }
+        }
+        for y in (copy_h..dst_h).step_by(zero_strip) {
+            let h = zero_strip.min(dst_h - y);
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y, z: 0 },
+                size: MTLSize { width: dst_w, height: h, depth: 1 },
+            };
+            // SAFETY: `region` is within mip 0 tail rows and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
+            unsafe {
+                dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region, 0, 0, zero_ptr, row_bytes, 0,
+                );
+            }
+        }
+    };
+    if let Some(lazy) = &dst.lazy_init && lazy.has_uninit() {
+        lazy.step_with(Event::WriteFull(SubresourceRange::single(0, 0)), |_| {
+            copy_and_zero_tail();
+        });
+    } else {
+        copy_and_zero_tail();
+    }
+    true
 }

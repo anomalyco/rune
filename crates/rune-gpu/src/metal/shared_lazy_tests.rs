@@ -29,9 +29,9 @@ const LOAD_WGSL: &str = r#"
 }
 "#;
 
-fn shared_of(device: &wgpu::Device) -> Arc<Shared> { device.as_custom::<MetalDevice>().unwrap().shared.clone() }
+pub(super) fn shared_of(device: &wgpu::Device) -> Arc<Shared> { device.as_custom::<MetalDevice>().unwrap().shared.clone() }
 
-fn enable_shared_textures(device: &wgpu::Device) -> bool {
+pub(super) fn enable_shared_textures(device: &wgpu::Device) -> bool {
     let shared = shared_of(device);
     if !shared.device.supportsFamily(MTLGPUFamily::Apple1) { return false; }
     shared.set_shared_textures(true);
@@ -48,7 +48,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-fn make_2d(device: &wgpu::Device, (width, height): (u32, u32), mips: u32, format: wgpu::TextureFormat, usage: U) -> wgpu::Texture {
+pub(super) fn make_2d(device: &wgpu::Device, (width, height): (u32, u32), mips: u32, format: wgpu::TextureFormat, usage: U) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shared lazy test"), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[],
@@ -65,7 +65,7 @@ fn make_shared_test_2d(shared: &Arc<Shared>, (width, height): (u32, u32), format
 /// Writes non-zero sentinel bytes directly into the underlying `MTLTexture` subresource without
 /// touching `lazy_init`, proving that deferred zeroing overwrites dirty memory instead of relying
 /// on freshly zeroed OS VM pages.
-fn pollute_subresource(tex: &wgpu::Texture, mip: u32, layer: u32, byte: u8) {
+pub(super) fn pollute_subresource(tex: &wgpu::Texture, mip: u32, layer: u32, byte: u8) {
     let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
     let mtl = raw.raw.as_ref().expect("valid MTLTexture");
     let block = raw.format.block_copy_size(None).expect("uncompressed format") as usize;
@@ -78,10 +78,10 @@ fn pollute_subresource(tex: &wgpu::Texture, mip: u32, layer: u32, byte: u8) {
     unsafe { mtl.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, layer as usize, ptr, row, 0); }
 }
 
-struct LoadHarness { pipeline: wgpu::RenderPipeline, layout: wgpu::BindGroupLayout }
+pub(super) struct LoadHarness { pipeline: wgpu::RenderPipeline, layout: wgpu::BindGroupLayout }
 
 impl LoadHarness {
-    fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("load harness"), source: wgpu::ShaderSource::Wgsl(LOAD_WGSL.into()),
         });
@@ -111,7 +111,7 @@ impl LoadHarness {
         Self { pipeline, layout }
     }
 
-    fn bind_mip(&self, device: &wgpu::Device, tex: &wgpu::Texture, mip: u32) -> wgpu::BindGroup {
+    pub(super) fn bind_mip(&self, device: &wgpu::Device, tex: &wgpu::Texture, mip: u32) -> wgpu::BindGroup {
         let view = tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: mip, mip_level_count: Some(1), ..Default::default() });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None, layout: &self.layout,
@@ -119,7 +119,7 @@ impl LoadHarness {
         })
     }
 
-    fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, group: &wgpu::BindGroup) {
+    pub(super) fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, group: &wgpu::BindGroup) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -134,7 +134,7 @@ impl LoadHarness {
     }
 }
 
-fn read_rgba_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
+pub(super) fn read_rgba_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
     let (w, h) = (tex.width(), tex.height());
     let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -153,7 +153,7 @@ fn read_rgba_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Tex
     out
 }
 
-fn fill_rgba(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+pub(super) fn fill_rgba(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
     let mut out = vec![0u8; (w * h * 4) as usize];
     for c in out.as_chunks_mut::<4>().0 { c.copy_from_slice(&px); }
     out

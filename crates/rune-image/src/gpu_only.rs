@@ -251,6 +251,11 @@ impl GpuOnlyImage {
         drop(replaced);
         state.pixels.restore_gpu_only(Arc::clone(self), decoded);
         state.pixels.notify_all();
+        if let Some(target_device) = state.gpu.take_pending_reload_device() {
+            let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, target_device);
+        } else if state.gpu.warm_requested() && !state.gpu.is_resident() {
+            let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, None);
+        }
     }
 
     /// Schedules an asynchronous re-decode from `reload` when CPU pixels are currently released

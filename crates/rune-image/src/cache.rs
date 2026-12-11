@@ -350,7 +350,7 @@ impl ImageCache {
         // so the cache lock is never held during mip generation, `Image::finish`, or waking.
         if let Input::Blocks(_) = &input {
             drop(entries);
-            let image = Image::new(Arc::new(State::new(id, Pixels::from_url(None, srcset))));
+            let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(None, srcset), None, Some(self.waker.clone()))));
             if let Some(decoded) = input.decode(&|| true) {
                 image.finish(decoded);
             }
@@ -368,7 +368,7 @@ impl ImageCache {
             && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS
         {
             drop(entries);
-            let image = Image::new(Arc::new(State::new(id, Pixels::from_url(None, srcset))));
+            let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(None, srcset), None, Some(self.waker.clone()))));
             if let Some(decoded) = input.decode_caught(&|| true) {
                 image.finish(decoded);
             }
@@ -397,7 +397,7 @@ impl ImageCache {
         };
         let reload = crate::gpu_only::ReloadInput::from_input(&input)
             .map(|input| ReloadSpec { input, waker: self.waker.clone() });
-        let image = Image::new(Arc::new(State::new_with_reload(id, Pixels::from_url(url, srcset), reload)));
+        let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(url, srcset), reload, Some(self.waker.clone()))));
         entries.insert(id, Arc::downgrade(image.state()));
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

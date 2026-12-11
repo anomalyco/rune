@@ -24,14 +24,25 @@ impl Gpu {
         let whole_frames_reason = rune_gpu::present_policy::whole_frames_reason(&info);
         crate::render::gpu_events::record_ready(draws_surfaces, backend);
         crate::render::ensure_host_services();
+        let device_key = crate::compose::DeviceKey::next();
         let pipelines = crate::render::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
-        let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines);
+        let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines, device_key);
+        #[cfg(not(target_arch = "wasm32"))]
+        let image_uploader = rune_render::ImageUploadGuard::register(
+            &device,
+            &queue,
+            device_key,
+            callbacks.lost_flag(),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let image_uploader = rune_render::ImageUploadGuard::noop();
         let removal = rune_gpu::health::Removal::watch(&device);
         let lease = crate::compose::Lease::new(&device, &queue);
         Gpu {
             instance,
             adapter,
             pipelines,
+            image_uploader,
             device,
             queue,
             #[cfg(not(target_arch = "wasm32"))]
@@ -41,7 +52,7 @@ impl Gpu {
             callbacks,
             removal,
             lease,
-            device_key: crate::compose::DeviceKey::next(),
+            device_key,
         }
     }
 
@@ -78,6 +89,8 @@ impl Gpu {
         }
         if self.removal.removed() {
             self.pipelines.evict();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.image_uploader.evict();
             return true;
         }
         false

@@ -78,8 +78,11 @@ impl QueueInterface for MetalQueue {
                 return;
             }
         };
+        // `texture.wait_idle` already tracks every open encoder, finished command buffer,
+        // queued upload, and in-flight GPU submission referencing `texture`, so an off-UI-thread
+        // write to a brand-new Shared texture (`uses == 0`) lands directly via `replaceRegion`
+        // even while another thread records an unrelated frame encoder (#6107).
         if dst.aspect == wgpu::TextureAspect::All
-            && self.0.recording.load(Ordering::Acquire) == 0
             && texture.wait_idle(&self.0)
         {
             if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {

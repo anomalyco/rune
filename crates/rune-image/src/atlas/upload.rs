@@ -115,6 +115,7 @@ impl Default for ImageAtlas {
             deferred_this_frame: Vec::new(),
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
+            gpu_device_key: None,
             layout_gen: 0,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(debug_assertions)]
@@ -218,6 +219,12 @@ impl ImageAtlas {
                                 *self.pages[index].data_mut() = buf;
                             } else {
                                 self.request_block_reload(index);
+                            }
+                        } else if self.pages[index].is_standalone_rgba() {
+                            if let Some(buf) = self.try_read_standalone_page_rgba(index) {
+                                *self.pages[index].data_mut() = buf;
+                            } else {
+                                self.request_standalone_reload(index);
                             }
                         } else {
                             let buf = self.read_page_rgba(index);
@@ -549,6 +556,7 @@ impl ImageAtlas {
         let Some(page) = self.pages.get(index) else { return Vec::new() };
         if !page.is_active() { return Vec::new(); }
         if page.is_block() { return self.read_block_page_rgba(index); }
+        if page.is_standalone_rgba() { return self.read_standalone_page_rgba(index); }
         if !page.data().is_empty() { return page.data().to_vec(); }
         let mut out = vec![0u8; page.pixel_bytes()];
         let stride = page.width as usize * 4;
