@@ -774,8 +774,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         FocusListState {
             edit: TextEdit::new("edit row"),
         },
-        |s: &FocusListState, _: &mut Cx<FocusListState>| {
-            let edit = s.edit.clone();
+        |_: &FocusListState, _: &mut Cx<FocusListState>| {
             let list = col()
                 .key("flist")
                 .w_full()
@@ -784,11 +783,12 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
                     40,
                     32.0,
                     |_: &FocusListState, i| format!("f{i}").into(),
-                    move |_: &FocusListState, i| {
+                    |s: &FocusListState, i| {
                         if i == 1 {
-                            text_input(&edit, TextStyle::new(13.0, 400.0))
+                            text_input(&s.edit, TextStyle::new(13.0, 400.0))
                                 .key("row-inp")
                                 .size(170.0, 32.0)
+                                .on_edit(|s: &mut FocusListState| &mut s.edit)
                         } else {
                             el().size(180.0, 32.0).fill(BAND_A)
                         }
@@ -814,6 +814,10 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
     rt_focus.pointer_down(40.0, 50.0);
     rt_focus.pointer_up(40.0, 50.0);
     let _ = rt_focus.frame(0.0);
+    assert!(
+        rt_focus.core().kbd.focus.path().is_some(),
+        "clicking row-inp must focus the text input inside the virtual row"
+    );
     let c_focus = rt_focus.present_layer_content(RetainedLayerId(18)).unwrap();
     assert!(
         c_focus.virtual_window.is_none() && c_focus.painted_coverage.has_pose_blocking_descendants,
