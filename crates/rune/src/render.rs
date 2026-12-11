@@ -148,6 +148,8 @@ pub use rune_render::CLIP_WGSL;
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
 pub use rune_render::DXBC_PINNED_KINDS;
+#[doc(hidden)]
+pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;

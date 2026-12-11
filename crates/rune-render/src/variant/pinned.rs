@@ -538,8 +538,9 @@ pub fn scatter_dxbc_slots<T>(built: Vec<Option<T>>) -> Vec<Option<T>> {
 
 /// The pinned pipelines for `format` (`Renderer::start_pinned`'s thread): none taken (refused, or
 /// every fragment stale) is none at all, so nothing is split. Aborts early when `cancel` is set.
-/// Results are placed by explicit runtime slot (`DXBC_PINNED[i].slot`), leaving Vulkan-only slots
-/// (`Image`, `ImageFast`, `GlyphAtlas`, `Layer`) `None`.
+/// Results are placed by explicit runtime slot (`DXBC_PINNED[i].slot`), including outline-free
+/// `GlyphAtlas` (slot 5) when regenerated, and leaving Vulkan-only slots (`Image`, `ImageFast`,
+/// `Layer`) `None`.
 #[cfg(target_os = "windows")]
 fn make_pinned(
     device: &wgpu::Device,
@@ -563,7 +564,7 @@ fn make_pinned(
     {
         let made = started.elapsed();
         let checked = rune_core::time::now();
-        let old: usize = DXBC_PINNED.iter().filter_map(|spec| super::super::pinned_wgsl_blake3(spec.kind)).map(|h| h.len()).sum();
+        let old: usize = DXBC_PINNED.iter().filter_map(|&spec| super::pinned_spec_wgsl_blake3(spec)).map(|h| h.len()).sum();
         eprintln!(
             "rune-warm pinned pipelines: {:.0} us to make {} of {} on their thread (the run-time check they replace: {:.0} us, {old} hex)",
             made.as_secs_f64() * 1e6,

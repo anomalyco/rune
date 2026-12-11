@@ -84,30 +84,35 @@ pub const PINNED_SLOT_LAYER: usize = 6;
 pub const PINNED_SLOT_TRIANGLE: usize = 7;
 
 /// DX12 precompiled pinned fragment entry pairing its runtime pipeline slot with its shader
-/// `Kind` discriminant. Keyed explicitly by slot rather than raw kind-as-index (`Kind::Triangle`
-/// is 6, whereas slot 6 is `PINNED_SLOT_LAYER` and slot 5 is `PINNED_SLOT_GLYPH_ATLAS`).
+/// `Kind` discriminant, whether it compiles from outline-free Classic WGSL, and its `.dxbc`
+/// filename tag. Keyed explicitly by slot rather than raw kind-as-index (`Kind::Triangle` is 6,
+/// whereas slot 6 is `PINNED_SLOT_LAYER` and slot 5 is `PINNED_SLOT_GLYPH_ATLAS`).
 #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-hooks"))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DxbcPinnedSpec {
     pub slot: usize,
     pub kind: u32,
+    pub classic: bool,
+    pub tag: &'static str,
 }
 
-/// Internal DX12 pinned fragment table in `uber.fs-k*.dxbc` / `dxbc_pinned_hash.rs` order.
+/// Internal DX12 pinned fragment table in `uber.fs-*.dxbc` / `dxbc_pinned_hash.rs` order.
 #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-hooks"))), allow(dead_code))]
-pub const DXBC_PINNED: [DxbcPinnedSpec; 4] = [
-    DxbcPinnedSpec { slot: PINNED_SLOT_RECT, kind: Kind::Rect.as_u32() },
-    DxbcPinnedSpec { slot: PINNED_SLOT_SHADOW, kind: Kind::Shadow.as_u32() },
-    DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH, kind: Kind::Glyph.as_u32() },
-    DxbcPinnedSpec { slot: PINNED_SLOT_TRIANGLE, kind: Kind::Triangle.as_u32() },
+pub const DXBC_PINNED: [DxbcPinnedSpec; 5] = [
+    DxbcPinnedSpec { slot: PINNED_SLOT_RECT, kind: Kind::Rect.as_u32(), classic: false, tag: "k0" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_SHADOW, kind: Kind::Shadow.as_u32(), classic: false, tag: "k1" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH, kind: Kind::Glyph.as_u32(), classic: false, tag: "k2" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_TRIANGLE, kind: Kind::Triangle.as_u32(), classic: false, tag: "k6" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH_ATLAS, kind: Kind::Glyph.as_u32(), classic: true, tag: "k2-atlas" },
 ];
 
 /// Primitive kinds compiled by `examples/regen_dxbc.rs`, in `DXBC_PINNED` order.
-pub const DXBC_PINNED_KINDS: [u32; 4] = [
+pub const DXBC_PINNED_KINDS: [u32; 5] = [
     DXBC_PINNED[0].kind,
     DXBC_PINNED[1].kind,
     DXBC_PINNED[2].kind,
     DXBC_PINNED[3].kind,
+    DXBC_PINNED[4].kind,
 ];
 
 const _: () = {
@@ -117,12 +122,11 @@ const _: () = {
         assert!(slot < PINNED_SLOTS);
         assert!(slot != PINNED_SLOT_IMAGE);
         assert!(slot != PINNED_SLOT_IMAGE_FAST);
-        assert!(slot != PINNED_SLOT_GLYPH_ATLAS);
         assert!(slot != PINNED_SLOT_LAYER);
         let mut j = i + 1;
         while j < DXBC_PINNED.len() {
             assert!(DXBC_PINNED[j].slot != slot);
-            assert!(DXBC_PINNED[j].kind != DXBC_PINNED[i].kind);
+            assert!(DXBC_PINNED[j].kind != DXBC_PINNED[i].kind || DXBC_PINNED[j].classic != DXBC_PINNED[i].classic);
             j += 1;
         }
         i += 1;
@@ -150,12 +154,19 @@ pub fn pinned_wgsl(kind: u32) -> Option<String> {
     (windfoil.matches(PINNED_OFF).count() == 1).then(|| windfoil.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
 }
 
-/// Classic's WGSL (without `outline.wgsl` or binding 5) pinned to `kind`, for outline-free Vulkan
-/// atlas glyphs and non-glyph pinned pipelines.
-#[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+/// Classic's WGSL (without `outline.wgsl` or binding 5) pinned to `kind`, for outline-free
+/// atlas glyphs (DX12 and Vulkan) and non-glyph pinned pipelines.
 pub fn pinned_classic_wgsl(kind: u32) -> Option<String> {
     let classic = super::uber_wgsl::classic();
     (classic.matches(PINNED_OFF).count() == 1).then(|| classic.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
+}
+
+/// BLAKE3 of the WGSL for one [`DxbcPinnedSpec`] (`pinned_classic_wgsl` when `spec.classic`, else
+/// `pinned_wgsl`, with `\r\n` normalised to `\n`).
+pub fn pinned_spec_wgsl_blake3(spec: DxbcPinnedSpec) -> Option<String> {
+    let wgsl = if spec.classic { pinned_classic_wgsl(spec.kind) } else { pinned_wgsl(spec.kind) }?;
+    let lf = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n") } else { wgsl };
+    Some(blake3::hash(lf.as_bytes()).to_hex().to_string())
 }
 
 /// outline.wgsl's switch for subpixel outline glyphs, off but in the subpixel variant.
@@ -316,10 +327,17 @@ fn beside<T>(other: impl FnOnce() + Send, make: impl FnOnce() -> T) -> T {
     }
     // SAFETY: this thread's pseudo-handle.
     let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let dxbc_force = dxbc::forced_override();
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().name("rune-gpu-pipeline".into()).spawn_scoped(scope, || {
             // SAFETY: this thread's pseudo-handle; a priority another thread of this process has.
             unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(enabled) = dxbc_force {
+                dxbc::with_dxbc_enabled(enabled, || if let Some(other) = take() { other(); });
+                return;
+            }
             if let Some(other) = take() { other(); }
         });
         let made = make();
@@ -611,6 +629,16 @@ impl Renderer {
     #[doc(hidden)]
     pub fn compile_pinned_now(&mut self, device: &wgpu::Device, kind: u32) -> Result<(), String> {
         let wgsl = pinned_wgsl(kind).ok_or("shader.wgsl's PINNED_KIND moved")?;
+        let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
+        compile(device, &wgsl, |shader| Self::pipeline(device, &layout, shader, format, entry, Blend::SourceOver))?;
+        Ok(())
+    }
+
+    /// Compiles the outline-free Classic pipeline pinned to `KIND_*` `kind` (`pinned_classic_wgsl`)
+    /// from WGSL against this renderer's layout now, so wgpu logs its HLSL (`regen_dxbc`).
+    #[doc(hidden)]
+    pub fn compile_pinned_classic_now(&mut self, device: &wgpu::Device, kind: u32) -> Result<(), String> {
+        let wgsl = pinned_classic_wgsl(kind).ok_or("shader.wgsl's PINNED_KIND moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
         compile(device, &wgsl, |shader| Self::pipeline(device, &layout, shader, format, entry, Blend::SourceOver))?;
         Ok(())

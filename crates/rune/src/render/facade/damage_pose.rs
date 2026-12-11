@@ -169,6 +169,10 @@ impl Renderer {
         core_mut pub fn compile_pinned_now(
             &mut self, device: &wgpu::Device, kind: u32
         ) -> Result<(), String>;
+        #[doc(hidden)]
+        core_mut pub fn compile_pinned_classic_now(
+            &mut self, device: &wgpu::Device, kind: u32
+        ) -> Result<(), String>;
         #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
         core_mut pub(crate) fn wait_pinned(&mut self);
         core_mut pub(crate) fn warm_effects(&mut self, device: &wgpu::Device);
@@ -203,6 +207,8 @@ impl Renderer {
         ) -> FillDrift;
         #[doc(hidden)]
         core pub fn make_backdrop_blur(&self, device: &wgpu::Device);
+        #[doc(hidden)]
+        core pub fn make_compact_glyph(&self, device: &wgpu::Device);
         #[doc(hidden)]
         core pub fn first_use_ms(&self, device: &wgpu::Device) -> Vec<(&'static str, f64)>;
         core pub(crate) fn pose_epochs(&self) -> (u64, u64);
