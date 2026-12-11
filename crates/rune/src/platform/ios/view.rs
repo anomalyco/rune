@@ -139,14 +139,33 @@ pub(super) unsafe fn query_pointer_target(
         return crate::runtime::PointerTarget::default();
     }
     // SAFETY: `cell` stays alive while `view` is retained on the main thread.
-    let Ok(guard) = (unsafe { (*cell).inner.try_borrow() }) else {
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return crate::runtime::PointerTarget::default();
+    }
+    // Keep the immutable `ViewInner` borrow strictly scoped inside `EventPump::guard_read` so any
+    // reentrant `Event::Destroy` fired from an app `pointer_map` callback is deferred until the
+    // borrow drops instead of failing `try_borrow_mut` and skipping `Effect::Shutdown`.
+    let Some((target, deferred)) = cell_ref.pump.guard_read(|| {
+        let Ok(guard) = cell_ref.inner.try_borrow() else {
+            return crate::runtime::PointerTarget::default();
+        };
+        guard
+            .as_ref()
+            .map_or_else(crate::runtime::PointerTarget::default, |inner| {
+                inner.app.pointer_target_at(x, y)
+            })
+    }) else {
         return crate::runtime::PointerTarget::default();
     };
-    guard
-        .as_ref()
-        .map_or_else(crate::runtime::PointerTarget::default, |inner| {
-            inner.app.pointer_target_at(x, y)
-        })
+    for ev in deferred {
+        // SAFETY: `view` is strongly retained on the main thread and `cell_ref.inner` is unborrowed.
+        unsafe { step_view_retained(view, ev) };
+    }
+    if !cell_ref.slot.is_alive() {
+        return crate::runtime::PointerTarget::default();
+    }
+    target
 }
 
 pub(super) unsafe fn query_can_perform(this: *mut AnyObject, action: EditAction) -> bool {

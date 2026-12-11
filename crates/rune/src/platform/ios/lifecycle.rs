@@ -244,7 +244,19 @@ impl EventPump {
 
     /// Dispatches `event` immediately if idle, or defers it to the active outer dispatch if
     /// called reentrantly. Events arriving after `Event::Destroy` has been accepted are dropped.
+    #[cfg(test)]
     pub(crate) fn dispatch(&self, event: Event, mut handle: impl FnMut(Event)) {
+        self.dispatch_handled(event, |ev| {
+            handle(ev);
+            true
+        });
+    }
+
+    /// Dispatches `event` immediately if idle, or defers it to the active outer dispatch if
+    /// called reentrantly. `handle` returns `true` once it processed the event; returning `false`
+    /// for `Event::Destroy` (e.g. when `ViewInner` was borrowed) leaves `destroyed` unset so a
+    /// subsequent teardown still runs `Effect::Shutdown`.
+    pub(crate) fn dispatch_handled(&self, event: Event, mut handle: impl FnMut(Event) -> bool) {
         if self.destroyed.get() || self.destroy_queued.get() {
             return;
         }
@@ -267,11 +279,14 @@ impl EventPump {
             if self.destroyed.get() {
                 return;
             }
-            if matches!(ev, Event::Destroy) {
+            let is_destroy = matches!(ev, Event::Destroy);
+            if is_destroy {
                 self.destroyed.set(true);
                 self.destroy_queued.set(false);
             }
-            handle(ev);
+            if !handle(ev) && is_destroy {
+                self.destroyed.set(false);
+            }
         };
 
         run(event);
@@ -282,5 +297,27 @@ impl EventPump {
             };
             run(next);
         }
+    }
+
+    /// Marks the pump active across a read-only `ViewInner` borrow that may invoke app callbacks
+    /// (such as a custom `pointer_map`), deferring any reentrant events—including `Event::Destroy`
+    /// —until the borrow drops so `Effect::Shutdown` is never skipped.
+    ///
+    /// Returns `None` when the pump is already active or tearing down. Otherwise returns the read
+    /// result together with any deferred events to replay once the immutable borrow has ended.
+    pub(crate) fn guard_read<R>(&self, read: impl FnOnce() -> R) -> Option<(R, VecDeque<Event>)> {
+        if self.active.get() || self.destroyed.get() || self.destroy_queued.get() {
+            return None;
+        }
+        self.active.set(true);
+        let _guard = ActiveGuard {
+            active: &self.active,
+            destroy_queued: &self.destroy_queued,
+            deferred: &self.deferred,
+        };
+        let out = read();
+        let deferred = std::mem::take(&mut *self.deferred.borrow_mut());
+        self.destroy_queued.set(false);
+        Some((out, deferred))
     }
 }

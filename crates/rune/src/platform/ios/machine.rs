@@ -406,6 +406,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if !matches!(state.surface, Surface::Attached { .. }) { return effects; }
             match hover::gesture_action_from_raw(raw_state) {
                 Some(hover::HoverGestureAction::Move) => {
+                    if !state.foreground { return effects; }
                     let Some((x, y)) = touch::sanitize_point(x, y) else { return effects; };
                     state.hovering = true;
                     effects.push(Effect::PointerHover {

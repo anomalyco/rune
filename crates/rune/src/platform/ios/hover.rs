@@ -312,3 +312,85 @@ pub(crate) fn pointer_target_changed(prev: &PointerTarget, next: &PointerTarget)
     }
     false
 }
+
+/// Number of recent `UIPointerRegion` entries retained so interleaved or delayed
+/// `pointerInteraction:styleForRegion:` callbacks resolve the exact target for their region.
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) const POINTER_REGION_RING_CAPACITY: usize = 16;
+
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+const POINTER_REGION_ID_PREFIX: &str = "rune:ptr:";
+
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PointerRegionEntry {
+    id: u64,
+    target: PointerTarget,
+    location: (f32, f32),
+}
+
+/// Fixed-capacity ring associating each unique monotonic `UIPointerRegion` identifier with its
+/// exact [`PointerTarget`] and window location.
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(crate) struct PointerRegionRing {
+    next_id: u64,
+    write_idx: usize,
+    entries: [Option<PointerRegionEntry>; POINTER_REGION_RING_CAPACITY],
+}
+
+impl Default for PointerRegionRing {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            write_idx: 0,
+            entries: [None; POINTER_REGION_RING_CAPACITY],
+        }
+    }
+}
+
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+impl PointerRegionRing {
+    /// Records `(target, location)` under a fresh monotonic non-zero identifier, evicting the
+    /// oldest entry once the ring reaches capacity.
+    pub(crate) fn record(&mut self, target: PointerTarget, location: (f32, f32)) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        self.entries[self.write_idx] = Some(PointerRegionEntry {
+            id,
+            target,
+            location,
+        });
+        self.write_idx = (self.write_idx + 1) % POINTER_REGION_RING_CAPACITY;
+        id
+    }
+
+    /// Resolves the exact `(PointerTarget, location)` recorded for `id`, or `None` when `id` is
+    /// zero, unknown, or evicted from the ring.
+    pub(crate) fn lookup(&self, id: u64) -> Option<(PointerTarget, (f32, f32))> {
+        if id == 0 {
+            return None;
+        }
+        self.entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.id == id)
+            .map(|entry| (entry.target, entry.location))
+    }
+}
+
+/// Formats a monotonic region identifier for `UIPointerRegion.identifier`.
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) fn format_region_identifier(id: u64) -> String {
+    format!("{POINTER_REGION_ID_PREFIX}{id}")
+}
+
+/// Parses a `UIPointerRegion.identifier` string produced by [`format_region_identifier`].
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) fn parse_region_identifier(raw: &str) -> Option<u64> {
+    let id = raw.strip_prefix(POINTER_REGION_ID_PREFIX)?.parse::<u64>().ok()?;
+    (id != 0).then_some(id)
+}

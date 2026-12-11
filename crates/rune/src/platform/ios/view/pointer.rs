@@ -14,6 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
@@ -56,71 +57,11 @@ define_class!(
     impl HoverTarget {
         #[unsafe(method(handleHover:))]
         fn handle_hover(&self, recognizer: *mut AnyObject) {
-            if recognizer.is_null() {
-                return;
-            }
-            let Some(view) = self.ivars().slot.upgrade() else {
-                return;
-            };
-            // SAFETY: UIKit invokes gesture targets on the main thread with a live recognizer.
-            let raw_state: isize = unsafe { msg_send![recognizer, state] };
-            match hover::gesture_action_from_raw(raw_state) {
-                None => {}
-                Some(HoverGestureAction::Leave) => {
-                    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-                    unsafe { step_view_retained(&view, Event::HoverLeave) };
-                }
-                Some(HoverGestureAction::Move) => {
-                    let view_ptr = Retained::as_ptr(&view).cast_mut();
-                    // SAFETY: `recognizer` and `view_ptr` are live main-thread UIKit objects.
-                    let point: CGPoint =
-                        unsafe { msg_send![recognizer, locationInView: view_ptr] };
-                    let has_z: bool =
-                        unsafe { msg_send![recognizer, respondsToSelector: sel!(zOffset)] };
-                    let z_offset = has_z.then(|| {
-                        let z: CGFloat = unsafe { msg_send![recognizer, zOffset] };
-                        z
-                    });
-                    let has_alt: bool =
-                        unsafe { msg_send![recognizer, respondsToSelector: sel!(altitudeAngle)] };
-                    let altitude_rad = has_alt.then(|| {
-                        let a: CGFloat = unsafe { msg_send![recognizer, altitudeAngle] };
-                        a
-                    });
-                    let has_az: bool = unsafe {
-                        msg_send![recognizer, respondsToSelector: sel!(azimuthAngleInView:)]
-                    };
-                    let azimuth_rad = has_az.then(|| {
-                        let az: CGFloat =
-                            unsafe { msg_send![recognizer, azimuthAngleInView: view_ptr] };
-                        az
-                    });
-                    let has_roll: bool =
-                        unsafe { msg_send![recognizer, respondsToSelector: sel!(rollAngle)] };
-                    let roll_rad = has_roll.then(|| {
-                        let r: CGFloat = unsafe { msg_send![recognizer, rollAngle] };
-                        r
-                    });
-                    let telemetry = RawUiHoverTelemetry {
-                        id: touch::touch_id_from_ptr(recognizer.addr()),
-                        z_offset,
-                        altitude_rad,
-                        azimuth_rad,
-                        roll_rad,
-                    };
-                    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-                    unsafe {
-                        step_view_retained(
-                            &view,
-                            Event::Hover {
-                                raw_state,
-                                x: point.x as f32,
-                                y: point.y as f32,
-                                telemetry,
-                            },
-                        );
-                    }
-                }
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                self.handle_hover_inner(recognizer);
+            }));
+            if caught.is_err() {
+                eprintln!("rune: RuneIosHoverTarget handleHover: panicked");
             }
         }
     }
@@ -132,6 +73,75 @@ impl HoverTarget {
         // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
         unsafe { msg_send![super(this), init] }
     }
+
+    fn handle_hover_inner(&self, recognizer: *mut AnyObject) {
+        if recognizer.is_null() {
+            return;
+        }
+        let Some(view) = self.ivars().slot.upgrade() else {
+            return;
+        };
+        // SAFETY: UIKit invokes gesture targets on the main thread with a live recognizer.
+        let raw_state: isize = unsafe { msg_send![recognizer, state] };
+        match hover::gesture_action_from_raw(raw_state) {
+            None => {}
+            Some(HoverGestureAction::Leave) => {
+                // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+                unsafe { step_view_retained(&view, Event::HoverLeave) };
+            }
+            Some(HoverGestureAction::Move) => {
+                let view_ptr = Retained::as_ptr(&view).cast_mut();
+                // SAFETY: `recognizer` and `view_ptr` are live main-thread UIKit objects.
+                let point: CGPoint =
+                    unsafe { msg_send![recognizer, locationInView: view_ptr] };
+                let has_z: bool =
+                    unsafe { msg_send![recognizer, respondsToSelector: sel!(zOffset)] };
+                let z_offset = has_z.then(|| {
+                    let z: CGFloat = unsafe { msg_send![recognizer, zOffset] };
+                    z
+                });
+                let has_alt: bool =
+                    unsafe { msg_send![recognizer, respondsToSelector: sel!(altitudeAngle)] };
+                let altitude_rad = has_alt.then(|| {
+                    let a: CGFloat = unsafe { msg_send![recognizer, altitudeAngle] };
+                    a
+                });
+                let has_az: bool = unsafe {
+                    msg_send![recognizer, respondsToSelector: sel!(azimuthAngleInView:)]
+                };
+                let azimuth_rad = has_az.then(|| {
+                    let az: CGFloat =
+                        unsafe { msg_send![recognizer, azimuthAngleInView: view_ptr] };
+                    az
+                });
+                let has_roll: bool =
+                    unsafe { msg_send![recognizer, respondsToSelector: sel!(rollAngle)] };
+                let roll_rad = has_roll.then(|| {
+                    let r: CGFloat = unsafe { msg_send![recognizer, rollAngle] };
+                    r
+                });
+                let telemetry = RawUiHoverTelemetry {
+                    id: touch::touch_id_from_ptr(recognizer.addr()),
+                    z_offset,
+                    altitude_rad,
+                    azimuth_rad,
+                    roll_rad,
+                };
+                // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+                unsafe {
+                    step_view_retained(
+                        &view,
+                        Event::Hover {
+                            raw_state,
+                            x: point.x as f32,
+                            y: point.y as f32,
+                            telemetry,
+                        },
+                    );
+                }
+            }
+        }
+    }
 }
 
 // ── UIPointerInteractionDelegate ─────────────────────────────────────────────────────────────
@@ -139,7 +149,7 @@ impl HoverTarget {
 struct PointerDelegateState {
     slot: Arc<WakeSlot>,
     last_target: Cell<PointerTarget>,
-    last_location: Cell<(f32, f32)>,
+    regions: RefCell<hover::PointerRegionRing>,
 }
 
 fn pointer_delegate_class() -> &'static AnyClass {
@@ -211,10 +221,29 @@ extern "C" fn pi_region_for_request(
     request: *mut AnyObject,
     _default_region: *mut AnyObject,
 ) -> *mut AnyObject {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        pi_region_for_request_inner(this, request)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("rune: RuneIosPointerDelegate regionForRequest: panicked");
+        ptr::null_mut()
+    })
+}
+
+unsafe fn pi_region_for_request_inner(
+    this: *mut AnyObject,
+    request: *mut AnyObject,
+) -> *mut AnyObject {
     if this.is_null() || request.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: UIKit invokes `UIPointerInteractionDelegate` on the main thread with live objects.
+    // Retain `this` across `query_pointer_target` so a reentrant teardown cannot deallocate
+    // `PointerDelegateState` before this callback returns.
+    // SAFETY: UIKit invokes `UIPointerInteractionDelegate` on the main thread with a live delegate.
+    let Some(_keep_delegate) = (unsafe { Retained::retain(this) }) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: `this` is strongly retained by `_keep_delegate` on the main thread.
     let ptr = unsafe { state_ptr(&*this) };
     if ptr.is_null() {
         return ptr::null_mut();
@@ -229,10 +258,13 @@ extern "C" fn pi_region_for_request(
     }
     let loc: CGPoint = unsafe { msg_send![request, location] };
     let location = (loc.x as f32, loc.y as f32);
-    // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+    // SAFETY: `view` is strongly retained on the main thread and `query_pointer_target` guards
+    // reentrancy through `EventPump`.
     let target = unsafe { query_pointer_target(&view, location.0, location.1) };
+    if !state.slot.is_alive() {
+        return ptr::null_mut();
+    }
     state.last_target.set(target);
-    state.last_location.set(location);
     let Some(rect) = hover::pointer_region_rect(target, location) else {
         return ptr::null_mut();
     };
@@ -244,11 +276,13 @@ extern "C" fn pi_region_for_request(
     if !has_ctor {
         return ptr::null_mut();
     }
-    let ident = NSString::from_str(&format!(
-        "rune:{}:{}",
-        target.cursor.css_name(),
-        target.target_id
-    ));
+    let region_id = {
+        let Ok(mut regions) = state.regions.try_borrow_mut() else {
+            return ptr::null_mut();
+        };
+        regions.record(target, location)
+    };
+    let ident = NSString::from_str(&hover::format_region_identifier(region_id));
     let region: Option<Retained<AnyObject>> = unsafe {
         msg_send![
             region_cls,
@@ -263,19 +297,58 @@ extern "C" fn pi_style_for_region(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
-    _region: *mut AnyObject,
+    region: *mut AnyObject,
 ) -> *mut AnyObject {
-    if this.is_null() {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        pi_style_for_region_inner(this, region)
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("rune: RuneIosPointerDelegate styleForRegion: panicked");
+        ptr::null_mut()
+    })
+}
+
+unsafe fn pi_style_for_region_inner(
+    this: *mut AnyObject,
+    region: *mut AnyObject,
+) -> *mut AnyObject {
+    if this.is_null() || region.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: UIKit invokes `UIPointerInteractionDelegate` on the main thread.
+    // SAFETY: UIKit invokes `UIPointerInteractionDelegate` on the main thread with live objects.
     let ptr = unsafe { state_ptr(&*this) };
     if ptr.is_null() {
         return ptr::null_mut();
     }
     let state = unsafe { &*ptr };
-    let target = state.last_target.get();
-    let location = state.last_location.get();
+    if !state.slot.is_alive() {
+        return ptr::null_mut();
+    }
+    let has_ident: bool = unsafe { msg_send![region, respondsToSelector: sel!(identifier)] };
+    if !has_ident {
+        return ptr::null_mut();
+    }
+    let ident: *mut AnyObject = unsafe { msg_send![region, identifier] };
+    // SAFETY: `region` is live for the duration of this callback; `identifier` is nil or a live
+    // `id<NSObject>` retained by `region`.
+    let Some(ident_str) = (unsafe { ident.as_ref() })
+        .and_then(|obj| obj.downcast_ref::<NSString>())
+        .map(ToString::to_string)
+    else {
+        return ptr::null_mut();
+    };
+    let Some(region_id) = hover::parse_region_identifier(&ident_str) else {
+        return ptr::null_mut();
+    };
+    let entry = {
+        let Ok(regions) = state.regions.try_borrow() else {
+            return ptr::null_mut();
+        };
+        regions.lookup(region_id)
+    };
+    let Some((target, location)) = entry else {
+        return ptr::null_mut();
+    };
     // SAFETY: main-thread UIKit `UIPointerStyle` / `UIPointerShape` construction.
     let style = unsafe { build_pointer_style(target, location) };
     style.map_or(ptr::null_mut(), Retained::autorelease_return)
@@ -285,16 +358,29 @@ extern "C" fn pi_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
-    // SAFETY: `dealloc` runs once before superclass teardown.
-    unsafe {
-        let ptr = state_ptr(&*this);
-        if !ptr.is_null() {
-            set_state_ptr(&*this, ptr::null_mut());
-            drop(Box::from_raw(ptr));
+    let state_caught = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `dealloc` runs once before superclass teardown.
+        unsafe {
+            let ptr = state_ptr(&*this);
+            if !ptr.is_null() {
+                set_state_ptr(&*this, ptr::null_mut());
+                drop(Box::from_raw(ptr));
+            }
         }
-        if let Some(superclass) = AnyClass::get(c"NSObject") {
-            let () = msg_send![super(&*this, superclass), dealloc];
+    }));
+    if state_caught.is_err() {
+        eprintln!("rune: RuneIosPointerDelegate dealloc state drop panicked");
+    }
+    let super_caught = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `dealloc` finishes with superclass teardown.
+        unsafe {
+            if let Some(superclass) = AnyClass::get(c"NSObject") {
+                let () = msg_send![super(&*this, superclass), dealloc];
+            }
         }
+    }));
+    if super_caught.is_err() {
+        eprintln!("rune: RuneIosPointerDelegate super dealloc panicked");
     }
 }
 
@@ -491,7 +577,7 @@ unsafe fn attach_pointer_interaction(
     let state = Box::into_raw(Box::new(PointerDelegateState {
         slot,
         last_target: Cell::new(PointerTarget::default()),
-        last_location: Cell::new((0.0, 0.0)),
+        regions: RefCell::new(hover::PointerRegionRing::default()),
     }));
     // SAFETY: `delegate` is a freshly allocated `RuneIosPointerDelegate`.
     unsafe { set_state_ptr(&delegate, state) };

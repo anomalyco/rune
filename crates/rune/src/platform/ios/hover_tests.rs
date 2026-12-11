@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3};
 
 use crate::el::PointerTelemetry;
@@ -5,6 +6,7 @@ use crate::runtime::PointerTarget;
 use crate::{Cursor, Cx, El, Env, PointerEvent, PointerKind, Runtime, TouchPhase, col, el};
 
 use super::hover::*;
+use super::lifecycle::EventPump;
 use super::machine::{self, Effect, Event, State};
 
 fn collect(state: &mut State, event: Event) -> Vec<Effect> {
@@ -399,6 +401,50 @@ fn machine_routes_hover_move_leave_and_clears_hover_on_background_or_detach() {
     let bg_fx = collect(&mut s, Event::Backgrounded);
     assert!(bg_fx.contains(&Effect::PointerLeave));
     assert!(!s.hovering);
+
+    // Late hover moves arriving while backgrounded are dropped so hover never sticks.
+    for raw_state in [UI_GESTURE_STATE_BEGAN, UI_GESTURE_STATE_CHANGED] {
+        assert!(
+            collect(
+                &mut s,
+                Event::Hover {
+                    raw_state,
+                    x: 40.0,
+                    y: 50.0,
+                    telemetry: RawUiHoverTelemetry {
+                        id: 9,
+                        ..Default::default()
+                    },
+                },
+            )
+            .is_empty()
+        );
+        assert!(!s.hovering);
+    }
+
+    // Returning to the foreground resumes hover move delivery cleanly.
+    assert!(!collect(&mut s, Event::Foregrounded).is_empty());
+    let resume_fx = collect(
+        &mut s,
+        Event::Hover {
+            raw_state: UI_GESTURE_STATE_CHANGED,
+            x: 40.0,
+            y: 50.0,
+            telemetry: RawUiHoverTelemetry {
+                id: 9,
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(
+        resume_fx,
+        vec![Effect::PointerHover {
+            x: 40.0,
+            y: 50.0,
+            telemetry: PointerTelemetry::mouse_with_id(9),
+        }]
+    );
+    assert!(s.hovering);
 }
 
 #[test]
@@ -460,6 +506,7 @@ fn runtime_window_hover_and_pointer_target_respect_zoom_and_cursor_shapes() {
 
     let btn_target = rt.pointer_target_at_window(120.0, 45.0);
     assert_eq!(btn_target.cursor, Cursor::Pointer);
+    assert_eq!(rt.core().current_pointer_target(), btn_target);
     let rect = btn_target.rect.expect("button window rect");
     assert!((rect[0] - 0.0).abs() < 0.5);
     assert!((rect[1] - 0.0).abs() < 0.5);
@@ -506,4 +553,128 @@ fn runtime_window_hover_and_pointer_target_respect_zoom_and_cursor_shapes() {
     assert!(rt.core_mut().observe_pointer_leave());
     rt.frame(0.0);
     assert!(!rt.state.button_hovered);
+    assert_eq!(rt.core().current_pointer_target(), PointerTarget::default());
+}
+
+#[test]
+fn pointer_region_ring_resolves_interleaved_regions_and_rejects_stale_ids() {
+    let mut ring = PointerRegionRing::default();
+    let button = PointerTarget {
+        cursor: Cursor::Pointer,
+        target_id: 10,
+        rect: Some([10.0, 20.0, 120.0, 40.0]),
+        corner_radius: 8.0,
+        beam_length: None,
+    };
+    let field = PointerTarget {
+        cursor: Cursor::Text,
+        target_id: 20,
+        rect: Some([10.0, 80.0, 200.0, 28.0]),
+        corner_radius: 0.0,
+        beam_length: Some(22.0),
+    };
+    let hidden = PointerTarget {
+        cursor: Cursor::Hidden,
+        target_id: 30,
+        rect: Some([10.0, 120.0, 80.0, 80.0]),
+        corner_radius: 0.0,
+        beam_length: None,
+    };
+
+    let id_btn = ring.record(button, (50.0, 35.0));
+    let id_field = ring.record(field, (60.0, 90.0));
+    let id_hidden = ring.record(hidden, (25.0, 140.0));
+    assert!(id_btn < id_field && id_field < id_hidden);
+
+    // Identifier round-trip and rejection of unknown/malformed identifiers.
+    let ident_btn = format_region_identifier(id_btn);
+    let ident_field = format_region_identifier(id_field);
+    assert_eq!(parse_region_identifier(&ident_btn), Some(id_btn));
+    assert_eq!(parse_region_identifier(&ident_field), Some(id_field));
+    assert_eq!(parse_region_identifier(""), None);
+    assert_eq!(parse_region_identifier("rune:ptr:0"), None);
+    assert_eq!(parse_region_identifier("rune:ptr:not-a-number"), None);
+    assert_eq!(parse_region_identifier("other:1"), None);
+
+    // Interleaved styleForRegion: callbacks resolve their exact recorded region, not only the last.
+    assert_eq!(ring.lookup(id_btn), Some((button, (50.0, 35.0))));
+    assert_eq!(ring.lookup(id_hidden), Some((hidden, (25.0, 140.0))));
+    assert_eq!(ring.lookup(id_field), Some((field, (60.0, 90.0))));
+    assert_eq!(ring.lookup(0), None);
+    assert_eq!(ring.lookup(999), None);
+
+    // Recording past capacity evicts the oldest entries while keeping the newest intact.
+    let mut last_id = id_hidden;
+    for i in 0..POINTER_REGION_RING_CAPACITY {
+        last_id = ring.record(
+            PointerTarget {
+                cursor: Cursor::Pointer,
+                target_id: 100 + i as u64,
+                ..PointerTarget::default()
+            },
+            (i as f32, i as f32),
+        );
+    }
+    assert_eq!(ring.lookup(id_btn), None);
+    assert_eq!(ring.lookup(id_field), None);
+    assert_eq!(ring.lookup(id_hidden), None);
+    assert!(ring.lookup(last_id).is_some());
+}
+
+#[test]
+fn guard_read_defers_reentrant_destroy_so_shutdown_is_never_skipped() {
+    let pump = EventPump::new();
+    let inner = RefCell::new(attached_state());
+    let mut shutdown_ran = false;
+
+    let (read_hovering, deferred) = pump
+        .guard_read(|| {
+            let guard = inner.try_borrow().expect("immutable borrow succeeds");
+            // Simulate a reentrant `Event::Destroy` fired while `inner` is immutably borrowed.
+            pump.dispatch_handled(Event::Destroy, |_| {
+                unreachable!("Destroy must be deferred while guard_read is active")
+            });
+            guard.hovering
+        })
+        .expect("guard_read runs when pump is idle");
+
+    assert!(!read_hovering);
+    assert_eq!(deferred.len(), 1);
+    assert!(matches!(deferred[0], Event::Destroy));
+
+    // Once `guard_read` returns, `inner` is unborrowed and draining deferred `Destroy` runs `Shutdown`.
+    for ev in deferred {
+        pump.dispatch_handled(ev, |next| {
+            let Ok(mut state) = inner.try_borrow_mut() else {
+                return false;
+            };
+            let fx = collect(&mut state, next);
+            if fx.contains(&Effect::Shutdown) {
+                shutdown_ran = true;
+            }
+            true
+        });
+    }
+    assert!(shutdown_ran, "deferred Destroy must run Effect::Shutdown");
+    assert!(inner.borrow().destroyed);
+
+    // Belt-and-suspenders: if `dispatch_handled` fails to acquire `inner` on `Destroy`, it does
+    // not permanently strand `destroyed = true` without running `Shutdown`.
+    let pump2 = EventPump::new();
+    let inner2 = RefCell::new(attached_state());
+    {
+        let _held = inner2.borrow();
+        pump2.dispatch_handled(Event::Destroy, |_| inner2.try_borrow_mut().is_ok());
+    }
+    let mut shutdown2 = false;
+    pump2.dispatch_handled(Event::Destroy, |next| {
+        let Ok(mut state) = inner2.try_borrow_mut() else {
+            return false;
+        };
+        if collect(&mut state, next).contains(&Effect::Shutdown) {
+            shutdown2 = true;
+        }
+        true
+    });
+    assert!(shutdown2, "retry after borrow conflict must still run Effect::Shutdown");
 }

@@ -214,17 +214,14 @@ unsafe fn step_view_inner(
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
     let mut pending_selection_ui = selection::PendingSelectionUi::default();
-    let mut pending_pointer = pointer::PendingPointerUi {
-        sync_target: None,
-        teardown: matches!(event, Event::Destroy),
-    };
+    let mut pending_pointer = pointer::PendingPointerUi::default();
     let mut pending = PendingModal::default();
-    cell.pump.dispatch(event, |next_event| {
+    cell.pump.dispatch_handled(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
-            return;
+            return false;
         };
         let Some(inner) = guard.as_mut() else {
-            return;
+            return true;
         };
         // SAFETY: `view` is live on the main thread (either strongly retained or inside `dealloc`).
         #[cfg(feature = "accessibility")]
@@ -262,6 +259,7 @@ unsafe fn step_view_inner(
         {
             pending.share = Some(s);
         }
+        true
     });
     if !pending_pointer.is_empty() {
         // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
