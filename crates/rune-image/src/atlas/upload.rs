@@ -118,6 +118,21 @@ impl Default for ImageAtlas {
             gpu_device_key: None,
             atlas_id: crate::residency::next_atlas_id(),
             layout_gen: 0,
+            dirty_pages: Vec::new(),
+            dirty_epoch: 0,
+            full_sync_epoch: 0,
+            free_pages: Vec::new(),
+            has_cpu_page_data: false,
+            touched_slots: Vec::new(),
+            shown_slots: Vec::new(),
+            touched_pages: Vec::new(),
+            shown_pages: Vec::new(),
+            head_slots_by_source: HashMap::new(),
+            tail_slots_by_source: HashMap::new(),
+            shared_tail_pages: HashMap::new(),
+            residency_event_cursor: crate::residency::current_event_seq(),
+            unmanaged_slot_count: 0,
+            budget_pages_dirty: false,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(debug_assertions)]
             copies: 0,
@@ -181,16 +196,21 @@ impl ImageAtlas {
     /// `Pixels`. `Backing::Cpu` materializes `ImagePage::data` for active pages so the CPU
     /// painter can borrow them directly.
     pub fn set_backing(&mut self, backing: Backing) {
+        if backing == Backing::Gpu && self.backing == Backing::Gpu && !self.has_cpu_page_data {
+            return;
+        }
         self.backing = backing;
         match backing {
             Backing::Gpu => {
                 let mut to_release: Vec<(Arc<GpuOnlyImage>, Arc<Decoded>)> = Vec::new();
-                for page in &mut self.pages {
+                let mut converted_dirty = Vec::new();
+                for (idx, page) in self.pages.iter_mut().enumerate() {
                     if !page.data().is_empty() {
                         if page.dirty.is_some() {
                             page.full_upload = true;
                             page.gpu_uploaded = false;
                             page.deferred_gpu_only_releases.clear();
+                            converted_dirty.push(idx);
                         }
                         page.drop_cpu_data();
                     }
@@ -209,11 +229,16 @@ impl ImageAtlas {
                         }
                     }
                 }
+                self.has_cpu_page_data = false;
+                for idx in converted_dirty {
+                    self.mark_page_dirty(idx);
+                }
                 for (handle, decoded) in to_release {
                     handle.release_cpu(&decoded);
                 }
             }
             Backing::Cpu => {
+                self.has_cpu_page_data = !self.pages.is_empty();
                 for index in 0..self.pages.len() {
                     if self.pages[index].is_active() && self.pages[index].data().is_empty() {
                         if self.pages[index].is_block() {
@@ -254,7 +279,8 @@ impl ImageAtlas {
     #[doc(hidden)]
     pub fn dirty_images(&self) -> DirtyImages {
         let mut rects: Option<Vec<DirtyAtlasRect>> = None;
-        for (page_idx, page) in self.pages.iter().enumerate() {
+        for &page_idx in &self.dirty_pages {
+            let Some(page) = self.pages.get(page_idx) else { continue };
             if page.dirty.is_none() {
                 continue;
             }
@@ -284,7 +310,8 @@ impl ImageAtlas {
         }
         let limit = super::max_side();
         let mut pending: Vec<(crate::slots::SlotKey, u64, FrameData, Option<Vec<[u32; 4]>>)> = Vec::new();
-        for (&key @ (id, level), slot) in self.slots.iter() {
+        for &key @ (id, level) in &self.shown_slots {
+            let Some(slot) = self.slots.get(&key) else { continue };
             if !slot.shown {
                 continue;
             }
@@ -364,6 +391,7 @@ impl ImageAtlas {
                 });
                 page.mark_dirty_rows(sy, sy + sh);
             }
+            let page_idx = slot.page;
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
             slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
@@ -372,6 +400,7 @@ impl ImageAtlas {
             {
                 self.copies += 1;
             }
+            self.mark_page_dirty(page_idx);
             updated.push((id, generation));
         }
         if !updated.is_empty() {
@@ -744,6 +773,8 @@ impl ImageAtlas {
 
     /// Marks every row for upload (a new texture or lost device).
     pub fn invalidate(&mut self) {
+        self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
+        self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
         for page in &mut self.pages {
             if page.is_active() {
                 page.full_upload = true;

@@ -90,6 +90,7 @@ impl Frame {
 }
 
 pub(crate) struct FrameInner {
+    pub(crate) source_id: u64,
     pub(crate) frame: Mutex<Frame>,
     /// Mirror of `Frame::generation`, updated under `frame` so `ImageAtlas::hold` checks for
     /// pixel updates without taking the frame lock.
@@ -110,6 +111,14 @@ impl FrameInner {
     #[inline]
     pub(crate) fn gpu_slot(&self) -> Option<&Arc<crate::gpu_upload::GpuResidentSlot>> {
         self.gpu.get()
+    }
+}
+
+impl Drop for FrameInner {
+    fn drop(&mut self) {
+        if crate::residency::gpu_budget_active() {
+            crate::residency::on_source_dropped(self.source_id);
+        }
     }
 }
 
@@ -185,9 +194,11 @@ impl Default for Pixels {
 impl Pixels {
     fn with_frame(frame: Frame) -> Pixels {
         let generation = frame.generation;
+        let id = next_pixels_id();
         Pixels {
-            id: next_pixels_id(),
+            id,
             inner: Arc::new(FrameInner {
+                source_id: id,
                 frame: Mutex::new(frame),
                 generation: AtomicU64::new(generation),
                 ticket: AtomicU64::new(0),

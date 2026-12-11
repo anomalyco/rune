@@ -270,11 +270,21 @@ impl Image {
             Err(f) => Err(&f.error),
         })
     }
-    // Pixels are stored before `decoded` is published (so `Image::wait` and `is_ready` never see
-    // empty pixels), and windows wake after `decoded` is set (so a woken frame sees `size`).
+    // Pixels (and, under a GPU budget with a live uploader, the device-shared tail) are published
+    // before `decoded` is set so `Image::wait` and `is_ready` never observe an undrawable image,
+    // and windows wake once after `decoded` is set.
     pub(crate) fn finish(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
+        self.finish_inner(decoded, false);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn finish_from_worker(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
+        self.finish_inner(decoded, true);
+    }
+
+    fn finish_inner(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>, on_worker: bool) {
         let reload = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let (slot, has_mips) = match (decoded, reload) {
+        let (slot, has_mips, budget_plan) = match (decoded, reload) {
             (Ok(decoded), Some(reload)) if decoded.motion.is_none() && decoded.is_non_empty() => {
                 let decoded = Arc::new(decoded);
                 let handle = crate::GpuOnlyImage::new(
@@ -282,23 +292,35 @@ impl Image {
                     reload,
                     Arc::downgrade(&self.0),
                 );
-                self.0.pixels.store_gpu_only(Arc::clone(&handle), decoded);
-                (Ok(DecodedSlot::GpuOnly(handle)), true)
+                self.0.pixels.store_gpu_only(Arc::clone(&handle), Arc::clone(&decoded));
+                let plan = if on_worker {
+                    crate::gpu_upload::publish_budget_tails_on_decode(&self.0, &decoded, Some(&handle))
+                } else {
+                    None
+                };
+                (Ok(DecodedSlot::GpuOnly(handle)), true, plan)
             }
             (Ok(decoded), reload) => {
                 drop(reload);
                 let decoded = Arc::new(decoded);
                 self.0.pixels.store_mips(Arc::clone(&decoded));
-                (Ok(DecodedSlot::Retained(decoded)), true)
+                let plan = if on_worker && decoded.motion.is_none() && decoded.is_non_empty() {
+                    crate::gpu_upload::publish_budget_tails_on_decode(&self.0, &decoded, None)
+                } else {
+                    None
+                };
+                (Ok(DecodedSlot::Retained(decoded)), true, plan)
             }
             (Err(err), reload) => {
                 drop(reload);
-                (Err(err.into()), false)
+                (Err(err.into()), false, None)
             }
         };
         if self.0.decoded.set(slot).is_ok() && has_mips {
             self.0.pixels.notify_all();
-            if self.0.gpu.warm_requested() {
+            if let Some(plan) = budget_plan {
+                crate::gpu_upload::start_budget_heads_after_decode(&self.0, plan);
+            } else if self.0.gpu.warm_requested() {
                 let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
             }
         }
@@ -347,6 +369,19 @@ const _: () = assert!(std::mem::size_of::<Input>() <= 40);
 impl Input {
     /// Decodes this input, returning `None` if `alive` becomes false before or during decode.
     pub(crate) fn decode(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
+        self.decode_with_ktx2_hook(
+            alive,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            &|_, _| {},
+        )
+    }
+
+    pub(crate) fn decode_with_ktx2_hook(
+        self,
+        alive: &dyn Fn() -> bool,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        on_ktx2: &dyn Fn(crate::ktx2::Ktx2FileHeader, usize),
+    ) -> Option<Result<Decoded, DecodeFailure>> {
         if !alive() {
             return None;
         }
@@ -374,7 +409,7 @@ impl Input {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::File(path, px) => {
                 let bytes = match crate::ktx2::read_file_or_ktx2(&path, crate::MAX_ALLOC, None, ImageLimits::new(), alive)? {
-                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { decoded, .. }) => return Some(Ok(decoded)),
                     Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
                     Err(e) => return Some(Err(e)),
                 };
@@ -394,7 +429,7 @@ impl Input {
             Input::FileLimited(limited) => {
                 let (path, px, limits) = *limited;
                 let bytes = match crate::ktx2::read_file_or_ktx2(&path, crate::MAX_ALLOC, None, limits, alive)? {
-                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { decoded, .. }) => return Some(Ok(decoded)),
                     Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
                     Err(e) => return Some(Err(e)),
                 };
@@ -419,7 +454,10 @@ impl Input {
                 let (path, max_px, limits) = *scaled;
                 let max_file_bytes = crate::MAX_ALLOC.max(limits.max_source_alloc());
                 let bytes = match crate::ktx2::read_file_or_ktx2(&path, max_file_bytes, Some(max_px), limits, alive)? {
-                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { decoded, header, start_level }) => {
+                        on_ktx2(header, start_level);
+                        return Some(Ok(decoded));
+                    }
                     Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
                     Err(e) => return Some(Err(e)),
                 };
@@ -470,7 +508,7 @@ impl Input {
                     return Some(Err(DecodeFailure::from(ImageError("test gate dropped".into()))));
                 }
                 if !alive() { return None; }
-                input.decode(alive)
+                input.decode_with_ktx2_hook(alive, on_ktx2)
             }
             #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
             Input::Hook(f) => Some(f()),
@@ -481,7 +519,19 @@ impl Input {
     /// image instead of unwinding the worker, which would leave it pending and fail every later one.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn decode_caught(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.decode(alive))).unwrap_or_else(|panic| {
+        self.decode_caught_with_ktx2_hook(alive, &|_, _| {})
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn decode_caught_with_ktx2_hook(
+        self,
+        alive: &dyn Fn() -> bool,
+        on_ktx2: &dyn Fn(crate::ktx2::Ktx2FileHeader, usize),
+    ) -> Option<Result<Decoded, DecodeFailure>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.decode_with_ktx2_hook(alive, on_ktx2)
+        }))
+        .unwrap_or_else(|panic| {
             let why = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
             let msg = format!("image decoder panicked: {}", why.unwrap_or("no message"));
             rune_core::diagnostic::emit(

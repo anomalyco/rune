@@ -495,21 +495,47 @@ pub(super) fn replace_texture_rect(shared: &Shared, texture: &TextureRaw, x: u32
     true
 }
 
-/// Writes an arbitrary region of an idle shared texture on the CPU (`Queue::write_texture`).
+/// Writes an arbitrary region of an idle or disjoint shared texture on the CPU
+/// (`Queue::write_texture` and `write_shared_texture_disjoint`), supporting both uncompressed
+/// and block-compressed (`ASTC` / `BC` / `ETC2`) formats without opening an
+/// `MTLBlitCommandEncoder`.
 /// `span` is what `check_write` returned for this write of `data` into `texture`.
 pub(super) fn replace_texture(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d, data: &[u8], span: Span, size: wgpu::Extent3d) {
     let Some(raw) = &texture.raw else { return };
     let data = &data[span.bytes()];
+    let mut span = span.rebased();
+    let packed_buf;
+    let data = if texture.format.is_compressed() {
+        let block = texture.format.block_copy_size(None).unwrap_or(1) as usize;
+        let (bw, bh) = texture.format.block_dimensions();
+        if size.height.div_ceil(bh) == 1 && size.depth_or_array_layers == 1 {
+            let row_bytes = size.width.div_ceil(bw) as usize * block;
+            span = Span::packed(data.len(), row_bytes, row_bytes);
+            data
+        } else if let Some((packed, row_bytes, image_bytes)) =
+            crate::features::pack_block_rows(data, texture.format, size, span.row(), span.image())
+        {
+            span = Span::packed(packed.len(), row_bytes, image_bytes);
+            packed_buf = packed;
+            packed_buf.as_slice()
+        } else {
+            data
+        }
+    } else {
+        data
+    };
+    let (copy_w, copy_h) = crate::features::clamp_copy_size_to_mip_virtual(texture.size, mip, at, size);
     let one_d = texture.dimension == wgpu::TextureDimension::D1;
     for (slice, z, depth, i) in layers(texture, at, size) {
-        let region = MTLRegion { origin: origin(at, z), size: extent(size.width, size.height, depth) };
+        let region = MTLRegion { origin: origin(at, z), size: extent(copy_w, copy_h, depth) };
         let (bpr, bpi) = (if one_d { 0 } else { span.row() }, if depth > 1 { span.image() } else { 0 });
         let layer_bytes = &data[span.image() * i..];
         let bytes_ptr = NonNull::new(layer_bytes.as_ptr().cast_mut())
             .expect("slice pointer is non-null")
             .cast::<core::ffi::c_void>();
-        // SAFETY: `check_write` bounded `at`, `size`, and `mip` by `texture`, and `layer_bytes`
-        // carries shared read provenance over the entire slice tail read at `span`'s strides.
+        // SAFETY: `check_write` bounded `at`, `size`, and `mip` by `texture`; `copy_w` / `copy_h`
+        // clamp compressed tail blocks to Metal's virtual mip extent; `bpr` is block-aligned for
+        // compressed formats; and `layer_bytes` carries shared read provenance over the slice tail.
         unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, slice, bytes_ptr, bpr, bpi); }
     }
 }

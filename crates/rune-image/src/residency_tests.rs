@@ -322,11 +322,12 @@ fn astc_head_and_tail_split_accounts_exact_head_bytes_and_packs_tails_on_one_pag
         ASTC_HEAD_BYTES
     );
 
-    let budget = 20 * ASTC_HEAD_BYTES + TAIL_PAGE_BYTES;
+    // Resident budget counts heads only; tails are reported apart in `GpuStats::tail_bytes`.
+    let budget = 20 * ASTC_HEAD_BYTES;
     ImageCache::set_gpu_budget(Some(GpuBudget { resident: budget, volatile: 0 }));
 
     let cache = ImageCache::new(Arc::new(|| {}));
-    let imgs: Vec<Image> = (0..100u8)
+    let mut imgs: Vec<Image> = (0..100u8)
         .map(|i| {
             let mut key = [0u8; 32];
             key[0] = i;
@@ -354,17 +355,25 @@ fn astc_head_and_tail_split_accounts_exact_head_bytes_and_packs_tails_on_one_pag
         .count();
     assert_eq!(block_tail_pages, 1, "100 ASTC 64×36 tails must pack onto one 512×512 page");
 
-    // Resident bytes equals exactly 20 heads + 1 tail page.
-    let before = ImageCache::gpu_stats().resident_bytes;
-    assert_eq!(before, 20 * ASTC_HEAD_BYTES + TAIL_PAGE_BYTES);
+    // Resident bytes equals exactly 20 heads; tail_bytes reports the 1 tail page separately.
+    let stats_before = ImageCache::gpu_stats();
+    assert_eq!(stats_before.resident_bytes, 20 * ASTC_HEAD_BYTES);
+    assert_eq!(stats_before.tail_bytes, TAIL_PAGE_BYTES);
 
-    // Shrinking resident budget by 1 head lowers resident_bytes by EXACTLY 193,536 bytes!
+    // Shrinking resident budget by 1 head lowers resident_bytes by EXACTLY 193,536 bytes while
+    // leaving tail_bytes untouched!
     ImageCache::set_gpu_budget(Some(GpuBudget {
-        resident: 19 * ASTC_HEAD_BYTES + TAIL_PAGE_BYTES,
+        resident: 19 * ASTC_HEAD_BYTES,
         volatile: 0,
     }));
-    let after = ImageCache::gpu_stats().resident_bytes;
-    assert_eq!(before - after, ASTC_HEAD_BYTES);
+    let stats_after = ImageCache::gpu_stats();
+    assert_eq!(stats_before.resident_bytes - stats_after.resident_bytes, ASTC_HEAD_BYTES);
+    assert_eq!(stats_after.tail_bytes, TAIL_PAGE_BYTES);
+
+    // Dropping all handles frees the tail page on end_frame.
+    imgs.clear();
+    atlas.end_frame();
+    assert_eq!(ImageCache::gpu_stats().tail_bytes, 0);
 }
 
 /// Check 8: one process-wide budget across two `ImageCache`s and two `ImageAtlas`es evicts the
@@ -528,4 +537,343 @@ fn zero_budget_and_unset_budget_preserve_expected_drop_semantics() {
             && !legacy_atlas.pages[placed.page].is_tail_page(),
         "with no budget set, 192×192 must stay on a standard shelf page"
     );
+}
+
+/// Acceptance check #1 (#6505): per-frame residency work (`place` + `end_frame` + `all_shown_current`
+/// + `dirty_images` + `page_gpu_handle`) is O(visible / changed), not O(library): drawing the same
+/// 24 tiles with 10,000 tracked images performs the exact same zero slot-table scans as with 100.
+#[test]
+fn per_frame_work_is_o_visible_at_10000_tracked_images() {
+    let _guard = BudgetGuard::lock();
+    const HEAD_BYTES: u64 = 193_536;
+    const VISIBLE: usize = 24;
+    // Allow 48 MiB resident + 192 MiB volatile so ~250 resident + ~1,000 volatile heads stay tracked.
+    set_mock_purgeable_for_test(true);
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 48 * 1024 * 1024,
+        volatile: 192 * 1024 * 1024,
+    }));
+
+    let measure_steady_visits = |total: usize| -> usize {
+        reset_residency_for_test();
+        set_mock_purgeable_for_test(true);
+        ImageCache::set_gpu_budget(Some(GpuBudget {
+            resident: 48 * 1024 * 1024,
+            volatile: 192 * 1024 * 1024,
+        }));
+        let cache = ImageCache::new(Arc::new(|| {}));
+        // Build `total` distinct lightweight 64×36 / 512×288 block-compressed images.
+        let mut imgs = Vec::with_capacity(total);
+        let shared_levels = make_astc_512x288_chain(7).levels;
+        for i in 0..total {
+            let mut key = [0u8; 32];
+            key[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let img = cache.blocks(
+                key,
+                Blocks {
+                    format: BlockFormat::Astc { w: 4, h: 4 },
+                    size: [512, 288],
+                    levels: shared_levels.clone(),
+                    gamut: ColorGamut::Srgb,
+                    srgb: true,
+                    premultiplied: true,
+                },
+            );
+            imgs.push(img);
+        }
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        // Touch all `total` images in batches of 100 so both heads (up to budget) and tails
+        // across the entire library are tracked.
+        for chunk in imgs.chunks(100) {
+            for img in chunk {
+                let _ = atlas.place(img.pixels(), [454.0, 255.0]);
+            }
+            atlas.end_frame();
+        }
+        // Settle on the same 24 visible tiles.
+        let mut visible_pages = Vec::with_capacity(VISIBLE);
+        for _ in 0..2 {
+            visible_pages.clear();
+            for img in &imgs[..VISIBLE] {
+                let placed = atlas
+                    .place(img.pixels(), [454.0, 255.0])
+                    .expect("visible tile placed");
+                visible_pages.push(placed.page);
+            }
+            atlas.end_frame();
+        }
+        let mut scratch = Vec::new();
+        atlas.take_dirty_pages(&mut scratch);
+
+        // Measure a steady frame drawing the exact same 24 visible tiles.
+        let visits_before = atlas.slot_visits();
+        for img in &imgs[..VISIBLE] {
+            assert!(atlas.place(img.pixels(), [454.0, 255.0]).is_some());
+        }
+        for &p in &visible_pages {
+            let _ = atlas.page_gpu_handle(p, 0);
+        }
+        assert!(atlas.all_shown_current());
+        let _ = atlas.dirty_images();
+        atlas.end_frame();
+        let visits_after = atlas.slot_visits();
+        assert!(ImageCache::gpu_stats().resident_bytes <= 48 * 1024 * 1024);
+        assert!(ImageCache::gpu_stats().resident_bytes >= (VISIBLE as u64) * HEAD_BYTES);
+        visits_after - visits_before
+    };
+
+    let visits_100 = measure_steady_visits(100);
+    let visits_10000 = measure_steady_visits(10_000);
+    assert_eq!(
+        visits_100, 0,
+        "steady budgeted frame with 100 images must perform 0 slot-table scans"
+    );
+    assert_eq!(
+        visits_10000, visits_100,
+        "steady budgeted frame with 10,000 images must perform the exact same slot visits as 100"
+    );
+}
+
+/// Acceptance check #7 (#6505): tails live outside `budget.resident`, never crowd out resident
+/// heads, are never evicted while a handle lives, and free immediately when the last handle drops.
+#[test]
+fn tails_never_crowd_out_resident_budget_and_free_on_last_handle_drop() {
+    let _guard = BudgetGuard::lock();
+    const ASTC_HEAD_BYTES: u64 = 193_536;
+    const TAIL_PAGE_BYTES: u64 = 262_144;
+    // Budget holds 4 heads (774 KiB), whereas 200 ASTC tails occupy 3 tail pages (768 KiB) —
+    // previously tails would have crowded out almost every head and then been evicted.
+    let budget = 4 * ASTC_HEAD_BYTES;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: budget, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let shared_levels = make_astc_512x288_chain(11).levels;
+    let mut imgs: Vec<Image> = (0..200u32)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[0..4].copy_from_slice(&i.to_le_bytes());
+            let img = cache.blocks(
+                key,
+                Blocks {
+                    format: BlockFormat::Astc { w: 4, h: 4 },
+                    size: [512, 288],
+                    levels: shared_levels.clone(),
+                    gamut: ColorGamut::Srgb,
+                    srgb: true,
+                    premultiplied: true,
+                },
+            );
+            assert_eq!(img.wait(), Ok([512, 288]));
+            img
+        })
+        .collect();
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    for img in &imgs {
+        assert!(atlas.place(img.pixels(), [454.0, 255.0]).is_some());
+        finish_simulated_gpu_uploads(&mut atlas);
+        atlas.end_frame();
+    }
+
+    let stats = ImageCache::gpu_stats();
+    assert_eq!(
+        stats.resident_bytes, budget,
+        "all 4 budgeted heads must remain resident without being crowded out by tails"
+    );
+    assert!(
+        stats.tail_bytes >= 2 * TAIL_PAGE_BYTES,
+        "200 ASTC tails must be reported in tail_bytes apart from resident_bytes, got {}",
+        stats.tail_bytes
+    );
+
+    // Every single one of the 200 images (even evicted image 0) still draws its tail immediately.
+    for img in &imgs {
+        let placed = atlas
+            .place(img.pixels(), [454.0, 255.0])
+            .expect("evicted head must fall back to its resident tail, never blank");
+        assert!(placed.rect[2] > 0 && placed.rect[3] > 0);
+    }
+    atlas.end_frame();
+
+    // Dropping all handles frees both heads and tail pages immediately.
+    imgs.clear();
+    atlas.end_frame();
+    let after_drop = ImageCache::gpu_stats();
+    assert_eq!(after_drop.resident_bytes, 0);
+    assert_eq!(after_drop.tail_bytes, 0);
+}
+
+/// Acceptance checks #5 & #7 (#6505): under a GPU budget with a live device uploader, `is_ready()`
+/// turns true only after the device-shared tail is published (with a single cache wake), two
+/// windows share one device tail page with zero per-window duplication, and dropping the last
+/// handle frees the tail lease at once.
+#[test]
+fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::gpu_upload::{
+        GpuImageUploader, GpuUploadPayload, PublishedTail, register_gpu_uploader,
+        unregister_gpu_uploader,
+    };
+
+    let _guard = BudgetGuard::lock();
+    const DEV_KEY: u64 = 0x7000_6505;
+    const TAIL_PAGE_ID: u64 = 99;
+    const TAIL_PAGE_BYTES: u64 = 256 * 256 * 4;
+
+    struct LeaseCounter(Arc<AtomicUsize>, u64, u64);
+    impl Drop for LeaseCounter {
+        fn drop(&mut self) {
+            if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                crate::unregister_device_tail_page(self.1, self.2);
+            }
+        }
+    }
+
+    struct TailMockUploader {
+        alive: Arc<AtomicBool>,
+        live_leases: Arc<AtomicUsize>,
+        tail_publishes: AtomicUsize,
+        head_enqueues: AtomicUsize,
+        shared_tex: Arc<u64>,
+        target_id: Mutex<Option<crate::ImageId>>,
+    }
+
+    impl GpuImageUploader for TailMockUploader {
+        fn device_key(&self) -> u64 {
+            DEV_KEY
+        }
+        fn max_texture_dim(&self) -> u32 {
+            8192
+        }
+        fn is_live(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+        fn enqueue(&self, payload: GpuUploadPayload) -> bool {
+            if *self.target_id.lock().unwrap_or_else(|e| e.into_inner()) != Some(payload.id) {
+                return false;
+            }
+            self.head_enqueues.fetch_add(1, Ordering::Relaxed);
+            // Publish head immediately so `gpu_only` releases CPU bytes and wake count is checked.
+            let _ = payload.publish(DEV_KEY, Arc::downgrade(&self.alive), Arc::new(1u32));
+            true
+        }
+        fn publish_tail_sync(&self, payload: &GpuUploadPayload) -> bool {
+            if *self.target_id.lock().unwrap_or_else(|e| e.into_inner()) != Some(payload.id) {
+                return false;
+            }
+            let Some((lv, tw, th)) = crate::first_tail_level(payload.size(), payload.mip_count()) else {
+                return false;
+            };
+            if self.live_leases.fetch_add(1, Ordering::AcqRel) == 0 {
+                crate::register_device_tail_page(DEV_KEY, TAIL_PAGE_ID, TAIL_PAGE_BYTES);
+            }
+            let lease: Arc<dyn std::any::Any + Send + Sync> = Arc::new(LeaseCounter(
+                Arc::clone(&self.live_leases),
+                DEV_KEY,
+                TAIL_PAGE_ID,
+            ));
+            let published = payload.publish_tail(PublishedTail {
+                device_key: DEV_KEY,
+                generation: payload.generation,
+                level: lv,
+                page_id: TAIL_PAGE_ID,
+                page_size: [256, 256],
+                rect: [0, 0, tw, th],
+                meta: TailPageMeta::Rgba8,
+                gamut: payload.gamut,
+                page_texture: Arc::clone(&self.shared_tex),
+                lease,
+                alive: Arc::downgrade(&self.alive),
+            });
+            if published {
+                self.tail_publishes.fetch_add(1, Ordering::Relaxed);
+            }
+            published
+        }
+    }
+
+    let uploader = Arc::new(TailMockUploader {
+        alive: Arc::new(AtomicBool::new(true)),
+        live_leases: Arc::new(AtomicUsize::new(0)),
+        tail_publishes: AtomicUsize::new(0),
+        head_enqueues: AtomicUsize::new(0),
+        shared_tex: Arc::new(0xBEEFu64),
+        target_id: Mutex::new(None),
+    });
+    register_gpu_uploader(Arc::downgrade(&uploader) as std::sync::Weak<dyn GpuImageUploader>);
+
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 16 * 1024 * 1024,
+        volatile: 0,
+    }));
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    let cache = ImageCache::new(Arc::new(move || {
+        w.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let png = encode_solid_png(256, 256, [180, 90, 40, 255]);
+    // Pre-compute the exact `ImageId` before starting the decode so parallel tests in the same
+    // binary never route through this mock uploader.
+    let limits = ImageLimits::new().with_gpu_only(true);
+    let probe_cache = ImageCache::new(Arc::new(|| {}));
+    let probe_img = probe_cache.load_with_limits(png.clone(), limits);
+    *uploader.target_id.lock().unwrap() = Some(probe_img.id());
+    drop(probe_img);
+
+    let img = cache.load_with_limits(png, limits);
+    assert_eq!(img.wait(), Ok([256, 256]));
+    assert!(img.is_ready());
+    assert_eq!(
+        uploader.tail_publishes.load(Ordering::Relaxed),
+        1,
+        "decode worker must publish the tail before is_ready() turns true"
+    );
+    assert_eq!(
+        ImageCache::gpu_stats().tail_bytes,
+        TAIL_PAGE_BYTES,
+        "device tail page must be reported in GpuStats::tail_bytes"
+    );
+
+    // Wait briefly for the cache waker right after decode; head upload must NOT fire a 2nd wake.
+    let deadline = rune_core::time::now() + Duration::from_secs(2);
+    while wakes.load(Ordering::Acquire) == 0 && rune_core::time::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        1,
+        "each image must wake the app once when its tail becomes drawable"
+    );
+
+    // Two windows placing the tail share ONE device tail page (tail_bytes unchanged, 0 dirty writes).
+    let mut win_a = ImageAtlas::default();
+    let mut win_b = ImageAtlas::default();
+    win_a.set_backing(Backing::Gpu);
+    win_b.set_backing(Backing::Gpu);
+    win_a.set_gpu_device_key(Some(DEV_KEY));
+    win_b.set_gpu_device_key(Some(DEV_KEY));
+
+    let pa = win_a.place(img.pixels(), [64.0, 64.0]).expect("win A draws shared tail");
+    let pb = win_b.place(img.pixels(), [64.0, 64.0]).expect("win B draws shared tail");
+    assert!(win_a.pages[pa.page].shared_tail_ref().is_some());
+    assert!(win_b.pages[pb.page].shared_tail_ref().is_some());
+    assert!(win_a.pages[pa.page].dirty.is_none());
+    assert!(win_b.pages[pb.page].dirty.is_none());
+    assert_eq!(
+        ImageCache::gpu_stats().tail_bytes,
+        TAIL_PAGE_BYTES,
+        "two windows must hold ONE copy of the tail page"
+    );
+
+    // Dropping the last handle frees the device tail lease and tail_bytes AT ONCE.
+    drop(img);
+    assert_eq!(uploader.live_leases.load(Ordering::Acquire), 0);
+    assert_eq!(ImageCache::gpu_stats().tail_bytes, 0);
+
+    uploader.alive.store(false, Ordering::Release);
+    unregister_gpu_uploader(DEV_KEY);
 }

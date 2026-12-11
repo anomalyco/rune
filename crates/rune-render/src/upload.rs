@@ -21,6 +21,8 @@ pub mod occlude;
 pub mod prefix;
 mod state;
 pub mod surfaces;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod tail_pool;
 pub mod worker;
 mod write;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]

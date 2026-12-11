@@ -34,6 +34,8 @@ pub struct ImageUploadThreadCounters {
     pub texture_writes: u64,
     pub textures_adopted: u64,
     pub gpu_copies: u64,
+    pub upload_pages_visited: u64,
+    pub upload_encoders_submitted: u64,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -44,6 +46,8 @@ thread_local! {
             texture_writes: 0,
             textures_adopted: 0,
             gpu_copies: 0,
+            upload_pages_visited: 0,
+            upload_encoders_submitted: 0,
         }) };
 }
 
@@ -91,6 +95,37 @@ pub(crate) fn note_gpu_copy() {
         v.gpu_copies = v.gpu_copies.saturating_add(1);
         c.set(v);
     });
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline]
+pub(crate) fn note_upload_page_visited() {
+    THREAD_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.upload_pages_visited = v.upload_pages_visited.saturating_add(1);
+        c.set(v);
+    });
+}
+
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+static UPLOAD_ENCODERS_SUBMITTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+#[inline]
+pub(crate) fn note_upload_encoder_submitted() {
+    UPLOAD_ENCODERS_SUBMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    THREAD_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.upload_encoders_submitted = v.upload_encoders_submitted.saturating_add(1);
+        c.set(v);
+    });
+}
+
+/// Process-wide count of batched off-thread upload encoders submitted by `ImageUploadWorker`.
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub fn upload_encoders_submitted() -> u64 {
+    UPLOAD_ENCODERS_SUBMITTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
@@ -152,6 +187,8 @@ const DEFAULT_MAX_RESIDENT_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_MAX_RESIDENT_ENTRIES: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_UPLOAD_WORKERS: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BATCH_JOBS: usize = 16;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct ResidentRecord {
@@ -178,6 +215,7 @@ pub(crate) struct ImageUploadWorker {
     max_texture_dim: u32,
     alive: Arc<AtomicBool>,
     lost: Arc<AtomicBool>,
+    tail_pool: Arc<super::tail_pool::DeviceTailPool>,
     state: Mutex<WorkerState>,
     done_cvar: Condvar,
 }
@@ -326,8 +364,31 @@ impl ImageUploadWorker {
         evicted
     }
 
+    pub(super) fn ensure_tail(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        payload: &GpuUploadPayload,
+    ) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        self.tail_pool
+            .publish_tail(device, queue, self.alive_weak(), payload)
+    }
+
     pub(super) fn record_resident(&self, slot: Weak<GpuResidentSlot>, bytes: u64) {
         let budgeted = rune_image::gpu_budget_active();
+        if budgeted {
+            // Process-wide GPU residency budget owns LRU eviction & device-loss teardown in O(1);
+            // avoid O(N) worker LRU scans when tracking thousands of heads (#6505).
+            if !self.is_live()
+                && let Some(old) = slot.upgrade()
+            {
+                old.evict_device(self.device_key);
+            }
+            return;
+        }
         let evicted = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed || !self.is_live() {
@@ -335,22 +396,7 @@ impl ImageUploadWorker {
             } else {
                 st.lru.push_back(ResidentRecord { slot, bytes });
                 st.resident_bytes = st.resident_bytes.saturating_add(bytes);
-                if budgeted {
-                    // Process-wide GPU residency budget owns LRU eviction; only prune dead slots here.
-                    let mut i = 0;
-                    while i < st.lru.len() {
-                        if st.lru[i].slot.strong_count() == 0
-                            && let Some(dead) = st.lru.remove(i)
-                        {
-                            st.resident_bytes = st.resident_bytes.saturating_sub(dead.bytes);
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    Vec::new()
-                } else {
-                    self.pop_over_budget_locked(&mut st)
-                }
+                self.pop_over_budget_locked(&mut st)
             }
         };
         for old in evicted {
@@ -363,6 +409,7 @@ impl ImageUploadWorker {
     fn evict_without_join(&self) {
         self.alive.store(false, Ordering::Release);
         rune_image::unregister_gpu_uploader(self.device_key);
+        self.tail_pool.clear();
         rune_image::evict_budget_device(self.device_key);
         let (pending, slots) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -499,6 +546,24 @@ impl GpuImageUploader for ImageUploadWorker {
         }
         true
     }
+
+    fn publish_tail_sync(&self, payload: &GpuUploadPayload) -> bool {
+        if !self.is_live() || !payload.is_alive() {
+            return false;
+        }
+        let gpu = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return false;
+            }
+            st.gpu.clone()
+        };
+        let Some((device, queue)) = gpu else {
+            return false;
+        };
+        self.tail_pool
+            .publish_tail(&device, &queue, self.alive_weak(), payload)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -546,29 +611,34 @@ fn worker_loop(worker: Arc<ImageUploadWorker>) {
         };
         (device, queue)
     };
+    let mut batch: Vec<GpuUploadPayload> = Vec::with_capacity(MAX_BATCH_JOBS);
     loop {
-        let payload = {
+        batch.clear();
+        {
             let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed || !worker.is_live() {
                 active.release_locked(&mut st);
                 return;
             }
-            let Some(job) = st.queue.pop_front() else {
+            while batch.len() < MAX_BATCH_JOBS {
+                let Some(job) = st.queue.pop_front() else {
+                    break;
+                };
+                batch.push(job);
+            }
+            if batch.is_empty() {
                 active.release_locked(&mut st);
                 return;
-            };
-            job
-        };
-        if !worker.is_live() || !payload.is_alive() {
-            payload.cancel(worker.device_key);
-            continue;
+            }
         }
         let device_key = worker.device_key;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            encode::upload_payload(&worker, &device, &queue, &payload);
+            encode::upload_batch(&worker, &device, &queue, &batch);
         }));
         if res.is_err() {
-            payload.cancel(device_key);
+            for p in &batch {
+                p.cancel(device_key);
+            }
         }
     }
 }
@@ -595,12 +665,14 @@ impl ImageUploadGuard {
         let device_id = DeviceId::of(device);
         let max_texture_dim = device.limits().max_texture_dimension_2d.max(1);
         rune_image::pixels::limit_side(max_texture_dim);
+        let key_u64 = device_key.as_u64();
         let worker = Arc::new(ImageUploadWorker {
-            device_key: device_key.as_u64(),
+            device_key: key_u64,
             device_id,
             max_texture_dim,
             alive: Arc::new(AtomicBool::new(true)),
             lost,
+            tail_pool: super::tail_pool::DeviceTailPool::new(key_u64, max_texture_dim),
             state: Mutex::new(WorkerState {
                 closed: false,
                 active_workers: 0,

@@ -1,4 +1,4 @@
-//! Block-compressed (ASTC LDR and BC7) standalone page placement, GPU upload handoff, and
+//! Block-compressed (ASTC LDR and BC7) standalone page placement, O(1) GPU upload handoff, and
 //! software fallback readback for [`ImageAtlas`].
 
 use std::sync::Arc;
@@ -41,21 +41,16 @@ impl BlockUpload {
 
 impl ImageAtlas {
     fn allocate_block_page(&mut self, w: u32, h: u32, meta: BlockPageMeta) -> usize {
-        for i in 0..self.pages.len() {
-            if !self.pages[i].is_active() && !self.is_page_deferred(i) {
-                self.pages[i] = ImagePage::new_block(w, h, meta);
-                return i;
-            }
-        }
-        self.pages.push(ImagePage::new_block(w, h, meta));
-        self.pages.len() - 1
-    }
-
-    fn is_page_deferred(&self, page: usize) -> bool {
-        self.deferred_this_frame
-            .iter()
-            .chain(&self.deferred_prev_frame)
-            .any(|&(p, ..)| p == page)
+        let page = ImagePage::new_block(w, h, meta);
+        let idx = if let Some(i) = self.pop_free_page() {
+            self.pages[i] = page;
+            i
+        } else {
+            self.pages.push(page);
+            self.pages.len() - 1
+        };
+        self.mark_page_dirty(idx);
+        idx
     }
 
     /// Allocates or updates a standalone block head mip-view slot under a GPU residency budget.
@@ -76,18 +71,20 @@ impl ImageAtlas {
         let key = (pixels.id, level);
         if self.slots.get(&key).is_some_and(|s| {
             s.w != mw || s.h != mh || !self.pages.get(s.page).is_some_and(ImagePage::is_block)
-        }) && let Some(old) = self.slots.remove(&mut self.pages, &key)
+        }) && let Some(old) = self.remove_indexed_slot(&key)
         {
             if old.touched {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
+                if self.pages[old.page].live_slots == 0 && !self.is_budget_page_deferred(old.page) {
+                    self.empty_page_at(old.page);
+                }
             }
         }
         if !self.slots.contains_key(&key) {
             let page = self.allocate_block_page(mw, mh, meta);
-            self.slots.insert(
-                &mut self.pages,
+            self.insert_indexed_slot(
                 key,
                 Slot {
                     page,
@@ -108,16 +105,17 @@ impl ImageAtlas {
                 },
             );
         }
-        let slot = self.slots.get_mut(&key).unwrap();
-        slot.touched = true;
-        slot.last_frame = self.frame;
-        let page_idx = slot.page;
-        let page = &mut self.pages[page_idx];
-        page.touched = true;
-        let meta_changed = page.block_meta() != Some(meta);
-        if slot.generation != generation || meta_changed {
+        let page_idx = self.touch_slot_key(key).unwrap();
+        let meta_changed = self.pages[page_idx].block_meta() != Some(meta);
+        let need_update = {
+            let slot = self.slots.get(&key).unwrap();
+            slot.generation != generation || meta_changed
+        };
+        if need_update {
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
-            slot.upload_rev = self.next_upload_rev;
+            let upload_rev = self.next_upload_rev;
+            let slot = self.slots.get_mut(&key).unwrap();
+            slot.upload_rev = upload_rev;
             slot.generation = generation;
             slot.frame = 0;
             slot.gamut = gamut;
@@ -126,10 +124,13 @@ impl ImageAtlas {
             {
                 self.copies += 1;
             }
+            let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
             }
             page.set_block_meta(meta);
+            page.source_live = Some(Arc::downgrade(&pixels.inner));
+            page.source_upload_rev = upload_rev;
             if pre_uploaded {
                 page.full_upload = false;
                 page.dirty = None;
@@ -152,6 +153,7 @@ impl ImageAtlas {
                 });
                 page.mark_dirty_rows(0, mh);
             }
+            self.mark_page_dirty(page_idx);
         }
         let placed = Placed {
             rect: [0, 0, mw, mh],
@@ -166,11 +168,18 @@ impl ImageAtlas {
     }
 
     pub(super) fn has_uploaded_block_sibling(&self, source_id: u64, generation: u64) -> bool {
-        self.pages.iter().any(|p| {
-            p.is_active()
-                && p.gpu_uploaded
-                && p.block_meta()
-                    .is_some_and(|m| m.source_id == source_id && m.generation == generation)
+        let Some(levels) = self.head_slots_by_source.get(&source_id) else {
+            return false;
+        };
+        levels.iter().any(|&lv| {
+            self.slots.get(&(source_id, lv)).is_some_and(|s| {
+                self.pages.get(s.page).is_some_and(|p| {
+                    p.is_active()
+                        && p.gpu_uploaded
+                        && p.block_meta()
+                            .is_some_and(|m| m.source_id == source_id && m.generation == generation)
+                })
+            })
         })
     }
 
@@ -208,18 +217,20 @@ impl ImageAtlas {
         let key = (pixels.id, level);
         if self.slots.get(&key).is_some_and(|s| {
             s.w != mw || s.h != mh || !self.pages.get(s.page).is_some_and(ImagePage::is_block)
-        }) && let Some(old) = self.slots.remove(&mut self.pages, &key)
+        }) && let Some(old) = self.remove_indexed_slot(&key)
         {
             if old.touched {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
+                if self.pages[old.page].live_slots == 0 && !self.is_budget_page_deferred(old.page) {
+                    self.empty_page_at(old.page);
+                }
             }
         }
         if !self.slots.contains_key(&key) {
             let page = self.allocate_block_page(mw, mh, meta);
-            self.slots.insert(
-                &mut self.pages,
+            self.insert_indexed_slot(
                 key,
                 Slot {
                     page,
@@ -240,16 +251,17 @@ impl ImageAtlas {
                 },
             );
         }
-        let slot = self.slots.get_mut(&key).unwrap();
-        slot.touched = true;
-        slot.last_frame = self.frame;
-        let page_idx = slot.page;
-        let page = &mut self.pages[page_idx];
-        page.touched = true;
-        let meta_changed = page.block_meta() != Some(meta);
-        if slot.generation != generation || meta_changed {
+        let page_idx = self.touch_slot_key(key).unwrap();
+        let meta_changed = self.pages[page_idx].block_meta() != Some(meta);
+        let need_update = {
+            let slot = self.slots.get(&key).unwrap();
+            slot.generation != generation || meta_changed
+        };
+        if need_update {
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
-            slot.upload_rev = self.next_upload_rev;
+            let upload_rev = self.next_upload_rev;
+            let slot = self.slots.get_mut(&key).unwrap();
+            slot.upload_rev = upload_rev;
             slot.generation = generation;
             slot.frame = 0;
             slot.gamut = gamut;
@@ -258,10 +270,13 @@ impl ImageAtlas {
             {
                 self.copies += 1;
             }
+            let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
             }
             page.set_block_meta(meta);
+            page.source_live = Some(Arc::downgrade(&pixels.inner));
+            page.source_upload_rev = upload_rev;
             page.full_upload = true;
             page.queue_pending(PendingWrite {
                 x: 0,
@@ -277,6 +292,7 @@ impl ImageAtlas {
                 data: PendingData::Frame(data),
             });
             page.mark_dirty_rows(0, mh);
+            self.mark_page_dirty(page_idx);
         }
         let placed = Placed {
             rect: [0, 0, mw, mh],
@@ -324,17 +340,16 @@ impl ImageAtlas {
             return None;
         }
         let key = (pixels.id, level);
-        if let Some(slot) = self
+        let hit = self
             .slots
-            .get_mut(&key)
+            .get(&key)
             .filter(|s| s.w == mw && s.h == mh && s.generation == generation && s.frame == 0)
-        {
-            slot.touched = true;
-            slot.last_frame = self.frame;
-            self.pages[slot.page].touched = true;
+            .map(|s| (s.page, s.x, s.y));
+        if let Some((page_idx, x, y)) = hit {
+            let _ = self.touch_slot_key(key);
             let placed = Placed {
-                rect: [slot.x, slot.y, mw, mh],
-                page: slot.page,
+                rect: [x, y, mw, mh],
+                page: page_idx,
                 premultiplied: bmeta.premultiplied,
                 gamut,
                 linear: !bmeta.srgb,
@@ -343,9 +358,6 @@ impl ImageAtlas {
             self.sync_gauge();
             return Some((placed, None, held));
         }
-        // If another mip level of this same `with_gpu_only(true)` block image is already resident
-        // on the GPU, the multi-mip GPU texture already holds every loaded level, so we can bind a
-        // view for `level` without reloading from disk.
         if pre_uploaded || self.has_uploaded_block_sibling(pixels.id, generation) {
             let meta = BlockPageMeta {
                 source_id: pixels.id,
@@ -363,8 +375,10 @@ impl ImageAtlas {
             };
             let page = self.allocate_block_page(mw, mh, meta);
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
-            self.slots.insert(
-                &mut self.pages,
+            let upload_rev = self.next_upload_rev;
+            self.pages[page].source_live = Some(Arc::downgrade(&pixels.inner));
+            self.pages[page].source_upload_rev = upload_rev;
+            self.insert_indexed_slot(
                 key,
                 Slot {
                     page,
@@ -373,7 +387,7 @@ impl ImageAtlas {
                     w: mw,
                     h: mh,
                     generation,
-                    upload_rev: self.next_upload_rev,
+                    upload_rev,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
                     shown: false,
@@ -384,7 +398,6 @@ impl ImageAtlas {
                     static_rgba: false,
                 },
             );
-            self.pages[page].touched = true;
             let placed = Placed {
                 rect: [0, 0, mw, mh],
                 page,
@@ -415,23 +428,15 @@ impl ImageAtlas {
                 }
             }
         }
-        for slot in self.slots.values() {
-            if slot.page != index {
-                continue;
+        let inner = page.source_live.as_ref()?.upgrade()?;
+        let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+        match &frame.data {
+            FrameData::Mips(dec) if dec.blocks.is_some() => Some((Arc::clone(dec), None)),
+            FrameData::GpuOnly { handle, decoded: Some(dec) } if dec.blocks.is_some() => {
+                Some((Arc::clone(dec), Some(Arc::clone(handle))))
             }
-            let Some(inner) = slot.live.upgrade() else { continue };
-            let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            match &frame.data {
-                FrameData::Mips(dec) if dec.blocks.is_some() => {
-                    return Some((Arc::clone(dec), None));
-                }
-                FrameData::GpuOnly { handle, decoded: Some(dec) } if dec.blocks.is_some() => {
-                    return Some((Arc::clone(dec), Some(Arc::clone(handle))));
-                }
-                _ => {}
-            }
+            _ => None,
         }
-        None
     }
 
     /// Snapshots the CPU block mip chain for block page `index` so the renderer can upload it.
@@ -484,25 +489,33 @@ impl ImageAtlas {
     }
 
     /// Triggers an asynchronous reload for a `with_gpu_only(true)` block page whose CPU bytes were
-    /// already released and whose GPU texture was evicted or lost.
+    /// already released and whose GPU texture was evicted or lost. Strictly O(1).
     #[doc(hidden)]
     pub fn request_block_reload(&mut self, index: usize) {
-        for slot in self.slots.values_mut() {
-            if slot.page != index {
-                continue;
+        let Some(page) = self.pages.get(index) else { return };
+        let Some(meta) = page.block_meta() else { return };
+        let Some(inner) = page.source_live.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let missing = {
+            let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            match &frame.data {
+                FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
+                _ => None,
             }
-            let Some(inner) = slot.live.upgrade() else { continue };
-            let missing = {
-                let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                match &frame.data {
-                    FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
-                    _ => None,
-                }
-            };
-            if let Some(handle) = missing {
+        };
+        if let Some(handle) = missing {
+            if let Some(slot) = self.slots.get_mut(&(meta.source_id, meta.mip_level as usize))
+                && slot.page == index
+            {
                 slot.generation = 0;
-                handle.request_reload();
             }
+            if let Some(device_key) = self.gpu_device_key
+                && let Some(gpu) = inner.gpu_slot()
+            {
+                gpu.note_pending_reload(Some(device_key));
+            }
+            handle.request_reload();
         }
     }
 
@@ -515,9 +528,6 @@ impl ImageAtlas {
         let (decoded, _) = self.find_block_decoded(index)?;
         let blocks = decoded.blocks.as_deref()?;
         let (_, _, mut rgba) = blocks.decode_level_raw_rgba(meta.mip_level as usize)?;
-        // `CpuPainter` reads `Image` pages through sRGB decode tables; linear `_UNORM` block
-        // textures therefore encode their linear RGB channels to sRGB8 here so the CPU painter
-        // matches GPU `_UNORM` sampling.
         if !meta.srgb {
             for px in rgba.as_chunks_mut::<4>().0 {
                 for c in &mut px[..3] {
@@ -544,21 +554,16 @@ impl ImageAtlas {
         let Ok(len) = crate::blocks::checked_rgba_bytes(page.width, page.height, meta.max_alloc) else {
             return Vec::new();
         };
-        for slot in self.slots.values() {
-            if slot.page != index {
-                continue;
-            }
-            if let Some(inner) = slot.live.upgrade() {
-                let missing = {
-                    let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                    match &frame.data {
-                        FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
-                        _ => None,
-                    }
-                };
-                if let Some(handle) = missing {
-                    handle.request_reload();
+        if let Some(inner) = page.source_live.as_ref().and_then(std::sync::Weak::upgrade) {
+            let missing = {
+                let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+                match &frame.data {
+                    FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
+                    _ => None,
                 }
+            };
+            if let Some(handle) = missing {
+                handle.request_reload();
             }
         }
         vec![0u8; len]

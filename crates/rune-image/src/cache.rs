@@ -64,6 +64,10 @@ const SWEEP_DIVISOR: usize = 8;
 
 pub(crate) struct CacheEntries {
     map: HashMap<ImageId, Weak<State>>,
+    /// Cached KTX2 mip-chain headers keyed by file path so `file_scaled*` resolves widths that
+    /// pick the same start level to one `Image` once the header has been read (#6505).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    ktx2_headers: HashMap<std::path::PathBuf, (crate::ktx2::Ktx2FileHeader, Weak<State>)>,
     inserts_since_sweep: usize,
     gauge: procwatch::Lease,
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
@@ -74,6 +78,8 @@ impl CacheEntries {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            ktx2_headers: HashMap::new(),
             inserts_since_sweep: 0,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
@@ -83,9 +89,16 @@ impl CacheEntries {
 
     #[inline]
     pub(crate) fn map_bytes(&self) -> usize {
-        self.map
+        let base = self
+            .map
             .capacity()
-            .saturating_mul(std::mem::size_of::<(ImageId, Weak<State>)>() + 1)
+            .saturating_mul(std::mem::size_of::<(ImageId, Weak<State>)>() + 1);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let base = base.saturating_add(self.ktx2_headers.capacity().saturating_mul(
+            std::mem::size_of::<(std::path::PathBuf, (crate::ktx2::Ktx2FileHeader, Weak<State>))>()
+                + 1,
+        ));
+        base
     }
 
     #[inline]
@@ -124,6 +137,10 @@ impl CacheEntries {
         let threshold = (self.map.len() / SWEEP_DIVISOR).max(MIN_SWEEP_INTERVAL);
         if self.inserts_since_sweep >= threshold {
             self.map.retain(|_, value| value.strong_count() > 0);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                self.ktx2_headers.retain(|_, (_, live)| live.strong_count() > 0);
+            }
             let max_cap = self.map.len().saturating_mul(4).max(MIN_SWEEP_INTERVAL * 4);
             if self.map.capacity() > max_cap {
                 self.map.shrink_to(self.map.len().saturating_mul(2).max(MIN_SWEEP_INTERVAL));
@@ -137,18 +154,57 @@ impl CacheEntries {
         self.map.insert(id, state);
         self.sync_gauge();
     }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn lookup_live_ktx2_header(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Option<crate::ktx2::Ktx2FileHeader> {
+        let alive = self
+            .ktx2_headers
+            .get(path)
+            .map(|(hdr, live)| (*hdr, live.strong_count() > 0))?;
+        if alive.1 {
+            Some(alive.0)
+        } else {
+            self.ktx2_headers.remove(path);
+            None
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn register_ktx2_level(
+        &mut self,
+        path: &std::path::Path,
+        limits: Option<ImageLimits>,
+        header: crate::ktx2::Ktx2FileHeader,
+        start_level: usize,
+        state: Weak<State>,
+    ) {
+        if state.strong_count() == 0 {
+            return;
+        }
+        self.ktx2_headers
+            .insert(path.to_path_buf(), (header, state.clone()));
+        let level_id = load::file_scaled_level_id(path, start_level, limits);
+        // Only bind `level_id` if no other live `State` already owns it.
+        if self.map.get(&level_id).and_then(Weak::upgrade).is_none() {
+            self.map.insert(level_id, state);
+        }
+        self.sync_gauge();
+    }
 }
 
 /// Construct once during app setup. The cache deduplicates by content, not a path or pointer;
 /// dropping all handles releases decoded pixels. Its images decode on the process's decoder
 /// threads, which every cache shares. The waker should be the one supplied by `AppSpec::setup`.
 pub struct ImageCache {
-    pub(crate) entries: Mutex<CacheEntries>,
+    pub(crate) entries: Arc<Mutex<CacheEntries>>,
     waker: rune_core::Waker,
 }
 impl ImageCache {
     pub fn new(waker: rune_core::Waker) -> Self {
-        Self { entries: Mutex::new(CacheEntries::new()), waker }
+        Self { entries: Arc::new(Mutex::new(CacheEntries::new())), waker }
     }
 
     /// Sets or clears the process-wide GPU texture residency budget for all images loaded through
@@ -291,6 +347,7 @@ impl ImageCache {
                 target: JobTarget::Pixels { target: target.downgrade(), ticket },
                 input,
                 waker: self.waker.clone(),
+                ktx2_register: None,
             }) {
                 return Err(RgbaError::WorkerStopped);
             }
@@ -339,6 +396,7 @@ impl ImageCache {
             target: JobTarget::Pixels { target: target.downgrade(), ticket },
             input,
             waker: self.waker.clone(),
+            ktx2_register: None,
         }));
         ticket
     }
@@ -357,10 +415,43 @@ impl ImageCache {
     }
 
     pub(crate) fn request(&self, id: ImageId, input: Input) -> Image {
-        self.request_set(id, input, None)
+        self.request_set_inner(
+            id,
+            input,
+            None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            None,
+        )
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn request_with_ktx2(
+        &self,
+        id: ImageId,
+        input: Input,
+        ktx2_register: Option<crate::decode::Ktx2LevelRegister>,
+    ) -> Image {
+        self.request_set_inner(id, input, None, ktx2_register)
     }
 
     pub(crate) fn request_set(&self, id: ImageId, input: Input, srcset: Option<Arc<str>>) -> Image {
+        self.request_set_inner(
+            id,
+            input,
+            srcset,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            None,
+        )
+    }
+
+    fn request_set_inner(
+        &self,
+        id: ImageId,
+        input: Input,
+        srcset: Option<Arc<str>>,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        ktx2_register: Option<crate::decode::Ktx2LevelRegister>,
+    ) -> Image {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
             return Image::new(state);
@@ -422,7 +513,7 @@ impl ImageCache {
         entries.insert(id, Arc::downgrade(image.state()));
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone() }) {
+        if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone(), ktx2_register }) {
             image.state().decoded.set(Err(DecodeFailure::from(ImageError("image worker stopped".into())))).ok();
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

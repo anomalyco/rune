@@ -7,9 +7,16 @@ impl ImageAtlas {
     pub(super) fn try_allocate_within(&mut self, w: u32, h: u32, max_pages: usize, reclaim_stale: bool) -> Option<(usize, u32, u32)> {
         let retain_cpu = self.backing == Backing::Cpu;
         let limit = max_pages.min(self.pages.len());
-        for (i, page) in self.pages[..limit].iter_mut().enumerate() {
-            if !page.is_active() { *page = ImagePage::new(w, h, retain_cpu); }
-            if let Some((x, y)) = page.allocate(w, h) { return Some((i, x, y)); }
+        for i in 0..limit {
+            if !self.pages[i].is_active() {
+                self.pages[i] = ImagePage::new(w, h, retain_cpu);
+                if retain_cpu { self.has_cpu_page_data = true; }
+                self.budget_pages_dirty = true;
+            }
+            if let Some((x, y)) = self.pages[i].allocate(w, h) {
+                self.mark_page_dirty(i);
+                return Some((i, x, y));
+            }
         }
         let is_shelf_req = w <= IMAGE_ATLAS_SIZE && h <= IMAGE_ATLAS_SIZE;
         // Full: start over an idle shelf page before growing.
@@ -20,6 +27,8 @@ impl ImageAtlas {
             let page = &mut self.pages[i];
             page.reset_shelves();
             let (x, y) = page.allocate(w, h).unwrap();
+            self.rebuild_budget_indices();
+            self.mark_page_dirty(i);
             return Some((i, x, y));
         }
         if !reclaim_stale { return None; }
@@ -34,6 +43,8 @@ impl ImageAtlas {
             self.slots.drop_page(&mut self.pages, i);
             self.pages[i] = ImagePage::new(w, h, retain_cpu);
             let (x, y) = self.pages[i].allocate(w, h).unwrap();
+            self.rebuild_budget_indices();
+            self.mark_page_dirty(i);
             return Some((i, x, y));
         }
         if !is_shelf_req { return None; }
@@ -48,9 +59,10 @@ impl ImageAtlas {
                 .collect();
             evictable.sort_unstable_by_key(|&(k, alive, last)| (alive, last, k));
             for (key, _, _) in evictable {
-                if let Some(s) = self.slots.remove(&mut self.pages, &key) {
+                if let Some(s) = self.remove_indexed_slot(&key) {
                     self.pages[s.page].free_rect(s.x, s.y, s.w);
                     if let Some((x, y)) = self.pages[s.page].allocate(w, h) {
+                        self.mark_page_dirty(s.page);
                         return Some((s.page, x, y));
                     }
                 }
@@ -66,10 +78,17 @@ impl ImageAtlas {
         if let Some(placed) = self.try_allocate_within(w, h, self.pages.len(), reclaim) {
             return placed;
         }
-        let mut page = ImagePage::new(w, h, self.backing == Backing::Cpu);
+        let retain_cpu = self.backing == Backing::Cpu;
+        let mut page = ImagePage::new(w, h, retain_cpu);
         let (x, y) = page.allocate(w, h).unwrap();
+        if retain_cpu {
+            self.has_cpu_page_data = true;
+        }
+        self.budget_pages_dirty = true;
         self.pages.push(page);
-        (self.pages.len() - 1, x, y)
+        let idx = self.pages.len() - 1;
+        self.mark_page_dirty(idx);
+        (idx, x, y)
     }
 
     fn page_pinned(&self, page: usize) -> bool {

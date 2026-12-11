@@ -75,11 +75,20 @@ fn sampled_atlases_follow_device_shared_texture_support() {
     let image_atlas = desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST, 1);
     let outline_store = desc(TextureFormat::Rgba32Uint, U::TEXTURE_BINDING | U::COPY_DST, 1);
     let stand_in = desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING, 1);
+    let astc_srgb = desc(
+        TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        U::TEXTURE_BINDING | U::COPY_DST,
+        1,
+    );
+    let bc7_srgb = desc(TextureFormat::Bc7RgbaUnormSrgb, U::TEXTURE_BINDING | U::COPY_DST, 1);
 
     let apple_silicon = device_supports_shared_textures(true, "Apple M4");
     let paravirtual = device_supports_shared_textures(true, "Apple Paravirtual device");
 
-    for sampled in [&glyph_atlas, &windfoil_atlas, &image_atlas, &outline_store, &stand_in] {
+    for sampled in [&glyph_atlas, &windfoil_atlas, &image_atlas, &outline_store, &stand_in, &astc_srgb, &bc7_srgb] {
         assert!(use_shared_texture(apple_silicon, sampled));
         assert!(!use_shared_texture(paravirtual, sampled));
     }
@@ -102,6 +111,15 @@ fn sampled_atlases_follow_device_shared_texture_support() {
         desc(TextureFormat::Rgba16Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_DST, 1),
         desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::STORAGE_BINDING, 1),
         desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC, 1),
+        desc(
+            TextureFormat::Astc {
+                block: wgpu::AstcBlock::B4x4,
+                channel: wgpu::AstcChannel::UnormSrgb,
+            },
+            U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC,
+            1,
+        ),
+        desc(TextureFormat::Bc7RgbaUnormSrgb, U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC, 1),
         desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST, 4),
         desc(TextureFormat::Depth32Float, U::TEXTURE_BINDING | U::COPY_DST, 1),
         desc(TextureFormat::Depth24PlusStencil8, U::TEXTURE_BINDING | U::COPY_DST, 1),

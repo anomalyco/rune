@@ -1,4 +1,4 @@
-//! Standalone per-image multi-mip RGBA8 page placement, off-UI-thread GPU handle adoption,
+//! Standalone per-image multi-mip RGBA8 page placement, O(1) off-UI-thread GPU handle adoption,
 //! synchronous fallback upload handoff, and CPU readback for [`ImageAtlas`].
 
 use std::sync::Arc;
@@ -49,41 +49,35 @@ impl ImageAtlas {
         meta: StandalonePageMeta,
         pre_uploaded: bool,
     ) -> usize {
-        for i in 0..self.pages.len() {
-            if !self.pages[i].is_active() && !self.is_standalone_page_deferred(i) {
-                self.pages[i] = ImagePage::new_standalone(w, h, meta, pre_uploaded);
-                return i;
-            }
-        }
-        self.pages
-            .push(ImagePage::new_standalone(w, h, meta, pre_uploaded));
-        self.pages.len() - 1
-    }
-
-    fn is_standalone_page_deferred(&self, page: usize) -> bool {
-        self.deferred_this_frame
-            .iter()
-            .chain(&self.deferred_prev_frame)
-            .any(|&(p, ..)| p == page)
+        let page = ImagePage::new_standalone(w, h, meta, pre_uploaded);
+        let idx = if let Some(i) = self.pop_free_page() {
+            self.pages[i] = page;
+            i
+        } else {
+            self.pages.push(page);
+            self.pages.len() - 1
+        };
+        self.mark_page_dirty(idx);
+        idx
     }
 
     pub(super) fn has_uploaded_standalone_sibling(&self, source_id: u64, generation: u64) -> bool {
-        self.pages.iter().any(|p| {
-            p.is_active()
-                && p.gpu_uploaded
-                && p.standalone_meta()
-                    .is_some_and(|m| m.source_id == source_id && m.generation == generation)
+        let Some(levels) = self.head_slots_by_source.get(&source_id) else {
+            return false;
+        };
+        levels.iter().any(|&lv| {
+            self.slots.get(&(source_id, lv)).is_some_and(|s| {
+                self.pages.get(s.page).is_some_and(|p| {
+                    p.is_active()
+                        && p.gpu_uploaded
+                        && p.standalone_meta()
+                            .is_some_and(|m| m.source_id == source_id && m.generation == generation)
+                })
+            })
         })
     }
 
     /// Defers a non-resident standalone image upload to a live off-UI-thread worker when possible.
-    ///
-    /// Returns `true` when the upload was queued (or is already in flight) so placement should
-    /// return `None` until the worker publishes. Returns `false` when off-thread dispatch cannot
-    /// run (for example `ImageCache::rgba_into(Pixels::new(), ...)` without an owning `Image`
-    /// state, or no live uploader) so placement falls back cleanly to synchronous standalone
-    /// placement instead of drawing blank. If the worker published concurrently, flips
-    /// `*pre_uploaded = true` and returns `false` so this frame adopts immediately.
     pub(super) fn defer_standalone_upload(
         &self,
         pixels: &Pixels,
@@ -150,18 +144,20 @@ impl ImageAtlas {
                     .pages
                     .get(s.page)
                     .is_some_and(ImagePage::is_standalone_rgba)
-        }) && let Some(old) = self.slots.remove(&mut self.pages, &key)
+        }) && let Some(old) = self.remove_indexed_slot(&key)
         {
             if old.touched {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
+                if self.pages[old.page].live_slots == 0 && !self.is_budget_page_deferred(old.page) {
+                    self.empty_page_at(old.page);
+                }
             }
         }
         if !self.slots.contains_key(&key) {
             let page = self.allocate_standalone_page(mw, mh, meta, pre_uploaded);
-            self.slots.insert(
-                &mut self.pages,
+            self.insert_indexed_slot(
                 key,
                 Slot {
                     page,
@@ -182,16 +178,17 @@ impl ImageAtlas {
                 },
             );
         }
-        let slot = self.slots.get_mut(&key).unwrap();
-        slot.touched = true;
-        slot.last_frame = self.frame;
-        let page_idx = slot.page;
-        let page = &mut self.pages[page_idx];
-        page.touched = true;
-        let meta_changed = page.standalone_meta() != Some(meta);
-        if slot.generation != generation || meta_changed {
+        let page_idx = self.touch_slot_key(key).unwrap();
+        let meta_changed = self.pages[page_idx].standalone_meta() != Some(meta);
+        let need_update = {
+            let slot = self.slots.get(&key).unwrap();
+            slot.generation != generation || meta_changed
+        };
+        if need_update {
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
-            slot.upload_rev = self.next_upload_rev;
+            let upload_rev = self.next_upload_rev;
+            let slot = self.slots.get_mut(&key).unwrap();
+            slot.upload_rev = upload_rev;
             slot.generation = generation;
             slot.frame = 0;
             slot.gamut = gamut;
@@ -200,10 +197,13 @@ impl ImageAtlas {
             {
                 self.copies += 1;
             }
+            let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
             }
             page.set_standalone_meta(meta);
+            page.source_live = Some(Arc::downgrade(&pixels.inner));
+            page.source_upload_rev = upload_rev;
             if pre_uploaded {
                 page.full_upload = false;
                 page.dirty = None;
@@ -226,6 +226,7 @@ impl ImageAtlas {
                 });
                 page.mark_dirty_rows(0, mh);
             }
+            self.mark_page_dirty(page_idx);
         }
         let placed = Placed {
             rect: [0, 0, mw, mh],
@@ -257,17 +258,16 @@ impl ImageAtlas {
             return None;
         }
         let key = (pixels.id, level);
-        if let Some(slot) = self
+        let hit = self
             .slots
-            .get_mut(&key)
+            .get(&key)
             .filter(|s| s.w == mw && s.h == mh && s.generation == generation && s.frame == 0)
-        {
-            slot.touched = true;
-            slot.last_frame = self.frame;
-            self.pages[slot.page].touched = true;
+            .map(|s| (s.page, s.x, s.y));
+        if let Some((page_idx, x, y)) = hit {
+            let _ = self.touch_slot_key(key);
             let placed = Placed {
-                rect: [slot.x, slot.y, mw, mh],
-                page: slot.page,
+                rect: [x, y, mw, mh],
+                page: page_idx,
                 premultiplied: true,
                 gamut,
                 linear: false,
@@ -301,7 +301,7 @@ impl ImageAtlas {
     }
 
     /// Returns the pre-uploaded off-UI-thread GPU texture handle for standalone or block page
-    /// `index` on `device_key`, if published and still live.
+    /// `index` on `device_key` in strictly O(1) time (zero slot-table scan, #6505).
     #[doc(hidden)]
     pub fn page_gpu_handle(&self, index: usize, device_key: u64) -> Option<GpuImageHandle> {
         let page = self.pages.get(index)?;
@@ -312,16 +312,8 @@ impl ImageAtlas {
         } else {
             return None;
         };
-        for slot in self.slots.values() {
-            if slot.page != index {
-                continue;
-            }
-            let Some(inner) = slot.live.upgrade() else { continue };
-            if let Some(gpu) = inner.gpu_slot() {
-                return gpu.get_handle(device_key, generation);
-            }
-        }
-        None
+        let inner = page.source_live.as_ref()?.upgrade()?;
+        inner.gpu_slot()?.get_handle(device_key, generation)
     }
 
     fn find_standalone_decoded(&self, index: usize) -> Option<(Arc<Decoded>, Option<Arc<GpuOnlyImage>>)> {
@@ -339,23 +331,15 @@ impl ImageAtlas {
                 }
             }
         }
-        for slot in self.slots.values() {
-            if slot.page != index {
-                continue;
+        let inner = page.source_live.as_ref()?.upgrade()?;
+        let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+        match &frame.data {
+            FrameData::Mips(dec) if dec.blocks.is_none() => Some((Arc::clone(dec), None)),
+            FrameData::GpuOnly { handle, decoded: Some(dec) } if dec.blocks.is_none() => {
+                Some((Arc::clone(dec), Some(Arc::clone(handle))))
             }
-            let Some(inner) = slot.live.upgrade() else { continue };
-            let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            match &frame.data {
-                FrameData::Mips(dec) if dec.blocks.is_none() => {
-                    return Some((Arc::clone(dec), None));
-                }
-                FrameData::GpuOnly { handle, decoded: Some(dec) } if dec.blocks.is_none() => {
-                    return Some((Arc::clone(dec), Some(Arc::clone(handle))));
-                }
-                _ => {}
-            }
+            _ => None,
         }
-        None
     }
 
     /// Snapshots the CPU mip chain for standalone RGBA8 page `index` for synchronous upload.
@@ -410,30 +394,33 @@ impl ImageAtlas {
     }
 
     /// Triggers an async reload for a `with_gpu_only(true)` standalone RGBA8 page whose CPU pixels
-    /// were already released and whose GPU texture was evicted or lost.
+    /// were already released and whose GPU texture was evicted or lost. Strictly O(1).
     #[doc(hidden)]
     pub fn request_standalone_reload(&mut self, index: usize) {
-        for slot in self.slots.values_mut() {
-            if slot.page != index {
-                continue;
+        let Some(page) = self.pages.get(index) else { return };
+        let Some(meta) = page.standalone_meta() else { return };
+        let Some(inner) = page.source_live.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let missing = {
+            let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            match &frame.data {
+                FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
+                _ => None,
             }
-            let Some(inner) = slot.live.upgrade() else { continue };
-            let missing = {
-                let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                match &frame.data {
-                    FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
-                    _ => None,
-                }
-            };
-            if let Some(handle) = missing {
+        };
+        if let Some(handle) = missing {
+            if let Some(slot) = self.slots.get_mut(&(meta.source_id, meta.mip_level as usize))
+                && slot.page == index
+            {
                 slot.generation = 0;
-                if let Some(device_key) = self.gpu_device_key
-                    && let Some(gpu) = inner.gpu_slot()
-                {
-                    gpu.note_pending_reload(Some(device_key));
-                }
-                handle.request_reload();
             }
+            if let Some(device_key) = self.gpu_device_key
+                && let Some(gpu) = inner.gpu_slot()
+            {
+                gpu.note_pending_reload(Some(device_key));
+            }
+            handle.request_reload();
         }
     }
 
@@ -458,21 +445,16 @@ impl ImageAtlas {
         if let Some(rgba) = self.try_read_standalone_page_rgba(index) {
             return rgba;
         }
-        for slot in self.slots.values() {
-            if slot.page != index {
-                continue;
-            }
-            if let Some(inner) = slot.live.upgrade() {
-                let missing = {
-                    let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                    match &frame.data {
-                        FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
-                        _ => None,
-                    }
-                };
-                if let Some(handle) = missing {
-                    handle.request_reload();
+        if let Some(inner) = page.source_live.as_ref().and_then(std::sync::Weak::upgrade) {
+            let missing = {
+                let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+                match &frame.data {
+                    FrameData::GpuOnly { handle, decoded: None } => Some(Arc::clone(handle)),
+                    _ => None,
                 }
+            };
+            if let Some(handle) = missing {
+                handle.request_reload();
             }
         }
         vec![0u8; page.pixel_bytes()]

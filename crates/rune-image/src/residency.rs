@@ -7,8 +7,12 @@
 //! `MTLPurgeableState.volatile`), and `Evicted` in global least-recently-used order across every
 //! [`crate::ImageCache`], window, and device in the process — without ever holding the global
 //! mutex while invoking GPU or drop callbacks.
+//!
+//! All steady-state operations (`touch_or_promote_head`, `finish_atlas_frame`,
+//! `pin_atlas_for_submit`, `unpin_atlas_after_submit`, `gpu_stats`, `on_source_dropped`) run in
+//! O(visible + evicted + dropped) time rather than scanning the full tracked library.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -18,11 +22,14 @@ mod lifecycle;
 
 pub use lifecycle::{
     demote_all_heads_for_atlas, demote_unshown_heads_for_atlas, evict_device,
-    evict_heads_on_critical_pressure, finish_atlas_frame, pin_atlas_for_submit,
-    touch_or_promote_head, unpin_atlas_after_submit,
+    evict_device_tails, evict_heads_on_critical_pressure, finish_atlas_frame,
+    pin_atlas_for_submit, register_device_tail_page, touch_or_promote_head,
+    unpin_atlas_after_submit, unregister_device_tail_page,
 };
 pub(crate) use lifecycle::{
-    migrate_scope, resident_bytes_for_atlas, sync_atlas_pages, touch_warm_source, unregister_atlas,
+    can_retain_undrawn_head, current_event_seq, drain_events_since, migrate_scope,
+    on_source_dropped, resident_bytes_for_atlas, sync_atlas_pages, touch_warm_source,
+    unregister_atlas,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use lifecycle::{
@@ -35,14 +42,19 @@ pub use lifecycle::{
 /// head textures; levels `<= BUDGET_HEAD_THRESHOLD` live on shared fixed-size tail pages.
 pub const BUDGET_HEAD_THRESHOLD: u32 = 64;
 
+/// Maximum residency events kept in the bounded ring before a long-sleeping atlas falls back to a
+/// single resync pass.
+const MAX_RESIDENCY_EVENTS: usize = 16_384;
+
 /// Process-wide GPU texture residency budget for images loaded through [`crate::ImageCache`].
 ///
 /// Configure via [`crate::ImageCache::set_gpu_budget`] (or `App::image_gpu_budget`). Passing
 /// `None` restores Rune's default draw-only texture lifetime.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuBudget {
-    /// Maximum bytes of non-volatile resident [`crate::ImageCache`] GPU textures kept across
-    /// frames.
+    /// Maximum bytes of non-volatile resident [`crate::ImageCache`] head textures kept across
+    /// frames. Shared tail pages (`<= 64 px`) are accounted separately in [`GpuStats::tail_bytes`]
+    /// and never crowd out heads.
     pub resident: u64,
     /// Maximum bytes of purgeable (`volatile`) [`crate::ImageCache`] head textures kept past
     /// `resident`. Backends without purgeable memory treat volatile textures as freed immediately.
@@ -52,11 +64,14 @@ pub struct GpuBudget {
 /// Process-wide GPU image texture residency snapshot returned by [`crate::ImageCache::gpu_stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuStats {
-    /// Total logical GPU bytes of non-volatile resident [`crate::ImageCache`] textures (heads and
-    /// shared tail pages).
+    /// Total logical GPU bytes of non-volatile resident [`crate::ImageCache`] head textures.
     pub resident_bytes: u64,
     /// Total logical GPU bytes of purgeable (`volatile`) [`crate::ImageCache`] head textures.
     pub volatile_bytes: u64,
+    /// Total logical GPU bytes of shared fixed-size tail pages (`<= 64 px`) across live
+    /// [`crate::ImageCache`] images, accounted outside `resident_bytes` and freed when their last
+    /// image handle drops.
+    pub tail_bytes: u64,
     /// Total number of live [`crate::ImageCache`] GPU textures (resident heads + volatile heads +
     /// active shared tail pages).
     pub textures: usize,
@@ -131,9 +146,15 @@ pub struct HeadRegistration {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EndFrameBudgetPlan {
-    /// Excess resident bytes remaining after EVERY evictable head across the process has been
-    /// released. Nonzero only when tails must also be evicted to honor `budget.resident`.
+    /// Kept for compatibility; tails live outside `budget.resident` and are freed only when their
+    /// last image handle drops, so this is always `0`.
     pub excess_tail_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResidencyEvent {
+    HeadEvicted { scope: u64, source_id: u64, generation: u64 },
+    SourceDropped { source_id: u64 },
 }
 
 const DEVICE_SCOPE_BIT: u64 = 1u64 << 63;
@@ -251,6 +272,11 @@ struct HeadKey {
     source_id: u64,
 }
 
+#[inline]
+fn lru_key(last_touch: u64, key: HeadKey) -> (u64, u64, u64) {
+    (last_touch, key.source_id, key.scope)
+}
+
 #[derive(Default)]
 struct SmallAtlasSet(Vec<u64>);
 
@@ -260,11 +286,13 @@ impl SmallAtlasSet {
         self.0.is_empty()
     }
 
-
     #[inline]
-    fn insert(&mut self, atlas_id: u64) {
+    fn insert(&mut self, atlas_id: u64) -> bool {
         if !self.0.contains(&atlas_id) {
             self.0.push(atlas_id);
+            true
+        } else {
+            false
         }
     }
 
@@ -317,10 +345,35 @@ struct BudgetCoordinator {
     budget: Option<GpuBudget>,
     clock: u64,
     heads: HashMap<HeadKey, HeadRecord>,
-    /// Shared fixed-size tail pages keyed by `(atlas_id, page_id)` -> logical GPU bytes.
-    tail_pages: HashMap<(u64, u64), u64>,
+    /// Resident heads ordered by `(last_touch, source_id, scope)` for O(log N) LRU eviction.
+    resident_lru: BTreeMap<(u64, u64, u64), HeadKey>,
+    /// Volatile heads ordered by `(last_touch, source_id, scope)` for O(log N) LRU eviction.
+    volatile_lru: BTreeMap<(u64, u64, u64), HeadKey>,
+    /// O(1) index from `source_id` -> tracked scopes (typically 1 scope).
+    scopes_by_source: HashMap<u64, Vec<u64>>,
+    /// Running byte totals kept exact on every head mutation.
+    resident_head_bytes: u64,
+    volatile_head_bytes: u64,
+    /// Running resident head bytes per scope for O(1) `resident_bytes_for_atlas`.
+    resident_bytes_by_scope: HashMap<u64, u64>,
+    /// Per-atlas active head lists so frame-end and submit pinning are strictly O(visible).
+    atlas_drawn: HashMap<u64, Vec<HeadKey>>,
+    atlas_shown: HashMap<u64, Vec<HeadKey>>,
+    atlas_pinned: HashMap<u64, Vec<HeadKey>>,
+    /// Heads whose source handle dropped while still drawn/pinned; reaped in O(dead).
+    dead_heads: Vec<HeadKey>,
+    /// Bounded monotonic event log of head evictions and source drops so atlases stay O(changed).
+    events: VecDeque<(u64, ResidencyEvent)>,
+    next_event_seq: u64,
+    /// Device-shared fixed-size tail pages keyed by `(device_key, tail_page_id)` -> logical bytes.
+    device_tail_pages: HashMap<(u64, u64), u64>,
+    device_tail_bytes: u64,
+    /// Per-atlas fallback tail pages (CPU-only / `wasm32`) keyed by `(atlas_id, page_id)` -> bytes.
+    atlas_tail_pages: HashMap<(u64, u64), u64>,
+    atlas_tail_bytes: u64,
     /// Unmanaged `Pixels` / non-cache pages keyed by `(atlas_id, page_id)` -> logical GPU bytes.
     unmanaged_pages: HashMap<(u64, u64), u64>,
+    unmanaged_bytes: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     mock_purgeable: bool,
 }
@@ -332,41 +385,209 @@ impl BudgetCoordinator {
         self.clock
     }
 
-    fn totals(&self) -> (u64, u64, usize, u64) {
-        let mut resident = 0u64;
-        let mut volatile = 0u64;
-        let mut textures = self.tail_pages.len();
-        for &bytes in self.tail_pages.values() {
-            resident = resident.saturating_add(bytes);
+    fn push_event(&mut self, event: ResidencyEvent) {
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        let seq = self.next_event_seq;
+        if self.events.len() >= MAX_RESIDENCY_EVENTS {
+            self.events.pop_front();
         }
-        for rec in self.heads.values() {
-            textures = textures.saturating_add(1);
-            match rec.state {
-                HeadState::Resident => resident = resident.saturating_add(rec.bytes),
-                HeadState::Volatile => volatile = volatile.saturating_add(rec.bytes),
+        self.events.push_back((seq, event));
+    }
+
+    fn add_scope_bytes(&mut self, scope: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let entry = self.resident_bytes_by_scope.entry(scope).or_insert(0);
+        *entry = entry.saturating_add(bytes);
+    }
+
+    fn sub_scope_bytes(&mut self, scope: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(entry) = self.resident_bytes_by_scope.get_mut(&scope) {
+            *entry = entry.saturating_sub(bytes);
+            if *entry == 0 {
+                self.resident_bytes_by_scope.remove(&scope);
             }
         }
-        let mut unmanaged = 0u64;
-        for &bytes in self.unmanaged_pages.values() {
-            unmanaged = unmanaged.saturating_add(bytes);
+    }
+
+    fn insert_head_rec(&mut self, key: HeadKey, rec: HeadRecord) {
+        let lk = lru_key(rec.last_touch, key);
+        match rec.state {
+            HeadState::Resident => {
+                self.resident_lru.insert(lk, key);
+                self.resident_head_bytes = self.resident_head_bytes.saturating_add(rec.bytes);
+                self.add_scope_bytes(key.scope, rec.bytes);
+            }
+            HeadState::Volatile => {
+                self.volatile_lru.insert(lk, key);
+                self.volatile_head_bytes = self.volatile_head_bytes.saturating_add(rec.bytes);
+            }
         }
-        (resident, volatile, textures, unmanaged)
+        let scopes = self.scopes_by_source.entry(key.source_id).or_default();
+        if !scopes.contains(&key.scope) {
+            scopes.push(key.scope);
+        }
+        self.heads.insert(key, rec);
+    }
+
+    fn remove_head_rec(&mut self, key: &HeadKey, emit_evicted: bool) -> Option<HeadRecord> {
+        let rec = self.heads.remove(key)?;
+        let lk = lru_key(rec.last_touch, *key);
+        match rec.state {
+            HeadState::Resident => {
+                self.resident_lru.remove(&lk);
+                self.resident_head_bytes = self.resident_head_bytes.saturating_sub(rec.bytes);
+                self.sub_scope_bytes(key.scope, rec.bytes);
+            }
+            HeadState::Volatile => {
+                self.volatile_lru.remove(&lk);
+                self.volatile_head_bytes = self.volatile_head_bytes.saturating_sub(rec.bytes);
+            }
+        }
+        if let Some(scopes) = self.scopes_by_source.get_mut(&key.source_id) {
+            scopes.retain(|&s| s != key.scope);
+            if scopes.is_empty() {
+                self.scopes_by_source.remove(&key.source_id);
+            }
+        }
+        if emit_evicted {
+            self.push_event(ResidencyEvent::HeadEvicted {
+                scope: key.scope,
+                source_id: key.source_id,
+                generation: rec.generation,
+            });
+        }
+        Some(rec)
+    }
+
+    fn set_head_state(&mut self, key: HeadKey, new_state: HeadState, new_touch: Option<u64>) {
+        let Some(rec) = self.heads.get_mut(&key) else {
+            return;
+        };
+        let old_state = rec.state;
+        let old_touch = rec.last_touch;
+        let bytes = rec.bytes;
+        let target_touch = new_touch.unwrap_or(old_touch);
+        if old_state == new_state && old_touch == target_touch {
+            return;
+        }
+        let old_lk = lru_key(old_touch, key);
+        match old_state {
+            HeadState::Resident => {
+                self.resident_lru.remove(&old_lk);
+            }
+            HeadState::Volatile => {
+                self.volatile_lru.remove(&old_lk);
+            }
+        }
+        rec.state = new_state;
+        rec.last_touch = target_touch;
+        let new_lk = lru_key(target_touch, key);
+        match new_state {
+            HeadState::Resident => {
+                self.resident_lru.insert(new_lk, key);
+            }
+            HeadState::Volatile => {
+                self.volatile_lru.insert(new_lk, key);
+            }
+        }
+        if old_state != new_state {
+            match (old_state, new_state) {
+                (HeadState::Resident, HeadState::Volatile) => {
+                    self.resident_head_bytes = self.resident_head_bytes.saturating_sub(bytes);
+                    self.sub_scope_bytes(key.scope, bytes);
+                    self.volatile_head_bytes = self.volatile_head_bytes.saturating_add(bytes);
+                }
+                (HeadState::Volatile, HeadState::Resident) => {
+                    self.volatile_head_bytes = self.volatile_head_bytes.saturating_sub(bytes);
+                    self.resident_head_bytes = self.resident_head_bytes.saturating_add(bytes);
+                    self.add_scope_bytes(key.scope, bytes);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn update_head_bytes(&mut self, key: HeadKey, new_bytes: u64) {
+        let Some(rec) = self.heads.get_mut(&key) else {
+            return;
+        };
+        let old_bytes = rec.bytes;
+        if old_bytes == new_bytes {
+            return;
+        }
+        let state = rec.state;
+        rec.bytes = new_bytes;
+        match state {
+            HeadState::Resident => {
+                self.resident_head_bytes = self
+                    .resident_head_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                self.sub_scope_bytes(key.scope, old_bytes);
+                self.add_scope_bytes(key.scope, new_bytes);
+            }
+            HeadState::Volatile => {
+                self.volatile_head_bytes = self
+                    .volatile_head_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+            }
+        }
+    }
+
+    fn note_drawn(&mut self, key: HeadKey, atlas_id: u64) {
+        if let Some(rec) = self.heads.get_mut(&key)
+            && rec.drawn_this_frame.insert(atlas_id)
+        {
+            self.atlas_drawn.entry(atlas_id).or_default().push(key);
+        }
+    }
+
+    #[inline]
+    fn totals(&self) -> (u64, u64, u64, usize, u64) {
+        let tail_bytes = self.device_tail_bytes.saturating_add(self.atlas_tail_bytes);
+        let textures = self
+            .heads
+            .len()
+            .saturating_add(self.device_tail_pages.len())
+            .saturating_add(self.atlas_tail_pages.len());
+        (
+            self.resident_head_bytes,
+            self.volatile_head_bytes,
+            tail_bytes,
+            textures,
+            self.unmanaged_bytes,
+        )
     }
 
     fn reap_dead_heads(&mut self, actions: &mut Vec<DeferredAction>) {
-        let dead_keys: Vec<HeadKey> = self
-            .heads
-            .iter()
-            .filter(|(_, r)| r.is_dead() && !r.is_drawn_now())
-            .map(|(&k, _)| k)
-            .collect();
-        for k in dead_keys {
-            if let Some(rec) = self.heads.remove(&k)
-                && let Some(ctrl) = rec.control
-            {
-                actions.push(DeferredAction::Release(ctrl));
+        if self.dead_heads.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        let pending = std::mem::take(&mut self.dead_heads);
+        for key in pending {
+            let status = self.heads.get(&key).map(|r| (r.is_dead(), r.is_drawn_now()));
+            match status {
+                Some((true, false)) => {
+                    if let Some(rec) = self.remove_head_rec(&key, true)
+                        && let Some(ctrl) = rec.control
+                    {
+                        actions.push(DeferredAction::Release(ctrl));
+                    }
+                }
+                Some((true, true)) => {
+                    keep.push(key);
+                }
+                _ => {}
             }
         }
+        self.dead_heads = keep;
     }
 
     fn enforce_locked(
@@ -378,77 +599,61 @@ impl BudgetCoordinator {
         let Some(budget) = self.budget else {
             return 0;
         };
-        let (mut resident, mut volatile, _, _) = self.totals();
 
         // Step 1: demote or release least-recently-used non-drawn Resident heads past `budget.resident`.
-        while resident > budget.resident {
+        while self.resident_head_bytes > budget.resident {
             let victim = self
-                .heads
-                .iter()
-                .filter(|&(&k, r)| {
-                    r.state == HeadState::Resident
-                        && !r.is_drawn_now()
-                        && Some(k) != protect
-                })
-                .min_by_key(|&(&k, r)| (r.last_touch, k.source_id, k.scope))
-                .map(|(&k, _)| k);
+                .resident_lru
+                .values()
+                .copied()
+                .find(|&k| {
+                    Some(k) != protect
+                        && self.heads.get(&k).is_some_and(|r| !r.is_drawn_now())
+                });
             let Some(victim_key) = victim else {
                 break;
             };
-            let can_volatile = {
+            let (is_dead, can_volatile) = {
                 let rec = &self.heads[&victim_key];
-                budget.volatile > 0 && rec.supports_purgeable
+                (rec.is_dead(), budget.volatile > 0 && rec.supports_purgeable)
             };
-            if can_volatile {
-                let rec = self.heads.get_mut(&victim_key).unwrap();
-                rec.state = HeadState::Volatile;
-                resident = resident.saturating_sub(rec.bytes);
-                volatile = volatile.saturating_add(rec.bytes);
-                if let Some(ctrl) = rec.control.clone() {
+            if is_dead || !can_volatile {
+                if let Some(rec) = self.remove_head_rec(&victim_key, true)
+                    && let Some(ctrl) = rec.control
+                {
+                    actions.push(DeferredAction::Release(ctrl));
+                }
+            } else {
+                self.set_head_state(victim_key, HeadState::Volatile, None);
+                if let Some(rec) = self.heads.get(&victim_key)
+                    && let Some(ctrl) = rec.control.clone()
+                {
                     actions.push(DeferredAction::SetVolatile(
                         victim_key,
                         rec.generation,
                         ctrl,
                     ));
                 }
-            } else if let Some(rec) = self.heads.remove(&victim_key) {
-                resident = resident.saturating_sub(rec.bytes);
-                if let Some(ctrl) = rec.control {
-                    actions.push(DeferredAction::Release(ctrl));
-                }
             }
         }
 
         // Step 2: free least-recently-used Volatile heads past `budget.volatile`.
-        while volatile > budget.volatile {
-            let victim = self
-                .heads
-                .iter()
-                .filter(|(_, r)| r.state == HeadState::Volatile)
-                .min_by_key(|&(&k, r)| (r.last_touch, k.source_id, k.scope))
-                .map(|(&k, _)| k);
-            let Some(victim_key) = victim else {
+        while self.volatile_head_bytes > budget.volatile {
+            let Some((_, victim_key)) = self.volatile_lru.first_key_value().map(|(&lk, &k)| (lk, k)) else {
                 break;
             };
-            if let Some(rec) = self.heads.remove(&victim_key) {
-                volatile = volatile.saturating_sub(rec.bytes);
-                if let Some(ctrl) = rec.control {
-                    actions.push(DeferredAction::Release(ctrl));
-                }
+            if let Some(rec) = self.remove_head_rec(&victim_key, true)
+                && let Some(ctrl) = rec.control
+            {
+                actions.push(DeferredAction::Release(ctrl));
+            } else {
+                break;
             }
         }
 
-        // Only ask atlases to evict tails if EVERY non-drawn head is already gone and resident
-        // bytes still exceed `budget.resident`.
-        let any_evictable_head = self
-            .heads
-            .values()
-            .any(|r| r.state == HeadState::Resident && !r.is_drawn_now());
-        if !any_evictable_head && resident > budget.resident {
-            resident.saturating_sub(budget.resident)
-        } else {
-            0
-        }
+        // Shared tail pages are accounted separately in `GpuStats::tail_bytes` and are never
+        // evicted while their image handle lives.
+        0
     }
 }
 
@@ -483,7 +688,7 @@ fn run_actions(actions: Vec<DeferredAction>) {
                     .get(&key)
                     .is_some_and(|r| r.generation == generation && r.state == HeadState::Volatile)
                 {
-                    let _removed = c.heads.remove(&key);
+                    let _removed = c.remove_head_rec(&key, true);
                     to_release.push(ctrl);
                 }
             }
@@ -507,7 +712,18 @@ pub fn set_gpu_budget(budget: Option<GpuBudget>) {
             // Budget cleared: detach tracked heads without disturbing existing renderer textures
             // (legacy `end_frame` will reclaim them naturally).
             c.heads.clear();
-            c.tail_pages.clear();
+            c.resident_lru.clear();
+            c.volatile_lru.clear();
+            c.scopes_by_source.clear();
+            c.resident_head_bytes = 0;
+            c.volatile_head_bytes = 0;
+            c.resident_bytes_by_scope.clear();
+            c.atlas_drawn.clear();
+            c.atlas_shown.clear();
+            c.atlas_pinned.clear();
+            c.dead_heads.clear();
+            c.atlas_tail_pages.clear();
+            c.atlas_tail_bytes = 0;
         }
     }
     run_actions(actions);
@@ -525,10 +741,11 @@ pub fn gpu_budget() -> Option<GpuBudget> {
 /// Returns a process-wide snapshot of GPU image texture residency across all caches and windows.
 pub fn gpu_stats() -> GpuStats {
     let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    let (resident_bytes, volatile_bytes, textures, unmanaged_bytes) = c.totals();
+    let (resident_bytes, volatile_bytes, tail_bytes, textures, unmanaged_bytes) = c.totals();
     GpuStats {
         resident_bytes,
         volatile_bytes,
+        tail_bytes,
         textures,
         unmanaged_bytes,
     }
@@ -552,34 +769,36 @@ pub fn register_head(reg: HeadRegistration) {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let supports_purgeable = reg.supports_purgeable;
         let touch = c.next_clock();
-        if let Some(existing) = c.heads.get_mut(&key) {
-            if existing.generation != reg.generation
-                && let Some(old_ctrl) = existing.control.take()
-            {
-                actions.push(DeferredAction::Release(old_ctrl));
+        if c.heads.contains_key(&key) {
+            c.set_head_state(key, HeadState::Resident, Some(touch));
+            c.update_head_bytes(key, reg.bytes);
+            if let Some(existing) = c.heads.get_mut(&key) {
+                if existing.generation != reg.generation
+                    && let Some(old_ctrl) = existing.control.take()
+                {
+                    actions.push(DeferredAction::Release(old_ctrl));
+                }
+                existing.generation = reg.generation;
+                existing.live = reg.live;
+                if let Some(ctrl) = reg.control {
+                    existing.control = Some(ctrl);
+                    existing.supports_purgeable = supports_purgeable;
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    existing.mock_purged = false;
+                }
             }
-            existing.generation = reg.generation;
-            existing.bytes = reg.bytes;
-            existing.last_touch = touch;
-            existing.state = HeadState::Resident;
-            existing.live = reg.live;
             if let Some(aid) = reg.atlas_id {
-                existing.drawn_this_frame.insert(aid);
-            }
-            if let Some(ctrl) = reg.control {
-                existing.control = Some(ctrl);
-                existing.supports_purgeable = supports_purgeable;
-            }
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                existing.mock_purged = false;
+                c.note_drawn(key, aid);
             }
         } else {
             let mut drawn = SmallAtlasSet::default();
             if let Some(aid) = reg.atlas_id {
                 drawn.insert(aid);
+                c.atlas_drawn.entry(aid).or_default().push(key);
             }
-            c.heads.insert(
+            c.insert_head_rec(
                 key,
                 HeadRecord {
                     generation: reg.generation,
@@ -623,14 +842,15 @@ pub fn attach_head_control(
     let mut actions = Vec::new();
     {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = c.heads.get_mut(&key)
-            && rec.generation == generation
-        {
-            if let Some(old) = rec.control.replace(control) {
-                actions.push(DeferredAction::Release(old));
+        let matches = c.heads.get(&key).is_some_and(|r| r.generation == generation);
+        if matches {
+            c.update_head_bytes(key, bytes);
+            if let Some(rec) = c.heads.get_mut(&key) {
+                if let Some(old) = rec.control.replace(control) {
+                    actions.push(DeferredAction::Release(old));
+                }
+                rec.supports_purgeable = supports_purgeable;
             }
-            rec.bytes = bytes;
-            rec.supports_purgeable = supports_purgeable;
         }
     }
     run_actions(actions);

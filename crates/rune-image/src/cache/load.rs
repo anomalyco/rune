@@ -5,6 +5,31 @@ use std::sync::Arc;
 use super::{Image, ImageCache, ImageId, ImageLimits, Input};
 use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn file_scaled_level_id(
+    path: &std::path::Path,
+    start_level: usize,
+    limits: Option<ImageLimits>,
+) -> ImageId {
+    let mut hash = blake3::Hasher::new();
+    match limits {
+        None => {
+            hash.update(b"rune-file-scaled-level\0");
+            hash.update(path.as_os_str().as_encoded_bytes());
+            hash.update(&[0]);
+            hash.update(&(start_level as u32).to_le_bytes());
+        }
+        Some(limits) => {
+            hash.update(b"rune-file-scaled-limited-level\0");
+            hash.update(path.as_os_str().as_encoded_bytes());
+            hash.update(&[0]);
+            hash.update(&(start_level as u32).to_le_bytes());
+            hash_limits(&mut hash, limits);
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 impl ImageCache {
     /// PNG (APNG animates), JPEG, GIF and WebP (both animate), BMP, ICO, AVIF (with the `avif`
     /// feature; stills only), JPEG XL (with the `jxl` feature; bare codestream or ISO-BMFF
@@ -323,16 +348,54 @@ impl ImageCache {
     fn file_scaled_at(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
         let path = path.to_path_buf();
         let max_px = scaled_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-file-scaled\0");
-        hash.update(path.as_os_str().as_encoded_bytes());
-        hash.update(&[0]);
-        hash.update(&max_px.to_le_bytes());
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, ImageLimits::new())));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let input = Input::FileScaled(Box::new((path, max_px, ImageLimits::new())));
-        self.request(*hash.finalize().as_bytes(), input)
+        let id = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hdr) = entries.lookup_live_ktx2_header(&path) {
+                let start_level = crate::ktx2::pick_start_level(
+                    hdr.width,
+                    hdr.height,
+                    hdr.level_count,
+                    max_px,
+                );
+                let level_id = file_scaled_level_id(&path, start_level, None);
+                if let Some(state) = entries.get(&level_id).and_then(std::sync::Weak::upgrade) {
+                    return Image::new(state);
+                }
+                level_id
+            } else {
+                let mut hash = blake3::Hasher::new();
+                hash.update(b"rune-file-scaled\0");
+                hash.update(path.as_os_str().as_encoded_bytes());
+                hash.update(&[0]);
+                hash.update(&max_px.to_le_bytes());
+                *hash.finalize().as_bytes()
+            }
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let id = {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"rune-file-scaled\0");
+            hash.update(path.as_os_str().as_encoded_bytes());
+            hash.update(&[0]);
+            hash.update(&max_px.to_le_bytes());
+            *hash.finalize().as_bytes()
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, ImageLimits::new())));
+            self.request(id, input)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let reg = crate::decode::Ktx2LevelRegister {
+                cache: Arc::downgrade(&self.entries),
+                path: path.clone(),
+                limits: None,
+            };
+            let input = Input::FileScaled(Box::new((path, max_px, ImageLimits::new())));
+            self.request_with_ktx2(id, input, Some(reg))
+        }
     }
 
     /// Like [`ImageCache::file_scaled`], but enforces caller-supplied per-load [`ImageLimits`]
@@ -360,16 +423,55 @@ impl ImageCache {
     fn file_scaled_limited(&self, path: &std::path::Path, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
         let path = path.to_path_buf();
         let max_px = scaled_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-file-scaled-limited\0");
-        hash.update(path.as_os_str().as_encoded_bytes());
-        hash.update(&[0]);
-        hash.update(&max_px.to_le_bytes());
-        hash_limits(&mut hash, limits);
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, limits)));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let input = Input::FileScaled(Box::new((path, max_px, limits)));
-        self.request(*hash.finalize().as_bytes(), input)
+        let id = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hdr) = entries.lookup_live_ktx2_header(&path) {
+                let start_level = crate::ktx2::pick_start_level(
+                    hdr.width,
+                    hdr.height,
+                    hdr.level_count,
+                    max_px,
+                );
+                let level_id = file_scaled_level_id(&path, start_level, Some(limits));
+                if let Some(state) = entries.get(&level_id).and_then(std::sync::Weak::upgrade) {
+                    return Image::new(state);
+                }
+                level_id
+            } else {
+                let mut hash = blake3::Hasher::new();
+                hash.update(b"rune-file-scaled-limited\0");
+                hash.update(path.as_os_str().as_encoded_bytes());
+                hash.update(&[0]);
+                hash.update(&max_px.to_le_bytes());
+                hash_limits(&mut hash, limits);
+                *hash.finalize().as_bytes()
+            }
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let id = {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"rune-file-scaled-limited\0");
+            hash.update(path.as_os_str().as_encoded_bytes());
+            hash.update(&[0]);
+            hash.update(&max_px.to_le_bytes());
+            hash_limits(&mut hash, limits);
+            *hash.finalize().as_bytes()
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, limits)));
+            self.request(id, input)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let reg = crate::decode::Ktx2LevelRegister {
+                cache: Arc::downgrade(&self.entries),
+                path: path.clone(),
+                limits: Some(limits),
+            };
+            let input = Input::FileScaled(Box::new((path, max_px, limits)));
+            self.request_with_ktx2(id, input, Some(reg))
+        }
     }
 }

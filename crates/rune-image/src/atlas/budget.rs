@@ -1,4 +1,4 @@
-//! Budgeted GPU image residency placement, head/tail eviction, rest/unseen demotion, and OS
+//! Budgeted GPU image residency placement, O(1) head/tail lookup, rest/unseen demotion, and OS
 //! memory-pressure trimming for [`ImageAtlas`].
 
 use std::sync::Arc;
@@ -21,9 +21,9 @@ impl ImageAtlas {
             .map_or_else(|| residency::atlas_scope(self.atlas_id), residency::device_scope)
     }
 
-    /// Current non-volatile resident GPU bytes associated with this atlas (heads in its device or
-    /// atlas scope plus its active shared tail pages when a budget is active, or total logical
-    /// atlas page bytes when no budget is configured).
+    /// Current non-volatile resident head GPU bytes associated with this atlas (heads in its
+    /// device or atlas scope when a budget is active, or total logical atlas page bytes when no
+    /// budget is configured).
     pub fn resident_bytes(&self) -> u64 {
         if residency::gpu_budget_active() {
             residency::resident_bytes_for_atlas(self.atlas_id, self.budget_scope())
@@ -61,12 +61,14 @@ impl ImageAtlas {
         );
     }
 
-    /// Synchronizes this atlas's active shared tail pages and unmanaged `Pixels` pages with the
-    /// process-wide [`crate::GpuStats`] ledger.
-    pub(super) fn sync_budget_pages(&self) {
-        if !residency::gpu_budget_active() {
+    /// Synchronizes this atlas's fallback per-atlas tail pages and unmanaged `Pixels` pages with
+    /// the process-wide [`crate::GpuStats`] ledger. Skips in O(1) when unchanged; device-shared
+    /// tail pages are accounted globally by the device tail pool.
+    pub(super) fn sync_budget_pages(&mut self) {
+        if !residency::gpu_budget_active() || !self.budget_pages_dirty {
             return;
         }
+        self.budget_pages_dirty = false;
         let mut tails = Vec::new();
         let mut unmanaged = Vec::new();
         for page in &self.pages {
@@ -74,7 +76,9 @@ impl ImageAtlas {
                 continue;
             }
             if page.is_tail_page() {
-                tails.push((page.page_id(), page.tail_page_bytes()));
+                if !page.is_shared_tail_page() {
+                    tails.push((page.page_id(), page.tail_page_bytes()));
+                }
             } else if !page.is_standalone_image() {
                 unmanaged.push((page.page_id(), page.pixel_bytes() as u64));
             }
@@ -82,23 +86,25 @@ impl ImageAtlas {
         residency::sync_atlas_pages(self.atlas_id, &tails, &unmanaged);
     }
 
-    /// Drops any standalone/block head slots belonging to `source_id` in this atlas, leaving its
-    /// shared tail slots untouched.
+    /// Drops any standalone/block head slots belonging to `source_id` in this atlas in O(1) time
+    /// via `head_slots_by_source`, leaving its shared tail slots untouched.
     pub(super) fn drop_head_slots_for_source(&mut self, source_id: u64) {
-        let Self { pages, slots, deferred_this_frame, .. } = self;
-        slots.retain(pages, |&(id, _), s, pages| {
-            let is_head = id == source_id && pages[s.page].is_standalone_image();
-            if is_head {
+        let Some(levels) = self.head_slots_by_source.remove(&source_id) else {
+            return;
+        };
+        for level in levels {
+            let key = (source_id, level);
+            if let Some(s) = self.slots.remove(&mut self.pages, &key) {
                 if s.touched {
-                    deferred_this_frame.push((s.page, s.x, s.y, s.w));
+                    self.deferred_this_frame.push((s.page, s.x, s.y, s.w));
                 } else {
-                    pages[s.page].free_rect(s.x, s.y, s.w);
+                    self.pages[s.page].free_rect(s.x, s.y, s.w);
+                    if self.pages[s.page].live_slots == 0 && !self.is_budget_page_deferred(s.page) {
+                        self.empty_page_at(s.page);
+                    }
                 }
-                false
-            } else {
-                true
             }
-        });
+        }
     }
 
     /// Checks whether `held` (from `PaintKeep`) still references a non-volatile resident head when
@@ -243,7 +249,7 @@ impl ImageAtlas {
             return None;
         }
 
-        // 1. Wanted level is a tail (`<= 64 px`) -> place on shared fixed-size block tail page.
+        // 1. Wanted level is a tail (`<= 64 px`) -> adopt device-shared tail or fallback tail page.
         if residency::is_budget_tail_level(mw, mh) {
             let opt_data = block_chain.is_some().then_some(data);
             return self.place_block_tail(
@@ -263,8 +269,8 @@ impl ImageAtlas {
             );
         }
 
-        // 2. Wanted level is a head (`> 64 px`): first populate primary `<= 64 px` tail while
-        //    bytes (or a warm-captured TailSnapshot) are available so future evictions never blank.
+        // 2. Wanted level is a head (`> 64 px`): ensure primary tail on CPU-only / wasm32 fallback
+        //    paths (O(1) no-op when the device-shared GPU tail is already published).
         self.ensure_block_primary_tail(
             pixels,
             base_size,
@@ -285,21 +291,23 @@ impl ImageAtlas {
         // 3. Probe / promote an existing resident or volatile head in global LRU order.
         match residency::touch_or_promote_head(scope, pixels.id, generation, self.atlas_id) {
             HeadLookup::Resident => {
-                // Fast reuse of an already-bound slot in this atlas.
                 let key = (pixels.id, level);
-                if let Some(slot) = self.slots.get_mut(&key).filter(|s| {
-                    s.w == mw
-                        && s.h == mh
-                        && s.generation == generation
-                        && s.frame == 0
-                        && self.pages.get(s.page).is_some_and(ImagePage::is_block)
-                }) {
-                    slot.touched = true;
-                    slot.last_frame = self.frame;
-                    self.pages[slot.page].touched = true;
+                let hit = self
+                    .slots
+                    .get(&key)
+                    .filter(|s| {
+                        s.w == mw
+                            && s.h == mh
+                            && s.generation == generation
+                            && s.frame == 0
+                            && self.pages.get(s.page).is_some_and(ImagePage::is_block)
+                    })
+                    .map(|s| (s.page, s.x, s.y));
+                if let Some((page_idx, x, y)) = hit {
+                    let _ = self.touch_slot_key(key);
                     let placed = Placed {
-                        rect: [slot.x, slot.y, mw, mh],
-                        page: slot.page,
+                        rect: [x, y, mw, mh],
+                        page: page_idx,
                         premultiplied,
                         gamut,
                         linear: !srgb,
@@ -308,7 +316,6 @@ impl ImageAtlas {
                     self.sync_gauge();
                     return Some((placed, None, held));
                 }
-                // Head is resident (uploaded off-thread or on a sibling mip level) -> adopt view.
                 let meta = crate::blocks::BlockPageMeta {
                     source_id: pixels.id,
                     base_size,
@@ -340,7 +347,6 @@ impl ImageAtlas {
                 );
             }
             HeadLookup::Purged | HeadLookup::Missing => {
-                // Evicted or OS-purged: discard stale head slots in this atlas (keep tail intact!).
                 self.drop_head_slots_for_source(pixels.id);
                 if let Some(dev_key) = self.gpu_device_key
                     && let Some(gpu) = pixels.gpu_slot()
@@ -368,8 +374,9 @@ impl ImageAtlas {
                 } else {
                     return self
                         .place_largest_resident_tail(
-                            pixels.id,
+                            pixels,
                             generation,
+                            limit,
                             premultiplied,
                             gamut,
                             !srgb,
@@ -425,8 +432,16 @@ impl ImageAtlas {
             }
             handle.request_reload();
         }
-        self.place_largest_resident_tail(pixels.id, generation, premultiplied, gamut, !srgb, true)
-            .map(|p| (p, None, None))
+        self.place_largest_resident_tail(
+            pixels,
+            generation,
+            limit,
+            premultiplied,
+            gamut,
+            !srgb,
+            true,
+        )
+        .map(|p| (p, None, None))
     }
 
     /// Budgeted placement for a static RGBA8 image from `ImageCache`.
@@ -457,7 +472,7 @@ impl ImageAtlas {
             return None;
         }
 
-        // 1. Wanted level is a tail (`<= 64 px`) -> place on shared fixed-size `256 × 256` RGBA8 tail page.
+        // 1. Wanted level is a tail (`<= 64 px`) -> adopt device-shared tail or fallback tail page.
         if residency::is_budget_tail_level(mw, mh) {
             return self.place_rgba_tail(
                 pixels,
@@ -474,7 +489,7 @@ impl ImageAtlas {
             );
         }
 
-        // 2. Wanted level is a head (`> 64 px`): populate primary `<= 64 px` tail while bytes exist.
+        // 2. Wanted level is a head (`> 64 px`): ensure primary tail on CPU-only / wasm32 fallback.
         self.ensure_rgba_primary_tail(
             pixels,
             base_size,
@@ -495,19 +510,22 @@ impl ImageAtlas {
         match residency::touch_or_promote_head(scope, pixels.id, generation, self.atlas_id) {
             HeadLookup::Resident => {
                 let key = (pixels.id, level);
-                if let Some(slot) = self.slots.get_mut(&key).filter(|s| {
-                    s.w == mw
-                        && s.h == mh
-                        && s.generation == generation
-                        && s.frame == 0
-                        && self.pages.get(s.page).is_some_and(ImagePage::is_standalone_rgba)
-                }) {
-                    slot.touched = true;
-                    slot.last_frame = self.frame;
-                    self.pages[slot.page].touched = true;
+                let hit = self
+                    .slots
+                    .get(&key)
+                    .filter(|s| {
+                        s.w == mw
+                            && s.h == mh
+                            && s.generation == generation
+                            && s.frame == 0
+                            && self.pages.get(s.page).is_some_and(ImagePage::is_standalone_rgba)
+                    })
+                    .map(|s| (s.page, s.x, s.y));
+                if let Some((page_idx, x, y)) = hit {
+                    let _ = self.touch_slot_key(key);
                     let placed = Placed {
-                        rect: [slot.x, slot.y, mw, mh],
-                        page: slot.page,
+                        rect: [x, y, mw, mh],
+                        page: page_idx,
                         premultiplied: true,
                         gamut,
                         linear: false,
@@ -546,7 +564,7 @@ impl ImageAtlas {
             let mut pre = pre_uploaded;
             if self.defer_standalone_upload(pixels, generation, &mut pre) {
                 return self
-                    .place_largest_resident_tail(pixels.id, generation, true, gamut, false, true)
+                    .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, true)
                     .map(|p| (p, None, None));
             }
             residency::register_head(HeadRegistration {
@@ -583,7 +601,7 @@ impl ImageAtlas {
             }
             handle.request_reload();
         }
-        self.place_largest_resident_tail(pixels.id, generation, true, gamut, false, true)
+        self.place_largest_resident_tail(pixels, generation, limit, true, gamut, false, true)
             .map(|p| (p, None, None))
     }
 }

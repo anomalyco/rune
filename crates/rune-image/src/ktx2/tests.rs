@@ -576,3 +576,78 @@ fn zstd_rejects_tiny_header_huge_fcs_window_block_cap_and_cross_frame_match() {
         "frame 2 must not backreference bytes from frame 1"
     );
 }
+
+/// Acceptance check #9 (#6505): for a mip-chained KTX2 file, resizing `file_scaled*` through 20
+/// widths picking the same start level (400..=512 px -> level 0) resolves to ONE `Image` (one
+/// decode and one GPU head), and widths picking the next level (<= 256 px -> level 1) resolve to
+/// one image for that level.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-ktx2-level-id-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("photo.ktx2");
+
+    let blk = astc_void_extent([120, 180, 220, 255], true);
+    let mut levels = Vec::new();
+    let (mut w, mut h) = (512u32, 341u32);
+    loop {
+        let count = (w.div_ceil(4) * h.div_ceil(4)) as usize;
+        let mut bytes = Vec::with_capacity(count * 16);
+        for _ in 0..count {
+            bytes.extend_from_slice(&blk);
+        }
+        levels.push(bytes);
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    let (ktx_bytes, _) = build_ktx2(158, 512, 341, &levels, true, 1, 2, true, None);
+    std::fs::write(&path, &ktx_bytes).unwrap();
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let limits = ImageLimits::new().with_gpu_only(true);
+
+    // First load reads the header and caches `(512, 341, 10)` -> level 0.
+    let first = cache.file_scaled_with_limits(&path, 200.0, 2.0, limits);
+    assert_eq!(first.wait(), Ok([512, 341]));
+
+    // 20 distinct widths from 400 to 512 px all pick level 0 and MUST resolve to the exact same Image!
+    let mut held = vec![first.clone()];
+    for step in 0..20u32 {
+        let px = 400.0 + (step as f32) * (112.0 / 19.0);
+        let img = cache.file_scaled_with_limits(&path, px * 0.5, 2.0, limits);
+        assert_eq!(
+            img.id(),
+            first.id(),
+            "width {px} px must share level-0 Image identity with 400 px"
+        );
+        assert_eq!(img.pixels().id, first.pixels().id);
+        assert!(img.is_ready());
+        held.push(img);
+    }
+
+    // Resizing into level 1 (129..=256 px) loads level 1 ONCE and shares it across widths in that range.
+    let lv1_a = cache.file_scaled_with_limits(&path, 128.0, 2.0, limits);
+    assert_eq!(lv1_a.wait(), Ok([256, 170]));
+    assert_ne!(lv1_a.id(), first.id());
+    for px in [250.0f32, 220.0, 180.0, 140.0] {
+        let lv1_b = cache.file_scaled_with_limits(&path, px * 0.5, 2.0, limits);
+        assert_eq!(
+            lv1_b.id(),
+            lv1_a.id(),
+            "width {px} px must share level-1 Image identity with 256 px"
+        );
+        assert_eq!(lv1_b.pixels().id, lv1_a.pixels().id);
+    }
+
+    drop(held);
+    drop(lv1_a);
+    std::fs::remove_dir_all(&dir).ok();
+}

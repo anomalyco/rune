@@ -5,12 +5,7 @@ pub(crate) enum PendingData {
     Frame(crate::pixels::FrameData),
     /// Tightly packed RGBA8 bytes for a partial sub-rectangle update within a slot.
     Patch(Vec<u8>),
-    /// Snapshotted block-compressed tail bytes (for a `with_gpu_only(true)` image whose head was
-    /// uploaded off-thread via `Image::warm()` before first draw).
-    BlockTail {
-        srgb: bool,
-        bytes: std::sync::Arc<[u8]>,
-    },
+
     /// Snapshotted streamed animation frame so advancing or trimming the stream before upload
     /// cannot invalidate the queued GPU write.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -25,7 +20,7 @@ impl PendingData {
                 let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
                 (bytes.len() == need).then_some(bytes.as_slice())
             }
-            PendingData::BlockTail { .. } => None,
+
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             PendingData::StreamFrame(mips) => {
                 let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
@@ -44,7 +39,7 @@ impl PendingData {
     pub(crate) fn owned_heap_bytes(&self) -> usize {
         match self {
             PendingData::Patch(bytes) => bytes.capacity(),
-            PendingData::BlockTail { bytes, .. } => bytes.len(),
+
             PendingData::Frame(_) => 0,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             PendingData::StreamFrame(_) => 0,

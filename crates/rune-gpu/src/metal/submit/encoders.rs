@@ -27,6 +27,12 @@ use super::{Callback, Clears, Held, Keep, Pending, State, Uploads, completed};
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
 static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
 
+/// Returns the process-wide count of `MTLBlitCommandEncoder` instances created on Rune's native
+/// Metal backend.
+pub(in super::super) fn blit_encoders_created() -> u64 {
+    BLIT_ENCODERS_CREATED.load(Ordering::Relaxed)
+}
+
 fn gpu_log_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
