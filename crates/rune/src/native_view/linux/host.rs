@@ -6,6 +6,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use wayland_client::protocol::wl_surface::WlSurface;
+use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle,
@@ -43,6 +44,7 @@ struct X11Tracked {
 #[cfg(x11)]
 struct X11Host {
     conn: Rc<SharedX11Conn>,
+    owned_display: OwnedDisplayHandle,
     host_display: RawDisplayHandle,
     parent_win: u32,
     screen_idx: usize,
@@ -59,6 +61,7 @@ struct WaylandTracked {
 
 struct WaylandHost {
     globals: Arc<SharedGlobals>,
+    owned_display: OwnedDisplayHandle,
     display: WaylandDisplayHandle,
     parent_ptr: usize,
     parent_surface: WlSurface,
@@ -78,6 +81,7 @@ enum ActiveHost {
 /// Per-window Linux coordinator for hosted [`El::native_view`](crate::El::native_view) slots.
 pub(crate) struct NativeViews {
     host: ActiveHost,
+    owned_display: Option<OwnedDisplayHandle>,
     inbox: Rc<FocusInbox>,
     pending_focus: RefCell<Option<ResponderCommand>>,
     wake: RefCell<Option<Rc<dyn Fn()>>>,
@@ -87,6 +91,7 @@ impl Default for NativeViews {
     fn default() -> Self {
         Self {
             host: ActiveHost::None,
+            owned_display: None,
             inbox: Rc::new(FocusInbox::default()),
             pending_focus: RefCell::new(None),
             wake: RefCell::new(None),
@@ -95,6 +100,13 @@ impl Default for NativeViews {
 }
 
 impl NativeViews {
+    /// Stores winit's owned display handle (from `ActiveEventLoop::owned_display_handle`) so
+    /// backed slots keep the underlying `wl_display` / X11 `Display` alive for the entire
+    /// lifetime of any borrowed `DisplayHandle<'_>`.
+    pub(crate) fn set_owned_display(&mut self, display: OwnedDisplayHandle) {
+        self.owned_display = Some(display);
+    }
+
     /// Installs the event-loop wake callback triggered when a hosted native view emits a focus
     /// event or schedules a deferred responder command.
     pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
@@ -230,11 +242,10 @@ impl NativeViews {
         if draws.is_empty() && matches!(self.host, ActiveHost::None) {
             return;
         }
-        let Ok(display) = window.display_handle().map(|h| h.as_raw()) else {
-            self.detach_all();
-            return;
-        };
-        let Ok(handle) = window.window_handle().map(|h| h.as_raw()) else {
+        let (Ok(display), Ok(handle)) = (
+            window.display_handle().map(|h| h.as_raw()),
+            window.window_handle().map(|h| h.as_raw()),
+        ) else {
             self.detach_all();
             return;
         };
@@ -277,12 +288,13 @@ impl NativeViews {
             if draws.is_empty() {
                 return;
             }
-            let Some(conn) = SharedX11Conn::acquire() else {
+            let (Some(owned_display), Some(conn)) = (self.owned_display.clone(), SharedX11Conn::acquire()) else {
                 return;
             };
             let screen_idx = conn.resolve_screen(screen);
             self.host = ActiveHost::X11(X11Host {
                 conn,
+                owned_display,
                 host_display,
                 parent_win,
                 screen_idx,
@@ -346,16 +358,10 @@ impl NativeViews {
                 continue;
             };
             let (init_clip, init_inner) = clip_and_inner_physical(draw.rect, draw.clip);
-            let attached = ensure_x11_slot(
-                &inner,
-                &x11.conn,
-                host_display,
-                parent_win,
-                x11.screen_idx,
-                init_clip,
-                init_inner,
-            );
-            if !attached {
+            if !ensure_x11_slot(
+                &inner, &x11.conn, &x11.owned_display, host_display, parent_win,
+                x11.screen_idx, init_clip, init_inner,
+            ) {
                 continue;
             }
             let weak_inbox = Rc::downgrade(&self.inbox);
@@ -457,10 +463,9 @@ impl NativeViews {
             if draws.is_empty() {
                 return;
             }
-            let Some(globals) = SharedGlobals::acquire_display(display) else {
+            let (Some(owned_display), Some(globals)) = (self.owned_display.clone(), SharedGlobals::acquire_display(display)) else {
                 return;
             };
-            // Verify `wl_subcompositor` is advertised before creating a host entry.
             if globals.subcompositor().is_none() {
                 return;
             }
@@ -469,6 +474,7 @@ impl NativeViews {
             };
             self.host = ActiveHost::Wayland(WaylandHost {
                 globals,
+                owned_display,
                 display,
                 parent_ptr,
                 parent_surface,
@@ -528,9 +534,7 @@ impl NativeViews {
             let Some(inner) = draw.upgrade_inner() else {
                 continue;
             };
-            let attached =
-                ensure_wayland_slot(&inner, &wl.globals, wl.display, wl.parent_ptr);
-            if !attached {
+            if !ensure_wayland_slot(&inner, &wl.globals, &wl.owned_display, wl.display, wl.parent_ptr) {
                 continue;
             }
             let weak_inbox = Rc::downgrade(&self.inbox);
@@ -657,12 +661,12 @@ impl Drop for NativeViews {
 #[cfg(x11)]
 impl X11Host {
     fn poll_events(&mut self) {
-        let events = self.conn.pump_and_take_events(u64::from(self.parent_win));
-        if events.is_empty() {
+        let batch = self.conn.pump_and_take_events(u64::from(self.parent_win));
+        if batch.events.is_empty() && !batch.needs_reconcile {
             return;
         }
         let mut dirty = false;
-        for ev in events {
+        for ev in batch.events {
             match ev {
                 X11RoutedEvent::ChildAttached { container_win, child_win } => {
                     dirty |= self.resize_child_in_container(container_win, child_win);
@@ -683,8 +687,30 @@ impl X11Host {
                 }
             }
         }
+        if batch.needs_reconcile {
+            self.reconcile_all_tracked();
+            dirty = true;
+        }
         if dirty {
             flush_connection(&self.conn.conn);
+        }
+    }
+
+    fn reconcile_all_tracked(&mut self) {
+        for entry in &mut self.tracked {
+            let Some(inner) = entry.weak.upgrade() else {
+                continue;
+            };
+            inner.backend.with_state_mut(|st| {
+                if let BackendState::X11(slot) = st && slot.is_alive() {
+                    if !slot.verify_clip_alive() {
+                        slot.mark_destroyed_externally();
+                        entry.applied = None;
+                    } else {
+                        slot.resize_direct_children();
+                    }
+                }
+            });
         }
     }
 

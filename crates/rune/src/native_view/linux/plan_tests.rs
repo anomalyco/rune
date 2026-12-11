@@ -7,7 +7,7 @@ use rune_motion::NodeId;
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, NativeView, Occluder, Runtime, col, el};
 
 use super::super::NativeViewDraw;
-use super::events::{MAX_QUEUED_EVENTS_PER_HOST, X11EventRouter, X11RoutedEvent};
+use super::events::{MAX_QUEUED_EVENTS_PER_HOST, X11EventRouter, X11HostEventBatch, X11RoutedEvent};
 use super::plan::{
     AttachAction, LinuxBackendKind, LinuxSlotMachine, LinuxSlotPhase, MAX_SHAPE_RECTS,
     WaylandAppliedState, WaylandHideReason, WaylandSlotPlan, X11Capabilities, X11HideReason,
@@ -508,45 +508,77 @@ fn x11_event_router_preserves_sibling_host_events_across_shared_connection() {
     // Taking Host A's events returns only Host A's notification and keeps Host B's intact.
     assert_eq!(
         router.take_for_host(host_a),
-        vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 101 }],
+        X11HostEventBatch {
+            events: vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 101 }],
+            needs_reconcile: false,
+        },
     );
-    assert!(router.take_for_host(host_a).is_empty());
+    assert_eq!(router.take_for_host(host_a), X11HostEventBatch::default());
 
     // Host B subsequently receives both its child-attach and external-destroy notifications in FIFO order.
     assert_eq!(
         router.take_for_host(host_b),
-        vec![
-            X11RoutedEvent::ChildAttached { container_win: 21, child_win: 201 },
-            X11RoutedEvent::ClipDestroyed { clip_win: 20 },
-        ],
+        X11HostEventBatch {
+            events: vec![
+                X11RoutedEvent::ChildAttached { container_win: 21, child_win: 201 },
+                X11RoutedEvent::ClipDestroyed { clip_win: 20 },
+            ],
+            needs_reconcile: false,
+        },
     );
 
     // Reparenting slot (10, 11) from Host A to Host B updates routing cleanly.
     router.register_slot(host_b, 10, 11);
     router.route(X11RoutedEvent::ChildAttached { container_win: 11, child_win: 102 });
-    assert!(router.take_for_host(host_a).is_empty());
+    assert_eq!(router.take_for_host(host_a), X11HostEventBatch::default());
     assert_eq!(
         router.take_for_host(host_b),
-        vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 102 }],
+        X11HostEventBatch {
+            events: vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 102 }],
+            needs_reconcile: false,
+        },
     );
 
-    // Queue cap bounds unpolled hosts without affecting sibling hosts.
+    // Overflow sets `needs_reconcile` AND never drops `ClipDestroyed` notifications.
     router.register_slot(host_a, 30, 31);
-    for i in 0..(MAX_QUEUED_EVENTS_PER_HOST + 10) {
+    router.register_slot(host_a, 40, 41);
+    for i in 0..(MAX_QUEUED_EVENTS_PER_HOST + 20) {
         router.route(X11RoutedEvent::ChildAttached { container_win: 31, child_win: 1000 + i as u32 });
     }
+    router.route(X11RoutedEvent::ClipDestroyed { clip_win: 30 });
+    router.route(X11RoutedEvent::ClipDestroyed { clip_win: 40 });
     router.route(X11RoutedEvent::ClipDestroyed { clip_win: 10 });
-    assert_eq!(router.take_for_host(host_a).len(), MAX_QUEUED_EVENTS_PER_HOST);
-    assert_eq!(router.take_for_host(host_b), vec![X11RoutedEvent::ClipDestroyed { clip_win: 10 }]);
+
+    let batch_a = router.take_for_host(host_a);
+    assert!(batch_a.needs_reconcile, "overflow must trigger full host reconciliation");
+    assert_eq!(batch_a.events.len(), MAX_QUEUED_EVENTS_PER_HOST);
+    assert!(
+        batch_a.events.contains(&X11RoutedEvent::ClipDestroyed { clip_win: 30 })
+            && batch_a.events.contains(&X11RoutedEvent::ClipDestroyed { clip_win: 40 }),
+        "overflow must never drop ClipDestroyed notifications",
+    );
+    assert_eq!(router.take_for_host(host_a), X11HostEventBatch::default());
+
+    // Sibling Host B is unaffected by Host A's overflow.
+    assert_eq!(
+        router.take_for_host(host_b),
+        X11HostEventBatch {
+            events: vec![X11RoutedEvent::ClipDestroyed { clip_win: 10 }],
+            needs_reconcile: false,
+        },
+    );
 
     // Closing Host A clears only Host A's registrations and buffered queue.
     router.route(X11RoutedEvent::ChildAttached { container_win: 31, child_win: 3001 });
     router.route(X11RoutedEvent::ChildAttached { container_win: 11, child_win: 2001 });
     router.unregister_host(host_a);
-    assert!(router.take_for_host(host_a).is_empty());
+    assert_eq!(router.take_for_host(host_a), X11HostEventBatch::default());
     assert_eq!(
         router.take_for_host(host_b),
-        vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 2001 }],
+        X11HostEventBatch {
+            events: vec![X11RoutedEvent::ChildAttached { container_win: 11, child_win: 2001 }],
+            needs_reconcile: false,
+        },
     );
 }
 

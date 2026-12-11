@@ -20,6 +20,7 @@ use wayland_backend::client::ObjectId;
 use wayland_client::Proxy;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
+use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{
     HandleError, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -35,6 +36,9 @@ use super::plan::WaylandAppliedState;
 pub(super) struct RetiredWaylandSurface {
     globals: Arc<SharedGlobals>,
     surface: Option<WlSurface>,
+    // Declared last so `surface` and `globals` drop strictly before winit's owned `wl_display`
+    // connection can disconnect.
+    _owned_display: OwnedDisplayHandle,
 }
 
 impl RetiredWaylandSurface {
@@ -67,11 +71,16 @@ pub(super) struct WaylandSlot {
     subsurface: Option<WlSubsurface>,
     last_pos: Option<(i32, i32)>,
     last_hit_enabled: Option<bool>,
+    // Declared last so `subsurface`, `surface`, and `globals` drop strictly before winit's owned
+    // `wl_display` connection can disconnect, keeping borrowed `DisplayHandle` / `WindowHandle`
+    // pointers valid for the entire lifetime of `Backend`.
+    owned_display: OwnedDisplayHandle,
 }
 
 impl WaylandSlot {
     pub(super) fn create(
         globals: Arc<SharedGlobals>,
+        owned_display: OwnedDisplayHandle,
         display: WaylandDisplayHandle,
         parent_ptr: usize,
     ) -> Option<Self> {
@@ -87,6 +96,7 @@ impl WaylandSlot {
             subsurface: None,
             last_pos: None,
             last_hit_enabled: Some(false),
+            owned_display,
         })
     }
 
@@ -193,6 +203,7 @@ impl WaylandSlot {
         surf.map(|surface| RetiredWaylandSurface {
             globals: Arc::clone(&self.globals),
             surface: Some(surface),
+            _owned_display: self.owned_display.clone(),
         })
     }
 
@@ -257,6 +268,7 @@ pub(super) fn borrow_parent_surface(
 pub(super) fn ensure_wayland_slot(
     inner: &super::super::NativeViewInner,
     globals: &Arc<SharedGlobals>,
+    owned_display: &OwnedDisplayHandle,
     display: WaylandDisplayHandle,
     parent_ptr: usize,
 ) -> bool {
@@ -266,7 +278,9 @@ pub(super) fn ensure_wayland_slot(
     if already {
         return true;
     }
-    let Some(created) = WaylandSlot::create(Arc::clone(globals), display, parent_ptr) else {
+    let Some(created) =
+        WaylandSlot::create(Arc::clone(globals), owned_display.clone(), display, parent_ptr)
+    else {
         return false;
     };
     inner.backend.replace_state(super::backend::BackendState::Wayland(created));

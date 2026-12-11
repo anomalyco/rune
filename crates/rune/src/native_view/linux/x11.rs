@@ -9,6 +9,7 @@ use std::ffi::c_ulong;
 use std::num::NonZeroU32;
 use std::rc::{Rc, Weak};
 
+use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{
     HandleError, RawDisplayHandle, RawWindowHandle, XcbWindowHandle, XlibWindowHandle,
 };
@@ -23,7 +24,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use super::super::focus::FocusDir;
-use super::events::{X11EventRouter, X11RoutedEvent};
+use super::events::{X11EventRouter, X11HostEventBatch, X11RoutedEvent};
 use super::plan::{X11AppliedState, X11Capabilities, X11Rect, X11ShapeRect, X11SlotDiff};
 
 /// Maximum ancestor-chain hops when checking whether X11 input focus resides inside a hosted
@@ -84,7 +85,7 @@ impl SharedX11Conn {
 
     /// Drains all pending X11 events from the shared connection, routes every notification into
     /// its owning host window's queue, and returns only the events belonging to `host_id`.
-    pub(super) fn pump_and_take_events(&self, host_id: u64) -> Vec<X11RoutedEvent> {
+    pub(super) fn pump_and_take_events(&self, host_id: u64) -> X11HostEventBatch {
         let mut router = self.router.borrow_mut();
         while let Ok(Some(ev)) = self.conn.poll_for_event() {
             match ev {
@@ -141,11 +142,15 @@ pub(super) struct X11Slot {
     last_container_shape: Option<Vec<X11ShapeRect>>,
     last_clip_shape: Option<Vec<X11ShapeRect>>,
     last_input_mode: X11InputMode,
+    // Keeps winit's owned X11 display connection (`XConnection` / `Display*`) alive for the
+    // lifetime of any borrowed `DisplayHandle<'_>`.
+    owned_display: Option<OwnedDisplayHandle>,
 }
 
 impl X11Slot {
     pub(super) fn create(
         conn: Rc<SharedX11Conn>,
+        owned_display: OwnedDisplayHandle,
         host_display: RawDisplayHandle,
         parent_win: u32,
         screen_idx: usize,
@@ -224,6 +229,7 @@ impl X11Slot {
             last_container_shape: None,
             last_clip_shape: None,
             last_input_mode: X11InputMode::Full,
+            owned_display: Some(owned_display),
         })
     }
 
@@ -250,6 +256,21 @@ impl X11Slot {
     #[inline]
     pub(super) fn is_mapped(&self) -> bool {
         self.alive && self.mapped
+    }
+
+    pub(super) fn take_owned_display(&mut self) -> Option<OwnedDisplayHandle> {
+        self.owned_display.take()
+    }
+
+    pub(super) fn verify_clip_alive(&self) -> bool {
+        self.alive
+            && self
+                .conn
+                .conn
+                .query_tree(self.clip_win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some()
     }
 
     pub(super) fn mark_destroyed_externally(&mut self) {
@@ -297,6 +318,7 @@ impl X11Slot {
     pub(super) fn try_reparent(
         &mut self,
         conn: &Rc<SharedX11Conn>,
+        owned_display: &OwnedDisplayHandle,
         host_display: RawDisplayHandle,
         new_parent: u32,
         screen_idx: usize,
@@ -310,6 +332,7 @@ impl X11Slot {
         }
         if self.parent_win == new_parent {
             self.host_display = host_display;
+            self.owned_display = Some(owned_display.clone());
             return true;
         }
         if self.mapped {
@@ -327,6 +350,7 @@ impl X11Slot {
         if ok {
             self.parent_win = new_parent;
             self.host_display = host_display;
+            self.owned_display = Some(owned_display.clone());
             self.conn.register_slot(u64::from(new_parent), self.clip_win, self.container_win);
         }
         ok
@@ -647,6 +671,7 @@ pub(super) fn flush_connection(conn: &RustConnection) {
 pub(super) fn ensure_x11_slot(
     inner: &super::super::NativeViewInner,
     conn: &Rc<SharedX11Conn>,
+    owned_display: &OwnedDisplayHandle,
     host_display: RawDisplayHandle,
     parent_win: u32,
     screen_idx: usize,
@@ -655,7 +680,7 @@ pub(super) fn ensure_x11_slot(
 ) -> bool {
     let reused = inner.backend.with_state_mut(|st| match st {
         super::backend::BackendState::X11(slot) if slot.is_alive() => {
-            slot.try_reparent(conn, host_display, parent_win, screen_idx, initial_clip)
+            slot.try_reparent(conn, owned_display, host_display, parent_win, screen_idx, initial_clip)
         }
         _ => false,
     });
@@ -664,6 +689,7 @@ pub(super) fn ensure_x11_slot(
     }
     let Some(created) = X11Slot::create(
         Rc::clone(conn),
+        owned_display.clone(),
         host_display,
         parent_win,
         screen_idx,
