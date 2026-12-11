@@ -9,12 +9,13 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::fonts::family_features::FamilyFeatureMap;
 use super::fonts::script_fonts::ScriptFallbackMap;
-use super::TextSystem;
+use super::{TextMeasurer, TextSystem};
 // For `tests`, which take this module's names with `use super::*`.
 #[cfg(test)]
 use super::{RichLayoutOptions, Span};
@@ -28,8 +29,9 @@ pub use middle::{MiddleFit, MiddleTruncate, fit_middle};
 pub use widths::line_starts;
 pub use widths::{
     MeasuredLineMetrics, advance, content_widths, content_widths_styled, content_widths_with, measure,
-    measure_byte_x_with, measure_inline, measure_inline_with, measure_line_metrics, measure_line_metrics_with,
-    measure_lines, measure_lines_with, measure_styled, measure_with,
+    measure_byte_x_with, measure_byte_x_with_measurer, measure_inline, measure_inline_with,
+    measure_line_metrics, measure_line_metrics_with, measure_lines, measure_lines_with, measure_styled,
+    measure_with,
 };
 use rune_core::tok::TextStyle;
 
@@ -45,6 +47,20 @@ pub fn primary_extents(style: TextStyle) -> Option<(f32, f32)> {
 #[doc(hidden)]
 pub fn ascii_metrics(style: TextStyle) -> Option<([f32; 95], f32, bool)> {
     with_text(|t| t.ascii_line(style, 1.0, false).map(|a| (a.advance, a.widest, a.fixed_pitch)))
+}
+
+/// Returns a clone of the [`TextMeasurer`] attached to the currently lent [`TextSystem`], if any
+/// (and no thread-local [`with_families`] / [`with_fonts`] override is active).
+#[doc(hidden)]
+pub fn active_measurer() -> Option<Rc<dyn TextMeasurer>> {
+    if OVERRIDE.with_borrow(Option::is_some) {
+        return None;
+    }
+    LENT.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|t| t.measurer().cloned()))
+    })
 }
 
 struct Fonts {

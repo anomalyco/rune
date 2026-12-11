@@ -267,7 +267,10 @@ impl<'a> CodeView<'a> {
         }
         if !self.surface.plain {
             let radius = k.field_metrics().radius;
-            root = root.radius(radius).clip_rounded(radius).fill(c.bg_base);
+            root = root.radius(radius).fill(c.bg_base);
+            if self.surface.internal_scroll {
+                root = root.clip_rounded(radius);
+            }
             root =
                 if k.forced.is_some() { root.border(1.0, c.text_base) } else { k.elevate(root, k.elevation.input()) };
         }

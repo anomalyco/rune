@@ -124,6 +124,35 @@ pub fn measure_lines_with(
         .collect()
 }
 
+fn measure_byte_x_custom(
+    measurer: &dyn crate::TextMeasurer,
+    line_text: &str,
+    at: usize,
+    style: TextStyle,
+    options: RichLayoutOptions,
+) -> Option<f32> {
+    if options.text_dir_value() == crate::TextDir::Fixed(crate::Flow::Rtl) {
+        return None;
+    }
+    let align = crate::PlainAlign::from_parley(options.alignment())?;
+    let req = crate::TextMeasureRequest {
+        display: line_text,
+        style,
+        width: crate::TextWidth::MaxContent,
+        wrap: crate::PlainWrap::NoWrap,
+        align,
+        line_height_mode: options.line_height_mode_value(),
+        exact_lines: true,
+        tab_columns: options.mono_tab_columns_value(),
+        scale: 1.0,
+    };
+    let m = measurer.layout(&req)?;
+    let layout = crate::CustomTextLayout::new(m, 1.0);
+    let bb = layout.caret(at, parley::layout::Affinity::Downstream, 0.0);
+    let x = bb.x0 as f32;
+    Some(if x.is_finite() { x.max(0.0) } else { 0.0 })
+}
+
 /// Horizontal `x` offset in logical points of UTF-8 `byte` within single-line `line_text` laid
 /// out in `style` with `options` (unwrapped).
 ///
@@ -142,25 +171,43 @@ pub fn measure_byte_x_with(
     }
     let at = line_text.floor_char_boundary(byte.min(line_text.len()));
     with_text(|t| {
-        if t.has_measurer()
-            && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl)
-            && let Some(m) = t.try_measure_custom(
-                line_text,
-                style,
-                crate::TextWidth::MaxContent,
-                crate::PlainWrap::NoWrap,
-                options.alignment(),
-                options.line_height_mode_value(),
-                true,
-                options.mono_tab_columns_value(),
-                1.0,
-            )
+        if let Some(m) = t.measurer()
+            && let Some(x) = measure_byte_x_custom(&**m, line_text, at, style, options)
         {
-            let layout = crate::CustomTextLayout::new(m, 1.0);
-            let bb = layout.caret(at, parley::layout::Affinity::Downstream, 0.0);
-            let x = bb.x0 as f32;
-            return if x.is_finite() { x.max(0.0) } else { 0.0 };
+            return x;
         }
+        let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
+        let cursor = parley::editing::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
+        let x = bb.x0 as f32;
+        if x.is_finite() { x.max(0.0) } else { 0.0 }
+    })
+}
+
+/// Like [`measure_byte_x_with`], using an explicit captured [`crate::TextMeasurer`] instead of
+/// consulting whichever measurer happens to be lent on the current thread.
+///
+/// When `measurer` is `Some(m)`, `m` is consulted first (falling back to Parley if it declines);
+/// when `measurer` is `None`, Parley is used directly regardless of any ambient lent
+/// [`crate::TextMeasurer`].
+#[doc(hidden)]
+pub fn measure_byte_x_with_measurer(
+    line_text: &str,
+    byte: usize,
+    style: TextStyle,
+    options: RichLayoutOptions,
+    measurer: Option<&dyn crate::TextMeasurer>,
+) -> f32 {
+    if line_text.is_empty() {
+        return 0.0;
+    }
+    let at = line_text.floor_char_boundary(byte.min(line_text.len()));
+    if let Some(m) = measurer
+        && let Some(x) = measure_byte_x_custom(m, line_text, at, style, options)
+    {
+        return x;
+    }
+    with_text(|t| {
         let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
         let cursor = parley::editing::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
         let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);

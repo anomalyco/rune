@@ -561,3 +561,185 @@ fn code_editor_text_highlights_compose_with_matching_bracket_highlights() {
     let fills_disabled = highlight_fills(&snap_disabled);
     assert_eq!(fills_disabled.len(), 2, "disabled editor keeps caller highlights: {fills_disabled:?}");
 }
+
+fn push_clips(snap: &FrameSnapshot) -> Vec<[f32; 4]> {
+    snap.commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCommand::PushClip(rb) => Some(rb.rect),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has_rounded_clip(snap: &FrameSnapshot) -> bool {
+    snap.commands
+        .iter()
+        .any(|cmd| matches!(cmd, PaintCommand::PushClip(rb) if rb.radii.iter().any(|&r| r > 0.0)))
+}
+
+fn has_surface_fill(snap: &FrameSnapshot) -> bool {
+    snap.commands
+        .iter()
+        .any(|cmd| matches!(cmd, PaintCommand::Fill { role: "surface", .. }))
+}
+
+#[test]
+fn non_plain_internal_scroll_false_avoids_root_clip_for_overflowing_code_view_and_editor() {
+    struct S {
+        src: String,
+        edit: TextEdit,
+        internal_scroll: bool,
+    }
+
+    let wide = format!("let wide = \"{}\";", "0123456789".repeat(16));
+    let many_lines: String = (0..24)
+        .map(|i| if i == 2 { wide.clone() } else { format!("let row_{i:02} = {i};") })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 1. Non-plain CodeView inside an external scroll_xy() viewport.
+    fn view_non_plain_code_view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col().key("outer").size(220.0, 120.0).scroll_xy().child(
+            CodeView::new(&s.src)
+                .width(Some(220.0))
+                .height(100.0)
+                .internal_scroll(s.internal_scroll)
+                .build(&k)
+                .key("cv"),
+        )
+    }
+
+    let mut rt_cv = Runtime::new(
+        S { src: many_lines.clone(), edit: TextEdit::new(&many_lines), internal_scroll: false },
+        view_non_plain_code_view,
+        (260.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    let snap_cv_off = rt_cv.frame_snapshot(0.0).snapshot;
+    assert!(find(&rt_cv, "scroll-x").is_none());
+    assert!(find(&rt_cv, "scroll").is_none());
+    let outer_cv = find(&rt_cv, "outer").unwrap().rect;
+    let code_cv = find(&rt_cv, "code").unwrap().rect;
+    assert!(
+        code_cv[2] > outer_cv[2] * 2.0 && code_cv[3] > outer_cv[3] * 2.0,
+        "non-plain CodeView overflows into outer scroll_xy: code={code_cv:?} outer={outer_cv:?}"
+    );
+    assert!(has_surface_fill(&snap_cv_off), "non-plain CodeView still paints surface chrome");
+    assert!(
+        !has_rounded_clip(&snap_cv_off),
+        "non-plain CodeView with internal_scroll(false) must not clip its rounded root"
+    );
+    assert_eq!(
+        push_clips(&snap_cv_off).len(),
+        1,
+        "only outer scroll_xy viewport may clip when CodeView internal_scroll(false): {:?}",
+        push_clips(&snap_cv_off)
+    );
+
+    rt_cv.update(|s, _| s.internal_scroll = true);
+    let snap_cv_on = rt_cv.frame_snapshot(0.0).snapshot;
+    assert!(find(&rt_cv, "scroll-x").is_some());
+    assert!(find(&rt_cv, "scroll").is_some());
+    assert!(
+        has_rounded_clip(&snap_cv_on),
+        "non-plain CodeView with internal_scroll(true) restores rounded root clip"
+    );
+
+    // 2. Non-plain CodeEditor inside an external scroll_xy() viewport.
+    fn view_non_plain_code_editor(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col().key("outer").size(220.0, 120.0).scroll_xy().child(
+            CodeEditor::new(&s.edit)
+                .width(Some(220.0))
+                .max_height(100.0)
+                .internal_scroll(s.internal_scroll)
+                .on_edit(|st: &mut S| &mut st.edit)
+                .build(&k)
+                .key("ed"),
+        )
+    }
+
+    let mut rt_ed = Runtime::new(
+        S { src: many_lines.clone(), edit: TextEdit::new(&many_lines), internal_scroll: false },
+        view_non_plain_code_editor,
+        (260.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    let snap_ed_off = rt_ed.frame_snapshot(0.0).snapshot;
+    assert!(find(&rt_ed, "scroll-x").is_none());
+    assert!(find(&rt_ed, "scroll").is_none());
+    let outer_ed = find(&rt_ed, "outer").unwrap().rect;
+    let input_ed = find(&rt_ed, "input").unwrap().rect;
+    assert!(
+        input_ed[2] > outer_ed[2] * 2.0 && input_ed[3] > outer_ed[3] * 2.0,
+        "non-plain CodeEditor overflows into outer scroll_xy: input={input_ed:?} outer={outer_ed:?}"
+    );
+    assert!(has_surface_fill(&snap_ed_off), "non-plain CodeEditor still paints surface chrome");
+    assert!(
+        !has_rounded_clip(&snap_ed_off),
+        "non-plain CodeEditor with internal_scroll(false) must not clip its rounded root"
+    );
+    assert_eq!(
+        push_clips(&snap_ed_off).len(),
+        1,
+        "only outer scroll_xy viewport may clip when CodeEditor internal_scroll(false): {:?}",
+        push_clips(&snap_ed_off)
+    );
+
+    rt_ed.update(|s, _| s.internal_scroll = true);
+    let snap_ed_on = rt_ed.frame_snapshot(0.0).snapshot;
+    assert!(find(&rt_ed, "scroll-x").is_some());
+    assert!(find(&rt_ed, "scroll").is_some());
+    assert!(
+        has_rounded_clip(&snap_ed_on),
+        "non-plain CodeEditor with internal_scroll(true) restores rounded root clip"
+    );
+}
+
+#[test]
+fn layout_snapshot_retains_build_measurer_for_out_of_scope_position_queries() {
+    let style = TextStyle::new(13.0, 400.0).mono().lh(19.6);
+    let src = "abcdef\n\txy";
+
+    let mut ts_a = TextSystem::default()
+        .with_measurer(Rc::new(VariableHeightMeasurer { heights: &[22.0, 31.0], cell_w: 17.5 }));
+    let parley_snap = CodeLayoutSnapshot::build(src, &[], CodeLayoutOptions::new(style));
+    let parley_x3 = parley_snap.x_for_byte(3);
+    let snap_a = lend(&mut ts_a, || CodeLayoutSnapshot::build(src, &[], CodeLayoutOptions::new(style)));
+
+    // Outside the originating lend() scope, snap_a must still measure with ts_a's measurer.
+    assert_eq!(snap_a.position_for_byte(3), [52.5, 0.0]);
+    assert_eq!(snap_a.x_for_line_col(1, 1), 70.0);
+    assert_eq!(snap_a.position_for_line_col(1, 2), [87.5, 22.0]);
+
+    // Inside a different lend() scope with another measurer, both snap_a and parley_snap stay
+    // bound to the measurers that built them.
+    let mut ts_b = TextSystem::default()
+        .with_measurer(Rc::new(VariableHeightMeasurer { heights: &[18.0, 18.0], cell_w: 29.0 }));
+    lend(&mut ts_b, || {
+        assert_eq!(snap_a.x_for_byte(3), 52.5);
+        assert_eq!(snap_a.position_for_line_col(1, 2), [87.5, 22.0]);
+        assert_eq!(parley_snap.x_for_byte(3).to_bits(), parley_x3.to_bits());
+    });
+
+    // Live Runtime::with_text + CodeLayoutHandle queried after frame() returns keeps the same
+    // custom measurer.
+    let handle = CodeLayoutHandle::new();
+    let ts_rt = TextSystem::default()
+        .with_measurer(Rc::new(VariableHeightMeasurer { heights: &[20.0, 24.0], cell_w: 19.0 }));
+    let mut rt = Runtime::with_text(
+        (src.to_owned(), handle.clone()),
+        |s, _| {
+            let k = Kit::neutral(true);
+            CodeView::new(&s.0).layout_handle(&s.1).build(&k)
+        },
+        (240.0, 160.0),
+        Env::new(true, 1.0),
+        ts_rt,
+    );
+    rt.frame(0.0);
+    assert_eq!(handle.position_for_byte(4), Some([76.0, 0.0]));
+    assert_eq!(handle.position_for_line_col(1, 2), Some([95.0, 20.0]));
+}

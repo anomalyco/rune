@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
+use rune::text::TextMeasurer;
 use rune::{TextStyle, Tx};
 
 use super::fold::{FoldByteMap, FoldMap, FoldRange};
@@ -164,12 +165,43 @@ impl<'a> CodeLayoutOptions<'a> {
     }
 }
 
+/// Captures the active pluggable [`TextMeasurer`] used when building a [`CodeLayoutSnapshot`] so
+/// later horizontal byte queries reuse the same measurer even after the originating `lend` scope
+/// ends (or while another measurer is active).
+#[derive(Clone, Default)]
+struct SnapshotMeasurer(Option<Rc<dyn TextMeasurer>>);
+
+impl SnapshotMeasurer {
+    fn as_deref(&self) -> Option<&dyn TextMeasurer> {
+        self.0.as_ref().map(|m| &**m)
+    }
+}
+
+impl fmt::Debug for SnapshotMeasurer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SnapshotMeasurer")
+            .field(&self.0.as_ref().map(|_| ".."))
+            .finish()
+    }
+}
+
+impl PartialEq for SnapshotMeasurer {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b)),
+            _ => false,
+        }
+    }
+}
+
 /// Settled mapping between authored source coordinates (`(line, col)` / UTF-8 byte offset) and
 /// rendered layout coordinates (`VisualRow` / `y` in points), computed with Parley's line breaker
 /// over the fold-projected text.
 #[derive(Clone, Debug, PartialEq)]
 struct LayoutRows {
     style: TextStyle,
+    measurer: SnapshotMeasurer,
     display: Box<str>,
     line_starts: Box<[usize]>,
     line_ends: Box<[usize]>,

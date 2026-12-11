@@ -318,7 +318,7 @@ impl CodeEditor {
         );
 
         let mut root = col().role("textbox").dir(Direction::Ltr).child(content);
-        if !self.surface.plain {
+        if !self.surface.plain && self.surface.internal_scroll {
             root = root.clip_rounded(k.field_metrics().radius);
         }
         root = match self.surface.width {

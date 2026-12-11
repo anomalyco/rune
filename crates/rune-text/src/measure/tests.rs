@@ -636,3 +636,66 @@ fn measure_byte_x_with_tracks_ascii_tabs_cjk_and_clamping() {
     assert_eq!(c_mid, 0.0);
     assert!(c1 > 0.0 && c2 > c1 && c_end > c2);
 }
+
+#[test]
+fn active_measurer_and_measure_byte_x_with_measurer_stay_scoped_to_capture() {
+    struct FixedCellMeasurer(f32);
+    impl crate::TextMeasurer for FixedCellMeasurer {
+        fn layout(&self, req: &crate::TextMeasureRequest<'_>) -> Option<crate::MeasuredText> {
+            let mut x = 0.0f32;
+            let mut carets = vec![crate::CaretStop {
+                byte: 0,
+                side: crate::CaretSide::Downstream,
+                x: 0.0,
+            }];
+            let mut clusters = Vec::new();
+            for (i, ch) in req.display.char_indices() {
+                let end = i + ch.len_utf8();
+                clusters.push(crate::VisualCluster { bytes: i..end, x: x..x + self.0 });
+                x += self.0;
+                carets.push(crate::CaretStop {
+                    byte: end,
+                    side: crate::CaretSide::Downstream,
+                    x,
+                });
+            }
+            Some(crate::MeasuredText {
+                lines: vec![crate::MeasuredLine {
+                    bytes: 0..req.display.len(),
+                    end: crate::LineEnd::EndOfText,
+                    top: 0.0,
+                    height: 18.0,
+                    baseline: 14.0,
+                    advance: x,
+                    full_advance: x,
+                    clusters,
+                    carets,
+                }],
+            })
+        }
+    }
+
+    let style = TextStyle::new(12.0, 400.0).mono().lh(18.0);
+    let opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+    assert!(active_measurer().is_none());
+
+    let mut ts_a = TextSystem::default().with_measurer(Rc::new(FixedCellMeasurer(13.0)));
+    let parley_x = measure_byte_x_with_measurer("abcd", 3, style, opts, None);
+    let captured = lend(&mut ts_a, || {
+        assert!(active_measurer().is_some());
+        let _override = with_families("Inter", "ui-monospace");
+        assert!(active_measurer().is_none(), "font/family override bypasses lent measurer");
+        drop(_override);
+        active_measurer()
+    })
+    .expect("lent measurer captured");
+
+    assert!(active_measurer().is_none());
+    assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, Some(&*captured)), 39.0);
+
+    let mut ts_b = TextSystem::default().with_measurer(Rc::new(FixedCellMeasurer(23.0)));
+    lend(&mut ts_b, || {
+        assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, Some(&*captured)), 39.0);
+        assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, None).to_bits(), parley_x.to_bits());
+    });
+}

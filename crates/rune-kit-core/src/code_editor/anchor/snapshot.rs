@@ -5,9 +5,13 @@ use std::ops::Range;
 use rune::Direction;
 use rune::text::RichLayoutOptions;
 
-use super::{CodeLayoutOptions, CodeLayoutSnapshot, LayoutRows, SourceAnchor, VisibleLineMetrics, VisualRow};
+use super::{
+    CodeLayoutOptions, CodeLayoutSnapshot, LayoutRows, SnapshotMeasurer, SourceAnchor,
+    VisibleLineMetrics, VisualRow,
+};
 use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldRange, line_content_end, resolve_line_starts};
 
+#[derive(Clone)]
 struct MeasuredRow {
     range: Range<usize>,
     block_min: f32,
@@ -55,6 +59,7 @@ impl CodeLayoutSnapshot {
             .map(|&src_line| byte_map.source_to_display_byte(starts[src_line]))
             .collect();
 
+        let measurer = SnapshotMeasurer(rune::text::active_measurer());
         let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
         if wrap_width.is_some() && opts.wrap_anywhere {
             layout_opts = layout_opts.wrap_anywhere();
@@ -153,6 +158,7 @@ impl CodeLayoutSnapshot {
         let total_height = visual_rows.iter().fold(0.0f32, |acc, r| acc.max(r.y + r.height));
         let rows = Box::new(LayoutRows {
             style: opts.style,
+            measurer,
             display: display.into_owned().into_boxed_str(),
             line_starts: starts.into_boxed_slice(),
             line_ends,
@@ -370,7 +376,13 @@ impl CodeLayoutSnapshot {
         } else {
             let line_slice = &display[row_disp_start..row_disp_end];
             let opts = RichLayoutOptions::new().direction(Direction::Ltr);
-            rune::text::measure_byte_x_with(line_slice, rel, self.rows.style, opts)
+            rune::text::measure_byte_x_with_measurer(
+                line_slice,
+                rel,
+                self.rows.style,
+                opts,
+                self.rows.measurer.as_deref(),
+            )
         };
         [x, row.y]
     }
