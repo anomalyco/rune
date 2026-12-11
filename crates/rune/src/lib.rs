@@ -23,7 +23,6 @@ mod open_url;
 mod overlay;
 mod platform;
 mod popup_menu;
-mod power;
 mod quit;
 mod session_lock;
 mod shortcuts;
@@ -53,6 +52,7 @@ pub mod motion_gate;
 pub mod native_view;
 pub mod playground;
 pub mod popup;
+pub mod power;
 pub mod present;
 pub mod print;
 pub mod render;
@@ -272,7 +272,7 @@ pub use popup_menu::{
     FieldMenuContext, FieldMenuRequest, PopupAnchor, PopupEntry, PopupItem, PopupMenu,
     PopupMenuError, PopupMenuRequest, PopupMenuStyle, popup_menu_supported,
 };
-pub use power::PowerEvent;
+pub use power::{PowerEvent, system_idle_time};
 #[cfg(not(target_arch = "wasm32"))]
 pub use present::ThreadedPresenter;
 pub use present::{

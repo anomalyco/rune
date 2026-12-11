@@ -6,16 +6,37 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     RegisterClassW, SetWindowLongPtrW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
     WS_EX_TOOLWINDOW,
 };
 
-use super::{PowerEmit, WinWakeState, map_win_session_change, step_win_power};
+use super::{
+    PowerEmit, WinWakeState, map_win_session_change, step_win_power, win_idle_from_ticks,
+};
+
+pub(super) fn system_idle_time() -> Option<Duration> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is initialized with `cbSize = size_of::<LASTINPUTINFO>()` as required by
+    // `GetLastInputInfo`; `GetTickCount` is read afterwards so `now` is never earlier than
+    // `info.dwTime`.
+    let (ok, now) = unsafe {
+        let ok = GetLastInputInfo(&mut info) != 0;
+        let now = GetTickCount();
+        (ok, now)
+    };
+    ok.then(|| win_idle_from_ticks(now, info.dwTime))
+}
 
 /// `NOTIFY_FOR_THIS_SESSION`.
 const NOTIFY_FOR_THIS_SESSION: u32 = 0;
