@@ -139,6 +139,7 @@ unsafe fn jstring_to_option(
     env.get_string(&js).ok().map(Into::into)
 }
 
+#[cfg_attr(not(feature = "accessibility"), allow(unused_variables))]
 unsafe extern "system" fn native_a11y_create_node_info(
     env: *mut JNIEnv,
     this: jobject,
@@ -147,7 +148,6 @@ unsafe extern "system" fn native_a11y_create_node_info(
     jni_guard(ptr::null_mut(), || {
         #[cfg(not(feature = "accessibility"))]
         {
-            drop((env, this, virtual_view_id));
             ptr::null_mut()
         }
         #[cfg(feature = "accessibility")]
@@ -175,6 +175,7 @@ unsafe extern "system" fn native_a11y_create_node_info(
     })
 }
 
+#[cfg_attr(not(feature = "accessibility"), allow(unused_variables))]
 unsafe extern "system" fn native_a11y_find_focus(
     env: *mut JNIEnv,
     this: jobject,
@@ -183,7 +184,6 @@ unsafe extern "system" fn native_a11y_find_focus(
     jni_guard(ptr::null_mut(), || {
         #[cfg(not(feature = "accessibility"))]
         {
-            drop((env, this, focus_type));
             ptr::null_mut()
         }
         #[cfg(feature = "accessibility")]
@@ -211,6 +211,7 @@ unsafe extern "system" fn native_a11y_find_focus(
     })
 }
 
+#[cfg_attr(not(feature = "accessibility"), allow(unused_variables))]
 unsafe extern "system" fn native_a11y_perform_action(
     env: *mut JNIEnv,
     this: jobject,
@@ -221,7 +222,6 @@ unsafe extern "system" fn native_a11y_perform_action(
     jni_guard(JNI_FALSE, || {
         #[cfg(not(feature = "accessibility"))]
         {
-            drop((env, this, virtual_view_id, action, arguments));
             JNI_FALSE
         }
         #[cfg(feature = "accessibility")]
@@ -273,6 +273,7 @@ unsafe extern "system" fn native_a11y_perform_action(
     })
 }
 
+#[cfg_attr(not(feature = "accessibility"), allow(unused_variables))]
 unsafe extern "system" fn native_a11y_hover(
     env: *mut JNIEnv,
     this: jobject,
@@ -283,7 +284,6 @@ unsafe extern "system" fn native_a11y_hover(
     jni_guard(JNI_FALSE, || {
         #[cfg(not(feature = "accessibility"))]
         {
-            drop((env, this, action, x, y));
             JNI_FALSE
         }
         #[cfg(feature = "accessibility")]
@@ -303,12 +303,9 @@ unsafe extern "system" fn native_a11y_hover(
     })
 }
 
+#[cfg_attr(not(feature = "accessibility"), allow(unused_variables))]
 unsafe extern "system" fn native_a11y_wake(env: *mut JNIEnv, this: jobject, attempt: jlong) {
     jni_guard((), || {
-        #[cfg(not(feature = "accessibility"))]
-        {
-            drop((env, this, attempt));
-        }
         #[cfg(feature = "accessibility")]
         {
             if env.is_null() || this.is_null() {
@@ -316,7 +313,7 @@ unsafe extern "system" fn native_a11y_wake(env: *mut JNIEnv, this: jobject, atte
             }
             let attempt = crate::machine::Attempt(attempt as u32);
             let outcome = super::host::with_host_mut(|host| {
-                drop(host.stack.a11y_receive(&mut host.a11y));
+                let _received = host.stack.a11y_receive(&mut host.a11y);
                 let sync = host.stack.a11y_wake(&mut host.a11y, attempt, crate::time::now())?;
                 if let Some((next_attempt, delay)) = sync.wake_after {
                     // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
@@ -340,6 +337,7 @@ unsafe extern "system" fn native_a11y_wake(env: *mut JNIEnv, this: jobject, atte
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "accessibility"), allow(unused_variables))]
 unsafe extern "system" fn native_a11y_node_semantics(
     env: *mut JNIEnv,
     _this: jobject,
@@ -360,23 +358,6 @@ unsafe extern "system" fn native_a11y_node_semantics(
     jni_guard(ptr::null_mut(), || {
         #[cfg(not(feature = "accessibility"))]
         {
-            drop((
-                env,
-                _this,
-                virtual_view_id,
-                focus_type,
-                class_name,
-                left,
-                top,
-                right,
-                bottom,
-                has_bounds,
-                content_description,
-                text,
-                child_count,
-                focusable,
-                clickable,
-            ));
             ptr::null_mut()
         }
         #[cfg(feature = "accessibility")]
