@@ -161,6 +161,23 @@ pub struct BlockPageMeta {
     pub generation: u64,
 }
 
+/// Returns `width * height * 4` in bytes when non-zero, overflow-free, and within `max_alloc`
+/// (clamped to [`MAX_ALLOC`]); otherwise returns a clean pixel-budget error before allocating.
+pub(crate) fn checked_rgba_bytes(width: u32, height: u32, max_alloc: u64) -> Result<usize, ImageError> {
+    let cap = max_alloc.min(MAX_ALLOC);
+    if width == 0 || height == 0 {
+        return Err(ImageError("block image has zero dimension".into()));
+    }
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| ImageError("image exceeds pixel budget".into()))?;
+    if bytes > cap {
+        return Err(ImageError("image exceeds pixel budget".into()));
+    }
+    usize::try_from(bytes).map_err(|_| ImageError("image exceeds pixel budget".into()))
+}
+
 /// Retained CPU block-compressed mip chain held inside `Decoded` without expanding to RGBA.
 pub(crate) struct BlockMipChain {
     pub(crate) format: BlockFormat,
@@ -169,6 +186,7 @@ pub(crate) struct BlockMipChain {
     pub(crate) srgb: bool,
     pub(crate) premultiplied: bool,
     pub(crate) total_bytes: usize,
+    pub(crate) max_alloc: u64,
     _lease: procwatch::Lease,
 }
 
@@ -231,6 +249,7 @@ impl BlockMipChain {
             srgb: blocks.srgb,
             premultiplied: blocks.premultiplied,
             total_bytes,
+            max_alloc,
             _lease: lease,
         };
         Ok(Decoded::from_blocks(chain, blocks.gamut))
@@ -282,13 +301,23 @@ impl BlockMipChain {
     }
 
     /// Software-decodes `level` into tightly packed `w × h × 4` RGBA8 bytes in the texture's
+    /// native encoding, enforcing `self.max_alloc` before allocating the output buffer.
+    pub(crate) fn decode_level_raw_rgba_checked(&self, level: usize) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        let (w, h) = self
+            .level_dimensions(level)
+            .ok_or_else(|| ImageError("block mip level out of bounds".into()))?;
+        let bytes = self
+            .level_bytes(level)
+            .ok_or_else(|| ImageError("block mip level out of bounds".into()))?;
+        let rgba = crate::ktx2::decode_blocks_to_rgba(self.format, w, h, bytes, self.srgb, self.max_alloc)?;
+        Ok((w, h, rgba))
+    }
+
+    /// Software-decodes `level` into tightly packed `w × h × 4` RGBA8 bytes in the texture's
     /// native encoding (sRGB-encoded when `self.srgb`, linear UNORM when `!self.srgb`; preserving
     /// `self.premultiplied` and native primaries for GPU fallback and CPU rasterization).
     pub(crate) fn decode_level_raw_rgba(&self, level: usize) -> Option<(u32, u32, Vec<u8>)> {
-        let (w, h) = self.level_dimensions(level)?;
-        let bytes = self.level_bytes(level)?;
-        let rgba = crate::ktx2::decode_blocks_to_rgba(self.format, w, h, bytes, self.srgb);
-        Some((w, h, rgba))
+        self.decode_level_raw_rgba_checked(level).ok()
     }
 
     /// Software-decodes `level` as straight-alpha RGBA8 in the image's native `gamut` (for

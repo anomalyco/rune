@@ -10,7 +10,7 @@ use crate::place::ImageFilter;
 use crate::{BlockFormat, Blocks, ColorGamut, ImageCache, ImageLimits, probe_raster};
 
 /// Encodes one 16-byte ASTC 2D void-extent block (constant colour across the block).
-fn astc_void_extent(rgba: [u8; 4], srgb: bool) -> [u8; 16] {
+pub(super) fn astc_void_extent(rgba: [u8; 4], srgb: bool) -> [u8; 16] {
     let mut blk = [0u8; 16];
     // Bits 0..9 = 0x1FC, bit 9 = 0 (2D), bits 10..12 = 3, bits 12..64 = all 1s (no extent coords).
     let lo: u64 = 0xFFFF_FFFF_FFFF_FDFC;
@@ -144,7 +144,7 @@ fn test_xxhash64(data: &[u8], seed: u64) -> u64 {
 }
 
 /// Builds a KTX2 file with levels stored smallest-first (per KTX2 spec §3.8).
-fn build_ktx2(
+pub(super) fn build_ktx2(
     vk_format: u32,
     width: u32,
     height: u32,
@@ -432,14 +432,14 @@ fn software_astc_bc7_and_zstd_decoders_verify() {
     }
     indices[0] = 0; // anchor MSB is 0
     let blk = bc7_mode6_block([20, 40, 60, 254], [220, 200, 180, 128], indices);
-    let rgba = decode_blocks_to_rgba(BlockFormat::Bc7, 4, 4, &blk, true);
+    let rgba = decode_blocks_to_rgba(BlockFormat::Bc7, 4, 4, &blk, true, MAX_ALLOC).unwrap();
     assert_eq!(rgba.len(), 64);
     assert_eq!(&rgba[0..4], &[20, 40, 60, 254]);
     assert_eq!(&rgba[15 * 4..16 * 4], &[220, 200, 180, 128]);
 
     // ASTC non-square 6x5 void-extent decode + probe_raster.
     let astc_blk = astc_void_extent([12, 180, 240, 200], true);
-    let decoded = decode_blocks_to_rgba(BlockFormat::Astc { w: 6, h: 5 }, 6, 5, &astc_blk, true);
+    let decoded = decode_blocks_to_rgba(BlockFormat::Astc { w: 6, h: 5 }, 6, 5, &astc_blk, true, MAX_ALLOC).unwrap();
     assert_eq!(decoded.len(), 6 * 5 * 4);
     for px in decoded.as_chunks::<4>().0 {
         assert_eq!(*px, [12, 180, 240, 200]);
@@ -468,8 +468,8 @@ fn ktx2_file_rejects_oversized_range_before_alloc() {
     let dir = std::env::temp_dir().join(format!("rune-ktx2-oob-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Base ~120 B KTX2 file (4x4 ASTC 4x4 sRGB, 1 level).
-    let mut base = vec![0u8; 120];
+    // Base 148 B KTX2 file (4x4 ASTC 4x4 sRGB, 1 level, valid 28-byte basic DFD at offset 104).
+    let mut base = vec![0u8; 148];
     base[0..12].copy_from_slice(&KTX2_IDENTIFIER);
     base[12..16].copy_from_slice(&158u32.to_le_bytes()); // ASTC 4x4 sRGB
     base[16..20].copy_from_slice(&1u32.to_le_bytes()); // type_size
@@ -477,10 +477,15 @@ fn ktx2_file_rejects_oversized_range_before_alloc() {
     base[24..28].copy_from_slice(&4u32.to_le_bytes()); // height
     base[36..40].copy_from_slice(&1u32.to_le_bytes()); // face_count
     base[40..44].copy_from_slice(&1u32.to_le_bytes()); // level_count
+    base[48..52].copy_from_slice(&104u32.to_le_bytes()); // dfd_offset
+    base[52..56].copy_from_slice(&28u32.to_le_bytes()); // dfd_length
+    base[104..108].copy_from_slice(&28u32.to_le_bytes()); // DFD totalSize
+    base[112..116].copy_from_slice(&((24u32 << 16) | 2u32).to_le_bytes()); // version=2, blockSize=24
+    base[116..120].copy_from_slice(&((1u32 << 8) | (2u32 << 16)).to_le_bytes()); // sRGB primaries + transfer
 
-    // Case 1: ~120 B file whose level 0 claims 64 MiB (must reject before vec![0; len]).
+    // Case 1: 148 B file whose level 0 claims 64 MiB (must reject before vec![0; len]).
     let mut huge_lv = base.clone();
-    huge_lv[80..88].copy_from_slice(&104u64.to_le_bytes()); // level 0 byte_offset
+    huge_lv[80..88].copy_from_slice(&132u64.to_le_bytes()); // level 0 byte_offset
     huge_lv[88..96].copy_from_slice(&(64u64 * 1024 * 1024).to_le_bytes()); // byte_length = 64 MiB
     huge_lv[96..104].copy_from_slice(&16u64.to_le_bytes()); // uncompressed_byte_length
     let path1 = dir.join("huge_level.ktx2");

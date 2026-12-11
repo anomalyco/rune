@@ -4,6 +4,8 @@
 mod astc;
 mod bc7;
 #[cfg(test)]
+mod codec_tests;
+#[cfg(test)]
 mod tests;
 mod zstd;
 
@@ -185,89 +187,116 @@ struct DfdInfo {
     premultiplied: bool,
 }
 
-/// Parses the KTX2 Data Format Descriptor (Khronos Data Format Specification 1.3).
+/// Parses the KTX2 Data Format Descriptor (Khronos Data Format Specification 1.3),
+/// requiring a valid Khronos Basic DFD block (`vendorId == 0`, `descriptorType == 0`).
 fn parse_dfd(dfd: &[u8], default_srgb: bool) -> Result<DfdInfo, ImageError> {
-    let mut info = DfdInfo { gamut: ColorGamut::Srgb, srgb: default_srgb, premultiplied: false };
-    if dfd.is_empty() {
-        return Ok(info);
-    }
-    if dfd.len() < 4 {
-        return Err(ImageError("truncated KTX2 DFD".into()));
+    if dfd.len() < 28 {
+        return Err(ImageError("missing or truncated KTX2 basic DFD".into()));
     }
     let total_size = le_u32(dfd, 0) as usize;
-    if total_size < 4 || total_size > dfd.len() {
+    if total_size < 28 || total_size != dfd.len() || !total_size.is_multiple_of(4) {
         return Err(ImageError("invalid KTX2 DFD totalSize".into()));
     }
     let mut pos = 4usize;
-    while pos + 8 <= total_size {
+    let mut basic: Option<DfdInfo> = None;
+    while pos < total_size {
+        if total_size - pos < 8 {
+            return Err(ImageError("truncated KTX2 DFD descriptor block".into()));
+        }
         let w0 = le_u32(dfd, pos);
         let w1 = le_u32(dfd, pos + 4);
         let vendor_id = w0 & 0x1_FFFF;
         let desc_type = (w0 >> 17) & 0x7FFF;
         let block_size = ((w1 >> 16) & 0xFFFF) as usize;
-        if block_size < 8 || pos + block_size > total_size {
+        if block_size < 8 || !block_size.is_multiple_of(4) || pos + block_size > total_size {
             return Err(ImageError("invalid KTX2 DFD descriptor block size".into()));
         }
-        if vendor_id == 0 && desc_type == 0 && block_size >= 24 {
-            let w2 = le_u32(dfd, pos + 8);
-            let primaries = (w2 >> 8) & 0xFF;
-            let transfer = (w2 >> 16) & 0xFF;
-            let flags = (w2 >> 24) & 0xFF;
-            info.gamut = match primaries {
-                0 | 1 => ColorGamut::Srgb,
-                4 => ColorGamut::Bt2020,
-                10 => ColorGamut::DisplayP3,
-                _ => ColorGamut::Srgb,
-            };
-            info.srgb = match transfer {
-                0 => default_srgb,
-                1 => false,
-                2 => true,
-                other => {
-                    return Err(ImageError(format!(
-                        "unsupported KTX2 DFD transferFunction {other} (expected linear or sRGB)"
-                    )));
-                }
-            };
-            info.premultiplied = (flags & 1) != 0;
-            return Ok(info);
+        if vendor_id == 0 && desc_type == 0 {
+            if block_size < 24 {
+                return Err(ImageError("truncated KTX2 basic DFD block".into()));
+            }
+            if basic.is_none() {
+                let w2 = le_u32(dfd, pos + 8);
+                let primaries = (w2 >> 8) & 0xFF;
+                let transfer = (w2 >> 16) & 0xFF;
+                let flags = (w2 >> 24) & 0xFF;
+                let gamut = match primaries {
+                    0 | 1 => ColorGamut::Srgb,
+                    4 => ColorGamut::Bt2020,
+                    10 => ColorGamut::DisplayP3,
+                    _ => ColorGamut::Srgb,
+                };
+                let srgb = match transfer {
+                    0 => default_srgb,
+                    1 => false,
+                    2 => true,
+                    other => {
+                        return Err(ImageError(format!(
+                            "unsupported KTX2 DFD transferFunction {other} (expected linear or sRGB)"
+                        )));
+                    }
+                };
+                let premultiplied = (flags & 1) != 0;
+                basic = Some(DfdInfo { gamut, srgb, premultiplied });
+            }
         }
         pos += block_size;
     }
-    Ok(info)
+    basic.ok_or_else(|| ImageError("missing KTX2 basic DFD block".into()))
 }
 
-/// Validates KTX2 Key/Value Data, rejecting non-top-left `KTXorientation` values (only `"rd"` is
-/// accepted; absent defaults to `"rd"` per the KTX2 specification).
+/// Validates KTX2 Key/Value Data, enforcing 4-byte alignment padding rules, rejecting incomplete
+/// entries or malformed trailing bytes, and rejecting non-top-left `KTXorientation` values (only
+/// `"rd"` is accepted; absent defaults to `"rd"` per the KTX2 specification).
 fn validate_kvd(kvd: &[u8]) -> Result<(), ImageError> {
+    if !kvd.len().is_multiple_of(4) {
+        return Err(ImageError("KTX2 KVD length is not 4-byte aligned".into()));
+    }
     let mut pos = 0usize;
-    while pos + 4 <= kvd.len() {
+    while pos < kvd.len() {
+        if kvd.len() - pos < 4 {
+            return Err(ImageError("truncated KTX2 key/value header".into()));
+        }
         let kv_len = le_u32(kvd, pos) as usize;
         pos += 4;
-        let entry = kvd
-            .get(pos..pos.saturating_add(kv_len))
-            .ok_or_else(|| ImageError("truncated KTX2 key/value entry".into()))?;
-        if let Some(nul) = entry.iter().position(|&b| b == 0) {
-            let key = &entry[..nul];
-            let val = &entry[nul + 1..];
-            if key == b"KTXorientation" {
-                let mut trimmed = val;
-                while let Some(rest) = trimmed.strip_suffix(&[0]) {
-                    trimmed = rest;
-                }
-                if trimmed != b"rd" {
-                    let orient = String::from_utf8_lossy(trimmed);
-                    return Err(ImageError(format!(
-                        "unsupported KTX2 KTXorientation '{orient}' (expected top-left 'rd')"
-                    )));
-                }
-            }
-        }
         let padded = kv_len
             .checked_add(3)
             .map(|v| v & !3)
             .ok_or_else(|| ImageError("KTX2 KVD overflow".into()))?;
-        pos = pos.checked_add(padded).ok_or_else(|| ImageError("KTX2 KVD overflow".into()))?;
+        let entry_end = pos
+            .checked_add(kv_len)
+            .ok_or_else(|| ImageError("KTX2 KVD overflow".into()))?;
+        let padded_end = pos
+            .checked_add(padded)
+            .ok_or_else(|| ImageError("KTX2 KVD overflow".into()))?;
+        if padded_end > kvd.len() {
+            return Err(ImageError("truncated KTX2 key/value entry or alignment padding".into()));
+        }
+        let entry = &kvd[pos..entry_end];
+        if kvd[entry_end..padded_end].iter().any(|&b| b != 0) {
+            return Err(ImageError("non-zero KTX2 KVD alignment padding".into()));
+        }
+        let Some(nul) = entry.iter().position(|&b| b == 0) else {
+            return Err(ImageError("incomplete KTX2 key/value entry (missing NUL)".into()));
+        };
+        if nul == 0 {
+            return Err(ImageError("empty KTX2 key/value key".into()));
+        }
+        let key = &entry[..nul];
+        let val = &entry[nul + 1..];
+        if key == b"KTXorientation" {
+            let mut trimmed = val;
+            while let Some(rest) = trimmed.strip_suffix(&[0]) {
+                trimmed = rest;
+            }
+            if trimmed != b"rd" {
+                let orient = String::from_utf8_lossy(trimmed);
+                return Err(ImageError(format!(
+                    "unsupported KTX2 KTXorientation '{orient}' (expected top-left 'rd')"
+                )));
+            }
+        }
+        pos = padded_end;
     }
     Ok(())
 }
@@ -649,16 +678,18 @@ pub(crate) fn read_file_or_ktx2(
 }
 
 /// Software-decodes a block-compressed mip level (`ASTC` LDR or `BC7`) into tightly packed
-/// `width × height × 4` RGBA8 bytes (sRGB-encoded when `srgb == true`, linear UNORM otherwise).
+/// `width × height × 4` RGBA8 bytes (sRGB-encoded when `srgb == true`, linear UNORM otherwise),
+/// enforcing `max_alloc` before allocating the output buffer.
 pub(crate) fn decode_blocks_to_rgba(
     format: BlockFormat,
     width: u32,
     height: u32,
     blocks: &[u8],
     srgb: bool,
-) -> Vec<u8> {
+    max_alloc: u64,
+) -> Result<Vec<u8>, ImageError> {
     match format {
-        BlockFormat::Astc { w, h } => astc::decode_image(width, height, w, h, blocks, srgb),
-        BlockFormat::Bc7 => bc7::decode_image(width, height, blocks),
+        BlockFormat::Astc { w, h } => astc::decode_image(width, height, w, h, blocks, srgb, max_alloc),
+        BlockFormat::Bc7 => bc7::decode_image(width, height, blocks, max_alloc),
     }
 }

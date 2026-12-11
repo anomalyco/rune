@@ -427,6 +427,9 @@ impl ImageAtlas {
         if let Some(rgba) = self.try_read_block_page_rgba(index) {
             return rgba;
         }
+        if self.find_block_decoded(index).is_some() {
+            return Vec::new();
+        }
         for slot in self.slots.values() {
             if slot.page != index {
                 continue;
@@ -444,6 +447,9 @@ impl ImageAtlas {
                 }
             }
         }
-        vec![0u8; (page.width as usize).saturating_mul(page.height as usize).saturating_mul(4)]
+        match crate::blocks::checked_rgba_bytes(page.width, page.height, crate::MAX_ALLOC) {
+            Ok(len) => vec![0u8; len],
+            Err(_) => Vec::new(),
+        }
     }
 }

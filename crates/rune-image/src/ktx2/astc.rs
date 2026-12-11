@@ -360,7 +360,7 @@ fn hash52(mut p: u32) -> u32 {
     p
 }
 
-fn select_partition(seed: u32, mut x: u32, mut y: u32, part_count: usize, small_block: bool) -> usize {
+pub(super) fn select_partition(seed: u32, mut x: u32, mut y: u32, part_count: usize, small_block: bool) -> usize {
     if small_block {
         x <<= 1;
         y <<= 1;
@@ -382,7 +382,7 @@ fn select_partition(seed: u32, mut x: u32, mut y: u32, part_count: usize, small_
     let (sh1, sh2) = if (s & 1) != 0 {
         (if (s & 2) != 0 { 4 } else { 5 }, if part_count == 3 { 6 } else { 5 })
     } else {
-        (if (s & 2) != 0 { 6 } else { 5 }, if part_count == 3 { 5 } else { 4 })
+        (if part_count == 3 { 6 } else { 5 }, if (s & 2) != 0 { 4 } else { 5 })
     };
     s1 >>= sh1; s2 >>= sh2; s3 >>= sh1; s4 >>= sh2;
     s5 >>= sh1; s6 >>= sh2; s7 >>= sh1; s8 >>= sh2;
@@ -704,23 +704,23 @@ pub(crate) fn decode_block(block: &[u8; 16], bw: usize, bh: usize, srgb: bool, o
                 let ct = dt * y;
                 let gs = (cs * (gw - 1) + 32) >> 6;
                 let gt = (ct * (gh - 1) + 32) >> 6;
-                let js = gs >> 4;
-                let fs = gs & 0xF;
-                let jt = gt >> 4;
-                let ft = gt & 0xF;
+                let js = (gs >> 4).min(gw - 1);
+                let fs = (gs & 0xF) as i32;
+                let jt = (gt >> 4).min(gh - 1);
+                let ft = (gt & 0xF) as i32;
                 let w11 = (fs * ft + 8) >> 4;
                 let w10 = ft - w11;
                 let w01 = fs - w11;
-                let w00 = 16 - fs - ft + w11;
+                let w00 = 16 + w11 - fs - ft;
                 let v00_i = (jt * gw + js) * planes;
                 let v01_i = (jt * gw + (js + 1).min(gw - 1)) * planes;
                 let v10_i = ((jt + 1).min(gh - 1) * gw + js) * planes;
                 let v11_i = ((jt + 1).min(gh - 1) * gw + (js + 1).min(gw - 1)) * planes;
                 let sample = |plane: usize| -> u8 {
-                    let s = w00 * usize::from(raw_weights[v00_i + plane])
-                        + w01 * usize::from(raw_weights[v01_i + plane])
-                        + w10 * usize::from(raw_weights[v10_i + plane])
-                        + w11 * usize::from(raw_weights[v11_i + plane]);
+                    let s = w00 * i32::from(raw_weights[v00_i + plane])
+                        + w01 * i32::from(raw_weights[v01_i + plane])
+                        + w10 * i32::from(raw_weights[v10_i + plane])
+                        + w11 * i32::from(raw_weights[v11_i + plane]);
                     ((s + 8) >> 4) as u8
                 };
                 (sample(0), if mode.dual_plane { sample(1) } else { sample(0) })
@@ -742,15 +742,28 @@ pub(crate) fn decode_block(block: &[u8; 16], bw: usize, bh: usize, srgb: bool, o
     }
 }
 
-/// Decodes a tightly packed row-major ASTC 2D LDR mip level into RGBA8 bytes.
-pub(crate) fn decode_image(width: u32, height: u32, bw: u8, bh: u8, blocks: &[u8], srgb: bool) -> Vec<u8> {
+/// Decodes a tightly packed row-major ASTC 2D LDR mip level into RGBA8 bytes, enforcing
+/// `max_alloc` before allocating the output buffer.
+pub(crate) fn decode_image(
+    width: u32,
+    height: u32,
+    bw: u8,
+    bh: u8,
+    blocks: &[u8],
+    srgb: bool,
+    max_alloc: u64,
+) -> Result<Vec<u8>, crate::ImageError> {
+    let out_len = crate::blocks::checked_rgba_bytes(width, height, max_alloc)?;
     let bw = bw as usize;
     let bh = bh as usize;
+    if bw == 0 || bh == 0 || bw * bh > 144 {
+        return Err(crate::ImageError("invalid ASTC block footprint".into()));
+    }
     let bx = (width as usize).div_ceil(bw);
     let by = (height as usize).div_ceil(bh);
     let w = width as usize;
     let h = height as usize;
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = vec![0u8; out_len];
     let mut scratch = [[0u8; 4]; 144]; // max ASTC block is 12x12 = 144 texels
     for ty in 0..by {
         for tx in 0..bx {
@@ -774,5 +787,5 @@ pub(crate) fn decode_image(width: u32, height: u32, bw: u8, bh: u8, blocks: &[u8
             }
         }
     }
-    out
+    Ok(out)
 }

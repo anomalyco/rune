@@ -270,13 +270,20 @@ pub(crate) fn decode_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
     out
 }
 
-/// Decodes a tightly packed row-major BC7 mip level of size `width × height` into RGBA8 bytes.
-pub(crate) fn decode_image(width: u32, height: u32, blocks: &[u8]) -> Vec<u8> {
-    let bx = width.div_ceil(4) as usize;
-    let by = height.div_ceil(4) as usize;
+/// Decodes a tightly packed row-major BC7 mip level of size `width × height` into RGBA8 bytes,
+/// enforcing `max_alloc` before allocating the output buffer.
+pub(crate) fn decode_image(
+    width: u32,
+    height: u32,
+    blocks: &[u8],
+    max_alloc: u64,
+) -> Result<Vec<u8>, crate::ImageError> {
+    let out_len = crate::blocks::checked_rgba_bytes(width, height, max_alloc)?;
+    let bx = (width as usize).div_ceil(4);
+    let by = (height as usize).div_ceil(4);
     let w = width as usize;
     let h = height as usize;
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = vec![0u8; out_len];
     for ty in 0..by {
         for tx in 0..bx {
             let off = (ty * bx + tx) * 16;
@@ -299,7 +306,7 @@ pub(crate) fn decode_image(width: u32, height: u32, blocks: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

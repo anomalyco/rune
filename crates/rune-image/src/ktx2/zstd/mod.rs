@@ -30,6 +30,7 @@ impl FrameState {
 
 fn decode_literals(
     block: &[u8],
+    max_blk: usize,
     state: &mut FrameState,
     literals: &mut Vec<u8>,
 ) -> Result<usize, ImageError> {
@@ -50,7 +51,7 @@ fn decode_literals(
                 (((v >> 4) & 0xF_FFFF) as usize, 3)
             }
         };
-        if regen > MAX_BLOCK_SIZE {
+        if regen > max_blk {
             return Err(err("literals exceed block limit"));
         }
         if lit_type == 0 {
@@ -84,7 +85,7 @@ fn decode_literals(
             (false, (v & 0x3_FFFF) as usize, ((v >> 18) & 0x3_FFFF) as usize, 5)
         }
     };
-    if regen > MAX_BLOCK_SIZE {
+    if regen > max_blk {
         return Err(err("compressed literals exceed block limit"));
     }
     let payload = block.get(hdr_len..hdr_len + comp).ok_or_else(|| err("truncated compressed literals"))?;
@@ -416,9 +417,10 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
                 2 => {
                     let block = input.get(pos..pos + block_size).ok_or_else(|| err("truncated compressed block"))?;
                     pos += block_size;
-                    let lit_used = decode_literals(block, &mut state, &mut literals)?;
+                    let lit_used = decode_literals(block, max_blk, &mut state, &mut literals)?;
                     let seq_section = block.get(lit_used..).ok_or_else(|| err("missing sequences section"))?;
-                    decode_sequences(seq_section, &literals, &mut state, frame_start, window_size, max_output, &mut out)?;
+                    let block_max_output = max_output.min(out.len().saturating_add(max_blk));
+                    decode_sequences(seq_section, &literals, &mut state, frame_start, window_size, block_max_output, &mut out)?;
                 }
                 _ => return Err(err("reserved block type")),
             }

@@ -574,3 +574,69 @@ fn cpu_boot_paints_ktx2_and_blocks_matching_gpu_and_cpu_backing() {
         }
     }
 }
+
+#[test]
+fn bt2020_block_image_sets_flag_and_converts_gamut_on_cpu_and_gpu() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    // BT.2020 warm orange [200, 120, 60, 255] converts to sRGB ~[237, 105, 40, 255].
+    let blk = astc_void_extent([200, 120, 60, 255], true);
+    let ktx = build_uncompressed_ktx2(158, 8, 8, &[fill_blocks(8, 8, blk)], 4, 2, false);
+    let img = cache.load(ktx);
+    assert_eq!(img.wait(), Ok([8, 8]));
+    assert_eq!(img.gamut(), ColorGamut::Bt2020);
+
+    let mut rt = Runtime::new(
+        img,
+        |img, _| {
+            el().size(8.0, 8.0)
+                .fill(Color::BLACK)
+                .pixels(img.pixels())
+                .image_filter(ImageFilter::Nearest)
+        },
+        (8.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+
+    let img_inst = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == crate::render::KIND_IMAGE)
+        .expect("KIND_IMAGE instance");
+    let flags = (img_inst.params[2] + 0.5) as u32;
+    assert_ne!(
+        flags & crate::render::instance::shader_consts::IMAGE_FLAG_BT2020,
+        0,
+        "BT.2020 block image must emit IMAGE_FLAG_BT2020 (got flags={flags:#x})"
+    );
+
+    let mut bgra = vec![0u8; 8 * 8 * 4];
+    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (8, 8), [0.0; 4]).srgb_blend(true);
+    cpu_boot::CpuPainter::new(1)
+        .paint(&scene, &mut cpu_boot::Target::new(&mut bgra, 8, 8))
+        .unwrap();
+    let at = (4 * 8 + 4) * 4;
+    let cpu_rgb = [bgra[at + 2], bgra[at + 1], bgra[at]];
+    for (c, want) in [237u8, 105, 40].into_iter().enumerate() {
+        assert!(
+            (i32::from(cpu_rgb[c]) - i32::from(want)).abs() <= 2,
+            "BT.2020 CPU ch {c}: got {cpu_rgb:?}, want ~[237, 105, 40]"
+        );
+    }
+
+    if let Some(gpu) = Gpu::test_headless() {
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let mut ren = Renderer::new(&gpu.device, fmt);
+        let off = Offscreen::with_format(&gpu.device, 8, 8, fmt);
+        ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &off, &mut rt);
+        let gpu_rgba = off.read(&gpu.device);
+        let gpu_rgb = [gpu_rgba[at], gpu_rgba[at + 1], gpu_rgba[at + 2]];
+        for c in 0..3 {
+            assert!(
+                (i32::from(cpu_rgb[c]) - i32::from(gpu_rgb[c])).abs() <= 2,
+                "BT.2020 CPU vs GPU mismatch ch {c}: cpu={cpu_rgb:?} vs gpu={gpu_rgb:?}"
+            );
+        }
+    }
+}
