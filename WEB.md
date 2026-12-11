@@ -35,7 +35,7 @@ the script prints raw and gzip wasm sizes. Configure gzip or Brotli on the stati
 the corresponding transfer size.
 
 ```text
-usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names]
+usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
 ```
 
 The script builds with the toolchain's own cargo (`rustup which cargo`), not a `cargo` wrapper
@@ -68,6 +68,34 @@ failed build leaves the page as it was. Each build stages its files in `.next` a
 into place, so a page loading mid-build gets one build's `app.js` and `app_bg.wasm`. Reloading
 resets the app's state unless the app opts in with `App::dev_state(save, restore)`, which carries
 opaque bytes across `--dev --watch` reloads via `sessionStorage` (no-op in release builds).
+
+## Dual WebGPU + WebGL2 builds (`--dual-gpu`)
+
+Enabling WebGL2 (`rune/webgl`) adds wgpu's GLES backend and naga to the wasm binary. To keep the
+WebGPU download slim while still reaching WebGL2-only browsers, pass `--dual-gpu` (or its alias
+`--split-webgl`):
+
+```sh
+scripts/web-build.sh web-hello --dual-gpu --out target/web
+```
+
+`--dual-gpu` builds two wasm variants into the output folder:
+
+- `app.js` + `app_bg.wasm`: the primary WebGPU-only build (without `webgl`).
+- `app-webgl.js` + `app-webgl_bg.wasm`: the WebGL2 fallback build, compiled with the crate's own
+  `webgl` feature if declared in `Cargo.toml`, otherwise `rune/webgl` (override with
+  `--webgl-feature NAME`).
+- `loader.js`: a tiny ES module that probes `navigator.gpu && await navigator.gpu.requestAdapter()`
+  before fetching any wasm. WebGPU browsers download only `app.js` + `app_bg.wasm`; browsers
+  without a working WebGPU adapter download only `app-webgl.js` + `app-webgl_bg.wasm`. Append
+  `?renderer=webgl` (or `?renderer=webgpu`) to the page URL to force a variant for testing.
+
+Custom `--no-html` pages can reuse the generated loader directly:
+
+```js
+import { bootRune } from './loader.js';
+await bootRune();
+```
 
 ## Your own page
 
