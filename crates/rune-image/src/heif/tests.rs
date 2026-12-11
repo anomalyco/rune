@@ -3,8 +3,9 @@ use std::rc::Rc;
 
 use super::guard::ScopedHandle;
 use super::{
-    HeifError, checked_handle_dims, checked_plane_len, checked_rgba_bytes_with,
-    copy_strided_rgb_to_rgba, copy_strided_rgba, is_heif, rgba_with_limits,
+    HeifError, MAX_COMPATIBLE_BRANDS, checked_handle_dims, checked_plane_len,
+    checked_rgba_bytes_with, copy_strided_rgb_to_rgba, copy_strided_rgba, is_heif,
+    rgba_with_limits,
 };
 use crate::{ImageError, ImageLimits, MAX_SIDE};
 
@@ -132,12 +133,60 @@ fn ftyp_sniffing_rejects_truncated_malformed_and_out_of_bounds_boxes() {
     past_ftyp.extend_from_slice(b"heic");
     assert!(!is_heif(&past_ftyp), "bytes after ftyp end must not be sniffed");
 
-    // Compatible brand past the 32-brand scan cap must not be sniffed.
-    let mut too_many = vec![*b"isom"; 32];
+    // Oversized ftyp boxes beyond the compatible-brand ceiling must be rejected even with a HEIF
+    // major brand so scanning stays O(1) bounded and trailing AVIF brands cannot be hidden.
+    let mut too_many = vec![*b"isom"; MAX_COMPATIBLE_BRANDS];
     too_many.push(*b"heic");
     assert!(
         !is_heif(&ftyp_box(b"mp42", &too_many)),
-        "compatible brand scan must stay bounded to 32 entries"
+        "oversized ftyp box past MAX_COMPATIBLE_BRANDS must be rejected"
+    );
+    let mut too_many_avif = vec![*b"isom"; MAX_COMPATIBLE_BRANDS];
+    too_many_avif.push(*b"avif");
+    assert!(
+        !is_heif(&ftyp_box(b"mif1", &too_many_avif)),
+        "oversized ftyp box with HEIF major brand must be rejected"
+    );
+}
+
+#[test]
+fn ftyp_sniffing_excludes_avif_brands_past_entry_32_across_full_box() {
+    for avif_brand in [*b"avif", *b"avis"] {
+        // AVIF brand at index 32 (past the old 32-entry cap) with HEIF major brand.
+        let mut compat_at_32 = vec![*b"isom"; 32];
+        compat_at_32.push(avif_brand);
+        assert!(
+            !is_heif(&ftyp_box(b"mif1", &compat_at_32)),
+            "AVIF brand {avif_brand:?} at index 32 must exclude mif1 container from HEIF"
+        );
+        assert!(
+            !is_heif(&ftyp_box(b"heic", &compat_at_32)),
+            "AVIF brand {avif_brand:?} at index 32 must exclude heic container from HEIF"
+        );
+
+        // AVIF brand at the last allowed compatible-brand slot (MAX_COMPATIBLE_BRANDS - 1).
+        let mut compat_at_end = vec![*b"isom"; MAX_COMPATIBLE_BRANDS - 1];
+        compat_at_end[0] = *b"heic";
+        compat_at_end.push(avif_brand);
+        assert!(
+            !is_heif(&ftyp_box(b"iso8", &compat_at_end)),
+            "AVIF brand {avif_brand:?} at final compatible slot must exclude container from HEIF"
+        );
+    }
+
+    // Pure HEIF compatible brand past entry 32 (within MAX_COMPATIBLE_BRANDS) still matches.
+    let mut heic_at_40 = vec![*b"isom"; 40];
+    heic_at_40.push(*b"heic");
+    assert!(
+        is_heif(&ftyp_box(b"iso8", &heic_at_40)),
+        "HEIF compatible brand within ftyp box ceiling should match"
+    );
+
+    let mut heic_at_end = vec![*b"isom"; MAX_COMPATIBLE_BRANDS - 1];
+    heic_at_end.push(*b"heic");
+    assert!(
+        is_heif(&ftyp_box(b"iso8", &heic_at_end)),
+        "HEIF compatible brand at final allowed slot should match"
     );
 }
 

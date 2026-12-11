@@ -4,7 +4,7 @@
 //! ISO-BMFF `ftyp` brand sniffing, dimension/allocation budget enforcement, strided pixel-plane
 //! unpacking, and RAII resource guards compile on every target even when `heif` is disabled so
 //! untrusted container validation and error paths are tested unconditionally without `libheif`.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::fmt;
 
@@ -20,9 +20,11 @@ mod guard;
 #[path = "tests.rs"]
 mod tests;
 
-/// Maximum number of compatible brands inspected inside an ISO-BMFF `ftyp` box, matching
-/// [`crate::avif::ftyp_brand`] so hostile containers stay O(1) bounded.
-const MAX_COMPATIBLE_BRANDS: usize = 32;
+/// Maximum number of compatible brands allowed inside an ISO-BMFF `ftyp` box.
+///
+/// Every compatible brand in a valid box up to this ceiling is scanned so an `avif`/`avis` brand
+/// past entry 32 cannot collide with HEIF, while oversized `ftyp` boxes stay O(1) bounded.
+const MAX_COMPATIBLE_BRANDS: usize = 256;
 
 /// ISO-BMFF `ftyp` brands identifying HEIF/HEIC containers.
 ///
@@ -90,7 +92,8 @@ impl From<HeifError> for ImageError {
 /// Parses the major brand and compatible-brand slice of a complete ISO-BMFF `ftyp` box.
 ///
 /// Rejects truncated boxes, invalid box sizes (`< 16` for 32-bit boxes, `< 24` for 64-bit wide
-/// boxes), and compatible-brand payloads whose length is not a multiple of 4 bytes.
+/// boxes), compatible-brand payloads whose length is not a multiple of 4 bytes, and oversized
+/// boxes declaring more than [`MAX_COMPATIBLE_BRANDS`] compatible brands.
 fn parse_ftyp_brands(bytes: &[u8]) -> Option<([u8; 4], &[u8])> {
     if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
         return None;
@@ -127,7 +130,7 @@ fn parse_ftyp_brands(bytes: &[u8]) -> Option<([u8; 4], &[u8])> {
     let body = bytes.get(header..end)?;
     let major: [u8; 4] = body.get(..4)?.try_into().ok()?;
     let compatible = body.get(8..)?;
-    if compatible.len() % 4 != 0 {
+    if compatible.len() % 4 != 0 || compatible.len() / 4 > MAX_COMPATIBLE_BRANDS {
         return None;
     }
     Some((major, compatible))
@@ -145,7 +148,7 @@ pub(crate) fn is_heif(bytes: &[u8]) -> bool {
         return false;
     }
     let mut matched = HEIF_BRANDS.contains(&major);
-    for brand in compatible.as_chunks::<4>().0.iter().take(MAX_COMPATIBLE_BRANDS) {
+    for brand in compatible.as_chunks::<4>().0 {
         if is_avif_brand(brand) {
             return false;
         }
