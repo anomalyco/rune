@@ -419,6 +419,16 @@ fn aria_current_str(node: &NodeRef) -> Option<&'static str> {
     }
 }
 
+// Rune (vendor/accesskit_macos.patch): default `AXRoleDescription` when AppKit's
+// role/subrole pair does not distinguish the ARIA role (for example `Role::Feed`,
+// which shares `AXGroup` + `AXApplicationGroup` with `Role::Group`).
+fn default_role_description(role: Role) -> Option<&'static str> {
+    match role {
+        Role::Feed => Some("feed"),
+        _ => None,
+    }
+}
+
 fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
     let role = node.role();
     // TODO: Handle special cases.
@@ -500,7 +510,11 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
             Role::Document => NSAccessibilityGroupRole,
             Role::EmbeddedObject => NSAccessibilityGroupRole,
             Role::Emphasis => NSAccessibilityGroupRole,
-            Role::Feed => NSAccessibilityUnknownRole,
+            // Rune (vendor/accesskit_macos.patch): AppKit's group role (`AXGroup`, with
+            // subrole `AXApplicationGroup` and default role description `"feed"`), matching
+            // W3C Core-AAM instead of `AXUnknown` so VoiceOver can name, enter, and count
+            // articles.
+            Role::Feed => NSAccessibilityGroupRole,
             Role::FigureCaption => NSAccessibilityGroupRole,
             Role::Figure => NSAccessibilityGroupRole,
             Role::Footer => NSAccessibilityGroupRole,
@@ -980,7 +994,10 @@ declare_class!(
         #[method_id(accessibilityRoleDescription)]
         fn role_description(&self) -> Option<Id<NSString>> {
             self.resolve(|node| {
-                if let Some(role_description) = node.role_description() {
+                if let Some(role_description) = node
+                    .role_description()
+                    .or_else(|| default_role_description(node.role()))
+                {
                     Some(NSString::from_str(role_description))
                 } else {
                     unsafe { msg_send_id![super(self), accessibilityRoleDescription] }
@@ -2933,5 +2950,79 @@ mod tests {
             vec![NodeId(11)]
         );
         assert_eq!(row_ids(&ax_row_header_ui_elements(&inner_c).unwrap(), &ctx), vec![]);
+    }
+
+    fn ax_role(node: &PlatformNode) -> String {
+        let role: Id<NSAccessibilityRole> = unsafe { msg_send_id![node, accessibilityRole] };
+        role.to_string()
+    }
+
+    fn ax_subrole(node: &PlatformNode) -> Option<String> {
+        let subrole: Option<Id<NSAccessibilitySubrole>> =
+            unsafe { msg_send_id![node, accessibilitySubrole] };
+        subrole.map(|s| s.to_string())
+    }
+
+    fn ax_role_description(node: &PlatformNode) -> Option<String> {
+        let desc: Option<Id<NSString>> =
+            unsafe { msg_send_id![node, accessibilityRoleDescription] };
+        desc.map(|s| s.to_string())
+    }
+
+    fn ax_title(node: &PlatformNode) -> Option<String> {
+        let title: Option<Id<NSString>> = unsafe { msg_send_id![node, accessibilityTitle] };
+        title.map(|s| s.to_string())
+    }
+
+    #[test]
+    fn feed_exposes_group_role_application_group_subrole_and_feed_role_description() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(3), NodeId(4)]);
+
+        let mut feed = Node::new(Role::Feed);
+        feed.set_label("Posts");
+        feed.set_children(vec![NodeId(2)]);
+
+        let mut article = Node::new(Role::Article);
+        article.set_label("Post 0");
+
+        let mut custom_feed = Node::new(Role::Feed);
+        custom_feed.set_label("Updates");
+        custom_feed.set_role_description("news stream");
+
+        let mut group = Node::new(Role::Group);
+        group.set_label("Plain group");
+
+        let (ctx, _) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), feed),
+                (NodeId(2), article),
+                (NodeId(3), custom_feed),
+                (NodeId(4), group),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        });
+
+        let feed_node = platform_node(&ctx, NodeId(1));
+        assert!(allowed(&feed_node, sel!(accessibilityRole)));
+        assert!(allowed(&feed_node, sel!(accessibilitySubrole)));
+        assert!(allowed(&feed_node, sel!(accessibilityRoleDescription)));
+        assert_eq!(ax_role(&feed_node), unsafe { NSAccessibilityGroupRole }.to_string());
+        assert_eq!(ax_subrole(&feed_node).as_deref(), Some("AXApplicationGroup"));
+        assert_eq!(ax_role_description(&feed_node).as_deref(), Some("feed"));
+        assert_eq!(ax_title(&feed_node).as_deref(), Some("Posts"));
+
+        let custom_node = platform_node(&ctx, NodeId(3));
+        assert_eq!(ax_role(&custom_node), unsafe { NSAccessibilityGroupRole }.to_string());
+        assert_eq!(ax_subrole(&custom_node).as_deref(), Some("AXApplicationGroup"));
+        assert_eq!(ax_role_description(&custom_node).as_deref(), Some("news stream"));
+
+        let group_node = platform_node(&ctx, NodeId(4));
+        assert_eq!(ax_role(&group_node), unsafe { NSAccessibilityGroupRole }.to_string());
+        assert_eq!(ax_subrole(&group_node).as_deref(), Some("AXApplicationGroup"));
+        assert_ne!(ax_role_description(&group_node).as_deref(), Some("feed"));
     }
 }
