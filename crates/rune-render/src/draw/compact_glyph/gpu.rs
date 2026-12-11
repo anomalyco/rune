@@ -10,6 +10,7 @@ use rune_staging::{GrowBuffer, Staging};
 use super::super::classify::{COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
 use super::COMPACT_GLYPH_BUFFER_MIN_BYTES;
+pub use super::build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
 use super::pipeline::{get_or_build_base, get_or_build_pipeline, supports_compact_glyphs};
 use super::{COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphStyle};
 use crate::pipelines::cache::UberKey;
@@ -82,65 +83,6 @@ impl CompactGpuSync {
     }
 }
 
-/// Explicit per-renderer lifecycle state of the `24 B` compact gray-glyph stream.
-pub enum CompactGlyphState {
-    /// Not yet allocated on the GPU; holds a reusable CPU planning scratch so frames with zero
-    /// eligible runs (e.g. all-LCD or outline text) allocate nothing.
-    Inactive(CompactGlyphPlan),
-    /// Compact pipeline and GPU buffers are built and active.
-    Active(Box<CompactGlyphGpu>),
-    /// Device limits are insufficient or shader/pipeline compilation failed for the active uber
-    /// layout; stays on the wide `128 B` stream without retrying every frame.
-    Unsupported,
-}
-
-impl Default for CompactGlyphState {
-    fn default() -> Self {
-        Self::Inactive(CompactGlyphPlan::default())
-    }
-}
-
-impl CompactGlyphState {
-    #[inline]
-    pub fn active(&self) -> Option<&CompactGlyphGpu> {
-        match self {
-            Self::Active(cg) => Some(cg),
-            Self::Inactive(_) | Self::Unsupported => None,
-        }
-    }
-
-    #[inline]
-    pub fn active_mut(&mut self) -> Option<&mut CompactGlyphGpu> {
-        match self {
-            Self::Active(cg) => Some(cg),
-            Self::Inactive(_) | Self::Unsupported => None,
-        }
-    }
-
-    #[inline]
-    pub fn is_active(&self) -> bool {
-        matches!(self, Self::Active(_))
-    }
-
-    #[inline]
-    pub fn is_unsupported(&self) -> bool {
-        matches!(self, Self::Unsupported)
-    }
-
-    /// Drops active GPU buffers back to [`Self::Inactive`] (preserving [`Self::Unsupported`]),
-    /// returning whether any wide-skipped ranges were held.
-    pub fn reset_to_inactive(&mut self) -> bool {
-        match std::mem::replace(self, Self::Inactive(CompactGlyphPlan::default())) {
-            Self::Active(cg) => !cg.wide_skipped.is_empty(),
-            Self::Inactive(_) => false,
-            Self::Unsupported => {
-                *self = Self::Unsupported;
-                false
-            }
-        }
-    }
-}
-
 /// Per-renderer GPU resources, cached pipelines, and incremental upload state for the `24 B`
 /// compact gray-glyph stream. Allocated lazily on the first frame containing an eligible run.
 pub struct CompactGlyphGpu {
@@ -159,11 +101,11 @@ pub struct CompactGlyphGpu {
     pub vertex_buffer: GrowBuffer,
     pub style_buffer: wgpu::Buffer,
     pub style_bind_group: wgpu::BindGroup,
-    style_bgl: wgpu::BindGroupLayout,
+    pub(super) style_bgl: wgpu::BindGroupLayout,
     style_block_stride: u64,
     style_capacity_blocks: u32,
     pub pipeline: wgpu::RenderPipeline,
-    extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(super) extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     gauge: procwatch::Lease,
 }
 
@@ -184,7 +126,7 @@ impl CompactGlyphGpu {
         })
     }
 
-    fn style_bind(
+    pub(super) fn style_bind(
         device: &wgpu::Device,
         style_bgl: &wgpu::BindGroupLayout,
         buffer: &wgpu::Buffer,
@@ -220,6 +162,51 @@ impl CompactGlyphGpu {
         (buffer, bind_group)
     }
 
+    pub(super) fn from_parts(
+        device: &wgpu::Device,
+        style_bgl: wgpu::BindGroupLayout,
+        pipeline: wgpu::RenderPipeline,
+        extra_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    ) -> Self {
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(4);
+        let style_block_stride = COMPACT_STYLE_BLOCK_BYTES.next_multiple_of(align);
+        let style_capacity_blocks = 1u32;
+        let (style_buffer, style_bind_group) = Self::style_buffer_and_bind(
+            device,
+            &style_bgl,
+            style_capacity_blocks,
+            style_block_stride,
+        );
+        let vertex_buffer = GrowBuffer::new(
+            device,
+            "compact glyphs",
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            std::mem::size_of::<CompactGlyphInstance>(),
+            256,
+            0,
+        );
+        Self {
+            plan: CompactGlyphPlan::default(),
+            sync: CompactGpuSync::Unsynced,
+            wide_skipped: Vec::new(),
+            new_skipped_scratch: Vec::new(),
+            flushed_ranges_scratch: Vec::new(),
+            prev_glyphs: Vec::new(),
+            prev_styles: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            last_uploaded: rune_core::time::now(),
+            vertex_buffer,
+            style_buffer,
+            style_bind_group,
+            style_bgl,
+            style_block_stride,
+            style_capacity_blocks,
+            pipeline,
+            extra_pipelines,
+            gauge: procwatch::Lease::empty(&crate::upload::UPLOADS_GAUGE),
+        }
+    }
+
     pub fn try_new(
         device: &wgpu::Device,
         uber_key: UberKey,
@@ -240,43 +227,12 @@ impl CompactGlyphGpu {
             let p = get_or_build_pipeline(device, uber_key, &mut base, extra_fmt)?;
             extra_pipelines.push((extra_fmt, p));
         }
-        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(4);
-        let style_block_stride = COMPACT_STYLE_BLOCK_BYTES.next_multiple_of(align);
-        let style_capacity_blocks = 1u32;
-        let (style_buffer, style_bind_group) = Self::style_buffer_and_bind(
+        Some(Self::from_parts(
             device,
-            &base.style_bgl,
-            style_capacity_blocks,
-            style_block_stride,
-        );
-        let vertex_buffer = GrowBuffer::new(
-            device,
-            "compact glyphs",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            std::mem::size_of::<CompactGlyphInstance>(),
-            256,
-            0,
-        );
-        Some(Self {
-            plan: CompactGlyphPlan::default(),
-            sync: CompactGpuSync::Unsynced,
-            wide_skipped: Vec::new(),
-            new_skipped_scratch: Vec::new(),
-            flushed_ranges_scratch: Vec::new(),
-            prev_glyphs: Vec::new(),
-            prev_styles: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            last_uploaded: rune_core::time::now(),
-            vertex_buffer,
-            style_buffer,
-            style_bind_group,
-            style_bgl: base.style_bgl,
-            style_block_stride,
-            style_capacity_blocks,
+            base.style_bgl,
             pipeline,
             extra_pipelines,
-            gauge: procwatch::Lease::empty(&crate::upload::UPLOADS_GAUGE),
-        })
+        ))
     }
 
     /// Drives [`CompactGpuSync::step`] and applies the returned cleanup effect.

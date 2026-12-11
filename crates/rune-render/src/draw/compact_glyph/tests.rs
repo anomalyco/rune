@@ -10,8 +10,10 @@ use bytemuck::Zeroable as _;
 
 use super::gpu::diff_and_sync_glyph_shadow;
 use super::{
-    COMPACT_MAX_STYLES, CompactGlyphInstance, CompactGlyphPlan, MIN_COMPACT_GLYPH_RUN,
-    affects_compact_plan, can_bypass_compact_for_shadow_spans, span_overlaps_ranges,
+    COMPACT_MAX_STYLES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphState,
+    CompactLifecycleEffect, CompactLifecycleEvent, MIN_COMPACT_GLYPH_RUN, WIDE_COALESCE_MIN_HOLES,
+    WIDE_COALESCE_MIN_SPAN, affects_compact_plan, can_bypass_compact_for_shadow_spans,
+    should_coalesce_wide_span, span_overlaps_ranges,
 };
 use crate::upload::block_hash::diff_shadow_with;
 use crate::{Instance, KIND_GLYPH, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP, shader_consts};
@@ -587,4 +589,129 @@ fn upload_delta_prefix_skip_and_shadow_sync() {
     // 9. Empty slice clears shadow without upload.
     assert_eq!(diff_and_sync_glyph_shadow(&[], &mut prev, false, 0), None);
     assert!(prev.is_empty());
+}
+
+#[test]
+fn should_coalesce_wide_span_enforces_span_holes_and_fragment_thresholds() {
+    assert_eq!(WIDE_COALESCE_MIN_SPAN, 512);
+    assert_eq!(WIDE_COALESCE_MIN_HOLES, 4);
+
+    // 1. Small span (< 512) never coalesces even with many holes.
+    let small_holes = [10u32..30, 40..60, 70..90, 100..120, 130..150];
+    assert!(!should_coalesce_wide_span(&(0..511), &small_holes));
+
+    // 2. Large span with < 4 holes does not coalesce.
+    let three_holes = [10u32..60, 100..160, 200..260];
+    assert!(!should_coalesce_wide_span(&(0..600), &three_holes));
+
+    // 3. Large span covered by >= 4 adjacent holes (0 wide slots, e.g. 64-style blocks) must NOT
+    //    coalesce so pure-glyph spans keep writing 0 wide bytes.
+    let adjacent = [0u32..150, 150..300, 300..450, 450..600];
+    assert!(!should_coalesce_wide_span(&(0..600), &adjacent));
+
+    // 4. Large span with >= 4 adjacent holes and only 2 wide fragments does not coalesce.
+    let two_frags = [10u32..150, 150..300, 300..450, 450..590];
+    assert!(!should_coalesce_wide_span(&(0..600), &two_frags));
+
+    // 5. Large span with >= 4 intersecting holes and >= 4 wide fragments coalesces.
+    let fragmented = [10u32..60, 80..140, 160..220, 240..300];
+    assert!(should_coalesce_wide_span(&(0..512), &fragmented));
+    assert!(should_coalesce_wide_span(
+        &(10..600),
+        &[0u32..20, 30..100, 110..200, 210..300]
+    ));
+
+    // 6. Holes outside the span are ignored.
+    let outside = [0u32..20, 30..50, 60..80, 90..110, 800..850];
+    assert!(!should_coalesce_wide_span(&(200..750), &outside));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compact_lifecycle_state_machine_transitions_and_cancels_in_flight_builds() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::CompactGlyphBuilding;
+
+    let mut state = CompactGlyphState::default();
+    assert!(!state.is_active() && !state.is_building() && !state.is_unsupported());
+
+    // Inactive -> Building -> ResetToInactive cancels worker and returns to Inactive.
+    let cancel1 = Arc::new(AtomicBool::new(false));
+    let job1 = Box::new(CompactGlyphBuilding::test_stub(
+        CompactGlyphPlan::default(),
+        Arc::clone(&cancel1),
+    ));
+    assert_eq!(
+        state.step(CompactLifecycleEvent::BuildStarted(job1)),
+        CompactLifecycleEffect::None
+    );
+    assert!(state.is_building() && !cancel1.load(Ordering::Acquire));
+    assert!(!state.reset_to_inactive());
+    assert!(
+        cancel1.load(Ordering::Acquire),
+        "reset_to_inactive must cancel in-flight build"
+    );
+    assert!(!state.is_building() && !state.is_unsupported());
+
+    // Building -> UberChanged { supported: true } cancels stale worker and returns to Inactive.
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let job2 = Box::new(CompactGlyphBuilding::test_stub(
+        CompactGlyphPlan::default(),
+        Arc::clone(&cancel2),
+    ));
+    assert_eq!(
+        state.step(CompactLifecycleEvent::BuildStarted(job2)),
+        CompactLifecycleEffect::None
+    );
+    assert_eq!(
+        state.step(CompactLifecycleEvent::UberChanged { supported: true }),
+        CompactLifecycleEffect::None
+    );
+    assert!(cancel2.load(Ordering::Acquire));
+    assert!(!state.is_building() && !state.is_unsupported());
+
+    // Building -> Failed transitions to Unsupported and cancels; Unsupported stays sticky across
+    // ResetToInactive and BuildStarted until UberChanged { supported: true }.
+    let cancel3 = Arc::new(AtomicBool::new(false));
+    let job3 = Box::new(CompactGlyphBuilding::test_stub(
+        CompactGlyphPlan::default(),
+        Arc::clone(&cancel3),
+    ));
+    assert_eq!(
+        state.step(CompactLifecycleEvent::BuildStarted(job3)),
+        CompactLifecycleEffect::None
+    );
+    assert_eq!(
+        state.step(CompactLifecycleEvent::Failed),
+        CompactLifecycleEffect::None
+    );
+    assert!(cancel3.load(Ordering::Acquire));
+    assert!(state.is_unsupported());
+    assert!(!state.reset_to_inactive());
+    assert!(state.is_unsupported());
+
+    let cancel4 = Arc::new(AtomicBool::new(false));
+    let job4 = Box::new(CompactGlyphBuilding::test_stub(
+        CompactGlyphPlan::default(),
+        Arc::clone(&cancel4),
+    ));
+    assert_eq!(
+        state.step(CompactLifecycleEvent::BuildStarted(job4)),
+        CompactLifecycleEffect::None
+    );
+    assert!(
+        cancel4.load(Ordering::Acquire),
+        "ignored BuildStarted in Unsupported drops job"
+    );
+    assert!(state.is_unsupported());
+
+    assert_eq!(
+        state.step(CompactLifecycleEvent::UberChanged { supported: true }),
+        CompactLifecycleEffect::None
+    );
+    assert!(!state.is_unsupported() && !state.is_building() && !state.is_active());
 }

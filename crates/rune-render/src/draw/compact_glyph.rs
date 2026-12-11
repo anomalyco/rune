@@ -12,6 +12,7 @@
 //! binds the dynamic `4 KiB` uniform style block — requiring zero vertex-stage storage buffers
 //! and fitting 4x under WebGL2 / GLES 3.0's 16 KiB `MAX_UNIFORM_BLOCK_SIZE` floor.
 
+pub mod build;
 pub mod gpu;
 pub mod pipeline;
 mod plan;
@@ -27,9 +28,10 @@ use super::classify::{
 };
 use crate::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
 
-pub use gpu::{
-    CompactGlyphGpu, CompactGlyphState, CompactGpuSync, CompactSyncEffect, CompactSyncEvent,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub use build::CompactGlyphBuilding;
+pub use build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
+pub use gpu::{CompactGlyphGpu, CompactGpuSync, CompactSyncEffect, CompactSyncEvent};
 pub use pipeline::supports_compact_glyphs;
 pub use plan::CompactGlyphPlan;
 
@@ -326,6 +328,54 @@ pub(crate) fn can_bypass_compact_for_shadow_spans(
         }
     }
     true
+}
+
+/// Minimum dirty wide span length (in instances) before fragmented wide writes around
+/// compact glyph runs coalesce into a single contiguous `Staging::write_buffer`.
+pub const WIDE_COALESCE_MIN_SPAN: usize = 512;
+
+/// Minimum intersecting skipped compact runs and resulting wide sub-write fragments inside a
+/// large dirty span before coalescing into a single contiguous wide write.
+pub const WIDE_COALESCE_MIN_HOLES: usize = 4;
+
+/// Returns `true` when `span` is large (`>= WIDE_COALESCE_MIN_SPAN`) and sorted, disjoint
+/// `excluded` ranges intersect it at least [`WIDE_COALESCE_MIN_HOLES`] times while splitting
+/// it into at least [`WIDE_COALESCE_MIN_HOLES`] non-empty wide fragments.
+///
+/// Stops early once both thresholds are reached. Adjacent excluded runs with zero wide slots
+/// between them (e.g. consecutive 64-style compact blocks) produce zero wide fragments and
+/// return `false`, avoiding unnecessary wide uploads on pure-glyph spans.
+#[inline]
+pub fn should_coalesce_wide_span(span: &Range<usize>, excluded: &[Range<u32>]) -> bool {
+    if span.len() < WIDE_COALESCE_MIN_SPAN || excluded.len() < WIDE_COALESCE_MIN_HOLES {
+        return false;
+    }
+    let start_u32 = span.start as u32;
+    let mut idx = excluded.partition_point(|r| r.end <= start_u32);
+    let mut cursor = span.start;
+    let mut holes = 0usize;
+    let mut fragments = 0usize;
+    while let Some(ex) = excluded.get(idx)
+        && (ex.start as usize) < span.end
+    {
+        let ex_start = ex.start as usize;
+        let ex_end = ex.end as usize;
+        if ex_start > cursor {
+            fragments += 1;
+        }
+        if ex_end > cursor {
+            holes += 1;
+            cursor = cursor.max(ex_end.min(span.end));
+        }
+        if holes >= WIDE_COALESCE_MIN_HOLES && fragments >= WIDE_COALESCE_MIN_HOLES {
+            return true;
+        }
+        idx += 1;
+    }
+    if cursor < span.end {
+        fragments += 1;
+    }
+    holes >= WIDE_COALESCE_MIN_HOLES && fragments >= WIDE_COALESCE_MIN_HOLES
 }
 
 /// Emits every non-excluded subrange of `range` against sorted, disjoint `excluded` ranges.

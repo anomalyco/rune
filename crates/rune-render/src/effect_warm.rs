@@ -33,9 +33,10 @@ pub use set::PrewarmEffects;
 
 use super::{Renderer, backdrop_blur, breaker};
 #[cfg(not(target_arch = "wasm32"))]
-use super::{Blend, dxbc, layer_blur};
+use super::{Blend, BlendMode, dxbc, layer_blur, layers};
 
-/// Warmed pipelines for isolated layers (`breaker::Feature::Isolation`).
+/// Warmed pipelines for isolated layers (`breaker::Feature::Isolation`), including lazy affine
+/// and linear-mask composite pipelines for `BlendMode::Normal`.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct WarmedIsolation {
     /// Uber pipeline targeting `Renderer::layer_format()`.
@@ -43,6 +44,18 @@ pub struct WarmedIsolation {
     /// Layer composite pipelines using the `"vs"` vertex entry; empty when `vertex_entry == "vs"`
     /// because the renderer clones its main / `extra` pipelines instead of compiling duplicates.
     pub composites: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    /// Lazy affine/perspective composite pipelines prewarmed for `format` and `layer_format`.
+    pub affine: Option<layers::affine::AffinePipelines>,
+    /// Lazy linear-mask composite pipelines prewarmed for `format` and `layer_format`.
+    pub mask: Option<layers::mask::MaskPipelines>,
+}
+
+/// Warmed pipelines for blurred layers (`breaker::Feature::LayerBlur`), including progressive
+/// `ScrollFade::blur` strip pipelines for `BlendMode::Normal`.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct WarmedLayerBlur {
+    pub blur: layer_blur::Pipeline,
+    pub scroll_fade_blur: Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
 }
 
 /// Pipelines the background worker has handed over so far, held aside until first use. The
@@ -54,7 +67,7 @@ pub struct WarmedEffects {
     pub reported: PrewarmEffects,
     pub isolation: Option<Result<WarmedIsolation, String>>,
     pub plus_lighter: Option<Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String>>,
-    pub layer_blur: Option<Result<layer_blur::Pipeline, String>>,
+    pub layer_blur: Option<Result<WarmedLayerBlur, String>>,
     pub backdrop_blur: Option<backdrop_blur::WarmedBackdropBlur>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub refused: Option<breaker::Feature>,
@@ -480,6 +493,17 @@ impl EffectWarm {
             };
             if ended { self.worker_ended(); }
         }
+        match &mut self.state {
+            State::Warming { .. } => Some(&mut self.partial),
+            State::Ready(warmed) => Some(warmed),
+            State::Idle | State::Consumed => None,
+        }
+    }
+
+    /// Non-claiming peek into already-delivered warmed effects without blocking or claiming an
+    /// unstarted effect away from the background worker.
+    fn peek_warmed(&mut self) -> Option<&mut WarmedEffects> {
+        self.poll();
         match &mut self.state {
             State::Warming { .. } => Some(&mut self.partial),
             State::Ready(warmed) => Some(warmed),

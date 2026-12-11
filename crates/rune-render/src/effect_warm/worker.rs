@@ -25,14 +25,17 @@ fn checked_build<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn build_isolation(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
+    bind_layout: &wgpu::BindGroupLayout,
     shader: &mut Option<dxbc::Shaders>,
     uber_key: crate::pipelines::cache::UberKey,
     format: wgpu::TextureFormat,
     layer_format: wgpu::TextureFormat,
     vertex_entry: &'static str,
+    cancelled: &dyn Fn() -> bool,
     #[cfg(any(test, feature = "test-hooks"))] refuse: Option<breaker::Feature>,
 ) -> Result<WarmedIsolation, String> {
     use crate::pipelines::cache;
@@ -45,7 +48,7 @@ fn build_isolation(
     let target_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry, blend: Blend::SourceOver };
     let mut local_shader = shader.clone();
     let mut any_rebuilt = false;
-    let built = checked_build(device, || {
+    let (target, composites) = checked_build(device, || {
         let mut build = |fmt, entry| {
             let (p, rebuilt) = Renderer::build_uber_pipeline_lazy(device, uber_key, layout, &mut local_shader, fmt, entry, Blend::SourceOver);
             any_rebuilt |= rebuilt;
@@ -76,7 +79,7 @@ fn build_isolation(
             }
             list
         };
-        WarmedIsolation { target, composites }
+        (target, composites)
     })?;
     if let Some(s) = local_shader {
         if any_rebuilt && let Some(c) = &device_cache {
@@ -87,15 +90,46 @@ fn build_isolation(
         }
     }
     if let Some(c) = &device_cache {
-        c.put_uber_pipeline(target_key, built.target.clone());
-        for (fmt, pipe) in &built.composites {
+        c.put_uber_pipeline(target_key, target.clone());
+        for (fmt, pipe) in &composites {
             c.put_uber_pipeline(
                 cache::UberPipelineKey { uber: uber_key, format: *fmt, vertex_entry: "vs", blend: Blend::SourceOver },
                 pipe.clone(),
             );
         }
     }
-    Ok(built)
+    let affine = if !refused && !cancelled() {
+        checked_build(device, || {
+            let mut a = layers::affine::AffinePipelines::new(device, bind_layout);
+            a.ensure(device, format, BlendMode::Normal);
+            if layer_format != format && !cancelled() {
+                a.ensure(device, layer_format, BlendMode::Normal);
+            }
+            a.drop_shader_module();
+            a
+        })
+        .ok()
+    } else {
+        None
+    };
+    let mask = if !refused && !cancelled() {
+        checked_build(device, || {
+            let mut m = layers::mask::MaskPipelines::new(device, bind_layout);
+            m.ensure(device, format, BlendMode::Normal);
+            if layer_format != format && !cancelled() {
+                m.ensure(device, layer_format, BlendMode::Normal);
+            }
+            m.drop_shader_module();
+            m
+        })
+        .ok()
+    } else {
+        None
+    };
+    if affine.is_some() || mask.is_some() {
+        cache::flush_pipeline_cache_async(device);
+    }
+    Ok(WarmedIsolation { target, composites, affine, mask })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -159,9 +193,12 @@ fn build_plus_lighter(
 #[cfg(not(target_arch = "wasm32"))]
 fn build_layer_blur(
     device: &wgpu::Device,
+    bind_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
     layer_format: wgpu::TextureFormat,
+    cancelled: &dyn Fn() -> bool,
     #[cfg(any(test, feature = "test-hooks"))] refuse: Option<breaker::Feature>,
-) -> Result<layer_blur::Pipeline, String> {
+) -> Result<WarmedLayerBlur, String> {
     use crate::pipelines::cache;
     #[cfg(any(test, feature = "test-hooks"))]
     let refused = refuse == Some(breaker::Feature::LayerBlur);
@@ -170,14 +207,38 @@ fn build_layer_blur(
     let target_format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_format };
     let precompiled = cache::pass_precompiled();
     let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
-    if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_layer_blur(target_format, precompiled)) {
-        return Ok(cached);
+    let blur = if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_layer_blur(target_format, precompiled)) {
+        cached
+    } else {
+        let built = checked_build(device, || layer_blur::Pipeline::new_uncached(device, target_format))?;
+        if let Some(c) = &device_cache {
+            c.put_layer_blur(target_format, precompiled, built.clone());
+        }
+        built
+    };
+    let scroll_fade_blur = if !refused && !cancelled() {
+        checked_build(device, || {
+            let mut sfb = layers::scroll_fade_blur::ScrollFadeBlurPipelines::new(device, bind_layout);
+            sfb.ensure_pass1(device, layer_format);
+            if cancelled() {
+                return None;
+            }
+            sfb.ensure_pass2(device, format, BlendMode::Normal);
+            if layer_format != format && !cancelled() {
+                sfb.ensure_pass2(device, layer_format, BlendMode::Normal);
+            }
+            sfb.drop_shader_modules();
+            Some(sfb)
+        })
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    if scroll_fade_blur.is_some() {
+        cache::flush_pipeline_cache_async(device);
     }
-    let built = checked_build(device, || layer_blur::Pipeline::new_uncached(device, target_format))?;
-    if let Some(c) = &device_cache {
-        c.put_layer_blur(target_format, precompiled, built.clone());
-    }
-    Ok(built)
+    Ok(WarmedLayerBlur { blur, scroll_fade_blur })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -257,7 +318,7 @@ fn run_worker(job: WarmJob) {
         };
         if effect == PrewarmEffects::ISOLATION {
             part.isolation = Some(build_isolation(
-                &device, &layout, &mut shader, uber_key, format, layer_format, vertex_entry,
+                &device, &layout, &bind_layout, &mut shader, uber_key, format, layer_format, vertex_entry, &cancelled,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else if effect == PrewarmEffects::PLUS_LIGHTER {
@@ -269,7 +330,7 @@ fn run_worker(job: WarmJob) {
             // Release cloned uber ShaderModule refcount before compiling standalone blur passes.
             shader = None;
             part.layer_blur = Some(build_layer_blur(
-                &device, layer_format,
+                &device, &bind_layout, format, layer_format, &cancelled,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else {
@@ -461,6 +522,12 @@ impl Renderer {
                                 self.layers.pipelines.push((fmt, pipe));
                             }
                         }
+                        if self.layers.affine.is_none() {
+                            self.layers.affine = iso.affine;
+                        }
+                        if self.layers.mask.is_none() {
+                            self.layers.mask = iso.mask;
+                        }
                         let formats: Vec<_> = [self.format]
                             .into_iter()
                             .chain(self.extra.iter().map(|(f, _)| *f))
@@ -486,8 +553,11 @@ impl Renderer {
             breaker::Feature::LayerBlur => {
                 let result = warmed.layer_blur.take()?;
                 match result {
-                    Ok(pipe) => {
-                        self.layers.blur = Some(pipe);
+                    Ok(warmed_blur) => {
+                        self.layers.blur = Some(warmed_blur.blur);
+                        if self.layers.scroll_fade_blur.pipelines.is_none() {
+                            self.layers.scroll_fade_blur.pipelines = warmed_blur.scroll_fade_blur;
+                        }
                         breaker::Verdict::Now(None)
                     }
                     Err(why) => breaker::Verdict::Now(Some(why)),
@@ -505,6 +575,19 @@ impl Renderer {
         _feature: breaker::Feature,
     ) -> Option<breaker::Verdict> {
         None
+    }
+
+    /// Non-blockingly harvests pre-compiled `ScrollFade::blur` pipelines from a settled
+    /// `PrewarmEffects::LAYER_BLUR` item without claiming or disturbing `layer_blur::Pipeline`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn harvest_warmed_scroll_fade_blur(
+        &mut self,
+    ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
+        let warmed = self.effect_warm.peek_warmed()?;
+        let Ok(lb) = warmed.layer_blur.as_mut()? else {
+            return None;
+        };
+        lb.scroll_fade_blur.take()
     }
 
     /// Harvests pre-compiled `BackdropBlur` pipelines if the worker built them (waiting for the

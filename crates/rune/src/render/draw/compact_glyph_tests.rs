@@ -485,7 +485,14 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         let wide_stats = wide_r.take_glyph_pack_stats();
         assert_eq!(wide_stats.compact_drawn_runs, 0, "wide reference must not draw compact");
 
-        let compact_pixels = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &instances, use_ui_prepare);
+        let mut compact_pixels = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &instances, use_ui_prepare);
+        if compact_r.compact_glyphs.is_building() {
+            let fallback_stats = compact_r.take_glyph_pack_stats();
+            assert_eq!(fallback_stats.compact_drawn_runs, 0, "{format:?}: wide fallback draws 0 compact runs while building");
+            assert_eq!(compact_pixels, wide_pixels, "{format:?}: wide fallback while building must match 0-LSB");
+            compact_r.wait_compact_glyphs();
+            compact_pixels = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &instances, use_ui_prepare);
+        }
         let compact_stats = compact_r.take_glyph_pack_stats();
         assert_eq!(compact_stats.compact_drawn_runs, 2, "{format:?}: expected 2 compact runs (page 0 + page 1)");
         assert_eq!(compact_stats.compact_drawn_glyphs, 26, "{format:?}: expected 14 + 12 compact glyphs");
@@ -548,7 +555,13 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         rt_c.frame(0.0);
 
         let wide_px = render_pixels(&gpu, &mut wide_r, &mut rt_w.text.atlas, &target_w, &rt_w.instances, true);
-        let compact_px = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
+        let mut compact_px = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
+        if compact_r.compact_glyphs.is_building() {
+            assert_eq!(compact_px, wide_px, "scale={scale}: wide fallback while building must match 0-LSB");
+            compact_r.wait_compact_glyphs();
+            let _ = compact_r.take_glyph_pack_stats();
+            compact_px = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
+        }
         let stats = compact_r.take_glyph_pack_stats();
         assert!(
             stats.compact_drawn_glyphs >= MIN_COMPACT_GLYPH_RUN as u64,
@@ -595,7 +608,13 @@ fn compact_nonzero_style_block_patched_layer_and_pose_roundtrip_match_0_lsb() {
     compact_r.set_glyph_pack_telemetry(true);
 
     let wide_mb = render_pixels(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &multi_block, true);
-    let compact_mb = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
+    let mut compact_mb = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
+    if compact_r.compact_glyphs.is_building() {
+        assert_eq!(compact_mb, wide_mb, "wide fallback while building multi-block must match 0-LSB");
+        compact_r.wait_compact_glyphs();
+        let _ = compact_r.take_glyph_pack_stats();
+        compact_mb = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
+    }
     let mb_stats = compact_r.take_glyph_pack_stats();
     assert_eq!(mb_stats.compact_drawn_runs, 2, "76 unique styles must split across 2 style blocks");
     assert_eq!(mb_stats.compact_drawn_glyphs, 76);
@@ -719,6 +738,11 @@ fn compact_gray_glyph_stream_cuts_upload_bytes_and_tracks_residency_and_trim() {
     let mut compact_r = Renderer::new(device, OFFSCREEN_FORMAT);
     compact_r.set_glyph_pack_telemetry(true);
     compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
+    if compact_r.compact_glyphs.is_building() {
+        compact_r.wait_compact_glyphs();
+        compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
+    }
+    assert!(compact_r.compact_glyphs.is_active());
     let _ = compact_r.take_glyph_pack_stats();
 
     let unchanged_before = compact_r.uploads.stats().bytes;
@@ -755,11 +779,100 @@ fn compact_gray_glyph_stream_cuts_upload_bytes_and_tracks_residency_and_trim() {
         assert!(cg.plan.is_empty() && cg.wide_skipped.is_empty());
     }
 
-    // Hidden rest (`give_back(true)`) releases compact GPU buffers cleanly; next frame recovers.
+    // Hidden rest (`give_back(true)`) releases compact GPU buffers cleanly; next frame hits
+    // `DevicePipelineCache` synchronously in O(1) without re-spawning background compilation.
     let images = crate::pixels::ImageAtlas::default();
     compact_r.give_back(true, &mut text.atlas.resident_caches, &images);
     assert!(!compact_r.compact_glyphs.is_active());
     compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
     assert!(compact_r.compact_glyphs.is_active());
     assert!(ATLAS_SIZE <= u16::MAX as u32);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let (u0, v0) = seed_atlas_patterns(&mut text, false);
+    let size = (256u32, 128u32);
+
+    let small: Vec<Instance> = (0..16)
+        .map(|i| gray_glyph(i as f32 * 10.0, 8.0, 10.0, 12.0, u0 as f32, v0 as f32, [0.9, 0.95, 1.0, 1.0]))
+        .collect();
+
+    // 1. Cold device cache: Frame 1 compiles asynchronously off the UI thread and notifies wake;
+    //    even an unchanged Frame 2 promotes cleanly from Building -> Active.
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let wake = crate::live::Wake::new(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::AcqRel);
+    }));
+    let mut r1 = Renderer::new(device, OFFSCREEN_FORMAT);
+    r1.set_frame_wake(&wake);
+    r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
+    assert!(r1.compact_glyphs.is_building(), "cold compact glyph pipeline must build off the UI thread");
+    r1.wait_compact_glyphs();
+    assert!(wakes.load(Ordering::Acquire) >= 1, "completed compact glyph build must notify frame_wake");
+    r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
+    assert!(r1.compact_glyphs.is_active(), "unchanged frame after build completion must promote to Active");
+
+    // 2. Warm device cache: a second renderer activates synchronously on Frame 1 (0 ms stall).
+    let target_c = Offscreen::with_format(device, size.0, size.1, OFFSCREEN_FORMAT);
+    let mut r2 = Renderer::new(device, OFFSCREEN_FORMAT);
+    let _ = render_pixels(&gpu, &mut r2, &mut text.atlas, &target_c, &small, true);
+    assert!(r2.compact_glyphs.is_active(), "warm DevicePipelineCache hit must activate synchronously");
+
+    // 3. Multi-format promotion to an uncached format transitions Active -> Building non-blockingly,
+    //    then promotes cleanly once background compilation completes.
+    r1.set_format(device, OFFSCREEN_FORMAT_LINEAR);
+    assert!(r1.compact_glyphs.is_building(), "uncached format promotion must build off the UI thread");
+    r1.wait_compact_glyphs();
+    r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
+    assert!(r1.compact_glyphs.is_active(), "promoted format must return to Active after background build");
+
+    // 4. Large full-view / tab-switch dirty span (>= 512 instances, 20 interleaved compact runs):
+    //    coalesces into one wide Staging::write_buffer instead of 21+ fragmented wide writes, while
+    //    preserving 0-LSB pixel parity against a wide-only renderer.
+    let mut tab_view = Vec::with_capacity(620);
+    for row in 0..20 {
+        let y = (row % 8) as f32 * 14.0;
+        tab_view.push(rect_inst(0.0, y, 256.0, 12.0, [0.12, 0.14, 0.18, 1.0]));
+        for col in 0..25 {
+            tab_view.push(gray_glyph(
+                4.0 + col as f32 * 9.0,
+                y,
+                8.0,
+                12.0,
+                u0 as f32,
+                v0 as f32,
+                [0.92, 0.94, 0.98, 1.0],
+            ));
+        }
+        tab_view.push(rect_inst(240.0, y, 8.0, 10.0, [0.25, 0.30, 0.40, 1.0]));
+    }
+    assert!(tab_view.len() >= super::compact_glyph::WIDE_COALESCE_MIN_SPAN);
+    let before_writes = r2.uploads.stats().writes;
+    let target_w = Offscreen::with_format(device, size.0, size.1, OFFSCREEN_FORMAT);
+    let mut wide_r = Renderer::new(device, OFFSCREEN_FORMAT);
+    wide_r.set_compact_glyphs_enabled(false);
+    let mut text_w = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let _ = seed_atlas_patterns(&mut text_w, false);
+
+    let px_c = render_pixels(&gpu, &mut r2, &mut text.atlas, &target_c, &tab_view, true);
+    let writes = r2.uploads.stats().writes - before_writes;
+    assert!(
+        writes <= 4,
+        "large fragmented dirty span must coalesce wide writes instead of 20+ fragments (writes={writes})"
+    );
+    let px_w = render_pixels(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &tab_view, true);
+    assert_eq!(px_c, px_w, "coalesced wide upload + compact glyph draw must match wide 0-LSB");
 }

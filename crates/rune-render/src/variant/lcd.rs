@@ -1,6 +1,7 @@
 //! Windfoil's subpixel (dual-source) pipeline for the window ([`Lcd`]): started the first frame
-//! text draws subpixel masks, from shipped bytecode at once where it matches, else compiled on a
-//! thread of its own while subpixel text draws grayscale.
+//! text draws subpixel masks, taken immediately from `DevicePipelineCache` on a hit, else built
+//! on a background thread (including shipped DXBC PSO creation on Windows) while subpixel text
+//! draws grayscale.
 
 use super::*;
 
@@ -9,8 +10,9 @@ use super::*;
 /// second output. Layers keep the plain pipeline, so text in them draws grayscale.
 pub enum Lcd {
     Unbuilt,
-    /// No shipped bytecode takes it here, so its WGSL compiles on a thread of its own (FXC takes
-    /// about a minute for it on a Windows laptop) and subpixel text draws grayscale meanwhile.
+    /// Pipeline creation (shipped DXBC PSO or WGSL compilation) runs on a background thread so
+    /// the UI thread never stalls inside `FrameStage::GlyphAtlas`; subpixel text draws grayscale
+    /// meanwhile and switches as soon as `frame_wake` triggers the next frame.
     #[cfg(not(target_arch = "wasm32"))]
     Building(std::sync::mpsc::Receiver<Result<wgpu::RenderPipeline, String>>),
     Built(wgpu::RenderPipeline),
@@ -20,10 +22,11 @@ pub enum Lcd {
 
 impl Renderer {
     /// Whether this frame's subpixel text can blend by channel, starting the pipeline the first
-    /// time it's asked: from the shipped bytecode at once where it matches, else compiled on a
-    /// thread, which `frame_wake` tells when it's done. Until then subpixel text draws grayscale.
-    /// `want`: this frame's text draws subpixel masks. A compile already running is collected
-    /// either way, since text draws grayscale while it runs.
+    /// time it's asked: taken from `DevicePipelineCache` in O(1) when already cached, else built on
+    /// a background thread (even when DXBC matches on Windows) which notifies `frame_wake` when
+    /// ready. Until then subpixel text draws grayscale. `want`: this frame's text draws subpixel
+    /// masks. A compile already running is collected either way, since text draws grayscale while
+    /// it runs.
     pub fn lcd_ready(&mut self, device: &wgpu::Device, want: bool) -> bool {
         if want && matches!(self.lcd, Lcd::Unbuilt) && self.uber.outlines().is_some() {
             self.lcd = match self.start_lcd(device) {
@@ -88,17 +91,10 @@ impl Renderer {
         if let Some(pipeline) = device_cache.as_ref().and_then(|c| c.get_lcd_pipeline(lcd_key)) {
             return Ok(Lcd::Built(pipeline));
         }
-        let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
-        #[cfg(target_os = "windows")]
-        if let Some((_shaders, pipeline)) = dxbc::uber_dual(device, |shader| lcd_pipeline(device, &layout, format, entry, shader)) {
-            if let Some(c) = &device_cache {
-                c.put_lcd_pipeline(lcd_key, pipeline.clone());
-            }
-            return Ok(Lcd::Built(pipeline));
-        }
         #[cfg(target_arch = "wasm32")]
         {
+            let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
             let res = if let Some(shaders) = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
                 crate::shader_check::checked_sync(device, || lcd_pipeline(device, &layout, format, entry, &shaders))
                     .map(|pipeline| (shaders, pipeline))
@@ -106,13 +102,13 @@ impl Renderer {
             } else {
                 compile(device, &wgsl, |shader| lcd_pipeline(device, &layout, format, entry, shader))
             };
-            return res.map(|(shaders, pipeline)| {
+            res.map(|(shaders, pipeline)| {
                 if let Some(c) = &device_cache {
                     c.put_lcd_shader(false, shaders);
                     c.put_lcd_pipeline(lcd_key, pipeline.clone());
                 }
                 Lcd::Built(pipeline)
-            });
+            })
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -121,18 +117,33 @@ impl Renderer {
             std::thread::Builder::new()
                 .name("rune-subpixel-shader".into())
                 .spawn(move || {
+                    #[cfg(target_os = "windows")]
+                    if let Some((_shaders, pipeline)) = dxbc::uber_dual(&device, |shader| {
+                        lcd_pipeline(&device, &layout, format, entry, shader)
+                    }) {
+                        if let Some(c) = &device_cache {
+                            c.put_lcd_pipeline(lcd_key, pipeline.clone());
+                        }
+                        sent.send(Ok(pipeline)).ok();
+                        if let Some(wake) = wake { wake.notify(); }
+                        return;
+                    }
                     let built = if let Some(shaders) = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
                         crate::shader_check::checked_sync(&device, || lcd_pipeline(&device, &layout, format, entry, &shaders))
                             .map(|pipeline| (shaders, pipeline))
                             .map_err(String::from)
                     } else {
-                        compile(&device, &wgsl, |shader| lcd_pipeline(&device, &layout, format, entry, shader))
+                        match dual_wgsl() {
+                            Some(wgsl) => compile(&device, &wgsl, |shader| lcd_pipeline(&device, &layout, format, entry, shader)),
+                            None => Err("shader.wgsl's fragment entry moved".into()),
+                        }
                     };
                     let pipeline = built.map(|(shaders, pipeline)| {
                         if let Some(c) = &device_cache {
                             c.put_lcd_shader(false, shaders);
                             c.put_lcd_pipeline(lcd_key, pipeline.clone());
                         }
+                        cache::flush_pipeline_cache_async(&device);
                         pipeline
                     });
                     // A renderer dropped meanwhile has no receiver: nothing to tell.
