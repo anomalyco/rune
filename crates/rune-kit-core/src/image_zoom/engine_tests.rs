@@ -133,3 +133,87 @@ fn image_zoom_observe_layout_ignores_jitter_and_reset_preserves_auto_size() {
     assert_eq!(z.scale(), 1.0);
     assert_eq!(z.measured_size(), Some([720.0, 500.0]));
 }
+
+#[test]
+fn image_zoom_measure_clamps_scale_and_pan_when_viewport_enlarges() {
+    let mut z = ImageZoom::new();
+    let mut tx = Tx::default();
+    z.set_reduced_motion(true);
+
+    // 2000x2000 in 140x124 (side = 8pt => body = 124x124, minus 2*12pt PAD = 100x100) => 5% fit.
+    let (small_body, _) = z.measure([140.0, 124.0], [2000.0, 2000.0], 0.0);
+    z.zoom_at(20.0, [small_body[2] / 2.0, small_body[3] / 2.0], &mut tx);
+    assert!((z.scale() - 20.0).abs() < 1e-4, "expected 20x at 5% fit, got {}", z.scale());
+
+    // Enlarge to 100% fit (2200x2200 => max_scale drops from 160x to 8x) => scale clamps to 8x.
+    z.measure([2200.0, 2200.0], [2000.0, 2000.0], 0.0);
+    assert!((z.max_scale() - 8.0).abs() < 1e-5);
+    assert!((z.scale() - 8.0).abs() < 1e-5, "scale must clamp to 8x at 100% fit, got {}", z.scale());
+    assert!(!z.can_zoom_in() && z.can_zoom_out());
+    assert_eq!(z.pan_live().get(), z.offset());
+
+    // Spring target was clamped too: one zoom_out immediately steps below 8x.
+    z.zoom_out(&mut tx);
+    assert!(z.scale() < 8.0 - 1.0, "zoom_out after clamp must step down from 8x, got {}", z.scale());
+
+    // Verify pan also re-clamps when max-zoomed at 5% fit and enlarged to 100% fit.
+    let (small_body, _) = z.measure([140.0, 124.0], [2000.0, 2000.0], 0.0);
+    z.zoom_at(1000.0, [small_body[2] / 2.0, small_body[3] / 2.0], &mut tx);
+    z.pan_by([10_000.0, -10_000.0], &mut tx);
+    assert!(z.offset()[0] > 7900.0 && z.offset()[1] < -7900.0);
+
+    let (large_body, large_fitted) = z.measure([2200.0, 2200.0], [2000.0, 2000.0], 0.0);
+    assert!((z.scale() - 8.0).abs() < 1e-5);
+    let lim_x = ((large_fitted[0] * 8.0 - large_body[2]) / 2.0).max(0.0);
+    let lim_y = ((large_fitted[1] * 8.0 - large_body[3]) / 2.0).max(0.0);
+    let off = z.offset();
+    assert!((off[0] - lim_x).abs() < 1e-2 && (off[1] + lim_y).abs() < 1e-2, "re-clamped off: {off:?}");
+    assert_eq!(z.pan_live().get(), off);
+}
+
+#[test]
+fn image_zoom_wheel_and_magnify_ignore_non_finite_deltas_and_coords() {
+    let mut z = ImageZoom::new();
+    let mut tx = Tx::default();
+    z.set_reduced_motion(true);
+    let (body, _) = z.measure([800.0, 600.0], [1600.0, 1200.0], 56.0);
+    let (cx, cy) = (body[2] / 2.0, body[3] / 2.0);
+    z.zoom_at(2.0, [cx, cy], &mut tx);
+    z.pan_by([30.0, -20.0], &mut tx);
+    let saved_scale = z.scale();
+    let saved_off = z.offset();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        // Plain wheel pan ignores non-finite deltas.
+        assert!(z.wheel(WheelEvent::new(bad, 10.0).at(cx, cy), &mut tx));
+        assert!(z.wheel(WheelEvent::new(10.0, bad).at(cx, cy), &mut tx));
+        // Pinch wheel ignores non-finite deltas and pointer coordinates.
+        assert!(z.wheel(WheelEvent::new(0.0, bad).at(cx, cy).mods(cmd), &mut tx));
+        assert!(z.wheel(WheelEvent::new(0.0, 10.0).at(bad, cy).mods(cmd), &mut tx));
+        assert!(z.wheel(WheelEvent::new(0.0, 10.0).at(cx, bad).mods(cmd), &mut tx));
+        // Magnify (trackpad and wheel-synthesised) ignores non-finite deltas and coords.
+        assert!(z.magnify(MagnifyEvent::new(bad).at(cx, cy), &mut tx));
+        assert!(z.magnify(MagnifyEvent::new(bad).at(cx, cy).wheel(true), &mut tx));
+        assert!(z.magnify(MagnifyEvent::new(0.2).at(bad, cy), &mut tx));
+        assert!(z.magnify(MagnifyEvent::new(0.2).at(cx, bad), &mut tx));
+
+        assert_eq!(z.scale(), saved_scale);
+        assert_eq!(z.offset(), saved_off);
+        assert_eq!(z.pan_live().get(), saved_off);
+        assert!(z.scale().is_finite() && z.offset().iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn image_zoom_actual_size_and_level_agree_for_tiny_positive_fit_ratio() {
+    let mut z = ImageZoom::new();
+    let mut tx = Tx::default();
+    z.set_reduced_motion(true);
+
+    // 1e10 x 1e10 in 800x600 => fit_ratio < f32::EPSILON.
+    z.measure([800.0, 600.0], [1.0e10, 1.0e10], 56.0);
+    z.actual_size(&mut tx);
+    assert!(z.scale().is_finite() && z.scale() <= z.max_scale());
+    assert_eq!(z.level(), 100);
+}

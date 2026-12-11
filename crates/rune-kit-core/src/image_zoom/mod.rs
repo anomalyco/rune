@@ -59,7 +59,7 @@ const AUTO_SIZE_EPS: f32 = 0.5;
 /// One preview's zoom: its gestures and the springs that hold the view.
 pub struct ImageZoom {
     state: State,
-    glide: Glide,
+    glide: Cell<Glide>,
     /// What the last view measured: the fitted image and its viewport, and how far the fit
     /// shrinks the image.
     bounds: Cell<ZoomBounds>,
@@ -75,7 +75,7 @@ impl Default for ImageZoom {
     fn default() -> ImageZoom {
         ImageZoom {
             state: State::default(),
-            glide: Glide::default(),
+            glide: Cell::default(),
             bounds: Cell::default(),
             fit_ratio: Cell::default(),
             reduced_motion: Cell::default(),
@@ -89,16 +89,16 @@ impl ImageZoom {
     pub fn new() -> ImageZoom { ImageZoom::default() }
 
     /// The view as it shows now.
-    pub fn view(&self) -> ZoomView { self.glide.shown() }
+    pub fn view(&self) -> ZoomView { self.glide.get().shown() }
 
     /// The zoom as a percentage of the image's natural size, as the zoom bar shows it.
-    pub fn level(&self) -> u32 { (self.view().scale * self.fit_ratio.get().max(f32::EPSILON) * 100.0).round() as u32 }
+    pub fn level(&self) -> u32 { (self.view().scale * self.fit_ratio.get().max(0.0) * 100.0).round() as u32 }
 
     /// Whether the image shows above fit.
     pub fn zoomed(&self) -> bool { self.view().scale > 1.0 }
 
     /// Zoomed in (or on its way there), the first Escape zooms back out instead of closing.
-    pub fn owns_escape(&self) -> bool { self.glide.goal().scale > 1.0 }
+    pub fn owns_escape(&self) -> bool { self.glide.get().goal().scale > 1.0 }
 
     /// Whether a pan holds the pointer.
     pub fn dragging(&self) -> bool { gesture::dragging(&self.state) }
@@ -113,7 +113,7 @@ impl ImageZoom {
     /// same frame still flies or fades it out.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let State::Gliding { gesture, last } = self.state else { return false };
-        let moving = self.glide.step(now - last);
+        let moving = self.glide.get_mut().step(now - last);
         self.sync_pan();
         self.state = State::Gliding { gesture, last: now };
         if moving {
@@ -125,7 +125,8 @@ impl ImageZoom {
         true
     }
 
-    /// Read-only live pan handle for custom chrome (`.live_offset(zoom.pan_live())`).
+    /// Live pan offset binding for custom chrome (`.live_offset(zoom.pan_live())`). Managed by
+    /// [`ImageZoom`]; prefer [`Self::pan_by`] over mutating directly.
     pub fn pan_live(&self) -> &Live<[f32; 2]> { &self.pan }
 
     /// Current displayed scale relative to fit (`1.0` at fit).
@@ -144,10 +145,10 @@ impl ImageZoom {
     pub fn max_scale(&self) -> f32 { self.bounds.get().max_scale.max(1.0) }
 
     /// Whether the target scale is below [`Self::max_scale`].
-    pub fn can_zoom_in(&self) -> bool { self.glide.goal().scale < self.max_scale() }
+    pub fn can_zoom_in(&self) -> bool { self.glide.get().goal().scale < self.max_scale() }
 
     /// Whether the target scale is above [`Self::min_scale`].
-    pub fn can_zoom_out(&self) -> bool { self.glide.goal().scale > 1.0 }
+    pub fn can_zoom_out(&self) -> bool { self.glide.get().goal().scale > 1.0 }
 
     /// Last flex-measured container size observed by [`Preview::build_auto`], if any.
     pub fn measured_size(&self) -> Option<[f32; 2]> { self.auto_size }
@@ -183,8 +184,8 @@ impl ImageZoom {
     /// to `[min_scale, max_scale]`. Eases unless reduced motion is active.
     pub fn actual_size(&mut self, tx: &mut Tx) {
         let fit = self.fit_ratio.get();
-        let target = if fit > 0.0 { 1.0 / fit } else { 1.0 };
-        let goal = self.glide.goal();
+        let target = if fit > 0.0 { (1.0 / fit).min(self.max_scale()) } else { 1.0 };
+        let goal = self.glide.get().goal();
         self.ease(math::zoom_at(goal, target, [0.0, 0.0], &self.bounds.get()), tx);
     }
 
@@ -234,28 +235,29 @@ impl ImageZoom {
     }
 
     fn step_by(&mut self, factor: f32, tx: &mut Tx) {
-        let goal = self.glide.goal();
+        let goal = self.glide.get().goal();
         self.ease(math::zoom_at(goal, goal.scale * factor, [0.0, 0.0], &self.bounds.get()), tx);
     }
 
     /// A double-click at `at` (viewport-centre points): 100% about the pointer, or back to fit.
     fn detail(&mut self, at: [f32; 2], tx: &mut Tx) {
-        if self.glide.goal().scale > 1.0 { return self.fit(tx); }
-        let to = math::zoom_at(self.glide.goal(), math::detail_scale(self.fit_ratio.get()), at, &self.bounds.get());
+        let goal = self.glide.get().goal();
+        if goal.scale > 1.0 { return self.fit(tx); }
+        let to = math::zoom_at(goal, math::detail_scale(self.fit_ratio.get()), at, &self.bounds.get());
         self.ease(to, tx);
     }
 
     /// Pinch, wheel and drag follow the hand directly and take over from an eased zoom.
     fn follow(&mut self, to: ZoomView, tx: &mut Tx) {
         self.run(Event::Follow { zoomed: to.scale > 1.0 }, tx);
-        self.glide = Glide::snap(to);
+        self.glide.set(Glide::snap(to));
         self.sync_pan();
         tx.instant();
     }
 
     fn ease(&mut self, to: ZoomView, tx: &mut Tx) {
         if self.reduced_motion.get() { return self.follow(to, tx); }
-        self.glide.set(to);
+        self.glide.get_mut().set(to);
         self.run(Event::GlideStart { now: tx.clock() }, tx);
     }
 
@@ -293,8 +295,13 @@ impl ImageZoom {
         let [nw, nh] = natural.map(|v| if v.is_finite() { v.max(1.0) } else { 1.0 });
         let k = ((body[2] - 2.0 * PAD).max(1.0) / nw).min((body[3] - 2.0 * PAD).max(1.0) / nh).min(1.0);
         let fitted = [nw * k, nh * k];
+        let bounds = ZoomBounds { width: fitted[0], height: fitted[1], viewport_width: body[2], viewport_height: body[3], max_scale: math::max_scale(k) };
         self.fit_ratio.set(k);
-        self.bounds.set(ZoomBounds { width: fitted[0], height: fitted[1], viewport_width: body[2], viewport_height: body[3], max_scale: math::max_scale(k) });
+        self.bounds.set(bounds);
+        let mut glide = self.glide.get();
+        glide.clamp(&bounds);
+        self.glide.set(glide);
+        self.sync_pan();
         (body, fitted)
     }
 
@@ -339,13 +346,22 @@ impl ImageZoom {
     }
 
     /// Handles a wheel event on the body: Ctrl/Cmd + wheel zooms about the pointer, plain wheel
-    /// (and Ctrl/Cmd + Option + wheel) pans.
+    /// (and Ctrl/Cmd + Option + wheel) pans. Ignores non-finite deltas or pointer coordinates.
     pub fn wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
+        let pinch = (e.mods.ctrl || e.mods.cmd) && !e.mods.alt;
+        if pinch {
+            if !e.dy.is_finite() || !e.x.is_finite() || !e.y.is_finite() {
+                tx.live_only();
+                return true;
+            }
+        } else if !e.dx.is_finite() || !e.dy.is_finite() {
+            tx.live_only();
+            return true;
+        }
         let was_still = !self.gliding();
         let was_dragging = self.dragging();
         let b = self.bounds.get();
         let v = math::clamp_view(self.view(), &b);
-        let pinch = (e.mods.ctrl || e.mods.cmd) && !e.mods.alt;
         let to = if pinch {
             // Off macOS a pinch is a Ctrl + wheel; a browser's wheel runs the other way.
             math::zoom_at(v, v.scale * math::wheel_zoom_factor(-e.dy), self.centred([e.x, e.y]), &b)
@@ -360,12 +376,18 @@ impl ImageZoom {
     }
 
     /// Handles a pinch-magnify gesture on the body about the gesture's pointer coordinates.
+    /// Ignores non-finite deltas or pointer coordinates.
     pub fn magnify(&mut self, e: rune::MagnifyEvent, tx: &mut Tx) -> bool {
-        let v = self.view();
+        if !e.delta.is_finite() || !e.x.is_finite() || !e.y.is_finite() {
+            tx.live_only();
+            return true;
+        }
+        let b = self.bounds.get();
+        let v = math::clamp_view(self.view(), &b);
         // A browser's `deltaY`: Ctrl + wheel's own, or what Chromium makes of a macOS pinch.
         let delta_y = if e.wheel { -e.delta * 200.0 } else { -100.0 * (1.0 + e.delta).max(0.01).ln() };
         let factor = math::wheel_zoom_factor(delta_y);
-        let to = math::zoom_at(v, v.scale * factor, self.centred([e.x, e.y]), &self.bounds.get());
+        let to = math::zoom_at(v, v.scale * factor, self.centred([e.x, e.y]), &b);
         self.follow(to, tx);
         true
     }
