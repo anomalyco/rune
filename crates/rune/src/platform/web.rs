@@ -26,6 +26,7 @@ pub(crate) mod health;
 mod input;
 mod islands;
 mod lifecycle;
+mod location;
 mod page;
 mod page_fonts;
 mod pipelines;
@@ -90,8 +91,54 @@ pub fn open_url_same_tab(url: &str) -> Result<(), String> {
     let url = crate::open_url::check_same_tab(url).map_err(|e| e.to_string())?;
     let resolved = platform::resolve_link(&url).map_err(|e| format!("{e:?}"))?;
     let href = resolved.get(0).as_string().unwrap_or_default();
-    if resolved.get(1).is_truthy() && page::route(&href) { return Ok(()); }
+    if resolved.get(1).is_truthy() && page::route(&href) {
+        let synced = platform::sync_location();
+        if !synced.is_empty() {
+            page::sync_url(&synced);
+        }
+        return Ok(());
+    }
     platform::assign_link(&href).map_err(|e| format!("{e:?}"))
+}
+
+/// The browser page's current URL (`window.location.href`), or `None` when unavailable.
+///
+/// Safe to call at startup (for example inside `App::init` for deep links) or outside a view.
+/// Inside a view, prefer [`Cx::current_url`](crate::Cx::current_url), which stays synchronized
+/// across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url` and rebuilds views and
+/// memos automatically.
+pub fn current_url() -> Option<String> {
+    let href = platform::current_url();
+    (!href.is_empty()).then_some(href)
+}
+
+pub(crate) fn push_url_resolved(url: &str) -> Result<String, String> {
+    let url = crate::open_url::check_history_url(url).map_err(|e| e.to_string())?;
+    let href = platform::push_url(&url).map_err(|e| format!("{e:?}"))?;
+    page::sync_url(&href);
+    Ok(href)
+}
+
+pub(crate) fn replace_url_resolved(url: &str) -> Result<String, String> {
+    let url = crate::open_url::check_history_url(url).map_err(|e| e.to_string())?;
+    let href = platform::replace_url(&url).map_err(|e| format!("{e:?}"))?;
+    page::sync_url(&href);
+    Ok(href)
+}
+
+/// Pushes a same-origin URL onto browser history via `history.pushState` and synchronizes
+/// [`Cx::current_url`](crate::Cx::current_url) without re-firing `App::on_url_change`.
+/// Rejects malformed, non-HTTP(S), and cross-origin URLs cleanly (catching `SecurityError`).
+pub fn push_url(url: &str) -> Result<(), String> {
+    push_url_resolved(url).map(|_| ())
+}
+
+/// Replaces the current browser history entry with a same-origin URL via `history.replaceState`
+/// and synchronizes [`Cx::current_url`](crate::Cx::current_url) without re-firing
+/// `App::on_url_change`. Rejects malformed, non-HTTP(S), and cross-origin URLs cleanly (catching
+/// `SecurityError`).
+pub fn replace_url(url: &str) -> Result<(), String> {
+    replace_url_resolved(url).map(|_| ())
 }
 
 #[derive(Clone, Copy)]
@@ -342,6 +389,7 @@ struct Running {
     #[cfg(debug_assertions)]
     _dev_state: Option<dev_state::Guard>,
     _font_watch: page_fonts::FontWatch,
+    _location_watch: location::LocationWatch,
     _menus: crate::native_menu::MenuGuard,
     shortcuts: crate::shortcuts::Guard,
     input: input::Bridge,
@@ -557,6 +605,9 @@ impl Browser {
             wake.clone(),
             live_wake.clone(),
         );
+        if let Some(href) = current_url() {
+            app.rt_mut().set_current_url(Some(&href));
+        }
         let frame_reports = crate::frame::encoded::FrameReports::with_observability(
             on_frame_encoded,
             observability.wants_stages(),
@@ -656,6 +707,15 @@ impl Browser {
         let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));
         let font_proxy = self.proxy.clone();
         let _font_watch = page_fonts::FontWatch::start(move || { font_proxy.send_event(Wake::App).ok(); });
+        let _location_watch = location::LocationWatch::start(Rc::downgrade(&self.running), window.clone());
+        let (sync_running, sync_window) = (Rc::downgrade(&self.running), window.clone());
+        page::set_url_sync(move |href| {
+            let Some(rc) = sync_running.upgrade() else { return };
+            let Ok(mut guard) = rc.try_borrow_mut() else { return };
+            if let Some(r) = &mut *guard && r.sync_programmatic_url(href) {
+                sync_window.request_redraw();
+            }
+        });
         let in_canvas = windows::WebWindows::new(
             "main",
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
@@ -671,7 +731,7 @@ impl Browser {
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture, in_canvas,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
-            late_fonts, fonts: page_fonts, cursor, lifecycle, #[cfg(debug_assertions)] _dev_state, _font_watch, _menus: menus, shortcuts });
+            late_fonts, fonts: page_fonts, cursor, lifecycle, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts });
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {

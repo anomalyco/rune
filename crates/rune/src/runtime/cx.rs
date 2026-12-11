@@ -85,6 +85,7 @@ impl PrimaryPointer {
 pub(crate) struct CxCore {
     pub(super) env: Env,
     pub(super) window_key: Option<Rc<str>>,
+    pub(super) current_url: Option<Rc<str>>,
     pub(super) a11y_active: bool,
     pub(super) a11y_read: std::cell::Cell<bool>,
     pub(super) titlebar_inset: f32,
@@ -289,6 +290,7 @@ impl CxCore {
     cx_core_methods! { @pointer hover_none, touch_controls }
 
     pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
+    pub(crate) fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
     pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
         backdrop.is_supported_in(self.window_backdrop_supported)
     }

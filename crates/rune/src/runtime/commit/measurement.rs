@@ -10,6 +10,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) a11y_view: Option<&'a mut Option<bool>>,
     pub(in crate::runtime) env: Env,
     pub(in crate::runtime) window_key: Option<Rc<str>>,
+    pub(in crate::runtime) current_url: Option<Rc<str>>,
     pub(in crate::runtime) viewport: (f32, f32),
     pub(in crate::runtime) window_size: (f32, f32),
     pub(in crate::runtime) viewport_metrics: cx::viewport::ViewportMetrics,

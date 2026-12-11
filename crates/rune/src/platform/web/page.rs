@@ -22,6 +22,7 @@ struct Page {
     /// The app to start once the running one has gone.
     next: Option<(Quitting, Start)>,
     router: Option<std::rc::Rc<dyn Fn(&str) -> bool>>,
+    sync_url: Option<std::rc::Rc<dyn Fn(&str)>>,
     host: Option<ActiveHost>,
 }
 
@@ -93,6 +94,7 @@ pub(super) fn vacate() {
     let next = PAGE.with_borrow_mut(|page| {
         page.live = None;
         page.router = None;
+        page.sync_url = None;
         page.host = None;
         page.next.take()
     });
@@ -107,6 +109,22 @@ pub(super) fn vacate() {
 pub(super) fn route(href: &str) -> bool {
     let router = PAGE.with_borrow(|page| page.router.clone());
     router.is_some_and(|route| route(href))
+}
+
+/// Registers the running app's URL sync callback so direct `rune::web::push_url` /
+/// `rune::web::replace_url` calls update `Cx::current_url` outside a frame.
+pub(super) fn set_url_sync(sync: impl Fn(&str) + 'static) {
+    PAGE.with_borrow_mut(|page| {
+        page.sync_url = Some(std::rc::Rc::new(sync));
+    });
+}
+
+/// Synchronizes the running app's cached current URL after a programmatic history update.
+pub(super) fn sync_url(href: &str) {
+    let sync = PAGE.with_borrow(|page| page.sync_url.clone());
+    if let Some(sync) = sync {
+        sync(href);
+    }
 }
 
 /// What Rune changed on the page, to put back when the app ends.

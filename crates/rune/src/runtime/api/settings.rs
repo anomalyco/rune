@@ -40,6 +40,10 @@ impl<S: 'static> Runtime<S> {
         /// [`Tx::window_key`]. Returns `None` for a standalone headless `Runtime` unless set with
         /// [`Self::set_window_key`].
         pub fn window_key() -> Option<&str>;
+        /// The browser page's current URL reported by [`Cx::current_url`], seeded on web startup
+        /// and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url`.
+        /// Returns `None` on native unless set via [`Self::set_current_url`].
+        pub fn current_url() -> Option<&str>;
         pub(crate) fn system_accent() -> crate::SystemAccent;
         /// Whether menu access-key underline cues are currently visible on this window.
         pub fn keyboard_cues() -> bool;
@@ -167,6 +171,10 @@ impl<S: 'static> Runtime<S> {
         /// assert!(rt.find("panel-1").is_some());
         /// ```
         pub fn set_window_key(key: Option<&str>);
+        /// Sets what [`Cx::current_url`] and [`Self::current_url`] report in headless tests
+        /// without invoking [`App::on_url_change`](crate::App::on_url_change), marking the view
+        /// and its memos dirty when it changes. Empty strings normalize to `None`.
+        pub fn set_current_url(url: Option<&str>);
         /// Sets the host dark-mode preference reflected in [`Self::env`] and
         /// [`Cx::system_dark`](crate::Cx::system_dark), marking the view dirty when it changes.
         pub fn set_system_dark(dark: bool);
@@ -571,6 +579,15 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_languages(&mut self, languages: impl IntoIterator<Item = impl AsRef<str>>) {
         self.core_mut().set_languages(languages.into_iter().map(|s| s.as_ref().to_owned()).collect());
+    }
+
+    /// Delivers a browser-like history navigation (`popstate` / `hashchange`) to this runtime in
+    /// headless tests: updates [`Cx::current_url`] / [`Self::current_url`] and invokes
+    /// [`App::on_url_change`](crate::App::on_url_change) when `url` is non-empty and differs
+    /// from the current URL.
+    /// Consecutive identical URLs are deduplicated and return `false`.
+    pub fn notify_url_change(&mut self, url: &str) -> bool {
+        self.with_scoped_driver(|core, app| core.notify_url_change(app, url))
     }
 
     /// Replaces the entire per-script fallback font map across every runtime on this thread

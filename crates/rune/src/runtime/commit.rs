@@ -8,6 +8,7 @@ macro_rules! measurement {
         Measurement {
             env: $core.env,
             window_key: $core.host.window_key.clone(),
+            current_url: $core.host.current_url.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
             pointer_locked: $core.pointer_locked(),
             pointer_mode: $core.pointer_mode(),

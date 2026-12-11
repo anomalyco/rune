@@ -15,6 +15,16 @@ extern "C" {
     pub(crate) fn resolve_link(url: &str) -> Result<js_sys::Array, JsValue>;
     #[wasm_bindgen(catch, js_name = assignLink)]
     pub(crate) fn assign_link(href: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = currentUrl)]
+    pub(crate) fn current_url() -> String;
+    #[wasm_bindgen(catch, js_name = pushUrl)]
+    pub(crate) fn push_url(url: &str) -> Result<String, JsValue>;
+    #[wasm_bindgen(catch, js_name = replaceUrl)]
+    pub(crate) fn replace_url(url: &str) -> Result<String, JsValue>;
+    #[wasm_bindgen(js_name = syncLocation)]
+    pub(crate) fn sync_location() -> String;
+    #[wasm_bindgen(js_name = watchLocation)]
+    pub(crate) fn watch_location(callback: &js_sys::Function) -> js_sys::Function;
     /// Resolves to the `Uint8Array` body of `url`, relative to the page.
     #[wasm_bindgen(js_name = fetchBytes)]
     pub(crate) fn fetch_bytes(url: &str) -> js_sys::Promise;

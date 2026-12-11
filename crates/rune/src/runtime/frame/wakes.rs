@@ -187,6 +187,39 @@ impl RuntimeCore {
         changed
     }
 
+    /// Delivers a browser history URL change (`popstate` / `hashchange`): updates
+    /// [`Cx::current_url`](crate::Cx::current_url) and invokes
+    /// [`App::on_url_change`](crate::App::on_url_change) when `url` is non-empty and differs
+    /// from the current URL. Consecutive identical URLs (such as a `popstate` + `hashchange`
+    /// double-fire for the same navigation) are deduplicated and return `false`.
+    pub(crate) fn notify_url_change(&mut self, app: &mut dyn AppDriver, url: &str) -> bool {
+        if url.is_empty() || !self.host.set_current_url(Some(url)) {
+            return false;
+        }
+        self.commit.dirty = true;
+        if app.has_on_url_change() {
+            let (mut one, stall) = self.begin_update(app);
+            if self.panic_recovery_enabled() {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    app.on_url_change(url, &mut one);
+                })) {
+                    Ok(()) => {
+                        self.finish_update(app, stall, one, true, false);
+                    }
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named("on_url_change");
+                        self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                    }
+                }
+            } else {
+                app.on_url_change(url, &mut one);
+                self.finish_update(app, stall, one, true, false);
+            }
+        }
+        true
+    }
+
     /// Whether stale held modifiers, keys, or queued keyboard/physical events remain that a
     /// repeat `keys_lost()` / `window_focus(false)` still needs to clear via `FocusLost`.
     fn has_unfocused_keys_to_clear(&self) -> bool {

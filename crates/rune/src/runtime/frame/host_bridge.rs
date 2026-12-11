@@ -81,8 +81,53 @@ impl RuntimeCore {
     ) {
         for link in links {
             let result = open(&mut self.host, &link);
+            #[cfg(target_arch = "wasm32")]
+            if link.same_tab && result.is_ok() && self.host.open_urls_natively
+                && let Some(href) = crate::platform::web::current_url()
+            {
+                self.set_current_url(Some(&href));
+            }
             if let Some(f) = link.opened.as_ref().and_then(crate::open_url::Opened::take) {
                 self.url_opened(f, result);
+            }
+        }
+    }
+
+    /// Applies queued `Tx::push_url` / `Tx::replace_url` requests: mutates browser history on
+    /// live `wasm32` pages, resolves and records them in headless runs, and no-ops on live native
+    /// windows or offscreen renders.
+    pub(crate) fn apply_history_urls(&mut self, requests: Vec<crate::open_url::HistoryRequest>) {
+        if crate::compose::offscreen_dialogs_suppressed() {
+            return;
+        }
+        for req in requests {
+            if !self.host.open_urls_natively {
+                if let Ok(resolved) = crate::platform::web_math::history::resolve_same_origin(
+                    self.host.current_url(),
+                    &req.url,
+                ) {
+                    self.set_current_url(Some(&resolved));
+                    self.host.push_history_request(crate::open_url::HistoryRequest {
+                        url: resolved,
+                        action: req.action,
+                    });
+                }
+                continue;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let res = match req.action {
+                    crate::open_url::HistoryAction::Push => crate::platform::web::push_url_resolved(&req.url),
+                    crate::open_url::HistoryAction::Replace => crate::platform::web::replace_url_resolved(&req.url),
+                };
+                match res {
+                    Ok(resolved) => {
+                        self.set_current_url(Some(&resolved));
+                    }
+                    Err(err) => {
+                        eprintln!("{}", crate::open_url::format_failure_log(&req.url, false, &err));
+                    }
+                }
             }
         }
     }

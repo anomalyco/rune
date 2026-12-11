@@ -50,6 +50,24 @@ impl std::fmt::Display for OpenUrlError {
 }
 impl std::error::Error for OpenUrlError {}
 
+/// Whether a programmatic browser history update pushes a new entry or replaces the current one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryAction {
+    /// Append a new entry (`history.pushState`, queued by [`crate::Tx::push_url`]).
+    Push,
+    /// Replace the current entry (`history.replaceState`, queued by [`crate::Tx::replace_url`]).
+    Replace,
+}
+
+/// A validated browser history navigation request queued by [`crate::Tx::push_url`] or
+/// [`crate::Tx::replace_url`] and recorded in headless runs for
+/// [`crate::Runtime::take_history_requests`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryRequest {
+    pub url: String,
+    pub action: HistoryAction,
+}
+
 /// A link a handler asked to open, already checked.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Link {
@@ -223,6 +241,18 @@ pub(crate) fn check_href(url: &str) -> Result<String, OpenUrlError> { check_link
 /// relative path/query/fragment that isn't scheme-relative (`//`). Rejects `mailto:` and
 /// non-HTTP schemes.
 pub(crate) fn check_image_url(url: &str) -> Result<String, OpenUrlError> {
+    let checked = check_link(url, true)?;
+    if checked.starts_with("mailto:") {
+        return Err(OpenUrlError::UnsupportedScheme("mailto".into()));
+    }
+    Ok(checked)
+}
+
+/// `check` for browser history mutations (`Tx::push_url`, `Tx::replace_url`, `rune::web::push_url`,
+/// `rune::web::replace_url`): accepts `http:`, `https:`, or a relative path/query/fragment that
+/// isn't scheme-relative (`//`), on every target so cross-platform apps and headless tests validate
+/// identically. Rejects `mailto:` and non-HTTP schemes.
+pub(crate) fn check_history_url(url: &str) -> Result<String, OpenUrlError> {
     let checked = check_link(url, true)?;
     if checked.starts_with("mailto:") {
         return Err(OpenUrlError::UnsupportedScheme("mailto".into()));

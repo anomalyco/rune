@@ -242,6 +242,17 @@ impl window_requests::HostState {
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
     }
+
+    #[inline]
+    pub(crate) fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
+
+    pub(in crate::runtime) fn set_current_url(&mut self, url: Option<&str>) -> bool {
+        let clean = url.filter(|u| !u.is_empty());
+        if self.current_url.as_deref() == clean { return false; }
+        self.current_url = clean.map(Rc::from);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
 }
 
 impl RuntimeCore {
@@ -249,6 +260,9 @@ impl RuntimeCore {
         /// The key of the window hosting this runtime, reported by [`Cx::window_key`] and
         /// [`Tx::window_key`].
         pub fn window_key -> Option<&str>;
+        /// The current browser page URL reported by [`Cx::current_url`], or `None` on native
+        /// unless set via [`Self::set_current_url`].
+        pub fn current_url -> Option<&str>;
         pub(crate) fn system_accent -> crate::SystemAccent;
         /// What [`Cx::system_text_scale`] currently reports (`1.0` by default in a headless runtime).
         pub(crate) fn system_text_scale -> f32;
@@ -287,6 +301,9 @@ impl RuntimeCore {
         /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report; a change re-runs the view
         /// and its memos.
         pub fn set_window_key(key: Option<&str>);
+        /// Sets what [`Cx::current_url`] and [`Self::current_url`] report; a change re-runs the
+        /// view and its memos. Empty strings normalize to `None`.
+        pub fn set_current_url(url: Option<&str>);
         /// What [`Cx::titlebar_inset`] reports. Native macOS windows set it from AppKit's buttons on
         /// every resize, full screen included; a change re-runs the view.
         pub fn set_titlebar_inset(points: f32);
