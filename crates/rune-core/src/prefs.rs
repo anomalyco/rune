@@ -27,8 +27,10 @@
 //! entry before applying its key and writing it back) so sibling browser tabs keep keys they
 //! wrote; an entry that doesn't parse is kept under `rune.prefs.<app id>.bad` and the store
 //! starts empty. Where there is no storage (a worker, storage turned off), no config directory
-//! can be found, or storage later reports [`PrefsError::StorageBlocked`], `is_persistent` reports
-//! `false`. On the web, [`storage_persist`], [`storage_persisted`], and [`storage_estimate`]
+//! can be found, or storage reports [`PrefsError::StorageBlocked`] (at open time or on a later
+//! operation), `is_persistent` reports `false` while keeping the web storage backend attached so
+//! later saves still surface [`PrefsError::StorageBlocked`] and can recover once storage becomes
+//! available. On the web, [`storage_persist`], [`storage_persisted`], and [`storage_estimate`]
 //! expose `navigator.storage` durability and quota queries (returning `None` natively).
 use std::{
     collections::BTreeMap,
@@ -47,6 +49,7 @@ mod store;
 pub use storage::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
 pub(crate) use store::StringStore;
 
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 const FILE: &str = "prefs.json";
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
@@ -112,26 +115,34 @@ impl Prefs {
     /// On the web they're kept in the page's `localStorage` instead (see the [module docs](self)).
     pub fn open(app_id: &str) -> Prefs {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        if let Some(storage) = store::LocalStorage::available() {
-            return Prefs::in_store(Box::new(storage), app_id);
+        {
+            Prefs::in_store(Box::new(store::LocalStorage), app_id)
         }
-        match config_dir(|k| std::env::var_os(k)) {
-            Some(dir) => Prefs::at(dir.join(sanitize(app_id)).join(FILE)),
-            None => Prefs::memory(),
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            match config_dir(|k| std::env::var_os(k)) {
+                Some(dir) => Prefs::at(dir.join(sanitize(app_id)).join(FILE)),
+                None => Prefs::memory(),
+            }
         }
     }
 
     /// The settings of the app with this id kept in `store` under `rune.prefs.<app id>`: the
     /// web's `localStorage`, or a stand-in for one in tests.
+    ///
+    /// When initial loading hits [`PrefsError::StorageBlocked`], the keyed store backend is
+    /// retained with `is_persistent() == false` and `last_save_ok() == false` so subsequent
+    /// writes still attempt the store, surface [`PrefsError::StorageBlocked`], and recover if
+    /// storage becomes available later.
     #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
     pub(crate) fn in_store(store: Box<dyn StringStore + Send + Sync>, app_id: &str) -> Prefs {
         let keyed = store::Keyed::new(store, app_id);
-        let (values, storage_blocked) = match keyed.try_load() {
-            Ok(values) => (values.unwrap_or_default(), false),
-            Err(PrefsError::StorageBlocked(_)) => (BTreeMap::new(), true),
-            Err(_) => (BTreeMap::new(), false),
+        let (values, storage_blocked, last_save_ok) = match keyed.try_load() {
+            Ok(values) => (values.unwrap_or_default(), false, true),
+            Err(PrefsError::StorageBlocked(_)) => (BTreeMap::new(), true, false),
+            Err(_) => (BTreeMap::new(), false, true),
         };
-        Prefs { values, backend: Backend::Store(keyed), storage_blocked, last_save_ok: true }
+        Prefs { values, backend: Backend::Store(keyed), storage_blocked, last_save_ok }
     }
 
     /// Settings kept in this file, which need not exist yet; its folder is made on the first save.
@@ -168,7 +179,8 @@ impl Prefs {
     }
 
     /// Whether the most recent write (`set`, `remove`, or `clear`) persisted cleanly. Returns
-    /// `true` before any write has been attempted.
+    /// `true` before any write has been attempted, unless opening the backing store hit
+    /// [`PrefsError::StorageBlocked`].
     pub fn last_save_ok(&self) -> bool { self.last_save_ok }
 
     /// The value under `key`, or `None` if it is unset or isn't a `T` (a setting written by
@@ -667,6 +679,7 @@ pub(crate) fn sanitize(app_id: &str) -> String {
 }
 
 /// The directory app folders live in, from an environment lookup.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 fn config_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(dir) = set("RUNE_PREFS_DIR") { return Some(dir); }

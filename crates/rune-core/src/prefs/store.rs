@@ -142,11 +142,6 @@ pub(super) struct LocalStorage;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 impl LocalStorage {
-    /// The page's storage if it has one: none in a worker, or where the browser refuses it.
-    pub(super) fn available() -> Option<LocalStorage> {
-        Self::storage().ok().map(|_| LocalStorage)
-    }
-
     fn storage() -> Result<web_sys::Storage, PrefsError> {
         let window = web_sys::window()
             .ok_or_else(|| PrefsError::StorageBlocked("no window".to_owned()))?;

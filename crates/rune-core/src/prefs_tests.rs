@@ -222,6 +222,7 @@ fn a_store_that_refuses_keeps_values_for_this_run() {
     let unreadable_prefs = unreadable.open("app");
     assert!(!unreadable_prefs.contains("k"), "an unreadable store starts empty");
     assert!(!unreadable_prefs.is_persistent(), "blocked storage reports non-persistent");
+    assert!(!unreadable_prefs.last_save_ok(), "initial blocked storage reports last_save_ok == false");
     assert_eq!(unreadable.raw(&store::key("app")).as_deref(), Some(r#"{"k":1}"#), "and leaves the entry alone");
 
     let full = MemStore { refuse_writes: true, ..MemStore::default() };
@@ -726,6 +727,64 @@ fn is_persistent_flips_on_blocked_storage_but_not_on_quota_failure() {
     assert!(matches!(prefs.set("io", &4u8), Err(PrefsError::Io(_))));
     assert!(prefs.is_persistent());
     assert!(!prefs.last_save_ok());
+}
+
+#[test]
+fn open_time_storage_blocked_retains_store_surfaces_errors_and_recovers() {
+    let store = MemStore::default();
+    store.set_read_failure(Some("SecurityError"));
+    store.set_write_failure(Some("SecurityError"));
+
+    // Initial storage denial must retain the keyed store backend rather than falling back to
+    // Memory, starting with is_persistent() == false and last_save_ok() == false.
+    let mut prefs = store.open("com.example.denied");
+    assert!(!prefs.is_persistent());
+    assert!(!prefs.last_save_ok());
+    assert!(prefs.path().is_none());
+
+    // Subsequent writes still hit the store and surface StorageBlocked honestly while preserving
+    // in-memory values for the current run.
+    assert!(matches!(prefs.set("theme", &"dark"), Err(PrefsError::StorageBlocked(_))));
+    assert!(!prefs.is_persistent());
+    assert!(!prefs.last_save_ok());
+    assert_eq!(prefs.get::<String>("theme").as_deref(), Some("dark"));
+
+    assert!(matches!(prefs.remove("theme"), Err(PrefsError::StorageBlocked(_))));
+    assert!(!prefs.is_persistent());
+    assert!(!prefs.last_save_ok());
+    assert!(!prefs.contains("theme"));
+
+    assert!(matches!(prefs.clear(), Err(PrefsError::StorageBlocked(_))));
+    assert!(!prefs.is_persistent());
+    assert!(!prefs.last_save_ok());
+
+    // Once storage becomes available, writes persist and restore is_persistent() and last_save_ok().
+    store.set_read_failure(None);
+    store.set_write_failure(None);
+    prefs.set("theme", &"light").unwrap();
+    assert!(prefs.is_persistent());
+    assert!(prefs.last_save_ok());
+    assert_eq!(store.open("com.example.denied").get::<String>("theme").as_deref(), Some("light"));
+
+    // Open-time denial with "no localStorage" also retains the store and recovers via reload().
+    let disabled = MemStore::default();
+    disabled.set_read_failure(Some("no localStorage"));
+    disabled.set_write_failure(Some("no localStorage"));
+    let mut prefs = disabled.open("com.example.disabled");
+    assert!(!prefs.is_persistent());
+    assert!(!prefs.last_save_ok());
+    assert!(matches!(prefs.set("k", &1u8), Err(PrefsError::StorageBlocked(_))));
+
+    disabled.put(&store::key("com.example.disabled"), r#"{"k":9}"#);
+    disabled.set_read_failure(None);
+    disabled.set_write_failure(None);
+    assert!(prefs.reload());
+    assert!(prefs.is_persistent());
+    assert_eq!(prefs.get::<u8>("k"), Some(9));
+    prefs.set("k", &10u8).unwrap();
+    assert!(prefs.is_persistent());
+    assert!(prefs.last_save_ok());
+    assert_eq!(disabled.open("com.example.disabled").get::<u8>("k"), Some(10));
 }
 
 #[test]

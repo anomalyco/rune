@@ -123,6 +123,7 @@ pub fn home_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 }
 
 /// The base a [`crate::prefs::Prefs`] app folder goes in, without the id.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 pub(crate) fn config_base(var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let config = Bases::resolve(var).map(|b| b.config.base);
     // A caller asking only for preferences doesn't need a cache directory. A Windows process
