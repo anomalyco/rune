@@ -63,6 +63,7 @@ open class RuneView @JvmOverloads constructor(
     private var surfaceTranslucent = false
     private var excludeFromCapture = false
     private var excludeFromCaptureRequested = false
+    private var runeAppliedFlagSecure = false
     private var surfaceSecure = false
     private var surfaceAttached = false
     private var votedRefreshHz: Float = 0f
@@ -1114,6 +1115,7 @@ open class RuneView @JvmOverloads constructor(
             mainHandler.post { setExcludeFromCapture(exclude) }
             return
         }
+        if (detached) return
         excludeFromCaptureRequested = true
         if (excludeFromCapture == exclude) {
             applyWindowSecureFlag(exclude)
@@ -1129,9 +1131,13 @@ open class RuneView @JvmOverloads constructor(
     private fun applyWindowSecureFlag(exclude: Boolean) {
         val window = hostActivity()?.window ?: return
         if (exclude) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        } else {
+            if ((window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) == 0) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                runeAppliedFlagSecure = true
+            }
+        } else if (runeAppliedFlagSecure) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            runeAppliedFlagSecure = false
         }
     }
 

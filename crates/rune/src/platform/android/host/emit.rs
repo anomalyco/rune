@@ -390,11 +390,25 @@ pub(super) fn dispatch_with_target(
                     apply_view_schedule(env, &host.bridge, effect);
                 }
                 Effect::DrawFrame => {
+                    #[cfg(feature = "accessibility")]
+                    let _ = host.stack.a11y_receive(&mut host.a11y);
+                    // Pump pending opens/shows and WindowHandle requests before drawing so a newly
+                    // visible secure page never presents a frame before FLAG_SECURE and
+                    // SurfaceView.setSecure(true) are applied on the UI thread.
+                    let _ = host.stack.pump();
+                    if host.stack.exclude_from_capture()
+                        && !host.exclude_from_capture
+                        && let Some(sync) = host.take_exclude_from_capture_sync(env)
+                    {
+                        pending_exclude_from_capture = Some(sync);
+                        for next in machine::step(&mut host.state, Event::Wake) {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
+                        continue;
+                    }
                     let frame_started = crate::time::now();
                     let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
                     host.perf_hint.on_frame_start(frame_started, present_tid);
-                    #[cfg(feature = "accessibility")]
-                    let _ = host.stack.a11y_receive(&mut host.a11y);
                     let frame_result = if let Some(surface) = host.surface.as_mut() {
                         let res = host.stack.draw_top(surface, frame_target);
                         if let Some((ref outcome, ..)) = res {
@@ -524,7 +538,9 @@ pub(super) fn dispatch_with_target(
             }
         }
         if !shutdown && !host.state.detached {
-            pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
+            if let Some(sync) = host.take_exclude_from_capture_sync(env) {
+                pending_exclude_from_capture = Some(sync);
+            }
             pending_translucent = host.take_surface_translucent_sync(env);
         }
         if shutdown {

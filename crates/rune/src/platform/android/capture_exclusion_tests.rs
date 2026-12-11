@@ -22,7 +22,7 @@ fn make_stack() -> (PageStack, Arc<AtomicUsize>) {
     (stack, wakes)
 }
 
-fn plain_spec(key: &str) -> WindowSpec<()> {
+fn plain_spec(key: &'static str) -> WindowSpec<()> {
     WindowSpec::new(
         key,
         AppSpec::new(key, (360.0, 800.0), || (), |_, _| el().w_full().h_full()),
@@ -330,9 +330,12 @@ fn kotlin_and_jni_bridge_wire_flag_secure_and_surface_view_set_secure() {
         "setExcludeFromCapture must marshal off-UI-thread callers to mainHandler",
     );
     assert!(
-        view_src.contains("window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)")
+        view_src.contains("private var runeAppliedFlagSecure = false")
+            && view_src.contains("(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) == 0")
+            && view_src.contains("window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)")
+            && view_src.contains("else if (runeAppliedFlagSecure)")
             && view_src.contains("window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)"),
-        "RuneView must add and clear WindowManager.LayoutParams.FLAG_SECURE",
+        "RuneView must add FLAG_SECURE only when unset and clear it only when Rune added it",
     );
     assert!(
         view_src.contains("setSecure(exclude)"),
@@ -367,5 +370,46 @@ fn kotlin_and_jni_bridge_wire_flag_secure_and_surface_view_set_secure() {
     assert!(
         host_mod_src.contains("pub(super) fn take_exclude_from_capture_sync"),
         "host/mod.rs must provide take_exclude_from_capture_sync",
+    );
+
+    // DetachHost resets exclude_from_capture and native_reattach re-syncs it cleanly with #6143.
+    let detach_start = host_mod_src
+        .find("pub(super) fn take_bridge_for_detach")
+        .expect("Host::take_bridge_for_detach");
+    let detach_end = host_mod_src[detach_start..]
+        .find("pub(super) fn take_exclude_from_capture_sync")
+        .expect("Host::take_bridge_for_detach end");
+    assert!(
+        host_mod_src[detach_start..detach_start + detach_end]
+            .contains("self.exclude_from_capture = false;"),
+        "take_bridge_for_detach must reset self.exclude_from_capture on DetachHost",
+    );
+    let reattach_start = jni_src
+        .find(r#"unsafe extern "system" fn native_reattach"#)
+        .expect("native_reattach");
+    let reattach_end = jni_src[reattach_start..]
+        .find(r#"unsafe extern "system" fn native_open_url"#)
+        .expect("native_reattach end");
+    let reattach_slice = &jni_src[reattach_start..reattach_start + reattach_end];
+    assert!(
+        reattach_slice.contains("host.exclude_from_capture = false;")
+            && reattach_slice.contains("host.take_exclude_from_capture_sync(env)"),
+        "native_reattach must reset and re-sync exclude_from_capture before the recreated surface draws",
+    );
+
+    // Effect::DrawFrame pumps and defers drawing when a secure page just became visible before
+    // FLAG_SECURE / SurfaceView.setSecure(true) are active.
+    let draw_start = emit_src.find("Effect::DrawFrame =>").expect("Effect::DrawFrame");
+    let draw_call = emit_src[draw_start..]
+        .find("host.stack.draw_top(")
+        .expect("host.stack.draw_top in Effect::DrawFrame");
+    let pre_draw_slice = &emit_src[draw_start..draw_start + draw_call];
+    assert!(
+        pre_draw_slice.contains("host.stack.pump()")
+            && pre_draw_slice.contains("host.stack.exclude_from_capture()")
+            && pre_draw_slice.contains("!host.exclude_from_capture")
+            && pre_draw_slice.contains("host.take_exclude_from_capture_sync(env)")
+            && pre_draw_slice.contains("Event::Wake"),
+        "Effect::DrawFrame must sync exclude_from_capture and defer the frame before draw_top",
     );
 }

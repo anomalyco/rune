@@ -188,6 +188,7 @@ impl Host {
         drop(drained);
         self.release_native_window();
         self.surface_translucent = false;
+        self.exclude_from_capture = false;
         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
         unsafe { bridge::clear_link_target(env) };
         self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()

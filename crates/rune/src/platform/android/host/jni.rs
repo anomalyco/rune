@@ -648,6 +648,7 @@ unsafe extern "system" fn native_reattach(
         };
         let mut incoming = Some(new_bridge);
         let mut stale_bridge: Option<ViewBridge> = None;
+        let mut pending_exclude_from_capture = None;
         let mut pending_translucent = None;
         let reattached = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
@@ -664,6 +665,7 @@ unsafe extern "system" fn native_reattach(
                 return false;
             };
             host.surface_translucent = false;
+            host.exclude_from_capture = false;
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);
@@ -675,6 +677,7 @@ unsafe extern "system" fn native_reattach(
             debug_assert!(effects.is_empty());
             drop(effects);
             host.stack.pump();
+            pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
             true
         });
@@ -689,6 +692,11 @@ unsafe extern "system" fn native_reattach(
         if let Some(prev) = stale_bridge {
             // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `prev.obj` is a global ref.
             unsafe { bridge::jni_delete_global_ref(env, prev.obj) };
+        }
+        if let Some((obj, method, exclude)) = pending_exclude_from_capture {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and
+            // `HOST` is not borrowed.
+            unsafe { bridge::call_void_bool(env, obj.obj(), method, exclude) };
         }
         if let Some((obj, method, translucent)) = pending_translucent {
             // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and

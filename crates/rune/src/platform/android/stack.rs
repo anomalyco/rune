@@ -421,13 +421,16 @@ impl PageStack {
         for page in self.slots.iter_mut().flatten() { page.drop_renderer(); }
     }
 
+    /// Draws the current top visible page onto the shared `AndroidSurface`, then pumps any
+    /// windows or close requests queued during the frame. Callers must pump pending opens and
+    /// sync `exclude_from_capture` before calling so a newly visible secure page is never drawn
+    /// onto an unprotected surface.
     #[cfg(target_os = "android")]
     pub(crate) fn draw_top(
         &mut self,
         surface: &mut AndroidSurface,
         target: Option<crate::time::Instant>,
     ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
-        let _ = self.pump();
         let top_slot = *self.visible_stack.last()?;
         let env = self.env.clone();
         let wake = self.waker.clone();
