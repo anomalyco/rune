@@ -2,8 +2,10 @@
 
 use std::borrow::Cow;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use icu_locale::{LanguageIdentifier, Locale, LocaleExpander, subtags::Language};
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct ParsedTag {
     raw: LanguageIdentifier,
     max: LanguageIdentifier,
@@ -30,6 +32,7 @@ pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>, supported: &[
 }
 
 /// Non-generic body of [`negotiate`], compiled once for every caller's iterator.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn negotiate_inner<'a>(preferred: &mut dyn Iterator<Item = &'a str>, supported: &[&str]) -> Option<usize> {
     let expander = LocaleExpander::new_extended();
     let parse = |tag: &str| {
@@ -59,13 +62,48 @@ fn negotiate_inner<'a>(preferred: &mut dyn Iterator<Item = &'a str>, supported: 
     })
 }
 
-fn normalize_tag_sep(tag: &str) -> Cow<'_, str> {
+/// Non-generic body of [`negotiate`] on browser `wasm32-unknown-unknown`, expanding likely
+/// subtags via `new Intl.Locale(tag).maximize()`.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn negotiate_inner<'a>(preferred: &mut dyn Iterator<Item = &'a str>, supported: &[&str]) -> Option<usize> {
+    use crate::web_intl::{MaximizedTag, parse_maximized_tag};
+
+    let targets: Vec<Option<MaximizedTag>> = supported.iter().copied().map(parse_maximized_tag).collect();
+    let find = |pred: &dyn Fn(&MaximizedTag) -> bool| targets.iter().position(|t| t.as_ref().is_some_and(pred));
+
+    preferred.filter_map(parse_maximized_tag).find_map(|source| {
+        let same_lang_script = |t: &MaximizedTag| {
+            t.max_language == source.max_language && t.max_script == source.max_script
+        };
+        find(&|t| {
+            same_lang_script(t)
+                && t.max_region == source.max_region
+                && t.raw_language == source.raw_language
+                && t.raw_region == source.raw_region
+        })
+        .or_else(|| find(&|t| same_lang_script(t) && t.max_region == source.max_region))
+        .or_else(|| find(&same_lang_script))
+        .or_else(|| {
+            is_norwegian_str(&source.max_language)
+                .then(|| find(&|t| is_norwegian_str(&t.max_language) && t.max_script == source.max_script))
+                .flatten()
+        })
+    })
+}
+
+pub(crate) fn normalize_tag_sep(tag: &str) -> Cow<'_, str> {
     match tag.contains('_') {
         true => Cow::Owned(tag.replace('_', "-")),
         false => Cow::Borrowed(tag),
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn is_norwegian(language: Language) -> bool {
     matches!(language.as_str(), "no" | "nb" | "nn")
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn is_norwegian_str(language: &str) -> bool {
+    matches!(language, "no" | "nb" | "nn")
 }

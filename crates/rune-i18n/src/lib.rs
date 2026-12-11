@@ -17,9 +17,10 @@
 //! - **Templates** use `{{name}}` placeholders ([`render`], [`parts`]); plurals pick the key for the
 //!   CLDR category of an unsigned (`u64`), signed (`i64`), or [`Decimal`] count (`base.one`,
 //!   `base.few`, `base.other`, ...).
-//! - **Formatting** comes from ICU4X's CLDR data, built per locale on first use: plural rules,
-//!   grouped and decimal numbers, and conjunction/disjunction lists (available directly via
-//!   [`LocaleFormats`] without a catalog, or through [`I18n`]).
+//! - **Formatting** comes from ICU4X's CLDR data on native targets and the browser's `Intl.*`
+//!   APIs on `wasm32-unknown-unknown`, built per locale on first use: plural rules, grouped and
+//!   decimal numbers, and conjunction/disjunction lists (available directly via [`LocaleFormats`]
+//!   without a catalog, or through [`I18n`]).
 //! - **Locale detection**: [`system_languages`] reads the OS's preferred languages and
 //!   [`negotiate`] matches them to the supported locales by language, likely script, and region.
 
@@ -31,6 +32,8 @@ mod i18n;
 mod locale;
 mod system;
 mod template;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod web_intl;
 
 pub use catalog::Catalog;
 pub use catalog::Key;
@@ -38,6 +41,7 @@ pub use catalog::LocaleInfo;
 pub use catalog::Messages;
 pub use catalog::PluralKey;
 pub use catalog::find;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use fixed_decimal::Decimal;
 pub use format::LocaleFormats;
 pub use format::PluralCategory;
@@ -49,3 +53,5 @@ pub use system::system_languages;
 pub use template::Part;
 pub use template::parts;
 pub use template::render;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub use web_intl::Decimal;

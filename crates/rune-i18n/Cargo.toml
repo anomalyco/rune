@@ -13,6 +13,15 @@ default = []
 codegen = []
 
 [dependencies]
+# Catalogs read from JSON: at build time (`codegen`), and at run time on the web.
+serde_json = { workspace = true }
+# The BCP 47 tag rules and OS language-list shapes the runtime reads too.
+rune-core = { workspace = true }
+
+# Native and non-browser targets (including WASI) use ICU4X's compiled CLDR data; browser
+# `wasm32-unknown-unknown` delegates to the host's built-in `Intl.*` APIs so the web module
+# carries zero ICU data tables or `regex-automata`.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 fixed_decimal = { version = "0.7", features = ["ryu"] }
 icu_decimal = "2"
 icu_list = "2"
@@ -21,10 +30,6 @@ icu_plurals = "2"
 # Thread-safe data payloads, so one translator serves every window.
 icu_provider = { version = "2", features = ["sync"] }
 writeable = "0.6"
-# Catalogs read from JSON: at build time (`codegen`), and at run time on the web.
-serde_json = { workspace = true }
-# The BCP 47 tag rules and OS language-list shapes the runtime reads too.
-rune-core = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization"] }
@@ -35,6 +40,7 @@ objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSEnumerat
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
 web-sys = { workspace = true, features = ["Navigator", "Window"] }
 
 [[test]]
