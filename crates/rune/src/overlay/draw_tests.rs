@@ -90,7 +90,7 @@ fn layer_shell_ime_routes_preedit_commit_and_cursor_rect_through_ime_sync() {
     let mut wire = Vec::new();
 
     // 1. Keyboard focus arrives before zwp_text_input_v3.enter: sync records desired state.
-    let queued = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, |step| {
+    let queued = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, false, |step| {
         let mut out = None;
         for effect in text_input::step(&mut ti, Event::Sync(step)) {
             if let Effect::Ime(ev) = effect { out = Some(ev); } else { wire.push(effect); }
@@ -119,7 +119,7 @@ fn layer_shell_ime_routes_preedit_commit_and_cursor_rect_through_ime_sync() {
 
     // 3. Next frame's sync sees the invalidated ImeSync area, but text_input deduplicates the
     //    unchanged cursor rectangle so no redundant commit is sent.
-    let _ = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, |step| {
+    let _ = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, false, |step| {
         let mut out = None;
         for effect in text_input::step(&mut ti, Event::Sync(step)) {
             if let Effect::Ime(ev) = effect { out = Some(ev); } else { wire.push(effect); }
@@ -154,6 +154,56 @@ fn layer_shell_ime_routes_preedit_commit_and_cursor_rect_through_ime_sync() {
     rt.frame(0.0);
     assert_eq!(rt.state.text, "日本語");
     assert_eq!(rt.state.preedit(), None);
+}
+
+#[test]
+fn sync_layer_ime_cancels_native_compose_on_programmatic_focus_move_without_disable_enable() {
+    use crate::input::host_events::ImeSync;
+    use crate::platform::layer_shell_machine::text_input::{self, CursorRect, Effect, Event};
+    use crate::col;
+
+    #[derive(Default)]
+    struct S {
+        first: TextEdit,
+        second: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(240.0, 120.0)
+            .child(text_input(&s.first, st).key("first").size(200.0, 32.0).on_edit(|s: &mut S| &mut s.first))
+            .child(text_input(&s.second, st).key("second").size(200.0, 32.0).on_edit(|s: &mut S| &mut s.second))
+    }
+
+    let mut first = TextEdit::new("");
+    first.focused = true;
+    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 120.0), Env::default());
+    rt.frame(0.0);
+
+    let mut ime_sync = ImeSync::default();
+    let mut ti = text_input::State::default();
+    let _ = text_input::step(&mut ti, Event::Enter { ours: true });
+    let _ = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, false, |step| {
+        let _ = text_input::step(&mut ti, Event::Sync(step));
+        None
+    });
+
+    // Programmatic field switch while native layer-shell compose is active resets compose and
+    // updates the cursor rectangle without emitting Disable/Enable on zwp_text_input_v3.
+    rt.update(|_, tx| tx.focus("second", false));
+    rt.frame(0.0);
+    let second_rect = CursorRect::from_logical(rt.core().ime_area.expect("second cursor area"));
+    let mut effects = Vec::new();
+    let _ = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, true, |step| {
+        effects.extend(text_input::step(&mut ti, Event::Sync(step)));
+        None
+    });
+    if !cfg!(target_os = "android") {
+        assert_eq!(
+            effects,
+            vec![Effect::ResetCompose, Effect::SetCursorRectangle(second_rect), Effect::Commit],
+        );
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

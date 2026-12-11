@@ -70,18 +70,15 @@ fn ime_sync_keep_warm_parks_across_non_secure_hops_and_avoids_set_allowed_on_fir
     assert!(!ime.is_parked());
 
     // 3. Clicking a non-text button/scrolling leaves the composer (`Enabled -> Parked`):
-    //    never emits `SetAllowed(false)` (Linux/Android's `FocusEffect::Moved` still sets
-    //    `ime_reset` which emits `Cancel` only; Windows/macOS emit zero ops).
+    //    never emits `SetAllowed(false)` (Android's `FocusEffect::Moved` still sets `ime_reset`
+    //    which emits `Cancel` only; desktop platforms emit zero ops).
     let (bx, by) = rt.find("btn").unwrap();
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
     rt.frame(0.0);
     let was = ime.is_os_associated();
     let blur_field = ime_sync_step_with(rt.core_mut(), &mut ime, true, true);
-    let focus_always_resets = cfg!(any(
-        target_os = "android",
-        all(unix, not(target_os = "macos"), not(target_os = "ios")),
-    ));
+    let focus_always_resets = cfg!(target_os = "android");
     assert_eq!(
         blur_field,
         ImeStep {

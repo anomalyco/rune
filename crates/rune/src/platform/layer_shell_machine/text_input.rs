@@ -243,7 +243,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                             }
                         }
                     }
-                    Effects::none()
+                    if sync.cancel {
+                        Effects::one(Effect::ResetCompose)
+                    } else {
+                        Effects::none()
+                    }
                 }
                 State::EnteredDisabled { purpose } => {
                     if let Some(p) = sync.set_purpose { *purpose = p; }
@@ -257,8 +261,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                             composing: false,
                         };
                         let mut effects = Effects::none();
+                        if sync.cancel {
+                            effects.push(Effect::ResetCompose);
+                        }
                         push_enable(&mut effects, next_purpose, rect, true);
                         effects
+                    } else if sync.cancel {
+                        Effects::one(Effect::ResetCompose)
                     } else {
                         Effects::none()
                     }
@@ -267,10 +276,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     let next_purpose = sync.set_purpose.unwrap_or(*sent_purpose);
                     if sync.set_allowed == Some(false) {
                         *state = State::EnteredDisabled { purpose: next_purpose };
-                        let mut effects = Effects::two(Effect::Disable, Effect::Commit);
+                        let mut effects = Effects::none();
+                        if sync.cancel {
+                            effects.push(Effect::ResetCompose);
+                        }
+                        effects.push(Effect::Disable);
+                        effects.push(Effect::Commit);
                         effects.push(Effect::Ime(crate::Ime::Disabled));
                         effects
-                    } else if sync.cancel || sync.set_allowed == Some(true) {
+                    } else if sync.set_allowed == Some(true) {
                         // Commit disable first so the compositor deactivates the input method and
                         // drops its open preedit, then re-enable with content type and cursor rect
                         // in a single commit.
@@ -280,20 +294,31 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                         *pending_preedit = None;
                         *pending_commit = None;
                         *composing = false;
-                        let mut effects = Effects::two(Effect::Disable, Effect::Commit);
+                        let mut effects = Effects::none();
+                        if sync.cancel {
+                            effects.push(Effect::ResetCompose);
+                        }
+                        effects.push(Effect::Disable);
+                        effects.push(Effect::Commit);
                         push_enable(&mut effects, next_purpose, next_rect, false);
                         effects
                     } else {
                         let mut effects = Effects::none();
+                        if sync.cancel {
+                            effects.push(Effect::ResetCompose);
+                        }
+                        let mut wire = false;
                         if next_purpose != *sent_purpose {
                             *sent_purpose = next_purpose;
                             effects.push(Effect::SetContentType(next_purpose));
+                            wire = true;
                         }
                         if let Some(r) = rect && *sent_rect != Some(r) {
                             *sent_rect = Some(r);
                             effects.push(Effect::SetCursorRectangle(r));
+                            wire = true;
                         }
-                        if !effects.is_empty() {
+                        if wire {
                             effects.push(Effect::Commit);
                         }
                         effects
