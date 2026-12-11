@@ -1,8 +1,12 @@
 use crate::render::{Instance, Kind};
 
-use super::super::trim::{FAST_BLOCK, same_block};
 use super::super::RectList;
-use super::{InlineArea, MANY, Scratch, bounds, finalize_each_inline, hash};
+use super::super::trim::{FAST_BLOCK, same_block};
+use super::flat_rect::{
+    MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, prefix_layers_safe,
+    push_sym_diff_strips, shared_opaque_interior,
+};
+use super::{InlineArea, MANY, Scratch, bounds, hash};
 
 /// Maximum mismatched indices handled on the zero-HashMap same-length fast path before delegating
 /// to the general streaming multiset diff (`< MANY` so the exact `MANY` boundary and `> MANY`
@@ -11,6 +15,96 @@ const FAST_DIFF_MAX: usize = MANY - 1;
 /// Stack-only mismatch limit for the same-length fast path (covers typical steady-state frames
 /// with a few animated elements without touching heap hash buffers).
 const FAST_STACK_MAX: usize = 16;
+/// Maximum qualifying opaque `Kind::Rect` candidates scanned per contiguous diff run.
+const MAX_RUN_CANDIDATES: usize = 16;
+
+/// Counts occurrences of `h` in a sorted `(hash, index)` slice.
+#[inline]
+fn sorted_count(sorted: &[(u64, usize)], h: u64) -> usize {
+    let lo = sorted.partition_point(|&(x, _)| x < h);
+    sorted[lo..].iter().take_while(|&&(x, _)| x == h).count()
+}
+
+/// Pairs unique (`+1` / `-1`) same-style opaque `Kind::Rect` instances within one contiguous run
+/// of mismatched indices (`diffs[run_start..run_end]`), enforcing strictly increasing
+/// `(old_idx, new_idx)` painter order to mirror `flat_rect::collect_gap_pairs`.
+#[allow(clippy::too_many_arguments)]
+fn collect_run_pairs(
+    old: &[Instance],
+    new: &[Instance],
+    diffs: &[usize],
+    run: std::ops::Range<usize>,
+    size: (u32, u32),
+    hash_of_old: impl Fn(usize) -> u64,
+    hash_of_new: impl Fn(usize) -> u64,
+    is_unique_old: impl Fn(u64) -> bool,
+    is_unique_new: impl Fn(u64) -> bool,
+    out: &mut Vec<SymPair>,
+) {
+    if out.len() >= MAX_SYM_HOLES {
+        return;
+    }
+    let mut old_cands = [(0usize, 0u64); MAX_RUN_CANDIDATES];
+    let mut old_n = 0usize;
+    let mut new_cands = [(0usize, 0u64); MAX_RUN_CANDIDATES];
+    let mut new_n = 0usize;
+    for k in run {
+        let idx = diffs[k];
+        if old_n < MAX_RUN_CANDIDATES && is_flat_opaque_rect(&old[idx]) {
+            let h = hash_of_old(k);
+            if is_unique_old(h)
+                && !out.iter().any(|p| p.old_hash == h)
+                && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
+            {
+                old_cands[old_n] = (idx, h);
+                old_n += 1;
+            }
+        }
+        if new_n < MAX_RUN_CANDIDATES && is_flat_opaque_rect(&new[idx]) {
+            let h = hash_of_new(k);
+            if is_unique_new(h)
+                && !out.iter().any(|p| p.new_hash == h)
+                && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
+            {
+                new_cands[new_n] = (idx, h);
+                new_n += 1;
+            }
+        }
+    }
+    if old_n == 0 || new_n == 0 {
+        return;
+    }
+    let mut min_new_slot = 0usize;
+    for &(oi, oh) in &old_cands[..old_n] {
+        if out.len() >= MAX_SYM_HOLES || min_new_slot >= new_n {
+            break;
+        }
+        let mut best: Option<(usize, u64, [u32; 4])> = None;
+        for (rel, &(nj, _)) in new_cands[min_new_slot..new_n].iter().enumerate() {
+            let slot = min_new_slot + rel;
+            if out.last().is_some_and(|prev| oi <= prev.old_idx || nj <= prev.new_idx) {
+                continue;
+            }
+            if let Some(inter) = shared_opaque_interior(&old[oi], &new[nj], size) {
+                let a = super::area_u64(inter);
+                if best.is_none_or(|b| a > b.1) {
+                    best = Some((slot, a, inter));
+                }
+            }
+        }
+        if let Some((slot, _, inter)) = best {
+            min_new_slot = slot + 1;
+            let (nj, nh) = new_cands[slot];
+            out.push(SymPair {
+                old_hash: oh,
+                new_hash: nh,
+                old_idx: oi,
+                new_idx: nj,
+                inter,
+            });
+        }
+    }
+}
 
 /// Zero-HashMap fast path for equal-length trimmed slices `old` and `new`.
 ///
@@ -26,6 +120,7 @@ const FAST_STACK_MAX: usize = 16;
 /// - any hash in the mismatched subset cancels to net count `0` (e.g. swaps `[A, B] -> [B, A]` or
 ///   moves across unchanged middle items that require the full order check).
 pub(super) fn try_same_len_fast_diff(
+    old_prefix: &[Instance],
     old: &[Instance],
     new: &[Instance],
     size: (u32, u32),
@@ -60,6 +155,16 @@ pub(super) fn try_same_len_fast_diff(
         return Some((InlineArea::Rects(RectList::new()), 0));
     }
     s.each.clear();
+    s.sym_holes.clear();
+    s.sym_pairs.clear();
+    let has_flat_cand = s.diffs.iter().any(|&i| is_flat_opaque_rect(&old[i]))
+        && s.diffs.iter().any(|&i| is_flat_opaque_rect(&new[i]));
+    // Match `diff.rs`'s `!has_layer && prefix_layers_safe` guard across the entire middle slice so
+    // unchanged layer markers (including non-in-place blurred/turned layers) disable pairing
+    // identically on both fast and general paths.
+    let allow_sym = has_flat_cand
+        && !old.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)))
+        && prefix_layers_safe(old_prefix);
     if m <= FAST_STACK_MAX {
         let mut old_h = [0u64; FAST_STACK_MAX];
         let mut new_h = [0u64; FAST_STACK_MAX];
@@ -77,21 +182,75 @@ pub(super) fn try_same_len_fast_diff(
                 }
             }
         }
-        for a in 0..m {
-            let h = old_h[a];
-            if !old_h[..a].contains(&h)
-                && let Some(r) = bounds(&old[s.diffs[a]], size)
-            {
-                s.each.push(r);
+        if allow_sym {
+            let mut run_start = 0usize;
+            while run_start < m {
+                let mut run_end = run_start + 1;
+                while run_end < m && s.diffs[run_end] == s.diffs[run_end - 1] + 1 {
+                    run_end += 1;
+                }
+                collect_run_pairs(
+                    old,
+                    new,
+                    &s.diffs,
+                    run_start..run_end,
+                    size,
+                    |k| old_h[k],
+                    |k| new_h[k],
+                    |h| {
+                        old_h[..m].iter().filter(|&&x| x == h).count() == 1
+                            && !new_h[..m].contains(&h)
+                    },
+                    |h| {
+                        new_h[..m].iter().filter(|&&x| x == h).count() == 1
+                            && !old_h[..m].contains(&h)
+                    },
+                    &mut s.sym_pairs,
+                );
+                run_start = run_end;
+            }
+            for &pair in &s.sym_pairs {
+                push_sym_diff_strips(
+                    &old[pair.old_idx],
+                    &new[pair.new_idx],
+                    pair.inter,
+                    size,
+                    &mut s.each,
+                    &mut s.sym_holes,
+                );
             }
         }
-        for b in 0..m {
-            let h = new_h[b];
-            if !new_h[..b].contains(&h)
-                && !old_h[..m].contains(&h)
-                && let Some(r) = bounds(&new[s.diffs[b]], size)
-            {
-                s.each.push(r);
+        if s.sym_pairs.is_empty() {
+            for a in 0..m {
+                let h = old_h[a];
+                if !old_h[..a].contains(&h)
+                    && let Some(r) = bounds(&old[s.diffs[a]], size)
+                {
+                    s.each.push(r);
+                }
+            }
+            for b in 0..m {
+                let h = new_h[b];
+                if !new_h[..b].contains(&h)
+                    && !old_h[..m].contains(&h)
+                    && let Some(r) = bounds(&new[s.diffs[b]], size)
+                {
+                    s.each.push(r);
+                }
+            }
+        } else {
+            // Occurrence-indexed suppression: never suppress an unpaired occurrence by hash.
+            for &idx in &s.diffs {
+                if !s.sym_pairs.iter().any(|p| p.old_idx == idx)
+                    && let Some(r) = bounds(&old[idx], size)
+                {
+                    s.each.push(r);
+                }
+                if !s.sym_pairs.iter().any(|p| p.new_idx == idx)
+                    && let Some(r) = bounds(&new[idx], size)
+                {
+                    s.each.push(r);
+                }
             }
         }
     } else {
@@ -103,29 +262,94 @@ pub(super) fn try_same_len_fast_diff(
         }
         s.fast_old.sort_unstable_by_key(|&(h, _)| h);
         s.fast_new.sort_unstable_by_key(|&(h, _)| h);
-        let (mut oi, mut ni) = (0usize, 0usize);
-        while oi < m || ni < m {
-            let next_h = match (oi < m, ni < m) {
-                (true, true) => s.fast_old[oi].0.min(s.fast_new[ni].0),
-                (true, false) => s.fast_old[oi].0,
-                (false, true) => s.fast_new[ni].0,
-                (false, false) => unreachable!(),
-            };
-            let o_start = oi;
-            while oi < m && s.fast_old[oi].0 == next_h { oi += 1; }
-            let n_start = ni;
-            while ni < m && s.fast_new[ni].0 == next_h { ni += 1; }
-            let o_cnt = oi - o_start;
-            let n_cnt = ni - n_start;
-            if o_cnt == n_cnt {
-                return None;
+        // First pass: detect cancelling multiset counts before any pairing or emission.
+        {
+            let (mut oi, mut ni) = (0usize, 0usize);
+            while oi < m || ni < m {
+                let next_h = match (oi < m, ni < m) {
+                    (true, true) => s.fast_old[oi].0.min(s.fast_new[ni].0),
+                    (true, false) => s.fast_old[oi].0,
+                    (false, true) => s.fast_new[ni].0,
+                    (false, false) => unreachable!(),
+                };
+                let o_start = oi;
+                while oi < m && s.fast_old[oi].0 == next_h { oi += 1; }
+                let n_start = ni;
+                while ni < m && s.fast_new[ni].0 == next_h { ni += 1; }
+                if oi - o_start == ni - n_start {
+                    return None;
+                }
             }
-            let inst = if o_cnt > 0 { &old[s.fast_old[o_start].1] } else { &new[s.fast_new[n_start].1] };
-            if let Some(r) = bounds(inst, size) {
-                s.each.push(r);
+        }
+        if allow_sym {
+            let mut run_start = 0usize;
+            while run_start < m {
+                let mut run_end = run_start + 1;
+                while run_end < m && s.diffs[run_end] == s.diffs[run_end - 1] + 1 {
+                    run_end += 1;
+                }
+                collect_run_pairs(
+                    old,
+                    new,
+                    &s.diffs,
+                    run_start..run_end,
+                    size,
+                    |k| hash(&old[s.diffs[k]]),
+                    |k| hash(&new[s.diffs[k]]),
+                    |h| sorted_count(&s.fast_old, h) == 1 && sorted_count(&s.fast_new, h) == 0,
+                    |h| sorted_count(&s.fast_new, h) == 1 && sorted_count(&s.fast_old, h) == 0,
+                    &mut s.sym_pairs,
+                );
+                run_start = run_end;
+            }
+            for &pair in &s.sym_pairs {
+                push_sym_diff_strips(
+                    &old[pair.old_idx],
+                    &new[pair.new_idx],
+                    pair.inter,
+                    size,
+                    &mut s.each,
+                    &mut s.sym_holes,
+                );
+            }
+        }
+        if s.sym_pairs.is_empty() {
+            let (mut oi, mut ni) = (0usize, 0usize);
+            while oi < m || ni < m {
+                let next_h = match (oi < m, ni < m) {
+                    (true, true) => s.fast_old[oi].0.min(s.fast_new[ni].0),
+                    (true, false) => s.fast_old[oi].0,
+                    (false, true) => s.fast_new[ni].0,
+                    (false, false) => unreachable!(),
+                };
+                let o_start = oi;
+                while oi < m && s.fast_old[oi].0 == next_h { oi += 1; }
+                let n_start = ni;
+                while ni < m && s.fast_new[ni].0 == next_h { ni += 1; }
+                let inst = if oi > o_start {
+                    &old[s.fast_old[o_start].1]
+                } else {
+                    &new[s.fast_new[n_start].1]
+                };
+                if let Some(r) = bounds(inst, size) {
+                    s.each.push(r);
+                }
+            }
+        } else {
+            for &idx in &s.diffs {
+                if !s.sym_pairs.iter().any(|p| p.old_idx == idx)
+                    && let Some(r) = bounds(&old[idx], size)
+                {
+                    s.each.push(r);
+                }
+                if !s.sym_pairs.iter().any(|p| p.new_idx == idx)
+                    && let Some(r) = bounds(&new[idx], size)
+                {
+                    s.each.push(r);
+                }
             }
         }
     }
     let used = m.max(s.each.len());
-    Some((finalize_each_inline(&mut s.each, size), used))
+    Some((finalize_with_holes_inline(&mut s.each, &s.sym_holes, size), used))
 }

@@ -288,6 +288,11 @@ impl timer_wake::FrameState {
                         |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
                         |_, _| false,
                     ),
+                    Property::RotateX => apply(
+                        scene, node.id, P_ROTATE_X, enter, leave,
+                        |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
+                        |_, _| false,
+                    ),
                     Property::Offset => apply(
                         scene, node.id, prop::OFFSET, enter, leave,
                         |b| { let [x, y] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(x, y) }, op,

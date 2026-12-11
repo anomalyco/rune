@@ -56,7 +56,11 @@ impl Renderer {
                 let view_formats = if self.format != format { &[self.format][..] } else { &[] };
                 let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC
-                    | if needs_blit { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
+                    | if needs_blit {
+                        wgpu::TextureUsages::TEXTURE_BINDING
+                    } else {
+                        wgpu::TextureUsages::COPY_DST
+                    };
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("last frame"),
                     size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -72,7 +76,14 @@ impl Renderer {
                     ..Default::default()
                 });
                 let blit_bind = needs_blit.then(|| d.blit.as_ref().expect("blit prepared").bind(device, &view));
-                d.retained.install(Retained { texture, view, view_format: self.format, blit_bind, hazards: RetainedHazards::default() });
+                d.retained.install(Retained {
+                    texture,
+                    view,
+                    view_format: self.format,
+                    blit_bind,
+                    hazards: RetainedHazards::default(),
+                    scroll_back: None,
+                });
             }
             if !clear_transparent && d.retained.is_current() {
                 let fill_count = rects.len().min(MAX_RECTS);
@@ -131,6 +142,8 @@ impl Renderer {
         let old_runs = d.runs.take();
         d.scratch.stash_runs(old_runs);
         (d.layers_reached, d.loop_armed, d.use_copy, d.clear, d.last_restore, d.last_copy_plan) = (false, false, copy_dst, clear, Default::default(), Default::default());
+        d.scroll_blit = None;
+        d.last_scroll_blit = Default::default();
         d.drawn = Some(Err("drawn by the compositor"));
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.begin_frame();
@@ -184,6 +197,68 @@ impl Renderer {
         if let Some((runs, layers)) = culled { (d.runs, d.layers_reached) = (Some(runs), layers); }
         d.record_armed_prefix(instances);
         d.sync_gauge();
+    }
+
+    /// Arms a validated GPU [`ScrollBlit`] shift paired with culled dirty strip rectangles `rects`.
+    ///
+    /// Lazily allocates [`ScrollBack`] only once the retained texture is already `Current`, and
+    /// fails closed (returning `false` without arming partial strips) when `copy_dst` is false,
+    /// `blit` is out of bounds, a custom compositor is active, or the viewport exceeds
+    /// [`SCROLL_BACK_MAX_BYTES`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_damage_scroll_culled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        blit: ScrollBlit,
+        rects: &[[u32; 4]],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        copy_dst: bool,
+    ) -> bool {
+        if !copy_dst
+            || !supports_clear(clear)
+            || size.0 == 0
+            || size.1 == 0
+            || !blit.is_valid_for(size)
+            || RetainedSpec::logical_bytes_for(size, format) > SCROLL_BACK_MAX_BYTES
+        {
+            return false;
+        }
+        if lock(&self.damage).slots != Slots::Off {
+            return false;
+        }
+        self.arm_damage_culled(device, queue, instances, rects, clear, size, format, copy_dst);
+        let mut retired_scroll = None;
+        let armed = {
+            let mut d = lock(&self.damage);
+            if d.armed.is_empty() || d.slots != Slots::Off {
+                d.armed.clear();
+                d.scroll_blit = None;
+                false
+            } else {
+                if let Some((r, true)) = d.retained.as_allocated_mut() {
+                    let needs_alloc = r
+                        .scroll_back
+                        .as_ref()
+                        .is_none_or(|b| !b.matches(size, format));
+                    if needs_alloc {
+                        retired_scroll = r.scroll_back.replace(ScrollBack::allocate(
+                            device,
+                            size,
+                            format,
+                            self.format,
+                        ));
+                    }
+                }
+                d.scroll_blit = Some(blit);
+                true
+            }
+        };
+        drop(retired_scroll);
+        armed
     }
 
     fn cached_by_paint<T: Clone>(

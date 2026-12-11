@@ -70,6 +70,29 @@ impl SubtreeTransform {
     }
 }
 
+/// Cold 3D subtree transform storage (`El::rotate_3d`, `El::transform_4x4`).
+/// Composes inside `perspective * rotate_z * rotate_y * rotate_x * rotate_3d * matrix4x4 * affine`
+/// about `El::origin`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Transform3d {
+    /// Unit axis `[ux, uy, uz]` and angle `radians` for `El::rotate_3d`.
+    pub(crate) rotate_3d: Option<[f32; 4]>,
+    /// Column-major 4×4 matrix (`El::transform_4x4`, CSS `matrix3d` order, translation in points).
+    pub(crate) matrix_4x4: Option<[f32; 16]>,
+}
+
+impl Transform3d {
+    pub(crate) const IDENTITY: Self = Self {
+        rotate_3d: None,
+        matrix_4x4: None,
+    };
+
+    #[inline]
+    pub(crate) fn is_identity(&self) -> bool {
+        self.rotate_3d.is_none() && self.matrix_4x4.is_none()
+    }
+}
+
 /// Which axes a rectangular [`VisualCold::clip`] constrains (`El::clip_soft`, `El::clip_fade`,
 /// `El::clip_x`, `El::clip_fade_x`, `El::clip_fade_x_edges`, `El::clip_fade_x_linear`,
 /// `El::clip_y`).
@@ -393,8 +416,27 @@ impl Visual {
         self.layer_affine().is_some()
     }
 
-    /// Effective perspective distance in logical points for `El::rotate_y` / `El::live_rotate_y`
-    /// (defaulting to `1000.0` pt when unset, non-positive, or non-finite).
+    /// Cold 3D transform storage (`El::rotate_3d`, `El::transform_4x4`), if any is set.
+    #[inline]
+    pub(crate) fn transform_3d(&self) -> Option<&Transform3d> {
+        self.cold.get().and_then(|c| c.transform_3d.as_deref())
+    }
+
+    /// True when `El::rotate_3d` or `El::transform_4x4` is set.
+    #[inline]
+    pub(crate) fn has_transform_3d(&self) -> bool {
+        self.transform_3d().is_some()
+    }
+
+    /// True when any static 3D rotation or 4×4 transform is authored on this element.
+    #[inline]
+    pub(crate) fn has_3d_static(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.rotate_y != 0.0 || c.rotate_x != 0.0 || c.transform_3d.is_some())
+    }
+
+    /// Effective perspective distance in logical points for 3D transforms (`El::rotate_y`,
+    /// `El::rotate_x`, `El::rotate_3d`, `El::transform_4x4`, `El::live_rotate_y`,
+    /// `El::live_rotate_x`), defaulting to `1000.0` pt when unset, non-positive, or non-finite.
     #[inline]
     pub(crate) fn perspective_pt(&self) -> f32 {
         self.cold.get()

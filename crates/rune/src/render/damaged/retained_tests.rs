@@ -140,6 +140,7 @@ fn apple_tbdr_resize_above_32_mib_retires_existing_retained_texture_to_cold() {
         view_format: OFFSCREEN_FORMAT,
         blit_bind: None,
         hazards: RetainedHazards::default(),
+        scroll_back: None,
     });
     assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
     assert!(st.is_current());
@@ -174,6 +175,7 @@ fn retained_behind_expires_to_cold_after_threshold_and_resets_on_recovery() {
         view_format: OFFSCREEN_FORMAT,
         blit_bind: None,
         hazards: RetainedHazards::default(),
+        scroll_back: None,
     });
     assert_eq!(st.behind_frames(), Some(0));
     assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
@@ -584,6 +586,7 @@ fn retained_state_machine_idle_and_active_trim_retire_allocated_textures() {
             view_format: OFFSCREEN_FORMAT,
             blit_bind: None,
             hazards: RetainedHazards::default(),
+            scroll_back: None,
         }
     };
 
@@ -895,7 +898,7 @@ fn apple_tbdr_large_behind_releases_after_30_frames_while_non_tbdr_keeps_360() {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        Retained { texture, view, view_format: OFFSCREEN_FORMAT, blit_bind: None, hazards: RetainedHazards::default() }
+        Retained { texture, view, view_format: OFFSCREEN_FORMAT, blit_bind: None, hazards: RetainedHazards::default(), scroll_back: None }
     };
 
     // Apple TBDR releases > 8 MiB Behind after APPLE_TBDR_BEHIND_RELEASE_FRAMES (30) whole frames.
@@ -922,7 +925,7 @@ fn apple_tbdr_large_behind_releases_after_30_frames_while_non_tbdr_keeps_360() {
     });
     let small_view = small_tex.create_view(&Default::default());
     let mut small_tbdr = RetainedState::Cold;
-    small_tbdr.install(Retained { texture: small_tex, view: small_view, view_format: OFFSCREEN_FORMAT, blit_bind: None, hazards: RetainedHazards::default() });
+    small_tbdr.install(Retained { texture: small_tex, view: small_view, view_format: OFFSCREEN_FORMAT, blit_bind: None, hazards: RetainedHazards::default(), scroll_back: None });
     small_tbdr.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true);
     for expected in 1..BEHIND_RELEASE_FRAMES {
         let (_, retired) = small_tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true);

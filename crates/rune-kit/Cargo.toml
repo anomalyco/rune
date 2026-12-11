@@ -95,5 +95,9 @@ required-features = ["markdown"]
 name = "mermaid"
 required-features = ["markdown", "mermaid"]
 
+[[test]]
+name = "runtime_markdown_renderers"
+required-features = ["markdown"]
+
 [lints]
 workspace = true

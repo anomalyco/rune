@@ -75,6 +75,15 @@ pub(super) struct StoppedDevice {
 /// Result of asking a device backend to stop.
 pub(super) enum StopOutcome {
     /// Finalized immediately (blocking native backends and already-inactive web recorders).
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            target_os = "windows",
+            target_os = "linux",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+        )),
+        allow(dead_code)
+    )]
     Ready(Result<StoppedDevice, String>),
     /// Finalizing asynchronously (web `MediaRecorder` awaiting its final `dataavailable` and
     /// `onstop` events); holding the session in `Shared` avoids any `Rc` cycle and tears it

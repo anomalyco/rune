@@ -24,12 +24,12 @@ impl Renderer {
         blur_out: &mut OwnerResidency,
     ) {
         self.collect_layer_pool_residency(tally, blur_out);
-        if let Some((dmg_bytes, current)) = self.retained_damage_residency() {
+        if let Some((dmg_bytes, dmg_count, current)) = self.retained_damage_residency_with_count() {
             let used = if current { dmg_bytes } else { 0 };
             if current && cfg!(target_arch = "wasm32") {
-                tally.add_pinned(C::RetainedDamage, dmg_bytes, used, 1);
+                tally.add_pinned(C::RetainedDamage, dmg_bytes, used, dmg_count);
             } else {
-                tally.add_evictable(C::RetainedDamage, dmg_bytes, used, 1);
+                tally.add_evictable(C::RetainedDamage, dmg_bytes, used, dmg_count);
             }
         }
     }

@@ -720,6 +720,8 @@ fn changed_group_partial_redraw_updates_shadow_overflowing_child_nested_and_life
         let rects = match &plan {
             Plan::Part { draw, .. } => Some(&draw[..]),
             Plan::All(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            Plan::ScrollBlit { .. } => None,
         };
         render_target_with_usage(&gpu, &mut renderer, rt, size, OFFSCREEN_FORMAT, rects, true)
     };

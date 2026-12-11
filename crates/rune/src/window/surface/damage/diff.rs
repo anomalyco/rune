@@ -10,11 +10,13 @@ use super::trim::trim_common_edges;
 use super::{Area, InlineArea, MANY, MOST, RECTS, RectList, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES};
 
 mod fast;
+pub(super) mod flat_rect;
 mod layers;
 #[path = "primitive_clusters.rs"]
 mod primitive_clusters;
 
 use fast::try_same_len_fast_diff;
+use flat_rect::{SymPair, finalize_with_holes_inline, prefix_layers_safe, push_sym_diff_strips};
 use layers::{expand_changed_layers, middle_union_with_occlude, step_layer_stack};
 pub(super) use layers::layer_is_in_place;
 #[cfg(test)]
@@ -43,7 +45,7 @@ impl Hasher for Hashed {
 }
 
 /// FNV-1a over an instance's 32 words: a few ns, against SipHash's ~100.
-fn hash(i: &Instance) -> u64 {
+pub(super) fn hash(i: &Instance) -> u64 {
     bytemuck::cast_ref::<Instance, [u32; INSTANCE_WORDS]>(i)
         .iter()
         .fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3))
@@ -64,6 +66,8 @@ pub(super) struct Scratch {
     pub(super) clip_stack: Vec<[u32; 4]>,
     suffix_occluders: Vec<[u32; 4]>,
     sub_scratch: Vec<[u32; 4]>,
+    pub(super) sym_holes: Vec<[u32; 4]>,
+    pub(super) sym_pairs: Vec<SymPair>,
     pub(super) small_frames: u8,
     small_peak: usize,
 }
@@ -217,7 +221,7 @@ fn changed_inner_inline(
         return (InlineArea::Rects(RectList::new()), true, 0);
     }
     if allow_fast && old.len() == new.len()
-        && let Some((area, used)) = try_same_len_fast_diff(old, new, size, s)
+        && let Some((area, used)) = try_same_len_fast_diff(&old_full[..start], old, new, size, s)
     {
         return match area {
             InlineArea::Rects(r) if r.is_empty() => (InlineArea::Rects(r), true, used),
@@ -281,19 +285,57 @@ fn changed_inner_inline(
     // a single union rectangle when safe and within `MOST`.
     let counts = &s.counts;
     s.each.clear();
+    s.sym_holes.clear();
+    s.sym_pairs.clear();
+    let mut prefix_safe: Option<bool> = None;
     if !has_layer {
         let mut j = 0;
-        for &h in &s.old {
+        let (mut old_gap, mut new_gap) = (0usize, 0usize);
+        for (i, &h) in s.old.iter().enumerate() {
             if counts[&h].0 != 0 { continue; }
-            if j < s.new.len() && s.new[j] == h { j += 1; continue; }
+            if j < s.new.len() && s.new[j] == h {
+                if old_gap < i
+                    && new_gap < j
+                    && *prefix_safe.get_or_insert_with(|| prefix_layers_safe(&old_full[..start]))
+                {
+                    flat_rect::collect_gap_pairs(
+                        old, new, &s.old, &s.new, counts, old_gap..i, new_gap..j, size,
+                        &mut s.sym_pairs,
+                    );
+                }
+                j += 1;
+                old_gap = i + 1;
+                new_gap = j;
+                continue;
+            }
             while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
             if j >= s.new.len() || s.new[j] != h {
                 return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, hash_used);
             }
+            if old_gap < i
+                && new_gap < j
+                && *prefix_safe.get_or_insert_with(|| prefix_layers_safe(&old_full[..start]))
+            {
+                flat_rect::collect_gap_pairs(
+                    old, new, &s.old, &s.new, counts, old_gap..i, new_gap..j, size,
+                    &mut s.sym_pairs,
+                );
+            }
             j += 1;
+            old_gap = i + 1;
+            new_gap = j;
         }
         if s.new[j..].iter().any(|h| counts[h].0 == 0) {
             return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, hash_used);
+        }
+        if old_gap < s.old.len()
+            && new_gap < s.new.len()
+            && *prefix_safe.get_or_insert_with(|| prefix_layers_safe(&old_full[..start]))
+        {
+            flat_rect::collect_gap_pairs(
+                old, new, &s.old, &s.new, counts, old_gap..s.old.len(), new_gap..s.new.len(), size,
+                &mut s.sym_pairs,
+            );
         }
     } else {
         s.old_layers.clear();
@@ -337,12 +379,49 @@ fn changed_inner_inline(
             return (InlineArea::All, false, hash_used.max(s.each.len()));
         }
     }
+    // Emit thin exterior strips for paired resizing opaque `Kind::Rect`s before remaining diffs.
+    for &pair in &s.sym_pairs {
+        push_sym_diff_strips(
+            &old[pair.old_idx],
+            &new[pair.new_idx],
+            pair.inter,
+            size,
+            &mut s.each,
+            &mut s.sym_holes,
+        );
+    }
     // In reading order, so neighbours gather before rectangles run out.
-    s.each.extend(counts.values().filter(|(n, _)| *n != 0).filter_map(|(_, at)| {
-        let inst = if *at < old.len() { &old[*at] } else { &new[*at - old.len()] };
-        if inst.kind() == Some(Kind::Layer) { return None; }
-        bounds(inst, size)
-    }));
+    if s.sym_pairs.is_empty() {
+        s.each.extend(counts.values().filter(|(n, _)| *n != 0).filter_map(|(_, at)| {
+            let inst = if *at < old.len() { &old[*at] } else { &new[*at - old.len()] };
+            if inst.kind() == Some(Kind::Layer) { return None; }
+            bounds(inst, size)
+        }));
+    } else {
+        // Suppress only exact paired occurrence indices (never globally by hash) so hash
+        // collisions or unmatched excess occurrences still emit full bounds.
+        let paired = &s.sym_pairs;
+        for (i, &h) in s.old.iter().enumerate() {
+            if counts[&h].0 <= 0 || paired.iter().any(|p| p.old_idx == i) {
+                continue;
+            }
+            if old[i].kind() != Some(Kind::Layer)
+                && let Some(r) = bounds(&old[i], size)
+            {
+                s.each.push(r);
+            }
+        }
+        for (j, &h) in s.new.iter().enumerate() {
+            if counts[&h].0 >= 0 || paired.iter().any(|p| p.new_idx == j) {
+                continue;
+            }
+            if new[j].kind() != Some(Kind::Layer)
+                && let Some(r) = bounds(&new[j], size)
+            {
+                s.each.push(r);
+            }
+        }
+    }
     // A changed group marker composites its entire scope (including shadows, overflowing children,
     // and nested groups), which may extend past the trimmed middle slice into the common suffix.
     if has_layer
@@ -353,7 +432,7 @@ fn changed_inner_inline(
     }
     let used = hash_used.max(s.each.len());
     let raw_unchanged = s.each.is_empty();
-    let area = match finalize_each_inline(&mut s.each, size) {
+    let area = match finalize_with_holes_inline(&mut s.each, &s.sym_holes, size) {
         InlineArea::Rects(r) if !raw_unchanged && allow_suffix_occlude => narrow_with_suffix_inline(old_full, new_full, start, end, size, r, s),
         other => other,
     };

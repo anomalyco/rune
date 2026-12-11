@@ -221,6 +221,12 @@ impl RuntimeCore {
                 bits |= Intent::POSITION | Intent::SIZE;
             }
         }
+        if !node.live.iter().any(|b| b.property == crate::live::Property::RotateX) {
+            let prev_rx = self.scene.get(id, P_ROTATE_X).unwrap_or(0.0);
+            if (prev_rx - node.vis.rotate_x).abs() > 1e-4 {
+                bits |= Intent::POSITION | Intent::SIZE;
+            }
+        }
         self.motion.landed.note(id, bits);
     }
 

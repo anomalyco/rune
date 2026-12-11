@@ -33,6 +33,7 @@ mod gpu_upload_tests;
 mod gzip;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
 mod header;
+mod heif;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod icc;
 #[cfg(test)]
@@ -86,6 +87,7 @@ pub use gpu_upload::{
     STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, register_gpu_uploader,
     unregister_gpu_uploader,
 };
+pub use heif::HeifError;
 pub use image::Image;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};

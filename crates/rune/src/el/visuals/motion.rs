@@ -178,13 +178,122 @@ impl El {
         self
     }
 
-    /// Set the perspective viewing distance in logical points for [`Self::rotate_y`] and
-    /// [`Self::live_rotate_y`] on this element, with the vanishing point at its
+    /// Tilt this element and its entire subtree `radians` about the horizontal axis through its
+    /// [`origin`](Self::origin) with perspective foreshortening (controlled by
+    /// [`Self::perspective`], defaulting to `1000.0` pt), like CSS
+    /// `transform: perspective(d) rotateX(a)`.
+    ///
+    /// Positive angles tip the top edge away from the viewer (narrower) and bring the bottom edge
+    /// nearer (wider). Composes in order
+    /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
+    /// [`Self::origin`]. Faces turned to or past ±90° (`cos(radians) <= 1e-6`) are culled and
+    /// neither draw nor receive pointer hits.
+    ///
+    /// A change springs on the element's layout spring (or [`Self::rotate_x_motion`]); under
+    /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
+    /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_x`]. Non-finite
+    /// values and `-0.0` normalize to `0.0`.
+    pub fn rotate_x(mut self, radians: f32) -> Self {
+        let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
+        if r != 0.0 || self.vis.cold.rotate_x != 0.0 {
+            self.vis.cold_mut().rotate_x = r;
+        }
+        self
+    }
+
+    /// The curve [`Self::rotate_x`] changes on.
+    pub fn rotate_x_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().rotate_x_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Rotate this element and its entire subtree by `radians` about the arbitrary 3D axis
+    /// `(x, y, z)` through its [`origin`](Self::origin) using Rodrigues' axis-angle formula,
+    /// matching CSS `rotate3d(x, y, z, a)`.
+    ///
+    /// Around `(1, 0, 0)` this matches [`Self::rotate_x`]; around `(0, 1, 0)` it matches
+    /// [`Self::rotate_y`]; around `(0, 0, 1)` it matches [`Self::rotate`]. The axis vector is
+    /// normalized safely in `f64`; a zero-length axis, zero angle, or any non-finite input is a
+    /// no-op with zero cold allocation. Composes in order
+    /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
+    /// [`Self::origin`].
+    pub fn rotate_3d(mut self, x: f32, y: f32, z: f32, radians: f32) -> Self {
+        let next = if x.is_finite() && y.is_finite() && z.is_finite() && radians.is_finite() && radians != 0.0 {
+            let (ax, ay, az) = (f64::from(x), f64::from(y), f64::from(z));
+            let len = (ax * ax + ay * ay + az * az).sqrt();
+            if len.is_finite() && len > 1e-12 {
+                let clean = |v: f64| {
+                    let f = v as f32;
+                    if f == 0.0 { 0.0 } else { f }
+                };
+                let (ux, uy, uz) = (clean(ax / len), clean(ay / len), clean(az / len));
+                (ux.is_finite() && uy.is_finite() && uz.is_finite()).then_some([ux, uy, uz, radians])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if next.is_none() && self.vis.cold.get().is_none_or(|c| c.transform_3d.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.transform_3d.get_or_insert_with(|| Box::new(crate::el::Transform3d::IDENTITY));
+        tr.rotate_3d = next;
+        if tr.is_identity() {
+            cold.transform_3d = None;
+        }
+        self
+    }
+
+    /// Apply a general column-major 4×4 matrix `m` (CSS `matrix3d` / OpenGL order, with
+    /// translation `[m[12], m[13], m[14]]` in logical points) to this element and its entire
+    /// subtree about its [`origin`](Self::origin), projected cleanly onto the `z = 0` plane as a
+    /// 3×3 homography.
+    ///
+    /// When `m` already encodes perspective in its bottom row (`m[3]`, `m[7]`, or `m[11]`
+    /// non-zero) and no additional 3D rotation or custom [`Self::perspective`] is set, it projects
+    /// directly without double-applying the default perspective distance; otherwise
+    /// [`Self::perspective`] (default `1000.0` pt) applies around [`Self::origin`]. Any matrix
+    /// containing a non-finite value resets to identity without cold allocation; singular or
+    /// behind-camera finite matrices collapse cleanly to an empty, non-hittable rect.
+    ///
+    /// Composes in order
+    /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
+    /// [`Self::origin`].
+    pub fn transform_4x4(mut self, m: [f32; 16]) -> Self {
+        const IDENTITY_4X4: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let next = if m.iter().all(|v| v.is_finite()) {
+            let clean = m.map(|v| if v == 0.0 { 0.0 } else { v });
+            (clean != IDENTITY_4X4).then_some(clean)
+        } else {
+            None
+        };
+        if next.is_none() && self.vis.cold.get().is_none_or(|c| c.transform_3d.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.transform_3d.get_or_insert_with(|| Box::new(crate::el::Transform3d::IDENTITY));
+        tr.matrix_4x4 = next;
+        if tr.is_identity() {
+            cold.transform_3d = None;
+        }
+        self
+    }
+
+    /// Set the perspective viewing distance in logical points for [`Self::rotate_y`],
+    /// [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`], [`Self::live_rotate_y`],
+    /// and [`Self::live_rotate_x`] on this element, with the vanishing point at its
     /// [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
     ///
     /// Smaller positive values strengthen foreshortening; larger values approach orthographic
     /// projection. Non-positive (`<= 0.0`) or non-finite values reset to the default `1000.0` pt.
-    /// Has zero overhead (no isolated layer) when the element's presented `rotate_y` is `0.0`.
+    /// Has zero overhead (no isolated layer) when the element has no active 3D transform.
     pub fn perspective(mut self, distance: f32) -> Self {
         let d = if distance.is_finite() && distance > 0.0 && distance != crate::el::DEFAULT_PERSPECTIVE_PT {
             distance
@@ -226,7 +335,7 @@ impl El {
     /// The point this element scales and rotates about, in units of its own size: `(0.5, 0.5)`
     /// (the default) is its centre, `(0.5, 1.0)` the middle of its bottom edge, which stays put
     /// while a keycap sinks. Like SwiftUI's `anchor:`. [`Self::scale`], [`Self::rotate`],
-    /// [`Self::rotate_y`], [`Self::perspective`], `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `live_rotate_y`, `hover_scale`, `group_scale`, `press_scale` and a transition's scale all pivot here once it's set;
+    /// [`Self::rotate_y`], [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`], [`Self::perspective`], `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `live_rotate_y`, `live_rotate_x`, `hover_scale`, `group_scale`, `press_scale` and a transition's scale all pivot here once it's set;
     /// [`Self::offset`] ignores it. Values outside 0..1 pivot outside the element; anything not
     /// finite is the centre.
     pub fn origin(mut self, x: f32, y: f32) -> Self {

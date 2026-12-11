@@ -45,6 +45,7 @@ impl RuntimeCore {
                 || (j == root_idx && node.vis_flags.cache())
                 || (node.ime_cursor() && app_ime)
                 || node.is_portal_surface()
+                || crate::runtime::has_presented_3d(&self.scene, node)
             {
                 return true;
             }

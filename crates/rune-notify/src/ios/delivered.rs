@@ -108,7 +108,7 @@ pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'st
         let done = RcBlock::new(move |notifications: *mut AnyObject| {
             crate::caught("a delivered-notifications callback", (), || {
                 // SAFETY: `UNUserNotificationCenter` passes an `NSArray<UNNotification *>` (or null).
-                let list = objc2::rc::autoreleasepool(|_| unsafe { extract_delivered(notifications) });
+                let list = objc2::rc::autoreleasepool(|_| extract_delivered(notifications));
                 let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(cb) = taken {
                     cb(list);
@@ -136,9 +136,7 @@ pub(crate) fn remove_group(group: &str) {
             let done = RcBlock::new(move |notifications: *mut AnyObject| {
                 crate::caught("a notification group removal callback", (), || {
                     // SAFETY: `UNUserNotificationCenter` passes an `NSArray<UNNotification *>` (or null).
-                    let list = objc2::rc::autoreleasepool(|_| unsafe {
-                        extract_delivered(notifications)
-                    });
+                    let list = objc2::rc::autoreleasepool(|_| extract_delivered(notifications));
                     let ids: Vec<&str> = list
                         .iter()
                         .filter(|n| n.group.as_deref() == Some(target.as_str()) && !n.id.is_empty())
@@ -157,7 +155,7 @@ pub(crate) fn remove_group(group: &str) {
             let done = RcBlock::new(move |requests: *mut AnyObject| {
                 crate::caught("a notification group removal callback", (), || {
                     // SAFETY: `UNUserNotificationCenter` passes an `NSArray<UNNotificationRequest *>` (or null).
-                    let ids = objc2::rc::autoreleasepool(|_| unsafe {
+                    let ids = objc2::rc::autoreleasepool(|_| {
                         extract_pending_group_ids(requests, &target)
                     });
                     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();

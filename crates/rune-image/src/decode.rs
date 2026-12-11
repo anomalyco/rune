@@ -7,6 +7,7 @@ use std::sync::{Mutex, Weak};
 
 use crate::animated;
 use crate::avif;
+use crate::heif;
 use crate::jxl;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::icc;
@@ -410,6 +411,25 @@ fn decode_alive(
             }
         } else {
             return Some(mip_chain_with_options(w, h, &rgba, None, ColorGamut::Srgb, limits.mips()));
+        }
+    } else if heif::is_heif(&bytes) {
+        let heif_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
+        let (w, h, rgba, gamut) = match heif::rgba_with_limits(&bytes, heif_limits) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e.into())),
+        };
+        if !alive() { return None; }
+        if let Some(max_px) = max_px {
+            let (nw, nh) = crate::mips::scaled_dimensions(w, h, max_px);
+            if !limits.fits(nw, nh, 4) {
+                return Some(Err(over_budget()));
+            }
+            match downsample_rgba_to_with_max_source(w, h, rgba, nw, nh, limits.max_source_side()) {
+                Ok((rw, rh, rgba)) => (rw, rh, rgba, gamut),
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            return Some(mip_chain_with_options(w, h, &rgba, None, gamut, limits.mips()));
         }
     } else {
         let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {

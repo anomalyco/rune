@@ -525,7 +525,8 @@ impl EmbedDamage {
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
         let skip_prefix = renderer.damage_skip_prefix(prefix_proof, &rt.instances);
-        self.armed = match self.damage.plan_with_prefix(renderer.last_instances(), &rt.instances, target.size, clear, target.swap, atlas, rt.fade_stops(), in_place, skip_prefix) {
+        let allow_scroll = copy_dst && crate::render::scroll_blit_fits(target.size, target.format);
+        self.armed = match self.damage.plan_with_prefix(renderer.last_instances(), &rt.instances, target.size, clear, target.swap, atlas, rt.fade_stops(), in_place, skip_prefix, allow_scroll) {
             crate::window::damage::Plan::All(_) => false,
             crate::window::damage::Plan::Part { draw, .. } => {
                 renderer.arm_damage_culled(
@@ -539,6 +540,19 @@ impl EmbedDamage {
                     copy_dst,
                 );
                 true
+            }
+            crate::window::damage::Plan::ScrollBlit { blit, draw, .. } => {
+                renderer.arm_damage_scroll_culled(
+                    &gpu.device,
+                    &gpu.queue,
+                    &rt.instances,
+                    blit,
+                    &draw,
+                    clear,
+                    target.size,
+                    target.format,
+                    copy_dst,
+                )
             }
         };
     }

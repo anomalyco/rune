@@ -5,7 +5,6 @@ use super::*;
 
 mod builder;
 mod map;
-#[cfg(feature = "math")]
 mod math;
 mod probe;
 mod table;
@@ -199,12 +198,8 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
     PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
     let mut b = Builder::new(dialect.autolink);
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    #[cfg(feature = "math")]
     let (parse_src, mut math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
-    #[cfg(feature = "math")]
     let parse_src: &str = &parse_src;
-    #[cfg(not(feature = "math"))]
-    let parse_src = src;
     let parser = Parser::new_ext(parse_src, opts);
     let has_ref_def = parser.reference_definitions().iter().next().is_some();
     let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
@@ -243,10 +238,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             b.flush_inline();
             let at = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
             b.root_start = at;
-            #[cfg(feature = "math")]
             let hold_cut = math.holds_cut(at);
-            #[cfg(not(feature = "math"))]
-            let hold_cut = false;
             if !events.made() && !hold_cut {
                 b.cuts.push(Cut { at, blocks: b.stack[0].1.len(), sources: b.sources.len(), tasks: b.tasks.len() });
             }
@@ -284,7 +276,6 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             Event::Start(Tag::Table(_)) | Event::Rule => Tail::None,
             _ => b.tail,
         };
-        #[cfg(feature = "math")]
         if b.code.is_none() && math.claim(&mut b, src, &ev, &range) {
             continue;
         }

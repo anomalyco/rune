@@ -99,7 +99,8 @@ pub use clipboard::{
 };
 pub use color::{Color, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
 pub use compose::{
-    Compositor, EffectSlot, Frame, GpuHandle, OffscreenUpdate, PaintBuffers, ScaledPaint,
+    Compositor, EffectCompositor, EffectPainter, EffectRegistry, EffectSlot, Frame, GpuHandle,
+    OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint, StatelessCompositor,
 };
 pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
 pub use edit::{
@@ -176,7 +177,8 @@ pub use gradient::Gradient;
 pub use growth::{GROWTH, StreamEdge, edge};
 pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
 pub use image::{
-    AnimationControl, BlockFormat, Blocks, ColorGamut, ColorInfo, FrameRgba, Image, ImageCache,
+    AnimationControl, BlockFormat, Blocks, ColorGamut, ColorInfo, FrameRgba, HeifError, Image,
+    ImageCache,
     ImageError, ImageFilter, ImageId, ImageLimits, Lottie, LottieCache, LottieCacheConfig,
     LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy, PageImage, PdfPreview,
     PdfPreviewError, PixelsWrap, RasterInfo, RgbaError, SanitizedSvg, SurfaceFit, SurfacePlace,

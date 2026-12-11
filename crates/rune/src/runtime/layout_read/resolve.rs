@@ -15,7 +15,14 @@ impl types::TreeState {
                     let m = t.matrix.map_or(0.0, |m| m[0] + m[1] * 2.0 + m[2] * 3.0 + m[3] * 4.0 + m[4] * 5.0 + m[5] * 6.0);
                     (t.scale_xy[0] - 1.0) * 7.0 + (t.scale_xy[1] - 1.0) * 11.0 + t.skew_xy[0] * 13.0 + t.skew_xy[1] * 17.0 + m
                 });
-                let persp = self.nodes[p].vis.rotate_y * 19.0 + self.nodes[p].vis.perspective * 0.001;
+                let t3d = self.nodes[p].vis.transform_3d().map_or(0.0, |t| {
+                    let r3 = t.rotate_3d.map_or(0.0, |r| r[0] * 29.0 + r[1] * 31.0 + r[2] * 37.0 + r[3] * 41.0);
+                    let m4 = t.matrix_4x4.map_or(0.0, |m| {
+                        m.iter().enumerate().fold(0.0, |acc, (k, &v)| acc + v * (k as f32 + 1.0))
+                    });
+                    r3 + m4
+                });
+                let persp = self.nodes[p].vis.rotate_y * 19.0 + self.nodes[p].vis.rotate_x * 23.0 + self.nodes[p].vis.perspective * 0.001 + t3d;
                 (k * self.nodes[p].static_scale * self.nodes[p].vis.uniform_scale_xy(), a + self.nodes[p].vis.rotate + af + persp + (ox - 0.5) + (oy - 0.5))
             });
         [t[0] * k + turn, t[1] * k + turn, (t[2] - t[0]) * k, (t[3] - t[1]) * k]

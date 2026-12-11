@@ -162,4 +162,11 @@ impl El {
         fb.border_color = color;
         self
     }
+    /// Applies a non-generic effect decorator (`fn(El) -> El`) to this element without generic
+    /// monomorphization, so lazily loaded GPU effect modules can configure `El::effect` slots,
+    /// data payloads, shaders, or fallbacks through a plain function pointer.
+    #[inline]
+    pub fn fx_dyn(self, f: fn(El) -> El) -> El {
+        f(self)
+    }
 }
