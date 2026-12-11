@@ -134,6 +134,8 @@ impl<S: 'static> TypedPage<S> {
         }
         core.set_system_accent(env.accent);
         core.set_system_reduced_transparency(env.reduced_transparency);
+        core.set_system_reduced_motion(env.reduced_motion);
+        core.set_system_increased_contrast(env.increased_contrast);
         core.set_system_text_scale(env.text_scale);
         if let Some(langs) = env.languages.as_deref() {
             core.sync_os_languages_with(|| langs.to_vec());
@@ -168,6 +170,8 @@ impl<S: 'static> TypedPage<S> {
             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
             core.set_system_accent(env.accent);
             core.set_system_reduced_transparency(env.reduced_transparency);
+            core.set_system_reduced_motion(env.reduced_motion);
+            core.set_system_increased_contrast(env.increased_contrast);
             core.set_system_text_scale(env.text_scale);
             if let Some(langs) = env.languages.as_deref() {
                 core.sync_os_languages_with(|| langs.to_vec());

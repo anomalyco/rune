@@ -463,6 +463,92 @@ fn android_cross_window_blur_maps_to_reduced_transparency() {
 }
 
 #[test]
+fn android_animator_duration_scale_edge_cases_and_api33_are_animators_enabled() {
+    // 0.0 and -0.0 enable reduced motion; NaN, infinities, 0.5, 1.0, and missing do not.
+    assert!(android_animator_scale_is_reduced(Some(0.0), None));
+    assert!(android_animator_scale_is_reduced(Some(-0.0), None));
+    assert!(!android_animator_scale_is_reduced(Some(f32::NAN), None));
+    assert!(!android_animator_scale_is_reduced(Some(f32::INFINITY), None));
+    assert!(!android_animator_scale_is_reduced(Some(f32::NEG_INFINITY), None));
+    assert!(!android_animator_scale_is_reduced(Some(-1.0), None));
+    assert!(!android_animator_scale_is_reduced(Some(0.5), None));
+    assert!(!android_animator_scale_is_reduced(Some(1.0), None));
+    assert!(!android_animator_scale_is_reduced(Some(2.0), None));
+    assert!(!android_animator_scale_is_reduced(None, None));
+
+    // API 33+ ValueAnimator.areAnimatorsEnabled() == false forces reduced motion on.
+    assert!(android_animator_scale_is_reduced(Some(1.0), Some(false)));
+    assert!(android_animator_scale_is_reduced(Some(0.5), Some(false)));
+    assert!(android_animator_scale_is_reduced(Some(f32::NAN), Some(false)));
+    assert!(android_animator_scale_is_reduced(None, Some(false)));
+
+    // areAnimatorsEnabled() == true defers to the animator duration scale.
+    assert!(android_animator_scale_is_reduced(Some(0.0), Some(true)));
+    assert!(android_animator_scale_is_reduced(Some(-0.0), Some(true)));
+    assert!(!android_animator_scale_is_reduced(Some(f32::NAN), Some(true)));
+    assert!(!android_animator_scale_is_reduced(Some(0.5), Some(true)));
+    assert!(!android_animator_scale_is_reduced(Some(1.0), Some(true)));
+    assert!(!android_animator_scale_is_reduced(None, Some(true)));
+}
+
+#[test]
+fn android_contrast_threshold_and_high_text_contrast_enabled() {
+    assert_eq!(ANDROID_CONTRAST_THRESHOLD, 0.5);
+
+    // API 34+ UiModeManager.getContrast() threshold (>= 0.5, finite only).
+    assert!(!android_contrast_is_increased(false, None));
+    assert!(!android_contrast_is_increased(false, Some(-1.0)));
+    assert!(!android_contrast_is_increased(false, Some(0.0)));
+    assert!(!android_contrast_is_increased(false, Some(0.49)));
+    assert!(!android_contrast_is_increased(false, Some(0.4999)));
+    assert!(android_contrast_is_increased(false, Some(0.5)));
+    assert!(android_contrast_is_increased(false, Some(0.75)));
+    assert!(android_contrast_is_increased(false, Some(1.0)));
+    assert!(!android_contrast_is_increased(false, Some(f32::NAN)));
+    assert!(!android_contrast_is_increased(false, Some(f32::INFINITY)));
+    assert!(!android_contrast_is_increased(false, Some(f32::NEG_INFINITY)));
+
+    // Settings.Secure high_text_contrast_enabled enables increased contrast on all API levels.
+    assert!(android_contrast_is_increased(true, None));
+    assert!(android_contrast_is_increased(true, Some(0.0)));
+    assert!(android_contrast_is_increased(true, Some(-1.0)));
+    assert!(android_contrast_is_increased(true, Some(f32::NAN)));
+}
+
+#[test]
+fn android_reduced_motion_and_increased_contrast_cache_toggle_and_reset() {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            set_android_reduced_motion(false);
+            set_android_increased_contrast(false);
+        }
+    }
+    let _reset = ResetGuard;
+
+    set_android_reduced_motion(false);
+    set_android_increased_contrast(false);
+    assert!(!read_android_reduced_motion());
+    assert!(!read_android_increased_contrast());
+
+    set_android_reduced_motion(true);
+    assert!(read_android_reduced_motion());
+    assert!(!read_android_increased_contrast());
+
+    set_android_increased_contrast(true);
+    assert!(read_android_reduced_motion());
+    assert!(read_android_increased_contrast());
+
+    set_android_reduced_motion(false);
+    assert!(!read_android_reduced_motion());
+    assert!(read_android_increased_contrast());
+
+    set_android_increased_contrast(false);
+    assert!(!read_android_reduced_motion());
+    assert!(!read_android_increased_contrast());
+}
+
+#[test]
 fn windows_apps_use_light_theme_decodes_dword_and_missing() {
     assert_eq!(apps_use_light_theme_is_dark(Some(0)), Some(true));
     assert_eq!(apps_use_light_theme_is_dark(Some(1)), Some(false));

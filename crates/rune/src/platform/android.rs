@@ -10,6 +10,8 @@
 
 #[cfg(target_os = "android")]
 mod a11y;
+#[cfg(test)]
+mod accessibility_prefs_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
 #[cfg(test)]

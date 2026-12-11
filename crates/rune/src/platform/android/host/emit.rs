@@ -335,6 +335,8 @@ pub(super) fn dispatch_with_target(
                 Effect::SetDark(dark) => host.stack.set_dark(dark),
                 Effect::SetAccent(accent) => host.stack.set_accent(accent),
                 Effect::SetReducedTransparency(reduced) => host.stack.set_reduced_transparency(reduced),
+                Effect::SetReducedMotion(reduced) => host.stack.set_reduced_motion(reduced),
+                Effect::SetIncreasedContrast(increased) => host.stack.set_increased_contrast(increased),
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),

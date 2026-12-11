@@ -61,6 +61,10 @@ pub(crate) struct State {
     pub(crate) accent: Option<crate::SystemAccent>,
     /// System reduced-transparency preference (`!WindowManager.isCrossWindowBlurEnabled`).
     pub(crate) reduced_transparency: bool,
+    /// System reduced-motion preference (`ANIMATOR_DURATION_SCALE == 0` or API 33+ `!areAnimatorsEnabled`).
+    pub(crate) reduced_motion: bool,
+    /// System increased-contrast preference (`high_text_contrast_enabled` or API 34+ `UiModeManager.getContrast() >= 0.5`).
+    pub(crate) increased_contrast: bool,
     /// System font scale factor from `Configuration.fontScale` (default `1.0`).
     pub(crate) text_scale: f32,
     /// Ordered BCP 47 language tags from Android `Configuration.locales` (`None` until synced).
@@ -92,6 +96,8 @@ impl Default for State {
             long_press_secs: None,
             accent: None,
             reduced_transparency: false,
+            reduced_motion: false,
+            increased_contrast: false,
             text_scale: DEFAULT_TEXT_SCALE,
             languages: None,
             ime_editor: None,
@@ -169,6 +175,8 @@ pub(crate) enum Event {
     DarkModeChanged(bool),
     AccentChanged(crate::SystemAccent),
     ReducedTransparencyChanged(bool),
+    ReducedMotionChanged(bool),
+    IncreasedContrastChanged(bool),
     /// System font scale changed (`Configuration.fontScale`).
     TextScaleChanged(f32),
     /// Preferred locales changed (`Configuration.locales`, ordered BCP 47 tags).
@@ -229,6 +237,8 @@ pub(crate) enum Effect {
     SetDark(bool),
     SetAccent(crate::SystemAccent),
     SetReducedTransparency(bool),
+    SetReducedMotion(bool),
+    SetIncreasedContrast(bool),
     SetTextScale(f32),
     SetLanguages(Vec<String>),
     /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
@@ -432,6 +442,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.long_press_secs.is_some() { effects.push(Effect::SetTouchLongPress(state.long_press_secs)); }
             if let Some(accent) = state.accent { effects.push(Effect::SetAccent(accent)); }
             if state.reduced_transparency { effects.push(Effect::SetReducedTransparency(true)); }
+            if state.reduced_motion { effects.push(Effect::SetReducedMotion(true)); }
+            if state.increased_contrast { effects.push(Effect::SetIncreasedContrast(true)); }
             if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() { effects.push(Effect::SetTextScale(state.text_scale)); }
             if let Some(langs) = &state.languages { effects.push(Effect::SetLanguages(langs.clone())); }
             request_frame(state, &mut effects);
@@ -631,6 +643,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 request_frame(state, &mut effects);
             }
         }
+        Event::ReducedMotionChanged(reduced) => if state.reduced_motion != reduced {
+            state.reduced_motion = reduced;
+            effects.push(Effect::SetReducedMotion(reduced));
+            request_frame(state, &mut effects);
+        },
+        Event::IncreasedContrastChanged(increased) => if state.increased_contrast != increased {
+            state.increased_contrast = increased;
+            effects.push(Effect::SetIncreasedContrast(increased));
+            request_frame(state, &mut effects);
+        },
         Event::TextScaleChanged(raw) => {
             let scale = sanitize_text_scale(raw);
             if state.text_scale.to_bits() != scale.to_bits() {
