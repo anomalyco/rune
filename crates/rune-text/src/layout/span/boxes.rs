@@ -133,13 +133,19 @@ pub struct LineWidgetRun {
     pub child: u32,
 }
 
+/// Default vertical padding in points above ascent and below descent for a [`SpanBox`].
+const DEFAULT_SPAN_BOX_PAD_Y: f32 = 1.0;
+
 /// Style for a padded inline box drawn around a UTF-8 byte range of static text via
 /// `El::span_box` or `El::span_boxes`.
 ///
 /// Unlike [`Span::bg`](super::Span::bg), horizontal padding (`pad` / `pad_x`) reserves layout room in the line so
 /// adjacent inline chips (such as a search filter's `from:` key and `ada` value) meet without
-/// overlapping, and [`Self::corners`] sets per-corner radii `[top_left, top_right, bottom_right,
-/// bottom_left]` in CSS `border-radius` order (matching `El::corners`).
+/// overlapping, [`Self::pad_y`] / [`Self::vpad`] control vertical room above ascent and below
+/// descent (`1.0` pt each by default), and [`Self::corners`] sets per-corner radii `[top_left,
+/// top_right, bottom_right, bottom_left]` in CSS `border-radius` order (matching `El::corners`).
+/// When a box wraps across multiple lines, corners and border strokes on broken vertical edges are
+/// omitted (matching CSS `box-decoration-break: slice`).
 ///
 /// ```
 /// use rune_core::color::Color;
@@ -148,6 +154,7 @@ pub struct LineWidgetRun {
 /// let key = SpanBox::new()
 ///     .bg(Color { r: 0.2, g: 0.2, b: 0.25, a: 1.0 })
 ///     .pad_x(6.0, 4.0)
+///     .pad_y(2.0, 1.0)
 ///     .corners([4.0, 0.0, 0.0, 4.0]);
 /// let val = SpanBox::new()
 ///     .bg(Color { r: 0.15, g: 0.35, b: 0.65, a: 1.0 })
@@ -160,8 +167,12 @@ pub struct SpanBox {
     bg: Option<Color>,
     pad_left: f32,
     pad_right: f32,
+    pad_top: f32,
+    pad_bottom: f32,
     corners: [f32; 4],
     border: Option<(Color, f32)>,
+    open_start: bool,
+    open_end: bool,
 }
 
 impl Default for SpanBox {
@@ -171,15 +182,20 @@ impl Default for SpanBox {
 }
 
 impl SpanBox {
-    /// An empty box with no fill, no border, zero horizontal padding, and the default
-    /// [`SPAN_RADIUS`](crate::SPAN_RADIUS) corner radius on all four corners.
+    /// An empty box with no fill, no border, zero horizontal padding, `1.0` pt vertical padding
+    /// above ascent and below descent, and the default [`SPAN_RADIUS`](crate::SPAN_RADIUS) corner
+    /// radius on all four corners.
     pub const fn new() -> Self {
         Self {
             bg: None,
             pad_left: 0.0,
             pad_right: 0.0,
+            pad_top: DEFAULT_SPAN_BOX_PAD_Y,
+            pad_bottom: DEFAULT_SPAN_BOX_PAD_Y,
             corners: [crate::SPAN_RADIUS; 4],
             border: None,
+            open_start: false,
+            open_end: false,
         }
     }
 
@@ -207,6 +223,25 @@ impl SpanBox {
         self
     }
 
+    /// Asymmetric vertical padding in points: `top` above the run's ascent and `bottom` below its
+    /// descent (`1.0` on each side by default). Does not affect line height or horizontal layout;
+    /// negative or non-finite values become `0.0`.
+    pub const fn pad_y(mut self, top: f32, bottom: f32) -> Self {
+        self.pad_top = nonneg_pt(top);
+        self.pad_bottom = nonneg_pt(bottom);
+        self
+    }
+
+    /// Symmetric vertical padding in points above the run's ascent and below its descent (`1.0` by
+    /// default). Equivalent to [`Self::pad_y`]`(pad, pad)`; negative or non-finite values become
+    /// `0.0`.
+    pub const fn vpad(mut self, pad: f32) -> Self {
+        let p = nonneg_pt(pad);
+        self.pad_top = p;
+        self.pad_bottom = p;
+        self
+    }
+
     /// Uniform corner radius in points for all four corners. Negative or non-finite values become
     /// `0.0`. Clamped to half the box's shorter side at paint time.
     pub const fn radius(mut self, radius: f32) -> Self {
@@ -228,7 +263,8 @@ impl SpanBox {
     }
 
     /// Inset border ring `width` points wide inside the box edges (ignored when `width` is not
-    /// finite and positive).
+    /// finite and positive). Wrapped multi-line fragments omit the border stroke on broken
+    /// vertical edges.
     pub const fn border(mut self, color: Color, width: f32) -> Self {
         self.border = if width > 0.0 && width.is_finite() { Some((color, width)) } else { None };
         self
@@ -250,6 +286,16 @@ impl SpanBox {
     }
 
     #[doc(hidden)]
+    pub const fn pad_top(&self) -> f32 {
+        self.pad_top
+    }
+
+    #[doc(hidden)]
+    pub const fn pad_bottom(&self) -> f32 {
+        self.pad_bottom
+    }
+
+    #[doc(hidden)]
     pub const fn corner_radii(&self) -> [f32; 4] {
         self.corners
     }
@@ -257,6 +303,23 @@ impl SpanBox {
     #[doc(hidden)]
     pub const fn border_ring(&self) -> Option<(Color, f32)> {
         self.border
+    }
+
+    #[doc(hidden)]
+    pub const fn with_open_edges(mut self, start: bool, end: bool) -> Self {
+        self.open_start = self.open_start || start;
+        self.open_end = self.open_end || end;
+        self
+    }
+
+    #[doc(hidden)]
+    pub const fn is_open_start(&self) -> bool {
+        self.open_start
+    }
+
+    #[doc(hidden)]
+    pub const fn is_open_end(&self) -> bool {
+        self.open_end
     }
 
     #[doc(hidden)]

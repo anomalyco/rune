@@ -188,19 +188,368 @@ fn span_box_rtl_grows_width_and_slices_corners_in_visual_order() {
     assert_eq!(out[0].corners, Some([4.0, 6.0, 6.0, 4.0]));
     assert!(out[0].rect[2] >= 12.0);
 
-    // Wrapped RTL span box: line 0 gets visual-right corners, last line gets visual-left corners.
+    // Wrapped RTL span box: line 0 gets visual-right corners & open left border,
+    // middle lines get top+bottom border only, last line gets visual-left corners & open right border.
+    let rtl_long = "مرحبا بالعالم الجميل الرائع السعيد";
     let whole = vec![SpanBoxRun {
         start: 0,
-        end: src.len() as u32,
-        style: SpanBox::new().bg(KEY_BG).pad(4.0).corners([2.0, 5.0, 6.0, 3.0]),
+        end: rtl_long.len() as u32,
+        style: SpanBox::new().bg(KEY_BG).pad(4.0).corners([2.0, 5.0, 6.0, 3.0]).border(RING, 1.0),
     }];
-    let wrapped = layout_with_boxes(&mut ts, src, &whole, style, 1.0, Some(70.0), TextDir::Fixed(Flow::Rtl));
-    if wrapped.len() >= 2 {
-        let mut wout = Vec::new();
-        span_box_decorations(&wrapped, &whole, style.size, 1.0, [0.0, 0.0], &mut wout);
-        assert!(wout.len() >= 2);
-        assert_eq!(wout.first().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
-        assert_eq!(wout.last().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    let rtl_flat = layout_with_boxes(&mut ts, rtl_long, &whole, style, 1.0, None, TextDir::Fixed(Flow::Rtl));
+    let wrapped = layout_with_boxes(
+        &mut ts,
+        rtl_long,
+        &whole,
+        style,
+        1.0,
+        Some((rtl_flat.full_width() * 0.45).max(1.0)),
+        TextDir::Fixed(Flow::Rtl),
+    );
+    assert!(wrapped.len() >= 2, "expected wrapped RTL lines, got {}", wrapped.len());
+    let mut wout = Vec::new();
+    span_box_decorations(&wrapped, &whole, style.size, 1.0, [0.0, 0.0], &mut wout);
+    assert!(wout.len() >= 2);
+    assert_eq!(wout.first().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(wout.first().unwrap().ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    for mid in &wout[1..wout.len() - 1] {
+        assert_eq!(mid.corners, Some([0.0; 4]));
+        assert_eq!(mid.ring_sides, Some([1.0, 0.0, 1.0, 0.0]));
+    }
+    assert_eq!(wout.last().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(wout.last().unwrap().ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+}
+
+#[test]
+fn span_box_mixed_direction_uses_fragment_range_and_bidi_direction() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let box_style = SpanBox::new().bg(KEY_BG).pad(4.0).corners([2.0, 5.0, 6.0, 3.0]).border(RING, 1.0);
+
+    let wrap_span = |ts: &mut TextSystem, src: &str, start: usize, end: usize, boxes: &[SpanBoxRun], dir: TextDir| {
+        let flat = layout_with_boxes(ts, src, boxes, style, 1.0, None, dir);
+        let mut w = flat.full_width() - 4.0;
+        while w > 20.0 {
+            let cand = layout_with_boxes(ts, src, boxes, style, 1.0, Some(w), dir);
+            let splits = cand.lines().any(|l| {
+                let r = l.text_range();
+                r.start <= start && start < r.end && r.end < end
+            });
+            if cand.len() >= 2 && splits {
+                return cand;
+            }
+            w -= 4.0;
+        }
+        panic!("expected {start}..{end} in {src:?} to wrap across >= 2 lines");
+    };
+
+    // 1. Wrapped RTL SpanBox inside an LTR paragraph:
+    //    first fragment is RTL -> keeps visual-right corners & open left border;
+    //    last fragment is RTL -> keeps visual-left corners & open right border.
+    let ltr_para = "prefix مرحبا بالعالم الجميل الرائع suffix";
+    let rtl_start = ltr_para.find("مرحبا").unwrap();
+    let rtl_end = ltr_para.find("الرائع").unwrap() + "الرائع".len();
+    let rtl_in_ltr = [SpanBoxRun { start: rtl_start as u32, end: rtl_end as u32, style: box_style }];
+    let wrapped_rtl = wrap_span(&mut ts, ltr_para, rtl_start, rtl_end, &rtl_in_ltr, TextDir::Fixed(Flow::Ltr));
+    assert!(!wrapped_rtl.is_rtl(), "outer paragraph must stay LTR");
+    let mut out = Vec::new();
+    span_box_decorations(&wrapped_rtl, &rtl_in_ltr, style.size, 1.0, [0.0, 0.0], &mut out);
+    assert!(out.len() >= 2, "expected >= 2 RTL fragments in LTR paragraph, got {}", out.len());
+    assert_eq!(out.first().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(out.first().unwrap().ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    for mid in &out[1..out.len() - 1] {
+        assert_eq!(mid.corners, Some([0.0; 4]));
+        assert_eq!(mid.ring_sides, Some([1.0, 0.0, 1.0, 0.0]));
+    }
+    assert_eq!(out.last().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(out.last().unwrap().ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+
+    // 2. Wrapped LTR SpanBox inside an RTL paragraph:
+    //    first fragment is LTR -> keeps visual-left corners & open right border;
+    //    last fragment is LTR -> keeps visual-right corners & open left border.
+    let rtl_para = "مرحبا alpha beta gamma delta العالم";
+    let ltr_start = rtl_para.find("alpha").unwrap();
+    let ltr_end = rtl_para.find("delta").unwrap() + "delta".len();
+    let ltr_in_rtl = [SpanBoxRun { start: ltr_start as u32, end: ltr_end as u32, style: box_style }];
+    let wrapped_ltr = wrap_span(&mut ts, rtl_para, ltr_start, ltr_end, &ltr_in_rtl, TextDir::Fixed(Flow::Rtl));
+    assert!(wrapped_ltr.is_rtl(), "outer paragraph must stay RTL");
+    let mut out = Vec::new();
+    span_box_decorations(&wrapped_ltr, &ltr_in_rtl, style.size, 1.0, [0.0, 0.0], &mut out);
+    assert!(out.len() >= 2, "expected >= 2 LTR fragments in RTL paragraph, got {}", out.len());
+    assert_eq!(out.first().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(out.first().unwrap().ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+    for mid in &out[1..out.len() - 1] {
+        assert_eq!(mid.corners, Some([0.0; 4]));
+        assert_eq!(mid.ring_sides, Some([1.0, 0.0, 1.0, 0.0]));
+    }
+    assert_eq!(out.last().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(out.last().unwrap().ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+
+    // 3. Single-line BiDi split (LTR paragraph): one SpanBox spanning LTR + partial RTL splits
+    //    into two disjoint visual fragments on the same line.
+    let split_src = "alpha مرحبا بالعالم beta";
+    let split_end = split_src.find("مرحبا").unwrap() + "مرحبا".len();
+    let split_style = SpanBox::new().bg(KEY_BG).corners([2.0, 5.0, 6.0, 3.0]).border(RING, 1.0);
+    let split_boxes = [SpanBoxRun { start: 0, end: split_end as u32, style: split_style }];
+    let split_layout = layout_with_boxes(&mut ts, split_src, &split_boxes, style, 1.0, None, TextDir::Fixed(Flow::Ltr));
+    assert_eq!(split_layout.len(), 1);
+    let mut split_out = Vec::new();
+    span_box_decorations(&split_layout, &split_boxes, style.size, 1.0, [0.0, 0.0], &mut split_out);
+    assert_eq!(split_out.len(), 2, "BiDi reordering splits span into 2 visual fragments on one line");
+    assert_eq!(split_out[0].corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(split_out[0].ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+    assert_eq!(split_out[1].corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(split_out[1].ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+    assert!(split_out[0].rect[0] + split_out[0].rect[2] < split_out[1].rect[0]);
+
+    // 4. Single-line BiDi split (RTL paragraph): mirror case spanning RTL + partial LTR.
+    let rtl_split_src = "مرحبا alpha beta العالم";
+    let rtl_split_end = rtl_split_src.find("alpha").unwrap() + "alpha".len();
+    let rtl_split_boxes = [SpanBoxRun { start: 0, end: rtl_split_end as u32, style: split_style }];
+    let rtl_split_layout = layout_with_boxes(&mut ts, rtl_split_src, &rtl_split_boxes, style, 1.0, None, TextDir::Fixed(Flow::Rtl));
+    assert_eq!(rtl_split_layout.len(), 1);
+    let mut rtl_split_out = Vec::new();
+    span_box_decorations(&rtl_split_layout, &rtl_split_boxes, style.size, 1.0, [0.0, 0.0], &mut rtl_split_out);
+    assert_eq!(rtl_split_out.len(), 2, "RTL BiDi reordering splits span into 2 visual fragments on one line");
+    assert_eq!(rtl_split_out[0].corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(rtl_split_out[0].ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    assert_eq!(rtl_split_out[1].corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(rtl_split_out[1].ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    assert!(rtl_split_out[0].rect[0] + rtl_split_out[0].rect[2] < rtl_split_out[1].rect[0]);
+}
+
+#[test]
+fn span_box_wrapped_rtl_with_ascii_digits_in_ltr_paragraph_keeps_visual_outer_edges() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let box_style = SpanBox::new().bg(KEY_BG).pad(4.0).corners([2.0, 5.0, 6.0, 3.0]).border(RING, 1.0);
+
+    // Wrapped RTL Arabic span containing embedded LTR ASCII digits inside an LTR paragraph.
+    // Both first and last wrapped fragments mix RTL and LTR runs, so open/closed edges must
+    // follow the fragment's visual boundary clusters rather than falling back to LTR paragraph dir.
+    let src = "prefix مرحبا 123 بالعالم الجميل 456 الرائع suffix";
+    let start = src.find("مرحبا").unwrap();
+    let end = src.find("الرائع").unwrap() + "الرائع".len();
+    let d1 = src.find("123").unwrap();
+    let d2 = src.find("456").unwrap();
+    let boxes = [SpanBoxRun { start: start as u32, end: end as u32, style: box_style }];
+
+    let flat = layout_with_boxes(&mut ts, src, &boxes, style, 1.0, None, TextDir::Fixed(Flow::Ltr));
+    let mut w = flat.full_width() - 4.0;
+    let wrapped = loop {
+        assert!(w > 20.0, "expected RTL+digits span to wrap with digits on both first and last fragments");
+        let cand = layout_with_boxes(&mut ts, src, &boxes, style, 1.0, Some(w), TextDir::Fixed(Flow::Ltr));
+        let first_has_d1 = cand.lines().any(|l| {
+            let r = l.text_range();
+            r.start <= start && d1 + 3 <= r.end && r.end < end
+        });
+        let last_has_d2 = cand.lines().any(|l| {
+            let r = l.text_range();
+            start < r.start && r.start <= d2 && end <= r.end
+        });
+        if cand.len() >= 2 && first_has_d1 && last_has_d2 {
+            break cand;
+        }
+        w -= 4.0;
+    };
+    assert!(!wrapped.is_rtl(), "outer paragraph must stay LTR");
+
+    // Confirm both the first and last span-bearing lines actually contain mixed LTR + RTL runs.
+    let span_lines: Vec<_> = wrapped
+        .lines()
+        .filter(|l| {
+            let r = l.text_range();
+            r.start < end && start < r.end
+        })
+        .collect();
+    assert!(span_lines.len() >= 2);
+    for line in [span_lines.first().unwrap(), span_lines.last().unwrap()] {
+        let mut saw_ltr = false;
+        let mut saw_rtl = false;
+        for run in line.runs() {
+            let r = run.text_range();
+            if r.start < end && start < r.end && run.advance() > 0.0 {
+                if run.is_rtl() {
+                    saw_rtl = true;
+                } else {
+                    saw_ltr = true;
+                }
+            }
+        }
+        assert!(saw_ltr && saw_rtl, "expected mixed LTR+RTL runs inside span on wrapped line {:?}", line.text_range());
+    }
+
+    let mut out = Vec::new();
+    span_box_decorations(&wrapped, &boxes, style.size, 1.0, [0.0, 0.0], &mut out);
+    assert!(out.len() >= 2, "expected >= 2 wrapped fragments, got {}", out.len());
+    // First fragment (RTL flow): visual-right corners closed, visual-left border open.
+    assert_eq!(out.first().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(out.first().unwrap().ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    for mid in &out[1..out.len() - 1] {
+        assert_eq!(mid.corners, Some([0.0; 4]));
+        assert_eq!(mid.ring_sides, Some([1.0, 0.0, 1.0, 0.0]));
+    }
+    // Last fragment (RTL flow): visual-left corners closed, visual-right border open.
+    assert_eq!(out.last().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(out.last().unwrap().ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+}
+
+#[test]
+fn span_box_wrapped_border_omits_broken_vertical_edges_on_two_and_three_lines() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0;
+    let ring_px = 1.5 * scale;
+    let chip_style = SpanBox::new()
+        .bg(KEY_BG)
+        .pad(4.0)
+        .corners([4.0, 5.0, 6.0, 7.0])
+        .border(RING, 1.5);
+
+    // 1. Single-line unbroken box keeps full 4-sided uniform border (ring_sides == None).
+    let single_src = "hello token world";
+    let s0 = single_src.find("token").unwrap();
+    let s1 = s0 + "token".len();
+    let single_boxes = [SpanBoxRun { start: s0 as u32, end: s1 as u32, style: chip_style }];
+    let single_layout = layout_with_boxes(&mut ts, single_src, &single_boxes, style, scale, None, TextDir::Auto);
+    let mut single_out = Vec::new();
+    span_box_decorations(&single_layout, &single_boxes, style.size, scale, [0.0, 0.0], &mut single_out);
+    assert_eq!(single_out.len(), 1);
+    assert_eq!(single_out[0].ring, Some((RING, ring_px)));
+    assert_eq!(single_out[0].ring_sides, None, "single-line unbroken box keeps uniform 4-sided border");
+
+    // 2. Two-line wrapped box: first fragment omits right edge, second fragment omits left edge.
+    let two_src = "alpha beta gamma delta";
+    let two_boxes = [SpanBoxRun { start: 0, end: two_src.len() as u32, style: chip_style }];
+    let two_flat = layout_with_boxes(&mut ts, two_src, &two_boxes, style, scale, None, TextDir::Auto);
+    let two_layout = layout_with_boxes(
+        &mut ts,
+        two_src,
+        &two_boxes,
+        style,
+        scale,
+        Some(two_flat.full_width() * 0.62),
+        TextDir::Auto,
+    );
+    assert_eq!(two_layout.len(), 2, "expected 2-line wrap, got {}", two_layout.len());
+    let mut two_out = Vec::new();
+    span_box_decorations(&two_layout, &two_boxes, style.size, scale, [0.0, 0.0], &mut two_out);
+    assert_eq!(two_out.len(), 2);
+    assert_eq!(two_out[0].ring, Some((RING, ring_px)));
+    assert_eq!(two_out[0].ring_sides, Some([ring_px, 0.0, ring_px, ring_px]));
+    assert_eq!(two_out[1].ring, Some((RING, ring_px)));
+    assert_eq!(two_out[1].ring_sides, Some([ring_px, ring_px, ring_px, 0.0]));
+
+    // 3. Three-line wrapped box: middle fragment omits BOTH vertical edges (top + bottom only).
+    let three_src = "alpha beta gamma delta epsilon zeta";
+    let three_boxes = [SpanBoxRun { start: 0, end: three_src.len() as u32, style: chip_style }];
+    let three_flat = layout_with_boxes(&mut ts, three_src, &three_boxes, style, scale, None, TextDir::Auto);
+    let three_layout = layout_with_boxes(
+        &mut ts,
+        three_src,
+        &three_boxes,
+        style,
+        scale,
+        Some(three_flat.full_width() * 0.40),
+        TextDir::Auto,
+    );
+    assert!(three_layout.len() >= 3, "expected >= 3-line wrap, got {}", three_layout.len());
+    let mut three_out = Vec::new();
+    span_box_decorations(&three_layout, &three_boxes, style.size, scale, [0.0, 0.0], &mut three_out);
+    assert!(three_out.len() >= 3);
+    assert_eq!(three_out.first().unwrap().ring_sides, Some([ring_px, 0.0, ring_px, ring_px]));
+    for mid in &three_out[1..three_out.len() - 1] {
+        assert_eq!(mid.ring_sides, Some([ring_px, 0.0, ring_px, 0.0]));
+        assert_eq!(mid.corners, Some([0.0; 4]));
+    }
+    assert_eq!(three_out.last().unwrap().ring_sides, Some([ring_px, ring_px, ring_px, 0.0]));
+
+    // 4. Paragraph-clipped open edges omit the clipped vertical border even on a single-line piece.
+    for (open_start, open_end, want_sides) in [
+        (false, true, [ring_px, 0.0, ring_px, ring_px]),
+        (true, true, [ring_px, 0.0, ring_px, 0.0]),
+        (true, false, [ring_px, ring_px, ring_px, 0.0]),
+    ] {
+        let clipped = [SpanBoxRun {
+            start: s0 as u32,
+            end: s1 as u32,
+            style: chip_style.with_open_edges(open_start, open_end),
+        }];
+        let mut cout = Vec::new();
+        span_box_decorations(&single_layout, &clipped, style.size, scale, [0.0, 0.0], &mut cout);
+        assert_eq!(cout.len(), 1);
+        assert_eq!(cout[0].ring_sides, Some(want_sides));
+    }
+}
+
+#[test]
+fn span_box_pad_y_and_vpad_control_vertical_bounds_and_default_matches_legacy() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(24.0);
+    let src = "inline_chip";
+    let base_key = shape_key(src, &[], style, 1.0, false, &[]);
+
+    let default_box = SpanBox::new().bg(KEY_BG);
+    assert_eq!((default_box.pad_top(), default_box.pad_bottom()), (1.0, 1.0));
+    assert_eq!(default_box, SpanBox::new().bg(KEY_BG).pad_y(1.0, 1.0));
+    assert_eq!(default_box, SpanBox::new().bg(KEY_BG).vpad(1.0));
+
+    // Vertical padding does not alter horizontal shaping key.
+    let custom = SpanBox::new().bg(KEY_BG).pad_y(3.0, 2.0);
+    assert_eq!(
+        mix_span_boxes(base_key, &[SpanBoxRun { start: 0, end: src.len() as u32, style: custom }]),
+        base_key,
+    );
+
+    // Invalid inputs sanitize cleanly to 0.0.
+    let bad = SpanBox::new().pad_y(-2.0, f32::NAN);
+    assert_eq!((bad.pad_top(), bad.pad_bottom()), (0.0, 0.0));
+    let bad_v = SpanBox::new().vpad(f32::INFINITY);
+    assert_eq!((bad_v.pad_top(), bad_v.pad_bottom()), (0.0, 0.0));
+
+    for scale in [1.0_f32, 2.0] {
+        let layout = layout_with_boxes(&mut ts, src, &[], style, scale, None, TextDir::Auto);
+        let emit = |sb: SpanBox| -> [f32; 4] {
+            let mut out = Vec::new();
+            span_box_decorations(
+                &layout,
+                &[SpanBoxRun { start: 0, end: src.len() as u32, style: sb }],
+                style.size,
+                scale,
+                [10.0, 20.0],
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+            out[0].rect
+        };
+        let def_r = emit(default_box);
+        let eq_r = emit(SpanBox::new().bg(KEY_BG).pad_y(1.0, 1.0));
+        assert_eq!(def_r, eq_r, "explicit pad_y(1.0, 1.0) matches legacy default at scale {scale}");
+
+        let tall_r = emit(custom);
+        assert_eq!(tall_r[0], def_r[0]);
+        assert_eq!(tall_r[2], def_r[2]);
+        assert!(
+            ((def_r[1] - tall_r[1]) - 2.0 * scale).abs() <= 0.01,
+            "pad_top=3 grows upward by 2*scale over default 1: def={def_r:?} tall={tall_r:?}",
+        );
+        let def_bot = def_r[1] + def_r[3];
+        let tall_bot = tall_r[1] + tall_r[3];
+        assert!(
+            ((tall_bot - def_bot) - 1.0 * scale).abs() <= 0.01,
+            "pad_bottom=2 grows downward by 1*scale over default 1: def={def_r:?} tall={tall_r:?}",
+        );
+
+        let zero_r = emit(SpanBox::new().bg(KEY_BG).vpad(0.0));
+        assert!(
+            ((zero_r[1] - def_r[1]) - 1.0 * scale).abs() <= 0.01,
+            "vpad(0) moves top down by 1*scale: def={def_r:?} zero={zero_r:?}",
+        );
+        let zero_bot = zero_r[1] + zero_r[3];
+        assert!(
+            ((def_bot - zero_bot) - 1.0 * scale).abs() <= 0.01,
+            "vpad(0) moves bottom up by 1*scale: def={def_r:?} zero={zero_r:?}",
+        );
     }
 }
 

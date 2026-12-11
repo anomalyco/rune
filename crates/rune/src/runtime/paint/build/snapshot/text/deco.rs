@@ -618,10 +618,13 @@ impl RuntimeCore {
                 if let Some((rc, rw)) = d.ring {
                     let bc = scale_color_alpha(rc, o * alpha);
                     if rw > 0.0 && bc.a > 0.0005 {
+                        let widths = d
+                            .ring_sides
+                            .map_or([rw * tk * inv_s; 4], |sides| sides.map(|w| w * tk * inv_s));
                         rec.push(PaintCommand::Border {
                             element_index: Some(i),
                             shape,
-                            widths: [rw * tk * inv_s; 4],
+                            widths,
                             color: bc,
                             dash: None,
                         });

@@ -358,6 +358,7 @@ impl RuntimeCore {
                 d.radius *= tk;
                 if let Some(corners) = &mut d.corners { *corners = corners.map(|r| r * tk); }
                 if let Some((_, rw)) = &mut d.ring { *rw *= tk; }
+                if let Some(sides) = &mut d.ring_sides { *sides = sides.map(|w| w * tk); }
                 if let Some(pat) = &mut d.pattern {
                     pat.thickness *= tk;
                     pat.period *= tk;
@@ -390,6 +391,9 @@ impl RuntimeCore {
                 inst.params[0] = rw;
                 // The opacity the colours carry, so the ring hides the chip's fill by its own alpha.
                 inst.params[3] = o * alpha;
+                if let Some(sides) = d.ring_sides {
+                    inst.uv = sides;
+                }
             }
             self.instances.push(inst);
         }

@@ -197,6 +197,161 @@ fn span_box_validation_text_case_isolates_paragraphs_and_field_ignore() {
 }
 
 #[test]
+fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() {
+    const FILL: Color = Color { r: 0.0, g: 0.15, b: 0.75, a: 1.0 };
+    const BORDER: Color = Color { r: 0.95, g: 0.05, b: 0.05, a: 1.0 };
+    const INK: Color = Color { r: 0.0, g: 0.75, b: 0.2, a: 1.0 };
+    const WRAP_SRC: &str = "alpha beta gamma delta epsilon zeta eta theta";
+    const SINGLE_SRC: &str = "chip";
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let font = TextStyle::new(14.0, 400.0).lh(24.0);
+        col()
+            .padding(12.0)
+            .gap(16.0)
+            .child(
+                text(SINGLE_SRC)
+                    .key("single")
+                    .font(font)
+                    .color(INK)
+                    .span_box(
+                        0..SINGLE_SRC.len(),
+                        SpanBox::new()
+                            .bg(KEY_BG)
+                            .pad_x(6.0, 6.0)
+                            .corners([3.0; 4])
+                            .border(BORDER, 2.0),
+                    ),
+            )
+            .child(
+                text(SINGLE_SRC)
+                    .key("padded-y")
+                    .font(font)
+                    .color(INK)
+                    .span_box(
+                        0..SINGLE_SRC.len(),
+                        SpanBox::new()
+                            .bg(VAL_BG)
+                            .pad_x(6.0, 6.0)
+                            .pad_y(4.0, 3.0)
+                            .corners([3.0; 4])
+                            .border(BORDER, 2.0),
+                    ),
+            )
+            .child(
+                text(WRAP_SRC)
+                    .key("wrapped")
+                    .font(font)
+                    .color(INK)
+                    .w(110.0)
+                    .wrap()
+                    .span_box(
+                        0..WRAP_SRC.len(),
+                        SpanBox::new()
+                            .bg(FILL)
+                            .pad_x(6.0, 6.0)
+                            .pad_y(2.0, 2.0)
+                            .corners([3.0; 4])
+                            .border(BORDER, 2.0),
+                    ),
+            )
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+    }
+
+    let mut rt = Runtime::new((), view, (260.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Single-line unbroken box keeps uniform 4-sided border (uv == [0; 4]).
+    let single = rt
+        .instances
+        .iter()
+        .copied()
+        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG))
+        .expect("single-line SpanBox rect emitted");
+    assert_eq!(single.uv, [0.0; 4], "single-line unbroken box uses uniform border");
+    assert!((single.params[0] - 2.0).abs() < 0.01);
+
+    // 2. Custom pad_y(4.0, 3.0) expands height by (4 - 1) + (3 - 1) = +5 px over default (1, 1).
+    let padded_y = rt
+        .instances
+        .iter()
+        .copied()
+        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, VAL_BG))
+        .expect("pad_y SpanBox rect emitted");
+    assert!(
+        ((padded_y.rect[3] - single.rect[3]) - 5.0).abs() <= 1.0,
+        "pad_y(4, 3) should grow height by +5 px over default pad_y(1, 1): single={:?}, padded_y={:?}",
+        single.rect,
+        padded_y.rect,
+    );
+
+    // 3. Multi-line wrapped box (>= 3 lines) omits broken vertical edges on first, middle, and last fragments.
+    let mut frags: Vec<_> = rt
+        .instances
+        .iter()
+        .copied()
+        .filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, FILL))
+        .collect();
+    frags.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
+    assert!(frags.len() >= 3, "expected >= 3 wrapped SpanBox fragments, got {}", frags.len());
+
+    let first = frags.first().unwrap();
+    let last = frags.last().unwrap();
+    assert_eq!(first.uv, [2.0, 0.0, 2.0, 2.0], "first fragment: top+bottom+left border");
+    assert_eq!(first.radii, [3.0, 0.0, 0.0, 3.0]);
+    assert_eq!(last.uv, [2.0, 2.0, 2.0, 0.0], "last fragment: top+right+bottom border");
+    assert_eq!(last.radii, [0.0, 3.0, 3.0, 0.0]);
+    for mid in &frags[1..frags.len() - 1] {
+        assert_eq!(mid.uv, [2.0, 0.0, 2.0, 0.0], "middle fragment: top+bottom only");
+        assert_eq!(mid.radii, [0.0; 4]);
+    }
+
+    // 4. Off-screen CPU-boot render proves red border pixels appear ONLY on kept edges, not broken edges.
+    let px = render_cpu(&rt, 260, 320);
+    let red_at = |x: f32, y: f32| -> (u8, u8) {
+        let ix = (x.floor() as usize).min(259);
+        let iy = (y.floor() as usize).min(319);
+        let o = (iy * 260 + ix) * 4;
+        (px[o + 2], px[o + 3])
+    };
+    let f_cy = first.rect[1] + first.rect[3] * 0.5;
+    let f_cx = first.rect[0] + first.rect[2] * 0.5;
+    let (fl_r, fl_a) = red_at(first.rect[0] + 0.5, f_cy);
+    let (fr_r, fr_a) = red_at(first.rect[0] + first.rect[2] - 0.5, f_cy);
+    let (ft_r, _) = red_at(f_cx, first.rect[1] + 0.5);
+    let (fb_r, _) = red_at(f_cx, first.rect[1] + first.rect[3] - 0.5);
+    assert!(fl_r > 180 && fl_a > 200, "first left edge stroked: r={fl_r}, a={fl_a}");
+    assert!(fr_r < 40 && fr_a > 200, "first broken right edge NOT stroked: r={fr_r}, a={fr_a}");
+    assert!(ft_r > 180 && fb_r > 180, "first top/bottom stroked: top={ft_r}, bot={fb_r}");
+
+    let mid = &frags[1];
+    let m_cy = mid.rect[1] + mid.rect[3] * 0.5;
+    let m_cx = mid.rect[0] + mid.rect[2] * 0.5;
+    let (ml_r, ml_a) = red_at(mid.rect[0] + 0.5, m_cy);
+    let (mr_r, mr_a) = red_at(mid.rect[0] + mid.rect[2] - 0.5, m_cy);
+    let (mt_r, _) = red_at(m_cx, mid.rect[1] + 0.5);
+    let (mb_r, _) = red_at(m_cx, mid.rect[1] + mid.rect[3] - 0.5);
+    assert!(ml_r < 40 && ml_a > 200, "middle broken left edge NOT stroked: r={ml_r}, a={ml_a}");
+    assert!(mr_r < 40 && mr_a > 200, "middle broken right edge NOT stroked: r={mr_r}, a={mr_a}");
+    assert!(mt_r > 180 && mb_r > 180, "middle top/bottom stroked: top={mt_r}, bot={mb_r}");
+
+    let l_cy = last.rect[1] + last.rect[3] * 0.5;
+    let l_cx = last.rect[0] + last.rect[2] * 0.5;
+    let (ll_r, ll_a) = red_at(last.rect[0] + 0.5, l_cy);
+    let (lr_r, lr_a) = red_at(last.rect[0] + last.rect[2] - 0.5, l_cy);
+    let (lt_r, _) = red_at(l_cx, last.rect[1] + 0.5);
+    let (lb_r, _) = red_at(l_cx, last.rect[1] + last.rect[3] - 0.5);
+    assert!(ll_r < 40 && ll_a > 200, "last broken left edge NOT stroked: r={ll_r}, a={ll_a}");
+    assert!(lr_r > 180 && lr_a > 200, "last right edge stroked: r={lr_r}, a={lr_a}");
+    assert!(lt_r > 180 && lb_r > 180, "last top/bottom stroked: top={lt_r}, bot={lb_r}");
+}
+
+#[test]
 fn overline_paints_above_strike_and_underline_wraps_and_renders_pixels() {
     const SRC: &str = "OVER plain\nwrap this overlined text at narrow widths";
     fn view(_: &(), _: &mut Cx<()>) -> El {
