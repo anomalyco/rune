@@ -222,20 +222,26 @@ impl WindowPool {
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::tooling::headless) fn run_text_idle_turns(&mut self, k: usize) -> bool {
         let mut ran = false;
-        let cap = self.capture;
-        for idx in cap.into_iter().chain((0..self.windows.len()).filter(move |&i| cap != Some(i))) {
+        let active = self.active;
+        for idx in active.into_iter().chain((0..self.windows.len()).filter(move |&i| active != Some(i))) {
             let w = &mut self.windows[idx];
             if w.finished() {
                 continue;
             }
-            let after_first_frame = match w.opened_on_frame {
-                None => k >= 1,
-                Some(opened) => k > opened,
-            };
-            if after_first_frame && w.app.text_idle_owed() {
-                let _stages = w.observability.scope_stages(None);
-                let _ = w.app.text_idle_turn();
-                ran = true;
+            if w.app.text_idle_owed() {
+                let after_first_frame = match w.opened_on_frame {
+                    None => k >= 1,
+                    Some(opened) => k > opened,
+                };
+                if after_first_frame {
+                    let _stages = w.observability.scope_stages(None);
+                    let _ = w.app.text_idle_turn();
+                    ran = true;
+                } else if active == Some(idx) {
+                    // Wait for the active window's own post-first-frame idle turn so a background
+                    // window cannot steal an erased `Tx::prepare_text_erased` request.
+                    break;
+                }
             }
         }
         ran

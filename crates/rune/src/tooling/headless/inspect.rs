@@ -260,11 +260,20 @@ pub(super) fn run(
         }
 
         let mut ran_text_idle = false;
-        for win in &mut pool.windows {
-            if !win.finished() && win.inspect.presented_frame > 0 && win.app.text_idle_owed() {
-                let _stages = win.observability.scope_stages(None);
-                let _ = win.app.text_idle_turn();
-                ran_text_idle = true;
+        let active = pool.active;
+        for idx in active.into_iter().chain((0..pool.windows.len()).filter(move |&i| active != Some(i))) {
+            let win = &mut pool.windows[idx];
+            if win.finished() {
+                continue;
+            }
+            if win.app.text_idle_owed() {
+                if win.inspect.presented_frame > 0 {
+                    let _stages = win.observability.scope_stages(None);
+                    let _ = win.app.text_idle_turn();
+                    ran_text_idle = true;
+                } else if active == Some(idx) {
+                    break;
+                }
             }
         }
         if ran_text_idle {

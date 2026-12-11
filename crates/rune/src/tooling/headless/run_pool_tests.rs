@@ -4,13 +4,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::Value;
 
 use super::{headless_gpu_init_count, skip_gpu_upfront};
 use crate::tooling::{Args, headless_run};
-use crate::{App, AppSpec, Color, Cx, El, FrameOutcome, FrameStage, StageBoundary, Tx, col, el, text};
+use crate::{App, AppSpec, Color, Cx, El, FrameOutcome, FrameStage, StageBoundary, StateRef, Tx, WindowSpec, col, el, open_window, text};
 
 fn parse_args(v: &[&str]) -> Args {
     Args::parse_from(v.iter().map(|s| (*s).to_owned()).collect())
@@ -374,6 +374,175 @@ fn tree_only_run_lazily_initializes_gpu_when_capture_frame_is_requested() {
     assert!(captured.load(Ordering::Acquire));
     let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert!(tree_keys(&parsed).contains(&"captured-ok".to_owned()));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn scripted_window_switch_runs_erased_text_idle_turn_on_active_window_state() {
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("active-window-erased-idle");
+    let script = dir.join("script.json");
+    let tree = dir.join("main.tree.json");
+    std::fs::write(
+        &script,
+        r#"[
+            {"t": 0.05, "type": "tap", "key": "open-popout"},
+            {"t": 0.20, "window": "popout", "type": "tap", "key": "popout-arm"},
+            {"t": 0.45, "window": "main", "type": "tap", "key": "main-arm"}
+        ]"#,
+    )
+    .unwrap();
+
+    let popout_seen_popout = Arc::new(AtomicUsize::new(0));
+    let popout_seen_main = Arc::new(AtomicUsize::new(0));
+    let main_seen_main = Arc::new(AtomicUsize::new(0));
+    let main_seen_popout = Arc::new(AtomicUsize::new(0));
+
+    struct MainState {
+        popout_seen_popout: Arc<AtomicUsize>,
+        popout_seen_main: Arc<AtomicUsize>,
+        main_seen_main: Arc<AtomicUsize>,
+        main_seen_popout: Arc<AtomicUsize>,
+    }
+
+    struct PopoutState {
+        seen_popout: Arc<AtomicUsize>,
+        seen_main: Arc<AtomicUsize>,
+        preview: &'static str,
+    }
+
+    fn popout_view(_: &PopoutState, _: &mut Cx<PopoutState>) -> El {
+        el().key("popout-arm")
+            .size(100.0, 40.0)
+            .on_press(|s: &mut PopoutState, tx: &mut Tx| {
+                let seen_popout = Arc::clone(&s.seen_popout);
+                let seen_main = Arc::clone(&s.seen_main);
+                tx.prepare_text_erased(
+                    move |state: StateRef<'_>, _: &mut Cx<()>| {
+                        if let Some(p) = state.cast::<PopoutState>() {
+                            seen_popout.fetch_add(1, Ordering::SeqCst);
+                            el().w(180.0).child(text(p.preview).size(14.0, 400.0))
+                        } else {
+                            if state.cast::<MainState>().is_some() {
+                                seen_main.fetch_add(1, Ordering::SeqCst);
+                            }
+                            el()
+                        }
+                    },
+                    None,
+                );
+            })
+    }
+
+    fn main_view(_: &MainState, _: &mut Cx<MainState>) -> El {
+        col().w_full().h_full()
+            .child(
+                el().key("open-popout")
+                    .size(100.0, 40.0)
+                    .on_press(|s: &mut MainState| {
+                        let seen_popout = Arc::clone(&s.popout_seen_popout);
+                        let seen_main = Arc::clone(&s.popout_seen_main);
+                        let popout_spec = AppSpec::new(
+                            "Popout",
+                            (160.0, 90.0),
+                            || PopoutState {
+                                seen_popout: Arc::new(AtomicUsize::new(0)),
+                                seen_main: Arc::new(AtomicUsize::new(0)),
+                                preview: "Popout active window warmed text",
+                            },
+                            popout_view,
+                        );
+                        let popout_app = App::new(popout_spec).init(move || PopoutState {
+                            seen_popout,
+                            seen_main,
+                            preview: "Popout active window warmed text",
+                        });
+                        let _ = open_window(WindowSpec::from_app("popout", popout_app));
+                    }),
+            )
+            .child(
+                el().key("main-arm")
+                    .size(100.0, 40.0)
+                    .on_press(|s: &mut MainState, tx: &mut Tx| {
+                        let seen_main = Arc::clone(&s.main_seen_main);
+                        let seen_popout = Arc::clone(&s.main_seen_popout);
+                        tx.prepare_text_erased(
+                            move |state: StateRef<'_>, _: &mut Cx<()>| {
+                                if state.cast::<MainState>().is_some() {
+                                    seen_main.fetch_add(1, Ordering::SeqCst);
+                                    el().w(180.0).child(text("Main active window warmed text").size(14.0, 400.0))
+                                } else {
+                                    if state.cast::<PopoutState>().is_some() {
+                                        seen_popout.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    el()
+                                }
+                            },
+                            None,
+                        );
+                    }),
+            )
+    }
+
+    let p_sp = Arc::clone(&popout_seen_popout);
+    let p_sm = Arc::clone(&popout_seen_main);
+    let m_sm = Arc::clone(&main_seen_main);
+    let m_sp = Arc::clone(&main_seen_popout);
+    let main_spec = AppSpec::new(
+        "Main",
+        (200.0, 120.0),
+        || MainState {
+            popout_seen_popout: Arc::new(AtomicUsize::new(0)),
+            popout_seen_main: Arc::new(AtomicUsize::new(0)),
+            main_seen_main: Arc::new(AtomicUsize::new(0)),
+            main_seen_popout: Arc::new(AtomicUsize::new(0)),
+        },
+        main_view,
+    );
+
+    let gpu_before = headless_gpu_init_count();
+    App::new(main_spec)
+        .init(move || MainState {
+            popout_seen_popout: p_sp,
+            popout_seen_main: p_sm,
+            main_seen_main: m_sm,
+            main_seen_popout: m_sp,
+        })
+        .args(
+            [
+                "--script", script.to_str().unwrap(),
+                "--fps", "60",
+                "--scale", "1",
+                "--tree", tree.to_str().unwrap(),
+                "--until-idle", "0",
+            ]
+            .map(String::from),
+        )
+        .try_run()
+        .expect("multi-window tree-only run with erased prepare_text must succeed");
+
+    assert_eq!(headless_gpu_init_count(), gpu_before);
+    assert_eq!(
+        popout_seen_popout.load(Ordering::SeqCst),
+        1,
+        "popout's prepare_text_erased must run on popout's state while popout is active"
+    );
+    assert_eq!(
+        popout_seen_main.load(Ordering::SeqCst),
+        0,
+        "capture window (main) must not steal popout's prepare_text_erased request"
+    );
+    assert_eq!(
+        main_seen_main.load(Ordering::SeqCst),
+        1,
+        "main's prepare_text_erased must run on main's state after switching back to main"
+    );
+    assert_eq!(
+        main_seen_popout.load(Ordering::SeqCst),
+        0,
+        "popout must not steal main's prepare_text_erased request"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
