@@ -42,7 +42,7 @@ impl Keyed {
     }
 
     /// Reads the stored settings, returning `Ok(None)` when absent or after moving a corrupt entry
-    /// to `<key>.bad`, and `Err` when the backing store refuses reads.
+    /// to `<key>.bad`, and `Err` when the backing store refuses reads or the `.bad` backup fails.
     pub(super) fn try_load(&self) -> Result<Option<BTreeMap<String, Value>>, PrefsError> {
         let text = match self.store.get(&self.key) {
             Ok(Some(text)) => text,
@@ -52,7 +52,10 @@ impl Keyed {
         if let Ok(values) = serde_json::from_str(&text) {
             return Ok(Some(values));
         }
-        self.store.set(&[self.key.as_str(), ".bad"].concat(), &text).ok();
+        let bad_key = [self.key.as_str(), ".bad"].concat();
+        self.store
+            .set(&bad_key, &text)
+            .map_err(|why| PrefsError::Io(io::Error::other(why)))?;
         self.store.remove(&self.key).ok();
         Ok(None)
     }

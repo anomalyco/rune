@@ -130,6 +130,7 @@ struct MemStore {
     entries: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>,
     refuse_reads: bool,
     refuse_writes: bool,
+    refuse_sets: bool,
 }
 
 impl MemStore {
@@ -144,7 +145,9 @@ impl StringStore for MemStore {
         Ok(self.raw(key))
     }
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        if self.refuse_writes { return Err("QuotaExceededError".into()); }
+        if self.refuse_writes || self.refuse_sets {
+            return Err("QuotaExceededError".into());
+        }
         self.put(key, value);
         Ok(())
     }
@@ -348,6 +351,138 @@ fn noop_remove_and_clear_on_missing_file_create_nothing() {
     assert!(!mem.reload());
     mem.clear().unwrap();
     assert!(!mem.contains("k"));
+}
+
+#[test]
+fn native_write_lock_failure_fails_closed_without_overwriting() {
+    let dir = Dir::new("lock-fail");
+    let path = dir.0.join("app").join(FILE);
+    Prefs::at(&path).set("keep", &1u8).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let mut prefs = Prefs::at(&path);
+    let lock_path = dir.0.join("app").join("prefs.json.lock");
+    std::fs::remove_file(&lock_path).unwrap();
+    // A directory at the lockfile path forces write-open to fail on Unix and Windows.
+    std::fs::create_dir(&lock_path).unwrap();
+
+    assert!(matches!(prefs.set("new", &2u8), Err(PrefsError::Io(_))));
+    assert_eq!(prefs.get::<u8>("new"), Some(2), "failed set still updates in-memory state");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "file on disk must remain untouched when write lock fails",
+    );
+
+    assert!(matches!(prefs.remove("keep"), Err(PrefsError::Io(_))));
+    assert!(!prefs.contains("keep"), "failed remove still updates in-memory state");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "file on disk must remain untouched when remove cannot lock",
+    );
+
+    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(!prefs.contains("new"), "failed clear still empties in-memory state");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "file on disk must remain untouched when clear cannot lock",
+    );
+}
+
+#[test]
+fn native_corrupt_backup_failure_preserves_original_file() {
+    let dir = Dir::new("corrupt-backup-fail");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join(FILE);
+    let bad_path = dir.0.join("prefs.json.bad");
+    std::fs::write(&path, b"{ corrupt").unwrap();
+    // Blocking `.bad` with a directory makes both rename and atomic fallback fail everywhere.
+    std::fs::create_dir(&bad_path).unwrap();
+
+    let mut prefs = Prefs::at(&path);
+    assert!(!prefs.contains("k"));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"{ corrupt",
+        "corrupt file must be preserved when .bad backup cannot be written on load",
+    );
+
+    assert!(matches!(prefs.set("k", &1u8), Err(PrefsError::Io(_))));
+    assert_eq!(prefs.get::<u8>("k"), Some(1));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"{ corrupt",
+        "corrupt file must not be overwritten when .bad backup fails on set",
+    );
+    assert!(!prefs.reload(), "reload must fail cleanly when .bad backup cannot be written");
+    assert_eq!(std::fs::read(&path).unwrap(), b"{ corrupt");
+}
+
+#[test]
+fn corrupt_store_entry_is_preserved_when_bad_backup_fails() {
+    let store = MemStore { refuse_sets: true, ..MemStore::default() };
+    let key = store::key("app");
+    store.put(&key, "{ corrupt");
+
+    let mut prefs = store.open("app");
+    assert!(!prefs.contains("k"));
+    assert_eq!(
+        store.raw(&key).as_deref(),
+        Some("{ corrupt"),
+        "corrupt entry must not be removed when saving .bad fails",
+    );
+    assert_eq!(store.raw(&format!("{key}.bad")), None);
+
+    assert!(matches!(prefs.set("k", &1u8), Err(PrefsError::Io(_))));
+    assert_eq!(prefs.get::<u8>("k"), Some(1));
+    assert_eq!(
+        store.raw(&key).as_deref(),
+        Some("{ corrupt"),
+        "corrupt entry must not be overwritten when saving .bad fails on set",
+    );
+    assert!(!prefs.reload());
+    assert_eq!(store.raw(&key).as_deref(), Some("{ corrupt"));
+}
+
+#[test]
+fn remove_clears_stale_siblings_when_backing_store_disappears() {
+    let dir = Dir::new("remove-missing-file");
+    let path = dir.0.join("app").join(FILE);
+    let mut a = Prefs::at(&path);
+    a.set("keep", &1u8).unwrap();
+    a.set("drop", &2u8).unwrap();
+    let mut b = Prefs::at(&path);
+
+    std::fs::remove_file(&path).unwrap();
+    a.remove("drop").unwrap();
+    assert!(!a.contains("drop"));
+    assert!(!a.contains("keep"), "stale sibling must be cleared when backing file disappeared");
+    assert!(!path.exists(), "remove on missing file must not recreate it");
+
+    b.remove("absent").unwrap();
+    assert!(!b.contains("keep"), "absent-key remove must also clear stale siblings");
+    assert!(!b.contains("drop"));
+    assert!(!path.exists());
+
+    let store = MemStore::default();
+    let key = store::key("app");
+    let mut sa = store.open("app");
+    sa.set("keep", &1u8).unwrap();
+    sa.set("drop", &2u8).unwrap();
+    let mut sb = store.open("app");
+
+    store.entries.lock().unwrap().remove(&key);
+    sa.remove("drop").unwrap();
+    assert!(!sa.contains("drop"));
+    assert!(!sa.contains("keep"), "stale sibling must be cleared when store entry disappeared");
+    assert_eq!(store.raw(&key), None);
+
+    sb.remove("absent").unwrap();
+    assert!(!sb.contains("keep"), "absent-key remove must also clear stale siblings");
+    assert!(!sb.contains("drop"));
+    assert_eq!(store.raw(&key), None);
 }
 
 #[test]

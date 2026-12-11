@@ -14,7 +14,7 @@
 //! settings apart from the real ones. [`Prefs::memory`] keeps nothing on disk.
 //!
 //! Every `set` and `remove` reloads the latest persisted settings under an advisory sibling lock
-//! (`prefs.json.lock` when the platform supports file locking), applies only that key, refreshes
+//! (`prefs.json.lock`), applies only that key, refreshes
 //! this handle's in-memory snapshot, and rewrites the file through a temporary file and a rename
 //! so a crash leaves the old settings or the new, never half. Two processes or handles editing
 //! different keys keep each other's changes; `clear` removes every key, and `reload` pulls in
@@ -209,7 +209,7 @@ impl Prefs {
                     Some(values) => values,
                     None => {
                         if matches!(&op, Mutation::Remove(_)) {
-                            op.apply(&mut self.values);
+                            self.values.clear();
                             return Ok(());
                         }
                         BTreeMap::new()
@@ -308,10 +308,18 @@ fn load(path: &Path) -> BTreeMap<String, Value> {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-struct FileLock(std::fs::File);
+struct SharedLock(std::fs::File);
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-impl Drop for FileLock {
+impl Drop for SharedLock {
+    fn drop(&mut self) { self.0.unlock().ok(); }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct WriteLock(std::fs::File);
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Drop for WriteLock {
     fn drop(&mut self) { self.0.unlock().ok(); }
 }
 
@@ -323,39 +331,58 @@ fn lock_path_for(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn acquire_write_lock(path: &Path) -> Option<FileLock> {
+fn acquire_write_lock(path: &Path) -> io::Result<WriteLock> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).ok()?;
+        std::fs::create_dir_all(dir)?;
     }
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .open(lock_path_for(path))
-        .ok()?;
+        .open(lock_path_for(path))?;
     loop {
         match file.lock() {
-            Ok(()) => return Some(FileLock(file)),
+            Ok(()) => return Ok(WriteLock(file)),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(err) => return Err(err),
         }
     }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn acquire_read_lock(path: &Path) -> Option<FileLock> {
-    let file = std::fs::File::open(lock_path_for(path)).ok()?;
+fn acquire_read_lock(path: &Path) -> io::Result<Option<SharedLock>> {
+    let file = match std::fs::File::open(lock_path_for(path)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
     loop {
         match file.lock_shared() {
-            Ok(()) => return Some(FileLock(file)),
+            Ok(()) => return Ok(Some(SharedLock(file))),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(err) => return Err(err),
         }
     }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn read_file_map(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
+fn quarantine_corrupt_file(path: &Path, bytes: &[u8], _lock: &WriteLock) -> io::Result<()> {
+    let mut bad = path.as_os_str().to_owned();
+    bad.push(".bad");
+    let bad = PathBuf::from(bad);
+    if rename_replace(path, &bad).is_ok() {
+        return Ok(());
+    }
+    write_atomic(&bad, bytes)?;
+    std::fs::remove_file(path).ok();
+    Ok(())
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn read_file_map_locked(
+    path: &Path,
+    lock: &WriteLock,
+) -> io::Result<Option<BTreeMap<String, Value>>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -364,16 +391,24 @@ fn read_file_map(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
     if let Ok(values) = serde_json::from_slice(&bytes) {
         return Ok(Some(values));
     }
-    let mut bad = path.as_os_str().to_owned();
-    bad.push(".bad");
-    if std::fs::rename(path, &bad).is_err() { std::fs::write(&bad, &bytes).ok(); }
+    quarantine_corrupt_file(path, &bytes, lock)?;
     Ok(None)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn try_load_shared(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
-    let _lock = acquire_read_lock(path);
-    read_file_map(path)
+    let lock = acquire_read_lock(path)?;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if let Ok(values) = serde_json::from_slice(&bytes) {
+        return Ok(Some(values));
+    }
+    drop(lock);
+    let write_lock = acquire_write_lock(path)?;
+    read_file_map_locked(path, &write_lock)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -382,13 +417,20 @@ fn mutate_file(
     values: &mut BTreeMap<String, Value>,
     op: Mutation<'_>,
 ) -> Result<(), PrefsError> {
-    if let Mutation::Remove(key) = &op {
-        if !values.contains_key(*key) && !path.exists() {
-            return Ok(());
-        }
+    if matches!(&op, Mutation::Remove(_))
+        && values.is_empty()
+        && matches!(path.try_exists(), Ok(false))
+    {
+        return Ok(());
     }
-    let _lock = acquire_write_lock(path);
-    let existing = match read_file_map(path) {
+    let lock = match acquire_write_lock(path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            op.apply(values);
+            return Err(PrefsError::Io(err));
+        }
+    };
+    let existing = match read_file_map_locked(path, &lock) {
         Ok(existing) => existing,
         Err(err) => {
             op.apply(values);
@@ -399,7 +441,7 @@ fn mutate_file(
         Some(values) => values,
         None => {
             if matches!(&op, Mutation::Remove(_)) {
-                op.apply(values);
+                values.clear();
                 return Ok(());
             }
             BTreeMap::new()
@@ -432,10 +474,13 @@ fn mutate_file(
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
-    if !path.exists() {
+    if matches!(path.try_exists(), Ok(false)) {
         return Ok(());
     }
-    let _lock = acquire_write_lock(path);
+    let _lock = acquire_write_lock(path).map_err(PrefsError::Io)?;
+    if matches!(path.try_exists(), Ok(false)) {
+        return Ok(());
+    }
     let json =
         serde_json::to_vec_pretty(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
     write_atomic(path, &json).map_err(PrefsError::Io)
