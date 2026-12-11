@@ -316,7 +316,7 @@ impl MobileInspectBridge {
             }
             return Err(available);
         }
-        available.into_iter().next().ok_or_default()
+        available.into_iter().next().ok_or_else(Default::default)
     }
 
     pub(super) fn send_window_not_found(
