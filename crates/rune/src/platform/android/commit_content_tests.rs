@@ -560,3 +560,187 @@ fn app_owned_ime_cursor_routes_commit_content_only_when_root_has_on_paste_conten
     ));
     assert!(plain_rt.state.is_empty());
 }
+
+#[test]
+fn pending_focus_transition_to_secure_or_other_target_drops_commit_content_at_delivery() {
+    let mut rt = Runtime::new(
+        ChatForm::default(),
+        chat_view,
+        (360.0, 600.0),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Queued touch tap moving focus from non-secure composer to secure password before the
+    //    frame drains: pre-frame focus is still composer, but delivery must see focus moved to
+    //    the secure field and drop without invoking password's or composer's paste hook.
+    tap_key(&mut rt, 1, "composer", 0.0);
+    assert!(!rt.has_secure_focus());
+    assert!(rt.core().accepts_commit_content());
+    let (pw_x, pw_y) = rt.find("password").expect("missing password");
+    rt.touch(2, TouchPhase::Started, pw_x, pw_y, 0.2);
+    rt.touch(2, TouchPhase::Ended, pw_x, pw_y, 0.24);
+    assert!(
+        !rt.has_secure_focus() && rt.core().accepts_commit_content(),
+        "focus transition must still be pending before dispatch_commit_content runs its frame"
+    );
+    assert!(!dispatch_commit_content(
+        &mut rt,
+        "image/png",
+        sample_png(),
+        None
+    ));
+    assert!(rt.has_secure_focus());
+    assert!(rt.state.password_received.is_empty());
+    assert!(rt.state.composer_received.is_empty());
+    assert!(rt.state.root_received.is_empty());
+
+    // 2. Pending model focus switch onto secure password via update() before commit: delivery
+    //    commits first, re-checks target + non-secure state, and drops cleanly.
+    tap_key(&mut rt, 3, "composer", 0.4);
+    assert!(!rt.has_secure_focus());
+    assert!(rt.core().accepts_commit_content());
+    rt.update(|s, _| {
+        s.composer.focused = false;
+        s.password.focused = true;
+    });
+    assert!(
+        !rt.has_secure_focus() && rt.core().accepts_commit_content(),
+        "model focus change must still be uncommitted before dispatch_commit_content"
+    );
+    assert!(!dispatch_commit_content(
+        &mut rt,
+        "image/gif",
+        sample_gif(),
+        Some("https://tenor.com/view/blocked")
+    ));
+    assert!(rt.has_secure_focus());
+    assert!(rt.state.password_received.is_empty());
+    assert!(rt.state.composer_received.is_empty());
+    assert!(rt.state.root_received.is_empty());
+
+    // 3. Pending blur before delivery drops without leaking to root on_paste_content.
+    tap_key(&mut rt, 4, "composer", 0.6);
+    assert!(rt.core().accepts_commit_content());
+    rt.update(|_, tx| tx.blur());
+    assert!(!dispatch_commit_content(
+        &mut rt,
+        "image/png",
+        sample_png(),
+        None
+    ));
+    assert!(rt.state.composer_received.is_empty());
+    assert!(rt.state.root_received.is_empty());
+}
+
+#[test]
+fn in_place_secure_transition_and_secure_ancestor_drop_commit_content() {
+    #[derive(Default)]
+    struct DynamicForm {
+        first: TextEdit,
+        second: TextEdit,
+        in_secure_group: TextEdit,
+        first_secure: bool,
+        first_received: Vec<ClipboardContent>,
+        second_received: Vec<ClipboardContent>,
+        group_received: Vec<ClipboardContent>,
+    }
+
+    fn dynamic_view(s: &DynamicForm, _: &mut Cx<DynamicForm>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        let mut first = text_input(&s.first, st)
+            .key("first")
+            .size(280.0, 40.0)
+            .on_edit(|st: &mut DynamicForm| &mut st.first)
+            .on_input_paste(|st: &mut DynamicForm, content, _| {
+                st.first_received.push(content.clone());
+                true
+            });
+        if s.first_secure {
+            first = first.secure();
+        }
+        col()
+            .size(360.0, 300.0)
+            .child(first)
+            .child(
+                text_input(&s.second, st)
+                    .key("second")
+                    .size(280.0, 40.0)
+                    .on_edit(|st: &mut DynamicForm| &mut st.second)
+                    .on_input_paste(|st: &mut DynamicForm, content, _| {
+                        st.second_received.push(content.clone());
+                        true
+                    }),
+            )
+            .child(
+                col().secure().child(
+                    text_input(&s.in_secure_group, st)
+                        .key("in_secure_group")
+                        .size(280.0, 40.0)
+                        .on_edit(|st: &mut DynamicForm| &mut st.in_secure_group)
+                        .on_input_paste(|st: &mut DynamicForm, content, _| {
+                            st.group_received.push(content.clone());
+                            true
+                        }),
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        DynamicForm::default(),
+        dynamic_view,
+        (360.0, 300.0),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Pending focus transition from one non-secure field to another non-secure field with
+    //    on_input_paste drops rather than delivering to the wrong field.
+    tap_key(&mut rt, 1, "first", 0.0);
+    let (second_x, second_y) = rt.find("second").expect("missing second");
+    rt.touch(2, TouchPhase::Started, second_x, second_y, 0.2);
+    rt.touch(2, TouchPhase::Ended, second_x, second_y, 0.24);
+    assert!(!dispatch_commit_content(
+        &mut rt,
+        "image/png",
+        sample_png(),
+        None
+    ));
+    assert!(rt.state.first_received.is_empty());
+    assert!(rt.state.second_received.is_empty());
+
+    // 2. Pending in-place flip turning the SAME focused key ("first") into a secure field before
+    //    delivery still drops cleanly even though the target path did not change.
+    tap_key(&mut rt, 3, "first", 0.4);
+    assert!(!rt.has_secure_focus());
+    assert!(rt.core().accepts_commit_content());
+    rt.update(|s, _| s.first_secure = true);
+    assert!(
+        !rt.has_secure_focus() && rt.core().accepts_commit_content(),
+        "in-place secure toggle must still be pending before dispatch_commit_content"
+    );
+    assert!(!dispatch_commit_content(
+        &mut rt,
+        "image/png",
+        sample_png(),
+        None
+    ));
+    assert!(rt.has_secure_focus());
+    assert!(rt.state.first_received.is_empty());
+
+    // 3. A field nested inside a `.secure()` ancestor never advertises or accepts commitContent.
+    tap_key(&mut rt, 4, "in_secure_group", 0.6);
+    assert!(!rt.core().accepts_commit_content());
+    assert!(
+        !active_editor_config(rt.core())
+            .expect("editor config")
+            .accepts_content
+    );
+    assert!(!dispatch_commit_content(
+        &mut rt,
+        "image/png",
+        sample_png(),
+        None
+    ));
+    assert!(rt.state.group_received.is_empty());
+}

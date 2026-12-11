@@ -253,7 +253,7 @@ impl PasteQueue {
                 match front.resolved {
                     Some(Some(content)) => {
                         self.outbound.retain(|r| r.id != front.id);
-                        out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                        out.push(Queued::new(Action::Paste(content, PasteTarget::Targeted(front.target))));
                     }
                     Some(None) => {
                         self.outbound.retain(|r| r.id != front.id);
@@ -297,7 +297,7 @@ impl PasteQueue {
                 let Some(front) = self.pending.pop_front() else { break };
                 self.buffered_count = self.buffered_count.saturating_sub(front.buffered.len());
                 if let Some(Some(content)) = front.resolved {
-                    out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                    out.push(Queued::new(Action::Paste(content, PasteTarget::Targeted(front.target))));
                 }
                 out.extend(front.buffered);
             }
@@ -307,7 +307,7 @@ impl PasteQueue {
         let expired = self.expired.remove(pos)?;
         self.outbound.retain(|r| r.id != id);
         let out = match content {
-            Some(content) => vec![Queued::new(Action::Paste(content, Some(expired.target)))],
+            Some(content) => vec![Queued::new(Action::Paste(content, PasteTarget::Targeted(expired.target)))],
             None => Vec::new(),
         };
         Some(out)
@@ -329,7 +329,7 @@ impl PasteQueue {
             match front.resolved {
                 Some(Some(content)) => {
                     self.outbound.retain(|r| r.id != front.id);
-                    out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                    out.push(Queued::new(Action::Paste(content, PasteTarget::Targeted(front.target))));
                 }
                 Some(None) => {
                     self.outbound.retain(|r| r.id != front.id);

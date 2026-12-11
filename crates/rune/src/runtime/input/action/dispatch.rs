@@ -305,7 +305,19 @@ impl RuntimeCore {
             Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
             Action::KeyboardClosed(target) => self.run_keyboard_closed(app, target, one),
             Action::Paste(mut content, target) => {
-                if target.is_some_and(|target| target != self.paste_target()) {
+                #[cfg(any(target_os = "android", test))]
+                let commit_content = matches!(&target, PasteTarget::CommitContent(_));
+                let target_mismatch = match target {
+                    PasteTarget::Any => false,
+                    PasteTarget::Targeted(expected) => expected != self.paste_target(),
+                    #[cfg(any(target_os = "android", test))]
+                    PasteTarget::CommitContent(expected) => {
+                        expected != self.paste_target()
+                            || self.has_secure_focus()
+                            || !self.accepts_commit_content()
+                    }
+                };
+                if target_mismatch {
                     #[cfg(any(target_os = "android", test))]
                     {
                         self.edit.last_paste_accepted = false;
@@ -318,6 +330,10 @@ impl RuntimeCore {
                 #[cfg(any(target_os = "android", test))]
                 let mut field_accepted = false;
                 let into_field = |mut state: crate::states::States<'_>, access: &crate::el::EditFn, tx: &mut Tx| {
+                    #[cfg(any(target_os = "android", test))]
+                    if commit_content && access(state.reborrow()).is_none_or(|e| e.is_secure()) {
+                        return EditOutcome::default();
+                    }
                     if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) {
                         #[cfg(any(target_os = "android", test))]
                         {
@@ -349,19 +365,28 @@ impl RuntimeCore {
                         self.edit.last_paste_accepted = field_accepted;
                     }
                     true
-                } else if let Some(f) = self.app_paste_handler() && (f.call)(app.states(), &content, one) {
-                    log_event!(self, "paste window");
-                    #[cfg(any(target_os = "android", test))]
-                    {
-                        self.edit.last_paste_accepted = true;
-                    }
-                    true
                 } else {
                     #[cfg(any(target_os = "android", test))]
+                    let block_window_paste = commit_content && self.focused_input().is_some();
+                    #[cfg(not(any(target_os = "android", test)))]
+                    let block_window_paste = false;
+                    if !block_window_paste
+                        && let Some(f) = self.app_paste_handler()
+                        && (f.call)(app.states(), &content, one)
                     {
-                        self.edit.last_paste_accepted = false;
+                        log_event!(self, "paste window");
+                        #[cfg(any(target_os = "android", test))]
+                        {
+                            self.edit.last_paste_accepted = true;
+                        }
+                        true
+                    } else {
+                        #[cfg(any(target_os = "android", test))]
+                        {
+                            self.edit.last_paste_accepted = false;
+                        }
+                        false
                     }
-                    false
                 }
             }
             Action::ClipboardRead(id, mut content) => {

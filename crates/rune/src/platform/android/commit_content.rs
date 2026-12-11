@@ -88,9 +88,9 @@ pub(crate) fn build_clipboard_content(
 }
 
 /// Validates and delivers one Android `InputConnection.commitContent` payload into `rt` on a
-/// synchronous zero-dt frame, returning `true` only when a non-secure focused text field's
-/// `on_input_paste` hook (or an active `El::ime_cursor`'s root `on_paste_content` handler)
-/// accepted the payload.
+/// synchronous zero-dt frame, returning `true` only when the originating non-secure focused text
+/// field's `on_input_paste` hook (or an active `El::ime_cursor`'s root `on_paste_content`
+/// handler) still owns focus at delivery time and accepted the payload.
 pub(crate) fn dispatch_commit_content_core(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -101,11 +101,12 @@ pub(crate) fn dispatch_commit_content_core(
     if rt.has_secure_focus() || !rt.accepts_commit_content() {
         return false;
     }
+    let target = rt.paste_target();
     let Some(content) = build_clipboard_content(mime, bytes, link_uri) else {
         return false;
     };
     rt.clear_paste_accepted();
-    rt.paste_content(content);
+    rt.commit_content_paste(target, content);
     rt.frame(app, 0.0);
     rt.take_paste_accepted()
 }
