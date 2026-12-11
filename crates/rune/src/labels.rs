@@ -187,6 +187,12 @@ pub enum Label<'a> {
     /// A find bar's status readout for `current` (1-based, or `0` when no match is active) of
     /// `total` matches (English: `"{current} of {total}"`).
     MatchCount(usize, usize),
+    /// A code gutter fold button when collapsed, for 1-based `line`
+    /// (English: `"Expand fold at line {line}"`).
+    ExpandFold(usize),
+    /// A code gutter fold button when expanded, for 1-based `line`
+    /// (English: `"Collapse fold at line {line}"`).
+    CollapseFold(usize),
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -313,6 +319,8 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::NextMatch => "Next match".into(),
         Label::NoMatches => "No matches".into(),
         Label::MatchCount(current, total) => format!("{current} of {total}"),
+        Label::ExpandFold(line) => format!("Expand fold at line {line}"),
+        Label::CollapseFold(line) => format!("Collapse fold at line {line}"),
     }
 }
 

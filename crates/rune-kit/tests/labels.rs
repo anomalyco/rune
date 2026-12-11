@@ -6,9 +6,9 @@ use std::sync::{Mutex, MutexGuard};
 use rune::{Cx, El, Env, Label, Runtime, TextEdit, col, el};
 use rune_kit::shell::{RowStatus, TabItem, TabItemStatus, TabOrientation, TabWords};
 use rune_kit::{
-    Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, FindBar, ImageZoom, Kit, Loader,
-    Popover, Preview, SidebarRow, Spinner, Stage, StageZoom, TabStrip, TextField, TextInput,
-    Toast, root,
+    CodeEditor, CodeView, Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, FindBar,
+    FoldLabel, FoldRange, ImageZoom, Kit, LineNumberGutter, Loader, Popover, Preview, SidebarRow,
+    Spinner, Stage, StageZoom, TabStrip, TextField, TextInput, Toast, root,
 };
 
 struct LabelsReset(#[allow(dead_code)] MutexGuard<'static, ()>);
@@ -47,6 +47,8 @@ fn install_german_labels() {
         Label::NextMatch => Some("Nächster Treffer".into()),
         Label::NoMatches => Some("Keine Treffer".into()),
         Label::MatchCount(cur, total) => Some(format!("{cur} von {total}")),
+        Label::ExpandFold(line) => Some(format!("Zeile {line} ausklappen")),
+        Label::CollapseFold(line) => Some(format!("Zeile {line} einklappen")),
         _ => None,
     });
 }
@@ -387,4 +389,79 @@ fn find_bar_labels_follow_set_labels_and_respect_overrides() {
     assert_eq!(in_bar("fb-cus", "prev").as_deref(), Some("Zurück"));
     assert_eq!(in_bar("fb-cus", "next").as_deref(), Some("Weiter"));
     assert_eq!(in_bar("fb-cus", "close").as_deref(), Some("Zu"));
+}
+
+#[test]
+fn code_editor_fold_labels_follow_set_labels_and_respect_overrides() {
+    let _lock = lock_labels();
+    install_german_labels();
+
+    struct S {
+        code: TextEdit,
+        folds: Vec<FoldRange>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .gap(8.0)
+            .child(
+                CodeEditor::new(&s.code)
+                    .width(Some(240.0))
+                    .height(100.0)
+                    .first_line(10)
+                    .folds(&s.folds)
+                    .on_edit(|st: &mut S| &mut st.code)
+                    .on_fold_toggle(|_: &mut S, _, _| {})
+                    .build(&k)
+                    .key("ed-def"),
+            )
+            .child(
+                CodeView::new("a\nb\nc\nd")
+                    .width(Some(240.0))
+                    .first_line(20)
+                    .folds(&s.folds)
+                    .fold_labels(|label| match label {
+                        FoldLabel::Expand(line) => Some(format!("Eigener Ausklapp {line}")),
+                        _ => None,
+                    })
+                    .on_fold_toggle(|_: &mut S, _, _| {})
+                    .build(&k)
+                    .key("cv-cus"),
+            )
+            .child(
+                LineNumberGutter::new("a\nb\nc\nd")
+                    .first_line(30)
+                    .folds(&s.folds)
+                    .on_fold_toggle(|_: &mut S, _, _| {})
+                    .build(&k)
+                    .key("lng-def"),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            code: TextEdit::new("a\nb\nc\nd"),
+            folds: vec![FoldRange::expanded(0, 1), FoldRange::collapsed(2, 3)],
+        },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let els = rt.elements();
+    let in_host = |host: &str, key: &str| {
+        els.iter()
+            .find(|e| e.path.contains(host) && e.key.as_deref() == Some(key))
+            .unwrap()
+            .label
+            .clone()
+    };
+
+    assert_eq!(in_host("ed-def", "fold-0").as_deref(), Some("Zeile 10 einklappen"));
+    assert_eq!(in_host("ed-def", "fold-2").as_deref(), Some("Zeile 12 ausklappen"));
+    assert_eq!(in_host("cv-cus", "fold-0").as_deref(), Some("Zeile 20 einklappen"));
+    assert_eq!(in_host("cv-cus", "fold-2").as_deref(), Some("Eigener Ausklapp 22"));
+    assert_eq!(in_host("lng-def", "fold-0").as_deref(), Some("Zeile 30 einklappen"));
+    assert_eq!(in_host("lng-def", "fold-2").as_deref(), Some("Zeile 32 ausklappen"));
 }
