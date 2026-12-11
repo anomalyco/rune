@@ -662,17 +662,22 @@ fn two_hole_inline_cutout_image_inside_isolated_parent_binds_image_on_cpu_and_gp
     const W: u32 = 64;
     const H: u32 = 48;
     const IMAGE_RGBA: [u8; 4] = [40, 120, 230, 255];
+    const PARENT_OPACITY: f32 = 0.8;
+    // Premultiplied sRGB result of compositing `IMAGE_RGBA` at `PARENT_OPACITY` over clear.
+    const EXPECTED_RGBA: [u8; 4] = [32, 96, 184, 204];
 
     let photo = Pixels::new();
     photo.set(W, H, IMAGE_RGBA.repeat((W * H) as usize));
 
     fn view(photo: &Pixels, _: &mut Cx<Pixels>) -> El {
-        // `.cache()` forces the parent into an isolated offscreen `Disposition::Render` target
-        // while its single 2-hole image child takes the inline cutout fast path (`InlineCutout::Root`
-        // absorbing an inner `InlineCutout::Child` with `Disposition::Skip`).
+        // Non-unit `.opacity(0.8)` forces the parent into an isolated offscreen
+        // `Disposition::Render` / `Show::Render` target on both GPU and CPU (unlike `.cache()`,
+        // which stays live whenever a descendant carries dynamic `.pixels(...)`), while its 2-hole
+        // image child takes the inline cutout fast path (`InlineCutout::Root` absorbing an inner
+        // `InlineCutout::Child` with `Disposition::Skip`).
         el().key("isolated-parent")
             .size(W as f32, H as f32)
-            .cache()
+            .opacity(PARENT_OPACITY)
             .child(
                 el().absolute(0.0, 0.0)
                     .size(W as f32, H as f32)
@@ -702,14 +707,14 @@ fn two_hole_inline_cutout_image_inside_isolated_parent_binds_image_on_cpu_and_gp
     let verify = |rgba_at: &dyn Fn(u32, u32) -> [u8; 4], tag: &str| {
         let center = rgba_at(32, 24);
         assert!(
-            center.iter().zip(IMAGE_RGBA).all(|(a, b)| a.abs_diff(b) <= 1),
-            "{tag}: center between holes must sample bound image texture {IMAGE_RGBA:?}, got {center:?}"
+            center.iter().zip(EXPECTED_RGBA).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{tag}: center between holes must sample bound image texture {EXPECTED_RGBA:?}, got {center:?}"
         );
         assert_eq!(rgba_at(16, 24), [0, 0, 0, 0], "{tag}: first cutout hole must be transparent");
         assert_eq!(rgba_at(48, 24), [0, 0, 0, 0], "{tag}: second cutout hole must be transparent");
         let ring_a = rgba_at(21, 24)[3];
         assert!(
-            ring_a > 20 && ring_a < 235,
+            ring_a > 20 && ring_a < 190,
             "{tag}: anti-aliased cutout ring expected intermediate alpha, got {ring_a}"
         );
     };
