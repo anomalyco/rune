@@ -103,14 +103,21 @@ impl Renderer {
             }
             surfaces.set_srgb_blend(self.srgb_blend);
             surfaces.set_staging(self.uploads.staging(device, queue));
-            let mut compiled = usize::from(surfaces.add_format(device, self.format));
-            for &(format, _) in &self.extra {
-                compiled += usize::from(surfaces.add_format(device, format));
-            }
             #[cfg(any(test, feature = "test-hooks"))]
-            { self.uploads.surface_format_compiles += compiled as u64; }
+            {
+                let mut compiled = u64::from(surfaces.add_format(device, self.format));
+                for &(format, _) in &self.extra {
+                    compiled += u64::from(surfaces.add_format(device, format));
+                }
+                self.uploads.surface_format_compiles += compiled;
+            }
             #[cfg(not(any(test, feature = "test-hooks")))]
-            let _ = compiled;
+            {
+                surfaces.ensure_format(device, self.format);
+                for &(format, _) in &self.extra {
+                    surfaces.ensure_format(device, format);
+                }
+            }
             self.surfaces = Some(surfaces);
         }
         let layer_fmt = self.layer_format();

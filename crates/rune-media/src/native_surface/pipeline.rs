@@ -67,6 +67,8 @@ impl SurfaceRenderer {
     #[doc(hidden)]
     pub fn has_format(&self, _: wgpu::TextureFormat) -> bool { match self.0 {} }
     #[doc(hidden)]
+    pub fn ensure_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }
+    #[doc(hidden)]
     pub fn add_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) -> bool { match self.0 {} }
     #[doc(hidden)]
     pub fn add_plus_lighter(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }

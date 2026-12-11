@@ -400,11 +400,12 @@ impl Renderer {
         }
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
-            let compiled = s.add_format(device, format);
             #[cfg(any(test, feature = "test-hooks"))]
-            if compiled { self.uploads.surface_format_compiles += 1; }
+            if s.add_format(device, format) {
+                self.uploads.surface_format_compiles += 1;
+            }
             #[cfg(not(any(test, feature = "test-hooks")))]
-            let _ = compiled;
+            s.ensure_format(device, format);
         }
     }
 

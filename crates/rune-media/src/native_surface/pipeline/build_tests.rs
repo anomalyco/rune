@@ -99,7 +99,7 @@ fn build_precompiles_deduplicated_extra_formats_on(gpu: Gpu) {
         primary,
         &[primary, extra_a, extra_b, extra_a],
         Box::new(move || {
-            let _ = done_tx.send(());
+            assert!(done_tx.send(()).is_ok());
         }),
     );
     gpu.wait(&done_rx, std::time::Duration::from_secs(30))
@@ -155,7 +155,7 @@ fn build_with_no_extra_formats_keeps_extra_empty() {
         OFFSCREEN_FORMAT,
         &[],
         Box::new(move || {
-            let _ = done_tx.send(());
+            assert!(done_tx.send(()).is_ok());
         }),
     );
     gpu.wait(&done_rx, std::time::Duration::from_secs(30))
@@ -164,5 +164,37 @@ fn build_with_no_extra_formats_keeps_extra_empty() {
         .expect("finished renderer after done callback");
     assert!(renderer.extra_formats().is_empty());
     assert!(renderer.has_format(OFFSCREEN_FORMAT));
+    renderer.ensure_format(&gpu.device, OFFSCREEN_FORMAT);
+    assert!(renderer.extra_formats().is_empty());
     assert!(!renderer.add_format(&gpu.device, OFFSCREEN_FORMAT));
+}
+
+#[test]
+fn finish_returns_none_while_empty_and_recovers_when_worker_disconnects() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let primary = OFFSCREEN_FORMAT;
+    let extra = wgpu::TextureFormat::Rgba16Float;
+    let (built_tx, built_rx) = std::sync::mpsc::sync_channel(1);
+    let (punch_tx, punch_rx) = std::sync::mpsc::sync_channel(1);
+    let building = Building {
+        format: primary,
+        extra_formats: vec![extra],
+        layout: SurfaceRenderer::bind_layout(&gpu.device),
+        built: Some(built_rx),
+        punch: std::sync::Mutex::new(Some(punch_rx)),
+    };
+
+    // Channel still open and empty => worker still compiling => pending.
+    assert!(SurfaceRenderer::finish(&gpu.device, &building).is_none());
+
+    // Worker exits or panics before sending => channel disconnected => synchronous fallback.
+    drop(built_tx);
+    drop(punch_tx);
+    let mut renderer = SurfaceRenderer::finish(&gpu.device, &building)
+        .expect("disconnected worker must recover synchronously instead of hanging pending");
+    assert!(renderer.has_format(primary));
+    assert!(renderer.has_format(extra));
+    assert_eq!(renderer.extra_formats(), vec![extra]);
+    assert!(renderer.punch_building.is_none());
+    assert!(!renderer.add_format(&gpu.device, extra));
 }

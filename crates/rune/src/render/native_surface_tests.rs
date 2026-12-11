@@ -516,7 +516,7 @@ fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_
     renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
-        let _ = done_tx.send(());
+        assert!(done_tx.send(()).is_ok());
     });
     done_rx
         .recv_timeout(std::time::Duration::from_secs(30))
@@ -556,7 +556,7 @@ fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_
     late_renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
     let (late_tx, late_rx) = std::sync::mpsc::sync_channel(1);
     late_renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
-        let _ = late_tx.send(());
+        assert!(late_tx.send(()).is_ok());
     });
     late_renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
     late_rx
@@ -577,7 +577,7 @@ fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_
     let mut sdr = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
     let (sdr_tx, sdr_rx) = std::sync::mpsc::sync_channel(1);
     sdr.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
-        let _ = sdr_tx.send(());
+        assert!(sdr_tx.send(()).is_ok());
     });
     sdr_rx
         .recv_timeout(std::time::Duration::from_secs(30))
