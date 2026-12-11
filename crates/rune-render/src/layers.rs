@@ -45,6 +45,8 @@ pub struct Layers {
     pub drop_shadow: drop_shadow::DropShadowState,
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
+    /// Shared blur intermediate textures reused sequentially across all blurred layers in a frame.
+    pub blur_pool: layer_blur::ScratchPool,
     pub element_shaders: Option<element_shader::Cache>,
     pub sync_element_shaders: bool,
     pub pending_shaders: Vec<element_shader::ElementShaderDraw>, pub pending_masks: Vec<mask::LayerMaskDraw>,
@@ -175,12 +177,23 @@ impl Layers {
             .then_some(self.top_scopes.as_slice())
     }
 
+    /// Whether any live `Disposition::Render` layer this frame carries a non-zero Gaussian blur.
+    #[inline]
+    pub fn has_active_render_blur(&self) -> bool {
+        self.plan.iter().enumerate().any(|(i, l)| {
+            l.blur > 0.0
+                && matches!(self.planner.dispositions.get(i), Some(Disposition::Render { .. }))
+                && self.targets.get(i).is_some_and(Option::is_some)
+        })
+    }
+
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
     /// alike, so a test can pin it against the peak dev held.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn watch_peak(&mut self) {
         let bytes: u64 = self.targets.iter().flatten().chain(&self.retained).chain(&self.spare).chain(self.tiled.all_targets())
-            .map(Renderer::target_bytes).sum();
+            .map(Renderer::target_bytes).sum::<u64>()
+            .saturating_add(self.blur_pool.bytes());
         self.peak = self.peak.max(bytes);
     }
 
@@ -213,6 +226,7 @@ impl Default for Layers {
             drop_shadow: drop_shadow::DropShadowState::default(),
             additive: None,
             blur: None,
+            blur_pool: layer_blur::ScratchPool::default(),
             element_shaders: None,
             sync_element_shaders: false,
             pending_shaders: Vec::new(),
@@ -346,9 +360,6 @@ impl Renderer {
     pub fn target_bytes(t: &Target) -> u64 {
         let mut bytes = u64::from(t.texture.width()) * u64::from(t.texture.height())
             * u64::from(t.texture.format().block_copy_size(None).unwrap());
-        if let Some(blur) = &t.blur {
-            bytes += blur.bytes();
-        }
         if let Some(shader) = &t.shader {
             bytes += shader.bytes();
         }

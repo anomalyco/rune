@@ -425,7 +425,7 @@ impl Renderer {
                             && layers.slabs.projection_has_bytes(slot)
                             && layers.slabs.quad_has_bytes(slot)
                             && (l.blur == 0.0
-                                || (t.blur.is_some()
+                                || (t.blur.as_ref().is_some_and(|bl| layers.blur_pool.ready_for(bl))
                                     && layers.slabs.projection_is_confirmed(slot, ctx)))
                     }) {
                         return false;

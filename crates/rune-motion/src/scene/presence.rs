@@ -4,6 +4,20 @@
 use super::*;
 
 impl Scene {
+    /// Maximum concurrent presence transitions (`Transition::blur`) allowed to run Gaussian
+    /// blur layers at once. Entrances, exits, or revives starting while the budget is full keep
+    /// their opacity, scale, offset, and reveal motion intact and drop only their transient blur
+    /// (decided once at transition start, so elements never flicker mid-animation). Explicit
+    /// `El::blur` (`prop::BLUR`) is unaffected.
+    pub const MAX_CONCURRENT_PRESENCE_BLURS: usize = 8;
+
+    /// Number of currently in-flight presence transitions (`Entering` or `Exiting`) carrying a
+    /// non-zero Gaussian blur effect.
+    #[inline]
+    pub fn active_presence_blurs(&self) -> usize {
+        self.presences.active_blurs()
+    }
+
     /// A keyed node appears. On `Mount::Animated` it enters with its transition's insertion
     /// effect; on `Mount::Initial` (or under an entering ancestor when it uses only the plain
     /// default fade, or under an exiting ancestor) it rides without playing its own entrance.
@@ -129,6 +143,13 @@ impl Scene {
             if reduced {
                 rides_parent = true;
             }
+        }
+        if mount == Mount::Animated
+            && !rides_parent
+            && ins.blur > 0.0
+            && self.presences.active_blurs() >= Self::MAX_CONCURRENT_PRESENCE_BLURS
+        {
+            ins.blur = 0.0;
         }
         // An entrance that changes nothing on screen (an identity insertion) has nothing to play.
         let animate = mount == Mount::Animated && !rides_parent && !ins.shows_nothing();
@@ -351,7 +372,14 @@ impl Scene {
         self.bump_mutation_gen();
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
-        let rem = self.node_transition(i).removal.kit_rules(true);
+        let mut rem = self.node_transition(i).removal.kit_rules(true);
+        let other_blurs = self
+            .presences
+            .active_blurs()
+            .saturating_sub(usize::from(self.presence_has_active_blur(i)));
+        if rem.blur > 0.0 && other_blurs >= Self::MAX_CONCURRENT_PRESENCE_BLURS {
+            rem.blur = 0.0;
+        }
         let extra_delay = if self.presence_entering(i) || !delay.is_finite() {
             0.0
         } else {
@@ -431,7 +459,14 @@ impl Scene {
     fn revive(&mut self, i: usize) {
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
-        let ins = self.node_transition(i).insertion.kit_rules(false);
+        let mut ins = self.node_transition(i).insertion.kit_rules(false);
+        let other_blurs = self
+            .presences
+            .active_blurs()
+            .saturating_sub(usize::from(self.presence_has_active_blur(i)));
+        if ins.blur > 0.0 && other_blurs >= Self::MAX_CONCURRENT_PRESENCE_BLURS {
+            ins.blur = 0.0;
+        }
         let mut entrance = self.enter_anim(i);
         if !ins.is_opacity_only() {
             entrance.preserve_reduced_easing = false;

@@ -118,6 +118,17 @@ impl Presence {
         matches!(self, Presence::Present { .. })
     }
 
+    /// Whether this in-flight presence transition carries a non-zero Gaussian blur effect.
+    #[inline]
+    pub(super) fn has_active_blur(&self) -> bool {
+        match self {
+            Presence::Present { .. } => false,
+            Presence::Entering { at0, at1 } | Presence::Exiting { at0, at1 } => {
+                at0[6] > 0.0 || at1[6] > 0.0
+            }
+        }
+    }
+
     /// The phase apps read, tagged with how many exits the node has had.
     pub(super) fn public(&self, generation: u32) -> Phase {
         match self {

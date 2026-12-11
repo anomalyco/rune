@@ -48,6 +48,7 @@ impl Layers {
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
         self.drop_shadow.release_targets();
+        self.blur_pool.release();
         self.spare.clear();
         self.slabs.clear();
         self.hazards.clear();
@@ -101,6 +102,7 @@ impl Renderer {
             self.layers.tiled.clear();
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
+            self.layers.blur_pool.release();
             self.layers.spare.clear();
             self.layers.slabs.clear();
         }
@@ -123,6 +125,7 @@ impl Renderer {
     /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).
     pub fn drop_layer_blur(&mut self) {
         self.layers.blur = None;
+        self.layers.blur_pool.release();
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare) { t.blur = None; }
     }
 
@@ -146,6 +149,7 @@ impl Renderer {
         self.layers.blend_pipelines.clear();
         self.layers.additive = None;
         self.layers.blur = None;
+        self.layers.blur_pool.release();
         self.layers.element_shaders = None;
         self.element_shader_worker.cancel_pending();
         self.layers.mask = None;
@@ -379,6 +383,7 @@ impl Renderer {
             let _ = self.layers.tiled.evict_image_backed_active(Some(resident));
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
+            self.layers.blur_pool.release();
             self.clear_images();
             #[cfg(not(target_arch = "wasm32"))]
             self.cancel_lcd_build();
@@ -392,6 +397,9 @@ impl Renderer {
         }
         self.trim_layer_slabs();
         self.drop_cached_hit_scratches();
+        if !self.layers.has_active_render_blur() {
+            self.layers.blur_pool.release();
+        }
         self.layers.forget_descriptors();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
         // none (a session's jump button had blurred what was under it, and Home doesn't). When
@@ -500,6 +508,9 @@ impl Renderer {
             t.shader = None;
         }
         self.drop_cached_hit_scratches();
+        if !self.layers.has_active_render_blur() {
+            self.layers.blur_pool.release();
+        }
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
         self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
         #[cfg(not(target_arch = "wasm32"))]
@@ -600,6 +611,7 @@ impl Renderer {
             stats.targets += 1;
             stats.bytes += Self::target_bytes(&rt.target);
         }
+        stats.bytes += self.layers.blur_pool.bytes();
         self.layers.scroll_fade_blur.add_layer_stats(&mut stats);
         self.layers.drop_shadow.add_layer_stats(&mut stats);
         stats

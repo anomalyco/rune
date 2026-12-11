@@ -58,13 +58,6 @@ impl Renderer {
                     tally.add_pinned(C::ShaderScratch, s.bytes(), s.bytes(), 1);
                 }
             }
-            if let Some(bl) = &t.blur {
-                if cached {
-                    blur_out.add_evictable(bl.bytes(), 0, bl.allocations());
-                } else {
-                    blur_out.add_pinned(bl.bytes(), bl.bytes(), bl.allocations());
-                }
-            }
         }
         for t in self
             .layers
@@ -79,18 +72,12 @@ impl Renderer {
             if let Some(s) = &t.shader {
                 tally.add_evictable(C::ShaderScratch, s.bytes(), 0, 1);
             }
-            if let Some(bl) = &t.blur {
-                blur_out.add_evictable(bl.bytes(), 0, bl.allocations());
-            }
         }
         let mut add_evictable = |class: C, t: &Target, used_base: bool| {
             let b = base_bytes(t);
             tally.add_evictable(class, b, if used_base { b } else { 0 }, 1);
             if let Some(s) = &t.shader {
                 tally.add_evictable(C::ShaderScratch, s.bytes(), 0, 1);
-            }
-            if let Some(bl) = &t.blur {
-                blur_out.add_evictable(bl.bytes(), 0, bl.allocations());
             }
         };
         for t in &self.layers.retained {
@@ -103,6 +90,15 @@ impl Renderer {
         }
         for t in &self.layers.spare {
             add_evictable(C::Spare, t, false);
+        }
+        let pool_bytes = self.layers.blur_pool.bytes();
+        if pool_bytes > 0 {
+            let pool_allocs = self.layers.blur_pool.allocations();
+            if self.layers.has_active_render_blur() {
+                blur_out.add_pinned(pool_bytes, pool_bytes, pool_allocs);
+            } else {
+                blur_out.add_evictable(pool_bytes, 0, pool_allocs);
+            }
         }
         let sfb = &self.layers.scroll_fade_blur;
         active_count = active_count.saturating_add(
@@ -138,8 +134,6 @@ impl Renderer {
                 out.kind_mut(K::UniformBuffers).add(s.uniform_bytes(), 1);
             }
             if let Some(bl) = &t.blur {
-                out.kind_mut(K::LayerBlurScratch)
-                    .add(bl.bytes(), bl.allocations());
                 out.kind_mut(K::UniformBuffers)
                     .add(bl.uniform_bytes(), bl.uniform_allocations());
             }
@@ -163,6 +157,11 @@ impl Renderer {
         }
         for t in &self.layers.spare {
             add_target(K::LayerTargetsSpare, t);
+        }
+        let pool_bytes = self.layers.blur_pool.bytes();
+        if pool_bytes > 0 {
+            out.kind_mut(K::LayerBlurScratch)
+                .add(pool_bytes, self.layers.blur_pool.allocations());
         }
         let (proj_bytes, quad_bytes) = self.layers.slabs.buffer_bytes();
         if proj_bytes > 0 {

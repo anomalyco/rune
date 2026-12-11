@@ -172,6 +172,8 @@ mod layers_suite {
     mod continuous_corner_tests;
     #[path = "layer_filter_tests.rs"]
     mod filter_tests;
+    #[path = "layers/blur_pool_tests.rs"]
+    mod blur_pool_tests;
     #[path = "layers/drop_shadow_tests.rs"]
     mod drop_shadow_tests;
     #[path = "layers/mask_tests.rs"]

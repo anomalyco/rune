@@ -238,3 +238,169 @@ fn reduced_motion_suppresses_child_spatial_entrance_without_doubling_fade() {
     assert_eq!(scene.phase(fade_parent), Some(Phase::Present));
     assert_eq!(scene.phase(slide_child), Some(Phase::Present));
 }
+
+#[test]
+fn presence_blur_budget_preserves_small_arrivals_and_caps_large_bursts_without_flicker() {
+    let mut scene = Scene::new();
+    let tr = Transition::scale(0.96)
+        .combined(Transition::opacity())
+        .combined(Transition::blur(2.0));
+    let cap = Scene::MAX_CONCURRENT_PRESENCE_BLURS;
+
+    // 1. Small arrival (<= MAX_CONCURRENT_PRESENCE_BLURS): every element keeps its blur.
+    for i in 0..cap as u64 {
+        scene.insert(
+            NodeId(1 + i),
+            spec(i as f32 * 24.0, 0.0, 20.0, 20.0).transition(tr),
+            Mount::Animated,
+        );
+    }
+    assert_eq!(scene.active_presence_blurs(), cap);
+    scene.frame_at(0.0);
+    for i in 0..cap as u64 {
+        let p = scene.presented(NodeId(1 + i)).unwrap();
+        assert_eq!(p.phase, Phase::Entering);
+        assert!(p.blur > 1.5, "small arrival node {i} must start blurred, got {}", p.blur);
+    }
+    scene.frame_at(0.05);
+    for i in 0..cap as u64 {
+        let p = scene.presented(NodeId(1 + i)).unwrap();
+        assert!(p.blur > 0.0, "small arrival node {i} stays blurred mid-entrance");
+    }
+
+    // Settle all small arrivals: active blur counter and slab return to zero.
+    scene.frame_at(3.0);
+    assert_eq!(scene.active_presence_blurs(), 0);
+    assert_eq!(scene.presences.live_len(), 0);
+
+    // 2. Large staggered burst (64 tiles): at most MAX_CONCURRENT_PRESENCE_BLURS blur at once,
+    //    capped tiles never flicker blur on/off mid-animation, and scale + opacity still play.
+    let burst = 64u64;
+    for i in 0..burst {
+        scene.insert_delayed(
+            NodeId(100 + i),
+            spec((i % 8) as f32 * 30.0, (i / 8) as f32 * 30.0, 24.0, 24.0).transition(tr),
+            Mount::Animated,
+            i as f32 * 0.008,
+        );
+    }
+    assert_eq!(scene.active_presence_blurs(), cap);
+
+    // Check initial pose at t = 3.0 before advancing monotonically: capped tiles still start
+    // their scale + opacity entrance while dropping only transient blur.
+    scene.frame_at(3.0);
+    let capped_start = scene.presented(NodeId(100 + cap as u64)).unwrap();
+    assert_eq!(capped_start.phase, Phase::Entering);
+    assert!(capped_start.opacity < 1e-3);
+    assert!((capped_start.transform.scale.x - 0.96).abs() < 1e-4);
+    assert_eq!(capped_start.blur, 0.0);
+
+    for t in [3.02, 3.08, 3.16, 3.30, 3.50] {
+        scene.frame_at(t);
+        let blurring = (0..burst)
+            .filter(|&i| scene.presented(NodeId(100 + i)).unwrap().blur > 0.0)
+            .count();
+        assert!(
+            blurring <= cap,
+            "at t={t}: {blurring} blurred transitions exceeded cap {cap}",
+        );
+        for i in cap as u64..burst {
+            let p = scene.presented(NodeId(100 + i)).unwrap();
+            assert_eq!(
+                p.blur, 0.0,
+                "at t={t}: capped node {i} must never flicker blur mid-animation",
+            );
+        }
+    }
+    // By t = 3.50 (well past its 64 ms delay), capped node 8 has progressed smoothly in opacity and scale.
+    let capped_mid = scene.presented(NodeId(100 + cap as u64)).unwrap();
+    assert!(capped_mid.opacity > 0.5, "capped tile must still fade in: {}", capped_mid.opacity);
+    assert!(capped_mid.transform.scale.x > 0.98, "capped tile must still scale in: {}", capped_mid.transform.scale.x);
+
+    // Once the burst settles, all slab entries (including capped ones) return cleanly to zero.
+    scene.frame_at(10.0);
+    assert_eq!(scene.active_presence_blurs(), 0);
+    assert_eq!(scene.presences.live_len(), 0, "settled capped nodes must not leak PresenceSlab entries");
+
+    // 3. Subsequent single arrival blurs cleanly once the budget is free again.
+    let fresh = NodeId(999);
+    scene.insert(fresh, spec(0.0, 0.0, 20.0, 20.0).transition(tr), Mount::Animated);
+    assert_eq!(scene.active_presence_blurs(), 1);
+    scene.frame_at(10.0);
+    assert!(scene.presented(fresh).unwrap().blur > 1.5);
+}
+
+#[test]
+fn presence_blur_budget_caps_bulk_exits_and_preserves_explicit_prop_blur() {
+    let mut scene = Scene::new();
+    let tr = Transition::opacity().combined(Transition::blur(2.0));
+    let cap = Scene::MAX_CONCURRENT_PRESENCE_BLURS;
+
+    for i in 0..30u64 {
+        scene.insert(
+            NodeId(1 + i),
+            spec(i as f32 * 10.0, 0.0, 10.0, 10.0).transition(tr),
+            Mount::Initial,
+        );
+    }
+    // Explicit El::blur (`prop::BLUR`) on node 30 must remain intact regardless of presence cap.
+    let explicit_id = NodeId(30);
+    scene.set(explicit_id, prop::BLUR, 3.0);
+    scene.frame_at(0.0);
+    assert_eq!(scene.active_presence_blurs(), 0);
+    assert!((scene.presented(explicit_id).unwrap().blur - 3.0).abs() < 1e-4);
+
+    // Remove all 30 simultaneously: at most `cap` exits carry transient blur.
+    for i in 0..30u64 {
+        scene.remove(NodeId(1 + i));
+    }
+    assert_eq!(scene.active_presence_blurs(), cap);
+    scene.frame_at(0.05);
+    let transient_blurred = (0..29u64)
+        .filter(|&i| scene.presented(NodeId(1 + i)).is_some_and(|p| p.blur > 0.0))
+        .count();
+    assert!(transient_blurred <= cap, "bulk exit blurs {transient_blurred} exceeded cap {cap}");
+    let explicit_mid = scene.presented(explicit_id).unwrap();
+    assert!(
+        (explicit_mid.blur - 3.0).abs() < 1e-4,
+        "explicit prop::BLUR must never be dropped by presence budget: got {}",
+        explicit_mid.blur,
+    );
+
+    // After exits retire, active_presence_blurs and PresenceSlab drain to zero.
+    scene.frame_at(4.0);
+    assert_eq!(scene.active_presence_blurs(), 0);
+    assert_eq!(scene.presences.live_len(), 0);
+}
+
+#[test]
+fn presence_blur_budget_tracks_land_now_and_unmount_accurately() {
+    let mut scene = Scene::new();
+    let tr = Transition::blur(2.0);
+    let cap = Scene::MAX_CONCURRENT_PRESENCE_BLURS;
+
+    for i in 0..cap as u64 {
+        scene.insert(NodeId(1 + i), spec(0.0, 0.0, 20.0, 20.0).transition(tr), Mount::Animated);
+    }
+    assert_eq!(scene.active_presence_blurs(), cap);
+
+    scene.enter_now(NodeId(1));
+    assert_eq!(scene.active_presence_blurs(), cap - 1);
+
+    scene.unmount(NodeId(2));
+    assert_eq!(scene.active_presence_blurs(), cap - 2);
+
+    // Two slots freed -> next two blur, third degrades cleanly to landed (blur-only transition).
+    let a = NodeId(100);
+    let b = NodeId(101);
+    let c = NodeId(102);
+    scene.insert(a, spec(0.0, 0.0, 20.0, 20.0).transition(tr), Mount::Animated);
+    scene.insert(b, spec(0.0, 0.0, 20.0, 20.0).transition(tr), Mount::Animated);
+    scene.insert(c, spec(0.0, 0.0, 20.0, 20.0).transition(tr), Mount::Animated);
+    assert_eq!(scene.active_presence_blurs(), cap);
+    scene.frame_at(0.0);
+    assert!(scene.presented(a).unwrap().blur > 1.5);
+    assert!(scene.presented(b).unwrap().blur > 1.5);
+    assert_eq!(scene.presented(c).unwrap().blur, 0.0);
+    assert_eq!(scene.phase(c), Some(Phase::Present));
+}
