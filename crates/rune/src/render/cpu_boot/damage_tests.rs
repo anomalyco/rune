@@ -4,7 +4,7 @@ use super::super::Scene;
 use super::super::bin::{Bins, TILE_H, TILE_W};
 use super::super::image_stamps::ImageStamps;
 use super::super::raster::Spawn;
-use super::{Flat, MAX_RECTS, RectList, hashes, rects_into, rehash};
+use super::{Flat, MAX_RECTS, RectList, RectScratch, hashes, rects_into, rehash};
 use crate::pixels::ImageAtlas;
 use crate::render::{Instance, KIND_RECT, NO_CLIP};
 use crate::text::Atlas;
@@ -19,30 +19,85 @@ fn rect(bounds: [f32; 4], fill: [f32; 4]) -> Instance {
     }
 }
 
+fn reference_merge(runs: &mut Vec<[u32; 4]>, max: usize) {
+    while runs.len() > max {
+        let area = |r: &[u32; 4]| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]);
+        let union = |a: &[u32; 4], b: &[u32; 4]| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        };
+        let mut best = (0, 1, u64::MAX);
+        for a in 0..runs.len() {
+            for b in a + 1..runs.len() {
+                let waste = area(&union(&runs[a], &runs[b]))
+                    .saturating_sub(area(&runs[a]) + area(&runs[b]));
+                if waste < best.2 {
+                    best = (a, b, waste);
+                }
+            }
+        }
+        let b = runs.swap_remove(best.1);
+        runs[best.0] = union(&runs[best.0], &b);
+    }
+}
+
+fn reference_rects(dirty: &[u32], cols: u32, size: (u32, u32), max: usize) -> Vec<[u32; 4]> {
+    let mut runs: Vec<[u32; 4]> = Vec::new();
+    let mut k = 0;
+    while k < dirty.len() {
+        let (t0, row) = (dirty[k], dirty[k] / cols);
+        let mut t1 = t0;
+        while k + 1 < dirty.len() && dirty[k + 1] == t1 + 1 && dirty[k + 1] / cols == row {
+            k += 1;
+            t1 += 1;
+        }
+        k += 1;
+        let r = [
+            (t0 % cols) * TILE_W,
+            row * TILE_H,
+            ((t1 % cols + 1) * TILE_W).min(size.0),
+            ((row + 1) * TILE_H).min(size.1),
+        ];
+        match runs
+            .iter_mut()
+            .find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1])
+        {
+            Some(p) => p[3] = r[3],
+            None => runs.push(r),
+        }
+    }
+    reference_merge(&mut runs, max);
+    runs
+}
+
 #[test]
 fn rect_list_and_rects_into_stay_inline_and_reuse_spill_scratch() {
     let size = (512u32, 256u32); // 8 x 8 tiles
     let cols = size.0 / TILE_W;
-    let mut runs = Vec::new();
+    let mut scratch = RectScratch::default();
     let mut out = RectList::default();
 
     // Empty dirty slice produces empty RectList and never allocates spill scratch.
-    rects_into(&[], cols, size, &mut runs, &mut out);
+    rects_into(&[], cols, size, &mut scratch, &mut out);
     assert!(out.is_empty());
     assert!(out.to_vec().is_empty());
-    assert_eq!(runs.capacity(), 0);
+    assert_eq!(scratch.capacity(), 0);
 
     // <= MAX_RECTS runs stay completely inline with zero spill allocation.
     let inline_dirty = [0u32, 1, 8, 9, 18, 26]; // two stacked rectangles
-    rects_into(&inline_dirty, cols, size, &mut runs, &mut out);
+    rects_into(&inline_dirty, cols, size, &mut scratch, &mut out);
     assert_eq!(
-        runs.capacity(),
+        scratch.capacity(),
         0,
-        "inline damage must not allocate runs scratch"
+        "inline damage must not allocate spill scratch"
     );
-    assert_eq!(out.as_slice(), &[[0, 0, 128, 64], [128, 64, 192, 128]],);
+    assert_eq!(out.as_slice(), &[[0, 0, 128, 64], [128, 64, 192, 128]]);
 
-    // > MAX_RECTS disjoint tiles spill into `runs`, merge to <= MAX_RECTS, and cover every tile.
+    // > MAX_RECTS disjoint tiles spill into `scratch`, merge to <= MAX_RECTS, and reuse capacity.
     let mut checker = Vec::new();
     for ty in 0..8u32 {
         for tx in 0..8u32 {
@@ -51,44 +106,82 @@ fn rect_list_and_rects_into_stay_inline_and_reuse_spill_scratch() {
             }
         }
     }
-    rects_into(&checker, cols, size, &mut runs, &mut out);
+    rects_into(&checker, cols, size, &mut scratch, &mut out);
     assert!(out.len() <= MAX_RECTS);
-    assert!(runs.capacity() > 0);
-    for &t in &checker {
-        let (tx, ty) = (t % cols, t / cols);
-        let (x0, y0, x1, y1) = (
-            tx * TILE_W,
-            ty * TILE_H,
-            (tx + 1) * TILE_W,
-            (ty + 1) * TILE_H,
-        );
-        assert!(
-            out.iter()
-                .any(|r| r[0] <= x0 && r[1] <= y0 && r[2] >= x1 && r[3] >= y1),
-            "tile ({tx},{ty}) not covered by merged rects {:?}",
-            out.as_slice(),
-        );
-    }
-    let cap_after_first = runs.capacity();
+    assert!(scratch.capacity() > 0);
+    let cap_after_first = scratch.capacity();
     let first_merged = out;
-    rects_into(&checker, cols, size, &mut runs, &mut out);
+    rects_into(&checker, cols, size, &mut scratch, &mut out);
     assert_eq!(out, first_merged);
     assert_eq!(
-        runs.capacity(),
+        scratch.capacity(),
         cap_after_first,
-        "repeated spill must reuse runs capacity"
+        "repeated spill must reuse scratch capacity"
     );
 
-    // add_merged merges inline on stack when already at MAX_RECTS.
-    let extra = [0u32, 0, 16, 16];
-    let mut with_extra = out;
-    with_extra.add_merged(extra);
-    assert!(with_extra.len() <= MAX_RECTS);
-    assert!(
-        with_extra
-            .iter()
-            .any(|r| r[0] <= extra[0] && r[1] <= extra[1] && r[2] >= extra[2] && r[3] >= extra[3])
+    // Active trim keeps spilled peak warm, then drops when a subsequent window stays inline.
+    scratch.trim_unused();
+    assert!(scratch.capacity() >= 32);
+    rects_into(&inline_dirty, cols, size, &mut scratch, &mut out);
+    scratch.trim_unused();
+    assert_eq!(
+        scratch.capacity(),
+        0,
+        "inline-only window must reclaim unused spill scratch"
     );
+}
+
+#[test]
+fn rects_into_and_add_merged_match_reference_vec_merge_and_ignore_stale_tail() {
+    let size = (512u32, 256u32);
+    let cols = size.0 / TILE_W;
+    let mut scratch = RectScratch::default();
+    let mut out = RectList::default();
+
+    let mut checker = Vec::new();
+    for ty in 0..8u32 {
+        for tx in 0..8u32 {
+            if (tx + ty) % 2 == 0 {
+                checker.push(ty * cols + tx);
+            }
+        }
+    }
+    let exact_8: Vec<u32> = (0..8).map(|i| i * cols + (i % cols)).collect();
+    let exact_9: Vec<u32> = [0u32, 2, 4, 6, 9, 11, 13, 15, 16].to_vec();
+
+    for pattern in [
+        &[][..],
+        &[0u32, 1, 8, 9][..],
+        &exact_8[..],
+        &exact_9[..],
+        &checker[..],
+    ] {
+        let mut expected = reference_rects(pattern, cols, size, MAX_RECTS);
+        rects_into(pattern, cols, size, &mut scratch, &mut out);
+        assert_eq!(
+            out.as_slice(),
+            expected.as_slice(),
+            "rects_into diverged from Vec reference"
+        );
+
+        let extra = [32u32, 16, 160, 112];
+        out.add_merged(extra);
+        expected.push(extra);
+        reference_merge(&mut expected, MAX_RECTS);
+        assert_eq!(
+            out.as_slice(),
+            expected.as_slice(),
+            "add_merged diverged from Vec reference"
+        );
+    }
+
+    // Shrinking a reused RectList from 8 entries down to 1 must equal a fresh 1-entry RectList
+    // and format only active entries in Debug.
+    let mut fresh = RectList::default();
+    rects_into(&[0u32], cols, size, &mut scratch, &mut out);
+    rects_into(&[0u32], cols, size, &mut scratch, &mut fresh);
+    assert_eq!(out, fresh);
+    assert_eq!(format!("{out:?}"), format!("{fresh:?}"));
 }
 
 #[test]

@@ -98,35 +98,31 @@ pub(super) struct ScrollScratch {
     new_images: Vec<(u32, u64)>,
     clean_atomic: Vec<AtomicBool>,
     clean_bool: Vec<bool>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     used_since_trim: bool,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_by_key: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_votes: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_new_images: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_tiles: usize,
-}
-
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-    allow(dead_code)
-)]
-#[inline]
-fn shrink_hysteresis<T>(v: &mut Vec<T>, peak: usize) {
-    v.clear();
-    if v.capacity() > peak.saturating_mul(2) {
-        v.shrink_to(peak);
-    }
-}
-
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-    allow(dead_code)
-)]
-#[inline]
-fn clear_and_release<T>(v: &mut Vec<T>) {
-    v.clear();
-    if v.capacity() > 0 {
-        v.shrink_to_fit();
-    }
 }
 
 impl ScrollScratch {
@@ -151,11 +147,11 @@ impl ScrollScratch {
             return;
         }
         self.used_since_trim = false;
-        shrink_hysteresis(&mut self.by_key, self.peak_by_key);
-        shrink_hysteresis(&mut self.votes, self.peak_votes);
-        shrink_hysteresis(&mut self.new_images, self.peak_new_images);
-        shrink_hysteresis(&mut self.clean_atomic, self.peak_tiles);
-        shrink_hysteresis(&mut self.clean_bool, self.peak_tiles);
+        super::shrink_hysteresis(&mut self.by_key, self.peak_by_key);
+        super::shrink_hysteresis(&mut self.votes, self.peak_votes);
+        super::shrink_hysteresis(&mut self.new_images, self.peak_new_images);
+        super::shrink_hysteresis(&mut self.clean_atomic, self.peak_tiles);
+        super::shrink_hysteresis(&mut self.clean_bool, self.peak_tiles);
         self.peak_by_key = 0;
         self.peak_votes = 0;
         self.peak_new_images = 0;
@@ -168,11 +164,11 @@ impl ScrollScratch {
         allow(dead_code)
     )]
     pub(super) fn release_all(&mut self) {
-        clear_and_release(&mut self.by_key);
-        clear_and_release(&mut self.votes);
-        clear_and_release(&mut self.new_images);
-        clear_and_release(&mut self.clean_atomic);
-        clear_and_release(&mut self.clean_bool);
+        super::clear_and_release(&mut self.by_key);
+        super::clear_and_release(&mut self.votes);
+        super::clear_and_release(&mut self.new_images);
+        super::clear_and_release(&mut self.clean_atomic);
+        super::clear_and_release(&mut self.clean_bool);
         self.used_since_trim = false;
         self.peak_by_key = 0;
         self.peak_votes = 0;

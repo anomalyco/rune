@@ -26,37 +26,24 @@ pub(super) fn bounds(i: &Instance, viewport: (u32, u32)) -> [i32; 4] {
     [x0 as i32, y0 as i32, x1 as i32, y1 as i32]
 }
 
+/// Maximum retained backing capacity per individual blur buffer (`cache` or pyramid `Level`):
+/// keeps normal modal/panel blurs zero-alloc while preventing oversized full-screen blurs from
+/// pinning tens of MiB across active frames or hidden surfaces.
+const MAX_RETAINED_BLUR_BUF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RETAINED_BLUR_TEXELS: usize =
+    MAX_RETAINED_BLUR_BUF_BYTES / std::mem::size_of::<[f32; 4]>();
+
 /// A level: `w × h` texels of premultiplied RGBA, as `Rgba16Float` keeps them.
 #[derive(Default)]
 struct Level {
     w: u32,
     h: u32,
     px: Vec<[f32; 4]>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_px: usize,
-}
-
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-    allow(dead_code)
-)]
-#[inline]
-fn shrink_hysteresis<T>(v: &mut Vec<T>, peak: usize) {
-    v.clear();
-    if v.capacity() > peak.saturating_mul(2) {
-        v.shrink_to(peak);
-    }
-}
-
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-    allow(dead_code)
-)]
-#[inline]
-fn clear_and_release<T>(v: &mut Vec<T>) {
-    v.clear();
-    if v.capacity() > 0 {
-        v.shrink_to_fit();
-    }
 }
 
 impl Level {
@@ -79,18 +66,20 @@ impl Level {
         self.h = 0;
         let peak = self.peak_px;
         self.peak_px = 0;
-        shrink_hysteresis(&mut self.px, peak);
+        super::shrink_hysteresis(&mut self.px, peak);
     }
 
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-        allow(dead_code)
-    )]
     fn release(&mut self) {
         self.w = 0;
         self.h = 0;
         self.peak_px = 0;
-        clear_and_release(&mut self.px);
+        super::clear_and_release(&mut self.px);
+    }
+
+    fn release_if_oversized(&mut self) {
+        if self.px.capacity() > MAX_RETAINED_BLUR_TEXELS {
+            self.release();
+        }
     }
 
     #[cfg(test)]
@@ -195,7 +184,15 @@ impl BlurredSlot {
 struct UpAxes {
     xs: Vec<([Axis; 3], Axis)>,
     ys: Vec<([Axis; 3], Axis)>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_xs: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_ys: usize,
 }
 
@@ -205,19 +202,15 @@ impl UpAxes {
         allow(dead_code)
     )]
     fn trim_unused(&mut self) {
-        shrink_hysteresis(&mut self.xs, self.peak_xs);
-        shrink_hysteresis(&mut self.ys, self.peak_ys);
+        super::shrink_hysteresis(&mut self.xs, self.peak_xs);
+        super::shrink_hysteresis(&mut self.ys, self.peak_ys);
         self.peak_xs = 0;
         self.peak_ys = 0;
     }
 
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-        allow(dead_code)
-    )]
     fn release_all(&mut self) {
-        clear_and_release(&mut self.xs);
-        clear_and_release(&mut self.ys);
+        super::clear_and_release(&mut self.xs);
+        super::clear_and_release(&mut self.ys);
         self.peak_xs = 0;
         self.peak_ys = 0;
     }
@@ -308,11 +301,35 @@ pub(super) struct BlurScratch {
     down_xs: Vec<[Axis; 5]>,
     down_ys: Vec<[Axis; 5]>,
     up_axes: UpAxes,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     used_since_trim: bool,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_results: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_cache: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_down_levels: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_down_xs: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     peak_down_ys: usize,
 }
 
@@ -499,6 +516,7 @@ impl BlurScratch {
             let slot = &mut self.results[slot_idx];
             slot.blurred.place = [rec.origin[0], rec.origin[1], extent[0], extent[1]];
             slot.valid = true;
+            self.release_oversized_intermediates();
             return;
         }
 
@@ -546,6 +564,32 @@ impl BlurScratch {
         let slot = &mut self.results[slot_idx];
         slot.blurred.place = [rec.origin[0], rec.origin[1], extent[0], extent[1]];
         slot.valid = true;
+        self.release_oversized_intermediates();
+    }
+
+    /// Drops intermediate blur buffers (`cache`, `down`, `up_a`, `up_b`) whose backing exceeds
+    /// [`MAX_RETAINED_BLUR_BUF_BYTES`] immediately after a blur finishes.
+    fn release_oversized_intermediates(&mut self) {
+        if self.cache.capacity() > MAX_RETAINED_BLUR_TEXELS {
+            super::clear_and_release(&mut self.cache);
+            self.peak_cache = 0;
+        }
+        for lvl in &mut self.down {
+            lvl.release_if_oversized();
+        }
+        self.up_a.release_if_oversized();
+        self.up_b.release_if_oversized();
+    }
+
+    /// Finishes a raster call after all blur phases have composited, releasing any output slot
+    /// whose backing exceeds [`MAX_RETAINED_BLUR_BUF_BYTES`].
+    pub(super) fn end_frame(&mut self) {
+        for slot in &mut self.results {
+            if slot.blurred.up.px.capacity() > MAX_RETAINED_BLUR_TEXELS {
+                slot.valid = false;
+                slot.blurred.up.release();
+            }
+        }
     }
 
     /// Periodic soft trim during active drawing: drops all blur buffers when no blur ran since
@@ -570,7 +614,7 @@ impl BlurScratch {
             slot.valid = false;
             slot.blurred.up.trim_unused();
         }
-        shrink_hysteresis(&mut self.cache, self.peak_cache);
+        super::shrink_hysteresis(&mut self.cache, self.peak_cache);
         self.peak_cache = 0;
         let peak_down = self.peak_down_levels;
         self.peak_down_levels = 0;
@@ -583,32 +627,28 @@ impl BlurScratch {
         }
         self.up_a.trim_unused();
         self.up_b.trim_unused();
-        shrink_hysteresis(&mut self.down_xs, self.peak_down_xs);
-        shrink_hysteresis(&mut self.down_ys, self.peak_down_ys);
+        super::shrink_hysteresis(&mut self.down_xs, self.peak_down_xs);
+        super::shrink_hysteresis(&mut self.down_ys, self.peak_down_ys);
         self.peak_down_xs = 0;
         self.peak_down_ys = 0;
         self.up_axes.trim_unused();
     }
 
-    /// Releases every retained blur buffer to zero capacity on window rest.
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-        allow(dead_code)
-    )]
+    /// Releases every retained blur buffer to zero capacity on window rest or buffer forget.
     pub(super) fn release_all(&mut self) {
         for slot in &mut self.results {
             slot.blurred.up.release();
         }
-        clear_and_release(&mut self.results);
-        clear_and_release(&mut self.cache);
+        super::clear_and_release(&mut self.results);
+        super::clear_and_release(&mut self.cache);
         for lvl in &mut self.down {
             lvl.release();
         }
-        clear_and_release(&mut self.down);
+        super::clear_and_release(&mut self.down);
         self.up_a.release();
         self.up_b.release();
-        clear_and_release(&mut self.down_xs);
-        clear_and_release(&mut self.down_ys);
+        super::clear_and_release(&mut self.down_xs);
+        super::clear_and_release(&mut self.down_ys);
         self.up_axes.release_all();
         self.used_since_trim = false;
         self.peak_results = 0;

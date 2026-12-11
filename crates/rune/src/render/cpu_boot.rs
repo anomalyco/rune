@@ -660,3 +660,37 @@ fn check_target(scene: &Scene<'_>, target: &Target<'_>) -> Result<(), NeedsGpu> 
 fn ns(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
+
+/// Clears `v` and shrinks its allocation to `peak` when capacity exceeds `2 × peak`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+#[inline]
+fn shrink_hysteresis<T>(v: &mut Vec<T>, peak: usize) {
+    v.clear();
+    if v.capacity() > peak.saturating_mul(2) {
+        v.shrink_to(peak);
+    }
+}
+
+/// Shrinks `v` to `v.len()` while preserving live contents when capacity exceeds `2 × len`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+#[inline]
+fn shrink_live<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len().saturating_mul(2) {
+        v.shrink_to(v.len());
+    }
+}
+
+/// Clears `v` and releases its backing allocation to zero capacity.
+#[inline]
+fn clear_and_release<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > 0 {
+        v.shrink_to_fit();
+    }
+}

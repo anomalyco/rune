@@ -290,10 +290,25 @@ pub(super) const MAX_RECTS: usize = 8;
 
 /// Stack-backed list of up to [`MAX_RECTS`] damage rectangles (`[x0, y0, x1, y1)`), avoiding
 /// per-frame heap allocation when tracking or merging damage.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct RectList {
     items: [[u32; 4]; MAX_RECTS],
     len: u8,
+}
+
+impl PartialEq for RectList {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for RectList {}
+
+impl std::fmt::Debug for RectList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
 }
 
 impl RectList {
@@ -343,21 +358,64 @@ impl std::ops::Deref for RectList {
     }
 }
 
+/// Reusable spill scratch and peak-demand tracker for [`rects_into`].
+#[derive(Default)]
+pub(super) struct RectScratch {
+    runs: Vec<[u32; 4]>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_runs: usize,
+}
+
+impl RectScratch {
+    pub(super) fn clear(&mut self) {
+        self.runs.clear();
+        self.peak_runs = 0;
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn trim_unused(&mut self) {
+        let peak = if self.peak_runs > MAX_RECTS { self.peak_runs } else { 0 };
+        self.peak_runs = 0;
+        super::shrink_hysteresis(&mut self.runs, peak);
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn release_all(&mut self) {
+        self.peak_runs = 0;
+        super::clear_and_release(&mut self.runs);
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+}
+
 /// Dirty tiles as at most [`MAX_RECTS`] pixel rectangles `[x0, y0, x1, y1)` written into `out`:
 /// runs along each tile row, stacked where consecutive rows have the same run, staying inline on
-/// the stack for `<= MAX_RECTS` runs and spilling into reusable `runs` scratch only when merging
-/// is required.
+/// the stack for `<= MAX_RECTS` runs and spilling into reusable `scratch` only when merging is
+/// required.
 pub(super) fn rects_into(
     dirty: &[u32],
     cols: u32,
     size: (u32, u32),
-    runs: &mut Vec<[u32; 4]>,
+    scratch: &mut RectScratch,
     out: &mut RectList,
 ) {
     out.clear();
     if dirty.is_empty() {
         return;
     }
+    let runs = &mut scratch.runs;
     let mut spilled = false;
     let mut k = 0;
     while k < dirty.len() {
@@ -399,6 +457,7 @@ pub(super) fn rects_into(
     }
     if spilled {
         let mut len = runs.len();
+        scratch.peak_runs = scratch.peak_runs.max(len);
         merge_slice(runs, &mut len, MAX_RECTS);
         runs.truncate(len);
         out.items[..len].copy_from_slice(&runs[..len]);

@@ -184,6 +184,9 @@ pub(super) fn run_with_cache(
         }
         from = until;
     }
+    if !bins.blurs.is_empty() {
+        blur.end_frame();
+    }
     report
 }
 

@@ -82,3 +82,53 @@ fn fill_scratch_reuses_buffers_matches_fresh_and_releases_on_trim_and_rest() {
     scratch.release_all();
     assert_eq!(scratch.retained_bytes(), 0);
 }
+
+#[test]
+fn group_state_resets_to_pending_on_clear_and_skips_unready_groups() {
+    use super::super::raster::Exec;
+    use super::GroupState;
+
+    struct NoopExec;
+    impl Exec for NoopExec {
+        fn threads(&self) -> usize {
+            1
+        }
+        fn run(&self, _job: &(dyn Fn() + Sync)) {}
+    }
+
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    attach_text(&mut text.atlas);
+    let mut scratch = FillScratch::default();
+
+    // First fill populates `done` slots and transitions them to Ready.
+    queue_text(&mut text, "Ready", 16.0);
+    let r1 = fill_with_scratch(&mut text.atlas, &|_| Spawn(1), &mut scratch);
+    assert!(r1.masks > 0);
+    assert!(
+        scratch
+            .done
+            .iter()
+            .any(|s| s.lock().unwrap().state == GroupState::Ready)
+    );
+
+    // clear() resets every retained slot back to Pending.
+    scratch.clear();
+    assert!(
+        scratch
+            .done
+            .iter()
+            .all(|s| s.lock().unwrap().state == GroupState::Pending)
+    );
+
+    // If a worker fails to run/complete (leaving slots Pending), write_cpu_fill is skipped cleanly
+    // without panicking on empty/truncated masks.
+    queue_text(&mut text, "Skipped", 16.0);
+    let _ = fill_with_scratch(&mut text.atlas, &|_| NoopExec, &mut scratch);
+    assert!(
+        scratch
+            .done
+            .iter()
+            .all(|s| s.lock().unwrap().state == GroupState::Pending)
+    );
+}

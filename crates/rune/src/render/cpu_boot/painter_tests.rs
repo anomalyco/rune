@@ -564,7 +564,7 @@ fn cpu_painter_give_back_releases_prev_and_scratch_without_thrashing_active_fram
     assert_eq!(painter.each.capacity(), 0);
     assert_eq!(painter.dirty.capacity(), 0);
     assert!(painter.dirty_rects.is_empty());
-    assert_eq!(painter.runs_scratch.capacity(), 0);
+    assert_eq!(painter.rect_scratch.capacity(), 0);
     assert_eq!(painter.changed.capacity(), 0);
     assert_eq!(painter.marked.capacity(), 0);
     assert_eq!(painter.spare_bins.bounds.capacity(), 0);
@@ -602,7 +602,8 @@ fn cpu_painter_reuses_layer_scroll_blur_recolour_and_fill_scratch_and_reclaims_o
     use crate::tok::TextStyle;
 
     let size = (384u32, 320u32); // 6x10 = 60 tiles
-    let clip = [0.0, 0.0, 256.0, 320.0];
+    // Keep scroll clip strictly disjoint from the blur at x = 264 (sigma = 6 -> 21 px reach down to x = 243).
+    let clip = [0.0, 0.0, 192.0, 320.0];
     let images = ImageAtlas::default();
     let mut text = TextSystem::default();
     text.set_font_smoothing(FontSmoothing::WindfoilChromium);
@@ -700,19 +701,25 @@ fn cpu_painter_reuses_layer_scroll_blur_recolour_and_fill_scratch_and_reclaims_o
     assert_eq!(painter.blur_scratch.retained_bytes(), 0);
     assert_eq!(painter.fill_scratch.get_mut().unwrap().retained_bytes(), 0);
     assert_eq!(painter.dirty.capacity(), 0);
-    assert_eq!(painter.runs_scratch.capacity(), 0);
+    assert_eq!(painter.rect_scratch.capacity(), 0);
     assert_eq!(painter.changed.capacity(), 0);
     assert_eq!(painter.marked.capacity(), 0);
     assert_eq!(painter.flats.capacity(), 0);
     assert_eq!(painter.redo.capacity(), 0);
     assert_eq!(painter.next.capacity(), 0);
 
-    // Frame after rest still paints bit-for-bit identically; hidden rest drops worker scratch too.
-    let f_wake = make_scene(-128.0, [0.90, 0.20, 0.70, 1.0]);
+    // Frame after rest still paints bit-for-bit identically; dirtying under the blur repopulates
+    // blur_scratch so we can verify forget() (used when hiding overlays) releases it immediately.
+    let mut f_wake = make_scene(-128.0, [0.90, 0.20, 0.70, 1.0]);
+    let blur_insert = f_wake.len() - 2;
+    f_wake.insert(blur_insert, rect([272.0, 104.0, 16.0, 16.0], [0.95, 0.10, 0.85, 1.0]));
     painter
         .paint(&Scene::new(&f_wake, &text.atlas, &images, size, CLEAR).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
         .expect("post-rest wake frame");
     assert_eq!(buf, full_frame(&f_wake, size));
+    assert!(painter.blur_scratch.retained_bytes() > 0);
+    painter.forget();
+    assert_eq!(painter.blur_scratch.retained_bytes(), 0);
 
     painter.give_back(true, &mut resident);
     assert_eq!(painter.scratch_stats().retained_bytes, 0);

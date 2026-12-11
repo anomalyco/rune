@@ -46,7 +46,9 @@ pub struct CpuPainter {
     /// Pre-scroll-merge dirty tile rectangles from the last frame painted, kept inline.
     dirty_rects: damage::RectList,
     /// Spill scratch for `damage::rects_into` when a frame produces more than `MAX_RECTS` runs.
-    runs_scratch: Vec<[u32; 4]>,
+    rect_scratch: damage::RectScratch,
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+    peak_flats: usize,
     /// The last frame's instances and bins, for telling a scroll (`scroll.rs`) and for a frame
     /// that only recolours (`recoloured`).
     prev: Option<scroll::Prev>,
@@ -124,7 +126,8 @@ impl CpuPainter {
             stride: 0,
             dirty: Vec::new(),
             dirty_rects: damage::RectList::default(),
-            runs_scratch: Vec::new(),
+            rect_scratch: damage::RectScratch::default(),
+            peak_flats: 0,
             prev: None,
             resets: 0,
             flags: None,
@@ -164,7 +167,8 @@ impl CpuPainter {
         self.hashes.clear();
         self.dirty.clear();
         self.dirty_rects.clear();
-        self.runs_scratch.clear();
+        self.rect_scratch.clear();
+        self.peak_flats = 0;
         self.prev = None;
         self.flags = None;
         self.spare_bins.clear();
@@ -172,28 +176,20 @@ impl CpuPainter {
         self.flats.clear();
         self.redo.clear();
         self.scroll_scratch.clear();
+        self.blur_scratch.release_all();
         self.fill_scratch.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.image_stamps.clear_observed();
     }
 
-    /// Syncs currently retained `El::cache()` `(node_id, signature)` entries into `out`
-    /// (`Atlas::resident_caches`) so `RuntimeCore` elides cached subtrees during `live_offset`
-    /// pan and active `live_scale` zoom gestures, matching GPU `Renderer::sync_resident_caches`.
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32", test)),
-        allow(dead_code)
-    )]
+    /// Syncs retained `El::cache()` `(node_id, signature)` entries into `out`
+    /// (`Atlas::resident_caches`) for pan/zoom elision, matching `Renderer::sync_resident_caches`.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn sync_resident_caches(&self, out: &mut HashMap<u64, u64>) {
         self.layer_cache.sync_resident(out);
     }
 
-    /// Periodic soft trim during sustained activity: drops unshown cached layers untouched for
-    /// several frames, releases unused scroll/blur/fill scratch, and shrinks oversized transient
-    /// capacity with 2× hysteresis.
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-        allow(dead_code)
-    )]
+    /// Active soft trim: drops cold layers/unused scratch and shrinks oversized buffers (2×).
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn trim_unused(&mut self, resident: &mut HashMap<u64, u64>) {
         self.layer_cache.trim_unused(resident);
         self.image_stamps.trim_unused();
@@ -201,20 +197,25 @@ impl CpuPainter {
         self.scroll_scratch.trim_unused();
         self.blur_scratch.trim_unused();
         self.fill_scratch.get_mut().unwrap_or_else(|e| e.into_inner()).trim_unused();
-        let (tiles, flats_len) = (self.hashes.len(), self.flats.len());
-        shrink_cleared(&mut self.dirty, tiles); shrink_cleared(&mut self.marked, tiles);
-        shrink_cleared(&mut self.redo, tiles); shrink_cleared(&mut self.next, tiles);
-        shrink_cleared(&mut self.changed, RECOLOURED_MAX); shrink_cleared(&mut self.runs_scratch, damage::MAX_RECTS);
-        shrink_cleared(&mut self.flats, flats_len);
-        shrink_live(&mut self.hashes); shrink_live(&mut self.each);
-        if let Some(prev) = &mut self.prev { shrink_live(&mut prev.instances); shrink_live(&mut prev.image_hashes); }
+        let tiles = self.hashes.len();
+        self.rect_scratch.trim_unused();
+        super::shrink_hysteresis(&mut self.dirty, tiles);
+        super::shrink_hysteresis(&mut self.marked, tiles);
+        super::shrink_hysteresis(&mut self.redo, tiles);
+        super::shrink_hysteresis(&mut self.next, tiles);
+        super::shrink_hysteresis(&mut self.changed, RECOLOURED_MAX);
+        super::shrink_hysteresis(&mut self.flats, self.peak_flats);
+        self.peak_flats = 0;
+        super::shrink_live(&mut self.hashes);
+        super::shrink_live(&mut self.each);
+        if let Some(prev) = &mut self.prev {
+            super::shrink_live(&mut prev.instances);
+            super::shrink_live(&mut prev.image_hashes);
+        }
     }
 
-    /// Releases cached layer bitmaps and retained per-frame scratch buffers on window rest: always
-    /// drops unused layer cache entries plus previous-frame and auxiliary scratch (`prev`,
-    /// `spare_bins`, `bins_scratch`, scroll/blur/fill scratch, and per-frame vectors) while keeping
-    /// tile `hashes` intact for incremental wake; with `all = true` (hidden/minimized rest), frees
-    /// every retained bitmap and tile hash buffer to zero capacity.
+    /// Releases cached bitmaps and transient scratch on rest (keeping tile `hashes` for wake);
+    /// with `all = true` (hidden rest), also frees active bitmaps and tile hashes to zero.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn give_back(&mut self, all: bool, resident: &mut HashMap<u64, u64>) -> bool {
         let dropped_active = self.layer_cache.give_back(all, resident);
@@ -223,15 +224,28 @@ impl CpuPainter {
         self.scroll_scratch.release_all();
         self.blur_scratch.release_all();
         self.fill_scratch.get_mut().unwrap_or_else(|e| e.into_inner()).release_all();
-        if dropped_active { self.image_stamps.clear_observed(); }
+        if dropped_active {
+            self.image_stamps.clear_observed();
+        }
         self.generation = next_generation(self.generation);
-        self.prev = None; self.next = Vec::new(); self.each = Vec::new();
-        self.dirty = Vec::new(); self.dirty_rects.clear(); self.runs_scratch = Vec::new();
-        self.changed = Vec::new(); self.marked = Vec::new();
-        self.spare_bins = Bins::default(); self.bins_scratch = BinsScratch::default();
-        self.flats = Vec::new(); self.redo = Vec::new();
+        self.prev = None;
+        self.next = Vec::new();
+        self.each = Vec::new();
+        self.dirty = Vec::new();
+        self.dirty_rects.clear();
+        self.rect_scratch.release_all();
+        self.peak_flats = 0;
+        self.changed = Vec::new();
+        self.marked = Vec::new();
+        self.spare_bins = Bins::default();
+        self.bins_scratch = BinsScratch::default();
+        self.flats = Vec::new();
+        self.redo = Vec::new();
         if all {
-            self.hashes = Vec::new(); self.flags = None; self.size = (0, 0); self.stride = 0;
+            self.hashes = Vec::new();
+            self.flags = None;
+            self.size = (0, 0);
+            self.stride = 0;
         } else if self.hashes.capacity() > self.hashes.len().saturating_mul(2).max(256) {
             self.hashes.shrink_to_fit();
         }
@@ -261,10 +275,7 @@ impl CpuPainter {
     /// stride with retained tile state intact and scrolled cleanly, returns the validated in-surface
     /// blit, the dirty-only upload strips (`uploads`), and the conservative full changed footprint
     /// (`present_rects`); otherwise falls back to no blit with `uploads == present_rects == &painted.rects`.
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn upload_plan_for<'a>(
         &'a self,
         painted: &'a Painted,
@@ -314,6 +325,7 @@ impl CpuPainter {
         self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &mut self.image_stamps, &wide)));
         let binned = crate::time::now();
         damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next, &mut self.flats, &mut self.image_stamps, &wide);
+        self.peak_flats = self.peak_flats.max(self.flats.len());
         // Pixels stay where they were only in rows as far apart as before.
         if self.stride != target.stride { self.hashes.clear(); }
         self.dirty.clear();
@@ -387,7 +399,7 @@ impl CpuPainter {
         report.tiles = bins.tile_count();
         report.binned = bins.len();
         report.culled = bins.culled;
-        damage::rects_into(&self.dirty, bins.cols, scene.size, &mut self.runs_scratch, &mut self.dirty_rects);
+        damage::rects_into(&self.dirty, bins.cols, scene.size, &mut self.rect_scratch, &mut self.dirty_rects);
         // Tile-aligned bounding box of the clean tiles moved in `touched(s, _)`: every tile is
         // either completely inside it (moved cleanly or overwritten by `dirty_rects`) or disjoint
         // from it (unchanged or overwritten by `dirty_rects`), and both source and destination
@@ -521,6 +533,7 @@ impl CpuPainter {
         }
         for &t in &self.dirty {
             self.hashes[t as usize] = damage::rehash(scene, bins, &self.each, &mut self.flats, t as usize);
+            self.peak_flats = self.peak_flats.max(self.flats.len());
         }
         let hashed = crate::time::now();
         let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
@@ -530,7 +543,7 @@ impl CpuPainter {
         report.raster_ns = super::ns(done - hashed);
         report.total_ns = super::ns(done - start);
         report.tiles = tiles;
-        damage::rects_into(&self.dirty, bins.cols, scene.size, &mut self.runs_scratch, &mut self.dirty_rects);
+        damage::rects_into(&self.dirty, bins.cols, scene.size, &mut self.rect_scratch, &mut self.dirty_rects);
         let rects = self.dirty_rects.to_vec();
         self.image_stamps.observe_scene(scene);
         self.generation = next_generation(self.generation);
@@ -783,10 +796,3 @@ impl raster::Exec for Threads<'_> {
 
     fn scratch_pool(&self) -> Option<&raster::ScratchPool> { Some(self.pool.scratch_pool()) }
 }
-
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
-#[inline]
-fn shrink_cleared<T>(v: &mut Vec<T>, target: usize) { v.clear(); if v.capacity() > target.saturating_mul(2) { v.shrink_to(target); } }
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
-#[inline]
-fn shrink_live<T>(v: &mut Vec<T>) { if v.capacity() > v.len().saturating_mul(2) { v.shrink_to(v.len()); } }
