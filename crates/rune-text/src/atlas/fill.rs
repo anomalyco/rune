@@ -12,6 +12,12 @@ mod readback;
 use crate::*;
 use rune_core::machine::Effects;
 
+/// Coverage mode for RGB LCD subpixel atlas masks (3 texels per pixel, `-1/3, 0, +1/3`).
+pub(crate) const COVERAGE_LCD_RGB: u32 = 3;
+/// Coverage mode for BGR LCD subpixel atlas masks queued for CPU `fill_masks` (3 texels per
+/// pixel, outer R/B subpixels swapped inside parallel CPU workers).
+pub(crate) const COVERAGE_LCD_BGR: u32 = 5;
+
 /// One mask the renderer fills: its outline record and hint, scale (px per font unit), dilation
 /// radius (px) and pen relative to the mask's top-left texel (px, y down).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,6 +29,20 @@ pub struct Fill {
     pub pen: [f32; 2],
     /// The coverage function (`text::Outline::coverage`).
     pub coverage: u32,
+}
+
+impl Fill {
+    /// Whether this fill writes a 3-texel-per-pixel horizontal LCD subpixel mask (RGB or BGR).
+    #[inline]
+    pub const fn is_lcd(self) -> bool {
+        self.coverage == COVERAGE_LCD_RGB || self.coverage == COVERAGE_LCD_BGR
+    }
+
+    /// Whether this fill writes a BGR-swapped 3-texel-per-pixel horizontal LCD subpixel mask.
+    #[inline]
+    pub const fn is_lcd_bgr(self) -> bool {
+        self.coverage == COVERAGE_LCD_BGR
+    }
 }
 
 /// Where an atlas entry's texels are.
@@ -181,7 +201,7 @@ impl Atlas {
         }
         self.rasterized += 1;
         self.touch(page as u16, w * h);
-        let g = AtlasGlyph::new(page, ax, ay, w, h, left, top, fill.coverage == 3);
+        let g = AtlasGlyph::new(page, ax, ay, w, h, left, top, fill.is_lcd());
         self.map.insert(key, Residency::Pending(g, fill));
         self.outline_fills = true;
         self.queue(page, key);
@@ -274,17 +294,31 @@ impl Atlas {
         }
         let pending = std::mem::take(&mut self.fills);
         let mut out = Vec::with_capacity(pending.len());
+        let mut cpu_bgr = Vec::new();
         for (page, keys) in pending.into_iter().enumerate() {
             let mut fills = Vec::with_capacity(keys.len());
             for key in keys {
                 // A key whose page went since may live on another page now, queued there.
                 let Some(entry) = self.map.get_mut(&key) else { continue };
                 if let Residency::Pending(g, fill) = *entry && usize::from(g.page) == page {
-                    fills.push(QueuedFill { rect: [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)], fill });
-                    let _ = entry.step(ran);
+                    let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
+                    if matches!(ran, ResidencyEvent::FillRan) && fill.is_lcd_bgr() {
+                        // GPU `FillPass` only knows mode 3 (RGB); flush any CPU-queued BGR fill
+                        // on CPU so it uploads as `Residency::Uploaded` rather than reaching GPU.
+                        let mut bytes = Vec::with_capacity(g.texels() as usize);
+                        crate::outline::fill_mask(&self.outlines, &fill, [rect[0], rect[1]], rect[2], rect[3], &mut bytes);
+                        for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
+                        cpu_bgr.push((page, rect, bytes));
+                        continue;
+                    }
+                    fills.push(QueuedFill { rect, fill });
+                    for _ in entry.step(ran) {}
                 }
             }
             if !fills.is_empty() { out.push((page, fills)); }
+        }
+        for (page, rect, bytes) in cpu_bgr {
+            self.write_cpu_fill(page, rect, &bytes);
         }
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
         super::fill_bench::record(&self.outlines, &out);

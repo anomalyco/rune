@@ -442,3 +442,115 @@ fn cleartype_bgr_swaps_r_and_b_and_separates_cache_keys() {
     assert_eq!(text.smoothing, FontSmoothing::DirectWrite);
     assert!(!text.atlas.lcd);
 }
+
+#[test]
+fn windfoil_bgr_masks_only_queues_and_matches_sync_fill() {
+    note_dual_source(true);
+    let style = TextStyle::new(15.0, 400.0);
+    let sample = "Hemp Quick Brown 12345";
+
+    let mut queued = TextSystem::default();
+    let _c1 = queued.set_respect_user_font_smoothing(false);
+    queued.atlas.outlines.set_support(outline::Support::MasksOnly);
+    queued.set_font_smoothing(FontSmoothing::WindfoilRgb);
+    assert!(queued.set_subpixel_order(SubpixelOrder::Bgr));
+    assert_eq!(queued.smoothing, FontSmoothing::WindfoilRgb);
+    assert!(queued.atlas.lcd);
+
+    let mut sync = TextSystem::default();
+    let _c2 = sync.set_respect_user_font_smoothing(false);
+    sync.atlas.outlines.set_support(outline::Support::Drawn);
+    sync.set_font_smoothing(FontSmoothing::WindfoilRgb);
+    assert!(sync.set_subpixel_order(SubpixelOrder::Bgr));
+
+    let mut rgb = TextSystem::default();
+    let _c3 = rgb.set_respect_user_font_smoothing(false);
+    rgb.atlas.outlines.set_support(outline::Support::MasksOnly);
+    rgb.set_font_smoothing(FontSmoothing::WindfoilRgb);
+
+    let lq = queued.layout_rich(sample, &[], style, 1.0, None);
+    let ls = sync.layout_rich(sample, &[], style, 1.0, None);
+    let lr = rgb.layout_rich(sample, &[], style, 1.0, None);
+
+    let mut q_quads = Vec::new();
+    let mut s_quads = Vec::new();
+    let mut r_quads = Vec::new();
+    for glide in [[0.0f32, 0.0], [0.25, 0.25]] {
+        queued.set_glide(glide);
+        sync.set_glide(glide);
+        rgb.set_glide(glide);
+        queued.glyphs_in_lines_cached(&lq, 0..lq.len(), [10.0, 20.0], 1.0, false, &mut q_quads);
+        sync.glyphs_in_lines_cached(&ls, 0..ls.len(), [10.0, 20.0], 1.0, false, &mut s_quads);
+        rgb.glyphs_in_lines_cached(&lr, 0..lr.len(), [10.0, 20.0], 1.0, false, &mut r_quads);
+    }
+    queued.set_glide([0.0; 2]);
+    sync.set_glide([0.0; 2]);
+    rgb.set_glide([0.0; 2]);
+
+    assert!(!q_quads.is_empty());
+    assert_eq!(q_quads.len(), s_quads.len());
+    assert_eq!(q_quads.len(), r_quads.len());
+    assert!(queued.atlas.has_pending_fills(), "MasksOnly BGR WindfoilRgb must queue fills");
+    assert!(!sync.atlas.has_pending_fills(), "Drawn BGR WindfoilRgb fills synchronously");
+
+    let drain_cpu = |ts: &mut TextSystem, expect_bgr: bool| {
+        let pages = ts.atlas.take_cpu_fills();
+        assert!(!pages.is_empty());
+        let mut flat = Vec::new();
+        for (page, fills) in pages {
+            for f in fills {
+                assert!(f.fill.is_lcd());
+                assert_eq!(f.fill.is_lcd_bgr(), expect_bgr);
+                flat.push((page, f));
+            }
+        }
+        let only_fills: Vec<_> = flat.iter().map(|(_, f)| *f).collect();
+        for group in outline::share_rows(&only_fills) {
+            let mut outs: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
+            outline::fill_shared::<outline::F4>(&ts.atlas.outlines, &only_fills, &group, &mut outs, None);
+            for (&idx, bytes) in group.iter().zip(&outs) {
+                let (page, qf) = &flat[idx as usize];
+                ts.atlas.write_cpu_fill(*page, qf.rect, bytes);
+            }
+        }
+    };
+    drain_cpu(&mut queued, true);
+    drain_cpu(&mut rgb, false);
+    assert!(!queued.atlas.has_pending_fills());
+
+    let mut saw_asymmetric = false;
+    for ((qq, sq), rq) in q_quads.iter().zip(&s_quads).zip(&r_quads) {
+        assert!(qq.lcd && sq.lcd && rq.lcd);
+        assert_eq!(qq.rect, sq.rect);
+        let q_bytes = read_atlas_lcd_bytes(&queued, qq);
+        let s_bytes = read_atlas_lcd_bytes(&sync, sq);
+        let r_bytes = read_atlas_lcd_bytes(&rgb, rq);
+        assert_eq!(q_bytes, s_bytes, "queued MasksOnly BGR mask must match sync BGR bit-for-bit");
+        for (b_px, r_px) in q_bytes.as_chunks::<3>().0.iter().zip(r_bytes.as_chunks::<3>().0) {
+            assert_eq!(b_px[0], r_px[2]);
+            assert_eq!(b_px[1], r_px[1]);
+            assert_eq!(b_px[2], r_px[0]);
+            if r_px[0] != r_px[2] {
+                saw_asymmetric = true;
+            }
+        }
+    }
+    assert!(saw_asymmetric, "expected asymmetric subpixel edges");
+
+    // Defensive GPU take_fills() must never hand BGR coverage=5 to the GPU fill shader:
+    // it flushes queued BGR fills to CPU shadow and returns no GPU fills.
+    let mut gpu_guard = TextSystem::default();
+    let _c4 = gpu_guard.set_respect_user_font_smoothing(false);
+    gpu_guard.atlas.outlines.set_support(outline::Support::MasksOnly);
+    gpu_guard.set_font_smoothing(FontSmoothing::WindfoilRgb);
+    assert!(gpu_guard.set_subpixel_order(SubpixelOrder::Bgr));
+    let lg = gpu_guard.layout_rich(sample, &[], style, 1.0, None);
+    let mut g_quads = Vec::new();
+    gpu_guard.glyphs_in_lines_cached(&lg, 0..lg.len(), [10.0, 20.0], 1.0, false, &mut g_quads);
+    assert!(gpu_guard.atlas.has_pending_fills());
+    assert!(gpu_guard.atlas.take_fills().is_empty(), "GPU take_fills must not emit BGR mode 5");
+    assert!(!gpu_guard.atlas.has_pending_fills());
+    for (gq, sq) in g_quads.iter().zip(&s_quads[..g_quads.len()]) {
+        assert_eq!(read_atlas_lcd_bytes(&gpu_guard, gq), read_atlas_lcd_bytes(&sync, sq));
+    }
+}

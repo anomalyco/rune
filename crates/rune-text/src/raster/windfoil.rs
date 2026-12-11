@@ -214,20 +214,27 @@ impl TextSystem {
         let lcd = self.smoothing.lcd();
         let bgr = lcd && self.subpixel_order().is_bgr();
         let (texels, fill) = if lcd {
-            (3, Fill { pen: [fill.pen[0] * 3.0, fill.pen[1]], coverage: 3, ..fill })
+            let coverage = if bgr {
+                crate::atlas::fill::COVERAGE_LCD_BGR
+            } else {
+                crate::atlas::fill::COVERAGE_LCD_RGB
+            };
+            (3, Fill { pen: [fill.pen[0] * 3.0, fill.pen[1]], coverage, ..fill })
         } else {
             (1, fill)
         };
-        if self.atlas.outlines.support().queues_fills() && !bgr {
-            // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3).
+        let support = self.atlas.outlines.support();
+        if support == outline::Support::MasksOnly || (support.queues_fills() && !bgr) {
+            // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3 RGB;
+            // coverage 5 BGR under CPU `MasksOnly` so parallel `fill_masks` swaps R/B off-thread).
             return Some(match self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill) {
                 Some(mask) => Rasterized::Placed(mask),
                 None => Rasterized::Unplaced,
             });
         }
-        // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. BGR
-        // subpixel masks also fill here so their outer R/B subpixel coverages are swapped before
-        // upload while keeping the shared GPU/CPU `lcd_mask` shader unchanged.
+        // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. Under
+        // GPU `Support::Drawn`, BGR subpixel masks fill here (`COVERAGE_LCD_BGR` swaps R/B inside
+        // `outline::fill_mask`) so the shared GPU/CPU `lcd_mask` shader stays unchanged.
         let raw_w = w as u32 * texels;
         let mut coverage = Vec::with_capacity((raw_w * h as u32) as usize);
         if self.atlas.outlines.has_cpu_record(fill.record, fill.hint) {
@@ -238,9 +245,6 @@ impl TextSystem {
             outline::fill_mask(&local_store, &local_fill, [0, 0], raw_w, h as u32, &mut coverage);
         } else {
             return None;
-        }
-        if bgr {
-            crate::raster::subpixel::swap_lcd_bgr(&mut coverage);
         }
         Some(match self.atlas.put(raw_w, h as u32, &coverage, (left + nudge) as i32, -top as i32) {
             Some(mask) => {
@@ -662,7 +666,11 @@ fn reconstruct_gpu_mask_inner(
     };
     if lcd {
         fill.pen[0] *= 3.0;
-        fill.coverage = 3;
+        fill.coverage = if key.apple() & crate::atlas::glyph_emit::SUBPIXEL_BGR_KEY != 0 {
+            crate::atlas::fill::COVERAGE_LCD_BGR
+        } else {
+            crate::atlas::fill::COVERAGE_LCD_RGB
+        };
     }
     scratch.bytes.clear();
     scratch.bytes.reserve(need);

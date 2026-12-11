@@ -132,3 +132,91 @@ fn group_state_resets_to_pending_on_clear_and_skips_unready_groups() {
             .all(|s| s.lock().unwrap().state == GroupState::Pending)
     );
 }
+
+#[test]
+fn parallel_bgr_windfoil_rgb_fill_masks_matches_sync_and_swaps_rgb() {
+    use crate::text::{ATLAS_SIZE, GlyphQuad, SubpixelOrder, note_dual_source, outline};
+
+    note_dual_source(true);
+    let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789";
+    let style = TextStyle::new(15.0, 400.0);
+
+    let emit = |text: &mut TextSystem| -> Vec<GlyphQuad> {
+        text.begin_frame();
+        let layout = text.layout_rich(sample, &[], style, 1.0, None);
+        let mut quads = Vec::new();
+        text.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], false, &mut quads);
+        quads
+    };
+
+    let read_lcd = |text: &TextSystem, quad: &GlyphQuad| -> Vec<u8> {
+        let page = quad.atlas_page();
+        let [ux, uy] = quad.atlas_uv();
+        let w = quad.rect[2].round() as u32 * 3;
+        let h = quad.rect[3].round() as u32;
+        let data = text.atlas.page_data(page).expect("atlas page present");
+        let stride = ATLAS_SIZE as usize;
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for row in 0..h {
+            let start = (uy as u32 + row) as usize * stride + ux as usize;
+            out.extend_from_slice(&data[start..start + w as usize]);
+        }
+        out
+    };
+
+    let mut bgr_parallel = TextSystem::default();
+    let _c1 = bgr_parallel.set_respect_user_font_smoothing(false);
+    attach_text(&mut bgr_parallel.atlas);
+    bgr_parallel.set_font_smoothing(FontSmoothing::WindfoilRgb);
+    assert!(bgr_parallel.set_subpixel_order(SubpixelOrder::Bgr));
+    assert_eq!(bgr_parallel.smoothing, FontSmoothing::WindfoilRgb);
+    assert!(bgr_parallel.atlas.lcd);
+
+    let mut bgr_sync = TextSystem::default();
+    let _c2 = bgr_sync.set_respect_user_font_smoothing(false);
+    bgr_sync.atlas.outlines.set_support(outline::Support::Drawn);
+    bgr_sync.set_font_smoothing(FontSmoothing::WindfoilRgb);
+    assert!(bgr_sync.set_subpixel_order(SubpixelOrder::Bgr));
+
+    let mut rgb_parallel = TextSystem::default();
+    let _c3 = rgb_parallel.set_respect_user_font_smoothing(false);
+    attach_text(&mut rgb_parallel.atlas);
+    rgb_parallel.set_font_smoothing(FontSmoothing::WindfoilRgb);
+
+    let q_par = emit(&mut bgr_parallel);
+    let q_sync = emit(&mut bgr_sync);
+    let q_rgb = emit(&mut rgb_parallel);
+    assert!(!q_par.is_empty());
+    assert_eq!(q_par.len(), q_sync.len());
+    assert_eq!(q_par.len(), q_rgb.len());
+
+    assert!(bgr_parallel.atlas.has_pending_fills(), "MasksOnly BGR must queue parallel fills");
+    assert!(!bgr_sync.atlas.has_pending_fills(), "Drawn BGR fills synchronously");
+    assert!(rgb_parallel.atlas.has_pending_fills(), "MasksOnly RGB queues parallel fills");
+
+    let mut scratch = FillScratch::default();
+    let rep_bgr = fill_with_scratch(&mut bgr_parallel.atlas, &|n| Spawn(n.min(4)), &mut scratch);
+    let rep_rgb = fill_with(&mut rgb_parallel.atlas, &|n| Spawn(n.min(4)));
+    assert!(rep_bgr.masks > 0);
+    assert_eq!((rep_bgr.masks, rep_bgr.texels), (rep_rgb.masks, rep_rgb.texels));
+    assert!(!bgr_parallel.atlas.has_pending_fills());
+
+    let mut saw_asymmetric = false;
+    for ((pq, sq), rq) in q_par.iter().zip(&q_sync).zip(&q_rgb) {
+        assert!(pq.lcd && sq.lcd && rq.lcd);
+        assert_eq!(pq.rect, sq.rect);
+        let par_bytes = read_lcd(&bgr_parallel, pq);
+        let sync_bytes = read_lcd(&bgr_sync, sq);
+        let rgb_bytes = read_lcd(&rgb_parallel, rq);
+        assert_eq!(par_bytes, sync_bytes, "parallel BGR fill_masks must match sync BGR bit-for-bit");
+        for (b_px, r_px) in par_bytes.as_chunks::<3>().0.iter().zip(rgb_bytes.as_chunks::<3>().0) {
+            assert_eq!(b_px[0], r_px[2]);
+            assert_eq!(b_px[1], r_px[1]);
+            assert_eq!(b_px[2], r_px[0]);
+            if r_px[0] != r_px[2] {
+                saw_asymmetric = true;
+            }
+        }
+    }
+    assert!(saw_asymmetric, "expected asymmetric LCD subpixel coverage");
+}

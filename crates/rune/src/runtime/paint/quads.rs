@@ -4,12 +4,14 @@ use crate::text::LayoutId;
 
 mod packed;
 
-pub(super) use packed::{GlyphQuad, QuadStyle, band_pen_metrics, quarter_pens_mode};
+pub(super) use packed::{
+    GlideKey, GlyphQuad, QuadStyle, band_pen_metrics, quantize_glide, quarter_pens_mode,
+};
 #[cfg(test)]
 use packed::{
     MAX_EXTRA_STYLES, valid_axis_delta_for_test, x_half_dist_for_test, y_half_dist_for_test,
 };
-use packed::{StyleMap, fill_bufs, translation_delta};
+use packed::{GLIDE_PHASE_SLOTS, StyleMap, fill_bufs, translation_delta};
 
 /// Entries kept at most across all text nodes and paragraphs.
 pub(in crate::runtime) const MAX_TEXT_QUAD_ENTRIES: usize = 4096;
@@ -33,7 +35,27 @@ const MAX_ACTIVE_COLOR_SCRATCH_CAP: usize = 64;
 /// Bounded ring of `LayoutId`s whose whole-piece expansion proved uncacheable or incomplete.
 const MAX_UNCACHEABLE_WHOLE: usize = 64;
 
-type Slot = (NodeId, usize);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Slot {
+    node: NodeId,
+    piece: u32,
+    phase: u8,
+}
+
+const _: () = assert!(size_of::<Slot>() == 16);
+
+impl Slot {
+    #[inline]
+    fn new(node: NodeId, piece: usize, phase: u8) -> Option<Self> {
+        u32::try_from(piece).ok().map(|piece| Self { node, piece, phase })
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn rest(node: NodeId, piece: usize) -> Self {
+        Self { node, piece: piece as u32, phase: 0 }
+    }
+}
 
 #[derive(Default)]
 struct SpareBufs {
@@ -90,6 +112,7 @@ struct Entry {
     meta: QuadMeta,
     base_style: QuadStyle,
     complete: bool,
+    carry: [i8; 2],
     instances: Vec<GlyphQuad>,
     pages: Vec<(u16, u32)>,
     extra_styles: Vec<QuadStyle>,
@@ -155,6 +178,7 @@ pub(in crate::runtime) struct TextQuads {
     piece_color_scratch: Vec<crate::text::ColorSpan>,
     uncacheable_whole: Vec<LayoutId>,
     uncacheable_whole_next: usize,
+    glide_entries: usize,
     bytes: usize,
     frame: u64,
     stamp: u64,
@@ -173,6 +197,7 @@ impl TextQuads {
             piece_color_scratch: Vec::new(),
             uncacheable_whole: Vec::new(),
             uncacheable_whole_next: 0,
+            glide_entries: 0,
             bytes: 0,
             frame: 0,
             stamp: 0,
@@ -272,11 +297,14 @@ impl TextQuads {
     }
 
     fn retain_entries(&mut self, mut keep: impl FnMut(Slot, &Entry) -> bool) {
-        let bytes = &mut self.bytes;
+        let (bytes, glide_entries) = (&mut self.bytes, &mut self.glide_entries);
         self.entries.retain(|&slot, e| {
             let k = keep(slot, e);
             if !k {
                 *bytes -= e.heap_bytes();
+                if slot.phase != 0 {
+                    *glide_entries -= 1;
+                }
             }
             k
         });
@@ -308,6 +336,9 @@ impl TextQuads {
                 && let Some(old) = self.entries.remove(&slot)
             {
                 self.bytes -= old.heap_bytes();
+                if slot.phase != 0 {
+                    self.glide_entries -= 1;
+                }
                 if stash {
                     Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
                 }
@@ -322,12 +353,15 @@ impl TextQuads {
             return;
         }
         let before = self.entries.len();
-        let (frame, bytes) = (self.frame, &mut self.bytes);
+        let (frame, bytes, glide_entries) = (self.frame, &mut self.bytes, &mut self.glide_entries);
         let (spare, max_b) = (&mut self.spare, self.max_bytes);
-        self.entries.retain(|_, e| {
+        self.entries.retain(|slot, e| {
             let keep = frame - e.used < PRUNE_FRAMES;
             if !keep {
                 *bytes -= e.heap_bytes();
+                if slot.phase != 0 {
+                    *glide_entries -= 1;
+                }
                 Self::stash_spare(spare, max_b, e.take_bufs());
             }
             keep
@@ -337,15 +371,16 @@ impl TextQuads {
         }
     }
 
-    /// Returns cached quads when `(node, piece)` still holds `layout` under `key` and can
-    /// translate bit-identically to `origin`. Leaves superseded entries in place on a miss so
-    /// `insert` overwrites their buffers without bucket churn.
+    /// Returns cached quads when `(node, piece, glide.phase)` still holds `layout` under `key`
+    /// and can translate bit-identically to `(origin, glide.carry)`. Leaves superseded entries in
+    /// place on a miss so `insert_glided` overwrites their buffers without bucket churn.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(super) fn get(
+    pub(super) fn get_glided(
         &mut self,
         node: NodeId,
         piece: usize,
+        glide: GlideKey,
         layout: LayoutId,
         key: u64,
         origin: [f32; 2],
@@ -356,11 +391,21 @@ impl TextQuads {
         if self.entries.is_empty() {
             return None;
         }
-        let e = self.entries.get_mut(&(node, piece))?;
+        let slot = Slot::new(node, piece, glide.phase)?;
+        let e = self.entries.get_mut(&slot)?;
         if !e.complete || e.layout != layout || e.meta.key != key {
             return None;
         }
-        let delta = translation_delta(&e.meta, &e.instances, origin, clip, tk, raster)?;
+        let delta = translation_delta(
+            &e.meta,
+            e.carry,
+            &e.instances,
+            origin,
+            glide.carry,
+            clip,
+            tk,
+            raster,
+        )?;
         self.stamp += 1;
         (e.used, e.stamp) = (self.frame, self.stamp);
         Some(CachedQuads {
@@ -375,30 +420,60 @@ impl TextQuads {
     }
 
     #[inline]
-    pub(super) fn remove(&mut self, node: NodeId, piece: usize) {
-        if !self.entries.is_empty()
-            && let Some(old) = self.entries.remove(&(node, piece))
-        {
+    fn remove_slot(&mut self, slot: Slot) -> bool {
+        if let Some(old) = self.entries.remove(&slot) {
             self.bytes -= old.heap_bytes();
+            if slot.phase != 0 {
+                self.glide_entries -= 1;
+            }
             Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, node: NodeId, piece: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let Some(piece) = u32::try_from(piece).ok() else {
+            return;
+        };
+        let mut removed = self.remove_slot(Slot { node, piece, phase: 0 });
+        if self.glide_entries > 0 {
+            for phase in 1..GLIDE_PHASE_SLOTS {
+                removed |= self.remove_slot(Slot { node, piece, phase });
+                if self.glide_entries == 0 {
+                    break;
+                }
+            }
+        }
+        if removed {
             self.sync_gauge();
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn insert(
+    pub(super) fn insert_glided(
         &mut self,
         node: NodeId,
         piece: usize,
+        glide: GlideKey,
         layout: LayoutId,
         meta: QuadMeta,
         complete: bool,
         src: &[Instance],
         src_pages: &[(u16, u32)],
     ) {
-        let slot = (node, piece);
+        let Some(slot) = Slot::new(node, piece, glide.phase) else {
+            return;
+        };
         if self.max_entries == 0 || entry_bytes(src.len(), src_pages.len(), 0, 0) > self.max_bytes {
-            self.remove(node, piece);
+            if self.remove_slot(slot) {
+                self.sync_gauge();
+            }
             return;
         }
         let newest = if let Some(e) = self.entries.get_mut(&slot) {
@@ -415,6 +490,9 @@ impl TextQuads {
             let cost = filled.map_or(usize::MAX, |_| e.heap_bytes());
             let Some(base) = filled.filter(|_| cost <= self.max_bytes) else {
                 if let Some(old) = self.entries.remove(&slot) {
+                    if slot.phase != 0 {
+                        self.glide_entries -= 1;
+                    }
                     Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
                 }
                 self.sync_gauge();
@@ -422,8 +500,8 @@ impl TextQuads {
             };
             self.stamp += 1;
             let s = self.stamp;
-            (e.layout, e.meta, e.base_style, e.complete, e.used, e.stamp) =
-                (layout, meta, base, complete, self.frame, s);
+            (e.layout, e.meta, e.base_style, e.complete, e.carry, e.used, e.stamp) =
+                (layout, meta, base, complete, glide.carry, self.frame, s);
             self.bytes += cost;
             s
         } else {
@@ -454,6 +532,9 @@ impl TextQuads {
             }
             self.stamp += 1;
             self.bytes += cost;
+            if slot.phase != 0 {
+                self.glide_entries += 1;
+            }
             self.entries.insert(
                 slot,
                 Entry {
@@ -461,6 +542,7 @@ impl TextQuads {
                     meta,
                     base_style: base,
                     complete,
+                    carry: glide.carry,
                     instances: bufs.instances,
                     pages: bufs.pages,
                     extra_styles: bufs.extra_styles,
@@ -485,6 +567,7 @@ impl TextQuads {
         self.piece_color_scratch = Vec::new();
         self.uncacheable_whole = Vec::new();
         self.uncacheable_whole_next = 0;
+        self.glide_entries = 0;
         self.bytes = 0;
         self.sync_gauge();
     }
@@ -530,21 +613,21 @@ impl TextQuads {
                     .shrink_to(MAX_ACTIVE_COLOR_SCRATCH_CAP);
             }
         }
-        self.retain_entries(|(id, _), _| keep_node(id));
-        if self.entries.keys().any(|&(_, piece)| piece > 0) {
+        self.retain_entries(|s, _| keep_node(s.node));
+        if self.glide_entries > 0 || self.entries.keys().any(|s| s.piece > 0) {
             let mut newest: HashMap<NodeId, u64> = HashMap::default();
-            for (&(id, _), e) in &self.entries {
-                let u = newest.entry(id).or_insert(e.used);
+            for (s, e) in &self.entries {
+                let u = newest.entry(s.node).or_insert(e.used);
                 *u = (*u).max(e.used);
             }
             let frame = self.frame;
-            self.retain_entries(|(id, piece), e| {
-                let superseded = newest.get(&id).is_some_and(|&u| e.used < u);
+            self.retain_entries(|s, e| {
+                let superseded = newest.get(&s.node).is_some_and(|&u| e.used < u);
                 if idle {
-                    !superseded
+                    !superseded && s.phase == 0
                 } else {
                     let stale = frame.saturating_sub(e.used) >= ACTIVE_STALE_PIECE_FRAMES;
-                    !(stale && (superseded || (piece > 0 && !is_seen(id))))
+                    !(stale && (superseded || ((s.piece > 0 || s.phase > 0) && !is_seen(s.node))))
                 }
             });
         }
@@ -576,8 +659,8 @@ impl TextQuads {
         } else {
             ACTIVE_SOFT_TEXT_QUAD_BYTES
         });
-        self.evict_lru_to(max_e, cap_b, u64::MAX, false, |(id, _), _| {
-            idle || !is_seen(id)
+        self.evict_lru_to(max_e, cap_b, u64::MAX, false, |s, _| {
+            idle || !is_seen(s.node)
         });
         let len = self.entries.len();
         if len == 0 {
@@ -608,6 +691,7 @@ impl TextQuads {
             self.piece_color_scratch.clear();
             self.uncacheable_whole.clear();
             self.uncacheable_whole_next = 0;
+            self.glide_entries = 0;
             self.bytes = 0;
             return;
         }
@@ -619,8 +703,38 @@ impl TextQuads {
 
 #[cfg(test)]
 impl TextQuads {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get(
+        &mut self,
+        node: NodeId,
+        piece: usize,
+        layout: LayoutId,
+        key: u64,
+        origin: [f32; 2],
+        clip: [f32; 4],
+        tk: f32,
+        raster: f32,
+    ) -> Option<CachedQuads<'_>> {
+        self.get_glided(node, piece, GlideKey::REST, layout, key, origin, clip, tk, raster)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert(
+        &mut self,
+        node: NodeId,
+        piece: usize,
+        layout: LayoutId,
+        meta: QuadMeta,
+        complete: bool,
+        src: &[Instance],
+        src_pages: &[(u16, u32)],
+    ) {
+        self.insert_glided(node, piece, GlideKey::REST, layout, meta, complete, src, src_pages);
+    }
     pub(in crate::runtime) fn len(&self) -> usize {
         self.entries.len()
+    }
+    pub(in crate::runtime) fn glide_len(&self) -> usize {
+        self.glide_entries
     }
     pub(in crate::runtime) fn bytes(&self) -> usize {
         self.bytes
@@ -640,7 +754,7 @@ impl TextQuads {
         n: NodeId,
         p: usize,
     ) -> Option<(*const GlyphQuad, usize)> {
-        let e = self.entries.get(&(n, p))?;
+        let e = self.entries.get(&Slot::new(n, p, 0)?)?;
         Some((e.instances.as_ptr(), e.instances.capacity()))
     }
     pub(super) fn extra_ptrs_and_caps(
@@ -648,7 +762,7 @@ impl TextQuads {
         n: NodeId,
         p: usize,
     ) -> Option<((*const QuadStyle, usize), (*const [f32; 4], usize))> {
-        let e = self.entries.get(&(n, p))?;
+        let e = self.entries.get(&Slot::new(n, p, 0)?)?;
         Some((
             (e.extra_styles.as_ptr(), e.extra_styles.capacity()),
             (e.extra_uvs.as_ptr(), e.extra_uvs.capacity()),
@@ -661,7 +775,7 @@ impl TextQuads {
         )
     }
     pub(super) fn cached_pages(&self, n: NodeId, p: usize) -> Option<&[(u16, u32)]> {
-        self.entries.get(&(n, p)).map(|e| e.pages.as_slice())
+        self.entries.get(&Slot::new(n, p, 0)?).map(|e| e.pages.as_slice())
     }
 }
 
@@ -672,3 +786,7 @@ mod tests;
 #[cfg(test)]
 #[path = "quads_fractional_tests.rs"]
 mod fractional_tests;
+
+#[cfg(test)]
+#[path = "quads/glide_tests.rs"]
+mod glide_tests;
