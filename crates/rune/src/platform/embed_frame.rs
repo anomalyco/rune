@@ -521,7 +521,7 @@ impl EmbedDamage {
         renderer.next_instances_with_prefix(rt.paint_count(), None, prefix_proof, &rt.instances);
         renderer.arm_for_compositor(false);
         let in_place = !target.has_alpha && !images_changed && !target.has_compositor && !gpu.forces_whole_frames();
-        let clear = rt.clear_color();
+        let clear = rt.clear_color_for([target.size.0 as f32, target.size.1 as f32]);
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
         let skip_prefix = renderer.damage_skip_prefix(prefix_proof, &rt.instances);

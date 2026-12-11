@@ -1,4 +1,7 @@
-use crate::render::{Instance, KIND_INSET, KIND_SHADOW};
+use std::hash::Hasher as _;
+
+use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
+use crate::render::{Instance, KIND_INSET, KIND_LAYER, KIND_RECT, KIND_SHADOW, NO_CLIP};
 use crate::{Color, Cx, Direction, El, Env, Live, Runtime, ScrollSpec, Shadow, Spring, col, el, memo, row};
 
 fn shadows_of(instances: &[Instance], kind: f32) -> Vec<&Instance> {
@@ -599,4 +602,165 @@ fn rtl_ltr_toggle_updates_shadow_tracks_retreat_and_bleed_cleanly() {
     assert!(fade_frames < 360, "RTL retreating shadow fade must settle");
     assert!(rt.motion.retreating_shadows.is_empty());
     assert!(rt.presented_pose("card").unwrap().shadows().is_empty());
+}
+
+fn rect_band_windows(out: &[Instance]) -> Vec<[f32; 4]> {
+    out.iter()
+        .map(|i| {
+            let [x, y, w, h] = i.rect;
+            let [u0, v0, u1, v1] = i.uv;
+            assert!(u1 < 0.0, "expected banded uv.z < 0, got {:?}", i.uv);
+            [(x - 1.0).max(x + u0), (y - 1.0).max(y + v0), (x + w + 1.0).min(x - u1), (y + h + 1.0).min(y + v1)]
+        })
+        .collect()
+}
+
+fn assert_disjoint_windows(bands: &[[f32; 4]], label: &str) -> f32 {
+    let area = |r: [f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let mut total = 0.0;
+    for (k, a) in bands.iter().enumerate() {
+        assert!(a[2] > a[0] && a[3] > a[1], "{label}: empty band {k}: {a:?}");
+        total += area(*a);
+        for (j, b) in bands.iter().enumerate().skip(k + 1) {
+            let ov = area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+            assert_eq!(ov, 0.0, "{label}: bands {k} ({a:?}) and {j} ({b:?}) overlap");
+        }
+    }
+    total
+}
+
+#[test]
+fn crisp_ring_and_opaque_offset_shadows_band_disjointly_and_fall_back_safely() {
+    let ring_sh = Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: Color::WHITE.alpha(0.16), inset: false };
+    let top_edge_sh = Shadow { x: 0.0, y: -0.5, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(0.06), inset: false };
+    let clip = [300.0, 60.0, 1200.0, 780.0];
+    let make_cast = |rect: [f32; 4], r: f32, clip: [f32; 4], hole: Option<f32>, opaque: bool| super::Caster {
+        rect, radii: [r; 4], shape: [r; 4], k_px: 1.0, opacity: 1.0, srgb: true, clip, fade: [0.0; 4], hole, opaque,
+    };
+
+    // (a) Crisp 0.5 px translucent ring with r=10.0 (-> sradii=10.5) emits 4 disjoint bands for
+    // both opaque and translucent casters, preserving clip verbatim with total area << full rect.
+    for opaque in [true, false] {
+        let cast = make_cast([260.0, 40.0, 1000.0, 800.0], 10.0, clip, (!opaque).then_some(10.0), opaque);
+        let mut out = Vec::new();
+        super::push_shadow(&mut out, &ring_sh, ring_sh.color, &cast);
+        assert_eq!(out.len(), 4, "opaque={opaque}: crisp 0.5px ring must emit 4 bands");
+        assert!(out.iter().all(|i| i.params == [0.5, KIND_RECT, 0.0, 1.0]
+            && i.radii == [10.5; 4] && i.fill == [0.0; 4] && i.border[3] > 0.0 && i.clip == clip));
+        let total = assert_disjoint_windows(&rect_band_windows(&out), "crisp 0.5px ring");
+        assert!(total < 1003.0 * 803.0 * 0.10, "opaque={opaque}: ring band area {total} must be << full rect");
+    }
+
+    // (b) Dark-mode -0.5 px offset translucent shadow behind opaque rounded r=10 caster emits
+    // 4 thin disjoint bands with position-invariant `hash_relative` across scroll.
+    let hash_at_y = |y: f32| {
+        let cast = make_cast([260.0, y, 1000.0, 800.0], 10.0, NO_CLIP, None, true);
+        let mut out = Vec::new();
+        super::push_shadow(&mut out, &top_edge_sh, top_edge_sh.color, &cast);
+        let mut h = rune_motion::Fx::default();
+        for inst in &out {
+            inst.hash_relative([260.0, y], &mut h);
+        }
+        (out, h.finish())
+    };
+    let (offset_out, hash_a) = hash_at_y(40.0);
+    let (_, hash_b) = hash_at_y(600.0);
+    assert_eq!(offset_out.len(), 4, "dark-mode -0.5px offset behind r=10 opaque caster emits 4 bands");
+    assert!(offset_out.iter().all(|i| i.params == [0.0, KIND_RECT, 0.0, 1.0] && i.fill[3] > 0.0 && i.border == [0.0; 4]));
+    let offset_area = assert_disjoint_windows(&rect_band_windows(&offset_out), "dark-mode -0.5px offset");
+    assert!(offset_area < 1002.0 * 802.0 * 0.10, "offset band area {offset_area} must be << full rect");
+    assert_eq!(hash_a, hash_b, "banded crisp offset shadow must stay position-invariant across scroll");
+
+    // (c) Non-opaque unfilled caster (hole = None, opaque = false) keeps 1 unbanded KIND_RECT.
+    let non_opaque_cast = make_cast([260.0, 40.0, 1000.0, 800.0], 10.0, NO_CLIP, None, false);
+    let mut non_opaque_out = Vec::new();
+    super::push_shadow(&mut non_opaque_out, &top_edge_sh, top_edge_sh.color, &non_opaque_cast);
+    assert_eq!(non_opaque_out.len(), 1, "non-opaque caster must keep full offset rect");
+    assert_eq!(non_opaque_out[0].uv, [0.0; 4]);
+
+    // (d) Tiny boxes fall back to 1 unbanded rect; rotated boxes open a KIND_LAYER and stay valid.
+    let tiny_cast = make_cast([20.0, 20.0, 60.0, 40.0], 6.0, NO_CLIP, None, true);
+    let mut tiny_out = Vec::new();
+    super::push_shadow(&mut tiny_out, &ring_sh, ring_sh.color, &tiny_cast);
+    super::push_shadow(&mut tiny_out, &top_edge_sh, top_edge_sh.color, &tiny_cast);
+    assert_eq!(tiny_out.len(), 2);
+    assert!(tiny_out.iter().all(|i| i.uv == [0.0; 4]));
+
+    let mut rt_rot = Runtime::new(
+        (ring_sh, top_edge_sh),
+        |&(ring_sh, top_edge_sh), _: &mut Cx<(Shadow, Shadow)>| {
+            el().size(400.0, 400.0).child(
+                el().absolute(60.0, 60.0)
+                    .size(220.0, 180.0)
+                    .radius(10.0)
+                    .fill(Color::BLACK)
+                    .rotate(0.25)
+                    .box_shadow(ring_sh)
+                    .box_shadow(top_edge_sh),
+            )
+        },
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt_rot.frame(0.0);
+    assert!(rt_rot.instances.iter().any(|i| i.params[1] == KIND_LAYER), "rotated box with shadows opens a layer");
+    let banded_in_layer: Vec<Instance> = rt_rot
+        .instances
+        .iter()
+        .copied()
+        .filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0)
+        .collect();
+    assert_eq!(banded_in_layer.len(), 8, "both crisp shadows band upright inside the rotated layer");
+}
+
+#[test]
+fn crisp_banded_shadows_match_unbanded_cpu_boot_pixels_byte_for_byte() {
+    let ring_sh = Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: Color::WHITE.alpha(0.16), inset: false };
+    let top_sh = Shadow { x: 0.0, y: -0.5, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(0.06), inset: false };
+    let solid_sh = Shadow { x: 3.0, y: 3.0, blur: 0.0, spread: 0.0, color: Color { r: 0.05, g: 0.08, b: 0.14, a: 1.0 }, inset: false };
+
+    let mut rt = Runtime::new(
+        (ring_sh, top_sh, solid_sh),
+        |&(ring_sh, top_sh, solid_sh), _: &mut Cx<(Shadow, Shadow, Shadow)>| {
+            el().size(240.0, 200.0)
+                .fill(Color { r: 0.04, g: 0.05, b: 0.07, a: 1.0 })
+                .child(
+                    el().absolute(30.0, 24.0)
+                        .size(180.0, 150.0)
+                        .radius(10.0)
+                        .fill(Color { r: 0.14, g: 0.16, b: 0.20, a: 1.0 })
+                        .box_shadow(ring_sh)
+                        .box_shadow(top_sh)
+                        .box_shadow(solid_sh),
+                )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let banded_count = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
+    assert_eq!(banded_count, 12, "3 crisp shadows on 180x150 rounded box should emit 12 bands");
+
+    // Collapse each shadow's consecutive bands back to one unbanded quad as the reference stream.
+    let mut unbanded: Vec<Instance> = Vec::with_capacity(rt.instances.len());
+    for &inst in &rt.instances {
+        if inst.params[1] == KIND_RECT && inst.uv[2] < 0.0 {
+            let whole = Instance { uv: [0.0; 4], ..inst };
+            if unbanded.last().is_none_or(|prev| bytemuck::bytes_of(prev) != bytemuck::bytes_of(&whole)) {
+                unbanded.push(whole);
+            }
+        } else {
+            unbanded.push(inst);
+        }
+    }
+
+    let paint = |insts: &[Instance]| {
+        let mut bgra = vec![0u8; 240 * 200 * 4];
+        let scene = CpuScene::new(insts, &rt.text.atlas, &rt.images, (240, 200), rt.clear_color());
+        assert_eq!(scene.needs_gpu(), None);
+        cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, 240, 200), 1).expect("cpu_boot paints");
+        bgra
+    };
+    assert_eq!(paint(&rt.instances), paint(&unbanded), "banded crisp shadows must match unbanded bytes identically");
 }

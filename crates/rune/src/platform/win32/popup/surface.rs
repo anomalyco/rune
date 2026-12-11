@@ -129,7 +129,7 @@ impl Win32PopupSurface {
         let clear = if rt.transparent {
             [0.0; 4]
         } else {
-            rt.clear_color()
+            rt.clear_color_for([size.0 as f32, size.1 as f32])
         };
         let outcome = self.inner.present_configured(size, clear, rt, &mut || {})?;
         if outcome == PresentOutcome::Presented

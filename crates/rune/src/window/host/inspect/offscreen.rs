@@ -184,7 +184,7 @@ pub(super) fn render_inspect_offscreen_frame(
         });
     } else {
         let rt = host.app.rt_mut();
-        let clear = rt.clear_color();
+        let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
         draw_ui(renderer, gpu, &mut encoder, &target.view, rt, size, clear);
     }
 

@@ -429,7 +429,7 @@ impl FrameHost for DesktopFrame<'_> {
             })
         } else {
             let rt = self.window.app.rt_mut();
-            let clear = rt.clear_color();
+            let clear = rt.clear_color_for([self.px.0 as f32, self.px.1 as f32]);
             draw_ui(renderer, self.gpu, encoder, view, rt, self.px, clear);
             false
         };

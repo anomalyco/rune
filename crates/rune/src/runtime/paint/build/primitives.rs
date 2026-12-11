@@ -164,7 +164,16 @@ impl RuntimeCore {
         // unfilled boxes keep the full rect so they can act as shadow-only glows (#596).
         let slant = n.vis.slant;
         let slant_uv = if slant != 0.0 { [slant, 0.0, 0.0, -1.0] } else { [0.0; 4] };
-        let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && !n.vis.has_surface();
+        // `finish_node_paint` applies `ColorMatrix`, `fade`, and `pcold.rounded` after shadow
+        // emission; only mark the caster opaque when none of those can lower its interior alpha
+        // below 1.0 and expose a punched shadow hole.
+        let matrix_opaque = n.vis.resolve_color_matrix(pcold.color_matrix).is_none_or(|m| {
+            let c = m.as_slice();
+            c[15] == 0.0 && c[16] == 0.0 && c[17] == 0.0 && c[18].is_finite() && c[19].is_finite() && c[18] + c[19] >= 1.0
+        });
+        let has_rounded_clip = pcold.rounded.is_some() || n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
+        let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && !n.vis.has_surface()
+            && fade == [0.0; 4] && !has_rounded_clip && matrix_opaque;
         let see_through = casts && fill_a < 1.0 && (fill_a > 0.0 || n.vis.shadow_outside);
         let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
         let cast = shadow_paint::Caster {

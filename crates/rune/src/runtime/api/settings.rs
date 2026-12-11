@@ -621,4 +621,10 @@ impl<S: 'static> Runtime<S> {
     ) {
         self.core_mut().set_family_feature_list(family, features);
     }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn clear_color_for(&self, target: [f32; 2]) -> [f32; 4] {
+        self.core().clear_color_for(target)
+    }
 }

@@ -324,12 +324,12 @@ pub(super) fn prepare_window_render(
         let swap = l.swap_generation();
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
         let fade_stops = rt.fade_stops();
-        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, rt.clear_color(), swap, atlas, fade_stops) {
+        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, rt.clear_color_for([size.0 as f32, size.1 as f32]), swap, atlas, fade_stops) {
             Ok(()) => true,
             Err(why) => { profile.set_loop_why(why); false }
         });
         let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok && dirty_images.is_none()).and_then(|p| {
-            match renderer.core.arm_loop_inline(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
+            match renderer.core.arm_loop_inline(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color_for([size.0 as f32, size.1 as f32]), size, l.config.format, copy_dst) {
                 Ok(rects) => Some(rects),
                 Err(why) => { profile.set_loop_why(why); None }
             }
@@ -338,11 +338,11 @@ pub(super) fn prepare_window_render(
             (Some(present), None)
         } else {
             let skip_prefix = renderer.damage_skip_prefix(rt.upload_prefix_proof(looped.is_some()), &rt.instances);
-            let planned = l.damage.plan_with_images_inline(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix);
+            let planned = l.damage.plan_with_images_inline(renderer.last_instances(), &rt.instances, size, rt.clear_color_for([size.0 as f32, size.1 as f32]), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix);
             match planned.plan {
                 damage::InlinePlan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
                 damage::InlinePlan::Part { draw, present } => {
-                    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color(), size, l.config.format, copy_dst);
+                    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color_for([size.0 as f32, size.1 as f32]), size, l.config.format, copy_dst);
                     renderer.note_armed_dirty_image(&rt.instances, planned.first_dirty_image);
                     (Some(present), None)
                 }
@@ -393,11 +393,11 @@ pub(super) fn render_window_frame(
             format: prepared.target_format, size: prepared.size, dt: info.dt, update_ms: info.update_ms, ui: &mut *renderer,
         })
     } else if prepared.ui_prepared {
-        renderer.draw(&mut prepared.encoder, target, host.app.rt().clear_color());
+        renderer.draw(&mut prepared.encoder, target, host.app.rt().clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]));
         false
     } else {
         let rt = host.app.rt_mut();
-        let clear = rt.clear_color();
+        let clear = rt.clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]);
         draw_ui(renderer, gpu, &mut prepared.encoder, target, rt, prepared.size, clear);
         false
     };

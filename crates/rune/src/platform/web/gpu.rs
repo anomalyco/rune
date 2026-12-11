@@ -542,7 +542,7 @@ pub(super) fn prepare_gpu_frame(
             && in_place
             && !rt.cycle_shape_spliced()
             && side.renderer.core.held_instances(paint, rt.instances.len()).is_some()
-            && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color(), swap, atlas, fade_stops).is_ok();
+            && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color_for([size.0 as f32, size.1 as f32]), swap, atlas, fade_stops).is_ok();
         let armed_cycle = cycle_ok
             && side.renderer.arm_cycle(
                 &side.gpu.device,
@@ -550,7 +550,7 @@ pub(super) fn prepare_gpu_frame(
                 paint,
                 &rt.instances,
                 &slots,
-                rt.clear_color(),
+                rt.clear_color_for([size.0 as f32, size.1 as f32]),
                 size,
                 side.config.format,
                 copy_dst,
@@ -568,7 +568,7 @@ pub(super) fn prepare_gpu_frame(
             (Some(rects), None)
         } else {
             let skip_prefix = side.renderer.damage_skip_prefix(rt.upload_prefix_proof(false), &rt.instances);
-            match side.damage.plan_with_prefix(side.renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, in_place, skip_prefix) {
+            match side.damage.plan_with_prefix(side.renderer.last_instances(), &rt.instances, size, rt.clear_color_for([size.0 as f32, size.1 as f32]), swap, atlas, fade_stops, in_place, skip_prefix) {
                 crate::window::damage::Plan::All(why) => {
                     let reason = if images_changed {
                         "image"
@@ -585,7 +585,7 @@ pub(super) fn prepare_gpu_frame(
                         &side.gpu.queue,
                         &rt.instances,
                         &draw,
-                        rt.clear_color(),
+                        rt.clear_color_for([size.0 as f32, size.1 as f32]),
                         size,
                         side.config.format,
                         copy_dst,
@@ -631,7 +631,7 @@ pub(super) fn encode_gpu_frame(
         })
     } else {
         let rt = app.rt_mut();
-        let clear = rt.clear_color();
+        let clear = rt.clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]);
         crate::frame::host_step::draw_ui(&mut side.renderer, &side.gpu, &mut prepared.encoder, &target, rt, prepared.size, clear);
         false
     };

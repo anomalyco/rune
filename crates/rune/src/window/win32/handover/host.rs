@@ -393,7 +393,7 @@ impl Host {
             renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             renderer.set_backdrop_filters(rt.backdrop_filters());
             renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
-            renderer.draw(&mut enc, &view, rt.clear_color());
+            renderer.draw(&mut enc, &view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
         }
         // Keep `resident_caches` empty while `HandingOver` so a subsequent CPU redraw never sees
         // GPU-only elisions; normal GPU frames repopulate it once committed to `SurfaceMode::Gpu`.

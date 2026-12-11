@@ -231,7 +231,7 @@ pub(super) fn render_window(
     } else {
         let opacity = win.app.overlay_opacity();
         let rt = win.app.rt_mut();
-        let clear = rt.clear_color();
+        let clear = rt.clear_color_for([surf.wp as f32, surf.hp as f32]);
         if opacity < 1.0 - 1e-4 {
             crate::overlay::headless::draw_ui_faded(
                 &mut surf.renderer,

@@ -194,7 +194,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         } else {
             let opacity = self.app.overlay_opacity();
             let rt = self.app.rt_mut();
-            let clear = rt.clear_color();
+            let clear = rt.clear_color_for([s.wp as f32, s.hp as f32]);
             #[cfg(not(target_arch = "wasm32"))]
             if opacity < 1.0 - 1e-4 {
                 crate::overlay::headless::draw_ui_faded(&mut s.renderer, s.gpu, &mut prepared.encoder, view, rt, (s.wp, s.hp), clear, opacity);

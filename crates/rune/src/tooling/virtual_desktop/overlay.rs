@@ -245,7 +245,7 @@ impl Member for DesktopOverlay {
             });
         } else {
             let rt = self.overlay.rt_mut();
-            let clear = rt.clear_color();
+            let clear = rt.clear_color_for([px.0 as f32, px.1 as f32]);
             draw_ui_faded(renderer, gpu, &mut encoder, view, rt, px, clear, opacity);
         }
         let captures = self.overlay.rt_mut().take_frame_captures();

@@ -446,7 +446,7 @@ pub(in crate::window) fn paint_cpu_buffer(
     let (w, h) = opts.size;
     let painted = {
         let (inst, atlas, imgs) = (&rt.instances, &rt.text.atlas, &rt.images);
-        let scene = Scene::new(inst, atlas, imgs, opts.size, rt.clear_color())
+        let scene = Scene::new(inst, atlas, imgs, opts.size, rt.clear_color_for([w as f32, h as f32]))
             .lcd(!rt.transparent && atlas.lcd)
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())

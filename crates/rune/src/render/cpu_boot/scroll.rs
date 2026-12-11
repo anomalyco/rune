@@ -716,7 +716,7 @@ fn rows_alike(i: &Instance, r: [f32; 4]) -> bool {
     let middle = |margin: f32| top >= i.rect[1] + margin && bottom <= i.rect[1] + i.rect[3] - margin;
     let reach = corner_reach(i);
     let alike = match i.kind() {
-        Some(Kind::Rect) => !has_sides(i) && !is_slanted(i) && middle(reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0),
+        Some(Kind::Rect) => i.uv[2] >= 0.0 && !has_sides(i) && !is_slanted(i) && middle(reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0),
         Some(Kind::Shadow) => i.uv[2] <= 0.0 && middle(reach + shader_consts::SHADOW_INSIDE_SIGMA * i.params[2].max(shader_consts::SHADOW_MIN_SIGMA) + 1.0),
         Some(
             Kind::Glyph | Kind::Inset | Kind::Gradient | Kind::Segment | Kind::Triangle
@@ -734,7 +734,7 @@ fn cols_alike(i: &Instance, r: [f32; 4]) -> bool {
     let (left, right) = (r[0] + 0.5, r[2] - 0.5);
     let reach = corner_reach(i);
     let margin = reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0;
-    matches!(i.kind(), Some(Kind::Rect)) && !has_sides(i) && !is_slanted(i)
+    matches!(i.kind(), Some(Kind::Rect)) && i.uv[2] >= 0.0 && !has_sides(i) && !is_slanted(i)
         && left >= i.rect[0] + margin && right <= i.rect[0] + i.rect[2] - margin
         && clip_axis_alike(&Clip::of(i), r, true)
 }

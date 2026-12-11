@@ -481,7 +481,7 @@ fn render_and_maybe_readback(
         });
     } else {
         let rt = win.app.rt_mut();
-        let clear = rt.clear_color();
+        let clear = rt.clear_color_for([wp as f32, hp as f32]);
         draw_ui(renderer, gpu, &mut encoder, view, rt, (wp, hp), clear);
     }
     let captures = win.app.rt_mut().take_frame_captures();
