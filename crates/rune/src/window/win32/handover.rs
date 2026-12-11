@@ -79,7 +79,10 @@ pub(crate) enum IdleHandover {
     DeferSoftware,
     /// Start background GPU handover; when `defer_software` is true, a fallback to
     /// `DeviceType::Cpu` inside `prepare` drops cleanly into `GpuJob::SoftwareDeferred`.
-    Start { defer_software: bool },
+    /// When `direct_warp_hwnd` is true, only software adapters were confirmed by DXGI under
+    /// `CpuFirst::Gpu` + `Policy::Automatic`, so `prepare` skips DirectComposition and starts
+    /// directly on a plain HWND WARP swap chain unless overridden.
+    Start { defer_software: bool, direct_warp_hwnd: bool },
 }
 
 /// Combined decision for a Windows CPU-first `NeedsGpu` frame, including whether an unprobed
@@ -110,7 +113,8 @@ pub(crate) enum CpuLastFrame {
 }
 
 /// Pure idle-handover policy for Windows `CpuFirst` modes and adapter fallback policies.
-/// `CpuFirst::Gpu` starts background handover immediately with `defer_software: false`.
+/// `CpuFirst::Gpu` starts background handover immediately with `defer_software: false`,
+/// skipping DirectComposition on confirmed software-only DXGI hosts under `Policy::Automatic`.
 pub(crate) fn idle_handover_action(
     mode: CpuFirst,
     policy: Policy,
@@ -120,13 +124,21 @@ pub(crate) fn idle_handover_action(
     if !mode.gpu_owed(ready_and_due) {
         return IdleHandover::Skip;
     }
-    if mode == CpuFirst::Auto && policy == Policy::Automatic {
-        if probe_hardware_dxgi() == Some(false) {
-            return IdleHandover::DeferSoftware;
+    if policy == Policy::Automatic {
+        if mode == CpuFirst::Auto {
+            if probe_hardware_dxgi() == Some(false) {
+                return IdleHandover::DeferSoftware;
+            }
+            return IdleHandover::Start { defer_software: true, direct_warp_hwnd: false };
         }
-        return IdleHandover::Start { defer_software: true };
+        if mode == CpuFirst::Gpu {
+            return IdleHandover::Start {
+                defer_software: false,
+                direct_warp_hwnd: probe_hardware_dxgi() == Some(false),
+            };
+        }
     }
-    IdleHandover::Start { defer_software: false }
+    IdleHandover::Start { defer_software: false, direct_warp_hwnd: false }
 }
 
 /// Whether `prepare` should abort and defer when the picked adapter is a software GPU.
@@ -153,16 +165,30 @@ pub(crate) const fn should_prefer_warp_hwnd_handover(
 }
 
 /// Whether `prepare` should start directly on `Gpu::wgpu_dx12_hwnd_instance()` without opening an
-/// uncommitted DirectComposition `Handover` (mid-session escalation from `SoftwareDeferred`).
+/// uncommitted DirectComposition `Handover` (mid-session escalation from `SoftwareDeferred`, or
+/// `CpuFirst::Gpu` idle handover on a confirmed software-only DXGI host).
 pub(crate) const fn should_start_warp_hwnd_directly(
-    from_software_deferred: bool,
+    direct_warp_hwnd: bool,
     swapchain_kind: wgpu::Dx12SwapchainKind,
     policy: Policy,
     env_override: Option<wgpu::Dx12SwapchainKind>,
 ) -> bool {
-    from_software_deferred
+    direct_warp_hwnd
         && matches!(swapchain_kind, wgpu::Dx12SwapchainKind::DxgiFromVisual)
         && should_prefer_warp_hwnd_handover(policy, env_override)
+}
+
+/// Whether `prepare` should fall back to `prepare_warp_hwnd` when DirectComposition `Handover::new`
+/// fails: only when software adapters are allowed (`!defer_software`), WARP HWND handover is
+/// preferred (`Policy::Automatic` without `WGPU_DX12_PRESENTATION_SYSTEM=visual`), and DXGI did
+/// not confirm a hardware adapter (`has_hardware_dxgi != Some(true)`), so a real hardware GPU is
+/// never silently downgraded to WARP.
+pub(crate) const fn should_fallback_dcomp_failure_to_warp_hwnd(
+    defer_software: bool,
+    prefer_warp_hwnd: bool,
+    has_hardware_dxgi: Option<bool>,
+) -> bool {
+    !defer_software && prefer_warp_hwnd && !matches!(has_hardware_dxgi, Some(true))
 }
 
 /// Whether `prepare` (having opened an uncommitted DirectComposition `Handover`) should drop the

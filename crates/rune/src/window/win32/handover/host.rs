@@ -33,7 +33,9 @@ impl Host {
                     }
                 }
             }
-            IdleHandover::Start { defer_software } => self.start_gpu_with(true, false, defer_software, false),
+            IdleHandover::Start { defer_software, direct_warp_hwnd } => {
+                self.start_gpu_with(true, false, defer_software, direct_warp_hwnd)
+            }
         }
     }
 
@@ -127,7 +129,7 @@ impl Host {
     /// Starts making the GPU for this window on a thread (`below`: at below-normal priority, as
     /// after the first frame; a frame that needs the GPU makes it at normal priority with
     /// `urgent = true` and `defer_software = false`).
-    fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool, from_software_deferred: bool) {
+    fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool, direct_warp_hwnd: bool) {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.win.as_mut() else { return };
         let SurfaceMode::Cpu { job, .. } = &mut w.native.mode else { return };
@@ -150,7 +152,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, &instances, defer_software, from_software_deferred));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, &instances, defer_software, direct_warp_hwnd));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });

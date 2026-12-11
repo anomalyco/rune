@@ -118,19 +118,30 @@ fn prepare_warp_hwnd(
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code, clippy::too_many_arguments)]
-pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: bool, wide_color_blend: crate::WideColorBlend, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool, from_software_deferred: bool) -> PrepareOutcome {
+pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: bool, wide_color_blend: crate::WideColorBlend, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool, direct_warp_hwnd: bool) -> PrepareOutcome {
     let swapchain_kind = Gpu::dx12_swapchain_kind();
     let env_override = wgpu::Dx12SwapchainKind::from_env();
     let policy = crate::gpu::pick::env_policy();
     let prefer_warp_hwnd = should_prefer_warp_hwnd_handover(policy, env_override);
-    if should_start_warp_hwnd_directly(from_software_deferred, swapchain_kind, policy, env_override) {
+    if should_start_warp_hwnd_directly(direct_warp_hwnd, swapchain_kind, policy, env_override) {
         return prepare_warp_hwnd(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, latest);
     }
     let handover = match swapchain_kind {
         wgpu::Dx12SwapchainKind::DxgiFromHwnd => None,
         wgpu::Dx12SwapchainKind::DxgiFromVisual => match Handover::new(hwnd).map_err(with_wine_hwnd_hint) {
             Ok(h) => Some(h),
-            Err(error) => return PrepareOutcome::Failed(error),
+            Err(error) => {
+                if should_fallback_dcomp_failure_to_warp_hwnd(
+                    defer_software,
+                    prefer_warp_hwnd,
+                    crate::gpu::pick::dxgi_has_hardware_adapter(),
+                ) && let PrepareOutcome::Ready(prepared) =
+                    prepare_warp_hwnd(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, latest)
+                {
+                    return PrepareOutcome::Ready(prepared);
+                }
+                return PrepareOutcome::Failed(error);
+            }
         },
     };
     let make_surface = |instance: &wgpu::Instance| match &handover {

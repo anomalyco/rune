@@ -95,7 +95,7 @@ fn simulate_handover(
             super::IdleHandover::DeferSoftware => {
                 job_state = "software_deferred";
             }
-            super::IdleHandover::Start { defer_software } => {
+            super::IdleHandover::Start { defer_software, .. } => {
                 counters.d3d12_devices += 1;
                 if super::should_defer_prepared_adapter(defer_software, picked_device_type) {
                     job_state = "software_deferred";
@@ -771,4 +771,27 @@ fn warp_hwnd_handover_policy_skips_dcomp_only_for_automatic_warp_without_visual_
         };
         assert!(!should_retry_warp_on_hwnd(true, true, &hw), "{name} must keep DirectComposition");
     }
+}
+
+#[test]
+fn cpu_first_gpu_warp_hwnd_direct_and_dcomp_failure_fallback() {
+    use super::{IdleHandover, idle_handover_action, should_fallback_dcomp_failure_to_warp_hwnd, should_prefer_warp_hwnd_handover, should_start_warp_hwnd_directly};
+    use crate::{gpu::fallback::Policy, window::CpuFirst};
+    use wgpu::Dx12SwapchainKind::DxgiFromVisual as Visual;
+
+    let sw = idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || Some(false));
+    assert_eq!(sw, IdleHandover::Start { defer_software: false, direct_warp_hwnd: true });
+    assert!(matches!(sw, IdleHandover::Start { direct_warp_hwnd, .. } if should_start_warp_hwnd_directly(direct_warp_hwnd, Visual, Policy::Automatic, None)));
+    let hw = idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || Some(true));
+    assert_eq!(hw, IdleHandover::Start { defer_software: false, direct_warp_hwnd: false });
+    assert!(matches!(hw, IdleHandover::Start { direct_warp_hwnd, .. } if !should_start_warp_hwnd_directly(direct_warp_hwnd, Visual, Policy::Automatic, None)));
+    assert_eq!(idle_handover_action(CpuFirst::Gpu, Policy::Automatic, true, || None), hw);
+    assert_eq!(idle_handover_action(CpuFirst::Gpu, Policy::Pinned, true, || Some(false)), hw);
+    assert_eq!(idle_handover_action(CpuFirst::Auto, Policy::Automatic, true, || Some(false)), IdleHandover::DeferSoftware);
+    assert_eq!(idle_handover_action(CpuFirst::Auto, Policy::Automatic, true, || Some(true)), IdleHandover::Start { defer_software: true, direct_warp_hwnd: false });
+    assert!(should_fallback_dcomp_failure_to_warp_hwnd(false, true, Some(false)) && should_fallback_dcomp_failure_to_warp_hwnd(false, true, None));
+    assert!(!should_fallback_dcomp_failure_to_warp_hwnd(false, true, Some(true)));
+    assert!(!should_fallback_dcomp_failure_to_warp_hwnd(true, true, Some(false)) && !should_fallback_dcomp_failure_to_warp_hwnd(true, true, None));
+    assert!(!should_fallback_dcomp_failure_to_warp_hwnd(false, should_prefer_warp_hwnd_handover(Policy::Pinned, None), Some(false)));
+    assert!(!should_fallback_dcomp_failure_to_warp_hwnd(false, should_prefer_warp_hwnd_handover(Policy::Automatic, Some(Visual)), Some(false)));
 }
