@@ -11,8 +11,9 @@ pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine};
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
 /// Multi-line by default (see [`El::single_line`]), but multi-line layout does not imply newline
-/// insertion on Return. By default, plain Return submits (calling [`El::on_submit`], or pressing
-/// [`El::default_button`] when none is set) while Shift+Return and Option+Return insert `\n`.
+/// insertion on Return. By default, plain Return in a paragraph submits (calling [`El::on_submit`],
+/// or pressing [`El::default_button`] when none is set) while Shift+Return and Option+Return
+/// insert `\n` (plain Return already continues nonempty list and code blocks).
 /// Editors should set [`.return_inserts_newline(true)`](El::return_inserts_newline) so plain
 /// Return inserts a newline and primary+Return (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere)
 /// submits:

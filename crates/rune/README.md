@@ -397,8 +397,8 @@ the virtual clock.
 
   | Flag | Meaning | Use for |
   | --- | --- | --- |
-  | `"cmd": true` | Cross-platform primary shortcut modifier (`Mods::cmd`, paired with `logo` / Command on macOS and iOS, and with `ctrl` / Control on Linux and Windows; dispatches `Key::Command` for single-character `"name"` values) | Portable application shortcuts such as Save (`⌘S` / `Ctrl+S`) |
-  | `"ctrl": true` | Physical Control key only (`Mods::ctrl`; leaves `Mods::cmd` false) | Shortcuts that intentionally distinguish physical Control from the primary modifier (such as `Ctrl+Tab`) |
+  | `"cmd": true` | Cross-platform primary shortcut modifier (`Mods::cmd`, paired with `logo` / Command on macOS and iOS, and with `ctrl` / Control on Linux and Windows; dispatches `Key::Command` for single-byte ASCII `"name"` values) | Portable application shortcuts such as Save (`⌘S` / `Ctrl+S`) |
+  | `"ctrl": true` | Physical Control key only (`Mods::ctrl`; leaves `Mods::cmd` false — still matches `mod+...` via `Chord::matches` on Linux/Windows, but not `Mods::cmd` / `Key::Command` checks or `mod+...` on macOS/iOS) | Shortcuts that intentionally distinguish physical Control from the primary modifier (such as `Ctrl+Tab`) |
   | `"shift": true` | Shift (`Mods::shift`) | Shifted chords and selection |
   | `"alt": true` | Alt / Option (`Mods::alt`) | Alternate chords |
   | `"logo": true` | Physical Super / Windows / Command key (`Mods::logo`; leaves `Mods::cmd` false) | Explicit Super / Win / Command bindings |

@@ -12,9 +12,11 @@ pub(crate) fn key_named(name: &str) -> Option<Key> {
 
 /// Parses a script step's boolean modifier flags (`shift`, `ctrl`, `alt`, `logo`, `cmd`).
 ///
-/// `"cmd": true` is the portable primary shortcut modifier (Command/`logo` on macOS/iOS, Control/`ctrl`
-/// on Linux and Windows, with `Mods::cmd` set). `"ctrl": true` sets only physical Control
-/// (`Mods::ctrl` without `Mods::cmd`) and does not trigger primary-command shortcuts on Linux or Windows.
+/// `"cmd": true` is the portable primary shortcut modifier (sets `Mods::cmd`, paired with
+/// Command/`logo` on macOS/iOS and Control/`ctrl` on Linux and Windows). `"ctrl": true` sets
+/// physical Control (`Mods::ctrl`, leaving `Mods::cmd` false): on non-Apple hosts it still
+/// matches `mod+...` chords via `Chord::matches`, but it does not set `Mods::cmd` and will not
+/// match `mod+...` chords on macOS/iOS.
 pub(crate) fn script_mods(e: &serde_json::Value) -> crate::Mods {
     let flag = |k: &str| e[k].as_bool().unwrap_or(false);
     key_table::mods_from_script(flag("shift"), flag("ctrl"), flag("alt"), flag("logo"), flag("cmd"))
