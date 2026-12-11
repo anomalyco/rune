@@ -4606,11 +4606,34 @@ test('syncA11y and focusA11y mirror, update, and clear aria-sort, aria-keyshortc
         assert.equal(proxy.getAttribute('aria-rowspan'), null);
         assert.equal(proxy.getAttribute('aria-colspan'), null);
 
-        // Focused text input mirrors and clears aria-keyshortcuts.
-        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search', ks: 'Ctrl+K' }));
-        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), 'Ctrl+K');
+        // Focused text input mirrors and clears aria-keyshortcuts, including when transitioning
+        // to an active descendant without a shortcut (or with its own proxy shortcut).
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search', ks: 'Control+K' }));
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), 'Control+K');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'First result', f: 'Search', fac: 'list' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('role'), 'option');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Command', ks: 'Meta+K' }));
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), 'Meta+K');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Run', f: 'Command', ks: 'Enter' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Enter');
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+
+        h.field = h.input;
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Filter', ks: 'Control+F' }));
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), 'Control+F');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Match', f: 'Filter' }));
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.focusProxies[h.focusTurn].getAttribute('aria-keyshortcuts'), null);
+        h.field = h.textarea;
+
         bridge.focusA11y(h, '');
         assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), null);
     } finally {
         bridge.destroy(h);
     }

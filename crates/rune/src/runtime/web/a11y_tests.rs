@@ -709,13 +709,13 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     assert_eq!(raw_merged.aria.column_span, std::num::NonZeroU32::new(3));
     let raw_hdr = raw_items.iter().find(|it| it.path.ends_with("/hdr")).expect("hdr item");
     assert_eq!(raw_hdr.aria.sorted, Some(true));
-    assert_eq!(raw_hdr.aria.shortcut.as_deref(), Some("Ctrl+S"));
+    assert_eq!(raw_hdr.aria.shortcut.as_deref(), Some("Control+S"));
 
     let items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
     let hdr = find(&items, "hdr");
-    assert_eq!((hdr.get("so"), hdr.get("ks")), (Some(&json!("ascending")), Some(&json!("Ctrl+S"))));
+    assert_eq!((hdr.get("so"), hdr.get("ks")), (Some(&json!("ascending")), Some(&json!("Control+S"))));
     let save = find(&items, "save");
-    assert_eq!((save.get("ks"), save.get("so")), (Some(&json!("Ctrl+S")), None));
+    assert_eq!((save.get("ks"), save.get("so")), (Some(&json!("Control+S")), None));
     let merged = find(&items, "merged");
     assert_eq!((merged.get("rs"), merged.get("cs")), (Some(&json!(2)), Some(&json!(3))));
     let plain = find(&items, "plain");
@@ -732,7 +732,7 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     rt.frame(0.0);
     let focus_hdr: Value =
         serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus hdr")).unwrap();
-    assert_eq!((focus_hdr.get("so"), focus_hdr.get("ks")), (Some(&json!("ascending")), Some(&json!("Ctrl+S"))));
+    assert_eq!((focus_hdr.get("so"), focus_hdr.get("ks")), (Some(&json!("ascending")), Some(&json!("Control+S"))));
 
     rt.update(|_, tx| tx.focus("merged", true));
     rt.frame(0.0);
@@ -743,7 +743,7 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     // 2. Updating all 4 attributes emits incremental upserts with new values and updates focus proxy.
     rt.update(|s, _| {
         s.sorted = Some(false);
-        s.shortcut = Some("Meta+S");
+        s.shortcut = Some("⇧⌘K");
         s.row_span = Some(3);
         s.col_span = Some(4);
     });
@@ -752,8 +752,8 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
         serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("update patch")).unwrap();
     let upserts = update_patch["u"].as_array().expect("update upserts");
     let hdr_u = find(upserts, "hdr");
-    assert_eq!((hdr_u.get("so"), hdr_u.get("ks")), (Some(&json!("descending")), Some(&json!("Meta+S"))));
-    assert_eq!(find(upserts, "save").get("ks"), Some(&json!("Meta+S")));
+    assert_eq!((hdr_u.get("so"), hdr_u.get("ks")), (Some(&json!("descending")), Some(&json!("Shift+Meta+K"))));
+    assert_eq!(find(upserts, "save").get("ks"), Some(&json!("Shift+Meta+K")));
     let merged_u = find(upserts, "merged");
     assert_eq!((merged_u.get("rs"), merged_u.get("cs")), (Some(&json!(3)), Some(&json!(4))));
 
