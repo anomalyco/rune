@@ -195,30 +195,27 @@ impl Host {
     }
 
     /// Returns a pending `RuneView.setExcludeFromCapture(boolean)` call when the combined capture
-    /// exclusion state of visible pages differs from what was last pushed to `RuneView`. Call the
-    /// returned JNI method only after releasing the `HOST` borrow, because toggling
+    /// exclusion state of visible pages differs from what was last confirmed on `RuneView`. Call
+    /// [`apply_exclude_from_capture`] only after releasing the `HOST` borrow, because toggling
     /// `SurfaceView.setSecure` on an attached surface can synchronously invoke surface callbacks
-    /// on the UI thread.
+    /// on the UI thread, and `self.exclude_from_capture` is latched only after Kotlin returns
+    /// without throwing.
     pub(super) fn take_exclude_from_capture_sync(
-        &mut self,
+        &self,
         env: *mut JNIEnv,
     ) -> Option<(bridge::LocalRef, jmethodID, bool)> {
         let want = self.stack.exclude_from_capture();
         if want == self.exclude_from_capture {
             return None;
         }
-        let (obj, method) = {
-            let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-            let view = guard.as_ref()?;
-            if view.set_exclude_from_capture.is_null() {
-                return None;
-            }
-            // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
-            let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
-            (obj, view.set_exclude_from_capture)
-        };
-        self.exclude_from_capture = want;
-        Some((obj, method, want))
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_exclude_from_capture.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        Some((obj, view.set_exclude_from_capture, want))
     }
 
     fn release_native_window(&mut self) {
@@ -266,6 +263,30 @@ impl Drop for Host {
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     static PENDING_SPECS: RefCell<Option<Vec<AnyWindowSpec>>> = const { RefCell::new(None) };
+}
+
+/// Invokes `RuneView.setExcludeFromCapture(boolean)` outside the `HOST` borrow and latches
+/// `host.exclude_from_capture = exclude` only when Kotlin returns without throwing and the same
+/// attached `RuneView` is still bound.
+unsafe fn apply_exclude_from_capture(
+    env: *mut JNIEnv,
+    sync: (bridge::LocalRef, jmethodID, bool),
+) {
+    let (obj, method, exclude) = sync;
+    // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, `method` is
+    // `RuneView.setExcludeFromCapture(Z)V`, and `HOST` is not borrowed.
+    let applied = unsafe { bridge::set_exclude_from_capture(env, obj.obj(), method, exclude) };
+    if applied {
+        HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else {
+                return;
+            };
+            if !host.state.detached && host.matches_view(env, obj.obj()) {
+                host.exclude_from_capture = exclude;
+            }
+        });
+    }
 }
 
 #[cfg(feature = "accessibility")]

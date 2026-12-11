@@ -315,6 +315,7 @@ fn exclude_from_capture_survives_surface_detach_and_reattach_lifecycle() {
 #[test]
 fn kotlin_and_jni_bridge_wire_flag_secure_and_surface_view_set_secure() {
     let view_src = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
+    let bridge_src = include_str!("bridge.rs");
     let jni_src = include_str!("host/jni.rs");
     let emit_src = include_str!("host/emit.rs");
     let host_mod_src = include_str!("host/mod.rs");
@@ -411,5 +412,40 @@ fn kotlin_and_jni_bridge_wire_flag_secure_and_surface_view_set_secure() {
             && pre_draw_slice.contains("host.take_exclude_from_capture_sync(env)")
             && pre_draw_slice.contains("Event::Wake"),
         "Effect::DrawFrame must sync exclude_from_capture and defer the frame before draw_top",
+    );
+
+    // Capture exclusion is only latched after Kotlin setExcludeFromCapture returns without throwing.
+    assert!(
+        bridge_src.contains("pub(super) unsafe fn set_exclude_from_capture(")
+            && bridge_src.contains("!jni_clear_exception(env)"),
+        "bridge::set_exclude_from_capture must return bool and clear/detect Java exceptions",
+    );
+    let take_start = host_mod_src
+        .find("pub(super) fn take_exclude_from_capture_sync")
+        .expect("Host::take_exclude_from_capture_sync");
+    let take_end = host_mod_src[take_start..]
+        .find("fn release_native_window")
+        .expect("Host::take_exclude_from_capture_sync end");
+    assert!(
+        !host_mod_src[take_start..take_start + take_end]
+            .contains("self.exclude_from_capture = want;"),
+        "take_exclude_from_capture_sync must not latch exclude_from_capture before Kotlin succeeds",
+    );
+    let apply_start = host_mod_src
+        .find("unsafe fn apply_exclude_from_capture")
+        .expect("apply_exclude_from_capture");
+    let apply_end = host_mod_src[apply_start..]
+        .find(r#"#[cfg(feature = "accessibility")]"#)
+        .expect("apply_exclude_from_capture end");
+    let apply_slice = &host_mod_src[apply_start..apply_start + apply_end];
+    assert!(
+        apply_slice.contains("bridge::set_exclude_from_capture(")
+            && apply_slice.contains("host.exclude_from_capture = exclude;"),
+        "apply_exclude_from_capture must latch exclude_from_capture only after bridge confirms success",
+    );
+    assert!(
+        emit_src.contains("apply_exclude_from_capture(env, sync)")
+            && jni_src.contains("apply_exclude_from_capture(env, sync)"),
+        "host/emit.rs and host/jni.rs must route capture exclusion through apply_exclude_from_capture",
     );
 }

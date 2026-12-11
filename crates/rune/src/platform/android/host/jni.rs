@@ -26,7 +26,7 @@ use crate::Key;
 
 use super::emit::{dispatch, dispatch_with_target};
 use super::selection::step_selection;
-use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge};
+use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge, apply_exclude_from_capture};
 
 /// Entry point invoked by `rune::android_main!` inside `JNI_OnLoad`.
 ///
@@ -283,10 +283,10 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
         if should_settle {
             crate::open_url::incoming::settle();
         }
-        if let Some((obj, method, exclude)) = pending_exclude_from_capture {
-            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`
-            // is not borrowed.
-            unsafe { bridge::call_void_bool(env, obj.obj(), method, exclude) };
+        if let Some(sync) = pending_exclude_from_capture {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and
+            // `HOST` is not borrowed.
+            unsafe { apply_exclude_from_capture(env, sync) };
         }
         if let Some((obj, method, translucent)) = pending_translucent {
             // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`
@@ -693,10 +693,10 @@ unsafe extern "system" fn native_reattach(
             // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `prev.obj` is a global ref.
             unsafe { bridge::jni_delete_global_ref(env, prev.obj) };
         }
-        if let Some((obj, method, exclude)) = pending_exclude_from_capture {
-            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and
+        if let Some(sync) = pending_exclude_from_capture {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and
             // `HOST` is not borrowed.
-            unsafe { bridge::call_void_bool(env, obj.obj(), method, exclude) };
+            unsafe { apply_exclude_from_capture(env, sync) };
         }
         if let Some((obj, method, translucent)) = pending_translucent {
             // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and

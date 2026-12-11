@@ -28,7 +28,7 @@ use crate::platform::android::a11y;
 
 use super::jni::{deliver_file_pick_from_jni, deliver_user_presence_from_jni};
 use super::selection::step_selection;
-use super::{HOST, Host, ViewBridge};
+use super::{HOST, Host, ViewBridge, apply_exclude_from_capture};
 
 #[cfg(feature = "accessibility")]
 pub(crate) unsafe fn schedule_a11y_wake(
@@ -402,8 +402,8 @@ pub(super) fn dispatch_with_target(
                         pre_draw_changed = true;
                     }
                     // Fail closed: never draw a secure page while capture exclusion is not yet
-                    // confirmed applied to RuneView (including when the bridge is missing or
-                    // LocalRef::promote fails).
+                    // confirmed applied to RuneView (including when the bridge is missing,
+                    // LocalRef::promote fails, or Kotlin setExcludeFromCapture throws).
                     if host.stack.exclude_from_capture() && !host.exclude_from_capture {
                         if let Some(sync) = host.take_exclude_from_capture_sync(env) {
                             pending_exclude_from_capture = Some(sync);
@@ -549,8 +549,8 @@ pub(super) fn dispatch_with_target(
             }
         }
         if !shutdown && !host.state.detached {
-            if let Some(sync) = host.take_exclude_from_capture_sync(env) {
-                pending_exclude_from_capture = Some(sync);
+            if pending_exclude_from_capture.is_none() {
+                pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             }
             pending_translucent = host.take_surface_translucent_sync(env);
         }
@@ -560,10 +560,11 @@ pub(super) fn dispatch_with_target(
         }
     });
 
-    if let Some((obj, method, exclude)) = pending_exclude_from_capture {
-        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
-        // not borrowed (needed because updating `SurfaceView.setSecure` can synchronously re-enter).
-        unsafe { call_void_bool(env, obj.obj(), method, exclude) };
+    if let Some(sync) = pending_exclude_from_capture {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and `HOST`
+        // is not borrowed (needed because updating `SurfaceView.setSecure` can synchronously
+        // re-enter).
+        unsafe { apply_exclude_from_capture(env, sync) };
     }
 
     if let Some((obj, method, translucent)) = pending_translucent {
