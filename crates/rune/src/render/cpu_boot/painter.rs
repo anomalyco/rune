@@ -356,7 +356,7 @@ impl CpuPainter {
             let movers = (s.clean.iter().filter(|&&c| c).count() / TILES_PER_THREAD).min(self.pool.threads() - 1);
             move_tiles(&Threads { pool: &self.pool, extra: movers }, target, scene.size, bins.cols, &s.clean, s.dy);
         }
-        let moved = crate::time::now();
+        let moved_at = crate::time::now();
         let dirty_mask = if shift.is_some() { &shift_dirty } else { &redo };
         self.dirty.extend((0..self.next.len() as u32).filter(|&t| dirty_mask[t as usize]));
         self.redo = redo;
@@ -424,7 +424,7 @@ impl CpuPainter {
                 });
             }
         }
-        Ok(Painted { dirty_tiles: self.dirty.len(), tiles: report.tiles, rects, scrolled, hash_ns: super::ns(hashed - binned), plan_ns: super::ns(moving - planning), move_ns: super::ns(moved - moving), report, generation: self.generation, size: scene.size, stride: target.stride })
+        Ok(Painted { dirty_tiles: self.dirty.len(), tiles: report.tiles, rects, scrolled, hash_ns: super::ns(hashed - binned), plan_ns: super::ns(moving - planning), move_ns: super::ns(moved_at - moving), report, generation: self.generation, size: scene.size, stride: target.stride })
     }
 }
 
@@ -482,6 +482,11 @@ impl CpuPainter {
         if !prev.bins.layers.iter().all(|l| l.cache_ref.is_none_or(|r| self.layer_cache.contains(r))) {
             return None;
         }
+        for &n in &self.changed {
+            if scene.instances[n as usize].kind() == Some(Kind::Image) {
+                prev.update_image_hash(n, scene, &self.image_stamps);
+            }
+        }
         let bins = &prev.bins;
         let tiles = bins.tile_count();
         self.marked.clear();
@@ -502,9 +507,6 @@ impl CpuPainter {
         for &n in &self.changed {
             self.each[n as usize] = damage::instance(scene, bins, n as usize, &mut self.image_stamps);
             prev.instances[n as usize] = scene.instances[n as usize];
-            if scene.instances[n as usize].kind() == Some(Kind::Image) {
-                prev.update_image_hash(n, scene, &self.image_stamps);
-            }
         }
         for &t in &self.dirty {
             self.hashes[t as usize] = damage::rehash(scene, bins, &self.each, t as usize);
