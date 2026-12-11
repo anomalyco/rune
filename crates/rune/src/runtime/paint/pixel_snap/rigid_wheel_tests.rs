@@ -144,3 +144,151 @@ fn wheel_glide_true_fractional_notch_still_glides_and_settles_smoothly() {
     assert!(whole(landed), "glided notch must land integer-snapped: landed={landed}");
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
+
+#[test]
+fn snap_rigid_x_and_snap_rigid_y_only_snap_their_own_axis() {
+    let mut g = super::Glides::default();
+    let id = rune_motion::NodeId(701);
+
+    // Move both axes onto fractional half-pixels so both enter Settling once motion stops.
+    g.begin_frame(0.0, [800.0, 600.0]);
+    let _ = g.rigid_glide(id, [0.0, 0.0], [false, false], [false, false], true);
+
+    g.begin_frame(1.0 / 60.0, [800.0, 600.0]);
+    let (_, gl_move) = g.rigid_glide(id, [10.5, 20.5], [true, true], [false, false], true);
+    assert_eq!(gl_move, [true, true]);
+
+    g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
+    let (_, gl_settle) = g.rigid_glide(id, [10.5, 20.5], [false, false], [false, false], true);
+    assert_eq!(gl_settle, [true, true]);
+    assert!(g.easing());
+
+    // Snapping Y only (vertical discrete notch) leaves X settling untouched while Y lands at Rest.
+    g.snap_rigid_y(id);
+    g.begin_frame(2.0 / 60.0 + super::RIGID_SETTLE * 0.5, [800.0, 600.0]);
+    let (c_mid, gl_mid) = g.rigid_glide(id, [10.5, 62.5], [false, false], [false, false], true);
+    assert_eq!(gl_mid, [true, false], "snap_rigid_y must not cancel X settling");
+    assert!(g.easing(), "X axis must keep easing after snap_rigid_y");
+    assert!(g.has_active_rigid(id));
+    let shift_x = super::rigid_shift_px([10.5, 62.5], c_mid, gl_mid)[0];
+    assert!(
+        !whole(shift_x) && shift_x > 10.5 && shift_x < 11.0,
+        "X axis must smoothstep toward 11.0 px at mid-settle: {shift_x}"
+    );
+
+    // Symmetrically, snapping X only leaves Y settling untouched.
+    let id2 = rune_motion::NodeId(702);
+    g.begin_frame(1.0, [800.0, 600.0]);
+    let _ = g.rigid_glide(id2, [0.0, 0.0], [false, false], [false, false], true);
+    g.begin_frame(1.0 + 1.0 / 60.0, [800.0, 600.0]);
+    let _ = g.rigid_glide(id2, [10.5, 20.5], [true, true], [false, false], true);
+    g.begin_frame(1.0 + 2.0 / 60.0, [800.0, 600.0]);
+    let _ = g.rigid_glide(id2, [10.5, 20.5], [false, false], [false, false], true);
+    g.snap_rigid_x(id2);
+    g.begin_frame(1.0 + 2.0 / 60.0 + super::RIGID_SETTLE * 0.5, [800.0, 600.0]);
+    let (c_mid2, gl_mid2) = g.rigid_glide(id2, [62.5, 20.5], [false, false], [false, false], true);
+    assert_eq!(gl_mid2, [false, true], "snap_rigid_x must not cancel Y settling");
+    assert!(g.easing(), "Y axis must keep easing after snap_rigid_x");
+    let shift_y = super::rigid_shift_px([62.5, 20.5], c_mid2, gl_mid2)[1];
+    assert!(
+        !whole(shift_y) && shift_y > 20.5 && shift_y < 21.0,
+        "Y axis must smoothstep toward 21.0 px at mid-settle: {shift_y}"
+    );
+
+    // Full snap_rigid still snaps both axes to Rest.
+    g.snap_rigid(id2);
+    g.begin_frame(1.0 + 3.0 / 60.0, [800.0, 600.0]);
+    let (_, gl_both) = g.rigid_glide(id2, [100.5, 100.5], [false, false], [false, false], true);
+    assert_eq!(gl_both, [false, false]);
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id2));
+}
+
+#[test]
+fn scroll_xy_vertical_discrete_notch_does_not_interrupt_horizontal_glide() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let grid = col().key("grid").children((0..20).map(|r| {
+            row().key(format!("r{r}")).children((0..20).map(move |c| {
+                let alpha = if r == 4 && c == 2 { 0.85 } else { 0.35 };
+                el().key(format!("c{c}"))
+                    .size(48.0, 24.0)
+                    .fill(Color::WHITE.alpha(alpha))
+            }))
+        }));
+        col().key("board").size(200.0, 200.0).scroll_xy().child(grid)
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.5));
+    rt.set_system_reduced_motion(false);
+    rt.set_wheel_glide(false);
+    assert!(!rt.frame(0.0));
+    rt.pointer_move(100.0, 100.0);
+    assert!(!rt.frame(1.0 / 60.0));
+
+    let board_idx = rt.tree.nodes.iter().position(|n| n.named("board")).unwrap();
+    let board_id = rt.tree.nodes[board_idx].id;
+    let y0 = fill_coord_by_alpha(&rt, 0.85, 1);
+
+    // Start an independent horizontal glide ending on an exact half-pixel (41 pt @ 1.5x = 61.5 px)
+    // and advance until the X axis enters RIGID_SETTLE.
+    rt.update(|_, tx| tx.scroll_to_x("board", 41.0));
+    let mut entered_settle = false;
+    for _ in 0..240 {
+        let moving = rt.frame(1.0 / 60.0);
+        if rt.core().paint.pixel_snap.easing() {
+            entered_settle = true;
+            break;
+        }
+        if !moving {
+            break;
+        }
+    }
+    assert!(entered_settle, "horizontal glide landing at 61.5 px must enter RIGID_SETTLE");
+    let x_before_notch = fill_coord_by_alpha(&rt, 0.85, 0);
+    assert!(
+        !whole(x_before_notch),
+        "X axis must still be at a fractional device pixel before the vertical notch: {x_before_notch}"
+    );
+
+    // Deliver a discrete vertical wheel notch while X is still settling: Y snaps immediately,
+    // while X must continue its RIGID_SETTLE ease uninterrupted.
+    rt.wheel_event(WheelEvent::new(0.0, -(125.0 / 3.0)).at(100.0, 100.0).notch(true));
+    assert!(
+        rt.frame(1.0 / 60.0),
+        "vertical discrete notch must not interrupt an active horizontal RIGID_SETTLE"
+    );
+    assert!(rt.core().paint.pixel_snap.easing(), "pixel_snap must stay easing for X");
+    assert!(
+        rt.core().paint.pixel_snap.has_active_rigid(board_id),
+        "board must keep its active X rigid glide after a vertical discrete notch"
+    );
+    let x_after = fill_coord_by_alpha(&rt, 0.85, 0);
+    let y_after = fill_coord_by_alpha(&rt, 0.85, 1);
+    assert!(
+        !whole(x_after),
+        "X axis must stay sub-pixel gliding across the vertical notch: x_after={x_after}"
+    );
+    assert!(y_after < y0 - 20.0, "vertical discrete notch must scroll Y: y0={y0} y_after={y_after}");
+    assert!(
+        whole(y_after),
+        "vertical discrete notch must snap Y immediately to integer pixels: y_after={y_after}"
+    );
+
+    // Let X finish settling smoothly onto the integer pixel grid.
+    let mut settle_frames = 0usize;
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+        settle_frames += 1;
+    }
+    assert!(settle_frames >= 2, "X axis must ease across multiple settling frames (got {settle_frames})");
+    assert!(!rt.frame(1.0 / 60.0), "X axis must settle to rest");
+    assert!(!rt.core().paint.pixel_snap.easing());
+    assert!(!rt.core().paint.pixel_snap.has_active_rigid(board_id));
+    let x_landed = fill_coord_by_alpha(&rt, 0.85, 0);
+    let y_landed = fill_coord_by_alpha(&rt, 0.85, 1);
+    assert!(whole(x_landed), "X axis must land integer-snapped after settling: {x_landed}");
+    assert_eq!(y_landed, y_after, "Y axis must remain at its snapped landing while X settles");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}

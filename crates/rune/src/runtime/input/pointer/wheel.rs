@@ -209,7 +209,7 @@ impl RuntimeCore {
         }
         self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         if snap_rigid {
-            self.paint.pixel_snap.snap_rigid(id);
+            self.paint.pixel_snap.snap_rigid_y(id);
         }
         log_event!(self, "wheel {dy:.1}");
         let new_offset = self
