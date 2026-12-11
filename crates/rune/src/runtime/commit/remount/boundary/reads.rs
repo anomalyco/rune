@@ -45,6 +45,23 @@ fn node_matches_highlight(n: &Node, scope: Option<&str>, selector: &str) -> bool
     })
 }
 
+/// Resolve a selector once per tree, even when several reads project different parts of its rect.
+fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -> Option<usize> {
+    // The usual single selector (with any number of projections) needs no allocation.
+    let mut first = None;
+    let mut others = HashMap::default();
+    move |scope, selector| {
+        let key = (scope, selector);
+        let scan = || key_index::scan_first_in(nodes, scope, selector);
+        let (first_key, target) = *first.get_or_insert_with(|| (key, scan()));
+        if key == first_key {
+            target
+        } else {
+            *others.entry(key).or_insert_with(scan)
+        }
+    }
+}
+
 pub(super) fn validate_layout_reads(
     nodes: &[Node],
     reads: &layout_read::LayoutReads,
@@ -59,6 +76,7 @@ pub(super) fn validate_layout_reads(
     let window_prefix = layout_read::window_key("");
     let anchor_prefix = layout_read::anchor_key("");
     let mut deferred = BoundaryReads::default();
+    let mut lookup = selector_lookup(nodes);
     for (index, r) in reads.iter().enumerate() {
         let key = r.key.as_str();
         if key == layout_read::SELECTION
@@ -73,7 +91,7 @@ pub(super) fn validate_layout_reads(
         if selector.starts_with('\u{1}') {
             return Err(LAYOUT_READ);
         }
-        if let Some(target_idx) = key_index::scan_first_in(nodes, scope, selector) {
+        if let Some(target_idx) = lookup(scope, selector) {
             if target_idx == old_list_idx
                 && raw == key
                 && r.same.is_some()
@@ -173,10 +191,19 @@ impl BoundaryReads {
             list.local.w,
             list.local.h,
         ];
+        // Inline text placement can still reposition descendants after this check.
+        if std::iter::successors(list.parent(), |&i| nodes[i].parent()).any(|i| {
+            nodes[i]
+                .text_spec()
+                .is_some_and(text_layout::needs_inline_placement)
+        }) {
+            return Err(LAYOUT_READ);
+        }
+        let mut lookup = selector_lookup(nodes);
         for &idx in &proof.reads {
             let read = &reads[idx];
             let (scope, selector) = layout_read::split_scoped_key(&read.key);
-            if key_index::scan_first_in(nodes, scope, selector) != Some(new_list_idx) {
+            if lookup(scope, selector) != Some(new_list_idx) {
                 return Err(SHADOW_CHECK);
             }
             let recorded = layout_read::seen_rect(seen, &read.key);

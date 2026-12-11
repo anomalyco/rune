@@ -213,13 +213,16 @@ fn bars_for_hover(slot: &RefCell<BarMap>, scope: &str, area_seg: &str) -> [Optio
 
 impl ScrollBarStyle {
     /// Wraps a viewport whose parent determines its width and height independently of its rows.
-    /// The positioned wrapper keeps the viewport's outer placement. Both the viewport and the
-    /// overlay track are pinned out of flow. Use [`ScrollBar::scroll_bar_styled`] for content-sized viewports.
+    /// For an inside track, the viewport is pinned to all four wrapper edges. For a gutter
+    /// track, the viewport stays in flex flow so wrapper padding can reserve space beside it.
+    /// Use [`ScrollBar::scroll_bar_styled`] for content-sized viewports.
     #[track_caller]
     pub fn fill_viewport(self, viewport: El) -> El {
         let site = Location::caller();
         let (_, key, outer, viewport) = viewport.wrap_scroll_area((site.file(), site.line(), site.column()));
-        attach(self, &key, outer, viewport.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        let viewport =
+            if self.track.gutter { viewport } else { viewport.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)) };
+        attach(self, &key, outer, viewport)
     }
 }
 
@@ -444,6 +447,8 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
 }
 
 #[cfg(test)]
+mod fill_viewport_tests;
+#[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
 mod motion_tests;
@@ -461,60 +466,3 @@ mod visibility_tests;
 mod windows_tests;
 #[cfg(test)]
 mod xy_tests;
-
-#[cfg(test)]
-#[test]
-fn filled_timeline_remount_matches_root_solved_scroll_bar() {
-    fn view(reference: &bool, cx: &mut rune::Cx<bool>) -> El {
-        let _ = rune::memo::layout_with("timeline", |rect| (rect[2] / 8.0) as u32);
-        if *reference {
-            // A whole-rect subscription always requires the normal root solve.
-            let _ = cx.layout("timeline");
-        }
-        let list = col().key("timeline").w_full().growth(rune::GrowthSpec::default()).virtual_rows(
-            300,
-            28.0,
-            |_: &bool, i| format!("row-{i}").into(),
-            |_: &bool, _| el().w_full().h(28.0),
-        );
-        let vp = col()
-            .key("scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(rune::ScrollSpec { stick_bottom: false })
-            .child(list);
-        let style = ScrollBarStyle::native(Color::BLACK, Color::WHITE).inside();
-        let wrapped = if *reference { vp.scroll_bar_styled(style) } else { style.fill_viewport(vp) };
-        col().size(400.0, 300.0).child(el().key("header").h(36.0)).child(wrapped)
-    }
-
-    let make = |reference| rune::Runtime::new(reference, view, (400.0, 300.0), rune::Env::new(true, 1.25));
-    let geometry = |rt: &rune::Runtime<bool>| {
-        rt.elements()
-            .into_iter()
-            .map(|e| (e.path, e.rect.map(f32::to_bits), e.target.map(f32::to_bits), e.visible.map(f32::to_bits)))
-            .collect::<Vec<_>>()
-    };
-    let (mut candidate, mut reference) = (make(false), make(true));
-    let dt = 1.0 / 120.0;
-    candidate.frame(0.0);
-    reference.frame(0.0);
-    while candidate.frame(dt) | reference.frame(dt) {}
-    assert_eq!(geometry(&candidate), geometry(&reference));
-    for _ in 0..16 {
-        for rt in [&mut candidate, &mut reference] {
-            rt.wheel(190.0, 150.0, -110.0);
-            rt.frame(dt);
-        }
-        assert_eq!(geometry(&candidate), geometry(&reference));
-    }
-    assert!(reference.stats.remounts > 0);
-    assert_eq!(reference.stats.bounded_remounts, 0);
-    // The baseline layout engine has no subtree solver and rejects both before inspecting reads.
-    if reference.stats.remount_cross_boundary_reasons.layout_read > 0 {
-        assert!(candidate.stats.bounded_remounts > 0, "{:?}", candidate.stats);
-    } else {
-        assert!(reference.stats.remount_blocked_sizing_or_epoch > 0);
-    }
-}

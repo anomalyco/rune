@@ -393,6 +393,9 @@ pub enum TitlebarAction {
     DoubleClick,
 }
 
+/// Runtime frame statistics. The `remount_blocked_*` counters and
+/// `remount_cross_boundary_reasons` count bounded-remount admission attempts, including
+/// attempts whose measurement later settles layout reads or rebuilds the view.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
     /// View commits run since the runtime started (always equals `rebuilds + relayouts + remounts`).
@@ -446,7 +449,7 @@ pub struct FrameStats {
     /// Remounts blocked from `LayoutBoundary` due to layout reads, exterior anchors/`span_y_of`,
     /// nested scrolls, active selection/IME/focus relocation, or active motion crossing the boundary.
     pub remount_blocked_cross_boundary: u64,
-    /// Breakdown of `remount_blocked_cross_boundary`; each blocked commit counts once.
+    /// Breakdown of `remount_blocked_cross_boundary`; each rejected attempt counts once.
     pub remount_cross_boundary_reasons: CrossBoundaryCounts,
     /// Remounts whose speculative subtree solve was rejected before publish (e.g. synchronous
     /// mid-pass font-epoch advance or boundary box drift) and fell back to a full-root solve.

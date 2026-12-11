@@ -745,6 +745,7 @@ fn exterior_layout_reads_ime_cursor_and_paint_live_admit_while_interior_read_and
 
         rt_cand.stats.bounded_remounts = 0;
         rt_cand.stats.remount_blocked_cross_boundary = 0;
+        rt_cand.stats.remount_cross_boundary_reasons = Default::default();
         let remounts0 = rt_cand.stats.remounts;
 
         for step in 0..16 {

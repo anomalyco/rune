@@ -109,6 +109,18 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
         proof.check_list_projections(&nodes, list, &reads, &seen),
         Ok(())
     );
+    // A second projection shares the selector but still observes a changed height.
+    let mut both_reads = reads.clone();
+    layout_read::note_read(
+        &mut both_reads,
+        "rows",
+        Some(layout_read::Same::new(|r| r[3])),
+    );
+    let both = validate_layout_reads(&nodes, &both_reads, &seen, vp, nodes.len(), list).unwrap();
+    assert_eq!(
+        both.check_list_projections(&nodes, list, &both_reads, &seen),
+        Err(LAYOUT_READ)
+    );
     nodes[list].local.w += 1.0;
     assert_eq!(
         proof.check_list_projections(&nodes, list, &reads, &seen),
