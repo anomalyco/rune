@@ -123,6 +123,7 @@ pub(crate) struct Host {
     pub(in crate::window) hooks: super::geometry::WindowHooks,
     pub(in crate::window) frame_reports: crate::frame::encoded::FrameReports,
     pub(in crate::window) observability: crate::frame::stage::HostObservability,
+    pub(in crate::window) gpu_telemetry: Option<Box<draw::gpu_telemetry::WindowGpuTelemetry>>,
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
     pub(in crate::window) after_presented: crate::frame::after_presented::AfterPresentedTracker,
     pub(in crate::window) wake: Waker,

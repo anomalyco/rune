@@ -125,6 +125,7 @@ pub struct WindowMonitor {
     frame_host_spans: Ring<(u64, Option<HostSpanSummary>)>,
     last_refresh_hz: Option<f64>,
     fast_paths: Option<Box<FastPathObserver>>,
+    gpu_meta: Option<Box<rune::GpuMeta>>,
     export_ring: ExportRingState,
     epoch: Option<Instant>,
     latency: Box<LatencyHistogram>,
@@ -162,6 +163,7 @@ impl WindowMonitor {
             frame_host_spans: Ring::new(PLOT_CAPACITY),
             last_refresh_hz: None,
             fast_paths: None,
+            gpu_meta: None,
             export_ring: ExportRingState::Inactive,
             epoch: None,
             latency: Box::new(LatencyHistogram::new(config.work_budget)),
@@ -192,6 +194,13 @@ impl WindowMonitor {
             .fast_paths
             .as_ref()
             .map_or(0, |_| size_of::<FastPathObserver>());
+        let gpu_meta_bytes = self.gpu_meta.as_deref().map_or(0, |m| {
+            size_of::<rune::GpuMeta>()
+                .saturating_add(m.adapter_name.len())
+                .saturating_add(m.driver.len())
+                .saturating_add(m.driver_info.len())
+                .saturating_add(m.surface_format.len())
+        });
         size_of::<LatencyHistogram>()
             .saturating_add(self.frames.retained_bytes())
             .saturating_add(self.frame_host_spans.retained_bytes())
@@ -200,6 +209,7 @@ impl WindowMonitor {
             .saturating_add(export_bytes)
             .saturating_add(frozen_bytes)
             .saturating_add(fast_path_bytes)
+            .saturating_add(gpu_meta_bytes)
     }
 
     fn reserve_rings(&mut self) {
@@ -321,6 +331,7 @@ impl WindowMonitor {
         self.spans.release_scratch();
         if self.visibility == Visibility::Hidden && !self.capture.is_frozen() {
             self.fast_paths = None;
+            self.gpu_meta = None;
         }
         self.sync_gauge();
     }
@@ -430,11 +441,13 @@ impl WindowMonitor {
                 self.spans.on_interrupted();
             }
             FrameObservation::FastPaths(fp) => self.observe_fast_paths(fp),
+            FrameObservation::GpuTime(gt) => self.observe_gpu_time(gt),
+            FrameObservation::GpuMeta(meta) => self.observe_gpu_meta(meta),
             FrameObservation::Encoded(enc) => {
                 if let Some(hz) = enc.refresh_hz().filter(|hz| hz.is_finite() && *hz > 0.0) {
                     self.last_refresh_hz = Some(hz);
                 }
-                self.observe_encoded_parts(
+                self.observe_encoded_with_gpu(
                     enc.at(),
                     enc.seq(),
                     enc.outcome(),
@@ -442,6 +455,7 @@ impl WindowMonitor {
                     enc.encode_ms(),
                     enc.input_to_frame(),
                     enc.cache_counts(),
+                    enc.gpu_stats(),
                 );
             }
             _ => {}
@@ -623,6 +637,7 @@ impl WindowMonitor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn observe_encoded_parts(
         &mut self,
         at: Instant,
@@ -632,6 +647,21 @@ impl WindowMonitor {
         encode_ms: Option<f64>,
         input_to_frame: Option<Duration>,
         cache: Option<FrameCacheCounts>,
+    ) {
+        self.observe_encoded_with_gpu(at, seq, outcome, update_ms, encode_ms, input_to_frame, cache, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_encoded_with_gpu(
+        &mut self,
+        at: Instant,
+        seq: u64,
+        outcome: FrameOutcome,
+        update_ms: Option<f64>,
+        encode_ms: Option<f64>,
+        input_to_frame: Option<Duration>,
+        cache: Option<FrameCacheCounts>,
+        gpu_stats: Option<rune::FrameGpuStats>,
     ) {
         if self.capture.is_frozen() {
             return;
@@ -663,6 +693,7 @@ impl WindowMonitor {
                     host_attr,
                     input_to_frame,
                     ui_alloc,
+                    gpu_stats,
                     breached,
                     trigger_hit,
                     quiet_threshold_us: self.config.quiet_attempt_threshold_us,
@@ -736,11 +767,4 @@ impl WindowMonitor {
     }
 }
 
-fn frame_work_parts(update_ms: Option<f64>, encode_ms: Option<f64>) -> Option<Duration> {
-    let (u, e) = update_ms.zip(encode_ms)?;
-    let total_ms = u + e;
-    if !u.is_finite() || !e.is_finite() || u < 0.0 || e < 0.0 || !total_ms.is_finite() {
-        return None;
-    }
-    Duration::try_from_secs_f64(total_ms / 1000.0).ok()
-}
+use snapshot::frame_work_parts;

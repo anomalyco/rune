@@ -17,6 +17,7 @@ rune-perf = { workspace = true }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
+rune-present = { workspace = true }
 
 [[example]]
 name = "perf_panel"

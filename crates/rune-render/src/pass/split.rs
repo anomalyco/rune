@@ -125,6 +125,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         }
         bd.last_copy.record(path);
         then(&mut *encoder, bd);
+        renderer.frame_draw_counters.add_pass();
         let mut next = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(if in_layer { "isolated group" } else { "frame" }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

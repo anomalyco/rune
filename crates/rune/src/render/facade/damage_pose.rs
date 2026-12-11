@@ -259,6 +259,35 @@ impl Renderer {
             encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4],
             input: pose::PoseArmInput<'_>
         ) -> Option<pose::ArmedPoseDraw>;
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn poll_gpu_timer(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, device_lost: bool
+        ) -> rune_render::CompletedTimestamps;
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn has_gpu_timer(&self) -> bool;
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn begin_gpu_timer(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame_seq: u64,
+            defer_end_to_post_pass: bool
+        ) -> bool;
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn active_gpu_post_pass_end_writes(
+            &self
+        ) -> Option<wgpu::RenderPassTimestampWrites<'_>>;
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn resolve_gpu_timer(&mut self, encoder: &mut wgpu::CommandEncoder);
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn finish_gpu_timer_submit(&mut self, queue: &wgpu::Queue);
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn abort_gpu_timer(&mut self);
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn release_gpu_timer(&mut self);
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn reset_frame_draw_stats(&self);
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn note_extra_draw_pass(&self, passes: u32, draws: u32);
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn take_frame_draw_stats(&self) -> rune_render::FrameDrawStats;
         core pub fn layer_encode_passes(&self) -> u64;
         core pub fn is_pose_armed(&self) -> bool;
         core pub fn pose_16b_writes(&self) -> u64;

@@ -6,8 +6,8 @@
 //! [`FastPathsReport`] with zero free-form labels, paths, URLs, or runtime/window/device IDs.
 
 use rune::{
-    FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
-    UploadRejectCounts,
+    DamageFastPathSnapshot, DamageWholeReasons, FrameFastPaths, RemountBlockerCounts,
+    RemountFastPathSnapshot, UploadFastPathSnapshot, UploadRejectCounts,
 };
 
 /// Observed interval aggregate for `LayoutBoundary` remount admission and seven blocker categories.
@@ -107,14 +107,58 @@ impl UploadFastPathsReport {
     }
 }
 
+/// Observed interval aggregate for GPU partial-damage vs whole-frame fallback counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DamageFastPathsReport {
+    /// Number of observed GPU frame samples covered by this unbroken damage interval (`>= 1`).
+    pub observed_samples: u64,
+    /// Number of mid-capture damage interval restarts (gate gap, window switch, or counter reset).
+    pub interval_resets: u64,
+    /// GPU frames drawn with partial damage over the interval.
+    pub partial_frames: u64,
+    /// GPU frames drawn whole over the interval.
+    pub whole_frames: u64,
+    /// Sum of per-frame `damage_pct` (`0..=100`) across all classified GPU frames in the interval.
+    pub damage_pct_sum: u64,
+    /// Breakdown of `whole_frames` by fallback reason.
+    pub whole_reasons: DamageWholeReasons,
+}
+
+impl DamageFastPathsReport {
+    /// Total classified GPU frames (`partial_frames + whole_frames`).
+    #[inline]
+    pub const fn total_frames(&self) -> u64 {
+        self.partial_frames.saturating_add(self.whole_frames)
+    }
+
+    /// Share of classified GPU frames drawn partially (`partial_frames / total_frames`),
+    /// or `None` when `total_frames() == 0`.
+    #[inline]
+    pub fn partial_rate(&self) -> Option<f64> {
+        let denom = self.total_frames();
+        (denom > 0).then(|| (self.partial_frames as f64) / (denom as f64))
+    }
+
+    /// Mean surface damage percentage (`0.0..=100.0`) over classified GPU frames,
+    /// or `None` when `total_frames() == 0`.
+    #[inline]
+    pub fn mean_damage_pct(&self) -> Option<f64> {
+        let denom = self.total_frames();
+        (denom > 0).then(|| (self.damage_pct_sum as f64) / (denom as f64))
+    }
+}
+
 /// Optional per-window cumulative fast-path and blocker interval aggregate exported under
 /// `"fastPaths"` in `rune.perf.v1` and displayed in `PerfPanel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FastPathsReport {
     pub remount: RemountFastPathsReport,
     /// Present only when a live GPU renderer was observed during the active interval; `None` on
     /// CPU-only or unavailable-renderer windows.
     pub upload: Option<UploadFastPathsReport>,
+    /// Present only when live GPU surface damage telemetry was observed during the active interval;
+    /// `None` on CPU-only or synthetic windows without damage counters.
+    pub damage: Option<DamageFastPathsReport>,
 }
 
 /// Baseline and latest cumulative snapshots of one unbroken counter interval.
@@ -127,6 +171,7 @@ struct Interval<T> {
 
 type RemountInterval = Interval<RemountFastPathSnapshot>;
 type UploadInterval = Interval<UploadFastPathSnapshot>;
+type DamageInterval = Interval<DamageFastPathSnapshot>;
 
 impl<T: Copy> Interval<T> {
     #[inline]
@@ -203,14 +248,33 @@ impl UploadInterval {
     }
 }
 
+impl DamageInterval {
+    fn project(&self, interval_resets: u64) -> DamageFastPathsReport {
+        let d = self
+            .latest
+            .checked_delta_since(&self.baseline)
+            .unwrap_or_default();
+        DamageFastPathsReport {
+            observed_samples: self.samples,
+            interval_resets,
+            partial_frames: d.partial_frames,
+            whole_frames: d.whole_frames,
+            damage_pct_sum: d.damage_pct_sum,
+            whole_reasons: d.whole_reasons,
+        }
+    }
+}
+
 /// Live intervals plus the restart counts that survive each interval reset.
 #[derive(Clone, Debug, Default)]
 struct LiveState {
     gate_epoch: Option<u64>,
     remount: Option<RemountInterval>,
     upload: Option<UploadInterval>,
+    damage: Option<DamageInterval>,
     remount_resets: u64,
     upload_resets: u64,
+    damage_resets: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +326,7 @@ impl FastPathObserver {
             ObserverState::Live(live) => live.remount.as_ref().map(|rem| FastPathsReport {
                 remount: rem.project(live.remount_resets),
                 upload: live.upload.as_ref().map(|u| u.project(live.upload_resets)),
+                damage: live.damage.as_ref().map(|d| d.project(live.damage_resets)),
             }),
             ObserverState::Frozen(_) => None,
         }
@@ -292,11 +357,18 @@ impl FastPathObserver {
                 let prev_producer = live.remount.as_ref().map(|r| r.latest.producer_id());
                 // A gate gap or window switch restarts both intervals from this sample.
                 let restart = gate_gap || prev_producer.is_some_and(|p| p != producer);
-                let (rem, up) = (Some(*sample.remount()), sample.upload().copied());
+                let (rem, up, dmg) = (
+                    Some(*sample.remount()),
+                    sample.upload().copied(),
+                    sample.damage().copied(),
+                );
                 Interval::track(&mut live.remount, rem, &mut live.remount_resets, |s, l| {
                     !restart && s.is_monotonic_from(l)
                 });
                 Interval::track(&mut live.upload, up, &mut live.upload_resets, |s, l| {
+                    !restart && s.is_monotonic_from(l)
+                });
+                Interval::track(&mut live.damage, dmg, &mut live.damage_resets, |s, l| {
                     !restart && s.is_monotonic_from(l)
                 });
             }

@@ -10,6 +10,7 @@ use super::FrameSkip;
 use super::input::InputLatency;
 use super::{FrameCacheCounts, FrameEncoded, FrameOutcome, OnFrameEncoded};
 use crate::timing::fast_paths::FrameFastPaths;
+use crate::timing::gpu::{CompletedGpuTime, FrameGpuStats, GpuMeta};
 use crate::timing::stage::ObservationSlot;
 
 /// Internal outcome payload guaranteeing `outcome == Skipped` iff `skipped.is_some()`.
@@ -39,6 +40,7 @@ enum AttemptDemand {
 pub struct SavedAttempt {
     obs_attempt: AttemptDemand,
     pending_cache: Option<FrameCacheCounts>,
+    pending_gpu_stats: Option<FrameGpuStats>,
 }
 
 /// A window's hook(s) and the count it numbers reports with.
@@ -58,6 +60,7 @@ struct Reporter {
     refresh_hz: Option<f64>,
     input: InputLatency,
     pending_cache: Option<FrameCacheCounts>,
+    pending_gpu_stats: Option<FrameGpuStats>,
 }
 
 impl Reporter {
@@ -118,6 +121,7 @@ impl FrameReports {
                 refresh_hz: None,
                 input: InputLatency::default(),
                 pending_cache: None,
+                pending_gpu_stats: None,
             })
         }))
     }
@@ -129,6 +133,7 @@ impl FrameReports {
         let saved = SavedAttempt {
             obs_attempt: r.obs_attempt,
             pending_cache: r.pending_cache.take(),
+            pending_gpu_stats: r.pending_gpu_stats.take(),
         };
         let (enabled, epoch) = obs_state.unwrap_or((false, 0));
         r.obs_attempt = AttemptDemand::Latched { enabled, epoch };
@@ -146,6 +151,7 @@ impl FrameReports {
         if let Some(r) = self.0.as_mut() {
             r.obs_attempt = saved.obs_attempt;
             r.pending_cache = saved.pending_cache;
+            r.pending_gpu_stats = saved.pending_gpu_stats;
         }
     }
 
@@ -168,6 +174,17 @@ impl FrameReports {
         }
     }
 
+    /// Attaches per-frame GPU workload and damage counters for the immediately following `Drawn`
+    /// report.
+    #[inline]
+    pub fn set_gpu_stats(&mut self, stats: FrameGpuStats) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            r.pending_gpu_stats = Some(stats);
+        }
+    }
+
     /// Returns `Some((gate_epoch, next_seq))` strictly when a gated `FrameObservation` consumer is
     /// registered and active for the current frame attempt. Returns `None` when disabled or when
     /// only `on_frame_encoded` is registered, avoiding per-frame counter snapshots.
@@ -187,6 +204,30 @@ impl FrameReports {
             && let Some(obs) = &r.obs
         {
             obs.deliver_fast_paths(snapshot);
+        }
+    }
+
+    /// Delivers an asynchronously resolved GPU timestamp sample to the active gated observation
+    /// consumer so it can backfill `gpu_us` on the matching `seq`.
+    #[inline]
+    pub fn deliver_gpu_time(&self, completed: CompletedGpuTime) {
+        if let Some(r) = self.0.as_ref()
+            && r.obs_wanted()
+            && let Some(obs) = &r.obs
+        {
+            obs.deliver_gpu_time(completed);
+        }
+    }
+
+    /// Delivers hardware GPU adapter, driver, and swapchain metadata to the active gated
+    /// observation consumer.
+    #[inline]
+    pub fn deliver_gpu_meta(&self, meta: &GpuMeta) {
+        if let Some(r) = self.0.as_ref()
+            && r.obs_wanted()
+            && let Some(obs) = &r.obs
+        {
+            obs.deliver_gpu_meta(meta);
         }
     }
 
@@ -293,6 +334,7 @@ impl FrameReports {
         let deliver_legacy = r.hook.is_some();
         let deliver_obs = r.obs_wanted();
         let cache_counts = r.pending_cache.take();
+        let gpu_stats = r.pending_gpu_stats.take();
         r.obs_attempt = AttemptDemand::Unlatched;
         if (deliver_legacy || deliver_obs)
             && let Some(at) = at
@@ -310,6 +352,7 @@ impl FrameReports {
                 Some((started, update_ms, encode_ms)),
                 input_to_frame,
                 cache_counts,
+                gpu_stats,
                 urgent_admitted,
             );
         } else {
@@ -337,6 +380,7 @@ impl FrameReports {
         let deliver_obs = r.obs_wanted();
         r.obs_attempt = AttemptDemand::Unlatched;
         r.pending_cache = None;
+        r.pending_gpu_stats = None;
         match outcome {
             ReportOutcome::Skipped(_) => r.input.on_skipped(),
             _ => r.input.on_unchanged(),
@@ -349,6 +393,7 @@ impl FrameReports {
                 rune_core::time::now(),
                 None,
                 presents_at,
+                None,
                 None,
                 None,
                 None,
@@ -371,6 +416,7 @@ impl FrameReports {
         work: Option<(Instant, f64, f64)>,
         input_to_frame: Option<Duration>,
         cache_counts: Option<FrameCacheCounts>,
+        gpu_stats: Option<FrameGpuStats>,
         urgent_admitted: bool,
     ) {
         let Some(r) = &mut self.0 else { return };
@@ -397,6 +443,7 @@ impl FrameReports {
             encode_ms,
             input_to_frame,
             cache_counts,
+            gpu_stats,
             urgent_admitted,
         };
         r.seq += 1;

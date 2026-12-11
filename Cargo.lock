@@ -4779,6 +4779,7 @@ dependencies = [
  "procwatch",
  "rune",
  "rune-perf",
+ "rune-present",
 ]
 
 [[package]]

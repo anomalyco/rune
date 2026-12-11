@@ -175,9 +175,25 @@ struct Vertex {
         self.prepared = Some((radius, size));
     }
 
+    /// Whether `prepare` has populated vertex data so `draw` / `draw_timed` will open a pass.
+    #[inline]
+    pub fn is_prepared(&self) -> bool {
+        self.prepared.is_some()
+    }
+
     /// Fades out what lies outside the arcs, leaving every other pixel of `target` as it was
     /// drawn: it is a premultiplied composition, before a straight-alpha surface converts it.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        self.draw_timed(encoder, target, None);
+    }
+
+    /// Like [`Self::draw`], attaching optional render-pass GPU timestamp writes.
+    pub fn draw_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         if self.prepared.is_none() {
             return;
         }
@@ -190,7 +206,7 @@ struct Vertex {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });

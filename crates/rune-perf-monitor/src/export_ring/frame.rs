@@ -17,9 +17,17 @@ pub const EXPORT_FLAG_TRIGGER_HIT: u16 = 1 << 3;
 pub const EXPORT_FLAG_HAS_ALLOC: u16 = 1 << 4;
 /// Export frame flag: at least one packed duration, allocation, or system-table field saturated.
 pub const EXPORT_FLAG_SATURATED: u16 = 1 << 5;
+/// Export frame flag: per-frame GPU workload counters (`draw_calls`, `render_passes`) were recorded.
+pub const EXPORT_FLAG_HAS_GPU_STATS: u16 = 1 << 6;
 
 /// Sentinel for absent `Option<u32>` microsecond fields on [`ExportFrame`].
 const NONE_US: u32 = u32::MAX;
+/// Sentinel for absent 24-bit `Option<u32>` microsecond fields (`gpu_us`).
+const NONE_U24: u32 = 0x00FF_FFFF;
+/// Maximum representable 24-bit optional microsecond value (`16,777,214 us` ≈ `16.777 s`).
+const MAX_OPT_U24_US: u32 = 0x00FF_FFFE;
+/// Sentinel for absent `damage_pct` (`0..=100` are valid).
+const NONE_DAMAGE_PCT: u8 = u8::MAX;
 /// Maximum 23-bit microsecond value per packed host span (`8,388,607 us` ≈ `8.389 s`).
 const MAX_HOST_SPAN_US: u32 = (1 << 23) - 1;
 /// Maximum 24-bit microsecond value for packed stage and scalar fields (`16,777,215 us` ≈ `16.777 s`).
@@ -71,6 +79,28 @@ fn pack_u24(v: u32, saturated: &mut bool) -> [u8; 3] {
 #[inline]
 fn unpack_u24(b: [u8; 3]) -> u32 {
     u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16)
+}
+
+#[inline]
+fn encode_opt_u24(v: Option<u32>, saturated: &mut bool) -> [u8; 3] {
+    let raw = match v {
+        Some(us) => {
+            if us > MAX_OPT_U24_US {
+                *saturated = true;
+                MAX_OPT_U24_US
+            } else {
+                us
+            }
+        }
+        None => NONE_U24,
+    };
+    [raw as u8, (raw >> 8) as u8, (raw >> 16) as u8]
+}
+
+#[inline]
+fn decode_opt_u24(b: [u8; 3]) -> Option<u32> {
+    let raw = unpack_u24(b);
+    (raw != NONE_U24).then_some(raw)
 }
 
 #[inline]
@@ -131,6 +161,10 @@ pub(crate) struct ExportFrameParts {
     pub(crate) runtime_uninstrumented_us: u32,
     pub(crate) top_system_idx: u8,
     pub(crate) top_system_us: u32,
+    pub(crate) gpu_us: Option<u32>,
+    pub(crate) draw_calls: u16,
+    pub(crate) render_passes: u8,
+    pub(crate) damage_pct: Option<u8>,
 }
 
 /// Compact microsecond record retained inside the lazy rolling export ring (`<= 144 B`).
@@ -152,11 +186,19 @@ pub struct ExportFrame {
     pub poll_count: u16,
     /// Bitmask of `EXPORT_FLAG_*` constants.
     pub flags: u16,
+    /// GPU draw calls encoded during this frame (valid when [`Self::has_gpu_stats`] is true).
+    draw_calls_raw: u16,
     pub outcome: FrameOutcome,
     /// Number of populated entries in [`Self::host_spans_iter`] (`0..=EXPORT_TOP_SPANS`).
     pub host_span_len: u8,
     /// 1-based index into the ring/export `top_systems` table (`0` = `None`).
     top_system_idx: u8,
+    /// GPU render passes encoded during this frame (valid when [`Self::has_gpu_stats`] is true).
+    render_passes_raw: u8,
+    /// Surface damage percentage `0..=100` (`NONE_DAMAGE_PCT` = `None`).
+    damage_pct_raw: u8,
+    /// Async hardware GPU render time in 24-bit microseconds (`NONE_U24` = `None`).
+    gpu_us_raw: [u8; 3],
     /// Total pacing call time (`DisplayLink + Acquire + Present`) in 24-bit microseconds.
     pacing_us_raw: [u8; 3],
     /// Sum of non-zero measured host sub-span entries beyond [`EXPORT_TOP_SPANS`], in 24-bit us.
@@ -194,6 +236,8 @@ impl ExportFrame {
         let omitted_host_us_raw = pack_u24(p.omitted_host_us, &mut saturated);
         let runtime_uninstrumented_us_raw = pack_u24(p.runtime_uninstrumented_us, &mut saturated);
         let top_system_us_raw = pack_u24(p.top_system_us, &mut saturated);
+        let gpu_us_raw = encode_opt_u24(p.gpu_us, &mut saturated);
+        let damage_pct_raw = p.damage_pct.map_or(NONE_DAMAGE_PCT, |pct| pct.min(100));
         let mut flags = p.flags;
         if saturated {
             flags |= EXPORT_FLAG_SATURATED;
@@ -208,9 +252,13 @@ impl ExportFrame {
             host_spans_packed,
             poll_count: p.poll_count,
             flags,
+            draw_calls_raw: p.draw_calls,
             outcome: p.outcome,
             host_span_len: p.host_span_len,
             top_system_idx: p.top_system_idx,
+            render_passes_raw: p.render_passes,
+            damage_pct_raw,
+            gpu_us_raw,
             pacing_us_raw,
             omitted_host_us_raw,
             runtime_uninstrumented_us_raw,
@@ -229,6 +277,30 @@ impl ExportFrame {
     pub fn has_alloc(&self) -> bool { (self.flags & EXPORT_FLAG_HAS_ALLOC) != 0 }
     #[inline]
     pub fn is_saturated(&self) -> bool { (self.flags & EXPORT_FLAG_SATURATED) != 0 }
+    #[inline]
+    pub fn has_gpu_stats(&self) -> bool { (self.flags & EXPORT_FLAG_HAS_GPU_STATS) != 0 }
+    #[inline]
+    pub fn gpu_us(&self) -> Option<u32> { decode_opt_u24(self.gpu_us_raw) }
+    #[inline]
+    pub fn draw_calls(&self) -> Option<u16> {
+        self.has_gpu_stats().then_some(self.draw_calls_raw)
+    }
+    #[inline]
+    pub fn render_passes(&self) -> Option<u8> {
+        self.has_gpu_stats().then_some(self.render_passes_raw)
+    }
+    #[inline]
+    pub fn damage_pct(&self) -> Option<u8> {
+        (self.damage_pct_raw <= 100).then_some(self.damage_pct_raw)
+    }
+    #[inline]
+    pub(crate) fn set_gpu_us(&mut self, gpu_us: u32) {
+        let mut saturated = false;
+        self.gpu_us_raw = encode_opt_u24(Some(gpu_us), &mut saturated);
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
+    }
     #[inline]
     pub fn work_us(&self) -> Option<u32> {
         (self.work_us_raw != NONE_US).then_some(self.work_us_raw)

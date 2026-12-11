@@ -15,33 +15,36 @@ fn cache_counts(mh: u32, mm: u32, ph: u32, pm: u32) -> FrameCacheCounts {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Json { Null, Bool(bool), Num(f64, String), Str(String), Arr(Vec<Json>), Obj(BTreeMap<String, Json>) }
+pub(crate) enum Json { Null, Bool(bool), Num(f64, String), Str(String), Arr(Vec<Json>), Obj(BTreeMap<String, Json>) }
 
 impl Json {
-    fn as_obj(&self) -> &BTreeMap<String, Json> {
+    pub(crate) fn as_obj(&self) -> &BTreeMap<String, Json> {
         match self { Self::Obj(m) => m, o => panic!("expected obj, got {o:?}") }
     }
-    fn as_arr(&self) -> &[Json] {
+    pub(crate) fn as_arr(&self) -> &[Json] {
         match self { Self::Arr(v) => v, o => panic!("expected arr, got {o:?}") }
     }
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         match self { Self::Str(s) => s, o => panic!("expected str, got {o:?}") }
     }
-    fn as_f64(&self) -> f64 {
+    pub(crate) fn as_f64(&self) -> f64 {
         match self { Self::Num(n, _) => *n, o => panic!("expected num, got {o:?}") }
+    }
+    pub(crate) fn as_bool(&self) -> bool {
+        match self { Self::Bool(b) => *b, o => panic!("expected bool, got {o:?}") }
     }
     fn as_raw_num(&self) -> &str {
         match self { Self::Num(_, raw) => raw, o => panic!("expected num, got {o:?}") }
     }
-    fn get(&self, key: &str) -> &Json {
+    pub(crate) fn get(&self, key: &str) -> &Json {
         self.as_obj().get(key).unwrap_or_else(|| panic!("missing JSON key {key:?}"))
     }
 }
 
-struct JsonParser<'a> { bytes: &'a [u8], pos: usize }
+pub(crate) struct JsonParser<'a> { bytes: &'a [u8], pos: usize }
 
 impl<'a> JsonParser<'a> {
-    fn parse(input: &'a str) -> Result<Json, String> {
+    pub(crate) fn parse(input: &'a str) -> Result<Json, String> {
         let mut p = Self { bytes: input.as_bytes(), pos: 0 };
         p.skip_ws();
         let v = p.value()?;
@@ -735,6 +738,10 @@ fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_d
         runtime_uninstrumented_us: 777,
         top_system_idx: 1,
         top_system_us: 888,
+        gpu_us: Some(1_420),
+        draw_calls: 37,
+        render_passes: 3,
+        damage_pct: Some(28),
     });
     assert!(!frame.is_saturated());
     assert_eq!(frame.stages_us(), stages);
@@ -775,6 +782,10 @@ fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_d
         runtime_uninstrumented_us: 0,
         top_system_idx: 0,
         top_system_us: 0,
+        gpu_us: Some(20_000_000),
+        draw_calls: 0,
+        render_passes: 0,
+        damage_pct: None,
     });
     assert!(sat_frame.is_saturated());
     assert_eq!(sat_frame.stage_us(4), 0x00FF_FFFF);

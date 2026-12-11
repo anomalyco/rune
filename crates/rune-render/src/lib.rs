@@ -33,6 +33,10 @@ pub mod first_use;
 #[cfg(feature = "frame-profile")]
 mod frame_profile;
 #[doc(hidden)]
+pub mod gpu_timer;
+#[cfg(test)]
+mod gpu_timer_tests;
+#[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
 pub mod instance;
@@ -115,6 +119,10 @@ pub use element_shader::{
 #[doc(hidden)]
 pub use fill::FillDrift;
 pub use first_use::{builtin_wgsl_hash, make_layer_blur, make_straight_alpha, precompiled_misses};
+pub use gpu_timer::{
+    CompletedTimestamps, FrameDrawStats, GPU_TIMER_SLOTS, GpuTimestampSample, SlotEffect,
+    SlotEvent, SlotPhase, step_slot, ticks_to_gpu_us,
+};
 pub use host::{DeviceKey, HostDeviceHooks};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{NativeHostServices, register_native_host_services};
@@ -346,6 +354,8 @@ macro_rules! def_renderer {
             $vis damage: std::sync::Mutex<damaged::DamageState>,
             $vis pose: Option<Box<pose::PoseGpuState>>,
             $vis layer_encode_passes: std::sync::atomic::AtomicU64,
+            $vis gpu_timer: Option<Box<gpu_timer::GpuTimestampRing>>,
+            $vis frame_draw_counters: gpu_timer::FrameDrawCounters,
         }
     };
 }

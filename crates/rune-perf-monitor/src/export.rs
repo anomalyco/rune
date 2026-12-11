@@ -134,6 +134,15 @@ pub(crate) struct RollingWindowSummary {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuTimingSummary {
+    pub(crate) samples: usize,
+    pub(crate) mean_us: u64,
+    pub(crate) p50_us: u32,
+    pub(crate) p95_us: u32,
+    pub(crate) max_us: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct RingSummary {
     pub(crate) retained: usize,
     pub(crate) capacity: usize,
@@ -147,6 +156,8 @@ pub(crate) struct RingSummary {
 #[derive(Clone, Debug)]
 pub struct CaptureExport {
     pub(crate) meta: ExportMeta,
+    pub(crate) gpu: Option<Box<rune::GpuMeta>>,
+    pub(crate) gpu_summary: Option<GpuTimingSummary>,
     pub(crate) host_span_table: HostSpanTable,
     pub(crate) verdict: BudgetVerdict,
     pub(crate) capture_mode: Capture,
@@ -254,6 +265,23 @@ impl CaptureExport {
     /// Sets or clears the optional `fastPaths` interval aggregate on this export.
     pub fn set_fast_paths(&mut self, report: Option<FastPathsReport>) {
         self.fast_paths = report.map(Box::new);
+    }
+
+    /// Optional hardware GPU adapter, driver, and swapchain metadata exported under `meta.gpu`
+    /// (omitted from JSON when `None`).
+    pub fn gpu_meta(&self) -> Option<&rune::GpuMeta> {
+        self.gpu.as_deref()
+    }
+
+    /// Attaches hardware GPU adapter, driver, and swapchain metadata to `meta.gpu`.
+    pub fn with_gpu_meta(mut self, gpu: rune::GpuMeta) -> Self {
+        self.gpu = Some(Box::new(gpu));
+        self
+    }
+
+    /// Sets or clears the optional `meta.gpu` hardware metadata on this export.
+    pub fn set_gpu_meta(&mut self, gpu: Option<rune::GpuMeta>) {
+        self.gpu = gpu.map(Box::new);
     }
 
     /// Attaches a per-window CPU/GPU resource residency snapshot to `memory.residency`.
@@ -416,9 +444,12 @@ pub(crate) fn build_export(
         .map_or_else(gauge_breakdown, |frozen| frozen.to_vec());
     let procwatch_keys = memory_breakdown.iter().map(|(k, _)| *k).collect();
     let top_systems = aggregate_top_systems(&frames, &top_system_names);
+    let gpu_summary = summarize_gpu_us(&frames);
 
     CaptureExport {
         meta,
+        gpu: monitor.gpu_meta().cloned().map(Box::new),
+        gpu_summary,
         host_span_table: monitor.host_span_table(),
         verdict: snap.verdict(),
         capture_mode: snap.capture(),
@@ -449,6 +480,27 @@ pub(crate) fn build_export(
 
 fn dur_us(d: Duration) -> u64 {
     nanos_to_us_round_u64(d.as_nanos())
+}
+
+fn summarize_gpu_us(frames: &[ExportFrame]) -> Option<GpuTimingSummary> {
+    let mut vals: Vec<u32> = frames.iter().filter_map(ExportFrame::gpu_us).collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable();
+    let samples = vals.len();
+    let sum: u64 = vals.iter().map(|&v| u64::from(v)).sum();
+    let mean_us = (sum + (samples as u64) / 2) / (samples as u64);
+    let p50_us = vals[(samples * 50).div_ceil(100).saturating_sub(1)];
+    let p95_us = vals[(samples * 95).div_ceil(100).saturating_sub(1)];
+    let max_us = vals[samples - 1];
+    Some(GpuTimingSummary {
+        samples,
+        mean_us,
+        p50_us,
+        p95_us,
+        max_us,
+    })
 }
 
 fn compute_span_us(frames: &[ExportFrame]) -> u64 {
@@ -589,6 +641,10 @@ fn export_frame_from_sample(
         runtime_uninstrumented_us: 0,
         top_system_idx: 0,
         top_system_us: 0,
+        gpu_us: None,
+        draw_calls: 0,
+        render_passes: 0,
+        damage_pct: None,
     })
 }
 
@@ -722,6 +778,7 @@ const _: () = {
     assert!(std::mem::size_of::<TopHostSpan>() <= 32);
     assert!(std::mem::size_of::<TopSystem>() <= 32);
     assert!(std::mem::size_of::<RestReclaimExport>() <= 32);
+    assert!(std::mem::size_of::<GpuTimingSummary>() <= 32);
     assert!(std::mem::size_of::<RingSummary>() <= 64);
     assert!(std::mem::size_of::<MemoryRow>() <= 128);
 };

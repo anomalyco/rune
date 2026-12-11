@@ -33,10 +33,11 @@ use crate::window::surface::{
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 
 mod frame;
+pub(super) mod gpu_telemetry;
 mod quiet;
 mod quiet_app;
 mod reacquire;
-mod settle;
+pub(super) mod settle;
 pub(in crate::window) mod settle_pace;
 #[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};

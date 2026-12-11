@@ -7,6 +7,10 @@ pub use rune_present::timing::fast_paths::{
     FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
     UploadRejectCounts,
 };
+pub use rune_present::timing::gpu::{
+    CompletedGpuTime, DamageFastPathSnapshot, DamageWholeReasons, FrameGpuStats, GpuMeta,
+    damage_area_pct,
+};
 pub use rune_present::timing::stage::{
     FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
     WindowKeyEvent,
