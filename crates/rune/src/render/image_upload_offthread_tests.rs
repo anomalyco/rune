@@ -3,8 +3,19 @@
 //! re-show, and zero-rewrite shelf growth (#6107).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
+
+/// Serializes tests that register live `Gpu` upload workers in the process-global uploader
+/// registry so broadcast `Image::warm()` calls, device-loss evictions, and half-write hooks from
+/// one test never cross-contaminate another parallel test.
+static GPU_UPLOAD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_gpu_upload_test() -> MutexGuard<'static, ()> {
+    GPU_UPLOAD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 use crate::pixels::{Backing, ImageAtlas};
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, cpu_boot};
@@ -55,6 +66,7 @@ fn assert_rgb_near(got: [u8; 4], want: [u8; 4], label: &str) {
 /// back exact pixels with 0 UI-thread texture creations, 0 UI-thread writes, and 0 UI-thread mips.
 #[test]
 fn warm_image_draws_on_first_frame_with_zero_ui_thread_gpu_work() {
+    let _serial = lock_gpu_upload_test();
     let Some(gpu) = Gpu::test_headless() else { return };
     let key = gpu.device_key().as_u64();
     let woken = Arc::new(AtomicBool::new(false));
@@ -115,6 +127,7 @@ fn warm_image_draws_on_first_frame_with_zero_ui_thread_gpu_work() {
 /// the placeholder underneath or the complete image matching its reference.
 #[test]
 fn never_draws_half_written_texture_during_upload_pause() {
+    let _serial = lock_gpu_upload_test();
     let Some(gpu) = Gpu::test_headless() else { return };
     let key = gpu.device_key().as_u64();
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -218,6 +231,7 @@ fn never_draws_half_written_texture_during_upload_pause() {
 /// in LRU and after eviction) draws each tile's exact pixels without bleeding another tile.
 #[test]
 fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
+    let _serial = lock_gpu_upload_test();
     let Some(gpu) = Gpu::test_headless() else { return };
     let key = gpu.device_key().as_u64();
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -330,6 +344,7 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
 /// and keeps `decoded_bytes() == 0` from the frame after its first upload.
 #[test]
 fn gpu_only_small_image_survives_shelf_growth_with_zero_rewrites_and_zero_redecodes() {
+    let _serial = lock_gpu_upload_test();
     let Some(gpu) = Gpu::test_headless() else { return };
     let cache = ImageCache::new(Arc::new(|| {}));
     let target_color = [230u8, 60, 190, 255];
@@ -434,6 +449,7 @@ fn gpu_only_small_image_survives_shelf_growth_with_zero_rewrites_and_zero_redeco
 /// `CpuPainter` renders standalone images with exact pixel parity.
 #[test]
 fn device_loss_invalidates_residency_and_cpu_painter_matches_gpu() {
+    let _serial = lock_gpu_upload_test();
     let Some(gpu) = Gpu::test_headless() else { return };
     let key = gpu.device_key().as_u64();
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -475,6 +491,7 @@ fn device_loss_invalidates_residency_and_cpu_painter_matches_gpu() {
 /// standalone image with exact pixel parity against the GPU.
 #[test]
 fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
+    let _serial = lock_gpu_upload_test();
     let Some(gpu) = Gpu::test_headless() else { return };
     let key = gpu.device_key().as_u64();
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -525,8 +542,21 @@ fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
     rt.set_srgb_blend(true);
     let target = Offscreen::with_format(&gpu.device, 64, 64, OFFSCREEN_FORMAT);
 
+    let _reset_gpu = rune_render::take_image_upload_thread_counters();
+    let _reset_mip = rune_image::take_sub_mip_builds_on_current_thread();
+
     rt.frame(0.0);
+    assert!(
+        rt.instances.iter().any(|i| i.params[1] == crate::render::KIND_IMAGE),
+        "resident gpu_only standalone image must emit a KIND_IMAGE instance on frame 0"
+    );
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let ui = rune_render::take_image_upload_thread_counters();
+    let ui_mips = rune_image::take_sub_mip_builds_on_current_thread();
+    assert_eq!(ui.textures_created, 0, "UI thread must create 0 textures for warmed gpu_only image");
+    assert_eq!(ui.texture_writes, 0, "UI thread must perform 0 writes for warmed gpu_only image");
+    assert_eq!(ui_mips, 0, "UI thread must build 0 sub-mips for warmed gpu_only image");
+    assert_eq!(ui.textures_adopted, 1, "UI thread must adopt warmed gpu_only texture in O(1)");
     let gpu_out = target.read(&gpu.device);
     let gpu_rgba = pixel_at(&gpu_out, 64, 32, 32);
     assert_rgb_near(gpu_rgba, color, "GPU gpu_only standalone readback");

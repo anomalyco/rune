@@ -340,3 +340,52 @@ fn second_warm_on_resident_gpu_only_image_does_not_reload_cpu_pixels() {
         "second warm() on resident image must not trigger reload wakes"
     );
 }
+
+#[test]
+fn dead_device_publish_preserves_gpu_only_cpu_pixels() {
+    const DEV_KEY: u64 = 0x7000_0005;
+    let (uploader, rx) = MockUploader::new(DEV_KEY);
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || {
+        wake_tx.send(()).ok();
+    }));
+    let png = {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 300, 200);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer
+            .write_image_data(&[110, 90, 200, 255].repeat(300 * 200))
+            .unwrap();
+        drop(writer);
+        out
+    };
+    let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
+    assert_eq!(img.wait(), Ok([300, 200]));
+    wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial decode wake");
+
+    img.warm();
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("warm enqueues payload");
+    let payloads = uploader.take_payloads();
+    assert_eq!(payloads.len(), 1);
+    uploader.alive.store(false, Ordering::Release);
+    assert!(
+        payloads[0]
+            .publish(DEV_KEY, Arc::downgrade(&uploader.alive), Arc::new(13u32))
+            .is_none(),
+        "publish on dead device must return None"
+    );
+    assert!(!img.is_resident_on(DEV_KEY));
+    assert!(
+        img.decoded_bytes() > 0,
+        "dead-device publish must not discard gpu_only CPU pixels"
+    );
+    assert!(
+        wake_rx.try_recv().is_err(),
+        "dead-device publish must not fire a bogus wake"
+    );
+}

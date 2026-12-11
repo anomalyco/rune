@@ -253,7 +253,7 @@ impl GpuOnlyImage {
         state.pixels.notify_all();
         if let Some(target_device) = state.gpu.take_pending_reload_device() {
             let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, target_device);
-        } else if state.gpu.warm_requested() {
+        } else if state.gpu.warm_requested() && !state.gpu.is_resident() {
             let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, None);
         }
     }

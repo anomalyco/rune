@@ -37,6 +37,9 @@ impl Renderer {
             }
             return self.refresh_layer_bindings(device);
         }
+        if !retain_cpu {
+            images.set_gpu_device_key(uploader_key);
+        }
         let staging = self.uploads.staging(device, queue);
         if staging.lost() != self.uploads.lost.1 {
             self.uploads.lost.1 = staging.lost();
@@ -153,7 +156,6 @@ impl Renderer {
         }
         self.prune_block_textures(images);
         if !retain_cpu {
-            images.set_gpu_device_key(uploader_key);
             images.release_cpu_pages();
         }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }

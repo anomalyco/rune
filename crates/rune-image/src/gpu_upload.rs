@@ -276,9 +276,9 @@ impl GpuResidentSlot {
         generation: u64,
         alive: Weak<AtomicBool>,
         handle: GpuImageHandle,
-    ) {
+    ) -> bool {
         let mut dropped = Vec::new();
-        {
+        let published = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             dropped.extend(Self::prune_dead(&mut inner, &self.resident_device));
             inner
@@ -300,13 +300,16 @@ impl GpuResidentSlot {
                     alive,
                 });
                 self.resident_device.store(device_key, Ordering::Release);
+                true
             } else {
                 dropped.push(handle);
                 let next = inner.entries.last().map_or(0, |e| e.device_key);
                 self.resident_device.store(next, Ordering::Release);
+                false
             }
-        }
+        };
         drop(dropped);
+        published
     }
 
     /// Clears an aborted or failed in-flight upload attempt so a later draw or `warm()` can retry.
@@ -422,7 +425,9 @@ impl GpuUploadPayload {
         handle: GpuImageHandle,
     ) -> Option<Weak<GpuResidentSlot>> {
         let slot = self.slot.upgrade()?;
-        slot.publish(device_key, self.generation, alive, handle);
+        if !slot.publish(device_key, self.generation, alive, handle) {
+            return None;
+        }
         if let Some(gpu_only) = &self.gpu_only {
             gpu_only.release_cpu(&self.decoded);
         }
