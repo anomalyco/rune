@@ -45,7 +45,11 @@ fn push_unique_paths(out: &mut Vec<PathBuf>, paths: impl IntoIterator<Item = Pat
 
 /// Resolves fallback font files for `SCRIPT_FONTS[index]`, falling back to built-in Windows
 /// families if DirectWrite yields no local file even after neutral-locale retries.
-pub(super) fn script_fallback_paths(index: usize, ch: char, locale: Option<&str>) -> Vec<PathBuf> {
+pub(super) fn script_fallback_paths(
+    #[cfg_attr(not(windows), allow(unused_variables))] index: usize,
+    ch: char,
+    locale: Option<&str>,
+) -> Vec<PathBuf> {
     let mut files: Vec<_> = super::platform::fallback_family_files(&[ch], locale)
         .into_iter()
         .take(16)
@@ -59,8 +63,6 @@ pub(super) fn script_fallback_paths(index: usize, ch: char, locale: Option<&str>
             files = super::platform::family_files(defaults).into_iter().take(16).collect();
         }
     }
-    #[cfg(not(windows))]
-    let _ = index;
     files
 }
 
@@ -159,7 +161,21 @@ impl TextSystem {
         if let Some(should_enqueue) = self.begin_async(slot) {
             if should_enqueue {
                 let job = make_job(self, arg);
-                self.fallbacks.async_load.enqueue(job);
+                let script_rollback = match &job {
+                    FallbackJob::Script { index, also_mono_scripts, .. } => Some((*index, *also_mono_scripts)),
+                    _ => None,
+                };
+                if !self.fallbacks.async_load.enqueue(job) {
+                    if let Some(s) = slot {
+                        self.fallbacks.async_load.clear_pending(s);
+                    }
+                    if let Some((index, also_mono)) = script_rollback {
+                        self.fallbacks.async_load.clear_script_pending(index);
+                        if also_mono {
+                            self.fallbacks.async_load.clear_pending(FallbackSlot::MonoScripts);
+                        }
+                    }
+                }
             }
             return false;
         }
@@ -294,6 +310,10 @@ impl TextSystem {
     }
 
     pub(super) fn load_script_fallback_maybe_async(&mut self, index: usize, ch: char, locale: Option<&str>) {
+        if self.fallbacks.async_load.is_script_pending(index) {
+            self.has_unresolved_fallback = true;
+            return;
+        }
         let needs_mono = self.mono_scripts.is_none() && matches!(fallback::SCRIPT_FONTS[index].script, b"Arab" | b"Hebr");
         let cached = try_cached_fallback_entries(&[ch], locale, 16).and_then(|entries| {
             let mono = if needs_mono { Some(FontSource::Preloaded(try_cached_family_entries(fallback::MONO_SCRIPT_FAMILIES)?)) } else { None };
@@ -645,5 +665,63 @@ impl TextSystem {
             self.sync_cjk_fallbacks();
             self.drop_shaped_if_unresolved();
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn failed_async_enqueue_rolls_back_pending_script_and_slot_bits() {
+        let arab_idx = fallback::SCRIPT_FONTS
+            .iter()
+            .position(|f| f.script == b"Arab")
+            .expect("Arab script entry");
+        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
+        ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+        ts.fallbacks.async_load.fail_enqueue = true;
+
+        let resolved = ts.resolve_three_tier(
+            None,
+            (),
+            Option::<()>::None,
+            |ts, ()| {
+                ts.fallbacks.async_load.mark_script_pending(arab_idx);
+                FallbackJob::Script {
+                    index: arab_idx,
+                    sample: 'گ',
+                    locale: Some("pa-Arab-PK".to_owned()),
+                    also_mono_scripts: ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts),
+                }
+            },
+            |()| unreachable!("async path must not sync-load"),
+            |_, ()| false,
+        );
+        assert!(!resolved);
+        assert!(
+            !ts.fallbacks.async_load.is_script_pending(arab_idx),
+            "failed worker enqueue must roll back the pending script bit"
+        );
+        assert!(
+            !ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts),
+            "failed worker enqueue must roll back FallbackSlot::MonoScripts"
+        );
+
+        let math_resolved = ts.resolve_three_tier(
+            Some(FallbackSlot::Math),
+            (),
+            Option::<()>::None,
+            |_, ()| FallbackJob::Math,
+            |()| unreachable!("async path must not sync-load"),
+            |_, ()| false,
+        );
+        assert!(!math_resolved);
+        assert!(
+            !ts.fallbacks.async_load.is_pending(FallbackSlot::Math),
+            "failed worker enqueue must roll back pending slot state"
+        );
     }
 }

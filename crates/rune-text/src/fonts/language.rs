@@ -84,9 +84,9 @@ pub(crate) fn of_text(text: &str, chosen: Option<Language>) -> Option<Language> 
 /// script language differs from `default_language`. Single-paragraph and ASCII texts return an
 /// empty `overrides` vector with zero allocations.
 ///
-/// Detecting per paragraph (split on `\n` or `\u{2029}`) prevents a single Japanese kana or Korean
-/// Hangul character in one paragraph from hijacking Han glyph selection in separate Simplified or
-/// Traditional Chinese paragraphs.
+/// Detecting per paragraph (split on `\n`, `\r`, or `\u{2029}`, keeping `\r\n` as one break)
+/// prevents a single Japanese kana or Korean Hangul character in one paragraph from hijacking Han
+/// glyph selection in separate Simplified or Traditional Chinese paragraphs.
 pub(crate) fn paragraph_languages(
     text: &str,
     chosen: Option<Language>,
@@ -94,15 +94,26 @@ pub(crate) fn paragraph_languages(
     if text.is_ascii() {
         return (chosen, Vec::new());
     }
-    if !text.contains(['\n', '\u{2029}']) {
+    if !text.contains(['\n', '\r', '\u{2029}']) {
         return (of_text(text, chosen), Vec::new());
     }
     let mut default: Option<Option<Language>> = None;
     let mut overrides: Vec<(std::ops::Range<usize>, Option<Language>)> = Vec::new();
+    let bytes = text.as_bytes();
     let mut start = 0usize;
-    for para in text.split_inclusive(['\n', '\u{2029}']) {
-        let end = start + para.len();
-        let lang = of_text(para, chosen);
+    while start < text.len() {
+        let rest = &text[start..];
+        let end = match rest.find(['\n', '\r', '\u{2029}']) {
+            Some(rel) => {
+                let mut e = start + rel + rest[rel..].chars().next().map_or(1, char::len_utf8);
+                if bytes[start + rel] == b'\r' && bytes.get(e) == Some(&b'\n') {
+                    e += 1;
+                }
+                e
+            }
+            None => text.len(),
+        };
+        let lang = of_text(&text[start..end], chosen);
         let base = *default.get_or_insert(lang);
         if lang != base {
             match overrides.last_mut() {
@@ -321,6 +332,25 @@ mod tests {
         assert_eq!(lang_at(def, &ovs, 0), ja);
         assert_eq!(lang_at(def, &ovs, zh_start), zh_cn);
         assert_eq!(lang_at(def, &ovs, ko_start), ko);
+
+        // Lone CR (`\r`) splits paragraphs just like `\n` so kana before `\r` never selects
+        // Japanese forms for Han after `\r`.
+        let cr_text = "日本語のテスト\r繁體中文：直骨角次令海\r한국어 漢字";
+        let cr_zh = cr_text.find("繁體中文").unwrap();
+        let cr_ko = cr_text.find("한국어").unwrap();
+        let (def, ovs) = paragraph_languages(cr_text, zht);
+        assert_eq!(lang_at(def, &ovs, 0), ja);
+        assert_eq!(lang_at(def, &ovs, cr_zh), zht);
+        assert_eq!(lang_at(def, &ovs, cr_ko), ko);
+        let (def, ovs) = paragraph_languages(cr_text, en);
+        assert_eq!(lang_at(def, &ovs, 0), ja);
+        assert_eq!(lang_at(def, &ovs, cr_zh), zh_cn);
+        assert_eq!(lang_at(def, &ovs, cr_ko), ko);
+
+        // CRLF (`\r\n`) stays one atomic break with no spurious override on the `\n` byte.
+        let (def, ovs) = paragraph_languages("日本語のテスト\r\n日本語のテスト", zht);
+        assert_eq!(def, ja);
+        assert!(ovs.is_empty());
 
         // Single-paragraph Japanese sentence stays unified with zero overrides.
         let (def, ovs) = paragraph_languages("設定を開く", zht);

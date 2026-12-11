@@ -143,13 +143,15 @@ pub(crate) fn is_math_symbol(ch: char) -> bool {
 }
 
 /// Standalone non-connecting symbol whose adjacent glyphs must keep a visible ink gap
-/// (mathematical operators, arrows, technical/keyboard symbols, misc symbols, and dingbats).
+/// (mathematical operators, arrows, technical/keyboard symbols, misc symbols, dingbats, and
+/// enclosing keycap sequences such as `1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}`).
 /// Excludes box-drawing (`U+2500..=U+257F`), block elements (`U+2580..=U+259F`), and Braille
 /// (`U+2800..=U+28FF`) which intentionally join edge-to-edge.
 pub(crate) fn is_collision_guarded_symbol(ch: char) -> bool {
     matches!(
         ch as u32,
-        0x2190..=0x21FF
+        0x20E3
+            | 0x2190..=0x21FF
             | 0x2200..=0x22FF
             | 0x2300..=0x23FF
             | 0x2600..=0x27FF

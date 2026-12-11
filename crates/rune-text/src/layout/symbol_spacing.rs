@@ -6,7 +6,8 @@ use std::ops::Range;
 use parley::{GlyphRun, Layout, PositionedLayoutItem};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
 use crate::Ink;
 use crate::fonts::fallback;
@@ -88,6 +89,32 @@ fn glyph_bounds(
     pen.finish()
 }
 
+/// Horizontal ink bounds `(x_min, x_max)` in px across COLR, TrueType/CFF outline, and embedded
+/// colour bitmap (`sbix`/`CBDT`) glyphs so emoji keycap sequences (`1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}`)
+/// and colour dingbats measure their actual rendered width.
+fn glyph_x_bounds(
+    font_ref: &FontRef<'_>,
+    outlines: &OutlineGlyphCollection<'_>,
+    gid: u32,
+    size: f32,
+    coords: &[NormalizedCoord],
+    has_colr: bool,
+    has_bitmap: bool,
+) -> Option<(f32, f32)> {
+    if has_colr
+        && let Some(b) = crate::raster::colr::bounds(font_ref, gid, size, LocationRef::new(coords))
+    {
+        return Some((b.x_min, b.x_max));
+    }
+    if let Some([x_min, _, x_max, _]) = glyph_bounds(outlines, gid, size, coords) {
+        return Some((x_min, x_max));
+    }
+    if has_bitmap {
+        return crate::raster::bitmap::color_bounds_x(font_ref, gid, size);
+    }
+    None
+}
+
 struct ClusterBox {
     range: Range<usize>,
     ink_left: f32,
@@ -145,6 +172,9 @@ pub(crate) fn merge_symbol_spacing(
                 .map(|c| NormalizedCoord::from_bits(c.to_bits()))
                 .collect();
             let outlines = font_ref.outline_glyphs();
+            let has_colr = font_ref.table_data(Tag::new(b"COLR")).is_some();
+            let has_bitmap = font_ref.table_data(Tag::new(b"sbix")).is_some()
+                || font_ref.table_data(Tag::new(b"CBDT")).is_some();
             let mut pen_x = glyph_run.offset();
             for cl in run.visual_clusters() {
                 let range = cl.text_range();
@@ -156,9 +186,15 @@ pub(crate) fn merge_symbol_spacing(
                 let mut gx = pen_x;
                 if !is_ws {
                     for g in cl.glyphs() {
-                        if let Some([x_min, _, x_max, _]) =
-                            glyph_bounds(&outlines, g.id, font_size, &coords)
-                        {
+                        if let Some((x_min, x_max)) = glyph_x_bounds(
+                            &font_ref,
+                            &outlines,
+                            g.id,
+                            font_size,
+                            &coords,
+                            has_colr,
+                            has_bitmap,
+                        ) {
                             ink_left = ink_left.min(gx + g.x + x_min);
                             ink_right = ink_right.max(gx + g.x + x_max);
                         }
@@ -206,15 +242,18 @@ pub(crate) fn merge_symbol_spacing(
 }
 
 /// Computes adjusted Y-down glyph offsets for `glyph_run` when stacked above/below combining marks
-/// vertically collide in a font lacking `mark`/`mkmk` GPOS anchors (such as `a\u{0308}\u{0304}` or
-/// `\u{00E4}\u{0304}` in monospace faces).
+/// vertically collide in a font lacking `mark`/`mkmk` GPOS anchors (such as `a\u{0308}\u{0304}`,
+/// `\u{00E4}\u{0304}`, or RTL Arabic/Hebrew stacked diacritics).
 ///
-/// Returns `None` on runs without zero-advance marks, RTL runs, or runs whose marks are already
-/// cleanly separated by GPOS, paying zero outline-inspection cost on ordinary text.
+/// Handles both LTR runs (visual order = logical order: `[base, mark1, mark2]`) and RTL runs
+/// (visual order = reversed logical order: `[mark2, mark1, base]`), returning offsets indexed in
+/// `glyph_run.glyphs()` visual order. Returns `None` on runs without zero-advance marks or runs
+/// whose marks are already cleanly separated by GPOS, paying zero outline-inspection cost on
+/// ordinary text.
 pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f32>> {
     let run = glyph_run.run();
     let font_size = run.font_size();
-    if run.is_rtl() || crate::is_hidden_size(font_size) || font_size <= 0.0 {
+    if crate::is_hidden_size(font_size) || font_size <= 0.0 {
         return None;
     }
     let mut has_zero_adv = false;
@@ -240,28 +279,32 @@ pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f3
     let above_thresh = ABOVE_MARK_MIN_EM * font_size;
     let below_thresh = BELOW_MARK_MAX_EM * font_size;
 
-    let mut ys = Vec::with_capacity(count);
+    let glyphs: Vec<_> = glyph_run.glyphs().collect();
+    let is_rtl = run.is_rtl();
+    let mut ys = vec![0.0f32; glyphs.len()];
     let mut any_adjusted = false;
     // Current cluster's vertical ink envelope `(top, bottom)` in Y-down px relative to baseline.
     let mut env: Option<(f32, f32)> = None;
-    for g in glyph_run.glyphs() {
+    for step in 0..glyphs.len() {
+        let idx = if is_rtl { glyphs.len() - 1 - step } else { step };
+        let g = glyphs[idx];
         let b = glyph_bounds(&outlines, g.id, font_size, &coords);
         if g.advance > 0.0 {
             env = b.map(|[_, y_min, _, y_max]| (g.y - y_max, g.y - y_min));
-            ys.push(g.y);
+            ys[idx] = g.y;
             continue;
         }
         let mut y = g.y;
         if let (Some([_, y_min, _, y_max]), Some((env_top, env_bot))) = (b, env) {
             let m_top = y - y_max;
             let m_bot = y - y_min;
-            if y_min >= above_thresh {
+            if m_bot <= -above_thresh {
                 if m_bot + min_gap > env_top && m_top < env_bot && env_top < -above_thresh {
                     y += (env_top - min_gap) - m_bot;
                     any_adjusted = true;
                 }
                 env = Some((env_top.min(y - y_max), env_bot));
-            } else if y_max <= below_thresh {
+            } else if m_top >= -below_thresh {
                 if m_top - min_gap < env_bot && m_bot > env_top && env_bot > -below_thresh {
                     y += (env_bot + min_gap) - m_top;
                     any_adjusted = true;
@@ -269,7 +312,7 @@ pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f3
                 env = Some((env_top, env_bot.max(y - y_min)));
             }
         }
-        ys.push(y);
+        ys[idx] = y;
     }
     any_adjusted.then_some(ys)
 }
@@ -367,5 +410,126 @@ mod tests {
         assert!(crate::fonts::fallback::is_collision_guarded_symbol('≤'));
         assert!(crate::fonts::fallback::is_collision_guarded_symbol('✂'));
         assert!(crate::fonts::fallback::is_collision_guarded_symbol('⌫'));
+        assert!(crate::fonts::fallback::is_collision_guarded_symbol('\u{20E3}'));
+    }
+
+    #[test]
+    fn rtl_stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
+        let mut ts = TextSystem::new_local(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
+        // U+202E (RLO) forces an RTL bidi run so HarfBuzz/Parley emit marks before their base in
+        // visual order (`[mark2, mark1, base]`).
+        for sample in ["\u{202E}a\u{0308}\u{0304}\u{202C}", "\u{202E}\u{00E4}\u{0304}\u{202C}"] {
+            let layout = ts.layout_rich(sample, &[], TextStyle::new(14.0, 400.0).mono(), 1.5, None);
+            let mut found_rtl_run = false;
+            for line in layout.lines() {
+                for item in line.items() {
+                    let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                    let run = gr.run();
+                    if !run.is_rtl() {
+                        continue;
+                    }
+                    let glyphs: Vec<_> = gr.glyphs().collect();
+                    if glyphs.len() < 2 {
+                        continue;
+                    }
+                    let ys = run_mark_y_offsets(&gr).expect("RTL stacked marks should adjust y");
+                    let font = run.font();
+                    let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+                    let outlines = font_ref.outline_glyphs();
+                    assert_eq!(ys.len(), glyphs.len());
+                    // Filter to drawn glyphs (skipping any empty bidi-control glyphs). In RTL visual
+                    // order, index 0 is the outer stacked mark and index 1 is the inner mark or base.
+                    let drawn: Vec<(f32, [f32; 4])> = glyphs
+                        .iter()
+                        .zip(&ys)
+                        .filter_map(|(g, &y)| {
+                            glyph_bounds(&outlines, g.id, run.font_size(), &[]).map(|b| (y, b))
+                        })
+                        .collect();
+                    assert!(drawn.len() >= 2, "expected at least 2 drawn RTL glyphs for {sample:?}");
+                    let mark_bot = drawn[0].0 - drawn[0].1[1];
+                    let prev_top = drawn[1].0 - drawn[1].1[3];
+                    assert!(
+                        mark_bot <= prev_top - 0.5,
+                        "RTL stacked mark overlapped for {sample:?}: mark_bot={mark_bot}, prev_top={prev_top}"
+                    );
+                    found_rtl_run = true;
+                }
+            }
+            assert!(found_rtl_run, "expected shaped RTL glyph run for {sample:?}");
+        }
+    }
+
+    #[test]
+    fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
+        use std::sync::Arc;
+
+        use parley::fontique::Blob;
+
+        use crate::fonts::system_fonts::register_blob;
+        use crate::fonts::system_fonts::tests::make_test_font;
+
+        // Build a deterministic keycap font where U+20E3 (gid 6) is a zero-advance enclosing box
+        // whose outline extends past the digit advance, mimicking Windows Segoe UI Emoji keycaps.
+        let mut font_bytes = make_test_font(
+            "KeycapTest",
+            &['\u{0001}', '\u{0002}', '\u{0003}', '1', '2', '\u{20E3}'],
+            false,
+        );
+        let num_tables = u16::from_be_bytes([font_bytes[4], font_bytes[5]]) as usize;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if &font_bytes[rec..rec + 4] == b"hmtx" {
+                let off = u32::from_be_bytes(font_bytes[rec + 8..rec + 12].try_into().unwrap()) as usize;
+                // Zero advanceWidth for gid 6 (U+20E3) so it overflows the preceding digit's advance.
+                font_bytes[off + 6 * 4] = 0;
+                font_bytes[off + 6 * 4 + 1] = 0;
+                break;
+            }
+        }
+
+        let mut ts = TextSystem::new_local(&[], ("KeycapTest", "KeycapTest"));
+        register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, Blob::new(Arc::new(font_bytes)));
+        ts.apply_emoji_family(Some("KeycapTest"));
+
+        let text = "1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}";
+        let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 1.5, None);
+
+        let mut clusters: Vec<(f32, f32)> = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let run = gr.run();
+                let font = run.font();
+                let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+                let outlines = font_ref.outline_glyphs();
+                let mut pen_x = gr.offset();
+                for cl in run.visual_clusters() {
+                    let mut left = f32::INFINITY;
+                    let mut right = f32::NEG_INFINITY;
+                    let mut gx = pen_x;
+                    for g in cl.glyphs() {
+                        if let Some([x_min, _, x_max, _]) =
+                            glyph_bounds(&outlines, g.id, run.font_size(), &[])
+                        {
+                            left = left.min(gx + g.x + x_min);
+                            right = right.max(gx + g.x + x_max);
+                        }
+                        gx += g.advance;
+                    }
+                    pen_x += cl.advance();
+                    if left.is_finite() && right.is_finite() {
+                        clusters.push((left, right));
+                    }
+                }
+            }
+        }
+        assert_eq!(clusters.len(), 2, "expected two keycap clusters");
+        assert!(
+            clusters[0].1 + 0.5 <= clusters[1].0,
+            "adjacent keycaps collided: first_max={}, second_min={}",
+            clusters[0].1,
+            clusters[1].0
+        );
     }
 }

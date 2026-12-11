@@ -475,14 +475,61 @@ mod tests {
     #[test]
     fn tibetan_dz_resolves_fallback_and_preserves_map_characters_scale() {
         let files = fallback_family_files(&['\u{0F40}', '\u{0F56}'], Some("dz"));
-        if files.is_empty() {
-            return;
-        }
-        if files.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains("himalaya")) {
-            let scale = crate::fonts::optical_scale::scale_for_family("Microsoft Himalaya");
-            if let Some(factor) = scale {
-                assert!(factor > 1.0, "expected Microsoft Himalaya MapCharacters scale > 1.0, got {factor}");
+        assert!(!files.is_empty(), "dz Tibetan must resolve a local fallback font on Windows");
+        assert!(
+            files.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains("himalaya")),
+            "expected Microsoft Himalaya for Windows dz Tibetan fallback, got {files:?}"
+        );
+        let factor = crate::fonts::optical_scale::scale_for_family("Microsoft Himalaya")
+            .expect("Microsoft Himalaya fallback must record DirectWrite MapCharacters scale");
+        assert!(
+            factor > 1.0,
+            "expected Microsoft Himalaya MapCharacters scale > 1.0, got {factor}"
+        );
+
+        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
+        ts.set_language(Language::parse("dz").ok());
+        let sample = "Latin \u{0F40}\u{0F56}\u{0F7C}\u{0F51}";
+        let base_pt = 13.0;
+        let dpi_scale = 1.5;
+        let layout = ts.layout_rich(sample, &[], TextStyle::new(base_pt, 400.0), dpi_scale, None);
+        let mut saw_tibetan = false;
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let run = gr.run();
+                if sample[run.text_range()].contains('\u{0F40}') {
+                    saw_tibetan = true;
+                    assert!(
+                        (run.font_size() - base_pt * dpi_scale * factor).abs() < 0.05,
+                        "expected Tibetan fallback run to apply recorded {factor}x scale: got {}",
+                        run.font_size()
+                    );
+                }
             }
         }
+        assert!(saw_tibetan, "expected shaped Tibetan fallback run");
+
+        // Explicitly choosing Microsoft Himalaya must NOT apply the fallback optical scale.
+        let tibetan = "\u{0F40}\u{0F56}\u{0F7C}\u{0F51}";
+        let explicit_style = TextStyle::new(base_pt, 400.0)
+            .family(rune_core::tok::Family::Named("Microsoft Himalaya"));
+        let explicit_layout = ts.layout_rich(tibetan, &[], explicit_style, dpi_scale, None);
+        let mut saw_explicit = false;
+        for line in explicit_layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let run = gr.run();
+                if tibetan[run.text_range()].contains('\u{0F40}') {
+                    saw_explicit = true;
+                    assert!(
+                        (run.font_size() - base_pt * dpi_scale).abs() < 0.05,
+                        "explicit Microsoft Himalaya run must stay unscaled: got {}",
+                        run.font_size()
+                    );
+                }
+            }
+        }
+        assert!(saw_explicit, "expected shaped explicit Microsoft Himalaya run");
     }
 }

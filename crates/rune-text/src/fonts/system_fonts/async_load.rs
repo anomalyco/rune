@@ -283,6 +283,8 @@ pub(super) struct AsyncFallbacks {
     #[cfg(not(windows))]
     #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub(super) emoji_wanted_with_symbols: bool,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fail_enqueue: bool,
 }
 
 impl AsyncFallbacks {
@@ -356,6 +358,15 @@ impl AsyncFallbacks {
         true
     }
 
+    /// Resets `slot` back to `Idle` if an async job failed to enqueue.
+    #[inline]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_pending(&mut self, slot: FallbackSlot) {
+        if self.slots[slot.index()] == SlotLoadState::Pending {
+            self.slots[slot.index()] = SlotLoadState::Idle;
+        }
+    }
+
     /// Records that `slot`'s fonts arrived; true when its load had been in flight (so a frame
     /// that finished registering them has something to redraw).
     #[inline]
@@ -375,6 +386,10 @@ impl AsyncFallbacks {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn enqueue(&mut self, job: FallbackJob) -> bool {
+        #[cfg(test)]
+        if self.fail_enqueue {
+            return false;
+        }
         if !system_fonts_enabled() {
             return false;
         }

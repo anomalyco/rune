@@ -720,7 +720,9 @@ impl TextSystem {
             SpanMap::empty()
         };
         let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
-        let font_scales = crate::fonts::optical_scale::corrections(&layout, scale);
+        let font_scales = crate::fonts::optical_scale::corrections(&layout, scale, |at, family_key| {
+            self.is_explicit_family_at(at, family_key, style.family, &flat_styles, &mono_spans, &script_runs)
+        });
         let weights = if system {
             system_weight::corrections(&mut self.system_faces, &mut self.font_cx, &self.font_files, &layout, wanted)
         } else {

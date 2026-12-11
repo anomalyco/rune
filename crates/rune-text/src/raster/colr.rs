@@ -27,6 +27,33 @@ pub(crate) fn rasterize(
     Some((pixels, at))
 }
 
+/// Y-up pixel bounding box of COLR v1/v0 `glyph` at `size` px, or `None` when `font` has no
+/// COLR entry (or no clip box / outline layers) for it.
+pub(crate) fn bounds(
+    font: &skrifa::FontRef<'_>,
+    glyph: u32,
+    size: f32,
+    location: LocationRef<'_>,
+) -> Option<BoundingBox> {
+    let color = font.color_glyphs().get(GlyphId::new(glyph))?;
+    let upem = font.head().ok()?.units_per_em() as f32;
+    if upem <= 0.0 || !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let scale = size / upem;
+    let outlines = font.outline_glyphs();
+    color.bounding_box(location, Size::new(size)).or_else(|| {
+        let mut bp = BoundsPainter {
+            location,
+            outlines,
+            transforms: vec![Transform { xx: scale, yx: 0.0, xy: 0.0, yy: scale, dx: 0.0, dy: 0.0 }],
+            bounds: None,
+        };
+        color.paint(location, &mut bp).ok()?;
+        bp.bounds
+    })
+}
+
 /// Glyph `glyph` of `font` as COLR v1 or v0 RGBA8 bytes at `size` px.
 pub(crate) fn rasterize_rgba(
     font: &skrifa::FontRef<'_>,
@@ -43,18 +70,7 @@ pub(crate) fn rasterize_rgba(
     }
     let scale = size / upem;
     let outlines = font.outline_glyphs();
-    let bounds = color
-        .bounding_box(location, Size::new(size))
-        .or_else(|| {
-            let mut bp = BoundsPainter {
-                location,
-                outlines: outlines.clone(),
-                transforms: vec![Transform { xx: scale, yx: 0.0, xy: 0.0, yy: scale, dx: 0.0, dy: 0.0 }],
-                bounds: None,
-            };
-            color.paint(location, &mut bp).ok()?;
-            bp.bounds
-        })
+    let bounds = bounds(font, glyph, size, location)
         .or_else(|| {
             // No clip box and no outline layers: fall back to the em square across the advance.
             let advance = font.glyph_metrics(Size::new(size), location).advance_width(GlyphId::new(glyph))?;
