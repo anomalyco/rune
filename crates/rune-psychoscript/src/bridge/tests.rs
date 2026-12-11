@@ -407,6 +407,7 @@ fn key_pool_retained_bytes_tracks_interned_strings_and_respects_caps() {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn val_token_round_trips_inline_without_valbuf_slots_and_preserves_js_semantics() {
     assert_eq!(Val::MAX_TOKEN, (1u64 << 47) - 1);
     assert_eq!(Val::UI_TOKEN_BIT | Val::MAX_TOKEN, psychoscript::TOKEN_MASK);
@@ -485,6 +486,7 @@ return max;
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn host_ctx_presized_objects_arrays_and_array_len_dense_and_sparse() {
     let mut session = Session::start(psychoscript::Limits::default())
         .map_err(crate::ScriptError::from)

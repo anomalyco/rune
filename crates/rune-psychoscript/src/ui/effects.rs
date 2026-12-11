@@ -100,6 +100,7 @@ impl Gradient {
             return e;
         };
         #[cfg(test)]
+        #[cfg(feature = "compiler")]
         APPLIED.with(|a| a.borrow_mut().push((geometry, self.colors.clone())));
         let last = (self.colors.len() - 1) as f32;
         let stops: Vec<(f32, Color)> = self
@@ -125,6 +126,7 @@ pub(crate) enum Geometry {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 thread_local! {
     /// Every gradient [`Gradient::apply`] painted on this thread, for tests: Rune has no public
     /// read of an element's gradient.
@@ -218,5 +220,6 @@ pub(crate) fn hover_seconds(n: f64) -> Result<Anim, String> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "effects_tests.rs"]
 mod tests;

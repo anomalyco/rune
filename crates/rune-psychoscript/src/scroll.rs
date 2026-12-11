@@ -267,16 +267,19 @@ impl ScrollState {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn last_len(&self) -> usize {
         self.last.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "scroll_tests.rs"]
 mod tests;

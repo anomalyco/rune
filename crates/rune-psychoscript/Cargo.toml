@@ -6,27 +6,42 @@ license.workspace = true
 description = "Sandboxed pure-Rust PsychoScript (JS/TS) scripting for Rune UIs, with direct element builders, native Promises, async task scheduling, and hot reload."
 
 [features]
-default = ["runtime"]
-# Full Rune UI scripting runtime (`Script`, `@rune/ui`, tasks, workers). Disable (`default-features = false`)
-# in build scripts that only need `precompile_module` / `Sources` without pulling in `rune`/`wgpu`/`winit`.
+default = ["runtime", "compiler"]
+# Full Rune UI scripting runtime (`Script`, `@rune/ui`, tasks, workers). Disable (`default-features = false`,
+# enabling `compiler`) in build scripts that only need `precompile_module` / `Sources` without pulling in
+# `rune`/`wgpu`/`winit`.
 runtime = ["dep:rune", "dep:rustc-hash"]
+# In-process JS/TS/JSX/TSX transform and bytecode compilation (`oxc_*` + `psychoscript/compiler`).
+# Disable (`default-features = false`, enabling `runtime`) for lean precompiled-`.psbc`-only builds.
+compiler = [
+    "psychoscript/compiler",
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_ast_visit",
+    "dep:oxc_parser",
+    "dep:oxc_span",
+    "dep:oxc_syntax",
+]
 # `Script::watch`: reload a script folder when a file in it is saved (notify; native only).
-watch = ["runtime", "dep:notify"]
+watch = ["runtime", "compiler", "dep:notify"]
 # Decoding script values into host records via serde_json (`Data::decode`, `Data::to_json`, `Data::from_json`).
 serde = ["runtime", "dep:serde", "dep:serde_json"]
 
 [dependencies]
-oxc_allocator = "0.159"
-oxc_ast = "0.159"
-oxc_ast_visit = "0.159"
-oxc_parser = { version = "0.159", default-features = false }
-oxc_span = "0.159"
-oxc_syntax = "0.159"
+oxc_allocator = { version = "0.159", optional = true }
+oxc_ast = { version = "0.159", optional = true }
+oxc_ast_visit = { version = "0.159", optional = true }
+oxc_parser = { version = "0.159", default-features = false, optional = true }
+oxc_span = { version = "0.159", optional = true }
+oxc_syntax = { version = "0.159", optional = true }
 psychoscript = { workspace = true }
 rune = { workspace = true, optional = true }
 rustc-hash = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+
+[build-dependencies]
+psychoscript = { workspace = true, features = ["compiler"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 notify = { version = "8.2", optional = true }

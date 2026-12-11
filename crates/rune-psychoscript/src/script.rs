@@ -783,17 +783,21 @@ impl Inner {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "script_tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "reduced_motion_tests.rs"]
 mod reduced_motion_tests;
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "router_tests.rs"]
 mod router_tests;
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "retained_tests.rs"]
 mod retained_tests;

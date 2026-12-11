@@ -299,5 +299,6 @@ pub(crate) fn take_root_opt(ctx: &HostCtx<'_>, out: Val) -> Result<Option<El>, S
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "functions_tests.rs"]
 mod tests;

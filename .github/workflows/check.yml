@@ -51,6 +51,11 @@ jobs:
         run: |
           cargo check -p rune --no-default-features --lib --tests
           cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
+      - name: Test rune-psychoscript feature matrix (no-compiler, compiler-only, stripped .psbc)
+        run: |
+          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
+          cargo test --locked -p rune-psychoscript --all-features --no-fail-fast -- sources::tests::precompile_module_stripped
 
   windows-check:
     runs-on: windows-latest

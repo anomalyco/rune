@@ -41,3 +41,9 @@ jobs:
           cargo clippy -p rune-theme-opencode --lib --no-deps -- -D warnings
       - name: Clippy rune-i18n (wasm32-unknown-unknown)
         run: cargo clippy --locked -p rune-i18n --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
+      - name: Clippy rune-psychoscript feature matrix
+        run: |
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --tests --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features compiler --all-targets --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --all-features --all-targets --no-deps -- -D warnings

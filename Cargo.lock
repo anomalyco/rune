@@ -3965,11 +3965,12 @@ dependencies = [
 [[package]]
 name = "psychoscript"
 version = "0.7.0"
-source = "git+https://github.com/anomalyco/psychoscript?rev=4e1afbf68af95a3fcd8de66a0a7c6d7f5f78c6c8#4e1afbf68af95a3fcd8de66a0a7c6d7f5f78c6c8"
+source = "git+https://github.com/anomalyco/psychoscript?rev=dfc1b18fcb6ec4336834221f3f1aa68fb0b629a8#dfc1b18fcb6ec4336834221f3f1aa68fb0b629a8"
 dependencies = [
  "hashbrown 0.17.1",
  "icu_locale_core",
  "idna_adapter",
+ "js-sys",
  "libc",
  "memchr",
  "num-bigint",

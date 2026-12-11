@@ -515,5 +515,6 @@ fn append_event_tag(out: &mut String, event_tag: Option<u64>) {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "view_tests.rs"]
 mod tests;

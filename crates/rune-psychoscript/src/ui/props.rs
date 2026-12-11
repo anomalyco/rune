@@ -256,5 +256,6 @@ fn with_some<T>(e: &mut El, val: Option<T>, f: impl FnOnce(El, T) -> El) {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "props_tests.rs"]
 mod tests;

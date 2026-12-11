@@ -315,6 +315,7 @@ impl Inner {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn has_spare_for_test(&self) -> bool {
         self.spare.borrow().is_some()
     }

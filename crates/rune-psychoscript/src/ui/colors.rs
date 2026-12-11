@@ -77,6 +77,7 @@ impl ColorCache {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn key_addr(&self, name: &str) -> Option<usize> {
         self.entries
             .get_key_value(name)
@@ -84,6 +85,7 @@ impl ColorCache {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

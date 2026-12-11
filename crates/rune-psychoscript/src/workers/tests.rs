@@ -1,14 +1,18 @@
 use super::*;
+#[cfg(feature = "compiler")]
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+#[cfg(feature = "compiler")]
 use std::rc::Rc;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, mpsc};
 use std::time::Duration;
 
+#[cfg(feature = "compiler")]
 use rune::{Cx, Env, Runtime};
 
+#[cfg(feature = "compiler")]
 use crate::{ScriptOptions, Sources};
 
 static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -47,6 +51,7 @@ fn http_error_response(message: &str) -> Data {
     Data::Map(map)
 }
 
+#[cfg(feature = "compiler")]
 fn runtime_for(script: Script) -> Runtime<Script> {
     let mut rt = Runtime::new(
         script,
@@ -712,6 +717,7 @@ fn queue_shrinks_backing_capacity_with_hysteresis_after_burst() {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn script_end_to_end_binary_settlement_reload_reap_and_rollback() {
     let pending: Rc<RefCell<Vec<(u64, String, Completer)>>> = Rc::default();
     let pending_setup = Rc::clone(&pending);
@@ -902,6 +908,7 @@ module.exports = {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn script_drop_and_close_completions_immediately_reap_while_completer_is_alive() {
     let held: Rc<RefCell<Vec<Completer>>> = Rc::default();
     let held_setup = Rc::clone(&held);

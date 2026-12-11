@@ -1,6 +1,7 @@
 //! [`Sources`] and [`Compiled`]: a script's in-memory files, precompiled off the UI thread into
 //! [`psychoscript::CompiledModule`]s (or decoded directly from build-time `.psbc` bytecode via
-//! [`precompile_module`] + [`Sources::with_psbc`]) so a reload with a syntax error keeps the
+//! `precompile_module` / `precompile_module_stripped` + [`Sources::with_psbc`]) so a reload with
+//! a syntax error keeps the
 //! running VM intact and module loading on the UI thread never parses or compiles JS.
 
 mod bundle;
@@ -31,6 +32,7 @@ pub const ENTRY_TSX: &str = "init.tsx";
 pub const ENTRY_JSX: &str = "init.jsx";
 
 /// Maximum module source size accepted when compiling plugin modules (2 MiB).
+#[cfg(feature = "compiler")]
 const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Stored precompiled `.psbc` bytecode: zero-copy for `&'static [u8]` (e.g. `include_bytes!`),
@@ -105,7 +107,30 @@ impl From<Cow<'static, [u8]>> for PsbcBytes {
 ///
 /// Intended for build-time precompilation (e.g. `build.rs` or an offline packager); attach the
 /// returned bytes to [`Sources`] via [`Sources::with_psbc`] or [`Sources::insert_psbc`].
+#[cfg(feature = "compiler")]
 pub fn precompile_module(path: &str, source: &str) -> Result<Vec<u8>, ScriptError> {
+    precompile_module_inner(path, source, false)
+}
+
+/// Like [`precompile_module`], but encodes the `.psbc` artifact via
+/// [`psychoscript::CompiledModule::to_bytes_stripped`] so the embedded JS source text is omitted
+/// while preserving module and function names in stack traces (line/column locations collapse to
+/// `:1:1` once source text is stripped, and `Function.prototype.toString` returns the
+/// `[native code]` form).
+///
+/// Intended for size-constrained targets such as `wasm32` release builds where embedded source
+/// text and durable snapshots are not required.
+#[cfg(feature = "compiler")]
+pub fn precompile_module_stripped(path: &str, source: &str) -> Result<Vec<u8>, ScriptError> {
+    precompile_module_inner(path, source, true)
+}
+
+#[cfg(feature = "compiler")]
+fn precompile_module_inner(
+    path: &str,
+    source: &str,
+    strip_source: bool,
+) -> Result<Vec<u8>, ScriptError> {
     let path = normalize(path);
     if !is_script_path(&path) {
         return Err(ScriptError::new(
@@ -113,7 +138,13 @@ pub fn precompile_module(path: &str, source: &str) -> Result<Vec<u8>, ScriptErro
             format!("{path}: precompile_module only supports .js, .jsx, .ts, or .tsx modules"),
         ));
     }
-    compile_one(&path, source).map(|m| m.to_bytes())
+    compile_one(&path, source).map(|m| {
+        if strip_source {
+            m.to_bytes_stripped()
+        } else {
+            m.to_bytes()
+        }
+    })
 }
 
 /// A script's files by `/`-separated path relative to its folder (`init.js`, `init.ts`, `init.tsx`, `init.jsx`, `views/Card.tsx`, `data.json`).
@@ -151,7 +182,7 @@ impl Sources {
         self.files.insert(key, source.into());
     }
 
-    /// Attaches precompiled `.psbc` bytecode (produced by [`precompile_module`]) for `path`.
+    /// Attaches precompiled `.psbc` bytecode (produced by `precompile_module` or `precompile_module_stripped`) for `path`.
     ///
     /// Accepts `&'static [u8]` (stored zero-copy) or owned `Vec<u8>` (shared via `Arc`).
     /// When `path` also has source text via [`Sources::with`] or [`Sources::insert`], invalid or
@@ -344,13 +375,23 @@ fn missing_module(path: &str) -> ScriptError {
     ScriptError::new(ErrorKind::Missing, format!("the script has no {path}"))
 }
 
+#[cfg(feature = "compiler")]
+fn has_source_fallback(source: Option<&str>) -> bool {
+    source.is_some_and(|s| !s.is_empty())
+}
+
+#[cfg(not(feature = "compiler"))]
+fn has_source_fallback(_source: Option<&str>) -> bool {
+    false
+}
+
 fn decode_or_compile(
     path: &str,
     source: Option<&str>,
     psbc: Option<&[u8]>,
 ) -> Result<psychoscript::CompiledModule, ScriptError> {
     if let Some(bytes) = psbc {
-        let has_fallback = source.is_some_and(|s| !s.is_empty());
+        let has_fallback = has_source_fallback(source);
         match psychoscript::CompiledModule::from_bytes(bytes) {
             Ok(compiled) if compiled.name() == path => return Ok(compiled),
             Ok(compiled) if !has_fallback => {
@@ -370,7 +411,7 @@ fn decode_or_compile(
             }
             Ok(_) | Err(_) => {
                 // Invalid, stale-version, or path-mismatched `.psbc` falls back seamlessly to
-                // compiling the non-empty accompanying source text.
+                // compiling the non-empty accompanying source text when `compiler` is enabled.
             }
         }
     }
@@ -380,6 +421,7 @@ fn decode_or_compile(
     }
 }
 
+#[cfg(feature = "compiler")]
 fn compile_one(path: &str, source: &str) -> Result<psychoscript::CompiledModule, ScriptError> {
     if source.len() > MAX_MODULE_BYTES {
         return Err(ScriptError::new(
@@ -403,6 +445,16 @@ fn compile_one(path: &str, source: &str) -> Result<psychoscript::CompiledModule,
     })
 }
 
+#[cfg(not(feature = "compiler"))]
+fn compile_one(path: &str, _source: &str) -> Result<psychoscript::CompiledModule, ScriptError> {
+    Err(ScriptError::new(
+        ErrorKind::Syntax,
+        format!(
+            "{path}: runtime JS compilation is disabled (compiled without `compiler` feature); attach precompiled .psbc bytecode via Sources::with_psbc"
+        ),
+    ))
+}
+
 /// Whether `path` is a runnable JS, JSX, TS, or TSX module (skipping `.d.ts` declaration files).
 pub(crate) fn is_script_path(path: &str) -> bool {
     path.ends_with(".js")
@@ -413,6 +465,7 @@ pub(crate) fn is_script_path(path: &str) -> bool {
 
 /// Wraps a module body in a CommonJS-compatible function expression without adding a leading
 /// newline so 1-based line numbers in stack traces match the module file directly.
+#[cfg(feature = "compiler")]
 pub(crate) fn wrap_module_source(source: &str) -> String {
     let mut out = String::with_capacity(source.len() + 64);
     out.push_str("return (function(require, module, exports) {");

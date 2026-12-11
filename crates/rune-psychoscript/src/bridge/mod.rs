@@ -380,7 +380,6 @@ impl From<psychoscript::Limits> for LimitsKey {
 
 static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<LimitsKey, psychoscript::Runtime>>> =
     OnceLock::new();
-static EMPTY_PROGRAM_COMPILED: OnceLock<Option<psychoscript::Compiled>> = OnceLock::new();
 
 fn cached_runtime(limits: psychoscript::Limits) -> psychoscript::Runtime {
     let cache = RUNTIME_CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
@@ -395,17 +394,6 @@ fn cached_runtime(limits: psychoscript::Limits) -> psychoscript::Runtime {
     }
     map.insert(key, rt.clone());
     rt
-}
-
-fn empty_program_code() -> psychoscript::Code<'static> {
-    const BOOT: &str = "return undefined;";
-    match EMPTY_PROGRAM_COMPILED
-        .get_or_init(|| psychoscript::Runtime::make().compile(BOOT).ok())
-        .as_ref()
-    {
-        Some(c) => psychoscript::Code::Compiled(c),
-        None => psychoscript::Code::Source(BOOT),
-    }
 }
 
 /// A long-lived single-thread PsychoScript VM session over native [`psychoscript::LiveSession`].
@@ -430,7 +418,7 @@ impl Session {
     ) -> Result<Self, psychoscript::Diagnostic> {
         let vm_id = NEXT_VM_ID.fetch_add(1, Ordering::Relaxed);
         let opts = psychoscript::ProgramOptions::new().run_id(vm_id.to_string());
-        let mut inner = rt.live_session(empty_program_code(), &opts)?;
+        let mut inner = psychoscript::LiveSession::start_boot_only(rt, &opts)?;
         inner.set_data(UserDataMap::default());
         // Capture the original `JSON.parse` before any user code can mutate `JSON`.
         let json_parse_root = inner.enter(|raw| {
