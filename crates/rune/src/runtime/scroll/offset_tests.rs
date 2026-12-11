@@ -712,7 +712,7 @@ fn collapse_tail_end_preserves_hold_on_shrinking_pending_rewrap() {
     assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
     assert!(rt.motion.stacks[&rows_id].moving, "width hold must keep stack moving");
     assert!(
-        !rt.viewport_growing(scroll_idx),
+        !rt.core().viewport_growing(scroll_idx),
         "strictly shrinking pending rewrap must not mark viewport_growing",
     );
 
@@ -724,7 +724,7 @@ fn collapse_tail_end_preserves_hold_on_shrinking_pending_rewrap() {
     for f in 0..8 {
         rt.frame(1.0 / 120.0);
         assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
-        assert!(!rt.viewport_growing(scroll_idx));
+        assert!(!rt.core().viewport_growing(scroll_idx));
         let st = scroll_state(&rt, "scroll");
         assert!((st.max - 380.0).abs() <= 1e-6);
         assert!(
@@ -743,7 +743,7 @@ fn collapse_tail_end_preserves_hold_on_shrinking_pending_rewrap() {
     rt.frame(0.0);
     assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
     assert!(
-        rt.viewport_growing(scroll_idx),
+        rt.core().viewport_growing(scroll_idx),
         "growing pending rewrap must report viewport_growing",
     );
 }
