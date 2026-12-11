@@ -25,37 +25,47 @@ fn astc_void_extent(rgba: [u8; 4], srgb: bool) -> [u8; 16] {
     blk
 }
 
-fn bc7_solid_mode6(rgba: [u8; 4]) -> [u8; 16] {
-    let mut lo = 0u64;
-    let mut hi = 0u64;
-    let mut pos = 0u32;
+fn set_bits_128(lo: &mut u64, hi: &mut u64, start: u32, len: u32, val: u32) {
+    if len == 0 {
+        return;
+    }
+    let v = u64::from(val) & ((1u64 << len) - 1);
+    if start + len <= 64 {
+        *lo |= v << start;
+    } else if start >= 64 {
+        *hi |= v << (start - 64);
+    } else {
+        *lo |= v << start;
+        *hi |= v >> (64 - start);
+    }
+}
+
+fn bc7_mode6_pack(e0: [u8; 4], p0: u8, e1: [u8; 4], p1: u8, idxs: [u8; 16]) -> [u8; 16] {
+    let (mut lo, mut hi, mut pos) = (0u64, 0u64, 0u32);
     let mut push = |val: u32, bits: u32| {
-        let v = u64::from(val) & ((1u64 << bits) - 1);
-        if pos + bits <= 64 {
-            lo |= v << pos;
-        } else if pos >= 64 {
-            hi |= v << (pos - 64);
-        } else {
-            lo |= v << pos;
-            hi |= v >> (64 - pos);
-        }
+        set_bits_128(&mut lo, &mut hi, pos, bits, val);
         pos += bits;
     };
     push(0b100_0000, 7);
-    for &c in &rgba {
-        push(u32::from(c >> 1), 7);
-        push(u32::from(c >> 1), 7);
+    for ch in 0..4 {
+        push(u32::from(e0[ch] >> 1), 7);
+        push(u32::from(e1[ch] >> 1), 7);
     }
-    push(u32::from(rgba[3] & 1), 1);
-    push(u32::from(rgba[3] & 1), 1);
-    push(0, 3);
-    for _ in 1..16 {
-        push(0, 4);
+    push(u32::from(p0 & 1), 1);
+    push(u32::from(p1 & 1), 1);
+    push(u32::from(idxs[0] & 7), 3);
+    for &idx in &idxs[1..] {
+        push(u32::from(idx & 15), 4);
     }
+    debug_assert_eq!(pos, 128);
     let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&lo.to_le_bytes());
     out[8..16].copy_from_slice(&hi.to_le_bytes());
     out
+}
+
+fn bc7_solid_mode6(rgba: [u8; 4]) -> [u8; 16] {
+    bc7_mode6_pack(rgba, rgba[3] & 1, rgba, rgba[3] & 1, [0; 16])
 }
 
 fn build_uncompressed_ktx2(
@@ -641,117 +651,5 @@ fn bt2020_block_image_sets_flag_and_converts_gamut_on_cpu_and_gpu() {
     }
 }
 
-fn disc_tile_rgba(tx: u32, ty: u32) -> [u8; 4] {
-    match (matches!(tx, 1 | 2), matches!(ty, 1 | 2)) {
-        (true, true) => [240, 120, 60, 255],
-        (true, false) => [240, 120, 60, 160],
-        (false, true) => [240, 120, 60, 96],
-        (false, false) => [0, 0, 0, 0],
-    }
-}
-
-fn encode_disc_blocks(side: u32, premul: bool, astc: bool) -> Vec<u8> {
-    let (bx_n, by_n) = (side.div_ceil(4), side.div_ceil(4));
-    let mut out = Vec::with_capacity((bx_n * by_n * 16) as usize);
-    for by in 0..by_n {
-        for bx in 0..bx_n {
-            let mut c = if side >= 16 { disc_tile_rgba((bx * 4) / (side / 4), (by * 4) / (side / 4)) } else { [240, 120, 60, 128] };
-            if premul && c[3] == 0 {
-                c = [0; 4];
-            } else if premul && c[3] < 255 {
-                let a = f32::from(c[3]) / 255.0;
-                for ch in &mut c[..3] {
-                    let lin = crate::color::srgb_decode(f32::from(*ch) / 255.0) * a;
-                    *ch = (crate::color::srgb_encode(lin) * 255.0).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-            let blk = if astc { astc_void_extent(c, true) } else { bc7_solid_mode6(c) };
-            out.extend_from_slice(&blk);
-        }
-    }
-    out
-}
-
-#[test]
-fn disc_64x64_straight_and_premul_gauge_and_multimip_edge_parity() {
-    let Some(gpu) = Gpu::test_headless() else { return };
-    let cache = ImageCache::new(Arc::new(|| {}));
-    let mut straight_rgba = Vec::with_capacity(64 * 64 * 4);
-    for y in 0..64u32 {
-        for x in 0..64u32 { straight_rgba.extend_from_slice(&disc_tile_rgba(x / 16, y / 16)); }
-    }
-    let ref_pixels = Pixels::from_rgba(64, 64, straight_rgba);
-    let feats = gpu.device.features();
-    let formats: &[(u32, bool, bool)] = match (
-        feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
-        feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
-    ) {
-        (true, true) => &[(158, true, true), (146, false, true)],
-        (true, false) => &[(158, true, true)],
-        (false, true) => &[(146, false, true)],
-        (false, false) => &[(158, true, false)],
-    };
-
-    for &(vk_fmt, astc, native) in formats {
-        // 1. Straight-alpha and premultiplied 64x64 files grow GPU texture gauge strictly by
-        // 4,096 B (never 64 * 64 * 4 = 16,384 B) when the block format is natively supported.
-        let straight_img = cache.load(build_uncompressed_ktx2(vk_fmt, 64, 64, &[encode_disc_blocks(64, false, astc)], 1, 2, false));
-        let premul_1_img = cache.load(build_uncompressed_ktx2(vk_fmt, 64, 64, &[encode_disc_blocks(64, true, astc)], 1, 2, true));
-        let premul_levels: Vec<Vec<u8>> = [64, 32, 16, 8, 4, 2, 1].into_iter().map(|s| encode_disc_blocks(s, true, astc)).collect();
-        let premul_chain_img = cache.load(build_uncompressed_ktx2(vk_fmt, 64, 64, &premul_levels, 1, 2, true));
-        assert_eq!((straight_img.wait(), premul_1_img.wait(), premul_chain_img.wait()), (Ok([64, 64]), Ok([64, 64]), Ok([64, 64])));
-        assert_eq!((straight_img.decoded_bytes(), premul_1_img.decoded_bytes(), premul_chain_img.decoded_bytes()), (4_096, 4_096, 5_488));
-
-        for (label, img, native_bytes) in [("straight_64", &straight_img, 4_096u64), ("premul_64", &premul_1_img, 4_096), ("premul_chain", &premul_chain_img, 5_488)] {
-            let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
-            let mut rt = Runtime::new(img.clone(), |i, _| el().size(64.0, 64.0).pixels(i.pixels()).image_filter(ImageFilter::Linear), (64.0, 64.0), Env::new(true, 1.0));
-            rt.set_srgb_blend(false);
-            rt.frame(0.0);
-            let mut ren = Renderer::new(&gpu.device, fmt);
-            let off = Offscreen::with_format(&gpu.device, 64, 64, fmt);
-            ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &off, &mut rt);
-            assert_eq!(ren.image_texture_bytes(), if native { native_bytes } else { 64 * 64 * 4 }, "vk={vk_fmt} {label} gauge");
-        }
-
-        // 2. Premultiplied multi-mip disc at 32x32 (mip 1) & 16x16 (mip 2), plus straight 64x64,
-        // matches `Pixels::from_rgba` within 2/255 on every edge pixel (no double-premultiply).
-        for (fmt, srgb_blend) in [(wgpu::TextureFormat::Rgba8UnormSrgb, false), (wgpu::TextureFormat::Rgba8Unorm, true)] {
-            for bg in [Color::WHITE, Color::BLACK] {
-                for (side, want_mip) in [(64u32, 0u32), (32, 1), (16, 2)] {
-                    let (s, w) = (side as f32, side * 3);
-                    let mut rt = Runtime::new(
-                        (straight_img.clone(), premul_chain_img.clone(), ref_pixels.clone(), bg, s),
-                        |(si, pi, rp, bg, s), _| {
-                            row().size(*s * 3.0, *s).fill(*bg)
-                                .child(el().size(*s, *s).pixels(si.pixels()).image_filter(ImageFilter::Linear))
-                                .child(el().size(*s, *s).pixels(pi.pixels()).image_filter(ImageFilter::Linear))
-                                .child(el().size(*s, *s).pixels(rp).image_filter(ImageFilter::Linear))
-                        },
-                        (w as f32, s),
-                        Env::new(true, 1.0),
-                    );
-                    rt.set_srgb_blend(srgb_blend);
-                    rt.frame(0.0);
-                    assert!(rt.images.pages.iter().any(|p| p.block_meta().is_some_and(|m| m.mip_count == 7 && m.mip_level == want_mip && m.premultiplied)));
-                    let mut ren = Renderer::new(&gpu.device, fmt);
-                    let off = Offscreen::with_format(&gpu.device, w, side, fmt);
-                    ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &off, &mut rt);
-                    let raw = off.read(&gpu.device);
-                    let (mut edge_pixels, tile) = (0usize, side / 4);
-                    for y in 0..side {
-                        for x in 0..side {
-                            if (1..255).contains(&disc_tile_rgba(x / tile, y / tile)[3]) { edge_pixels += 1; }
-                            let at = |ox: u32| ((y * w + ox) * 4) as usize;
-                            let (sp, pp, rp) = (&raw[at(x)..at(x) + 4], &raw[at(side + x)..at(side + x) + 4], &raw[at(side * 2 + x)..at(side * 2 + x) + 4]);
-                            for c in 0..3 {
-                                assert!(sp[c].abs_diff(rp[c]) <= 2, "vk={vk_fmt} {fmt:?} straight {side}x{side} ({x},{y}) ch {c}: {sp:?} vs {rp:?}");
-                                assert!(pp[c].abs_diff(rp[c]) <= 2, "vk={vk_fmt} {fmt:?} premul mip{want_mip} {side}x{side} ({x},{y}) ch {c}: {pp:?} vs {rp:?}");
-                            }
-                        }
-                    }
-                    assert!(edge_pixels > 0);
-                }
-            }
-        }
-    }
-}
+#[path = "block_image_disc_tests.rs"]
+mod disc_tests;
