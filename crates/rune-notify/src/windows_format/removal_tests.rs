@@ -343,6 +343,20 @@ fn worker_gate_backoff_and_bounded_queue_coalescer_bound_failures_and_memory() {
         WorkerGateDecision::SpawnNow { prior_failures: 1 }
     );
 
+    // Unexpected worker channel disconnect enters cooldown and disables at `WORKER_SPAWN_MAX_FAILURES`.
+    step_worker_gate(&mut gate, WorkerGateEvent::SpawnSucceeded);
+    step_worker_gate(
+        &mut gate,
+        WorkerGateEvent::ChannelDisconnected { prior_failures: 1 },
+    );
+    assert_eq!(
+        gate,
+        WorkerGateState::Cooldown {
+            remaining_skips: WORKER_SPAWN_COOLDOWN_CALLS,
+            failures: 2,
+        }
+    );
+
     // Apartment failure immediately marks `Disabled` so no further threads spawn.
     step_worker_gate(&mut gate, WorkerGateEvent::SpawnSucceeded);
     assert_eq!(gate, WorkerGateState::Active);

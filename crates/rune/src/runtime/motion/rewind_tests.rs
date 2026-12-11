@@ -24,7 +24,7 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
                 el().key("redacted-child")
                     .child(el().key("redacted-grandchild").trace_name("redacted_leaf")),
             )
-            .portal_to("portal-host", el().key("redacted-portal-child"));
+            .portal("portal-host", el().key("redacted-portal-child"));
 
         col()
             .key("root")
@@ -261,7 +261,7 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
                 text_input(&s.first, style)
                     .key("plain-first")
                     .size(200.0, 28.0)
-                    .local_only()
+                    .local_only(true)
                     .on_edit(|st: &mut FocusSecState| &mut st.first),
             )
             .child(memo("second-slot", s.tick, || {
@@ -272,7 +272,7 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
                 text_input(&s.second, style)
                     .key("promoted-second")
                     .size(200.0, 28.0)
-                    .local_only()
+                    .local_only(true)
                     .on_edit(|st: &mut FocusSecState| &mut st.second),
             )
     }
@@ -310,7 +310,7 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
     // `promoted-second` (which is `local_only()`, so `sync_input_focus` mutates the mounted `Node`
     // in place with zero rebuild commits!).
     rt.state.second.set_secure(true);
-    rt.key_down(KeyEvent {
+    rt.key(KeyEvent {
         key: Key::Tab,
         mods: Mods::default(),
     });
