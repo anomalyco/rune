@@ -137,6 +137,7 @@ pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::ScrollAnchor;
+pub use virtual_rows::{GridSection, GridSectionItem};
 pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualColdSlot, VisualFlags};
 pub use visual::{Visual, VisualCold, VisualRare};
 pub(crate) use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};

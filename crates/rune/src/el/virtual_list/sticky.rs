@@ -27,7 +27,13 @@ impl VirtualList {
             return None;
         }
         let pos = hs.binary_search(&header_index).ok()?;
-        let end_row = hs.get(pos + 1).copied().filter(|&nh| nh < self.keys.len()).unwrap_or(self.keys.len());
+        let end_item = hs.get(pos + 1).copied().filter(|&nh| nh < self.keys.len()).unwrap_or(self.keys.len());
+        let header_row = self.row_of_item(header_index);
+        let end_row = if end_item >= self.keys.len() {
+            self.row_count()
+        } else {
+            self.row_of_item(end_item).max(header_row + 1)
+        };
         Some(self.row_end(end_row))
     }
 

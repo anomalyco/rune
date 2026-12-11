@@ -377,8 +377,11 @@ impl El {
         self
     }
 
-    /// Marks the given 0-based row indices in a virtual list ([`El::virtual_rows`] or
-    /// [`El::virtualize`]) as sticky section headers.
+    /// Marks the given 0-based item indices in a vertical virtual list ([`El::virtual_rows`],
+    /// [`El::virtualize`], or [`El::virtual_grid`]) as sticky section headers. On
+    /// [`El::virtual_grid`], pair with [`El::virtual_grid_full_rows`] (or use
+    /// [`El::virtual_grid_sections`] with [`crate::GridSection::sticky`]) so each header spans
+    /// its own full-width row.
     ///
     /// Each marked row sticks to the top of its scroll viewport across every row of its section
     /// (up to the next marked header, or the end of the list for the last section), even after

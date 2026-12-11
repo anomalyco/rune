@@ -152,8 +152,13 @@ impl Measurement<'_> {
                                 }
                                 if plan.pinned_header == Some(row_i) {
                                     crate::el::virtual_rows::prepare_sticky_row(&mut row, Some((plan.pinned_top, v.pad_left, v.pad_right)));
-                                } else if v.is_sticky_header(row_i) {
-                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                } else {
+                                    if v.is_grid_full_row(row_i) {
+                                        crate::el::virtual_rows::prepare_grid_full_row(&mut row, v.grid_full_row_width());
+                                    }
+                                    if v.is_sticky_header(row_i) {
+                                        crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                    }
                                 }
                                 plan.built_rows.push((pos, row_i, row));
                             }

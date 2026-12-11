@@ -46,7 +46,7 @@ impl VirtualList {
         (self.before_f64, self.after_f64) = (next_before, next_after);
         (self.before, self.after) = (self.before_f64 as f32, self.after_f64 as f32);
         (self.layout_origin, self.tail_omitted) = if self.should_rebase() { (self.before_f64, self.after_f64) } else { (0.0, 0.0) };
-        self.pinned_header = if self.uses_growth_rows() { self.compute_pinned_header() } else { None };
+        self.pinned_header = if !self.horizontal { self.compute_pinned_header() } else { None };
         if prev != (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits(), self.pinned_header) {
             self.layout_gen = self.layout_gen.wrapping_add(1);
         }

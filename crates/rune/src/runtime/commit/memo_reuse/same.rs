@@ -167,7 +167,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
 fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_root: bool) -> bool {
     let crate::el::ElRare {
         looping, loop_times, trace_name, trace_namespace, ride_bottom, role, live, above, above_boundary, portal, span_y_of, frame_motion, opacity_motion, lead,
-        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
+        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_grid_full_rows, virtual_rows,
         virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, retained, retained_layer, glide, help_icons, help_cut_target, help_cut_rest, help_delay, help_anchor, material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop, scroll_snap, on_path, data,
         expanded_memo: _,
         memo_identity: _,
@@ -213,6 +213,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_estimate == *virtual_estimate
         && a.virtual_axis == *virtual_axis
         && a.virtual_grid == *virtual_grid
+        && a.virtual_grid_full_rows == *virtual_grid_full_rows
         && (opt_rc_eq(&a.virtual_rows, virtual_rows) || (expanded_virtual_root && a.virtual_rows.is_none() && virtual_rows.is_some()))
         && a.virtual_rows_version == *virtual_rows_version
         && a.virtual_rows_append_only == *virtual_rows_append_only

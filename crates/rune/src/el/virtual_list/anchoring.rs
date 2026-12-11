@@ -48,11 +48,8 @@ impl VirtualList {
         let pad = self.pad_start_f64();
         let rows = self.row_count();
         let first_row = self.extents.first_ending_after_with_pad(pad, offset);
-        let cols = self.grid_cols.max(1);
         for r in first_row..rows {
-            let lo = r * cols;
-            let hi = (lo + cols).min(self.keys.len());
-            if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
+            if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
                 return Some((self.keys[i].as_str().to_owned(), pad + self.prefix(r)));
             }
         }
@@ -66,13 +63,10 @@ impl VirtualList {
         let rows = self.row_count();
         let first_row = self.extents.first_ending_after_with_pad(pad, offset);
         let limit = offset + f64::from(self.viewport);
-        let cols = self.grid_cols.max(1);
         for r in first_row..rows {
             let row_start = pad + self.prefix(r);
             if row_start.partial_cmp(&limit) != Some(std::cmp::Ordering::Less) { break; }
-            let lo = r * cols;
-            let hi = (lo + cols).min(self.keys.len());
-            if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
+            if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
                 return Some((self.keys[i].as_str().to_owned(), row_start));
             }
         }
@@ -85,12 +79,9 @@ impl VirtualList {
         let rows = self.row_count();
         let first_row = self.extents.first_ending_after_with_pad(pad, offset);
         let limit = offset + f64::from(self.viewport);
-        let cols = self.grid_cols.max(1);
         for r in first_row..rows {
             if (pad + self.prefix(r)).partial_cmp(&limit) != Some(std::cmp::Ordering::Less) { break; }
-            let lo = r * cols;
-            let hi = (lo + cols).min(self.keys.len());
-            if (lo..hi).any(|i| keep(&self.keys[i])) {
+            if self.row_item_range(r).any(|i| keep(&self.keys[i])) {
                 return true;
             }
         }

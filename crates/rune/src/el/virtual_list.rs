@@ -20,10 +20,12 @@ mod places;
 mod reconcile;
 mod rekey;
 mod row_key;
+mod sections;
 mod sticky;
 mod window;
 pub use anchor::ScrollAnchor;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+pub(crate) use sections::{GridFullRow, GridRowMap};
 pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
 pub(crate) use mounted::{PinnedFill, SelectBudget};
@@ -101,6 +103,14 @@ pub(crate) struct VirtualList {
     pub grid_fixed_cols: Option<usize>,
     /// Actual laid-out container width recorded by `measure_virtuals` when a grid retry is needed.
     pub grid_measured_width: Option<f32>,
+    /// Sorted, deduplicated full-width row entries (`El::virtual_grid_full_rows` /
+    /// `El::virtual_grid_sections`) for a 2D wrapped virtual grid.
+    pub grid_full_rows: Option<Rc<[GridFullRow]>>,
+    /// Precomputed `O(log S)` item <-> row mapping for sectioned 2D virtual grids; empty for
+    /// flat grids and 1D virtual lists.
+    grid_row_map: GridRowMap,
+    /// Available outer container width (points) used for full-width grid headers on the last pass.
+    pub grid_avail_w: f32,
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     overscan_override: Option<(f32, f32)>,
@@ -187,6 +197,7 @@ pub(crate) struct Mounted {
     pad_end: f32,
     horizontal: bool,
     grid_cols: usize,
+    grid_full_row_w_bits: u32,
 }
 
 impl Mounted {
@@ -194,7 +205,7 @@ impl Mounted {
         Mounted {
             range: v.range.clone(),
             pinned_header: v.pinned_header,
-            pinned_top: v.pinned_header.map(|h| f64::from(v.pad_top) + v.prefix(h)),
+            pinned_top: v.pinned_header.map(|h| f64::from(v.pad_top) + v.item_offset(h)),
             before: v.before_f64,
             after: v.after_f64,
             layout_origin: v.layout_origin,
@@ -203,6 +214,7 @@ impl Mounted {
             pad_end: v.pad_end(),
             horizontal: v.horizontal,
             grid_cols: v.grid_cols,
+            grid_full_row_w_bits: norm_f32_bits(v.grid_full_row_width()),
         }
     }
 }
@@ -365,7 +377,7 @@ impl VirtualList {
     pub fn row_at(&self, pos_in_list: f64) -> Option<usize> {
         if self.row_count() == 0 { return None; }
         let (idx, _) = self.extents.index_at_offset_with_pad(self.pad_start_f64(), pos_in_list);
-        Some((idx * self.grid_cols.max(1)).min(self.keys.len() - 1))
+        Some(self.first_item_of_row(idx).min(self.keys.len() - 1))
     }
 }
 
@@ -404,6 +416,9 @@ mod mounted_tests;
 
 #[cfg(test)]
 mod precision_tests;
+
+#[cfg(test)]
+mod sections_tests;
 
 #[cfg(test)]
 mod sticky_tests;

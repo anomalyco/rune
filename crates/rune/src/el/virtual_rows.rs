@@ -11,6 +11,9 @@ use crate::El;
 mod builders;
 mod erased;
 mod estimates;
+mod sections;
+
+pub use sections::{GridSection, GridSectionItem};
 
 type RowHeightFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> Option<f32>;
 
@@ -310,6 +313,22 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
 /// / `stuck_reveal` on the row), and when `pinned_out_of_window` is `Some((top, pad_left, pad_right))`,
 /// places it out of flow at its exact logical `top` inside the virtual list so `v.range` layout,
 /// `v.before` padding and flex gaps remain unchanged.
+/// Prepares an in-flow full-width row inside a 2D [`El::virtual_grid`] (from
+/// [`El::virtual_grid_full_rows`] or [`El::virtual_grid_sections`]): spans all explicit grid
+/// columns (`grid-column: 1 / -1`) with `grid-row: auto` so any preceding partial tile row ends
+/// cleanly and the following tile begins a new row. When `full_row_width > 0.0` (container inner
+/// width exceeds the fixed column tracks), expands auto/`w_full` rows to span the full container
+/// inner width.
+pub(crate) fn prepare_grid_full_row(row: &mut El, full_row_width: f32) {
+    row.style.set_grid_column_full();
+    if full_row_width > 0.0 {
+        let w = row.style.size().width;
+        if w == taffy::style::Dimension::auto() || w == taffy::style::Dimension::percent(1.0) {
+            row.style.set_width(taffy::style::Dimension::length(full_row_width));
+        }
+    }
+}
+
 pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
     let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
     sticky.ensure_top();
