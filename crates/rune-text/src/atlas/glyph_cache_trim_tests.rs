@@ -76,31 +76,58 @@ fn active_soft_trim_evicts_cold_mounted_entries_at_180_frames_and_keeps_visible(
     for _ in 0..179 {
         ts.begin_frame();
     }
-    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()), want_vis);
+    assert_eq!(
+        cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()),
+        want_vis
+    );
     ts.trim_unused();
-    assert_eq!(ts.glyph_cache.len(), 2, "mounted entry unpainted for 179 frames stays warm");
+    assert_eq!(
+        ts.glyph_cache.len(),
+        2,
+        "mounted entry unpainted for 179 frames stays warm"
+    );
 
     // 180 unpainted frames (>= 180): mounted offscreen entry evicts while visible stays cached.
     ts.begin_frame();
-    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()), want_vis);
+    assert_eq!(
+        cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()),
+        want_vis
+    );
     ts.trim_unused();
-    assert_eq!(ts.glyph_cache.len(), 1, "mounted entry unpainted for >= 180 frames must evict");
+    assert_eq!(
+        ts.glyph_cache.len(),
+        1,
+        "mounted entry unpainted for >= 180 frames must evict"
+    );
     assert!(!ts.glyph_cache.entries.keys().any(|k| k.layout == cold_key));
     assert!(ts.glyph_cache.entries.keys().any(|k| k.layout == vis_key));
     assert_eq!(
         ts.glyph_cache.bytes(),
-        ts.glyph_cache.entries.values().map(Entry::size).sum::<usize>()
+        ts.glyph_cache
+            .entries
+            .values()
+            .map(Entry::size)
+            .sum::<usize>()
     );
     if procwatch::gauges_enabled() {
-        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+        assert_eq!(
+            ts.glyph_cache.gauge_bytes(),
+            ts.glyph_cache.retained_bytes()
+        );
     }
 
     // Visible entry still replays with zero re-flattening; scrolling cold_mounted back re-flattens cleanly.
     let flat_before = ts.glyph_cache.flattened;
-    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()), want_vis);
+    assert_eq!(
+        cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()),
+        want_vis
+    );
     assert_eq!(ts.glyph_cache.flattened, flat_before);
     let want_cold = direct(&mut ts, &cold_mounted, [0.0, 0.0], 1.0, false, all.clone());
-    assert_eq!(cached(&mut ts, &cold_mounted, [0.0, 0.0], 1.0, false, all), want_cold);
+    assert_eq!(
+        cached(&mut ts, &cold_mounted, [0.0, 0.0], 1.0, false, all),
+        want_cold
+    );
     drop((cold_mounted, visible));
 }
 
@@ -120,7 +147,13 @@ fn active_soft_trim_lru_evicts_oldest_cohort_past_active_soft_bytes_and_preserve
     let mut held = Vec::new();
     let mut older_keys = Vec::new();
     for i in 0..80 {
-        let l = ts.layout_rich(&format!("older {i} {}", PROSE.repeat(10)), &[], style, 2.0, Some(300.0));
+        let l = ts.layout_rich(
+            &format!("older {i} {}", PROSE.repeat(10)),
+            &[],
+            style,
+            2.0,
+            Some(300.0),
+        );
         older_keys.push(Rc::as_ptr(&l).addr());
         let _ = cached(&mut ts, &l, [0.0, 0.0], 1.0, false, all.clone());
         held.push(l);
@@ -137,8 +170,15 @@ fn active_soft_trim_lru_evicts_oldest_cohort_past_active_soft_bytes_and_preserve
     }
     ts.trim_unused();
     let older_shrunk_bytes = ts.glyph_cache.bytes();
-    assert!(older_shrunk_bytes > (384 << 10), "older cohort post-shrink bytes: {older_shrunk_bytes}");
-    assert_eq!(ts.glyph_cache.len(), older_keys.len(), "age-0 trim keeps all older entries");
+    assert!(
+        older_shrunk_bytes > (384 << 10),
+        "older cohort post-shrink bytes: {older_shrunk_bytes}"
+    );
+    assert_eq!(
+        ts.glyph_cache.len(),
+        older_keys.len(),
+        "age-0 trim keeps all older entries"
+    );
 
     // Advance 30 frames (frame 31): seed newer cohort (> 224 KiB post-shrink, well below 512 KiB
     // on its own while pushing combined post-shrink bytes > 640 KiB > ACTIVE_SOFT_BYTES).
@@ -147,7 +187,13 @@ fn active_soft_trim_lru_evicts_oldest_cohort_past_active_soft_bytes_and_preserve
     }
     let mut newer_keys = Vec::new();
     for i in 0..80 {
-        let l = ts.layout_rich(&format!("newer {i} {}", PROSE.repeat(10)), &[], style, 2.0, Some(300.0));
+        let l = ts.layout_rich(
+            &format!("newer {i} {}", PROSE.repeat(10)),
+            &[],
+            style,
+            2.0,
+            Some(300.0),
+        );
         newer_keys.push(Rc::as_ptr(&l).addr());
         let _ = cached(&mut ts, &l, [0.0, 0.0], 1.0, false, all.clone());
         held.push(l);
@@ -198,7 +244,10 @@ fn active_soft_trim_lru_evicts_oldest_cohort_past_active_soft_bytes_and_preserve
 
     ts.trim_unused();
 
-    assert!(ts.glyph_cache.len() < len_before, "LRU eviction must actually drop entries");
+    assert!(
+        ts.glyph_cache.len() < len_before,
+        "LRU eviction must actually drop entries"
+    );
     assert!(
         ts.glyph_cache.bytes() <= ACTIVE_SOFT_BYTES,
         "active soft trim exceeded ACTIVE_SOFT_BYTES: {} > {ACTIVE_SOFT_BYTES}",
@@ -212,23 +261,39 @@ fn active_soft_trim_lru_evicts_oldest_cohort_past_active_soft_bytes_and_preserve
         .iter()
         .filter(|&&ptr| ts.glyph_cache.entries.keys().any(|k| k.layout == ptr))
         .count();
-    assert!(older_surviving < older_keys.len(), "age-165 cohort must evict entries first");
+    assert!(
+        older_surviving < older_keys.len(),
+        "age-165 cohort must evict entries first"
+    );
     assert_eq!(
         newer_surviving,
         newer_keys.len(),
         "age-135 cohort must stay intact while age-165 eviction brings bytes <= ACTIVE_SOFT_BYTES",
     );
     assert!(
-        ts.glyph_cache.entries.keys().any(|k| k.layout == boundary_key),
+        ts.glyph_cache
+            .entries
+            .keys()
+            .any(|k| k.layout == boundary_key),
         "age-120 entry (<= SOFT_TRIM_STALE_FRAMES) must not be evicted by active LRU cap",
     );
-    assert!(ts.glyph_cache.entries.keys().any(|k| k.layout == hot_key), "fresh age-0 entry must survive");
+    assert!(
+        ts.glyph_cache.entries.keys().any(|k| k.layout == hot_key),
+        "fresh age-0 entry must survive"
+    );
     assert_eq!(
         ts.glyph_cache.bytes(),
-        ts.glyph_cache.entries.values().map(Entry::size).sum::<usize>()
+        ts.glyph_cache
+            .entries
+            .values()
+            .map(Entry::size)
+            .sum::<usize>()
     );
     if procwatch::gauges_enabled() {
-        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+        assert_eq!(
+            ts.glyph_cache.gauge_bytes(),
+            ts.glyph_cache.retained_bytes()
+        );
     }
     drop((held, boundary, hot));
 }
@@ -268,7 +333,10 @@ fn glyph_cache_entries_table_shrinks_with_1_25x_hysteresis_and_syncs_gauge() {
         "1.25x hysteresis must shrink GlyphCache::entries for 160 live entries, got {active_cap}",
     );
     if procwatch::gauges_enabled() {
-        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+        assert_eq!(
+            ts.glyph_cache.gauge_bytes(),
+            ts.glyph_cache.retained_bytes()
+        );
     }
 
     // Idle rest keeping 80 entries shrinks further from 256 buckets down to 128 buckets and stays stable.
@@ -284,7 +352,10 @@ fn glyph_cache_entries_table_shrinks_with_1_25x_hysteresis_and_syncs_gauge() {
         "idle rest must shrink GlyphCache::entries further for 80 entries, got {rest_cap}",
     );
     if procwatch::gauges_enabled() {
-        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+        assert_eq!(
+            ts.glyph_cache.gauge_bytes(),
+            ts.glyph_cache.retained_bytes()
+        );
     }
     ts.rest();
     assert_eq!(ts.glyph_cache.entries.capacity(), rest_cap);
@@ -311,9 +382,20 @@ fn idle_rest_224_to_225_to_224_cycle_does_not_thrash_entries_table() {
         peak_cap >= 448,
         "225 entries should allocate a 512-bucket table, got cap {peak_cap}",
     );
+    let pinned_layout = Rc::as_ptr(&held[0]).addr();
+    let entry_addr = |gc: &GlyphCache| {
+        gc.entries
+            .iter()
+            .find(|(k, _)| k.layout == pinned_layout)
+            .map(|(_, e)| std::ptr::from_ref(e).addr())
+            .expect("pinned entry must stay in GlyphCache")
+    };
+    let pinned_addr = entry_addr(&ts.glyph_cache);
 
     // Repeated 224 -> 225 -> 224 rest/wake cycles keep 25% headroom (`224 * 1.25 = 280 > 224`)
     // instead of shrinking to 0 free slots and rehashing back to 512 buckets on the next entry.
+    // Tombstones can decrement `capacity()` (e.g. 448 -> 447) without reallocating, so check
+    // both `>= 280` headroom and an unchanged surviving entry address across every cycle.
     for cycle in 0..3 {
         ts.begin_frame();
         for l in &held[..224] {
@@ -321,21 +403,34 @@ fn idle_rest_224_to_225_to_224_cycle_does_not_thrash_entries_table() {
         }
         ts.rest();
         assert_eq!(ts.glyph_cache.len(), 224);
-        assert_eq!(
+        assert!(
+            ts.glyph_cache.entries.capacity() >= 280,
+            "cycle {cycle}: idle rest at 224 entries must preserve 25% headroom without shrinking to 0 slack, got {}",
             ts.glyph_cache.entries.capacity(),
-            peak_cap,
-            "cycle {cycle}: idle rest at 224 entries must preserve 25% headroom without shrinking to 0 slack",
+        );
+        assert_eq!(
+            entry_addr(&ts.glyph_cache),
+            pinned_addr,
+            "cycle {cycle}: idle rest at 224 entries must not reallocate or rehash",
         );
 
         let _ = cached(&mut ts, &held[224], [0.0, 0.0], 1.0, false, all.clone());
         assert_eq!(ts.glyph_cache.len(), 225);
-        assert_eq!(
+        assert!(
+            ts.glyph_cache.entries.capacity() >= 280,
+            "cycle {cycle}: waking to 225 entries must keep headroom, got {}",
             ts.glyph_cache.entries.capacity(),
-            peak_cap,
-            "cycle {cycle}: waking to 225 entries must not rehash/regrow",
+        );
+        assert_eq!(
+            entry_addr(&ts.glyph_cache),
+            pinned_addr,
+            "cycle {cycle}: waking to 225 entries must not rehash or regrow",
         );
         if procwatch::gauges_enabled() {
-            assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+            assert_eq!(
+                ts.glyph_cache.gauge_bytes(),
+                ts.glyph_cache.retained_bytes(),
+            );
         }
     }
 
