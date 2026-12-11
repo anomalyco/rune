@@ -34,7 +34,7 @@ fn live_only_pointer_move_over_virtual_list_updates_highlight_with_zero_rebuilds
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
         s.views.set(s.views.get() + 1);
-        let list = col().key("rows").w_full().virtual_rows(
+        let list = col().key("rows").w_full().growth(crate::GrowthSpec::default()).virtual_rows(
             ROW_COUNT,
             ROW_H,
             |_: &App, i| Cow::Owned(format!("row-{i}")),

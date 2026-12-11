@@ -238,7 +238,9 @@ pub(in crate::runtime) struct RigidSnap {
     pub(in crate::runtime) self_delta: [f32; 2],
     pub(in crate::runtime) off_d_rest: [f32; 2],
     pub(in crate::runtime) off_d_now: [f32; 2],
+    pub(in crate::runtime) off_travel: [f32; 2],
     pub(in crate::runtime) parent_off_shift: [f32; 2],
+    pub(in crate::runtime) parent_off_travel: [f32; 2],
     pub(in crate::runtime) cap_thin: bool,
 }
 
@@ -679,7 +681,7 @@ impl Glides {
     }
 
     fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], snap_ctx: RigidSnap, parent: Option<Parent>) -> ([f32; 4], Parent) {
-        let RigidSnap { rigid, shift: eff_shift, self_origin, self_delta, off_d_rest, off_d_now, parent_off_shift, cap_thin } = snap_ctx;
+        let RigidSnap { rigid, shift: eff_shift, self_origin, self_delta, off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel, cap_thin } = snap_ctx;
         let free: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
         let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
         let mut g = match self.glides.get(&id) {
@@ -721,19 +723,20 @@ impl Glides {
                     }
                     None => {
                         let off_shift = [quantize_px(off_d_now[0] - off_d_rest[0]), quantize_px(off_d_now[1] - off_d_rest[1])];
+                        let off_tr = [quantize_px(off_travel[0]), quantize_px(off_travel[1])];
                         let p_off_shift = [quantize_px(parent_off_shift[0]), quantize_px(parent_off_shift[1])];
-                        let r_start = if off_shift == [0.0; 2] {
-                            r
-                        } else {
-                            [r[0] + off_shift[0], r[1] + off_shift[1], r[2] + off_shift[0], r[3] + off_shift[1]]
+                        let p_off_tr = [quantize_px(parent_off_travel[0]), quantize_px(parent_off_travel[1])];
+                        let r_start = if off_shift == [0.0; 2] && off_tr == [0.0; 2] { r } else {
+                            let d = [off_shift[0] - off_tr[0], off_shift[1] - off_tr[1]];
+                            [r[0] + d[0], r[1] + d[1], r[2] + d[0], r[3] + d[1]]
                         };
                         let p_now = parent.map(|p| {
-                            if r_prev == rigid && p_off_shift == [0.0; 2] {
+                            if r_prev == rigid && p_off_shift == [0.0; 2] && p_off_tr == [0.0; 2] {
                                 p.now
                             } else {
                                 Rest {
-                                    exact: core::array::from_fn(|k| p.now.exact[k] + (rigid[k % 2] - r_prev[k % 2]) + p_off_shift[k % 2]),
-                                    at: core::array::from_fn(|k| p.now.at[k] + (round(rigid[k % 2]) - round(r_prev[k % 2]))),
+                                    exact: core::array::from_fn(|k| p.now.exact[k] + (rigid[k % 2] - r_prev[k % 2]) + p_off_shift[k % 2] - p_off_tr[k % 2]),
+                                    at: core::array::from_fn(|k| p.now.at[k] + (round(rigid[k % 2]) - round(r_prev[k % 2])) - p_off_tr[k % 2]),
                                 }
                             }
                         });

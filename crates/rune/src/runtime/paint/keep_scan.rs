@@ -158,6 +158,7 @@ pub(super) struct ScanCtx {
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
     has_reveals: bool, has_loops: bool, has_static_scales: bool, has_retreating_shadows: bool,
+    has_active_growth: bool, has_active_rigid: bool,
     has_keeps: bool,
     has_exits: bool,
     has_lifted: bool,
@@ -184,6 +185,8 @@ impl ScanCtx {
         let has_loops = !rt.motion.loops_is_empty();
         let has_static_scales = !rt.paint.static_scales.is_empty();
         let has_retreating_shadows = !rt.motion.retreating_shadows.is_empty();
+        let has_active_growth = rt.motion.has_active_growth;
+        let has_active_rigid = rt.paint.pixel_snap.has_any_active_rigid();
         let has_keeps = rt.scroll.requests.has_keeps();
         let has_exits = !rt.scene.exiting().is_empty();
         let has_row_mask = !rt.paint.row_mask.is_empty();
@@ -197,11 +200,13 @@ impl ScanCtx {
             });
         let any_dynamic = has_ranged || has_row_mask || collapsed_caret.is_some()
             || has_reveals || has_loops || has_static_scales || has_retreating_shadows
+            || has_active_growth || has_active_rigid
             || has_keeps || has_exits;
         Self {
             has_dissolve, has_modal, has_versioned_shape,
             passive_shape_mode: rt.paint.passive_shape_mode,
             has_reveals, has_loops, has_static_scales, has_retreating_shadows,
+            has_active_growth, has_active_rigid,
             has_keeps, has_exits,
             has_lifted: rt.paint.keep.has_lifted,
             any_dynamic, plain_own, collapsed_caret,
@@ -313,6 +318,12 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, is_ranged: bool) -
             return false;
         }
     }
+    if (ctx.has_active_growth || ctx.has_active_rigid)
+        && rt.tree.nodes[i].growth.is_some()
+        && rt.growth_rigid_active(rt.tree.nodes[i].id)
+    {
+        return false;
+    }
     if ctx.has_keeps && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some() {
         return false;
     }
@@ -346,6 +357,7 @@ pub(super) fn own_key(rt: &RuntimeCore, i: usize) -> u64 {
 pub(super) fn static_ok(n: &Node) -> bool {
     let node_cold_ok = n.cold.get().is_none_or(|c| {
         c.scroll.is_none()
+            && !c.scroll_axes.x()
             && c.looping.is_none()
             && c.material.is_none()
             && c.native_view.is_none()
@@ -396,6 +408,7 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
         && (rt.motion.loops_is_empty() || !rt.motion.has_loop(id))
         && (rt.paint.static_scales.is_empty() || !rt.paint.static_scales.contains_key(&id))
         && !rt.motion.has_retreating_shadows(id)
+        && (rt.tree.nodes[i].growth.is_none() || !rt.growth_rigid_active(id))
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }

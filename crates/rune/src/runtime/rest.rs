@@ -228,6 +228,7 @@ impl RuntimeCore {
         }
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
+        self.tree.nodes_changed();
         self.tree.built = false;
         self.instances = Vec::new();
         self.marks = Vec::new();

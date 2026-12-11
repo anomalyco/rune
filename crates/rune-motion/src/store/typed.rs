@@ -251,6 +251,13 @@ impl AnimationStore {
         Some(T::read_lanes(&out[..T::LANES]))
     }
 
+    /// Where the property's current segment started (`l_origin`).
+    pub fn origin<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        let l0 = self.t_lane0[t] as usize;
+        Some(T::read_lanes(&self.l_origin[l0..l0 + T::LANES]))
+    }
+
     /// Where the property is going (the latest target, including delayed ones).
     pub fn target<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;

@@ -54,7 +54,7 @@ pub(crate) struct PaintCarry<'a> {
     inh_clips_len: usize,
     inh_cold_len: usize,
     turn_scratch_len: usize,
-    offset_snap_now: Vec<Option<[f32; 2]>>,
+    offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     unturned_drawn: Vec<([f32; 4], [f32; 4])>,
     self_origin_delta: Vec<([f32; 2], [f32; 2])>,
     pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,

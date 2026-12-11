@@ -687,7 +687,7 @@ fn retained_region_in_staying_virtual_row_remounts_and_leaving_or_entering_falls
                 .key("vp")
                 .size(300.0, 200.0)
                 .scroll(ScrollSpec::default())
-                .child(col().key("list").w(300.0).virtual_overscan(1.0, 0.5).virtual_rows(
+                .child(col().key("list").w(300.0).growth(GrowthSpec::default()).virtual_overscan(1.0, 0.5).virtual_rows(
                     60,
                     40.0,
                     |_: &State, i| Cow::Owned(format!("r{i}")),
@@ -817,7 +817,7 @@ fn cloned_entering_retained_region_row_falls_back_from_remount() {
                     .key("vp")
                     .size(300.0, 200.0)
                     .scroll(ScrollSpec::default())
-                    .child(col().key("list").w(300.0).virtual_overscan(1.0, 0.5).virtual_rows(
+                    .child(col().key("list").w(300.0).growth(GrowthSpec::default()).virtual_overscan(1.0, 0.5).virtual_rows(
                         60,
                         40.0,
                         |_: &State, i| Cow::Owned(format!("r{i}")),

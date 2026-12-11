@@ -403,14 +403,14 @@ impl RuntimeCore {
             } else {
                 pcold.snap_offset
             };
-            let mut off_d_now = if !base_can_snap || is_flight || n.above.is_some() {
-                [0.0; 2]
+            let (mut off_d_now, mut off_travel) = if !base_can_snap || is_flight || n.above.is_some() {
+                ([0.0; 2], [0.0; 2])
             } else if self.paint.offset_snap_now.is_empty() {
-                off_d_rest
+                (off_d_rest, [0.0; 2])
             } else {
-                node_parent.and_then(|p| self.paint.offset_snap_now[p]).unwrap_or(off_d_rest)
+                node_parent.and_then(|p| self.paint.offset_snap_now[p]).unwrap_or((off_d_rest, [0.0; 2]))
             };
-            let mut parent_off_shift = [off_d_now[0] - off_d_rest[0], off_d_now[1] - off_d_rest[1]];
+            let (mut parent_off_shift, mut parent_off_travel) = ([off_d_now[0] - off_d_rest[0], off_d_now[1] - off_d_rest[1]], off_travel);
             let mut own_offset_snapped = false;
             let mut self_contained = false;
             if can_snap
@@ -425,11 +425,9 @@ impl RuntimeCore {
                     &mut pinh, &mut pcold, &mut self_origin_state,
                 )
             {
-                off_d_rest = [0.0; 2];
-                off_d_now = [0.0; 2];
-                parent_off_shift = [0.0; 2];
-                own_offset_snapped = true;
-                self_contained = true;
+                (off_d_rest, off_d_now, off_travel) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+                (parent_off_shift, parent_off_travel) = ([0.0; 2], [0.0; 2]);
+                (own_offset_snapped, self_contained) = (true, true);
             }
             let no_off_snap = n.vis.cold.get().is_some_and(|c| c.no_offset_snap)
                 && can_snap && !is_flight && unscaled && pcold.snap_layer == 0 && (pinh.scale - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
@@ -443,21 +441,23 @@ impl RuntimeCore {
                 && let Some(off_now) = self.scene.get(n.id, prop::OFFSET)
             {
                 let off_anim = self.scene.store().is_animating(n.id, prop::OFFSET);
-                let off_target = if off_anim {
-                    self.scene.store().target(n.id, prop::OFFSET).unwrap_or(off_now)
+                let (d_rest, d_origin, travel) = if !off_anim || n.above.is_some() {
+                    let d = [pixel_snap::offset_delta_px(off_now.x, s), pixel_snap::offset_delta_px(off_now.y, s)];
+                    (d, d, [0.0; 2])
                 } else {
-                    off_now
+                    let off_target = self.scene.store().target(n.id, prop::OFFSET).unwrap_or(off_now);
+                    let off_origin = self.scene.store().origin(n.id, prop::OFFSET).unwrap_or(off_now);
+                    (
+                        [pixel_snap::offset_delta_px(off_target.x, s), pixel_snap::offset_delta_px(off_target.y, s)],
+                        [pixel_snap::offset_delta_px(off_origin.x, s), pixel_snap::offset_delta_px(off_origin.y, s)],
+                        [(off_now.x - off_origin.x) * s, (off_now.y - off_origin.y) * s],
+                    )
                 };
-                let d_now = [pixel_snap::offset_delta_px(off_now.x, s), pixel_snap::offset_delta_px(off_now.y, s)];
-                let d_rest = if n.above.is_some() && off_anim {
-                    d_now
-                } else {
-                    [pixel_snap::offset_delta_px(off_target.x, s), pixel_snap::offset_delta_px(off_target.y, s)]
-                };
-                off_d_rest[0] += d_rest[0];
-                off_d_rest[1] += d_rest[1];
-                off_d_now[0] += d_now[0];
-                off_d_now[1] += d_now[1];
+                for a in 0..2 {
+                    off_d_rest[a] += d_rest[a];
+                    off_d_now[a] += d_origin[a];
+                    off_travel[a] += travel[a];
+                }
                 own_offset_snapped = true;
             }
             if self_origin_state != ([0.0; 2], [0.0; 2]) && cover.is_none() {
@@ -466,11 +466,11 @@ impl RuntimeCore {
                 }
                 self.paint.self_origin_delta[i] = self_origin_state;
             }
-            if off_d_now != off_d_rest && cover.is_none() {
+            if (off_d_now != off_d_rest || off_travel != [0.0; 2]) && cover.is_none() {
                 if self.paint.offset_snap_now.is_empty() {
                     self.paint.offset_snap_now.resize(n_nodes, None);
                 }
-                self.paint.offset_snap_now[i] = Some(off_d_now);
+                self.paint.offset_snap_now[i] = Some((off_d_now, off_travel));
             }
             let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s)];
             let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
@@ -531,14 +531,8 @@ impl RuntimeCore {
                 };
                 let raw = if unscaled { r_paint_exact } else { sp.unscaled_px };
                 let snap_ctx = pixel_snap::RigidSnap {
-                    rigid,
-                    shift: eff_shift,
-                    self_origin: self_origin_px,
-                    self_delta: self_delta_px,
-                    off_d_rest,
-                    off_d_now,
-                    parent_off_shift,
-                    cap_thin,
+                    rigid, shift: eff_shift, self_origin: self_origin_px, self_delta: self_delta_px,
+                    off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel, cap_thin,
                 };
                 self.paint.pixel_snap.snapped(n.id, motion, (r_paint_exact, raw), snap_ctx, (snap_layer, sc), pcold.snap_parent.filter(|_| !marquee_snap))
             };

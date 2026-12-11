@@ -351,6 +351,65 @@ pub(super) fn paint_exact_rect(
 }
 
 impl RuntimeCore {
+    /// Whether growth stack `id` currently has active row growth, climbs, or slides.
+    #[inline]
+    pub(in crate::runtime::paint) fn growth_stack_moving(&self, id: rune_motion::NodeId) -> bool {
+        self.motion.has_active_growth
+            && self.motion.stacks.get(&id).is_some_and(|stack| {
+                stack.moving || stack.growing || stack.slides.shifts().next().is_some()
+            })
+    }
+
+    /// Whether growth stack `id` may step or mutate `RigidGlide` state this frame (moving growth
+    /// or an active/settling/snapped `RigidTrack`).
+    #[inline]
+    pub(in crate::runtime::paint) fn growth_rigid_active(&self, id: rune_motion::NodeId) -> bool {
+        self.paint.pixel_snap.has_active_or_snapped_rigid(id) || self.growth_stack_moving(id)
+    }
+
+    /// Computes vertical rigid-motion flags `(y_driven, reflow_only_y)` for scroll viewport `i`.
+    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool) {
+        let n = &self.tree.nodes[i];
+        let id = n.id;
+        let stack_moving = self.motion.has_active_growth
+            && self.scroll_stack(i).is_some_and(|ci| self.growth_stack_moving(self.tree.nodes[ci].id));
+        let touch_y = self
+            .pointer
+            .touch_scroll()
+            .is_some_and(|ts| ts.id() == id && !ts.horizontal());
+        let y_driven = n.scroll.is_some()
+            && (matches!(
+                st.mode,
+                scroll_mode::ScrollMode::Wheel { .. }
+                    | scroll_mode::ScrollMode::Glide { .. }
+                    | scroll_mode::ScrollMode::Momentum { .. }
+            ) || (st.pinned() && stack_moving)
+                || st.slack.height() != 0.0
+                || touch_y);
+        let hand_y = st.mode.hand().scrolling || st.mode.hand().direct;
+        let reflow_only_y =
+            !y_driven && !hand_y && !stack_moving && self.scene.store().active_len() == 0;
+        (y_driven, reflow_only_y)
+    }
+
+    /// Whether the nearest enclosing vertical scroll viewport above node `i` is undergoing a pure
+    /// `SnapPhase`-compensated layout reflow on Y.
+    fn enclosing_scroll_reflow_only_y(&self, i: usize) -> bool {
+        let mut cur = self.tree.nodes[i].parent();
+        while let Some(p) = cur {
+            let pn = &self.tree.nodes[p];
+            if pn.scroll.is_some() {
+                return self
+                    .scroll
+                    .scrolls
+                    .get(&pn.id)
+                    .is_some_and(|st| self.scroll_rigid_motion_y(p, st).1);
+            }
+            cur = pn.parent();
+        }
+        false
+    }
+
     /// Updates inherited continuous rigid-translation glide state (`next_cold.rigid_corr` /
     /// `next_cold.rigid_gliding`) for scroll viewports and growth stacks so all descendants
     /// share one uniform sub-pixel shift while moving and ease smoothly onto `round(rigid)` at rest.
@@ -395,39 +454,18 @@ impl RuntimeCore {
             next_cold.rigid_gliding = [false; 2];
             return;
         }
+        let mut reflow_only_y = false;
         if is_scroll
             && let Some(st) = self.scroll.scrolls.get(&id)
         {
-            let stack_moving = self.motion.has_active_growth
-                && self.scroll_stack(i).is_some_and(|ci| {
-                    self.motion.stacks.get(&self.tree.nodes[ci].id).is_some_and(|stack| {
-                        stack.moving || stack.growing || stack.slides.shifts().next().is_some()
-                    })
-                });
-            let touch_y = self
-                .pointer
-                .touch_scroll()
-                .is_some_and(|ts| ts.id() == id && !ts.horizontal());
+            let (y_driven, scroll_reflow_y) = self.scroll_rigid_motion_y(i, st);
+            reflow_only_y = scroll_reflow_y;
             let touch_x = self
                 .pointer
                 .touch_scroll()
                 .is_some_and(|ts| ts.id() == id && ts.horizontal());
-            let y_driven = n.scroll.is_some()
-                && (matches!(
-                    st.mode,
-                    scroll_mode::ScrollMode::Wheel { .. }
-                        | scroll_mode::ScrollMode::Glide { .. }
-                        | scroll_mode::ScrollMode::Momentum { .. }
-                ) || (st.pinned() && stack_moving)
-                    || st.slack.height() != 0.0
-                    || touch_y);
             let x_driven = n.scroll_axes.x()
                 && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
-            let hand_y = st.mode.hand().scrolling || st.mode.hand().direct;
-            let reflow_only_y = !y_driven
-                && !hand_y
-                && !stack_moving
-                && self.scene.store().active_len() == 0;
             let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
             let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
                 id,
@@ -446,21 +484,26 @@ impl RuntimeCore {
                 }
             }
         }
-        if is_growth && !next_cold.rigid_gliding[1] {
-            let stack_moving = self.motion.has_active_growth
-                && self.motion.stacks.get(&id).is_some_and(|stack| {
-                    stack.moving || stack.growing || stack.slides.shifts().next().is_some()
-                });
-            let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
-                id,
-                raw,
-                [false, stack_moving],
-                [false, false],
-                true,
-            );
-            if gliding[1] {
-                next_cold.rigid_corr[1] = corr[1];
-                next_cold.rigid_gliding[1] = true;
+        if is_growth {
+            if next_cold.rigid_gliding[1] {
+                // Keep the growth stack's raw baseline synced while an enclosing scroll viewport
+                // owns the active rigid glide so landing at rest never trips a stale-delta glide.
+                self.paint.pixel_snap.advance_rigid_raw(id, raw);
+            } else {
+                let stack_moving = self.growth_stack_moving(id);
+                let growth_reflow_y = !stack_moving
+                    && if is_scroll { reflow_only_y } else { self.enclosing_scroll_reflow_only_y(i) };
+                let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                    id,
+                    raw,
+                    [false, stack_moving],
+                    [false, growth_reflow_y],
+                    true,
+                );
+                if gliding[1] {
+                    next_cold.rigid_corr[1] = corr[1];
+                    next_cold.rigid_gliding[1] = true;
+                }
             }
         }
     }
