@@ -289,6 +289,24 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
+    pub(crate) fn commit_content(
+        &mut self,
+        mime: &str,
+        bytes: Vec<u8>,
+        link_uri: Option<&str>,
+    ) -> bool {
+        let env = self.env.clone();
+        let wake = self.waker.clone();
+        let accepted = self
+            .top_page_mut()
+            .is_some_and(|p| p.commit_content(mime, bytes, link_uri, env, &wake));
+        if accepted {
+            self.pump();
+        }
+        accepted
+    }
+
+    #[cfg(target_os = "android")]
     pub(crate) fn ime_window(&self) -> Option<&ImeWindow> {
         self.top_page().map(AndroidPage::ime_window)
     }

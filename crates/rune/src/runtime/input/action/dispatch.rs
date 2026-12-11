@@ -305,28 +305,64 @@ impl RuntimeCore {
             Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
             Action::KeyboardClosed(target) => self.run_keyboard_closed(app, target, one),
             Action::Paste(mut content, target) => {
-                if target.is_some_and(|target| target != self.paste_target()) { return false; }
+                if target.is_some_and(|target| target != self.paste_target()) {
+                    #[cfg(any(target_os = "android", test))]
+                    {
+                        self.edit.last_paste_accepted = false;
+                    }
+                    return false;
+                }
                 let hook = self.focused_input().and_then(|i| i.paste.clone());
                 self.mark_wasm_own_pills(&mut content);
                 let own_pills = content.has_own_pills();
+                #[cfg(any(target_os = "android", test))]
+                let mut field_accepted = false;
                 let into_field = |mut state: crate::states::States<'_>, access: &crate::el::EditFn, tx: &mut Tx| {
-                    if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) { return EditOutcome::default(); }
+                    if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) {
+                        #[cfg(any(target_os = "android", test))]
+                        {
+                            field_accepted = true;
+                        }
+                        return EditOutcome::default();
+                    }
                     let Some(edit) = access(state) else { return EditOutcome::default(); };
                     // A rich field keeps the paste's formatting. The HTML was sanitised when it
                     // was read, and `from_html` keeps only its own safe subset anyway.
                     if let Some(html) = content.html() && edit.is_rich() && !edit.is_secure() {
+                        #[cfg(any(target_os = "android", test))]
+                        {
+                            field_accepted = true;
+                        }
                         return if own_pills { edit.paste_html_with_pills(html, content.text()) } else { edit.paste_html(html, content.text()) };
                     }
                     if !content.has_plain() { return EditOutcome::default(); }
+                    #[cfg(any(target_os = "android", test))]
+                    {
+                        field_accepted = true;
+                    }
                     edit.paste(content.text())
                 };
                 if !self.focused_input_read_only() && self.with_focused_state(app, into_field, one) {
                     log_event!(self, "paste field");
+                    #[cfg(any(target_os = "android", test))]
+                    {
+                        self.edit.last_paste_accepted = field_accepted;
+                    }
                     true
                 } else if let Some(f) = self.app_paste_handler() && (f.call)(app.states(), &content, one) {
                     log_event!(self, "paste window");
+                    #[cfg(any(target_os = "android", test))]
+                    {
+                        self.edit.last_paste_accepted = true;
+                    }
                     true
-                } else { false }
+                } else {
+                    #[cfg(any(target_os = "android", test))]
+                    {
+                        self.edit.last_paste_accepted = false;
+                    }
+                    false
+                }
             }
             Action::ClipboardRead(id, mut content) => {
                 self.mark_wasm_own_pills(&mut content);

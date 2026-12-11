@@ -464,18 +464,29 @@ pub(super) unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<Lo
     }
 }
 
-/// Decodes a Java `byte[]` into its bytes, or `None` when the array is null or unreadable.
-unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>> {
+/// Decodes a Java `byte[]` into its bytes, returning `None` when the array is null, unreadable,
+/// or larger than `max_bytes` (checked before allocation).
+pub(super) unsafe fn from_jbyte_array_bounded(
+    env: *mut JNIEnv,
+    arr: jbyteArray,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     if arr.is_null() {
         return None;
     }
     // SAFETY: `env` and `arr` are valid JNI handles; `GetByteArrayRegion` writes `len` bytes.
     unsafe {
         let len = (**env).GetArrayLength?(env, arr);
+        if jni_clear_exception(env) {
+            return None;
+        }
         if len <= 0 {
             return Some(Vec::new());
         }
         let len_usize = usize::try_from(len).ok()?;
+        if len_usize > max_bytes {
+            return None;
+        }
         let mut buf = vec![0u8; len_usize];
         let get_region = (**env).GetByteArrayRegion?;
         get_region(env, arr, 0, len, buf.as_mut_ptr().cast::<jbyte>());
@@ -484,6 +495,12 @@ unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>>
         }
         Some(buf)
     }
+}
+
+/// Decodes a Java `byte[]` into its bytes, or `None` when the array is null or unreadable.
+unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>> {
+    // SAFETY: caller upholds `from_jbyte_array_bounded` invariants on `env` and `arr`.
+    unsafe { from_jbyte_array_bounded(env, arr, usize::MAX) }
 }
 
 unsafe extern "system" fn native_on_revision_changed(

@@ -387,6 +387,43 @@ impl RuntimeCore {
         self.kbd.has_focus()
     }
 
+    /// Whether the currently focused editable text field accepts rich/image content from
+    /// Android `InputConnection.commitContent` (has an `on_input_paste` hook and is not secure).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn focused_editable_accepts_content(&self) -> bool {
+        self.editable_focused_input().is_some_and(|i| {
+            i.access.is_some()
+                && !i.edit.is_secure()
+                && i.paste.is_some()
+                && self.focused_index().is_none_or(|idx| self.can_focus(idx))
+        })
+    }
+
+    /// Whether an active soft-keyboard target (a focused editable non-secure field with
+    /// `on_input_paste`, or an app-owned `El::ime_cursor` with root `on_paste_content`) accepts
+    /// rich/image payloads from Android `InputConnection.commitContent`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn accepts_commit_content(&self) -> bool {
+        if self.focused_input().is_some() {
+            return self.focused_editable_accepts_content();
+        }
+        self.ime_area.is_some() && self.app_paste_handler().is_some_and(|p| p.rich)
+    }
+
+    /// Clears the recorded acceptance flag before dispatching a synchronous paste.
+    #[inline]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn clear_paste_accepted(&mut self) {
+        self.edit.last_paste_accepted = false;
+    }
+
+    /// Returns and clears whether the most recently dispatched `Action::Paste` was accepted.
+    #[inline]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn take_paste_accepted(&mut self) -> bool {
+        std::mem::take(&mut self.edit.last_paste_accepted)
+    }
+
     /// Returns and clears whether the most recently dispatched key press was consumed by Rune.
     #[inline]
     #[cfg_attr(

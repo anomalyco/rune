@@ -301,3 +301,47 @@ pub(super) struct TypedPage<S: 'static> {
     ready_notified: bool,
     announced: bool,
 }
+
+#[cfg(target_os = "android")]
+impl<S: 'static> TypedPage<S> {
+    pub(super) fn commit_content_inner(
+        &mut self,
+        mime: &str,
+        bytes: Vec<u8>,
+        link_uri: Option<&str>,
+        env: StackEnv,
+        wake: &Waker,
+    ) -> bool {
+        self.ensure_runtime_inner(env, wake);
+        let Some(rt) = &mut self.rt else {
+            return false;
+        };
+        let was_animating = rt.core().animating
+            || self.compositor.as_ref().is_some_and(|c| c.animating())
+            || rt.core().frame.compositor_redraw_requested();
+        let mut bytes = Some(bytes);
+        let mut accepted = false;
+        rt.with_driver(&mut |core, app| {
+            if core.commit_generation() == 0 {
+                core.frame(app, 0.0);
+            }
+            if let Some(bytes) = bytes.take() {
+                accepted = crate::platform::android::commit_content::dispatch_commit_content_core(
+                    core, app, mime, bytes, link_uri,
+                );
+            }
+            if accepted {
+                crate::platform::embed_frame::flush_requests_with(core, app, true);
+            }
+        });
+        if accepted {
+            self.clipboard.flush_core(rt.core_mut());
+            if !was_animating
+                && let Some(clock) = &mut self.clock
+            {
+                clock.hold(crate::time::now());
+            }
+        }
+        accepted
+    }
+}

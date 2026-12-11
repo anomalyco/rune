@@ -58,6 +58,10 @@ pub(crate) struct EditorConfig {
     pub(crate) input_type: i32,
     pub(crate) ime_options: i32,
     pub(crate) autofill: Option<Autofill>,
+    /// Whether the active editor accepts rich image/GIF content via
+    /// `EditorInfo.contentMimeTypes` and `InputConnection.commitContent`. Always `false` for
+    /// secure password/PIN fields.
+    pub(crate) accepts_content: bool,
 }
 
 impl EditorConfig {
@@ -68,7 +72,14 @@ impl EditorConfig {
             input_type: TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_MULTI_LINE,
             ime_options: IME_FLAG_NO_EXTRACT_UI | IME_FLAG_NO_FULLSCREEN,
             autofill: None,
+            accepts_content: false,
         }
+    }
+
+    /// Returns a copy of this configuration with `accepts_content` set to `accepts`.
+    pub(crate) const fn with_accepts_content(mut self, accepts: bool) -> Self {
+        self.accepts_content = accepts;
+        self
     }
 
     /// Returns the Android autofill hint string for `self.autofill`, if any.
@@ -106,15 +117,30 @@ pub(crate) struct EditorSnapshot {
 }
 
 /// Maps Rune's `InputMode`, `single_line`, `El::secure`, and `El::autofill` state to Android's
-/// `EditorInfo.inputType`, `EditorInfo.imeOptions`, and autofill hint.
+/// `EditorInfo.inputType`, `EditorInfo.imeOptions`, and autofill hint (without rich-content
+/// MIME advertisement).
 ///
 /// Returns `None` for `InputMode::None` so no soft keyboard is raised while hardware keyboard
 /// events continue to arrive through `RuneView.onKeyDown`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const fn editor_config(
     mode: InputMode,
     single_line: bool,
     secure: bool,
     autofill: Option<Autofill>,
+) -> Option<EditorConfig> {
+    editor_config_with_content(mode, single_line, secure, autofill, false)
+}
+
+/// Maps Rune's `InputMode`, `single_line`, `El::secure`, `El::autofill`, and rich-content
+/// opt-in state to Android's `EditorInfo`. Secure password/PIN fields always clamp
+/// `accepts_content` to `false`.
+pub(crate) const fn editor_config_with_content(
+    mode: InputMode,
+    single_line: bool,
+    secure: bool,
+    autofill: Option<Autofill>,
+    accepts_content: bool,
 ) -> Option<EditorConfig> {
     if matches!(mode, InputMode::None) {
         return None;
@@ -173,6 +199,7 @@ pub(crate) const fn editor_config(
         input_type,
         ime_options,
         autofill,
+        accepts_content: !secure && accepts_content,
     })
 }
 
@@ -180,9 +207,17 @@ pub(crate) const fn editor_config(
 /// secure password/PIN field) or an app-owned `El::ime_cursor` wants a soft keyboard.
 pub(crate) fn active_editor_config(rt: &RuntimeCore) -> Option<EditorConfig> {
     if let Some((mode, single_line, secure)) = rt.focused_editable_input() {
-        return editor_config(mode, single_line, secure, rt.focused_editable_autofill());
+        return editor_config_with_content(
+            mode,
+            single_line,
+            secure,
+            rt.focused_editable_autofill(),
+            rt.focused_editable_accepts_content(),
+        );
     }
-    rt.ime_area.map(|_| EditorConfig::default_multiline())
+    rt.ime_area.map(|_| {
+        EditorConfig::default_multiline().with_accepts_content(rt.accepts_commit_content())
+    })
 }
 
 /// Samples the current Android soft-keyboard configuration and consumes pending `ime_reset` and

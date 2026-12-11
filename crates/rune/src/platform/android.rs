@@ -20,6 +20,9 @@ pub(crate) mod bridge;
 pub(crate) mod credentials_jni;
 #[cfg(test)]
 mod capture_exclusion_tests;
+pub(crate) mod commit_content;
+#[cfg(test)]
+mod commit_content_tests;
 #[cfg(target_os = "android")]
 mod document;
 pub(crate) mod editor;

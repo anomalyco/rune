@@ -100,7 +100,7 @@ impl ViewBridge {
             let schedule_wake_after = get_method(c"scheduleWakeAfter", c"(J)V");
             let post_wake = get_method(c"postWake", c"()V");
             let perform_haptic = get_method(c"performHaptic", c"(I)V");
-            let set_ime_state = get_method(c"setImeState", c"(ZZIILjava/lang/String;ZIIII)V");
+            let set_ime_state = get_method(c"setImeState", c"(ZZIILjava/lang/String;ZIIIIZ)V");
             let update_ime_selection = get_method(c"updateImeSelection", c"(IIII)V");
             let schedule_a11y_wake_after = get_method(c"scheduleA11yWakeAfter", c"(JJ)V");
             let cancel_a11y_wake = get_method(c"cancelA11yWake", c"()V");
@@ -459,6 +459,28 @@ pub(super) fn current_bridge() -> Option<Arc<Mutex<Option<ViewBridge>>>> {
 
 pub(super) fn wake_from_jni(env: *mut JNIEnv, this: jobject) {
     emit::dispatch(env, this, super::machine::Event::Wake, ptr::null_mut());
+}
+
+pub(super) fn deliver_commit_content(
+    env: *mut JNIEnv,
+    mime: &str,
+    bytes: Vec<u8>,
+    link_uri: Option<&str>,
+) -> bool {
+    let accepted = HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else {
+            return false;
+        };
+        if host.state.is_inactive() {
+            return false;
+        }
+        host.stack.commit_content(mime, bytes, link_uri)
+    });
+    if accepted {
+        emit::dispatch(env, ptr::null_mut(), super::machine::Event::Wake, ptr::null_mut());
+    }
+    accepted
 }
 
 #[cfg(feature = "accessibility")]
