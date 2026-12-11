@@ -584,3 +584,115 @@ fn gpu_tx_prewarm_shader_merges_and_warms_overlay_renderer_immediately() {
         "Tx::prewarm_shader must compile spec_b into DevicePipelineCache immediately",
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_ready_hidden_shader_keeps_hazard_while_isolation_checking_then_repaints_on_settle() {
+    use crate::render::breaker::{Answer, Event as BreakerEvent, Feature as BreakerFeature, Verdict};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let spec = ShaderSpec::new(INVERT_WGSL);
+
+    let mut rt = Runtime::new(
+        spec.clone(),
+        |spec: &ShaderSpec, _: &mut Cx<ShaderSpec>| {
+            el().size(64.0, 64.0).padding(8.0).child(
+                el().size(32.0, 32.0)
+                    .fill(srgb_color(0.2, 0.4, 0.8))
+                    .shader(ElementShader::new(spec).hide_while_compiling()),
+            )
+        },
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.transparent = true;
+    rt.frame(0.0);
+
+    let (wake, _wakes, _rx) = counting_wake();
+    let target = Offscreen::new(&gpu.device, 64, 64);
+    let render_live_frame = |renderer: &mut Renderer, rt: &mut Runtime<ShaderSpec>| -> Vec<u8> {
+        let core = rt.core_mut();
+        renderer.set_fade_stops(core.fade_stops());
+        renderer.set_element_shaders(core.element_shaders());
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (64, 64));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, core.clear_color());
+        target.copy(&mut encoder);
+        let _ = renderer.submit(&gpu.queue, encoder);
+        target.read(&gpu.device)
+    };
+
+    // 1. Ready hidden shader while layer isolation is Checking -> Working.
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_frame_wake(&wake);
+    renderer.prewarm_shader(&gpu.device, &spec);
+    renderer.wait_element_shaders();
+    assert!(!renderer.element_shaders_pending());
+
+    let answer = Answer::default();
+    let _ = renderer
+        .breakers
+        .step(BreakerFeature::Isolation, BreakerEvent::Built(Verdict::Later(answer.clone())));
+
+    let rgba1 = render_live_frame(&mut renderer, &mut rt);
+    assert!(!renderer.element_shaders_pending(), "element shader pipeline is already Ready");
+    assert!(renderer.checking_gpu(), "isolation breaker is still Checking");
+    assert!(
+        renderer.layers.hazards.has_shader,
+        "ready hidden shader deferred by Checking isolation must keep hazards.has_shader true",
+    );
+    assert_eq!(renderer.layer_stats().extra_passes, 0, "hidden layer must skip passes while isolation checks");
+    assert_rgba_near(
+        pixel_at(&rgba1, 64, 24, 24),
+        [0, 0, 0, 0],
+        0,
+        "ready hidden shader stays hidden while isolation checks",
+    );
+
+    *answer.lock().unwrap() = Some(None);
+    assert!(renderer.poll_breaker_checks(&gpu.device));
+    assert!(!renderer.checking_gpu());
+    assert!(renderer.breakers.health(BreakerFeature::Isolation).working());
+
+    let rgba2 = render_live_frame(&mut renderer, &mut rt);
+    assert!(renderer.layers.hazards.has_shader, "active ready shader must keep hazards.has_shader after settle");
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "settled isolation must render isolated subtree + shader pass");
+    assert_rgba_near(
+        pixel_at(&rgba2, 64, 24, 24),
+        [204, 153, 51, 255],
+        3,
+        "ready hidden shader must paint shaded once isolation settles to Working",
+    );
+
+    // 2. Ready hidden shader while layer isolation is Checking -> Broken clears has_shader and falls back unshaded.
+    let mut broken_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    broken_renderer.set_frame_wake(&wake);
+    broken_renderer.prewarm_shader(&gpu.device, &spec);
+    broken_renderer.wait_element_shaders();
+    let broken_answer = Answer::default();
+    let _ = broken_renderer.breakers.step(
+        BreakerFeature::Isolation,
+        BreakerEvent::Built(Verdict::Later(broken_answer.clone())),
+    );
+
+    let rgba_checking = render_live_frame(&mut broken_renderer, &mut rt);
+    assert!(!broken_renderer.element_shaders_pending());
+    assert!(broken_renderer.layers.hazards.has_shader);
+    assert_rgba_near(pixel_at(&rgba_checking, 64, 24, 24), [0, 0, 0, 0], 0, "hidden while isolation checks");
+
+    *broken_answer.lock().unwrap() = Some(Some("isolation refused".into()));
+    assert!(broken_renderer.poll_breaker_checks(&gpu.device));
+    assert!(!broken_renderer.checking_gpu());
+
+    let rgba_broken = render_live_frame(&mut broken_renderer, &mut rt);
+    assert!(
+        !broken_renderer.layers.hazards.has_shader,
+        "settled Broken isolation must clear hazards.has_shader once shader falls back unshaded",
+    );
+    assert_rgba_near(
+        pixel_at(&rgba_broken, 64, 24, 24),
+        [51, 102, 204, 255],
+        3,
+        "settled Broken isolation must fall back unshaded instead of staying hidden",
+    );
+}
