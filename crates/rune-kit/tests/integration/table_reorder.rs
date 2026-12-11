@@ -98,9 +98,13 @@ fn dragging_a_header_past_its_neighbours_moves_the_column_in_header_and_rows() {
     // The edge still resizes rather than moving the column: 180 pt would carry "name"'s middle
     // (100) past "kind"'s (275) if the header's own drag took it.
     drag(&mut rt, (name.rect[2] - 1.0, y), 180.0);
-    assert_eq!(rt.state.tables[0].column_width("name"), Some(380.0));
+    assert_eq!(rt.state.tables[0].column_width("name"), Some(302.0));
+    assert_eq!(rt.state.tables[0].column_width("kind"), Some(48.0));
     assert!(rt.state.moves.is_empty() && rt.state.tables[0].column_order().is_empty());
-    rt.update(|s, _| s.tables[0].reset_column_width("name"));
+    rt.update(|s, _| {
+        s.tables[0].reset_column_width("name");
+        s.tables[0].reset_column_width("kind");
+    });
     settle(&mut rt);
 
     drag(&mut rt, (100.0, y), 200.0);

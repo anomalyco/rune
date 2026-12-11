@@ -108,7 +108,8 @@ impl<S: 'static> Table<S> {
         [rc] on_header_secondary_press(f: impl Fn(&mut S, &str, PointerPress, &mut Tx) + 'static) => handlers.on_header_secondary_press;
         /// A resizable column header's right edge was double-clicked: delivers the column id so the
         /// app can fit the column to its content via [`TableState::set_column_width`]. When unset,
-        /// double-clicking resets the column to its declared width ([`TableState::reset_column_width`]).
+        /// double-clicking an interior divider resets both adjacent resizable columns to their
+        /// declared widths (and a trailing edge resets its own column).
         ///
         /// ```
         /// # extern crate rune_kit_core as rune_kit;

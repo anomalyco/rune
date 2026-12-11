@@ -5,9 +5,10 @@
 //! (the sort shown in the header, columns the user resized, the selection and the keyboard
 //! cursor). Only the rows on screen are built ([`El::virtual_rows`]), so 100,000 rows cost what
 //! the visible thirty do. A header click sets the sort and calls [`Table::on_sort`], where the
-//! app reorders its rows. Dragging a header's right edge resizes its column within its
-//! [`min`](TableColumn::min) and [`max`](TableColumn::max); a double click on the edge puts it
-//! back. With [`Table::on_reorder`], dragging a header sideways moves its column. The table is
+//! app reorders its rows. Dragging an interior header divider trades width between the two
+//! adjacent resizable columns within each column's [`min`](TableColumn::min) and
+//! [`max`](TableColumn::max), and a double click on the divider puts both back. With
+//! [`Table::on_reorder`], dragging a header sideways moves its column. The table is
 //! one focus stop: Up and Down move the selection, Home and End and Page Up and Page Down jump,
 //! Return opens, and with [`TableState::multi_select`] Shift extends, Cmd-click toggles and Cmd-A
 //! selects every row. An app that draws its own rows can put [`Table::header`] over them and lay
@@ -49,6 +50,8 @@ mod view;
 mod window;
 #[cfg(test)]
 mod custom_tests;
+#[cfg(test)]
+mod resize_tests;
 
 pub use rune_headless::table::SortDir;
 pub use state::TableState;
@@ -112,6 +115,10 @@ pub struct TableColumn {
     title: String,
     label: Option<String>,
     width: Width,
+    /// Effective flex weight computed by `TableState::visible_columns` so header, body, and
+    /// custom-row cells (`size_el`) share identical flex sizing when sibling flex columns have
+    /// explicit width overrides.
+    layout_flex: Option<f32>,
     min: f32,
     max: f32,
     align: Align,
@@ -125,6 +132,7 @@ impl TableColumn {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> TableColumn {
         TableColumn {
             id: id.into(), title: title.into(), label: None, width: Width::Flex(1.0),
+            layout_flex: None,
             min: 48.0, max: f32::INFINITY, align: Align::Start, sortable: false, resizable: true,
         }
     }
@@ -135,9 +143,9 @@ impl TableColumn {
     /// fall back to [`Self::title`].
     pub fn label(mut self, label: impl Into<String>) -> Self { self.label = crate::nonblank(label); self }
     /// A fixed width in points.
-    pub fn width(mut self, w: f32) -> Self { self.width = Width::Fixed(w.max(0.0)); self }
+    pub fn width(mut self, w: f32) -> Self { self.width = Width::Fixed(w.max(0.0)); self.layout_flex = None; self }
     /// A share of the width the fixed columns leave, by weight (1 by default).
-    pub fn flex(mut self, weight: f32) -> Self { self.width = Width::Flex(weight.max(0.0)); self }
+    pub fn flex(mut self, weight: f32) -> Self { self.width = Width::Flex(weight.max(0.0)); self.layout_flex = None; self }
     builder_setters! {
         /// The narrowest the column gets, by layout or by dragging.
         [max0] min(w: f32) => min;
@@ -247,7 +255,13 @@ impl TableColumn {
     }
 
     fn resolved_width(&self, override_width: Option<f32>) -> Width {
-        override_width.map_or(self.width, |w| Width::Fixed(self.clamp(w)))
+        match override_width {
+            Some(w) => Width::Fixed(self.clamp(w)),
+            None => match self.width {
+                Width::Fixed(w) => Width::Fixed(w),
+                Width::Flex(g) => Width::Flex(self.layout_flex.unwrap_or(g)),
+            },
+        }
     }
 
     fn apply_width(&self, el: El, w: Width) -> El {
