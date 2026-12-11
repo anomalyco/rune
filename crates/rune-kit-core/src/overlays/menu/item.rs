@@ -12,7 +12,7 @@ use super::access_key::{
 };
 use super::{
     AnyState, Bind, Closers, KeyFn, Menu, MenuEntry, MenuStyle, RowHover, SUBMENU_HOVER_DELAY,
-    SubToggle, close_other_submenus, close_submenus, plain, submenu_arrows,
+    SUBMENU_SWITCH_DELAY, SubToggle, close_other_submenus, close_submenus, plain, submenu_arrows,
 };
 use crate::{Kit, State, headless};
 
@@ -456,11 +456,26 @@ impl MenuItem {
             // keyboard while the pointer rests on a sibling does not fire a spurious enter, and
             // skip full-view commits whenever no submenu opens or closes.
             let own = toggle.as_ref().filter(|_| !sub_open).map(|t| t.set.clone());
-            let RowHover { bind, index, close: closers } = h;
+            let RowHover { bind, index, close: closers, menu_key: aim_menu_key, aim } = h;
+            let has_other_open = closers.iter().any(|(i, _, _)| *i != index);
+            let enter_delay = if has_other_open { SUBMENU_SWITCH_DELAY } else { SUBMENU_HOVER_DELAY };
             e = bind(
-                e.hover_delays(SUBMENU_HOVER_DELAY, Duration::ZERO),
+                e.hover_delays(enter_delay, Duration::ZERO),
                 Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
                     if !inside {
+                        tx.live_only();
+                        return;
+                    }
+                    let now = tx.clock();
+                    let defer = closers
+                        .iter()
+                        .filter(|(i, _, _)| *i != index)
+                        .filter_map(|(_, sub_key, _)| {
+                            aim.borrow_mut().remaining_grace(&aim_menu_key, sub_key, now)
+                        })
+                        .max();
+                    if let Some(delay) = defer {
+                        tx.defer_hover_enter(delay);
                         tx.live_only();
                         return;
                     }
@@ -488,7 +503,7 @@ impl MenuItem {
                 let label = (!a11y_name.trim().is_empty()).then_some(a11y_name);
                 let sub = Menu { key: [key.as_str(), "-sub"].concat(), label, entries, standard, min_width: Some(min_width), look, show_access_keys: Some(show_cues), ..Menu::new("") };
                 let mut deeper = Vec::new();
-                let mut surface = sub.surface(k, tree, &mut deeper);
+                let mut surface = sub.surface_inner(k, tree, &mut deeper, Some(menu_key));
                 if let Some(t) = &toggle {
                     let (set, row_key) = (t.set.clone(), key.clone());
                     surface = (t.key)(

@@ -103,6 +103,9 @@ impl RuntimeCore {
                 let exiting = || (!inside).then(|| self.tree.find_path(&path, |_| true)).flatten().and_then(|i| self.tree.nodes[i].handlers.on_hover_change.clone());
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover_change.clone()).or(gone).or_else(exiting) else { return false };
                 f(app.states(), inside, one);
+                if inside && let Some(delay) = one.take_cold(|cold| &mut cold.defer_hover_enter) {
+                    self.defer_hover_enter(&path, delay);
+                }
                 true
             }
             Action::PressingChange(_, pressing, id) => {

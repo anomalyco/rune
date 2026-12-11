@@ -7,12 +7,16 @@
 //! without a ring when the pointer opened it.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
 mod access_key;
 #[cfg(test)]
 mod access_key_tests;
+mod aim;
+#[cfg(test)]
+mod aim_tests;
 #[cfg(test)]
 mod hover_tests;
 mod item;
@@ -45,9 +49,11 @@ pub fn context_menu(key: impl Into<String>, trigger: El, point: Option<PointerPr
     }
 }
 
-/// How long the pointer rests on a row before its submenu opens, or before a sibling row closes
-/// an open submenu (so a diagonal move into the submenu crosses other rows without closing it).
+/// How long the pointer rests on a row before its submenu opens.
 const SUBMENU_HOVER_DELAY: Duration = Duration::from_millis(200);
+/// How long the pointer rests on a sibling row (outside an open submenu's safe triangle) before
+/// closing the open submenu or switching to the sibling's submenu.
+const SUBMENU_SWITCH_DELAY: Duration = Duration::from_millis(100);
 
 type AnyState = dyn Any + 'static;
 type SetOpen = Rc<dyn Fn(&mut AnyState, bool)>;
@@ -69,9 +75,9 @@ fn close_submenus(closers: &[SetOpen], s: &mut AnyState) {
 
 /// Closes every open controlled sibling submenu whose entry index differs from `keep`.
 /// Returns whether at least one sibling closer ran.
-fn close_other_submenus(closers: &[(usize, SetOpen)], keep: usize, s: &mut AnyState) -> bool {
+fn close_other_submenus(closers: &[(usize, String, SetOpen)], keep: usize, s: &mut AnyState) -> bool {
     let mut changed = false;
-    for (i, close) in closers {
+    for (i, _, close) in closers {
         if *i != keep {
             close(&mut *s, false);
             changed = true;
@@ -153,8 +159,12 @@ struct RowHover {
     bind: Bind<HoverFn>,
     /// This row's entry index, so it doesn't close its own submenu.
     index: usize,
-    /// The menu's open submenus: entry index and closer, shared by every row.
-    close: Rc<[(usize, SetOpen)]>,
+    /// The menu's open submenus: entry index, submenu key, and closer, shared by every row.
+    close: Rc<[(usize, String, SetOpen)]>,
+    /// Key of the enclosing menu surface, for safe-triangle aim-cone lookups.
+    menu_key: String,
+    /// Per-runtime safe-triangle state shared across this menu and its open submenu.
+    aim: Rc<RefCell<aim::MenuAimStore>>,
 }
 
 /// A dropdown menu: `Menu::new("file").trigger(button).item(..).open(s.open).build(&kit, &mut layer)`.
@@ -517,6 +527,16 @@ impl Menu {
     }
 
     pub(super) fn surface(self, k: &Kit, tree: &Closers, layer: &mut Vec<El>) -> El {
+        self.surface_inner(k, tree, layer, None)
+    }
+
+    pub(super) fn surface_inner(
+        self,
+        k: &Kit,
+        tree: &Closers,
+        layer: &mut Vec<El>,
+        parent_menu_key: Option<&str>,
+    ) -> El {
         let c = &k.c;
         let standard = self.standard;
         let default_min: f32 = if standard { 128.0 } else { 160.0 };
@@ -561,7 +581,7 @@ impl Menu {
         // 16 pt accessory column on every row whenever any item in this menu has a check indicator
         // or submenu chevron, so shortcuts end on one vertical edge across rows.
         let mut bind: Option<Bind<HoverFn>> = None;
-        let mut open_closers_vec: Vec<(usize, SetOpen)> = Vec::new();
+        let mut open_closers_vec: Vec<(usize, String, SetOpen)> = Vec::new();
         let mut trailing_slots = 0u8;
         for (i, e) in self.entries.iter().enumerate() {
             if let MenuEntry::Item(item) = e {
@@ -573,12 +593,20 @@ impl Menu {
                         bind = Some(t.hover.clone());
                     }
                     if *open {
-                        open_closers_vec.push((i, t.set.clone()));
+                        let sub_key = [item.resolved_key(&self.key, i).as_str(), "-sub"].concat();
+                        open_closers_vec.push((i, sub_key, t.set.clone()));
                     }
                 }
             }
         }
-        let open_closers: Rc<[(usize, SetOpen)]> = open_closers_vec.into();
+        let aim = (bind.is_some() || parent_menu_key.is_some()).then(aim::aim_store);
+        if let Some(aim) = &aim
+            && bind.is_some()
+        {
+            let active_sub = open_closers_vec.first().map(|(_, sub_key, _)| sub_key.as_str());
+            aim.borrow_mut().sync_open_sub(&self.key, active_sub);
+        }
+        let open_closers: Rc<[(usize, String, SetOpen)]> = open_closers_vec.into();
         let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
         let mut mnemonics = Vec::new();
         let mut mnemonic_bind: Option<Bind<KeyFn>> = None;
@@ -591,7 +619,16 @@ impl Menu {
                         }
                         mnemonics.push(target);
                     }
-                    let hover = bind.clone().map(|bind| RowHover { bind, index: i, close: open_closers.clone() });
+                    let hover = match (&bind, &aim) {
+                        (Some(bind), Some(aim)) => Some(RowHover {
+                            bind: bind.clone(),
+                            index: i,
+                            close: open_closers.clone(),
+                            menu_key: self.key.clone(),
+                            aim: aim.clone(),
+                        }),
+                        _ => None,
+                    };
                     item.build(k, MenuStyle { standard, look, trailing_slots, show_cues }, &self.key, i, hover, tree, layer)
                 }
                 MenuEntry::Separator => {
@@ -613,7 +650,27 @@ impl Menu {
                 MenuEntry::Custom(e) => e,
             });
         }
-        let frame = frame.child(fit_scroll_bar(k, &self.key, list));
+        let mut frame = frame.child(fit_scroll_bar(k, &self.key, list));
+        if let Some(aim) = aim {
+            let layout_aim = aim.clone();
+            let layout_key = self.key.clone();
+            let move_key = self.key.clone();
+            let parent_key = parent_menu_key.map(str::to_owned);
+            frame = frame
+                .on_layout_any(move |rect, tx| {
+                    layout_aim.borrow_mut().record_layout(&layout_key, rect);
+                    tx.live_only();
+                })
+                .on_pointer_move_any(move |p, tx| {
+                    aim.borrow_mut().record_pointer_move(
+                        &move_key,
+                        parent_key.as_deref(),
+                        [p.window_x, p.window_y],
+                        tx.clock(),
+                    );
+                    tx.live_only();
+                });
+        }
         access_key::wire_menu_mnemonics(frame, mnemonics, mnemonic_bind)
     }
 

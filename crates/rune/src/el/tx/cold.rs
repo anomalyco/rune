@@ -346,6 +346,9 @@ tx_cold_fields! {
             drop_desc_set: Option<Option<crate::el::DropDescription>>,
             /// `Tx::drag_repeat_after`.
             drag_repeat_after: Option<std::time::Duration>,
+            /// `Tx::defer_hover_enter`: re-arms a delayed `on_hover_change(true)` enter while
+            /// the pointer stays inside the element.
+            defer_hover_enter: Option<std::time::Duration>,
             /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
             /// consumed immediately after the `on_wheel` handler returns.
             wheel_route: Option<crate::input::canvas_input::WheelRoute>,

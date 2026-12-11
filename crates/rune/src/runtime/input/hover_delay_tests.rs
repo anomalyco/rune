@@ -95,3 +95,23 @@ fn the_list_reports_waits_in_the_order_they_started() {
     assert!(!list.forget("b"));
     assert!(list.is_empty() && !list.waiting());
 }
+
+#[test]
+fn defer_enter_rearms_wait_and_leaving_cancels_without_leave_report() {
+    let mut s = Some(Delayed::Shown);
+    let effects: Vec<_> = step(&mut s, Event::DeferEnter { delay: 0.1, now: 1.0 }).into_iter().collect();
+    assert_eq!(effects, [Effect::WakeAt(1.1)]);
+    assert_eq!(s, Some(Delayed::EnterDue { due: 1.1 }));
+    // Staying inside keeps the deferred wait intact.
+    assert!(settle(&mut s, true, 1.05).is_empty());
+    assert_eq!(s, Some(Delayed::EnterDue { due: 1.1 }));
+    // Reaching due reports enter again.
+    assert_eq!(due(&mut s, 1.1), [Effect::Report(true)]);
+    assert_eq!(s, Some(Delayed::Shown));
+    // Re-arming and then leaving cancels cleanly without firing a false leave.
+    let effects: Vec<_> = step(&mut s, Event::DeferEnter { delay: 0.1, now: 2.0 }).into_iter().collect();
+    assert_eq!(effects, [Effect::WakeAt(2.1)]);
+    assert!(settle(&mut s, false, 2.05).is_empty());
+    assert_eq!(s, None);
+    assert!(due(&mut s, 2.2).is_empty());
+}
