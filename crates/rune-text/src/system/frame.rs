@@ -140,7 +140,7 @@ impl TextSystem {
         self.paths = Default::default();
         crate::outline::trim_thread_scratch(true);
         self.apple.release();
-        self.windows.trim(true);
+        self.windows.release();
         self.trim_masks(true);
         self.color_icons.trim();
         self.animated_icons.trim(false);

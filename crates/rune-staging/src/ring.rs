@@ -2,31 +2,36 @@
 //!
 //! During burst uploads (`> ACTIVE_SMALL_FLUSH_BYTES` per flush), the normal ring retains up to
 //! `KEEP_BYTES` (2 MiB) across `KEEP_CHUNKS` (8) chunks so recurring 1-2 MiB uploads allocate
-//! nothing. After `ACTIVE_SMALL_FLUSHES` (12) consecutive small flushes (`<= 128 KiB` staged
-//! per flush), or on an explicit trim (`TrimAll` / `SoftTrim`), retention tightens to
-//! `ACTIVE_SMALL_KEEP_BYTES` (256 KiB, `2 × 128 KiB` double-buffered chunks) with per-chunk cap
-//! `SMALL_ACTIVE_CHUNK_MAX` (128 KiB), dropping burst-sized chunks while keeping `IDLE_KEEP_BYTES`
-//! (128 KiB) for idle `trim_oversized()` / rest calls.
+//! nothing. After `ACTIVE_SMALL_FLUSHES` (600) consecutive small flushes (`<= 512 KiB` staged
+//! per flush, ~3.6 s at 165 Hz / 5 s at 120 Hz), or on an explicit trim (`TrimAll` / `SoftTrim`),
+//! retention tightens to `ACTIVE_SMALL_KEEP_BYTES` (1 MiB, `2 × 512 KiB` double-buffered chunks)
+//! with per-chunk cap `SMALL_ACTIVE_CHUNK_MAX` (512 KiB), dropping `> 512 KiB` burst chunks while
+//! keeping `IDLE_KEEP_BYTES` (128 KiB) for idle `trim_oversized()` / rest calls.
 
 use crate::{CHUNK, Chunk, IDLE_KEEP_BYTES, KEEP_BYTES, KEEP_CHUNK_MAX, KEEP_CHUNKS};
 
-/// Per-flush staged upload threshold considered a small active frame (128 KiB).
-pub(crate) const ACTIVE_SMALL_FLUSH_BYTES: u64 = CHUNK;
-/// Consecutive small flushes before tightening normal-ring retention from `KEEP_BYTES` (2 MiB)
-/// down to `ACTIVE_SMALL_KEEP_BYTES` (256 KiB), matching `OVERSIZED_IDLE_FLUSHES` (12) so
-/// intermittent 1-2 MiB uploads every 5 flushes stay warm with zero reallocations.
-pub(crate) const ACTIVE_SMALL_FLUSHES: u32 = 12;
-/// Retained normal-ring byte ceiling during sustained small active frames (256 KiB = 2 × 128 KiB).
-pub(crate) const ACTIVE_SMALL_KEEP_BYTES: u64 = 256 << 10;
-/// Maximum single-chunk size eligible to recycle in `SmallActive` (128 KiB).
-pub(crate) const SMALL_ACTIVE_CHUNK_MAX: u64 = CHUNK;
+/// Maximum single-chunk size eligible to recycle in `SmallActive` (512 KiB).
+pub(crate) const SMALL_ACTIVE_CHUNK_MAX: u64 = 512 << 10;
+/// Per-flush staged upload threshold considered a small active frame (512 KiB), matching
+/// `SMALL_ACTIVE_CHUNK_MAX` so steady `<= 512 KiB` UI/streaming flushes stay resident in
+/// `SmallActive` without entering `Burst` or churning kernel buffers.
+pub(crate) const ACTIVE_SMALL_FLUSH_BYTES: u64 = SMALL_ACTIVE_CHUNK_MAX;
+/// Consecutive `<= 512 KiB` flushes before tightening normal-ring retention from `KEEP_BYTES`
+/// (2 MiB) down to `ACTIVE_SMALL_KEEP_BYTES` (1 MiB): ~3.6 s at 165 Hz (~5 s at 120 Hz, 10 s at
+/// 60 Hz), avoiding `CreateCommittedResource`/`Release` thrash under periodic 4 Hz / 1 Hz ticks
+/// while still reclaiming burst headroom during sustained quiet activity.
+pub(crate) const ACTIVE_SMALL_FLUSHES: u32 = 600;
+/// Retained normal-ring byte ceiling during sustained small active frames (1 MiB = 2 × 512 KiB).
+pub(crate) const ACTIVE_SMALL_KEEP_BYTES: u64 = 1 << 20;
 
 const _: () = assert!(ACTIVE_SMALL_FLUSHES >= 2);
 const _: () = assert!(SMALL_ACTIVE_CHUNK_MAX == ACTIVE_SMALL_FLUSH_BYTES);
+const _: () = assert!(IDLE_KEEP_BYTES <= SMALL_ACTIVE_CHUNK_MAX);
 const _: () = assert!(IDLE_KEEP_BYTES <= ACTIVE_SMALL_KEEP_BYTES);
 const _: () = assert!(SMALL_ACTIVE_CHUNK_MAX <= ACTIVE_SMALL_KEEP_BYTES);
 const _: () = assert!(ACTIVE_SMALL_KEEP_BYTES <= KEEP_BYTES);
 const _: () = assert!(KEEP_CHUNK_MAX <= KEEP_BYTES);
+const _: () = assert!(CHUNK <= IDLE_KEEP_BYTES);
 
 /// Active retention mode of the normal (`<= KEEP_CHUNK_MAX`) staging ring.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,8 +42,8 @@ pub(crate) enum State {
     /// Counting consecutive small flushes (`<= ACTIVE_SMALL_FLUSH_BYTES`) before tightening.
     QuietCounting { small_flushes: u32 },
     /// Sustained small active frames (`>= ACTIVE_SMALL_FLUSHES` consecutive small flushes) or
-    /// post-trim; retain at most `ACTIVE_SMALL_KEEP_BYTES` (256 KiB) of chunks `<= SMALL_ACTIVE_CHUNK_MAX`
-    /// (128 KiB), preferring smallest chunks first.
+    /// post-trim; retain at most `ACTIVE_SMALL_KEEP_BYTES` (1 MiB) of chunks `<= SMALL_ACTIVE_CHUNK_MAX`
+    /// (512 KiB), preferring smallest chunks first.
     SmallActive,
 }
 
@@ -72,20 +77,20 @@ pub(crate) enum Event {
     LargeWrite,
     /// A flush/submit encoded `uploaded_bytes` of staged writes (excluding alignment padding).
     Flush { uploaded_bytes: u64 },
-    /// Full trim (`Staging::trim`): reset to `SmallActive` and invalidate in-flight burst returns.
+    /// Full trim (`Staging::trim`): reset to `SmallActive` and invalidate in-flight `> IDLE_KEEP_BYTES` returns.
     TrimAll,
     /// Soft/idle trim (`Staging::trim_oversized`): transition to `SmallActive` and invalidate
-    /// in-flight burst (`> SMALL_ACTIVE_CHUNK_MAX`) returns so they drop instead of recycling.
+    /// in-flight `> IDLE_KEEP_BYTES` returns so they drop instead of parking past idle rest.
     SoftTrim,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
-    /// Tighten retained normal free chunks down to `ACTIVE_SMALL_KEEP_BYTES` (256 KiB) /
-    /// `SMALL_ACTIVE_CHUNK_MAX` (128 KiB) and invalidate in-flight burst returns.
+    /// Tighten retained normal free chunks down to `ACTIVE_SMALL_KEEP_BYTES` (1 MiB) /
+    /// `SMALL_ACTIVE_CHUNK_MAX` (512 KiB) and invalidate in-flight `> SMALL_ACTIVE_CHUNK_MAX` burst returns.
     TrimToSmallActive,
-    /// Invalidate in-flight burst (`> SMALL_ACTIVE_CHUNK_MAX`) returns so they drop on completion.
-    InvalidateBurstReturns,
+    /// Invalidate in-flight `> IDLE_KEEP_BYTES` (256 KiB–2 MiB) returns so they drop on completion.
+    InvalidateAboveIdle,
 }
 
 /// Pure transition function for normal active staging ring retention.
@@ -95,15 +100,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Option<Effect> {
             *state = State::Burst;
             None
         }
-        (_, Event::TrimAll) => {
+        (_, Event::TrimAll | Event::SoftTrim) => {
             *state = State::SmallActive;
-            Some(Effect::InvalidateBurstReturns)
+            Some(Effect::InvalidateAboveIdle)
         }
-        (State::Burst | State::QuietCounting { .. }, Event::SoftTrim) => {
-            *state = State::SmallActive;
-            Some(Effect::InvalidateBurstReturns)
-        }
-        (State::SmallActive, Event::SoftTrim) => None,
         (_, Event::Flush { uploaded_bytes }) if uploaded_bytes > ACTIVE_SMALL_FLUSH_BYTES => {
             *state = State::Burst;
             None
@@ -130,9 +130,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Option<Effect> {
 /// `state.keep_chunk_max()`, and `state.keep_bytes()`.
 ///
 /// In `Burst` / `QuietCounting` states, evicts the smallest existing chunks so returning 1-2 MiB
-/// chunks displace stale 128 KiB chunks. In `SmallActive` state (`ACTIVE_SMALL_KEEP_BYTES` /
-/// `SMALL_ACTIVE_CHUNK_MAX`), rejects `> 128 KiB` burst chunks and prefers retaining smaller
-/// chunks so late returns never evict warm small chunks.
+/// chunks displace stale small chunks. In `SmallActive` state (`ACTIVE_SMALL_KEEP_BYTES` /
+/// `SMALL_ACTIVE_CHUNK_MAX`), rejects `> 512 KiB` burst chunks up front, evicts larger existing
+/// chunks when a smaller chunk returns, and still lets active `<= 512 KiB` chunks displace stale
+/// smaller chunks so double-buffered 256–512 KiB workloads never thrash.
 pub(crate) fn insert_free(free: &mut Vec<Chunk>, chunk: Chunk, state: State, retired: &mut Vec<Chunk>) {
     let size = chunk.buffer.size();
     let keep_bytes = state.keep_bytes();
@@ -141,18 +142,24 @@ pub(crate) fn insert_free(free: &mut Vec<Chunk>, chunk: Chunk, state: State, ret
         return;
     }
     let mut kept: u64 = free.iter().map(|c| c.buffer.size()).sum();
+    if (free.len() >= KEEP_CHUNKS || kept + size > keep_bytes)
+        && free.iter().all(|c| c.buffer.size() == size)
+    {
+        retired.push(chunk);
+        return;
+    }
     let prefer_smallest = state.prefer_smallest();
     while !free.is_empty() && (free.len() >= KEEP_CHUNKS || kept + size > keep_bytes) {
         let evict = if prefer_smallest {
-            let (idx, largest) = free
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, c)| c.buffer.size())
-                .map_or((0, 0), |(i, c)| (i, c.buffer.size()));
-            if largest <= size {
-                break;
+            let max = free.iter().enumerate().max_by_key(|(_, c)| c.buffer.size());
+            if let Some((idx, c)) = max && c.buffer.size() > size {
+                idx
+            } else {
+                free.iter()
+                    .enumerate()
+                    .min_by_key(|(_, c)| c.buffer.size())
+                    .map_or(0, |(i, _)| i)
             }
-            idx
         } else {
             free.iter()
                 .enumerate()
