@@ -190,6 +190,16 @@ impl<S: 'static> App<S> {
         compositor(compositor: impl crate::compose::Compositor<S>) => compositor;
     }
 
+    /// Draw every frame of the app's window (and headless renders) through a state-free
+    /// [`EffectCompositor`](crate::compose::EffectCompositor) instead of Rune's default pass.
+    ///
+    /// Unlike [`Self::compositor`], [`EffectCompositor`](crate::compose::EffectCompositor) is not
+    /// generic over the app state `S`, so a lazily loaded GPU effect or lighting chunk can return
+    /// `Box<dyn EffectCompositor>` behind a plain function pointer.
+    pub fn effect_compositor(self, compositor: impl crate::compose::EffectCompositor) -> Self {
+        self.compositor(crate::compose::StatelessCompositor::new(compositor))
+    }
+
     app_setters! { @map
         /// Maximum number of native `El::system_material` views this window may host at once
         /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64).

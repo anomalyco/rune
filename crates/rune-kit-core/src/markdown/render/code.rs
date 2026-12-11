@@ -319,33 +319,74 @@ impl Renderer<'_> {
     /// (or for a type it doesn't draw), its source as a code block. While [`Renderer::streaming`],
     /// a fence whose header may yet draw shows nothing until it does, so the source never
     /// flashes before the diagram.
-    pub(in crate::markdown) fn mermaid(&self, src: &str, source: Option<&Source>, map: Option<&SpanMap>, index: usize) -> El {
-        #[cfg(not(feature = "mermaid"))]
-        let _ = index;
-        #[cfg(feature = "mermaid")]
-        {
-            let open = source.is_some_and(|s| s.open);
-            let lines = if open { &src[..source.map_or(src.len(), |s| s.coloured.min(src.len()))] } else { src };
-            // The card sits in a bare holder, so a fence that draws nothing yet holds its place
-            // and the card mounts into it (fading in) rather than the block turning into one.
-            let holder = || col().w_full().transition(rune::Transition::none());
-            if let Some(d) = crate::mermaid::diagram(lines, &self.s.diagram, self.has_streaming_motion(), open) {
+    pub(in crate::markdown) fn mermaid(
+        &self,
+        src: &str,
+        source: Option<&Source>,
+        map: Option<&SpanMap>,
+        index: usize,
+        avail_width: Option<f32>,
+    ) -> El {
+        let open = source.is_some_and(|s| s.open);
+        let lines = if open { &src[..source.map_or(src.len(), |s| s.coloured.min(src.len()))] } else { src };
+        let ctx = FenceContext {
+            language: "mermaid",
+            style: self.s,
+            ink: self.flow.get().ink.unwrap_or(self.s.text),
+            available_width: avail_width,
+            streaming: self.streaming,
+            streaming_motion: self.has_streaming_motion(),
+            open,
+            scroll_wide: self.scroll_wide,
+            index,
+        };
+        let rendered = if let Some(res) = self.renderers.as_ref().and_then(|r| r.render_diagram(lines, &ctx)) {
+            Some((false, res))
+        } else if let Some(global_fn) = renderers::global_diagram_renderer() {
+            Some((false, global_fn(lines, &ctx)))
+        } else {
+            #[cfg(feature = "mermaid")]
+            {
+                Some((true, crate::mermaid::diagram(lines, &self.s.diagram, self.has_streaming_motion(), open)))
+            }
+            #[cfg(not(feature = "mermaid"))]
+            {
+                None
+            }
+        };
+        // The card sits in a bare holder, so a fence that draws nothing yet holds its place
+        // and the card mounts into it (fading in) rather than the block turning into one.
+        let holder = || col().w_full().transition(rune::Transition::none());
+        match rendered {
+            Some((_, Some(d))) => {
                 let card = if self.streaming_motion { d } else { d.instant_changes() }.key("card");
                 let card = match &self.diagram_frame {
                     Some(f) => f(card, &DiagramFrame { index, source: lines, open }),
                     None => card,
                 };
-                return holder().child(card);
+                holder().child(card)
             }
-            if open && self.streaming && crate::mermaid::may_draw(lines) {
-                return holder();
+            Some((_builtin, None)) => {
+                #[cfg(feature = "mermaid")]
+                if _builtin && open && self.streaming && crate::mermaid::may_draw(lines) {
+                    return holder();
+                }
+                // Mermaid source fallback stays unwrapped; wrapping applies to regular code blocks.
+                col().w_full().child(self.code(src, source, map, false).key("source"))
             }
-            // Mermaid source fallback stays unwrapped; wrapping applies to regular code blocks.
-            col().w_full().child(self.code(src, source, map, false).key("source"))
+            None => {
+                if let Some(placeholder) = self
+                    .renderers
+                    .as_ref()
+                    .and_then(|r| r.render_diagram_placeholder(lines, &ctx))
+                    .or_else(|| renderers::global_diagram_placeholder().and_then(|f| f(lines, &ctx)))
+                {
+                    return holder().child(placeholder.key("placeholder"));
+                }
+                // Mermaid source fallback stays unwrapped; wrapping applies to regular code blocks.
+                self.code(src, source, map, false)
+            }
         }
-        #[cfg(not(feature = "mermaid"))]
-        // Mermaid source fallback stays unwrapped; wrapping applies to regular code blocks.
-        self.code(src, source, map, false)
     }
 
     pub(super) fn deep_tail(&self, inl: &Inline, lines: usize, map: &SpanMap) -> El {

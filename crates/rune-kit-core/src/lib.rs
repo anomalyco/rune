@@ -26,6 +26,7 @@ mod containers;
 mod controls;
 pub mod diff;
 mod feedback;
+pub mod fx;
 pub mod image_zoom;
 pub mod line_selection;
 #[cfg(feature = "markdown")]
@@ -178,6 +179,7 @@ pub use feedback::Progress;
 pub use feedback::ProgressCircle;
 pub use feedback::Skeleton;
 pub use feedback::Spinner;
+pub use fx::{Fx, FxClient, FxFn, SharedFx};
 pub use headless::DisclosureEffect;
 pub use headless::DisclosureEvent;
 pub use headless::DisclosurePhase;
@@ -194,13 +196,12 @@ pub use image_zoom::Preview;
 pub use image_zoom::PreviewFrame;
 pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
-#[cfg(feature = "mermaid")]
-pub use markdown::DiagramFrame;
 #[cfg(feature = "markdown")]
 pub use markdown::{
-    Case, CodeFrame, DiffFrame, Highlight, ImageFrame, InlineBlockKind, InlineBoxItem, InlineBoxPlacement,
-    InlineDecorations, InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownStyle, MissingImage, QuoteFrame,
-    TableShrink, TaskActiveMark, TextLink,
+    Case, CodeFrame, DiagramFrame, DiagramPaint, DiffFrame, FenceContext, Highlight, ImageFrame,
+    InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineMathContext,
+    InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownRenderers, MarkdownStyle,
+    MissingImage, QuoteFrame, TableShrink, TaskActiveMark, TextLink,
 };
 #[cfg(feature = "studio")]
 pub use media_viewer::{

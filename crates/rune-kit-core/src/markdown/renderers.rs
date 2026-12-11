@@ -1,0 +1,405 @@
+//! Runtime fenced-block, diagram, and math renderer hooks for [`Markdown`].
+//!
+//! Apps that keep their initial shell small (for example on web where diagram and math engines
+//! live in lazily loaded chunks or Workers) can build `rune-kit` with only the `markdown` feature
+//! and plug diagram, display-math, inline-math, or arbitrary fenced-block renderers in at run
+//! time — either per [`Markdown`] instance (via [`MarkdownRenderers`] or
+//! [`Markdown::diagram_renderer`] / [`Markdown::math_renderer`] / [`Markdown::fence_renderer`])
+//! or process-wide via [`install_diagram_renderer`], [`install_math_renderer`],
+//! [`install_inline_math_renderer`], and [`install_fence`].
+//!
+//! Installing or uninstalling a process-wide renderer bumps [`renderer_generation`] (invalidating
+//! `Markdown`'s internal memos automatically) and wakes every [`RendererClient`], so open
+//! documents redraw their fences as soon as the renderer arrives.
+
+mod global;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rune::{Color, El, InlineImage, TextStyle};
+
+use super::{Markdown, MarkdownStyle};
+
+pub use global::{
+    RendererClient, has_diagram_renderer, has_fence_renderer, has_inline_math_renderer,
+    has_math_renderer, install_diagram_renderer, install_fence, install_fence_placeholder,
+    install_inline_math_renderer, install_math_renderer, renderer_generation,
+    uninstall_diagram_renderer, uninstall_fence, uninstall_fence_placeholder,
+    uninstall_inline_math_renderer, uninstall_math_renderer,
+};
+pub(in crate::markdown) use global::{
+    diagram_generation, global_code_placeholder, global_code_renderer, global_diagram_placeholder,
+    global_diagram_renderer, global_inline_math_renderer, has_any_global_renderer,
+    has_diagram_hook, has_global_code_hook, lang_generation,
+};
+
+/// Plain non-generic function pointer for a runtime fenced-block, diagram, or display-math
+/// renderer.
+pub type FenceRendererFn = fn(&str, &FenceContext<'_>) -> Option<El>;
+
+/// Reference-counted closure for per-instance [`Markdown`] fenced-block, diagram, or display-math
+/// rendering.
+pub type FenceRenderer = Rc<dyn Fn(&str, &FenceContext<'_>) -> Option<El>>;
+
+/// Thread-safe shared closure stored in the process-wide runtime fence/diagram/math registry.
+pub type SharedFenceRenderer = Arc<dyn Fn(&str, &FenceContext<'_>) -> Option<El> + Send + Sync>;
+
+/// Plain non-generic function pointer for a runtime inline-math renderer (`$…$`, `\(…\)`,
+/// `$$…$$`).
+pub type InlineMathRendererFn = fn(&str, &InlineMathContext<'_>) -> Option<InlineImage>;
+
+/// Reference-counted closure for per-instance [`Markdown`] inline-math rendering.
+pub type InlineMathRenderer = Rc<dyn Fn(&str, &InlineMathContext<'_>) -> Option<InlineImage>>;
+
+/// Thread-safe shared closure stored in the process-wide runtime inline-math registry.
+pub type SharedInlineMathRenderer =
+    Arc<dyn Fn(&str, &InlineMathContext<'_>) -> Option<InlineImage> + Send + Sync>;
+
+/// Context passed to a runtime diagram, display-math, or fenced-block renderer.
+#[non_exhaustive]
+pub struct FenceContext<'a> {
+    /// The fence's language tag (first word of the info string), e.g. `"mermaid"`, `"math"`,
+    /// `"latex"`, or a custom language.
+    pub language: &'a str,
+    /// The resolved [`MarkdownStyle`] for this document.
+    pub style: &'a MarkdownStyle,
+    /// Active text ink colour at this block (may reflect an enclosing block quote).
+    pub ink: Color,
+    /// Available inner width for this block in points, if known.
+    pub available_width: Option<f32>,
+    /// Whether the document is currently streaming ([`Markdown::streaming`]).
+    pub streaming: bool,
+    /// Whether streaming motion is active (`streaming && streaming_motion`).
+    pub streaming_motion: bool,
+    /// Whether this fence is still open (its closing delimiter has not arrived yet).
+    pub open: bool,
+    /// Whether [`Markdown::scroll_wide`] is enabled on this document.
+    pub scroll_wide: bool,
+    /// 0-based index of this block among the document's fenced code and diagram blocks.
+    pub index: usize,
+}
+
+/// Context passed to a runtime inline-math renderer (`$…$`, `\(…\)`, `$$…$$`).
+#[non_exhaustive]
+pub struct InlineMathContext<'a> {
+    /// The resolved [`MarkdownStyle`] for this document.
+    pub style: &'a MarkdownStyle,
+    /// The surrounding text run's [`TextStyle`].
+    pub font: TextStyle,
+    /// The surrounding text run's ink colour.
+    pub ink: Color,
+    /// Rasterisation scale configured on [`MarkdownStyle::math_scale`].
+    pub scale: f32,
+}
+
+/// Whether a fence language tag names display math (`latex` or `math`, ASCII case-insensitive).
+#[inline]
+pub(in crate::markdown) fn is_math_fence(lang: Option<&str>) -> bool {
+    lang.is_some_and(|l| l.eq_ignore_ascii_case("latex") || l.eq_ignore_ascii_case("math"))
+}
+
+/// Fast check for whether `src` may contain inline math or a `$$`/`\[` display equation.
+#[inline]
+pub(in crate::markdown) fn may_have_inline_math(src: &str) -> bool {
+    src.contains('$') || src.contains("\\(") || src.contains("\\[")
+}
+
+/// Fast ASCII check for whether `src` may contain a `latex` or `math` code fence.
+#[inline]
+pub(in crate::markdown) fn may_have_math_fence(src: &str) -> bool {
+    if !src.contains("```") && !src.contains("~~~") {
+        return false;
+    }
+    let b = src.as_bytes();
+    b.windows(5).any(|w| w.eq_ignore_ascii_case(b"latex"))
+        || b.windows(4).any(|w| w.eq_ignore_ascii_case(b"math"))
+}
+
+/// Fast check for whether `src` may contain any inline or fenced math.
+#[inline]
+pub(in crate::markdown) fn may_have_math(src: &str) -> bool {
+    may_have_inline_math(src) || may_have_math_fence(src)
+}
+
+static NEXT_RENDERERS_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Default)]
+struct RenderersInner {
+    id: u64,
+    diagram: Option<FenceRenderer>,
+    math: Option<FenceRenderer>,
+    inline_math: Option<InlineMathRenderer>,
+    fences: HashMap<String, FenceRenderer>,
+    placeholders: HashMap<String, FenceRenderer>,
+}
+
+/// Shareable, cheaply cloneable set of runtime diagram, math, and custom fence renderers for
+/// [`Markdown::renderers`].
+#[derive(Clone, Default)]
+pub struct MarkdownRenderers {
+    inner: Rc<RenderersInner>,
+}
+
+impl MarkdownRenderers {
+    /// Creates an empty renderer set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn mutate(&mut self, f: impl FnOnce(&mut RenderersInner)) {
+        let inner = Rc::make_mut(&mut self.inner);
+        f(inner);
+        inner.id = NEXT_RENDERERS_ID.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sets a runtime renderer for ```` ```mermaid ```` diagram blocks. Returning `None` falls back
+    /// to the code block.
+    pub fn with_diagram(
+        mut self,
+        renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        self.mutate(|inner| {
+            inner.diagram = Some(Rc::new(renderer));
+        });
+        self
+    }
+
+    /// Sets a runtime renderer for closed display-math blocks (```` ```math ````,
+    /// ```` ```latex ````, and `$$…$$` display equations). Returning `None` falls back to the code
+    /// block.
+    pub fn with_math(
+        mut self,
+        renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        self.mutate(|inner| {
+            inner.math = Some(Rc::new(renderer));
+        });
+        self
+    }
+
+    /// Sets a runtime renderer for inline math spans (`$…$`, `\(…\)`, and inline `$$…$$`).
+    /// Returning `None` leaves the original TeX text in place.
+    pub fn with_inline_math(
+        mut self,
+        renderer: impl Fn(&str, &InlineMathContext<'_>) -> Option<InlineImage> + 'static,
+    ) -> Self {
+        self.mutate(|inner| {
+            inner.inline_math = Some(Rc::new(renderer));
+        });
+        self
+    }
+
+    /// Sets a runtime renderer for fenced code blocks whose info-string language matches `lang`
+    /// (ASCII case-insensitive). Passing `"mermaid"` handles diagram blocks; returning `None`
+    /// falls back to the ordinary code block.
+    pub fn with_fence(
+        mut self,
+        lang: impl Into<String>,
+        renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        let key = lang.into().to_ascii_lowercase();
+        self.mutate(|inner| {
+            inner.fences.insert(key, Rc::new(renderer));
+        });
+        self
+    }
+
+    /// Sets a placeholder rendered for `lang` fences when no renderer for `lang` is active yet.
+    pub fn with_fence_placeholder(
+        mut self,
+        lang: impl Into<String>,
+        placeholder: impl Fn(&str, &FenceContext<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        let key = lang.into().to_ascii_lowercase();
+        self.mutate(|inner| {
+            inner.placeholders.insert(key, Rc::new(placeholder));
+        });
+        self
+    }
+
+    /// Monotonic identity of this renderer configuration.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    /// Whether no renderers or placeholders are configured.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.diagram.is_none()
+            && self.inner.math.is_none()
+            && self.inner.inline_math.is_none()
+            && self.inner.fences.is_empty()
+            && self.inner.placeholders.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn has_diagram(&self) -> bool {
+        self.inner.diagram.is_some()
+            || self.inner.fences.contains_key("mermaid")
+            || self.inner.placeholders.contains_key("mermaid")
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn has_code_or_math(&self) -> bool {
+        self.inner.math.is_some()
+            || !self.inner.fences.is_empty()
+            || !self.inner.placeholders.is_empty()
+    }
+
+    pub(in crate::markdown) fn render_diagram(
+        &self,
+        src: &str,
+        ctx: &FenceContext<'_>,
+    ) -> Option<Option<El>> {
+        let f = self
+            .inner
+            .diagram
+            .as_ref()
+            .or_else(|| self.inner.fences.get("mermaid"))?;
+        Some(f(src, ctx))
+    }
+
+    pub(in crate::markdown) fn render_diagram_placeholder(
+        &self,
+        src: &str,
+        ctx: &FenceContext<'_>,
+    ) -> Option<El> {
+        self.inner.placeholders.get("mermaid").and_then(|f| f(src, ctx))
+    }
+
+    pub(in crate::markdown) fn render_code_fence(
+        &self,
+        lang: &str,
+        src: &str,
+        ctx: &FenceContext<'_>,
+    ) -> Option<Option<El>> {
+        if !self.inner.fences.is_empty() {
+            let key = lang.to_ascii_lowercase();
+            if let Some(f) = self.inner.fences.get(&key) {
+                return Some(f(src, ctx));
+            }
+        }
+        if !ctx.open
+            && is_math_fence(Some(lang))
+            && let Some(f) = self.inner.math.as_ref()
+        {
+            return Some(f(src, ctx));
+        }
+        None
+    }
+
+    pub(in crate::markdown) fn render_code_placeholder(
+        &self,
+        lang: &str,
+        src: &str,
+        ctx: &FenceContext<'_>,
+    ) -> Option<El> {
+        if self.inner.placeholders.is_empty() {
+            return None;
+        }
+        let key = lang.to_ascii_lowercase();
+        if let Some(f) = self.inner.placeholders.get(&key) {
+            return f(src, ctx);
+        }
+        if is_math_fence(Some(lang)) {
+            if let Some(f) = self
+                .inner
+                .placeholders
+                .get("math")
+                .or_else(|| self.inner.placeholders.get("latex"))
+            {
+                return f(src, ctx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn inline_math_renderer(&self) -> Option<InlineMathRenderer> {
+        self.inner.inline_math.clone()
+    }
+}
+
+impl Markdown {
+    /// Attaches a shared [`MarkdownRenderers`] bundle of runtime diagram, math, and custom fence
+    /// renderers to this document.
+    pub fn renderers(mut self, renderers: MarkdownRenderers) -> Self {
+        self.renderers = (!renderers.is_empty()).then_some(renderers);
+        self
+    }
+
+    /// Sets a per-document runtime renderer for ```` ```mermaid ```` diagrams. Accepts plain
+    /// function pointers ([`FenceRendererFn`]) or closures; returning `None` falls back to the
+    /// code block.
+    pub fn diagram_renderer(
+        mut self,
+        renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        let updated = self.renderers.take().unwrap_or_default().with_diagram(renderer);
+        self.renderers = Some(updated);
+        self
+    }
+
+    /// Sets a per-document runtime renderer for closed display math (```` ```math ````,
+    /// ```` ```latex ````, and `$$…$$` display equations). Returning `None` falls back to the code
+    /// block.
+    pub fn math_renderer(
+        mut self,
+        renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        let updated = self.renderers.take().unwrap_or_default().with_math(renderer);
+        self.renderers = Some(updated);
+        self
+    }
+
+    /// Sets a per-document runtime renderer for inline math (`$…$`, `\(…\)`, and inline `$$…$$`).
+    /// Returning `None` leaves the source text unchanged.
+    pub fn inline_math_renderer(
+        mut self,
+        renderer: impl Fn(&str, &InlineMathContext<'_>) -> Option<InlineImage> + 'static,
+    ) -> Self {
+        let updated = self
+            .renderers
+            .take()
+            .unwrap_or_default()
+            .with_inline_math(renderer);
+        self.renderers = Some(updated);
+        self
+    }
+
+    /// Sets a per-document runtime renderer for fenced code blocks tagged `lang` (ASCII
+    /// case-insensitive). Returning `None` falls back to the code block.
+    pub fn fence_renderer(
+        mut self,
+        lang: impl Into<String>,
+        renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        let updated = self
+            .renderers
+            .take()
+            .unwrap_or_default()
+            .with_fence(lang, renderer);
+        self.renderers = Some(updated);
+        self
+    }
+
+    /// Sets a per-document placeholder for `lang` fences when no renderer for `lang` is active
+    /// yet.
+    pub fn fence_placeholder(
+        mut self,
+        lang: impl Into<String>,
+        placeholder: impl Fn(&str, &FenceContext<'_>) -> Option<El> + 'static,
+    ) -> Self {
+        let updated = self
+            .renderers
+            .take()
+            .unwrap_or_default()
+            .with_fence_placeholder(lang, placeholder);
+        self.renderers = Some(updated);
+        self
+    }
+}

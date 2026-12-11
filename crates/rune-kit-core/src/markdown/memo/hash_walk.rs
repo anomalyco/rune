@@ -76,13 +76,14 @@ impl Renderer<'_> {
         if flags & HAS_MATH != 0 { return false; }
         if flags & HAS_CODE != 0
             && (!self.highlighter.is_builtin()
+                || self.renderers.as_ref().is_some_and(|r| r.has_code_or_math())
                 || self.code_frame.as_ref().is_some_and(|w| (w.frame.is_some() && w.frame_key.is_none()) || (w.wrap.is_some() && w.wrap_key.is_none())))
         {
             return false;
         }
         if flags & HAS_MERMAID != 0 {
-            #[cfg(feature = "mermaid")]
             if self.diagram_frame.is_some() && self.diagram_frame_key.is_none() { return false; }
+            if self.renderers.as_ref().is_some_and(|r| r.has_diagram()) || super::super::renderers::has_diagram_hook() { return false; }
             if !self.highlighter.is_builtin() { return false; }
         }
         if flags & HAS_IMAGE != 0 && (self.images.is_some() || self.on_image.is_some()) { return false; }
@@ -162,8 +163,9 @@ impl Renderer<'_> {
             let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
             (self.wrap_code_default(), keys).hash(h);
         }
-        #[cfg(feature = "mermaid")]
-        if flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
+        if flags & HAS_MERMAID != 0 {
+            (self.diagram_frame_key, super::super::renderers::diagram_generation()).hash(h);
+        }
         self.hash_pre_links(links, h);
         true
     }
@@ -205,8 +207,7 @@ impl Renderer<'_> {
                     (Block::Diff(src), map_opt) => { if !self.can_memo_flags(HAS_DIFF) { return false; } let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(h); }
                     (Block::Mermaid(src), _) => {
                         if !self.can_memo_flags(HAS_MERMAID) { return false; }
-                        #[cfg(feature = "mermaid")]
-                        self.diagram_frame_key.hash(h);
+                        (self.diagram_frame_key, super::super::renderers::diagram_generation()).hash(h);
                         (5u8, src).hash(h);
                     }
                     (Block::Rule, _) => 6u8.hash(h),
@@ -299,12 +300,18 @@ impl Renderer<'_> {
         seed(&mut h);
         if !content(&mut h) { return None; }
         hash_flow(self.flow.get(), &mut h);
-        for s in srcs { (&s.lang, s.len, s.coloured, s.open).hash(&mut h); }
-        // A block with display math builds every time its document does: each build asks the math
-        // cache, so a host's row notes what is still rendering (`math::collect`). The equation's
-        // own element stays memoised (`settled_math_card_digest`).
-        #[cfg(feature = "math")]
-        if srcs.iter().any(|s| crate::math::is_math_fence(s.lang.as_deref())) { return None; }
+        for s in srcs {
+            let lang_gen = super::super::renderers::lang_generation(s.lang.as_deref());
+            (&s.lang, s.len, s.coloured, s.open, lang_gen).hash(&mut h);
+        }
+        // A block with display math or a global runtime code-fence hook builds every time its
+        // document does so async/late-installed renderers take effect immediately.
+        if srcs.iter().any(|s| {
+            super::super::renderers::is_math_fence(s.lang.as_deref())
+                || super::super::renderers::has_global_code_hook(s.lang.as_deref())
+        }) {
+            return None;
+        }
         tasks.hash(&mut h);
         highlights(&mut h);
         Some(h.finish128())
