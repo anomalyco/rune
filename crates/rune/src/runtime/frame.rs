@@ -584,7 +584,7 @@ impl RuntimeCore {
             self.edit.selectable.unfroze_dirty = false;
             self.apply_select_request(app, request, from_change);
             if self.take_unfroze_dirty() {
-                self.commit_for(app, &Tx { commit: Commit::Instant, ..Tx::default() }, CommitWhy::DIRTY);
+                self.commit_for(app, &Tx::default(), CommitWhy::DIRTY);
             }
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.

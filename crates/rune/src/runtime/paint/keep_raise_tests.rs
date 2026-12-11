@@ -226,14 +226,32 @@ fn raised_overlay_preserves_paint_keep_for_sibling_subtrees() {
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update(|s, _| s.layer_on_last = true);
     }
+    let panel_c_id = copy.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("panel-c")).unwrap().id;
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 1");
+    assert!(copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY), "panel-c opacity should animate");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 2");
+    assert!(copy.core().paint.keep.last_kept >= 3, "siblings keep while rightmost Pass-0 layer animates opacity");
+    for _ in 0..120 {
+        if !copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY) { break; }
+        assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last animating");
+    }
+    assert!(!copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY), "panel-c opacity must settle");
+    assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last settled");
+    assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last steady");
     assert!(copy.core().paint.keep.last_kept >= 5, "rightmost Pass-0 layer subtree itself should also keep cleanly");
 
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update(|s, _| s.show_extra_child = false);
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child unmounted");
+    assert!(!copy.core().scene.exiting().is_empty(), "label-c2 should animate its exit");
+    assert!(copy.core().paint.keep.last_kept >= 3, "siblings keep while rightmost Pass-0 child exits");
+    for _ in 0..120 {
+        if copy.core().scene.exiting().is_empty() { break; }
+        assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child exiting");
+    }
+    assert!(copy.core().scene.exiting().is_empty(), "label-c2 exit must complete");
+    assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child settled");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child steady");
     assert!(copy.core().paint.keep.last_kept >= 5, "siblings stay kept after rightmost spine shrinks");
 }

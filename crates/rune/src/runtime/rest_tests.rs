@@ -826,7 +826,7 @@ fn runtime_rest_preserves_visible_glyph_cache_after_paint_keep_and_text_quads_fr
     // Trigger an unrelated visual change so glyph_cache.frame advances while every visible
     // paragraph is served from PaintKeep / TextQuads without calling GlyphCache.
     let flat_before_tick = rt.text.glyph_cache.flattened;
-    rt.update(|s, _| s.badge = true);
+    rt.update(|s, tx| { s.badge = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.text.glyph_cache.flattened, flat_before_tick,

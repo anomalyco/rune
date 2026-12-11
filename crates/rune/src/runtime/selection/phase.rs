@@ -46,6 +46,9 @@ pub(in crate::runtime) struct TextSel {
     /// Set only when releasing a frozen snapshot that had deferred app commit changes, so the
     /// current commit/frame runs one immediate reveal pass without altering default commit paths.
     pub(in crate::runtime) unfroze_dirty: bool,
+    /// Mounted node IDs released from frozen snapshots with deferred commit changes, whose own
+    /// layout frame snaps on the next `apply` without snapping unrelated sibling animations.
+    pub(in crate::runtime) unfroze_ids: Vec<crate::NodeId>,
 }
 
 impl TextSel {
@@ -78,6 +81,7 @@ impl Default for TextSel {
             hidden_ui_groups: FxHashSet::default(),
             frozen_texts: FxHashMap::default(),
             unfroze_dirty: false,
+            unfroze_ids: Vec::new(),
         }
     }
 }

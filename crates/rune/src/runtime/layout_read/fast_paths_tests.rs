@@ -165,6 +165,7 @@ fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
             .child(
                 text(s.body.as_str())
                     .key("doc")
+                    .font(crate::TextStyle::new(12.0, 400.0).mono())
                     .w(260.0)
                     .wrap()
                     .by_line(),

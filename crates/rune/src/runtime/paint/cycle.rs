@@ -179,9 +179,10 @@ struct Slot {
 }
 
 enum SlotKind {
-    /// Classic single plain-fill `KIND_RECT`: stores exact premultiplied `ink` so `ink * (v * scale)`
-    /// stays bit-identical to an ordinary paint.
-    Rect { at: usize, ink: [f32; 4], rect: [f32; 4] },
+    /// Classic single plain-fill `KIND_RECT`: stores translucent (`ink`) and opaque (`ink_opaque`)
+    /// `blend::flat_base` colors so `base * (v * scale)` stays bit-identical to an ordinary paint
+    /// across the `c.a * o < 1.0` threshold.
+    Rect { at: usize, ink: [f32; 4], ink_opaque: [f32; 4], rect: [f32; 4] },
     /// Isolated `KIND_LAYER` scope (`at..=end`): only `instances[at].fill[3]` varies with `v`.
     Layer { at: usize, end: usize, rect: [f32; 4] },
     /// Non-layer instances scaled directly (un-isolated leaf with text/icon/border/pixels, a
@@ -261,9 +262,10 @@ impl Slot {
     fn apply(&self, v: f32, instances: &mut [Instance]) {
         let a = v * self.scale;
         match &self.kind {
-            SlotKind::Rect { at, ink, .. } => {
+            SlotKind::Rect { at, ink, ink_opaque, .. } => {
                 let q = &mut instances[*at];
-                q.fill = ink.map(|c| c * a);
+                let base = if ink[3] * a < 1.0 { ink } else { ink_opaque };
+                q.fill = base.map(|c| c * a);
                 q.params[3] = a;
             }
             SlotKind::Layer { at, .. } => {
@@ -464,7 +466,7 @@ impl CyclePaint {
         node: usize,
         at: usize,
         curve: crate::Cycle,
-        (ink, scale, opacity_scale, paint_scale): ([f32; 4], f32, f32, f32),
+        (ink, ink_opaque, scale, opacity_scale, paint_scale): ([f32; 4], [f32; 4], f32, f32, f32),
         rect: [f32; 4],
         has_rewind_target: bool,
     ) {
@@ -478,7 +480,7 @@ impl CyclePaint {
             opacity_scale,
             hit_scale: opacity_scale,
             paint_scale: Some(paint_scale),
-            kind: SlotKind::Rect { at, ink, rect },
+            kind: SlotKind::Rect { at, ink, ink_opaque, rect },
             descendants: Vec::new(),
             has_rewind_target,
             rewind_exact,

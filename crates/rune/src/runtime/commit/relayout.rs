@@ -53,6 +53,9 @@ pub(in crate::runtime) struct Reuse {
     /// Authored unclamped styles of `anchored_fit` overlays clamped on the last commit, keyed by
     /// node index; empty when no overlay was clamped.
     pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
+    /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport,
+    /// preserved for static web export and subsequent `Relayout` passes.
+    pub(in crate::runtime) root_authored_height: Option<Dimension>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_remount_solve: bool,
     #[cfg(test)]
@@ -63,16 +66,30 @@ impl CommitState {
     /// Native accessibility activity last observed by a view that called `Cx::a11y_active`.
     #[inline]
     pub(crate) fn a11y_view(&self) -> Option<bool> { self.reuse.a11y_view }
+
+    /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport.
+    #[inline]
+    pub(in crate::runtime) fn root_authored_height(&self) -> Option<Dimension> { self.reuse.root_authored_height }
 }
 
 impl Reuse {
     /// Records what the commit just applied was built with.
-    pub(in crate::runtime) fn built(&mut self, scale: f32, window_size: (f32, f32), srgb: bool, above_fit_styles: Vec<(usize, CompactStyle)>) {
+    pub(in crate::runtime) fn built(
+        &mut self,
+        scale: f32,
+        window_size: (f32, f32),
+        srgb: bool,
+        above_fit_styles: Vec<(usize, CompactStyle)>,
+        root_authored_height: Option<Dimension>,
+    ) {
         self.scale = scale;
         self.window_size = window_size;
         self.srgb = Some(srgb);
         self.read_moved = false;
         self.above_fit_styles = above_fit_styles;
+        if root_authored_height.is_some() {
+            self.root_authored_height = root_authored_height;
+        }
     }
 }
 
@@ -226,8 +243,9 @@ impl RuntimeCore {
             // when the new layout moves them.
             let selection = self.selection_by_path();
             let prev_above_fit = self.commit.reuse.above_fit_styles.clone();
+            let prev_root_height = self.commit.reuse.root_authored_height;
             let (m, text) = self.reused_measurement(app, false);
-            return match m.relayout(text, &prev_above_fit, tx) {
+            return match m.relayout(text, &prev_above_fit, prev_root_height, tx) {
                 Some(measured) => Measured { selection, ..measured },
                 None => { self.refresh_layout_seen(); self.measure(app, tx) }
             };

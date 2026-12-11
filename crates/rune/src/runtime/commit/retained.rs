@@ -532,6 +532,7 @@ impl Measurement<'_> {
             memo_reused: reused,
             selection: Vec::new(),
             above_fit_styles,
+            root_authored_height: None,
             retained_rebuilt,
             #[cfg(debug_assertions)]
             retained_snapshots,

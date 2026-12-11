@@ -802,7 +802,7 @@ fn visible_non_patchable_loop_still_refuses_beside_offscreen_loop() {
 
     // 2. Visible slide starting outside its clip beside a visible cycle must still refuse (loop_vis is true).
     fn slide_sweeping_into_view(_: &(), _: &mut Cx<()>) -> El {
-        let spec = rune_motion::LoopSpec::slide(1.0, [-1.0, 0.0], [4.0, 0.0]).easing(rune_motion::Easing::LINEAR);
+        let spec = rune_motion::LoopSpec::slide(1.0, [0.0, -1.5], [0.0, 4.0]).easing(rune_motion::Easing::LINEAR);
         col().size(200.0, 120.0)
             .child(el().key("dot").size(16.0, 16.0).fill(Color::WHITE).a11y_hidden().cycle(cycle(20.0)))
             .child(
