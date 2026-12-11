@@ -717,3 +717,78 @@ fn trailing_on_last_line_works_under_custom_text_measurer() {
     assert!(approx(fit_ts2[0], fit_msg2[0] + 20.0, 1e-3), "narrowed ts x: {fit_ts2:?}");
     assert!(approx(fit_ts2[1], fit_msg2[1] + 40.0, 1e-3), "narrowed ts y: {fit_ts2:?}");
 }
+
+#[test]
+fn clamped_and_truncated_rtl_last_line_places_trailing_below_under_custom_measurer() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let body = TextStyle::new(14.0, 400.0).lh(20.0);
+        col()
+            .size(200.0, 200.0)
+            .items_start()
+            // 1. Clamped LTR paragraph whose last visible line is RTL: elided line 1 is
+            //    "مرحبا…" (60pt), which would fit beside the 30pt child (60 + 8 + 30 <= 120)
+            //    if RTL detection dropped elided text.
+            .child(
+                text("hello\nمرحبا\nworld")
+                    .key("clamped_rtl_msg")
+                    .w(120.0)
+                    .font(body)
+                    .wrap()
+                    .max_lines(2)
+                    .trailing_on_last_line(8.0, el().key("clamped_rtl_ts").size(30.0, 14.0)),
+            )
+            // 2. Single-line truncated RTL text inside an explicit LTR node: trimmed spaces
+            //    yield "مرحبا…" (60pt), which would fit beside the 30pt child (60 + 8 + 30 <= 100)
+            //    if RTL detection dropped elided text.
+            .child(
+                text("مرحبا     بالعالم")
+                    .key("trunc_rtl_msg")
+                    .dir(Direction::Ltr)
+                    .w(100.0)
+                    .font(body)
+                    .truncate()
+                    .trailing_on_last_line(8.0, el().key("trunc_rtl_ts").size(30.0, 14.0)),
+            )
+    }
+
+    let mut rt = Runtime::with_text(
+        (),
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+        text_system_with(CellMeasurer::new(10.0, 20.0)),
+    );
+    let out = rt.frame_snapshot(0.0);
+    assert_balanced(&out.snapshot);
+    assert_eq!(rt.core().text.shaped, 0, "clamped/truncated custom trailing must not fall back to Parley");
+
+    for key in ["clamped_rtl_msg", "trunc_rtl_msg"] {
+        let node = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key}"));
+        assert!(
+            matches!(node.text_layout(), Some(TextLayout::Custom(_))),
+            "{key} must stay TextLayout::Custom"
+        );
+        assert!(node.elided.is_some(), "{key} must be elided");
+        assert_eq!(node.flow(), crate::el::Flow::Ltr, "{key} must stay an LTR node");
+    }
+
+    let els = rt.elements();
+
+    let clamped_msg = find_el(&els, "clamped_rtl_msg").rect;
+    let clamped_ts = find_el(&els, "clamped_rtl_ts").rect;
+    assert!(approx(clamped_msg[3], 54.0, 1e-3), "clamped RTL height: {clamped_msg:?}");
+    assert!(approx(clamped_ts[0], clamped_msg[0] + 90.0, 1e-3), "clamped RTL ts x: {clamped_ts:?}");
+    assert!(approx(clamped_ts[1], clamped_msg[1] + 40.0, 1e-3), "clamped RTL ts y: {clamped_ts:?}");
+
+    let trunc_msg = find_el(&els, "trunc_rtl_msg").rect;
+    let trunc_ts = find_el(&els, "trunc_rtl_ts").rect;
+    assert!(approx(trunc_msg[3], 34.0, 1e-3), "truncated RTL height: {trunc_msg:?}");
+    assert!(approx(trunc_ts[0], trunc_msg[0] + 70.0, 1e-3), "truncated RTL ts x: {trunc_ts:?}");
+    assert!(approx(trunc_ts[1], trunc_msg[1] + 20.0, 1e-3), "truncated RTL ts y: {trunc_ts:?}");
+}

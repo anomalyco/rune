@@ -195,8 +195,12 @@ fn place_inline_children_inner(
         let cw = l.w.max(0.0);
         let ch = l.h.max(0.0);
         let spec = nodes[parent_idx].text_spec().unwrap();
-        let content = nodes[parent_idx].elided.is_none().then_some(spec.display_str(nodes[parent_idx].input.as_deref()));
-        let tp = trailing_layout(flow, spec, nodes[parent_idx].flow(), content, tr.gap, cw, ch, Some(container_w), scale);
+        let raw = spec.display_str(nodes[parent_idx].input.as_deref());
+        let drawn = nodes[parent_idx]
+            .elided
+            .map(|e| zeroize::Zeroizing::new(e.drawn_text(spec, raw)));
+        let content = drawn.as_deref().map_or(raw, String::as_str);
+        let tp = trailing_layout(flow, spec, nodes[parent_idx].flow(), Some(content), tr.gap, cw, ch, Some(container_w), scale);
         let cy = if tp.on_last_line { oy + tp.y } else { y0 + tp.y };
         placed[tr.child as usize] = Some([x0 + tp.x, cy, cw, ch]);
     }
