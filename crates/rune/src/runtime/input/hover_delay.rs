@@ -30,6 +30,8 @@ pub(in crate::runtime) enum Event {
     },
     /// A frame at `now`: a wait due by then reports.
     Due { now: f64 },
+    /// Re-arms an enter wait from a `hover_delays` element's `on_hover_change(true)` handler.
+    DeferEnter { delay: f64, now: f64 },
     /// A press: a wait to report an enter stops; the pointer's next move starts it again.
     Pressed,
     /// It left the tree, or the window lost focus: a shown hover hears its leave now and a
@@ -88,6 +90,11 @@ pub(in crate::runtime) fn step(state: &mut Option<Delayed>, event: Event) -> Eff
             }
             _ => Effects::none(),
         },
+        Event::DeferEnter { delay, now } => {
+            let due = now + delay.max(0.0);
+            *state = Some(EnterDue { due });
+            Effects::one(Effect::WakeAt(due))
+        }
         Event::Pressed => {
             if matches!(state, Some(EnterDue { .. })) {
                 *state = None;
@@ -264,6 +271,26 @@ impl RuntimeCore {
     pub(in crate::runtime) fn fire_hover_delays(&mut self) {
         self.pointer
             .fire_hover_delays(self.clock + 1e-6, &mut self.frame.queue);
+    }
+
+    /// Re-arms `path`'s delayed enter for `delay` from `self.clock` while the pointer remains
+    /// inside `path` (`Tx::defer_hover_enter`).
+    pub(in crate::runtime) fn defer_hover_enter(&mut self, path: &str, delay: std::time::Duration) {
+        if self.pointer.press.is_held()
+            || self.pointer.hover_paused
+            || !self.pointer.hover_within.iter().any(|p| p == path)
+            || !self.node(path).is_some_and(|n| n.handlers.hover_delay != [0.0; 2])
+        {
+            return;
+        }
+        let now = self.clock;
+        if let Some(due) = self.pointer.step_hover_delay(
+            path,
+            Event::DeferEnter { delay: delay.as_secs_f64(), now },
+            &mut self.frame.queue,
+        ) {
+            self.schedule_wakes_from(due, [std::time::Duration::ZERO]);
+        }
     }
 
     /// The window lost focus: every shown hover hears its leave, and the waits stop.

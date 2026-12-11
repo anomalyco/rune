@@ -118,6 +118,20 @@ impl Tx {
         }
         h.paths.iter().any(|path| path_matches_within(path, key))
     }
+
+    /// Re-arms an [`El::hover_delays`](crate::El::hover_delays) enter notification for `delay`
+    /// from the current clock while the pointer remains inside this element.
+    ///
+    /// Call from an [`El::on_hover_change`](crate::El::on_hover_change) handler when `inside` is
+    /// `true` to defer acting (for example while a pointer crosses a menu sibling diagonally
+    /// toward an open submenu) and hear `on_hover_change(true)` again once `delay` elapses if the
+    /// pointer is still inside. Ignored outside an `on_hover_change(true)` dispatch, when the
+    /// element has no `hover_delays`, when a press or window blur is active, or if the pointer
+    /// has already left the element; leaving before `delay` elapses cancels the pending enter
+    /// without firing a `false` leave.
+    pub fn defer_hover_enter(&mut self, delay: std::time::Duration) {
+        self.cold_mut().defer_hover_enter = Some(delay);
+    }
 }
 
 #[cfg(test)]
