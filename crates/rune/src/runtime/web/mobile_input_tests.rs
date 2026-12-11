@@ -21,12 +21,23 @@ fn enter_key_hint_variants_html_tokens_and_size_locks() {
         assert!(seen.insert(hint));
     }
     assert_eq!(seen.len(), 7);
-    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(
-        std::mem::size_of::<Node>(),
-        144,
-        "Node must remain 144 bytes"
+        crate::app::normalize_test_id_attribute("enterkeyhint"),
+        None
     );
+    assert_eq!(
+        crate::app::normalize_test_id_attribute("EnterKeyHint"),
+        None
+    );
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(
+            std::mem::size_of::<Node>(),
+            144,
+            "Node must remain 144 bytes"
+        );
+    }
 }
 
 #[test]
@@ -279,6 +290,55 @@ fn web_edit_handles_optimistic_burst_and_preserves_clamped_caret() {
 }
 
 #[test]
+fn web_edit_preserves_selection_on_equal_utf8_byte_rejected_replacement() {
+    fn view(edit: &crate::TextEdit, _: &mut Cx<crate::TextEdit>) -> El {
+        crate::text_input(edit, crate::tok::type_::BODY)
+            .key("capped")
+            .max_len(2)
+            .on_edit(|s: &mut crate::TextEdit| s)
+    }
+    // "界x" is 2 scalar values (4 UTF-8 bytes); replacing 3-byte "界" with 3-byte "e\u{0301}"
+    // (2 scalar values in 1 grapheme) is rejected by max_len(2) while keeping the same byte length.
+    let mut rt = Runtime::new(
+        crate::TextEdit::new("界x"),
+        view,
+        (300.0, 100.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let key = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("capped"))
+        .unwrap()
+        .path
+        .clone();
+    rt.set_focus(Some(key.to_string()), true);
+    rt.frame(0.0);
+    let mut mirror = Mirror::default();
+    assert!(rt.web_context(&mut mirror));
+
+    let rejected = json!({
+        "kind": "edit", "key": key.as_str(), "base": 0, "expected": "界x",
+        "start": 0, "end": 1, "text": "e\u{0301}", "anchor": 2, "focus": 2
+    });
+    rt.web_edit(&rejected, &mut mirror);
+    assert_eq!(rt.state.text, "界x");
+    assert_eq!(
+        (rt.state.anchor, rt.state.focus),
+        (0, 3),
+        "equal-UTF-8-byte rejected replacement must preserve selection rather than adopting unclamped caret"
+    );
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    assert_eq!(
+        (mirror.text.as_str(), mirror.anchor, mirror.focus),
+        ("界x", 0, 1)
+    );
+}
+
+#[test]
 fn web_key_drives_undo_and_redo_for_ios_and_non_mac_history_chords() {
     fn view(edit: &crate::TextEdit, _: &mut Cx<crate::TextEdit>) -> El {
         crate::text_input(edit, crate::tok::type_::BODY)
@@ -311,21 +371,35 @@ fn web_key_drives_undo_and_redo_for_ios_and_non_mac_history_chords() {
     rt.frame(0.0);
     assert_eq!(rt.state.text, "start more");
 
-    // iOS/macOS historyUndo (meta: true) -> restores "start"; historyRedo (meta+shift) -> "start more".
-    rt.web_key(&json!({"kind":"key", "key":"z", "code":"KeyZ", "shift":false, "ctrl":false, "alt":false, "meta":true, "repeat":false}));
+    // Live Runtime::web_key evaluates KeyEvent::edit_command() against the host KeyPlatform.
+    let mac = cfg!(target_os = "macos");
+    rt.web_key(&json!({"kind":"key", "key":"z", "code":"KeyZ", "shift":false, "ctrl":!mac, "alt":false, "meta":mac, "repeat":false}));
     rt.frame(0.0);
     assert_eq!(rt.state.text, "start");
 
-    rt.web_key(&json!({"kind":"key", "key":"z", "code":"KeyZ", "shift":true, "ctrl":false, "alt":false, "meta":true, "repeat":false}));
+    rt.web_key(&json!({"kind":"key", "key":"z", "code":"KeyZ", "shift":true, "ctrl":!mac, "alt":false, "meta":mac, "repeat":false}));
     rt.frame(0.0);
     assert_eq!(rt.state.text, "start more");
 
-    // Non-Mac/Android historyUndo (ctrl: true) -> restores "start"; historyRedo (ctrl+shift) -> "start more".
-    rt.web_key(&json!({"kind":"key", "key":"z", "code":"KeyZ", "shift":false, "ctrl":true, "alt":false, "meta":false, "repeat":false}));
-    rt.frame(0.0);
-    assert_eq!(rt.state.text, "start");
+    // Verify bridge.js's emitted Undo/Redo chords resolve cleanly on all three KeyPlatforms.
+    for (platform, ctrl, meta) in [
+        (crate::KeyPlatform::Mac, false, true),
+        (crate::KeyPlatform::Linux, true, false),
+        (crate::KeyPlatform::Windows, true, false),
+    ] {
+        for shift in [false, true] {
+            let matching = crate::KeyEvent {
+                key: crate::Key::Command('z'),
+                mods: crate::input::key_table::web_mods(shift, ctrl, false, meta),
+            };
+            assert_eq!(matching.edit_command_on(platform), Some('z'));
+            assert_eq!(matching.mods.shift, shift);
 
-    rt.web_key(&json!({"kind":"key", "key":"z", "code":"KeyZ", "shift":true, "ctrl":true, "alt":false, "meta":false, "repeat":false}));
-    rt.frame(0.0);
-    assert_eq!(rt.state.text, "start more");
+            let mismatched = crate::KeyEvent {
+                key: crate::Key::Command('z'),
+                mods: crate::input::key_table::web_mods(shift, !ctrl, false, !meta),
+            };
+            assert_eq!(mismatched.edit_command_on(platform), None);
+        }
+    }
 }

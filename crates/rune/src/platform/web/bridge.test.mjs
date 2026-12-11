@@ -9495,3 +9495,133 @@ test('sync wires enterkeyhint for all 7 variants, InputMode::Search default, sec
         bridge.destroy(h);
     }
 });
+test('isMac matches KeyPlatform::from_browser_platform with userAgentData.platform precedence', () => {
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'macOS' }, platform: 'Linux x86_64' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'iOS' }, platform: 'Linux armv8l' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'Linux' }, platform: 'MacIntel' }), false);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'Windows' }, platform: 'MacIntel' }), false);
+    // Empty, whitespace, or case-insensitive "unknown" userAgentData.platform falls back to navigator.platform.
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'Unknown' }, platform: 'MacIntel' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'UNKNOWN' }, platform: 'iPhone' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: '  ' }, platform: 'iPad' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: '' }, platform: 'iPod' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'unknown' }, platform: 'Win32' }), false);
+    assert.equal(bridge.isMac({ platform: 'MacIntel' }), true);
+    assert.equal(bridge.isMac({ platform: 'Linux x86_64' }), false);
+    assert.equal(bridge.isMac(undefined), false);
+
+    // beforeinput historyUndo honors userAgentData.platform over stale navigator.platform.
+    const origNav = globalThis.navigator;
+    const { events, h } = setup({ platform: 'Linux x86_64' });
+    try {
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { platform: 'Linux x86_64', userAgentData: { platform: 'macOS' } },
+            configurable: true,
+        });
+        bridge.sync(h, 'composer', 'abc', 0, 3, 3, false);
+        bridge.activate(h);
+        events.length = 0;
+        assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyUndo' }), true);
+        assert.deepEqual(events, [
+            { kind: 'key', key: 'z', code: 'KeyZ', shift: false, ctrl: false, alt: false, meta: true, repeat: false },
+        ]);
+    } finally {
+        Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('compositionend suppresses Safari trailing insertFromComposition even when send({ kind: "sync" }) runs bridge.sync synchronously', async () => {
+    const ctx = setup();
+    let hSync;
+    const seen = [];
+    try {
+        hSync = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'edit' || ev.kind === 'sync') {
+                // Real wasm32 callback synchronously reconciles via bridge.sync() on edit and sync.
+                bridge.sync(hSync, 'field', 'hi日本', 0, 4, 4, false);
+            }
+        }, false, false, false);
+        bridge.sync(hSync, 'field', 'hi', 0, 2, 2, false);
+        bridge.activate(hSync);
+        seen.length = 0;
+
+        hSync.textarea.dispatchEvent({ type: 'compositionstart' });
+        hSync.textarea.value = 'hi日本';
+        hSync.textarea.setSelectionRange(4, 4, 'forward');
+        hSync.textarea.dispatchEvent({ type: 'compositionend', data: '日本' });
+        // Safari fires trailing insertFromComposition in the same turn after compositionend.
+        hSync.textarea.dispatchEvent({ type: 'input', inputType: 'insertFromComposition', isComposing: false });
+        assert.deepEqual(seen, [
+            { kind: 'edit', key: 'field', base: 0, expected: 'hi', start: 2, end: 2, text: '日本', anchor: 4, focus: 4 },
+            { kind: 'sync' },
+        ], 'synchronous bridge.sync inside send({ kind: "sync" }) must not wipe compositionJustEnded');
+
+        // Microtask clears compositionJustEnded cleanly without interfering with subsequent input.
+        await Promise.resolve();
+        assert.equal(hSync.compositionJustEnded, false);
+        seen.length = 0;
+        hSync.textarea.value = 'hi日本!';
+        hSync.textarea.setSelectionRange(5, 5, 'forward');
+        hSync.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', isComposing: false });
+        assert.deepEqual(seen, [
+            { kind: 'edit', key: 'field', base: 0, expected: 'hi日本', start: 4, end: 4, text: '!', anchor: 5, focus: 5 },
+        ]);
+    } finally {
+        if (hSync) bridge.destroy(hSync);
+        bridge.destroy(ctx.h);
+    }
+});
+
+test('enterkeyhint stays consistent across automation textboxes, parkHiddenFields, and wantAppIme transitions', () => {
+    const ctx = setup();
+    const hAuto = bridge.mount(ctx.canvas, () => {}, false, false, false, 'data-testid', true);
+    try {
+        // Seed a hidden field with enterkeyhint before activating an automation mirror textbox.
+        bridge.sync(hAuto, 'plain', 'abc', 0, 3, 3, false, false, 'text', '', '', false, '', '', '', false, 'send');
+        assert.equal(hAuto.textarea.getAttribute('enterkeyhint'), 'send');
+
+        bridge.syncA11y(hAuto, JSON.stringify([
+            { k: 'textbox', g: 'textarea', p: '#0/chat', r: [0, 0, 240, 60], o: 'textbox', t: 'Message', v: 'hi', ml: true, ti: 'chat-in' },
+            { k: 'textbox', g: 'input', p: '#0/search', r: [0, 70, 240, 32], o: 'searchbox', t: 'Search', v: '', ti: 'search-in' },
+        ]));
+        const chatEl = hAuto.a11yByPath.get('#0/chat');
+        const searchEl = hAuto.a11yByPath.get('#0/search');
+        assert.ok(chatEl?._autoTextbox && searchEl?._autoTextbox);
+
+        // Switching to automation textbox parks hidden fields (clearing their enterkeyhint)
+        // and applies enterkeyhint to the focused automation textbox.
+        bridge.sync(hAuto, '#0/chat', 'hi', 0, 2, 2, false, true, 'text', '', '', false, '', '', 'chat-in', false, 'send');
+        assert.equal(hAuto.textarea.getAttribute('enterkeyhint'), null, 'parkHiddenFields must clear enterkeyhint');
+        assert.equal(hAuto.input.getAttribute('enterkeyhint'), null);
+        assert.equal(hAuto.password.getAttribute('enterkeyhint'), null);
+        assert.equal(chatEl.getAttribute('enterkeyhint'), 'send');
+
+        // Clearing enterKeyHint removes attribute from automation textbox.
+        bridge.sync(hAuto, '#0/chat', 'hi', 0, 2, 2, false, true, 'text', '', '', false, '', '', 'chat-in', false, '');
+        assert.equal(chatEl.getAttribute('enterkeyhint'), null);
+
+        // InputMode::Search default also applies on automation textbox when hint is empty.
+        bridge.sync(hAuto, '#0/search', '', 0, 0, 0, false, true, 'search', '', '', false, '', '', 'search-in', false, '');
+        assert.equal(searchEl.getAttribute('enterkeyhint'), 'search');
+
+        // Transitioning from single-line semantic <input> / secure <password> with enterkeyhint to wantAppIme
+        // must clear enterkeyhint on [h.input, h.password] as well as h.textarea.
+        bridge.sync(hAuto, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, 'next');
+        assert.equal(hAuto.input.getAttribute('enterkeyhint'), 'next');
+        bridge.sync(hAuto, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true, '');
+        assert.equal(hAuto.input.getAttribute('enterkeyhint'), null, 'wantAppIme must clear enterkeyhint on h.input');
+        assert.equal(hAuto.password.getAttribute('enterkeyhint'), null, 'wantAppIme must clear enterkeyhint on h.password');
+        assert.equal(hAuto.textarea.getAttribute('enterkeyhint'), null);
+
+        bridge.sync(hAuto, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, 'done');
+        assert.equal(hAuto.password.getAttribute('enterkeyhint'), 'done');
+        bridge.sync(hAuto, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true, '');
+        assert.equal(hAuto.password.getAttribute('enterkeyhint'), null, 'wantAppIme must clear enterkeyhint on h.password');
+    } finally {
+        bridge.destroy(hAuto);
+        bridge.destroy(ctx.h);
+    }
+});

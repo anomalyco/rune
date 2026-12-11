@@ -633,12 +633,15 @@ impl RuntimeCore {
                     edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
                     return EditOutcome::default();
                 }
+                let from = base + a;
                 let expected_len = edit.text.len().saturating_sub(b - a).saturating_add(text.len());
                 edit.insert_user(text);
                 // Keep `insert_user`'s caret when pill snapping, `max_len`/`input_budget`
-                // clamping, single-line stripping, or multi-caret editing diverged from the
-                // browser's optimistic post-edit length.
-                if snapped || edit.text.len() != expected_len {
+                // clamping or rejection (including equal-UTF-8-byte replacements), single-line
+                // stripping, or multi-caret editing diverged from the browser's optimistic edit.
+                let applied = edit.text.len() == expected_len
+                    && edit.text.get(from..from.saturating_add(text.len())) == Some(text);
+                if snapped || !applied {
                     return EditOutcome::default();
                 }
             }

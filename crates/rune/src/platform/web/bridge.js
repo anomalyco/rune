@@ -4,7 +4,16 @@ const MAX_TOUCH_TIMESTAMPS = 64;
 const TOUCH_RING_MASK = MAX_TOUCH_TIMESTAMPS - 1;
 // 10 W3C Pointer Events Level 3 telemetry lanes + raw pointerId + timeStamp.
 const TOUCH_SAMPLE_STRIDE = 12;
-export function isMac() { return /Mac|iP/.test(globalThis.navigator?.platform ?? ''); }
+// Matches `KeyPlatform::from_browser_platform` (`crates/rune-edit/src/keys.rs`): prefers
+// `navigator.userAgentData.platform` (skipping empty or case-insensitive "unknown"), falling back
+// to `navigator.platform`.
+export function isMac(nav = globalThis.navigator) {
+    const uad = typeof nav?.userAgentData?.platform === 'string' ? nav.userAgentData.platform.trim() : '';
+    const raw = (uad && uad.toLowerCase() !== 'unknown')
+        ? uad
+        : (typeof nav?.platform === 'string' ? nav.platform.trim() : '');
+    return /^(?:mac|iphone|ipad|ipod|ios)/i.test(raw);
+}
 
 // Encodes `navigator.userAgentData.platform`, `navigator.platform`, `navigator.userAgent`, and
 // `navigator.userAgentData.mobile` separated by ASCII Unit Separator (`\x1f`) so Rust's
@@ -298,6 +307,12 @@ function clipboardFiles(data) {
 // Note: active single-line email/numeric inputs stay `type="text"` (with `inputMode="email|numeric|decimal"`
 // and `autocomplete`) because WHATWG HTML disallows `selectionStart`/`setSelectionRange` on
 // `type="email"` and `type="number"`, while `search`, `url`, `tel`, and `password` support them.
+function applyEnterKeyHint(field, mode, secure, hint) {
+    const effectiveHint = hint || (!secure && mode === 'search' ? 'search' : '');
+    if (effectiveHint) field.setAttribute('enterkeyhint', effectiveHint);
+    else field.removeAttribute('enterkeyhint');
+}
+
 function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = '') {
     const mode = inputMode || 'text';
     const af = autofill || '';
@@ -310,8 +325,7 @@ function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = 
         field.setAttribute('autocorrect', 'off');
         field.setAttribute('autocapitalize', 'off');
         field.spellcheck = false;
-        if (hint) field.setAttribute('enterkeyhint', hint);
-        else field.removeAttribute('enterkeyhint');
+        applyEnterKeyHint(field, mode, true, hint);
         return;
     }
     if (field.tagName === 'INPUT') {
@@ -333,9 +347,7 @@ function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = 
     field.setAttribute('autocapitalize', autoCap);
     field.setAttribute('autocorrect', noCorrect ? 'off' : 'on');
     field.spellcheck = !noCorrect;
-    const effectiveHint = hint || (mode === 'search' ? 'search' : '');
-    if (effectiveHint) field.setAttribute('enterkeyhint', effectiveHint);
-    else field.removeAttribute('enterkeyhint');
+    applyEnterKeyHint(field, mode, false, hint);
     if (af) {
         field.autocomplete = af;
         field.setAttribute('autocomplete', af);
@@ -1071,9 +1083,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.compositionGen += 1;
             changed(textField);
             h.composing = false; h.composition = '';
-            h.compositionJustEnded = true;
-            queueMicrotask(() => { h.compositionJustEnded = false; });
             send({ kind: 'sync' });
+            if (!h.disposed && h.key && h.field === textField) {
+                const endGen = ++h.compositionGen;
+                h.compositionJustEnded = true;
+                queueMicrotask(() => {
+                    if (h.compositionGen === endGen) h.compositionJustEnded = false;
+                });
+            }
         });
         listen(textField, 'select', () => {
             if (h.syncing || h.field !== textField || document.activeElement !== textField) return;
@@ -2080,6 +2097,7 @@ function parkHiddenFields(h) {
         f.inert = true;
         f.removeAttribute('aria-hidden');
         f.removeAttribute(h.testIdAttr);
+        f.removeAttribute('enterkeyhint');
         f.value = '';
     }
 }
@@ -2182,6 +2200,7 @@ export function sync(
             f.inert = true;
             f.removeAttribute('aria-hidden');
             if (f.getAttribute(h.testIdAttr) !== null) f.removeAttribute(h.testIdAttr);
+            if (f.getAttribute('enterkeyhint') !== null) f.removeAttribute('enterkeyhint');
         }
         if (editing && active !== h.textarea) activate(h);
         else if (active === h.canvas && !h.pendingFieldBlur) focusInput(h);
@@ -2196,6 +2215,7 @@ export function sync(
         h.setAppImeEnabled?.(false);
         const mirrorField = activeAutoTextbox(h, key);
         parkHiddenFields(h);
+        applyEnterKeyHint(mirrorField, mode, secure, hint);
         h.selection = null;
         if ((editing && active !== mirrorField) || (active === h.canvas && !h.pendingFieldBlur)) {
             mirrorField.focus({ preventScroll: true });
