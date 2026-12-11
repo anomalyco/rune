@@ -322,6 +322,7 @@ pub(super) fn prepare_window_render(
         // switch, `acquire` retrying an outdated surface) draws its first frame whole, through
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.swap_generation();
+        renderer.set_damage_copy_target(damage::copy_ring_target(l.surface.as_ref(), swap, whole.is_none() && corners == 0.0 && !host.app.has_compositor()));
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
         let fade_stops = rt.fade_stops();
         let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, rt.clear_color(), swap, atlas, fade_stops) {

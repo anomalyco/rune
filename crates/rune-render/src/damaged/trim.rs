@@ -125,6 +125,9 @@ impl Default for DamageState {
             clear: [0.0; 4],
             drawn: None,
             last_restore: Default::default(),
+            copy_ring: super::CopyRing::default(),
+            copy_ring_target: super::CopyRingTarget::NonPreserving,
+            last_copy_plan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             looped: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -238,6 +241,9 @@ impl DamageState {
         self.hazard_scratch.clear_and_shrink();
         (self.layers_reached, self.loop_armed, self.slots, self.use_copy, self.last_restore) =
             (false, false, Slots::Off, false, Default::default());
+        self.copy_ring.reset();
+        self.copy_ring_target = super::CopyRingTarget::NonPreserving;
+        self.last_copy_plan = Default::default();
         self.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -302,6 +308,7 @@ impl Renderer {
         let (_, retired) = d.retained.step(RetainedEvent::ActiveTrim);
         let dropped = retired.is_some();
         if dropped {
+            d.copy_ring.reset();
             d.sync_gauge();
         }
         drop(retired);

@@ -50,6 +50,7 @@ impl Renderer {
         let runs = d.runs.take();
         let layers_reached = d.layers_reached;
         let clear = d.clear;
+        let copy_target = d.copy_ring_target;
         // First eligible partial-damage frame draws whole directly to `dst_view` without
         // allocating `"last frame"`, avoiding full-viewport VRAM on sparse boot/whole bursts.
         if let Some(spec) = d.retained.priming_spec() {
@@ -68,6 +69,8 @@ impl Renderer {
             }
             let mut d = lock(&self.damage);
             d.retained.step(RetainedEvent::FinishDraw { partial: false });
+            d.copy_ring.note_whole(copy_target, (dst.width(), dst.height()));
+            d.last_copy_plan.record(CopyPlan::Whole);
             d.scratch.stash_runs(runs);
             d.drawn = Some(Ok(KeptDraw::Whole));
             return true;
@@ -110,6 +113,13 @@ impl Renderer {
         let (kept_texture, kept_view, blit_bind) = (kept.texture.clone(), kept.view.clone(), kept.blit_bind.clone());
         let cached_blur_epoch = if partial { kept.hazards.pyramid_epoch } else { None };
         let blur_epoch_before = (!partial).then(|| self.backdrop_blur_pyramid_epoch());
+        let copy_plan = if can_copy {
+            d.copy_ring
+                .plan_copy(copy_target, (dst.width(), dst.height()), partial, rects)
+        } else {
+            d.copy_ring.reset();
+            CopyPlan::Whole
+        };
         // Behind until it's drawn: a frame that panics drawing leaves the next to draw whole.
         d.retained.step(RetainedEvent::BeginDraw);
         #[cfg(not(target_arch = "wasm32"))]
@@ -182,8 +192,23 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept_texture, clear, rects, slots.then_some(&mut *hook)); }
         if can_copy {
-            let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };
-            encoder.copy_texture_to_texture(kept_texture.as_image_copy(), dst.as_image_copy(), whole);
+            match copy_plan {
+                CopyPlan::Whole => {
+                    let whole = wgpu::Extent3d {
+                        width: dst.width(),
+                        height: dst.height(),
+                        depth_or_array_layers: 1,
+                    };
+                    encoder.copy_texture_to_texture(
+                        kept_texture.as_image_copy(),
+                        dst.as_image_copy(),
+                        whole,
+                    );
+                }
+                CopyPlan::SubRects(subrects) => {
+                    encode_subrect_copy(encoder, &kept_texture, dst, subrects.as_slice());
+                }
+            }
         } else {
             let pipeline = blit_pipeline.as_ref().expect("checked");
             let bind = blit_bind.as_ref().expect("checked");
@@ -221,7 +246,99 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         if pixel.is_some() { d.pixel = pixel; }
         d.last_restore.record(can_copy);
+        if can_copy {
+            d.last_copy_plan.record(copy_plan);
+        }
         d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
         true
+    }
+}
+
+/// Bridge into the vendored `wgpu-hal` DX12 one-shot sub-rect copy hook
+/// (`wgpu_hal::dx12::Texture::set_next_copy_subrects`), using the `without_patch` trait fallback
+/// so downstream workspaces without `[patch.crates-io]` still compile and fail closed to `Whole`.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod dx12_subrect_copy {
+    // Unused when the vendored wgpu-hal's inherent `set_next_copy_subrects` takes the call.
+    #[allow(unused_imports)]
+    use without_patch::CopySubrects as _;
+
+    mod without_patch {
+        #[allow(dead_code)]
+        pub(super) trait CopySubrects {
+            fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool {
+                false
+            }
+        }
+
+        impl CopySubrects for wgpu::hal::dx12::Texture {}
+    }
+
+    pub(super) enum Stage {
+        /// Patched DX12 HAL staged the sub-rectangles; issue a full-extent copy so `wgpu-core`
+        /// marks the swap-chain back buffer `ImplicitlyInitialized` without zero-clearing it.
+        Staged,
+        /// Texture is DX12 but `wgpu-hal` is unpatched or refused the slice; fail closed to whole.
+        FailClosedWhole,
+        /// Texture is not backed by DX12; issue direct sub-rectangle copies.
+        NotDx12,
+    }
+
+    pub(super) fn stage(dst: &wgpu::Texture, rects: &[[u32; 4]]) -> Stage {
+        // SAFETY: borrows the DX12 HAL texture handle for the duration of this call only to stage
+        // one-shot copy sub-rectangles consumed by the immediately following full-extent copy.
+        match unsafe { dst.as_hal::<wgpu::hal::api::Dx12>() } {
+            Some(hal) => {
+                let hal: &wgpu::hal::dx12::Texture = &hal;
+                if hal.set_next_copy_subrects(rects) {
+                    Stage::Staged
+                } else {
+                    Stage::FailClosedWhole
+                }
+            }
+            None => Stage::NotDx12,
+        }
+    }
+}
+
+fn encode_subrect_copy(
+    encoder: &mut wgpu::CommandEncoder,
+    kept_texture: &wgpu::Texture,
+    dst: &wgpu::Texture,
+    rects: &[[u32; 4]],
+) {
+    #[cfg(target_os = "windows")]
+    match dx12_subrect_copy::stage(dst, rects) {
+        dx12_subrect_copy::Stage::Staged | dx12_subrect_copy::Stage::FailClosedWhole => {
+            let whole = wgpu::Extent3d {
+                width: dst.width(),
+                height: dst.height(),
+                depth_or_array_layers: 1,
+            };
+            encoder.copy_texture_to_texture(
+                kept_texture.as_image_copy(),
+                dst.as_image_copy(),
+                whole,
+            );
+            return;
+        }
+        dx12_subrect_copy::Stage::NotDx12 => {}
+    }
+    for &[x, y, w, h] in rects {
+        let origin = wgpu::Origin3d { x, y, z: 0 };
+        let mut src = kept_texture.as_image_copy();
+        src.origin = origin;
+        let mut dst_copy = dst.as_image_copy();
+        dst_copy.origin = origin;
+        encoder.copy_texture_to_texture(
+            src,
+            dst_copy,
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 }

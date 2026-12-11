@@ -15,12 +15,14 @@
 //! (`ActivePass::borrowed_within`), so what lands there is exactly what a whole frame draws there.
 
 mod arm;
+pub mod copy_ring;
 pub mod cull;
 mod draw_armed;
 pub mod hazards;
 pub mod restore;
 pub mod retained;
 pub mod trim;
+pub use copy_ring::{CopyPlan, CopyRing, CopyRingTarget};
 pub use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32, u32_rect_to_i32};
 pub use trim::DAMAGE_GAUGE;
 pub use hazards::{HazardScratch, RetainedHazards};
@@ -270,6 +272,9 @@ pub struct DamageState {
     pub clear: [f32; 4],
     pub drawn: Option<Drawn>,
     pub last_restore: restore::RestoreRecord,
+    pub copy_ring: CopyRing,
+    pub copy_ring_target: CopyRingTarget,
+    pub last_copy_plan: copy_ring::CopyPlanRecord,
     /// The armed rectangles are a loop-only frame's (`arm_loop`), for `RUNE_LOOP_CHECK=2`.
     #[cfg(not(target_arch = "wasm32"))]
     pub looped: bool,
@@ -306,6 +311,9 @@ pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_,
         d.scratch.clear_units_cache();
         d.runs = None;
         (d.layers_reached, d.loop_armed, d.use_copy, d.drawn, d.last_restore) = (false, false, false, None, Default::default());
+        d.copy_ring.reset();
+        d.copy_ring_target = CopyRingTarget::NonPreserving;
+        d.last_copy_plan = Default::default();
         d.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         { d.present_baseline = PresentBaseline::Stale; d.loop_units.invalidate(); d.filtered_patched.clear(); }
@@ -361,8 +369,10 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let loop_units_changed = false;
         let slots = std::mem::replace(&mut d.slots, Slots::Off);
+        d.copy_ring_target = CopyRingTarget::NonPreserving;
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         let retired = if drawn.is_err() {
+            d.copy_ring.reset();
             d.clear_quad_cache.invalidate();
             d.retained.step(RetainedEvent::DrawFailedOrUnarmed).1
         } else {
@@ -399,6 +409,8 @@ impl Renderer {
         d.layers_reached = false;
         d.drawn = None;
         d.slots = Slots::Off;
+        d.copy_ring.reset();
+        d.copy_ring_target = CopyRingTarget::NonPreserving;
         d.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -458,6 +470,13 @@ impl Renderer {
         ready
             && self.in_place_besides_effects().is_ok()
             && backdrop_effects_fit_present(&self.effects, present, size)
+    }
+
+    /// Declares whether the current frame's presentation target preserves back-buffer contents
+    /// across swap-chain flips (`CopyRingTarget::Preserving`) or must always receive a full-frame
+    /// copy (`CopyRingTarget::NonPreserving`). Cleared back to `NonPreserving` in `damage_drawn`.
+    pub fn set_damage_copy_target(&self, target: CopyRingTarget) {
+        lock(&self.damage).copy_ring_target = target;
     }
 
     /// Rectangles are armed for the next `draw` (asked before it looks up its target's texture).

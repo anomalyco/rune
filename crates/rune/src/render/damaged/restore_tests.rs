@@ -507,3 +507,145 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
         assert_eq!(woke, fresh_wake);
     }
 }
+
+#[test]
+fn preserving_three_buffer_ring_subrect_copy_matches_fresh_render_byte_for_byte() {
+    use rune_render::damaged::{CopyPlan, CopyRingTarget};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (160u32, 96u32);
+    fn box_color(step: u8, idx: u8) -> Color {
+        let changed = match idx {
+            0 if step >= 6 => 2u8,
+            0 if step >= 2 => 1,
+            1 if step >= 3 => 1,
+            2 if step >= 4 => 1,
+            3 if step >= 5 => 1,
+            _ => 0,
+        };
+        let base = if step >= 1 { 0.25 } else { 0.15 };
+        Color {
+            r: (base + 0.15 * f32::from(idx) + 0.25 * f32::from(changed)).min(1.0),
+            g: (0.8 - 0.12 * f32::from(idx) - 0.15 * f32::from(changed)).max(0.1),
+            b: (0.25 + 0.2 * f32::from(changed)).min(1.0),
+            a: 1.0,
+        }
+    }
+    fn view(step: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 })
+            .child(el().absolute(10.0, 10.0).size(20.0, 20.0).fill(box_color(*step, 0)))
+            .child(el().absolute(50.0, 10.0).size(20.0, 20.0).fill(box_color(*step, 1)))
+            .child(el().absolute(90.0, 10.0).size(20.0, 20.0).fill(box_color(*step, 2)))
+            .child(el().absolute(130.0, 10.0).size(20.0, 20.0).fill(box_color(*step, 3)))
+    }
+
+    let make_bb = |label: &str| {
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        (tex, view)
+    };
+    let ring_buffers = [make_bb("ring-bb-0"), make_bb("ring-bb-1"), make_bb("ring-bb-2")];
+    let bpp = OFFSCREEN_FORMAT.block_copy_size(None).expect("color format bpp");
+    let readback = rune_staging::Readback::new(&gpu.device, "ring-subrect-readback", size.0, size.1, bpp);
+
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut fresh_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = CopyRingTarget::Preserving { generation: 1, buffer_count: 3 };
+
+    let box_rects: [[u32; 4]; 4] = [
+        [8, 8, 24, 24],
+        [48, 8, 24, 24],
+        [88, 8, 24, 24],
+        [128, 8, 24, 24],
+    ];
+
+    // Steps 0..=6 rotate across the 3 persistent back buffers:
+    // - Frame 0: priming whole direct to BB0
+    // - Frame 1: allocate kept & catch-up whole copy to BB1 (seeded = 1)
+    // - Frame 2: partial box 0, whole copy to BB2 (seeded = 2)
+    // - Frame 3: partial box 1, whole copy to BB0 (seeded = 3)
+    // - Frame 4: partial box 2 -> BB1 receives SubRects(box 0, box 1, box 2)
+    // - Frame 5: partial box 3 -> BB2 receives SubRects(box 1, box 2, box 3)
+    // - Frame 6: partial box 0 -> BB0 receives SubRects(box 0, box 2, box 3)
+    for frame in 0u8..=6 {
+        rt.update(|p, tx| {
+            *p = frame;
+            tx.instant();
+        });
+        rt.frame(f64::from(frame) * 0.016);
+        let clear = rt.clear_color();
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        renderer.set_damage_copy_target(target);
+        let rect = match frame {
+            0 | 1 => [0, 0, size.0, size.1],
+            2 => box_rects[0],
+            3 => box_rects[1],
+            4 => box_rects[2],
+            5 => box_rects[3],
+            _ => box_rects[0],
+        };
+        renderer.arm_damage(&gpu.device, &gpu.queue, &[rect], clear, size, OFFSCREEN_FORMAT, true);
+
+        let bb = usize::from(frame % 3);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &ring_buffers[bb].1, clear);
+        let plan = lock(&renderer.damage).last_copy_plan.get();
+        let drawn = renderer.damage_drawn();
+        readback.copy_from(&mut encoder, &ring_buffers[bb].0);
+        renderer.submit(&gpu.queue, encoder);
+        let got = readback.read(&gpu.device);
+
+        let (fresh, _, _) = render_copy_dst_target(
+            &gpu, &mut fresh_renderer, &mut rt, size, OFFSCREEN_FORMAT, None, true,
+        );
+        assert_eq!(got, fresh, "frame {frame} (bb={bb}, plan={plan:?}) must match fresh whole render");
+
+        match frame {
+            0 | 1 => {
+                assert_eq!(drawn, Ok(KeptDraw::Whole));
+                assert_eq!(plan, Some(CopyPlan::Whole));
+            }
+            2 | 3 => {
+                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                assert_eq!(plan, Some(CopyPlan::Whole));
+            }
+            4 => {
+                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                let Some(CopyPlan::SubRects(list)) = plan else {
+                    panic!("frame 4 must use CopyPlan::SubRects, got {plan:?}");
+                };
+                assert_eq!(list.as_slice(), &[box_rects[0], box_rects[1], box_rects[2]]);
+            }
+            5 => {
+                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                let Some(CopyPlan::SubRects(list)) = plan else {
+                    panic!("frame 5 must use CopyPlan::SubRects, got {plan:?}");
+                };
+                assert_eq!(list.as_slice(), &[box_rects[1], box_rects[2], box_rects[3]]);
+            }
+            6 => {
+                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                let Some(CopyPlan::SubRects(list)) = plan else {
+                    panic!("frame 6 must use CopyPlan::SubRects, got {plan:?}");
+                };
+                assert_eq!(list.as_slice(), &[box_rects[0], box_rects[2], box_rects[3]]);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
