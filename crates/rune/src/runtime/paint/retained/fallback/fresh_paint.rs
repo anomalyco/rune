@@ -161,8 +161,7 @@ impl RuntimeCore {
             .present
             .as_deref()
             .and_then(|b| b.latest_frame())
-            .and_then(|f| f.layer(spec.id))
-            .is_some_and(|l| l.has_active_motion);
+            .is_some_and(|f| f.layer(spec.id).is_some_and(|l| l.has_active_motion));
         if pose.translation != Vec2::ZERO
             || (!has_own_rigid_owner && self.paint.pixel_snap.has_active_rigid(node_id))
         {
