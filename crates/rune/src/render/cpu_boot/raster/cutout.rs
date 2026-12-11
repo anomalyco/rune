@@ -42,6 +42,10 @@ impl Painter<'_, '_> {
                         continue;
                     }
                     let py = y as f32 + 0.5;
+                    let row_alpha = seg.row_alpha(&outer_clip, py);
+                    if row_alpha <= 0.0 {
+                        continue;
+                    }
                     let whole = seg.whole;
                     for (va, vb) in seg.vis.iter() {
                         for x in va..vb {
@@ -55,7 +59,7 @@ impl Painter<'_, '_> {
                                 continue;
                             }
                             let oa = if px >= whole.0 && px <= whole.1 {
-                                1.0
+                                row_alpha
                             } else {
                                 outer_clip.alpha([px, py])
                             };
@@ -82,10 +86,14 @@ impl Painter<'_, '_> {
                     if seg.vis.is_empty() {
                         continue;
                     }
+                    let py = y as f32 + 0.5;
+                    let row_alpha = seg.row_alpha(&outer_clip, py);
+                    if row_alpha <= 0.0 {
+                        continue;
+                    }
                     let Some(row) = prep.prepare_row(y) else {
                         continue;
                     };
-                    let py = y as f32 + 0.5;
                     let whole = seg.whole;
                     for (va, vb) in seg.vis.iter() {
                         for x in va..vb {
@@ -99,7 +107,7 @@ impl Painter<'_, '_> {
                                 continue;
                             }
                             let oa = if px >= whole.0 && px <= whole.1 {
-                                1.0
+                                row_alpha
                             } else {
                                 outer_clip.alpha([px, py])
                             };
