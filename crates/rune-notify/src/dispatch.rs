@@ -26,7 +26,7 @@ pub(super) fn pending() -> &'static Mutex<ios_format::ClickInbox> {
 /// Runs `f`, which a platform callback calls, catching a panic so it never unwinds through the
 /// foreign frame that delivered the click; `on_panic` stands in for its answer. `what` names the
 /// callback in the one line written to stderr.
-#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(super) fn caught<T>(what: &str, on_panic: T, f: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(value) => value,
@@ -37,7 +37,7 @@ pub(super) fn caught<T>(what: &str, on_panic: T, f: impl FnOnce() -> T) -> T {
     }
 }
 
-#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(super) fn deliver(click: Click) {
     // Cloned out and the guard dropped before the handler runs: a handler that calls `on_click`
     // (or anything else that takes this lock) would otherwise wait on the lock this thread holds.

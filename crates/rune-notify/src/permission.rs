@@ -66,6 +66,9 @@ pub(crate) fn permission_from_un_authorization_status(status: isize) -> Permissi
 ///   `InteractiveAuthorizationRequired`, or `org.freedesktop.portal.Error.NotAllowed`, and
 ///   `Unavailable` otherwise. When the backend has not been probed yet, `cb` is queued until the
 ///   background worker's initial probe completes so the calling thread never blocks.
+/// - **Web (`wasm32-unknown-unknown`):** reads `Notification.permission` (`"granted"` ->
+///   `Allowed`, `"denied"` -> `Denied`, `"default"` -> `NotDetermined`) in a secure `Window`
+///   context, or reports `Unavailable` when the API is absent or insecure.
 /// - **Elsewhere:** reports `Unavailable`.
 pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
     #[cfg(target_os = "android")]
@@ -78,9 +81,11 @@ pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
     }
     #[cfg(target_os = "linux")]
     crate::linux::permission(cb);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::web::permission(cb);
     #[cfg(target_os = "windows")]
     cb(crate::windows::permission());
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
     cb(Permission::Unavailable);
 }
 
@@ -94,6 +99,8 @@ pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
 ///   badge, matching [`post`](crate::post)'s silent default) when `available()`, prompting the user when the
 ///   status is `NotDetermined` and reporting `Allowed` or `Denied`. Reports `Unavailable`
 ///   outside a `.app` bundle.
+/// - **Web (`wasm32-unknown-unknown`):** calls `Notification.requestPermission()` (call from a
+///   user gesture) and resolves to `Allowed`, `Denied`, `NotDetermined`, or `Unavailable`.
 /// - **Windows & Linux:** there is no system permission prompt; reports the same status as
 ///   [`permission`] without posting anything.
 /// - **Elsewhere:** reports `Unavailable`.
@@ -106,7 +113,9 @@ pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
     } else {
         cb(Permission::Unavailable);
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::web::request_permission(cb);
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos", all(target_arch = "wasm32", target_os = "unknown"))))]
     permission(cb);
 }
 

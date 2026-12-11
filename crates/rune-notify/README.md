@@ -1,8 +1,9 @@
 # rune-notify
 
 System notifications for Rune apps: `UNUserNotificationCenter` on macOS and iOS, toast notifications on
-Windows, and `org.freedesktop.Notifications` or the XDG Notification portal
-(`org.freedesktop.portal.Notification`) on Linux. Elsewhere `available()` is false and every call
+Windows, `org.freedesktop.Notifications` or the XDG Notification portal
+(`org.freedesktop.portal.Notification`) on Linux, and the browser `Notification` API on web
+(`wasm32-unknown-unknown`). Elsewhere `available()` is false and every call
 does nothing. Notifications are silent by default; call `Notification::sound(true)` to opt into
 the system's default notification sound.
 
