@@ -264,6 +264,7 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                 flush(&mut body, &mut fill, &mut fill_buf);
                 push_stroke(&mut body, &[*a, *b], false, *width, *cap, None, *c);
             }
+            Op::Hidden => {}
             Op::StrokeStyled { points: pts, closed, width, style, color: c } => {
                 flush(&mut body, &mut fill, &mut fill_buf);
                 push_stroke(&mut body, pts, *closed, *width, style.cap(), Some(style), *c);

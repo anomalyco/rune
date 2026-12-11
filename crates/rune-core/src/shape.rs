@@ -81,6 +81,7 @@ pub enum FillRule {
 pub enum Op {
     Stroke { points: Vec<[f32; 2]>, closed: bool, width: f32, cap: LineCap, color: Color },
     Segment { a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color },
+    Hidden,
     StrokeStyled { points: Vec<[f32; 2]>, closed: bool, width: f32, style: Box<StrokeStyle>, color: Color },
     Fill { points: Vec<[f32; 2]>, color: Color, anti_alias: bool },
     FillCompound { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, color: Color, anti_alias: bool },
@@ -172,6 +173,13 @@ impl Shape {
         if width > 0.0 {
             self.ops.push(Op::Segment { a, b, width, cap, color });
         }
+        self
+    }
+
+    /// Appends an invisible zero-size placeholder slot that emits one zero-alpha, zero-extent
+    /// instance (`pixel_bounds == [0; 4]`) to preserve fixed instance arity across frames.
+    pub fn hidden(mut self) -> Shape {
+        self.ops.push(Op::Hidden);
         self
     }
 
@@ -415,6 +423,7 @@ impl Shape {
     #[doc(hidden)]
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
+            Op::Hidden => 0,
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
             Op::Segment { .. }
             | Op::StrokeStyled { .. }
@@ -518,6 +527,7 @@ impl Shape {
                     }
                     done += l;
                 }
+                Op::Hidden => ops.push(Op::Hidden),
                 _ => {
                     let a = fill_fade(total, done, at, t);
                     if a <= 0.0 {
@@ -535,7 +545,7 @@ impl Shape {
                         | Op::FillCompoundGradient { gradient, .. }
                         | Op::FillAreaGradient { gradient, .. }
                         | Op::RectGradient { gradient, .. } => *gradient = gradient.with_alpha(a),
-                        Op::Stroke { .. } | Op::StrokeStyled { .. } | Op::Segment { .. } => unreachable!(),
+                        Op::Stroke { .. } | Op::StrokeStyled { .. } | Op::Segment { .. } | Op::Hidden => unreachable!(),
                     }
                     ops.push(next);
                 }

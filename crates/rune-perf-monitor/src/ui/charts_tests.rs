@@ -29,8 +29,12 @@ fn make_ring(mode: usize) -> LiveRing {
                     3 => 6.8,
                     _ => 19.5,
                 };
+                // Include a flat collinear run (i in 1..=6 at 5.5 ms), a gap (i % 7 == 0),
+                // and bends (i >= 8) to exercise both collinear merging and bends in live Histogram.
                 let p995_ms = if i % 7 == 0 {
                     -1.0
+                } else if i <= 6 {
+                    5.5
                 } else {
                     4.2 + (i % 4) as f32
                 };
@@ -200,14 +204,13 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
                 base_count,
                 "kind={kind:?} scale={scale} mode={mode}: GPU instance count must remain constant"
             );
-            // Inactive sentinel instances stay strictly off-clip (`x1 < 0, y1 < 0`) while
-            // remaining tight near `[0, 0]` so `PaintKeep` `shift::reach` is not inflated.
+            // Inactive `Op::Hidden` placeholders stay at the chart's own origin with zero extent,
+            // zero alpha, and empty clip (`pixel_bounds == [0; 4]`, zero `shift::reach` bloat).
             for inst in rt.instances() {
-                if inst.rect[0] < 0.0 {
-                    assert!(inst.rect[0] >= -20.0 * scale);
-                    assert!(inst.rect[1] >= -20.0 * scale);
-                    assert!(inst.rect[0] + inst.rect[2] < 0.0);
-                    assert!(inst.rect[1] + inst.rect[3] < 0.0);
+                if inst.rect[2] == 0.0 && inst.rect[3] == 0.0 && inst.fill[3] == 0.0 {
+                    assert_eq!(inst.rect[0], 0.0);
+                    assert_eq!(inst.rect[1], 0.0);
+                    assert_eq!(inst.clip, [0.0; 4]);
                 }
             }
         }
@@ -284,11 +287,13 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
         rt_live.frame(0.0);
         rt_static.frame(0.0);
 
+        let is_hidden =
+            |q: &rune::render::Instance| q.rect[2] == 0.0 && q.rect[3] == 0.0 && q.fill[3] == 0.0;
         if kind == PerfChartKind::Histogram {
             // Live Histogram P99.5 segments must use inline `Op::Segment` (zero per-segment Vec
             // heap allocations) and pre-blended opaque color (zero joint double-blending).
             assert!(
-                !rt_live.instances().iter().any(|q| q.rect[0] >= 0.0
+                !rt_live.instances().iter().any(|q| !is_hidden(q)
                     && q.params[1] == rune::render::KIND_SEGMENT
                     && q.fill[3] < 0.9995),
                 "Histogram P99.5 segments must be opaque to avoid round-cap joint double-blending"
@@ -297,7 +302,7 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
         let visible_live: Vec<_> = rt_live
             .instances()
             .iter()
-            .filter(|q| q.rect[0] >= 0.0)
+            .filter(|q| !is_hidden(q))
             .copied()
             .collect();
         assert_eq!(

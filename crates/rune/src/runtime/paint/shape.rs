@@ -104,6 +104,18 @@ pub(in crate::runtime) fn push_shape(
                     push_expanded_stroke(out, &pts, false, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
                 }
             }
+            Op::Hidden => {
+                out.push(Instance {
+                    rect: [origin[0], origin[1], 0.0, 0.0],
+                    radii: [0.0; 4],
+                    fill: [0.0; 4],
+                    border: [0.0; 4],
+                    params: [0.0, KIND_RECT, 0.0, 1.0],
+                    uv: [0.0; 4],
+                    clip: [0.0; 4],
+                    fade: [0; 4],
+                });
+            }
             Op::StrokeStyled { points, closed, width, style, color } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 {

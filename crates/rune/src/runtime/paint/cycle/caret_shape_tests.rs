@@ -484,7 +484,7 @@ fn quiet_zero_shift_shape_splice_with_active_loop_avoids_double_build_and_keeps_
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
-    use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
+    use crate::render::{Gpu, KeptDraw, OFFSCREEN_FORMAT, Renderer};
 
     const DT: f64 = 1.0 / 60.0;
     let Some(gpu) = Gpu::test_headless() else {
@@ -576,7 +576,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     let draw = |renderer: &mut Renderer,
                 rt: &mut Runtime<ArmShapeState>,
                 looped: Option<&Vec<u32>>|
-     -> Vec<u8> {
+     -> (Vec<u8>, Result<KeptDraw, &'static str>) {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST;
@@ -630,49 +630,70 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         if !(is_armed && renderer.draw_armed(&mut enc, &tv)) {
             renderer.draw_timed(&mut enc, &tv, clear, None);
         }
+        let drawn = renderer.damage_drawn();
         rb.copy_from(&mut enc, &tex);
         renderer.submit(&gpu.queue, enc);
-        rb.read(&gpu.device)
+        (rb.read(&gpu.device), drawn)
     };
 
     // Frame 1: ordinary draw seeds `held_paint` and `held_instances` with rev-0 bars.
-    let _ = draw(&mut renderer, &mut rt, None);
+    let (_, d1) = draw(&mut renderer, &mut rt, None);
+    assert!(d1.is_err());
 
-    // Frame 2: splice rev-1 bars in `loop_step`, then drop the drawable (never uploaded to GPU).
+    // Frames 2-4: prime the retained damage target through direct -> catch-up -> Partial so the
+    // missed-drawable recovery below exercises the retained `KeptDraw::Partial` path.
+    for step in 1..=3 {
+        let p = rt.core_mut().loop_step(DT).expect("prime loop_step");
+        let (_, d) = draw(&mut renderer, &mut rt, Some(&p));
+        if step <= 2 {
+            assert_eq!(d, Ok(KeptDraw::Whole));
+        } else {
+            assert_eq!(d, Ok(KeptDraw::Partial));
+        }
+    }
+
+    // Frame 5 (missed drawable): splice rev-1 bars in `loop_step`, then drop the drawable.
     rev.set(1);
     let _missed = rt
         .core_mut()
         .loop_step(DT)
         .expect("rev-1 shape splice in loop_step");
 
-    // Frame 3: clean spinner tick (no new rev bump) still carries sticky spliced shape range, so
-    // `arm_loop_inline` stays matched to `held_paint` and uploads + draws the missed rev-1 bars.
-    let p3 = rt
+    // Frame 6: clean spinner tick (no new rev bump) still carries sticky spliced shape range, so
+    // `arm_loop_inline` stays matched to `held_paint` and recovers on retained `KeptDraw::Partial`.
+    let p6 = rt
         .core_mut()
         .loop_step(DT)
         .expect("clean spinner tick after missed splice");
-    let px3 = draw(&mut renderer, &mut rt, Some(&p3));
+    let (px6, d6) = draw(&mut renderer, &mut rt, Some(&p6));
     assert_eq!(
-        px3,
+        d6,
+        Ok(KeptDraw::Partial),
+        "missed-drawable recovery must stay on retained KeptDraw::Partial"
+    );
+    assert_eq!(
+        px6,
         render_whole(&mut rt),
         "missed-drawable rev-1 splice must recover pixel-identically"
     );
 
-    // Frame 4 & Frame 5: live rev-2 and rev-3 splices draw directly via `arm_loop_inline`
-    // through catch-up and steady partial damage with zero fallback to `Damage::plan`.
-    for next_rev in [2u64, 3] {
-        rev.set(next_rev);
-        let p = rt
-            .core_mut()
-            .loop_step(DT)
-            .expect("live shape splice in loop_step");
-        let px = draw(&mut renderer, &mut rt, Some(&p));
-        assert_eq!(
-            px,
-            render_whole(&mut rt),
-            "rev-{next_rev} shape splice must match fresh render pixel-identically"
-        );
-    }
+    // Frame 7: live rev-2 splice draws directly on retained `KeptDraw::Partial`.
+    rev.set(2);
+    let p7 = rt
+        .core_mut()
+        .loop_step(DT)
+        .expect("live rev-2 shape splice in loop_step");
+    let (px7, d7) = draw(&mut renderer, &mut rt, Some(&p7));
+    assert_eq!(
+        d7,
+        Ok(KeptDraw::Partial),
+        "live rev-2 shape splice must stay on retained KeptDraw::Partial"
+    );
+    assert_eq!(
+        px7,
+        render_whole(&mut rt),
+        "live rev-2 shape splice must match fresh render pixel-identically"
+    );
 }
 
 #[test]
