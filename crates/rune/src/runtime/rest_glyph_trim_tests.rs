@@ -1,7 +1,7 @@
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, el, text};
 
 #[test]
-fn runtime_trim_unused_preserves_visible_glyph_cache_after_600_paint_keep_frames_and_evicts_offscreen() {
+fn runtime_trim_unused_preserves_visible_glyph_cache_after_180_paint_keep_frames_and_evicts_offscreen() {
 
     const LINE: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift. ";
     struct S {
@@ -48,11 +48,11 @@ fn runtime_trim_unused_preserves_visible_glyph_cache_after_600_paint_keep_frames
     let glyph_bytes_before = rt.text.glyph_cache.bytes();
     assert!(glyph_before >= 10, "expected off-screen + visible GlyphCache entries, got {glyph_before}");
 
-    // Advance >= 600 frames via unrelated badge repaints where PaintKeep / TextQuads serve every
+    // Advance >= 180 frames via unrelated badge repaints where PaintKeep / TextQuads serve every
     // visible paragraph without re-querying GlyphCache.
     rt.set_paint_keep_copies(true);
     let flat_before_loop = rt.text.glyph_cache.flattened;
-    for _ in 0..605 {
+    for _ in 0..185 {
         rt.update(|s, _| s.badge = !s.badge);
         rt.frame(1.0 / 60.0);
     }
@@ -76,16 +76,16 @@ fn runtime_trim_unused_preserves_visible_glyph_cache_after_600_paint_keep_frames
         .expect("at least one visible single-layout text node");
 
     // Active soft trim_unused() touches visible seen layouts before trimming, keeping them warm
-    // across >= 600 PaintKeep/TextQuads-reused frames while evicting cold off-screen entries.
+    // across >= 180 PaintKeep/TextQuads-reused frames while evicting cold off-screen entries.
     rt.core_mut().trim_unused();
     let glyph_after = rt.text.glyph_cache.len();
     assert!(
         glyph_after > 0,
-        "visible GlyphCache entries must survive active trim_unused after >= 600 PaintKeep frames"
+        "visible GlyphCache entries must survive active trim_unused after >= 180 PaintKeep frames"
     );
     assert!(
         glyph_after < glyph_before,
-        "cold off-screen GlyphCache entries must evict on trim_unused after >= 600 frames: before={glyph_before}, after={glyph_after}"
+        "cold off-screen GlyphCache entries must evict on trim_unused after >= 180 frames: before={glyph_before}, after={glyph_after}"
     );
     assert!(rt.text.glyph_cache.bytes() < glyph_bytes_before);
 

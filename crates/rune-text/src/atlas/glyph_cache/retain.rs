@@ -50,7 +50,11 @@ impl GlyphCache {
                     frame.saturating_sub(e.used) > SOFT_TRIM_STALE_FRAMES
                 });
             }
-            let cap = (self.entries.len().saturating_mul(2)).max(64);
+            let cap = self
+                .entries
+                .len()
+                .saturating_add(self.entries.len() >> 2)
+                .max(64);
             if self.entries.capacity() > cap {
                 self.entries.shrink_to(cap);
             }
@@ -64,8 +68,9 @@ impl GlyphCache {
             self.entries = Default::default();
         } else {
             let cap = self.entries.len().max(16);
-            if self.entries.capacity() > cap.saturating_mul(2) {
-                self.entries.shrink_to(cap);
+            let target = cap.saturating_add(cap >> 2);
+            if self.entries.capacity() > target {
+                self.entries.shrink_to(target);
             }
         }
         self.sync_gauge();

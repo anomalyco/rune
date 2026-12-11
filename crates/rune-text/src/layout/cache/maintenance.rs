@@ -126,7 +126,7 @@ impl TextSystem {
             self.runs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
         }
         fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
-            let cap = (c.len().saturating_mul(2)).max(floor);
+            let cap = c.len().saturating_add(c.len() >> 2).max(floor);
             if c.capacity() > cap {
                 c.shrink_to(cap);
             }
@@ -317,3 +317,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn cached_elision_count(&self) -> usize { self.elisions.len() }
 }
+
+#[cfg(test)]
+#[path = "maintenance_tests.rs"]
+mod tests;
