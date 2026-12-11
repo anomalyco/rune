@@ -316,7 +316,7 @@ impl BackdropBlit {
             super::super::pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module: None }
         });
         let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
-            let module: &wgpu::ShaderModule = base.module.get_or_insert_with(|| {
+            let module = base.module.get_or_insert_with(|| {
                 base_missing = false;
                 let m = crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL);
                 if let Some(c) = &cache {
@@ -328,16 +328,18 @@ impl BackdropBlit {
                 }
                 m
             });
-            let p = super::super::pipelines::fullscreen::fullscreen_pipeline(
-                device,
-                super::super::pipelines::fullscreen::FullscreenPipeline::new(
-                    "backdrop blit",
-                    &base.pipeline_layout,
-                    module,
-                    module,
-                    format,
-                ),
-            );
+            let p = module.with_module(|module| {
+                super::super::pipelines::fullscreen::fullscreen_pipeline(
+                    device,
+                    super::super::pipelines::fullscreen::FullscreenPipeline::new(
+                        "backdrop blit",
+                        &base.pipeline_layout,
+                        module,
+                        module,
+                        format,
+                    ),
+                )
+            });
             if let Some(c) = &cache {
                 c.put_backdrop_blit(format, p.clone());
             }

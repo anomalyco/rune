@@ -506,35 +506,37 @@ impl ScrollFadeBlurPipelines {
         if self.pass1_entries.iter().any(|(f, _)| *f == format) {
             return;
         }
-        let pass1_shader: &wgpu::ShaderModule = self.pass1_shader.get_or_insert_with(|| {
+        let pass1_shader = self.pass1_shader.get_or_insert_with(|| {
             let pass1_wgsl = pass1_source();
             crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur pass1"), &pass1_wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scroll fade blur pass1"),
-            layout: Some(&self.pass1_layout),
-            vertex: wgpu::VertexState {
-                module: pass1_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: pass1_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
+        let pipeline = pass1_shader.with_module(|pass1_shader| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scroll fade blur pass1"),
+                layout: Some(&self.pass1_layout),
+                vertex: wgpu::VertexState {
+                    module: pass1_shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: pass1_shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: pipeline_cache.as_ref(),
+            })
         });
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.pass1_entries.push((format, pipeline));
@@ -544,35 +546,37 @@ impl ScrollFadeBlurPipelines {
         if self.pass2_entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
-        let pass2_shader: &wgpu::ShaderModule = self.pass2_shader.get_or_insert_with(|| {
+        let pass2_shader = self.pass2_shader.get_or_insert_with(|| {
             let pass2_wgsl = composite_source();
             crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur composite"), &pass2_wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scroll fade blur composite"),
-            layout: Some(&self.pass2_layout),
-            vertex: wgpu::VertexState {
-                module: pass2_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-            },
-            primitive: super::super::metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: pass2_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(super::super::blend_mode_state(blend)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
+        let pipeline = pass2_shader.with_module(|pass2_shader| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scroll fade blur composite"),
+                layout: Some(&self.pass2_layout),
+                vertex: wgpu::VertexState {
+                    module: pass2_shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+                },
+                primitive: super::super::metallib::uber_primitive(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: pass2_shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(super::super::blend_mode_state(blend)),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: pipeline_cache.as_ref(),
+            })
         });
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.pass2_entries.push((format, blend, pipeline));

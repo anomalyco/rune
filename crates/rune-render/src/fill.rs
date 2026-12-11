@@ -28,12 +28,14 @@ pub struct FillBindings<'a> {
 
 impl FillPass {
     pub fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
-        super::pipelines::fullscreen::fullscreen_pipeline(
-            device,
-            super::pipelines::fullscreen::FullscreenPipeline::new(
-                "atlas fill", layout, &shader.vertex, &shader.fragment, wgpu::TextureFormat::R8Unorm,
-            ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
-        )
+        shader.with_modules(|vertex, fragment| {
+            super::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                super::pipelines::fullscreen::FullscreenPipeline::new(
+                    "atlas fill", layout, vertex, fragment, wgpu::TextureFormat::R8Unorm,
+                ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
+            )
+        })
     }
 
     pub fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders, bindings: FillBindings<'_>) -> FillPass {

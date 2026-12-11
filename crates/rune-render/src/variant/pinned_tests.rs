@@ -355,17 +355,71 @@ fn shared_shader_ir_guard_survives_clones_and_recreates_lazily_after_drop() {
     assert_eq!(releases.load(Ordering::Acquire), 2);
 }
 
+const MINIMAL_TEST_WGSL: &str = r#"
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4<f32>(p[i], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+#[test]
+fn cloned_shader_handle_keeps_ir_guard_live_after_original_wrapper_drops() {
+    use crate::dxbc::{ShaderIrGuard, Shaders, TrackedShader};
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        return;
+    };
+    let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+        return;
+    };
+
+    let live_ir = Arc::new(AtomicUsize::new(1));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let live_w = Arc::clone(&live_ir);
+    let rel_w = Arc::clone(&releases);
+    let guard = ShaderIrGuard::new(Some(Box::new(move || {
+        live_w.fetch_sub(1, Ordering::AcqRel);
+        rel_w.fetch_add(1, Ordering::AcqRel);
+        1
+    })))
+    .expect("releaser creates guard");
+
+    let raw = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("tracked shader share test"),
+        source: wgpu::ShaderSource::Wgsl(MINIMAL_TEST_WGSL.into()),
+    });
+    let tracked = TrackedShader::with_test_guard(raw, Some(guard));
+    let shaders = Shaders { vertex: tracked.clone(), fragment: tracked };
+
+    // Cloning either `Shaders` or its `TrackedShader` stage handles must carry the shared
+    // `Arc<ShaderIrGuard>` so dropping the original wrapper never releases IR early.
+    let cloned_vertex = shaders.vertex.clone();
+    let cloned_shaders = shaders.clone();
+    assert_eq!(cloned_vertex, cloned_shaders.vertex);
+    drop(shaders);
+    assert_eq!(live_ir.load(Ordering::Acquire), 1, "IR must stay live after original Shaders drops");
+    assert_eq!(releases.load(Ordering::Acquire), 0);
+
+    drop(cloned_shaders);
+    assert_eq!(live_ir.load(Ordering::Acquire), 1, "cloned TrackedShader handle must keep IR live");
+    assert_eq!(releases.load(Ordering::Acquire), 0);
+
+    drop(cloned_vertex);
+    assert_eq!(live_ir.load(Ordering::Acquire), 0, "dropping the final cloned handle must release IR");
+    assert_eq!(releases.load(Ordering::Acquire), 1);
+}
+
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[test]
 fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds() {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(desc);
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::None,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    })) else {
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         return;
     };
     if adapter.get_info().backend != wgpu::Backend::Vulkan {
@@ -375,15 +429,6 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
         return;
     };
 
-    const MINIMAL_WGSL: &str = r#"
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-    return vec4<f32>(p[i], 0.0, 1.0);
-}
-@fragment fn fs() -> @location(0) vec4<f32> {
-    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
-}
-"#;
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("ir test"),
         bind_group_layouts: &[],
@@ -422,7 +467,7 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
     let (module, releaser) = crate::dxbc::capture_vulkan_ir(|| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ir test"),
-            source: wgpu::ShaderSource::Wgsl(MINIMAL_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(MINIMAL_TEST_WGSL.into()),
         })
     });
     let pipeline1 = make_pipeline(&module, &module, wgpu::TextureFormat::Rgba8Unorm);
@@ -430,19 +475,40 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
     let freed = releaser.expect("Vulkan Intermediate shader must be captured")();
     assert_eq!(freed, 1, "pinned pipeline ShaderModule Naga IR must be freed while pipeline stays alive");
 
-    // 2. `Shaders::from_wgsl` binds the IR guard to `Shaders` and lazily rebuilds cleanly for a
-    // second unpinned/uncached format after the first `Shaders` dropped.
-    let shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test lazy"), MINIMAL_WGSL);
+    // 2. `Shaders::from_wgsl` binds the IR guard to its `TrackedShader` stages and lazily rebuilds
+    // cleanly for a second unpinned/uncached format after the first `Shaders` dropped.
+    let shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test lazy"), MINIMAL_TEST_WGSL);
     assert!(shaders.has_ir_guard(), "Vulkan Shaders::from_wgsl must attach IR release guard");
-    let pipeline2 = make_pipeline(&shaders.vertex, &shaders.fragment, wgpu::TextureFormat::Bgra8Unorm);
+    let pipeline2 = shaders.with_modules(|vs, fs| make_pipeline(vs, fs, wgpu::TextureFormat::Bgra8Unorm));
     drop(shaders);
 
-    let lazy_shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test unpinned"), MINIMAL_WGSL);
-    let pipeline3 = make_pipeline(
-        &lazy_shaders.vertex,
-        &lazy_shaders.fragment,
-        wgpu::TextureFormat::Rgba16Float,
-    );
+    let lazy_shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test unpinned"), MINIMAL_TEST_WGSL);
+    let pipeline3 = lazy_shaders.with_modules(|vs, fs| make_pipeline(vs, fs, wgpu::TextureFormat::Rgba16Float));
     drop(lazy_shaders);
-    drop((pipeline1, pipeline2, pipeline3));
+
+    // 3. Cloned `TrackedShader` stage handles must keep Vulkan Naga IR live after the original
+    // `Shaders` wrapper drops so later pipeline builds never fail with an IR-released linkage error.
+    let shared = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test shared"), MINIMAL_TEST_WGSL);
+    assert!(shared.has_ir_guard());
+    let cloned_vertex = shared.vertex.clone();
+    let cloned_shaders = shared.clone();
+    drop(shared);
+    assert!(cloned_vertex.has_ir_guard(), "cloned TrackedShader must retain IR guard");
+    assert!(cloned_shaders.has_ir_guard(), "cloned Shaders must retain IR guard");
+
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let pipeline4 = cloned_shaders.with_modules(|vs, fs| make_pipeline(vs, fs, wgpu::TextureFormat::Bgra8Unorm));
+    drop(cloned_shaders);
+    let pipeline5 = cloned_vertex.with_module(|m| make_pipeline(m, m, wgpu::TextureFormat::Rgba8Unorm));
+    assert!(
+        pollster::block_on(internal.pop()).is_none(),
+        "cloned shader handle must keep Vulkan Naga IR live after original wrapper drops",
+    );
+    assert!(
+        pollster::block_on(validation.pop()).is_none(),
+        "pipeline built from surviving cloned shader handle must pass validation",
+    );
+    drop(cloned_vertex);
+    drop((pipeline1, pipeline2, pipeline3, pipeline4, pipeline5));
 }

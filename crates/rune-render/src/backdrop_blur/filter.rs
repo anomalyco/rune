@@ -335,31 +335,32 @@ impl BackdropFilterGpu {
         if self.composites.iter().any(|(f, _)| *f == format) {
             return;
         }
-        let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
+        let shader = self.shader.get_or_insert_with(|| {
             let wgsl = filter_composite_wgsl();
             crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blur filter composite"), &wgsl)
         });
-        let make_one = |label: &'static str, blend: wgpu::BlendState| {
-            crate::pipelines::fullscreen::fullscreen_pipeline(
-                device,
-                crate::pipelines::fullscreen::FullscreenPipeline::new(
-                    label,
-                    &self.pipeline_layout,
-                    shader,
-                    shader,
-                    format,
+        let pipeline_layout = &self.pipeline_layout;
+        let pipelines = shader.with_module(|shader| {
+            let make_one = |label: &'static str, blend: wgpu::BlendState| {
+                crate::pipelines::fullscreen::fullscreen_pipeline(
+                    device,
+                    crate::pipelines::fullscreen::FullscreenPipeline::new(
+                        label,
+                        pipeline_layout,
+                        shader,
+                        shader,
+                        format,
+                    )
+                    .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
+                    .blend(blend),
                 )
-                .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
-                .blend(blend),
-            )
-        };
-        self.composites.push((
-            format,
+            };
             FilterPipelines {
                 source_over: make_one("backdrop blur filter composite", crate::blend_state(Blend::SourceOver)),
                 add: make_one("backdrop blur filter composite add", super::pipelines::ADD_BLEND),
-            },
-        ));
+            }
+        });
+        self.composites.push((format, pipelines));
     }
 
     pub fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize) -> usize {
