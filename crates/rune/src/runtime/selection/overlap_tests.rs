@@ -66,7 +66,8 @@ fn assert_no_double_blended_pixels<S: 'static>(
     };
     let mut ref_buf = vec![0u8; 16 * 16 * 4];
     let mut ref_painter = CpuPainter::new(1);
-    let ref_scene = Scene::new(&[ref_inst], &core.text.atlas, &core.images, (16, 16), core.clear_color())
+    let ref_insts = [ref_inst];
+    let ref_scene = Scene::new(&ref_insts, &core.text.atlas, &core.images, (16, 16), core.clear_color())
         .srgb_blend(core.srgb_blend());
     ref_painter
         .paint(&ref_scene, &mut Target::with_stride(&mut ref_buf, 16, 16, 16 * 4))
