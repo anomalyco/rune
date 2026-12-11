@@ -36,6 +36,8 @@ pub fn vulkan_shader_fingerprint() -> String {
         WINDFOIL_BLAKE3,
         CLASSIC_BLAKE3,
         IMAGE_FAST,
+        RECT_OPAQUE,
+        RECT_FAST,
         GLYPH_COMPACT,
         LAYER_BLUR,
         BACKDROP_BLUR,

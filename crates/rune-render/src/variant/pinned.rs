@@ -34,12 +34,16 @@ use super::DXBC_PINNED;
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 use super::PINNED_SLOTS;
 #[cfg(target_os = "windows")]
-use super::{Source, Uber};
+use super::Source;
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+use super::{
+    PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE, Uber, compile, rect_fast_wgsl, rect_opaque_wgsl,
+};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::{
     PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
-    PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, Uber, compile,
-    image_fast_wgsl, pinned_classic_wgsl, pinned_wgsl, should_build_vulkan_pinned,
+    PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, image_fast_wgsl, pinned_classic_wgsl,
+    pinned_wgsl, should_build_vulkan_pinned,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -586,7 +590,36 @@ fn make_pinned(
         })
         .map(|(_, p)| p)
     })?;
-    let pinned = scatter_dxbc_slots(built);
+    let mut pinned = scatter_dxbc_slots(built);
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let make_opaque = |shader: &dxbc::Shaders| {
+        Renderer::pipeline_with_blend(device, layout, shader, format, "vs", "uber pinned rect opaque", None)
+    };
+    pinned[PINNED_SLOT_RECT_OPAQUE] = dxbc::rect_opaque(device, rect_opaque_wgsl(), &make_opaque)
+        .map(|(_, p)| p)
+        .or_else(|| compile(device, rect_opaque_wgsl(), &make_opaque).ok().map(|(_, p)| p));
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let make_fast = |shader: &dxbc::Shaders| {
+        Renderer::pipeline_with(
+            device,
+            layout,
+            shader,
+            format,
+            "vs",
+            "uber pinned rect fast",
+            super::super::blend_state(Blend::SourceOver),
+        )
+    };
+    pinned[PINNED_SLOT_RECT_FAST] = dxbc::rect_fast(device, rect_fast_wgsl(), &make_fast)
+        .map(|(_, p)| p)
+        .or_else(|| compile(device, rect_fast_wgsl(), &make_fast).ok().map(|(_, p)| p));
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     // Frame-profile builds: what making them costs, and what the run-time freshness check before
     // `PINNED_FRESH` cost (each `pinned_wgsl` and its hash).
     #[cfg(feature = "frame-profile")]
@@ -598,7 +631,7 @@ fn make_pinned(
             "rune-warm pinned pipelines: {:.0} us to make {} of {} on their thread (the run-time check they replace: {:.0} us, {old} hex)",
             made.as_secs_f64() * 1e6,
             pinned.iter().filter(|p| p.is_some()).count(),
-            DXBC_PINNED.len(),
+            DXBC_PINNED.len() + 2,
             checked.elapsed().as_secs_f64() * 1e6,
         );
     }
@@ -638,6 +671,12 @@ fn make_pinned_vulkan(
         PINNED_SLOT_IMAGE_FAST => slot(image_fast_wgsl(), "uber pinned image fast"),
         PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
         PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
+        PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
+            Renderer::pipeline_with_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
+        })
+        .ok()
+        .map(|(_, p)| p),
+        PINNED_SLOT_RECT_FAST => slot(rect_fast_wgsl(), "uber pinned rect fast"),
         _ => None,
     })?;
     Some(if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() })

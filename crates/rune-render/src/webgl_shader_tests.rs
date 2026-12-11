@@ -143,6 +143,8 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         cases.push((format!("uber_pinned_classic_k{kind}"), csrc, Vec::new()));
     }
     cases.push(("image_fast.wgsl".into(), variant::image_fast_wgsl().into(), Vec::new()));
+    cases.push(("rect_opaque.wgsl".into(), variant::rect_opaque_wgsl().into(), Vec::new()));
+    cases.push(("rect_fast.wgsl".into(), variant::rect_fast_wgsl().into(), Vec::new()));
     cases.push(("inline_cutout.wgsl".into(), layers::cutout::source(), Vec::new()));
     cases.push(("glyph_compact.wgsl".into(), uber_wgsl::glyph_compact().into(), Vec::new()));
     for (i, &(mode, additive)) in layer_blur::MODES.iter().enumerate() {
@@ -244,6 +246,8 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
         ("minified backdrop_composite_filter".into(), format!("{clip}\n{}", minify(backdrop_blur::FILTER_COMPOSITE_WGSL)), Vec::new()),
         ("minified surface_alpha".into(), salpha, Vec::new()),
         ("minified glyph_compact".into(), minify(uber_wgsl::GLYPH_COMPACT), Vec::new()),
+        ("minified rect_opaque".into(), minify(uber_wgsl::RECT_OPAQUE), Vec::new()),
+        ("minified rect_fast".into(), minify(uber_wgsl::RECT_FAST), Vec::new()),
     ];
     for &kind in &variant::PINNED {
         let pinned = windfoil.replacen(

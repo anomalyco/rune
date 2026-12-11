@@ -244,7 +244,16 @@ impl Renderer {
             }).forget_lifetime();
             first = false;
             pass.set_viewport(0.0, 0.0, rect[2], rect[3], 0.0, 1.0);
-            let mut active = ActivePass::owned(pass, encoder, draw_view);
+            let layer_tex = draw_view.texture();
+            let unscaled = rect[2].is_finite()
+                && rect[3].is_finite()
+                && rect[2] > 0.0
+                && rect[3] > 0.0
+                && rect[2].fract() == 0.0
+                && rect[3].fract() == 0.0
+                && (rect[2] as u32) <= layer_tex.width()
+                && (rect[3] as u32) <= layer_tex.height();
+            let mut active = ActivePass::owned(pass, encoder, draw_view).with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
             drop(active);
             if let Some(shader) = target.shader.as_ref().filter(|s| s.active()) {

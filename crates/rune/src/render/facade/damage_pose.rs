@@ -231,6 +231,12 @@ impl Renderer {
         core pub fn make_backdrop_blur(&self, device: &wgpu::Device);
         #[doc(hidden)]
         core pub fn make_compact_glyph(&self, device: &wgpu::Device);
+        #[cfg(target_os = "windows")]
+        #[doc(hidden)]
+        core pub fn make_rect_opaque(&self, device: &wgpu::Device);
+        #[cfg(target_os = "windows")]
+        #[doc(hidden)]
+        core pub fn make_rect_fast(&self, device: &wgpu::Device);
         #[doc(hidden)]
         core pub fn first_use_ms(&self, device: &wgpu::Device) -> Vec<(&'static str, f64)>;
         core pub(crate) fn pose_epochs(&self) -> (u64, u64);
@@ -385,6 +391,27 @@ impl Renderer {
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
         rune_render::RendererCore::pipeline_with(
+            device,
+            layout,
+            shader,
+            format,
+            vertex_entry,
+            label,
+            blend,
+        )
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn pipeline_with_blend(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &rune_render::dxbc::Shaders,
+        format: wgpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<wgpu::BlendState>,
+    ) -> wgpu::RenderPipeline {
+        rune_render::RendererCore::pipeline_with_blend(
             device,
             layout,
             shader,

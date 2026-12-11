@@ -274,8 +274,10 @@ impl Renderer {
                     pass.set_vertex_buffer(0, quads.expect("checked").slice(..));
                     pass.draw(0..4, n as u32..n as u32 + 1);
                 }
+                let unscaled = size == self.target_frame(None).1 && size[0] > 0 && size[1] > 0;
                 let mut active = ActivePass::borrowed_within(&mut pass, rect)
                     .with_opaque(opaque)
+                    .with_unscaled_viewport(unscaled)
                     .with_cached_blur_epoch(cached_blur_epoch);
                 active.set_scissor(None, size);
                 match runs.as_deref().and_then(|r| r.get(n)) {

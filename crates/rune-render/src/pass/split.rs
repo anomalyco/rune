@@ -56,6 +56,7 @@ struct SplitPlan<'r, 'c> {
     bd: &'r Backdrop,
     bd_size: [u32; 2],
     src_size: [u32; 2],
+    size: [u32; 2],
     plan: blit::CopyPlan<'c>,
     path: blit::BackdropCopyPath,
 }
@@ -202,7 +203,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 return None;
             }
         }
-        Some(SplitPlan { bd, bd_size, src_size, plan, path })
+        Some(SplitPlan { bd, bd_size, src_size, size, plan, path })
     }
 
     #[cold]
@@ -257,8 +258,8 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         in_layer: bool,
         then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
     ) -> &'r Backdrop {
-        let SplitPlan { bd, bd_size, src_size, plan, path } = split;
-        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, blur_batch: _ } = open;
+        let SplitPlan { bd, bd_size, src_size, size, plan, path } = split;
+        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, unscaled_viewport, blur_batch: _ } = open;
         // The pass ends here: the encoder is free until it re-opens below.
         drop(pass);
         let src_tex = view.texture();
@@ -331,7 +332,17 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 None => next.set_scissor_rect(0, 0, vw, vh),
             }
         }
-        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque, blur_batch: None });
+        let unscaled_viewport = unscaled_viewport && src_size == size && size[0] > 0 && size[1] > 0;
+        *self = ActivePass::Owned(OpenPass {
+            pass: next,
+            encoder,
+            view,
+            scissor,
+            timestamps,
+            opaque,
+            unscaled_viewport,
+            blur_batch: None,
+        });
         bd
     }
 }

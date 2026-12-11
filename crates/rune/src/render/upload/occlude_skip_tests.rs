@@ -375,8 +375,8 @@ fn rebind_all_and_clear_layer_cache_tags_invalidate_kept_layer_plan() {
 fn changes_layer_structure_ignores_same_kind_run_reclassification() {
     let small_rect = rect(0.0, 0.0, 40.0, 30.0, [0.3, 0.6, 0.9, 1.0]);
     let large_rect = rect(0.0, 0.0, 110.0, 50.0, [0.3, 0.6, 0.9, 1.0]);
-    assert_eq!(RunKind::of(&small_rect), RunKind::Rect);
-    assert_eq!(RunKind::of(&large_rect), RunKind::RectLarge);
+    assert_eq!(RunKind::of(&small_rect), RunKind::RectOpaqueFlat);
+    assert_eq!(RunKind::of(&large_rect), RunKind::RectOpaqueFlatLarge);
     assert!(!changes_layer_structure(&small_rect, &large_rect));
 
     let img_small = Instance {
@@ -442,8 +442,8 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     // Frame 1: initial prepare establishes scopes [(1, 3)] and small RunKind::Rect classification.
     renderer.next_instances(1, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
-    assert_eq!(renderer.kinds[0], RunKind::Rect);
-    assert_eq!(renderer.kinds[2], RunKind::Rect);
+    assert_eq!(renderer.kinds[0], RunKind::RectOpaqueFlat);
+    assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlat);
     assert_eq!(renderer.layers.top_scopes_for(scene.len()), Some(&[(1, 3)][..]));
 
     // Frame 2 (shadow diff): crossing LARGE_IMAGE_MIN_AREA (4096 px^2) inside a layer MUST
@@ -456,7 +456,7 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     renderer.next_instances(2, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.batch_runs, runs_1 + 1, "crossing 4096 px^2 must trigger draw rebatch");
-    assert_eq!(renderer.kinds[2], RunKind::RectLarge);
+    assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlatLarge);
     assert_eq!(renderer.layers.prepares, prepares_1 + 1, "in-layer resize must re-plan layers");
     assert_eq!(renderer.layers.scoped_scans, scoped_1 + 1, "RectLarge rebatch must preserve scoped layer scan");
     assert!(renderer.layers.plan_edges(0)[2] > edges_1[2], "layer bounds must expand with resized child");
@@ -469,7 +469,7 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.batch_runs, runs_2 + 1, "out-of-layer RectLarge transition must rebatch");
-    assert_eq!(renderer.kinds[0], RunKind::RectLarge);
+    assert_eq!(renderer.kinds[0], RunKind::RectOpaqueFlatLarge);
     assert_eq!(renderer.layers.prepares, prepares_2, "out-of-layer RectLarge transition must skip prepare_layers");
 
     // Frame 4 (patched loop path): shrinking the in-layer rect back below 4096 px^2 MUST rebatch
@@ -481,7 +481,7 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     renderer.next_instances(3, Some(vec![2]), &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.batch_runs, runs_3 + 1, "patched RectLarge->Rect must rebatch");
-    assert_eq!(renderer.kinds[2], RunKind::Rect);
+    assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlat);
     assert_eq!(renderer.layers.prepares, prepares_3 + 1, "patched in-layer edit must re-plan layers");
     assert_eq!(renderer.layers.scoped_scans, scoped_3 + 1, "patched RunKind change must preserve scoped scan");
 
@@ -497,7 +497,7 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     renderer.next_instances(4, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.batch_runs, runs_4 + 1, "structural layer change must rebatch");
-    assert_eq!(renderer.kinds[2], RunKind::RectLarge);
+    assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlatLarge);
     assert_eq!(renderer.layers.prepares, prepares_4 + 1, "structural layer change must re-plan layers");
     assert_eq!(renderer.layers.scoped_scans, scoped_4, "structural layer change must force full scan");
     assert_eq!(renderer.layers.top_scopes_for(scene.len()), Some(&[(1, 3), (4, 6)][..]));

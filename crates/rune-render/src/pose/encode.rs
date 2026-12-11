@@ -47,7 +47,7 @@ impl Renderer {
         if let Some(pose) = self.pose.as_deref_mut() {
             pose.last_submit = None;
         }
-        if !self.can_execute_pose_plan(&plan) {
+        if !self.can_execute_pose_plan(&plan) || view.texture().mip_level_count() != 1 {
             return None;
         }
         let proj_buf = match self.pose.as_deref() {
@@ -92,20 +92,30 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass::apply_subrect_viewport(&mut pass, view, target_size);
+            let unscaled_viewport = pass::apply_subrect_viewport(&mut pass, view, target_size);
             let [vw, vh] = target_size;
             if vw > 0 && vh > 0 {
                 // 1. Stable prefix [0..prefix_end) with identity globals and full viewport scissor.
                 if !prefix.is_empty() {
-                    self.draw_pose_span(&mut pass, self.format, prefix, PoseBindMode::Normal);
+                    self.draw_pose_span(&mut pass, self.format, prefix, PoseBindMode::Normal, unscaled_viewport);
                 }
                 // 2. Retained range [retained_start..retained_end) with 16 B pose projection and
-                //    fixed device-space hardware scissor.
+                //    fixed device-space hardware scissor. Fractional scroll offsets, non-zero
+                //    `projection.z`, or a shrunk hardware viewport disable write-only
+                //    `PinnedRectOpaque` so edges stay antialiased through blended `PinnedRectFast`.
+                let opaque_safe_pose = unscaled_viewport
+                    && plan.projection[0].is_finite()
+                    && plan.projection[1].is_finite()
+                    && plan.projection[0].fract() == 0.0
+                    && plan.projection[1].fract() == 0.0
+                    && plan.projection[2] == 0.0;
+                let tex = view.texture();
+                let (cw, ch) = (vw.min(tex.width()), vh.min(tex.height()));
                 let [sx, sy, sw, sh] = plan.scissor_px;
-                let x0 = sx.min(vw);
-                let y0 = sy.min(vh);
-                let x1 = sx.saturating_add(sw).min(vw);
-                let y1 = sy.saturating_add(sh).min(vh);
+                let x0 = sx.min(cw);
+                let y0 = sy.min(ch);
+                let x1 = sx.saturating_add(sw).min(cw);
+                let y1 = sy.saturating_add(sh).min(ch);
                 if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
                     pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
                     self.draw_pose_span(
@@ -113,9 +123,10 @@ impl Renderer {
                         self.format,
                         plan.retained_start..plan.retained_end,
                         PoseBindMode::RetainedPose,
+                        opaque_safe_pose,
                     );
-                    // Restore scissor cleanly before suffix.
-                    pass.set_scissor_rect(0, 0, vw, vh);
+                    // Restore scissor strictly within the attachment bounds before suffix.
+                    pass.set_scissor_rect(0, 0, cw, ch);
                 }
                 // 3. Stable suffix [retained_end..total_instances) with restored identity globals.
                 if plan.retained_end < plan.total_instances {
@@ -124,6 +135,7 @@ impl Renderer {
                         self.format,
                         plan.retained_end..plan.total_instances,
                         PoseBindMode::Normal,
+                        unscaled_viewport,
                     );
                 }
             }
@@ -233,6 +245,7 @@ impl Renderer {
         format: wgpu::TextureFormat,
         range: Range<u32>,
         mode: PoseBindMode,
+        opaque_safe: bool,
     ) {
         if range.is_empty() {
             return;
@@ -250,11 +263,22 @@ impl Renderer {
             format == self.format,
         );
         let pinned = self.pinned.as_deref().and_then(|p| {
-            let ready = pinned_mask(p);
+            let mut ready = pinned_mask(p);
+            if !opaque_safe {
+                ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
+            }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
         });
+        // Frame-profile builds: `RUNE_PINNED=off` draws every span with the general shader,
+        // `all` splits every span whatever its runs (strictly after applying `opaque_safe`).
+        #[cfg(feature = "frame-profile")]
+        let pinned = pinned.filter(|_| crate::pinned_forced() != Some(false));
         let pinned_slice = pinned.map(|(p, _)| p);
         let pinned_ready = pinned.map(|(_, ready)| ready);
+        #[cfg(not(feature = "frame-profile"))]
+        let force_split = false;
+        #[cfg(feature = "frame-profile")]
+        let force_split = crate::pinned_forced() == Some(true);
         let pose_state = self.pose.as_deref();
 
         let mut bound: Option<&wgpu::RenderPipeline> = None;
@@ -311,13 +335,21 @@ impl Renderer {
                 span,
                 pinned_ready,
                 is_lcd_pass,
-                false,
+                force_split,
                 |run, slot| {
                     let pipeline = match (pinned_slice, slot) {
                         (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
                         (None, _) => frame_pipeline,
                         (Some(p), RunPipeline::PinnedRect) => p
                             .get(variant::PINNED_SLOT_RECT)
+                            .and_then(Option::as_ref)
+                            .unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedRectFast) => p
+                            .get(variant::PINNED_SLOT_RECT_FAST)
+                            .and_then(Option::as_ref)
+                            .unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedRectOpaque) => p
+                            .get(variant::PINNED_SLOT_RECT_OPAQUE)
                             .and_then(Option::as_ref)
                             .unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedShadow) => p

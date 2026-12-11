@@ -78,6 +78,8 @@ mod abi_tests;
 #[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
+mod draw_rect_fast_tests;
+#[cfg(test)]
 mod draw_tests;
 #[cfg(test)]
 mod draw_triangle_pinned_tests;

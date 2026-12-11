@@ -21,8 +21,9 @@ pub use runs::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use runs::{
-    LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MAX_RUNS, MIN_RUN, MIN_TRIANGLE_PINNED_RUN,
-    coalesced_pipeline_runs, is_fast_image, pipeline_runs,
+    LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MAX_RUNS, MIN_OPAQUE_RECT_RUN, MIN_RUN,
+    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, is_fast_rect,
+    is_opaque_flat_rect, pipeline_runs,
 };
 
 impl Renderer {
@@ -158,9 +159,10 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         }).forget_lifetime();
-        pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
+        let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
         let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
-            .with_opaque(load_is_opaque(&load));
+            .with_opaque(load_is_opaque(&load))
+            .with_unscaled_viewport(unscaled);
         self.draw_layer_range(&mut active, format, range, None, hook);
     }
 
@@ -169,7 +171,8 @@ impl Renderer {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);
         let mut cursor = range.start;
         for (at, instance) in self.effects[first..].iter().take_while(|(at, _)| *at < range.end) {
-            self.draw_instances(pass, format, cursor..*at + 1, target, range.end);
+            let unscaled = pass.is_unscaled_viewport();
+            self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled);
             cursor = *at + 1;
             if instance.kind() == Some(Kind::BackdropBlur) {
                 self.draw_backdrop_blur(pass, format, *at, instance, target);
@@ -210,10 +213,23 @@ impl Renderer {
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(outer, size);
         }
-        self.draw_instances(pass, format, cursor..range.end, target, range.end);
+        let unscaled = pass.is_unscaled_viewport();
+        self.draw_instances_inner(pass, format, cursor..range.end, target, range.end, unscaled);
     }
 
     pub fn draw_instances(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
+        self.draw_instances_inner(pass, format, range, target, cull_end, false);
+    }
+
+    fn draw_instances_inner(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        range: std::ops::Range<u32>,
+        target: Option<usize>,
+        cull_end: u32,
+        unscaled_viewport: bool,
+    ) {
         if range.is_empty() {
             return;
         }
@@ -236,8 +252,17 @@ impl Renderer {
             target.is_none(),
             format == self.format,
         );
+        let (origin, _) = self.target_frame(target);
+        let opaque_safe = unscaled_viewport
+            && origin[0].is_finite()
+            && origin[1].is_finite()
+            && origin[0].fract() == 0.0
+            && origin[1].fract() == 0.0;
         let pinned = self.pinned.as_deref().and_then(|p| {
-            let ready = pinned_mask(p);
+            let mut ready = pinned_mask(p);
+            if !opaque_safe {
+                ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
+            }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
         });
         // Frame-profile builds: `RUNE_PINNED=off` draws every span with the general shader, `all` splits every span
@@ -340,6 +365,8 @@ impl Renderer {
                                 (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
                                 (None, _) => frame_pipeline,
                                 (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                                (Some(p), RunPipeline::PinnedRectOpaque) => p.get(variant::PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                                 (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
@@ -570,14 +597,20 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
+        let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
         if !blurs {
-            self.draw_range(&mut pass, self.format, range);
+            if range.is_empty() && range.end != self.count { return; }
+            self.submit_uploads();
+            self.validate_layer_range(&range);
+            let mut active = ActivePass::borrowed(&mut pass).with_unscaled_viewport(unscaled);
+            self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
             return;
         }
         // Backdrop blurs split the frame pass, which needs it owned along with the encoder.
         let pass = pass.forget_lifetime();
-        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps).with_opaque(load_is_opaque(&load));
+        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
+            .with_opaque(load_is_opaque(&load))
+            .with_unscaled_viewport(unscaled);
         self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
     }
 }

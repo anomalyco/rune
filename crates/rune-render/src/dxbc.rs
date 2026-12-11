@@ -60,39 +60,10 @@ const _: () = assert!(
     "render/variant.rs DXBC_PINNED changed: match build.rs DXBC_PINNED_SPECS and run regen_dxbc",
 );
 
-// The built-in passes besides the uber shader, compiled by regen_dxbc from their WGSL as wgpu
-// would, and the BLAKE3 of the WGSL each came from (`uber/pass_dxbc_hash.rs`).
 #[cfg(target_os = "windows")]
-include!("uber/pass_dxbc_hash.rs");
+mod passes;
 #[cfg(target_os = "windows")]
-pub const ALPHA_VERTEX: &[u8] = include_bytes!("../shaders/dxbc/alpha.vs.dxbc");
-#[cfg(target_os = "windows")]
-pub const ALPHA_FRAGMENT: &[u8] = include_bytes!("../shaders/dxbc/alpha.fs.dxbc");
-#[cfg(target_os = "windows")]
-pub const LAYER_BLUR_VERTEX: &[u8] = include_bytes!("../shaders/dxbc/layer_blur.vs.dxbc");
-#[cfg(target_os = "windows")]
-pub const BACKDROP_BLUR: [&[u8]; 3] = [
-    include_bytes!("../shaders/dxbc/backdrop_blur.vs.dxbc"),
-    include_bytes!("../shaders/dxbc/backdrop_blur.fs_down.dxbc"),
-    include_bytes!("../shaders/dxbc/backdrop_blur.fs_up.dxbc"),
-];
-#[cfg(target_os = "windows")]
-pub const BACKDROP_COMPOSITE: [&[u8]; 2] = [
-    include_bytes!("../shaders/dxbc/backdrop_composite.vs.dxbc"),
-    include_bytes!("../shaders/dxbc/backdrop_composite.fs.dxbc"),
-];
-#[cfg(target_os = "windows")]
-pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = [
-    include_bytes!("../shaders/dxbc/layer_blur.fs0.dxbc"),
-    include_bytes!("../shaders/dxbc/layer_blur.fs1.dxbc"),
-    include_bytes!("../shaders/dxbc/layer_blur.fs2.dxbc"),
-    include_bytes!("../shaders/dxbc/layer_blur.fs3.dxbc"),
-    include_bytes!("../shaders/dxbc/layer_blur.fs4.dxbc"),
-];
-/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): `[vs_glyph_compact, fs_glyph_compact]`,
-/// empty slices until `regen_dxbc` generates `glyph_compact.vs.dxbc` / `glyph_compact.fs.dxbc`.
-#[cfg(target_os = "windows")]
-pub const GLYPH_COMPACT: [&[u8]; 2] = super::uber_wgsl::GLYPH_COMPACT_DXBC_BYTES;
+pub use passes::*;
 
 /// Callback returned by patched `wgpu-hal` Vulkan to release captured `NagaShader` IR.
 pub(crate) type IrReleaser = Box<dyn FnOnce() -> usize + Send + Sync>;
@@ -494,7 +465,7 @@ pub const PINNED_FRESH: [bool; super::variant::DXBC_PINNED.len()] = {
 };
 
 #[cfg(target_os = "windows")]
-fn emit_precompiled_fallback(message: &str) {
+pub(super) fn emit_precompiled_fallback(message: &str) {
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Shader,
         rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -527,29 +498,8 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
     }
     PINNED_FRESH[at]
 }
-/// The straight-alpha pass (render/surface_alpha.rs) from its precompiled stages, when they were
-/// compiled from `wgsl` and the driver takes them.
 #[cfg(target_os = "windows")]
-pub fn surface_alpha<T>(device: &wgpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    load(device, (ALPHA_VERTEX, ALPHA_FRAGMENT), "straight alpha", || compiled_from(wgsl, ALPHA_DXBC_WGSL_BLAKE3, "straight alpha"), WGSL, make_pipeline)
-}
-
-/// Whether a pass's bytecode came from `wgsl` (its `\r\n` read as `\n`, as build.rs reads the
-/// uber shader's); says so when it didn't.
-#[cfg(target_os = "windows")]
-fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
-    // Copy the source only when it has a `\r` to normalize; LF-only WGSL hashes as it is.
-    let lf: std::borrow::Cow<'_, str> = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
-    let now = blake3::hash(lf.as_bytes()).to_hex();
-    if now.as_str() == recorded { return true; }
-    let msg = format!("the precompiled DX12 {what} shader was built from other WGSL (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
-    eprintln!("rune: {msg}");
-    emit_precompiled_fallback(&msg);
-    false
-}
-
-#[cfg(target_os = "windows")]
-fn load<T>(device: &wgpu::Device, (vertex, fragment): (&'static [u8], &'static [u8]), what: &str, fresh: impl FnOnce() -> bool, otherwise: &str,
+pub(super) fn load<T>(device: &wgpu::Device, (vertex, fragment): (&'static [u8], &'static [u8]), what: &str, fresh: impl FnOnce() -> bool, otherwise: &str,
     make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
     load_modules(device, &[(vertex, "vs"), (fragment, "fs")], what, fresh, otherwise, |modules| {
         let shaders = Shaders {
@@ -566,7 +516,7 @@ fn load<T>(device: &wgpu::Device, (vertex, fragment): (&'static [u8], &'static [
 /// build's; `None` (so the caller does `otherwise`, which a refusal names) when not, or when the driver refuses it.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn load_modules<T>(device: &wgpu::Device, blobs: &[(&'static [u8], &'static str)], what: &str, fresh: impl FnOnce() -> bool, otherwise: &str,
+pub(super) fn load_modules<T>(device: &wgpu::Device, blobs: &[(&'static [u8], &'static str)], what: &str, fresh: impl FnOnce() -> bool, otherwise: &str,
     make_pipelines: impl FnOnce(&[wgpu::ShaderModule]) -> T) -> Option<T> {
     if device.adapter_info().backend != wgpu::Backend::Dx12 || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) || !enabled() {
         return None;
@@ -605,106 +555,6 @@ pub fn checked<T>(device: &wgpu::Device, what: &str, otherwise: &str, make: impl
             None
         }
     }
-}
-
-/// The backdrop blur's down and up passes (render/backdrop_blur.rs): its vertex stage and its
-/// `fs_down` and `fs_up` fragment stages, when they were compiled from `wgsl`.
-#[cfg(target_os = "windows")]
-pub fn backdrop_blur<T>(device: &wgpu::Device, wgsl: &str, make_pipelines: impl FnOnce(&[wgpu::ShaderModule]) -> T) -> Option<T> {
-    let blobs = [(BACKDROP_BLUR[0], "vs"), (BACKDROP_BLUR[1], "fs_down"), (BACKDROP_BLUR[2], "fs_up")];
-    load_modules(device, &blobs, "backdrop blur", || compiled_from(wgsl, BACKDROP_BLUR_DXBC_WGSL_BLAKE3, "backdrop blur"), WGSL, make_pipelines)
-}
-
-/// The backdrop blur's composite stages, which bind the uber shader's group 0: when they were
-/// compiled from `wgsl` and for this build's uber layout. Its pipelines are made per target format
-/// later, each through [`checked`].
-#[cfg(target_os = "windows")]
-pub fn backdrop_composite(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
-    let fresh = || ABI_MATCHES && compiled_from(wgsl, BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3, "backdrop blur composite");
-    load_modules(device, &[(BACKDROP_COMPOSITE[0], "vs"), (BACKDROP_COMPOSITE[1], "fs")], "backdrop blur composite", fresh, WGSL,
-        |m| Shaders {
-            vertex: TrackedShader::untracked(m[0].clone()),
-            fragment: TrackedShader::untracked(m[1].clone()),
-        })
-}
-
-/// The layer blur's vertex stage and its five fragment variants (render/layer_blur.rs `MODES`, the
-/// WGSL's `MODE` and `ADDITIVE` overrides each compiled in), when they were compiled from `wgsl`.
-#[cfg(target_os = "windows")]
-pub fn layer_blur<T>(device: &wgpu::Device, wgsl: &str, make_pipelines: impl FnOnce(&[wgpu::ShaderModule]) -> T) -> Option<T> {
-    let blobs = [(LAYER_BLUR_VERTEX, "vs"), (LAYER_BLUR_FRAGMENTS[0], "fs"), (LAYER_BLUR_FRAGMENTS[1], "fs"), (LAYER_BLUR_FRAGMENTS[2], "fs"),
-        (LAYER_BLUR_FRAGMENTS[3], "fs"), (LAYER_BLUR_FRAGMENTS[4], "fs")];
-    load_modules(device, &blobs, "layer gaussian", || compiled_from(wgsl, LAYER_BLUR_DXBC_WGSL_BLAKE3, "layer gaussian"), WGSL, make_pipelines)
-}
-
-/// Whether the shipped `glyph_compact` DXBC matches compact-glyph's own pipeline ABI
-/// (Windfoil group 0 + dynamic 4 KiB style group 1 + 24 B `CompactGlyphInstance` vertex layout).
-#[cfg(target_os = "windows")]
-pub const GLYPH_COMPACT_ABI_MATCHES: bool =
-    super::draw::compact_glyph::glyph_compact_abi_hash() == GLYPH_COMPACT_DXBC_ABI_FNV64;
-
-/// Compile-time freshness of `glyph_compact.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
-#[cfg(target_os = "windows")]
-pub const GLYPH_COMPACT_FRESH: bool = {
-    use super::uber_wgsl::same;
-    glyph_compact_ready(GLYPH_COMPACT[0], GLYPH_COMPACT[1], GLYPH_COMPACT_DXBC_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3, GLYPH_COMPACT_DXBC_ABI_FNV64)
-        && GLYPH_COMPACT_ABI_MATCHES
-        && same(super::uber_wgsl::GLYPH_COMPACT_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_WGSL_BLAKE3)
-        && same(super::uber_wgsl::GLYPH_COMPACT_VS_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3)
-        && same(super::uber_wgsl::GLYPH_COMPACT_FS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3)
-};
-
-/// Pure presence predicate for precompiled `glyph_compact.wgsl` DXBC blobs and recorded metadata.
-#[cfg(target_os = "windows")]
-pub const fn glyph_compact_ready(vs: &[u8], fs: &[u8], recorded_wgsl: &str, recorded_vs: &str, recorded_fs: &str, recorded_abi: u64) -> bool {
-    !vs.is_empty() && !fs.is_empty() && !recorded_wgsl.is_empty() && !recorded_vs.is_empty() && !recorded_fs.is_empty() && recorded_abi != 0
-}
-
-/// Pure freshness predicate verifying non-empty blobs/metadata, compact ABI, WGSL, and both stage hashes.
-#[cfg(target_os = "windows")]
-#[allow(clippy::too_many_arguments)]
-pub fn glyph_compact_fresh_for(vs: &[u8], fs: &[u8], wgsl: &str, abi_now: u64, recorded_wgsl: &str, recorded_vs: &str, recorded_fs: &str, recorded_abi: u64) -> bool {
-    if !glyph_compact_ready(vs, fs, recorded_wgsl, recorded_vs, recorded_fs, recorded_abi) || abi_now != recorded_abi { return false; }
-    let lf: std::borrow::Cow<'_, str> = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
-    blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded_wgsl
-        && blake3::hash(vs).to_hex().as_str() == recorded_vs
-        && blake3::hash(fs).to_hex().as_str() == recorded_fs
-}
-
-#[cfg(target_os = "windows")]
-fn stage_matches(blob: &[u8], recorded: &str, what: &str) -> bool {
-    let now = blake3::hash(blob).to_hex();
-    if now.as_str() == recorded { return true; }
-    let msg = format!("the precompiled DX12 {what} bytecode doesn't match its recorded hash (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
-    eprintln!("rune: {msg}");
-    emit_precompiled_fallback(&msg);
-    false
-}
-
-/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): from precompiled DXBC when
-/// present, matching both stage hashes, `wgsl`, and compact-glyph's own ABI, and accepted by the driver.
-#[cfg(target_os = "windows")]
-pub fn glyph_compact<T>(device: &wgpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    let [vs, fs] = GLYPH_COMPACT;
-    if !glyph_compact_ready(vs, fs, GLYPH_COMPACT_DXBC_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3, GLYPH_COMPACT_DXBC_ABI_FNV64) {
-        return None;
-    }
-    let fresh = || {
-        if !GLYPH_COMPACT_ABI_MATCHES {
-            let msg = format!("the precompiled DX12 compact glyph shader was built for another pipeline layout (abi {GLYPH_COMPACT_DXBC_ABI_FNV64:#018x}, now {:#018x}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows", super::draw::compact_glyph::glyph_compact_abi_hash());
-            eprintln!("rune: {msg}");
-            emit_precompiled_fallback(&msg);
-            return false;
-        }
-        compiled_from(wgsl, GLYPH_COMPACT_DXBC_WGSL_BLAKE3, "compact glyph")
-            && stage_matches(vs, GLYPH_COMPACT_DXBC_VS_BLAKE3, "compact glyph vertex")
-            && stage_matches(fs, GLYPH_COMPACT_DXBC_FS_BLAKE3, "compact glyph fragment")
-    };
-    load_modules(device, &[(vs, "vs_glyph_compact"), (fs, "fs_glyph_compact")], "compact glyph", fresh, WGSL, |m| {
-        let shaders = Shaders { vertex: TrackedShader::untracked(m[0].clone()), fragment: TrackedShader::untracked(m[1].clone()) };
-        let pipeline = make_pipeline(&shaders);
-        (shaders, pipeline)
-    })
 }
 /// Whether the uber bytecode matches this build's Windfoil WGSL and layout; says why once when not.
 #[cfg(target_os = "windows")]

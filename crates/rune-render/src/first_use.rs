@@ -19,6 +19,32 @@ impl Renderer {
         drop(super::draw::compact_glyph::pipeline::compile_wgsl_now(device, &self.bind_layout, self.format));
     }
 
+    /// Makes and drops the write-only flat opaque `Kind::Rect` pipeline from WGSL against this
+    /// renderer's uber pipeline layout, for `regen_dxbc`.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn make_rect_opaque(&self, device: &wgpu::Device) {
+        let shader = super::dxbc::Shaders::from_wgsl(device, Some("rect opaque"), super::uber_wgsl::RECT_OPAQUE);
+        drop(Self::pipeline_with_blend(device, &self.layout, &shader, self.format, "vs", "uber pinned rect opaque", None));
+    }
+
+    /// Makes and drops the fast solid/circular-rounded `Kind::Rect` pipeline from WGSL against
+    /// this renderer's uber pipeline layout, for `regen_dxbc`.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn make_rect_fast(&self, device: &wgpu::Device) {
+        let shader = super::dxbc::Shaders::from_wgsl(device, Some("rect fast"), super::uber_wgsl::RECT_FAST);
+        drop(Self::pipeline_with(
+            device,
+            &self.layout,
+            &shader,
+            self.format,
+            "vs",
+            "uber pinned rect fast",
+            super::blend_state(super::Blend::SourceOver),
+        ));
+    }
+
     /// Makes, times and drops what a first backdrop blur, layer blur, video frame and transparent
     /// window build, in milliseconds each.
     #[doc(hidden)]

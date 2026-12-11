@@ -51,6 +51,8 @@ fn main() {
     let surface_alpha_wgsl = read("src/shaders/surface_alpha.wgsl");
     let image_fast_wgsl = read("src/shaders/image_fast.wgsl");
     let glyph_compact_wgsl = read("src/shaders/glyph_compact.wgsl");
+    let rect_opaque_wgsl = read("src/shaders/rect_opaque.wgsl");
+    let rect_fast_wgsl = read("src/shaders/rect_fast.wgsl");
 
     let classic = format!("{clip_wgsl}\n{shader_wgsl}");
     assert!(
@@ -160,6 +162,16 @@ fn main() {
     let (glyph_compact_fs_hash, glyph_compact_fs_bytes) =
         opt_dxbc("shaders/dxbc/glyph_compact.fs.dxbc");
     let glyph_compact_wgsl_hash = blake3::hash(glyph_compact_wgsl.as_bytes()).to_hex();
+    let (rect_opaque_vs_hash, rect_opaque_vs_bytes) =
+        opt_dxbc("shaders/dxbc/rect_opaque.vs.dxbc");
+    let (rect_opaque_fs_hash, rect_opaque_fs_bytes) =
+        opt_dxbc("shaders/dxbc/rect_opaque.fs.dxbc");
+    let rect_opaque_wgsl_hash = blake3::hash(rect_opaque_wgsl.as_bytes()).to_hex();
+    let (rect_fast_vs_hash, rect_fast_vs_bytes) =
+        opt_dxbc("shaders/dxbc/rect_fast.vs.dxbc");
+    let (rect_fast_fs_hash, rect_fast_fs_bytes) =
+        opt_dxbc("shaders/dxbc/rect_fast.fs.dxbc");
+    let rect_fast_wgsl_hash = blake3::hash(rect_fast_wgsl.as_bytes()).to_hex();
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
     // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
     let recorded_list = |name: &str| {
@@ -230,6 +242,8 @@ fn main() {
     let surface_alpha_embed = embed(&surface_alpha_wgsl);
     let image_fast_embed = embed(&image_fast_wgsl);
     let glyph_compact_embed = embed(&glyph_compact_wgsl);
+    let rect_opaque_embed = embed(&rect_opaque_wgsl);
+    let rect_fast_embed = embed(&rect_fast_wgsl);
     let glyph_branch = if is_wasm {
         wgsl_minify::minify(GLYPH_BRANCH)
     } else {
@@ -263,6 +277,8 @@ fn main() {
     write("surface_alpha.wgsl", &surface_alpha_embed);
     write("image_fast.wgsl", &image_fast_embed);
     write("glyph_compact.wgsl", &glyph_compact_embed);
+    write("rect_opaque.wgsl", &rect_opaque_embed);
+    write("rect_fast.wgsl", &rect_fast_embed);
     write(
         "uber_wgsl.rs",
         &format!(
@@ -285,6 +301,12 @@ fn main() {
          pub(crate) const IMAGE_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/image_fast.wgsl\"));\n\
          /// Specialized 24 B compact gray-glyph shader (`glyph_compact.wgsl`), embedded on all targets.\n\
          pub(crate) const GLYPH_COMPACT: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact.wgsl\"));\n\
+         /// Write-only flat opaque `Kind::Rect` shader (`rect_opaque.wgsl`), embedded on pinned-pipeline and test targets.\n\
+         #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
+         pub(crate) const RECT_OPAQUE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_opaque.wgsl\"));\n\
+         /// Fast solid/circular-rounded `Kind::Rect` shader (`rect_fast.wgsl`), embedded on pinned-pipeline and test targets.\n\
+         #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
+         pub(crate) const RECT_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_fast.wgsl\"));\n\
          /// Anchor inside [`SHADER`] replaced by [`OUTLINE_BRANCH`] when assembling Windfoil.\n\
          pub(crate) const GLYPH_BRANCH: &str = {glyph_branch:?};\n\
          pub(crate) const OUTLINE_BRANCH: &str = {outline_branch:?};\n\
@@ -313,6 +335,26 @@ fn main() {
          pub(crate) const GLYPH_COMPACT_VS_BLAKE3: &str = \"{glyph_compact_vs_hash}\";\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const GLYPH_COMPACT_FS_BLAKE3: &str = \"{glyph_compact_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `rect_opaque.wgsl` (`vs`, `fs`; empty slices if not yet generated).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const RECT_OPAQUE_DXBC_BYTES: [&[u8]; 2] = [{rect_opaque_vs_bytes}, {rect_opaque_fs_bytes}];\n\
+         /// BLAKE3 of raw `rect_opaque.wgsl` and of the shipped `rect_opaque.{{vs,fs}}.dxbc` stages.\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const RECT_OPAQUE_WGSL_BLAKE3: &str = \"{rect_opaque_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const RECT_OPAQUE_VS_BLAKE3: &str = \"{rect_opaque_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const RECT_OPAQUE_FS_BLAKE3: &str = \"{rect_opaque_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `rect_fast.wgsl` (`vs`, `fs`; empty slices if not yet generated).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const RECT_FAST_DXBC_BYTES: [&[u8]; 2] = [{rect_fast_vs_bytes}, {rect_fast_fs_bytes}];\n\
+         /// BLAKE3 of raw `rect_fast.wgsl` and of the shipped `rect_fast.{{vs,fs}}.dxbc` stages.\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const RECT_FAST_WGSL_BLAKE3: &str = \"{rect_fast_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const RECT_FAST_VS_BLAKE3: &str = \"{rect_fast_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const RECT_FAST_FS_BLAKE3: &str = \"{rect_fast_fs_hash}\";\n\
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
