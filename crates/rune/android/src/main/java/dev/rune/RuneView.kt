@@ -1,6 +1,7 @@
 package dev.rune
 
 import android.app.Activity
+import android.app.LocaleManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
@@ -671,7 +672,7 @@ open class RuneView @JvmOverloads constructor(
     }
 
     private fun localeTags(config: Configuration = resources.configuration): String {
-        return config.locales.toLanguageTags()
+        return resolveLocaleTags(context, config)
     }
 
     private fun syncLocales(config: Configuration = resources.configuration) {
@@ -1372,11 +1373,14 @@ open class RuneView @JvmOverloads constructor(
     }
 
     /**
-     * Forwards the ordered BCP-47 locale tags from Android `Configuration.locales`
-     * (`LocaleList.toLanguageTags()`) into `rune::system_languages()` and `Cx::system_languages()`.
+     * Forwards the ordered BCP-47 locale tags (API 33+ `LocaleManager.getApplicationLocales()`
+     * merged ahead of `Configuration.locales`) into `rune::system_languages()`,
+     * `rune_i18n::system_languages()`, and `Cx::system_languages()`.
      */
     fun onLocalesChanged(languageTags: String) {
-        if (!detached) nativeSetLocales(languageTags)
+        if (!detached) {
+            nativeSetLocales(mergeLocaleTags(applicationLocaleTags(context), languageTags))
+        }
     }
 
     /**
@@ -1628,6 +1632,34 @@ open class RuneView @JvmOverloads constructor(
             if (token == 0L) return
             cancelParkedHostWatchdog(token)
             nativeDestroyParked(token)
+        }
+
+        internal fun mergeLocaleTags(appTags: String?, systemTags: String?): String {
+            val seen = LinkedHashSet<String>()
+            for (raw in arrayOf(appTags, systemTags)) {
+                if (raw.isNullOrEmpty()) continue
+                for (part in raw.split(',')) {
+                    val tag = part.trim()
+                    if (tag.isNotEmpty()) {
+                        seen.add(tag)
+                    }
+                }
+            }
+            return seen.joinToString(",")
+        }
+
+        private fun applicationLocaleTags(context: Context): String {
+            if (Build.VERSION.SDK_INT < 33) return ""
+            return try {
+                val lm = context.getSystemService(LocaleManager::class.java) ?: return ""
+                lm.applicationLocales.toLanguageTags()
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        internal fun resolveLocaleTags(context: Context, config: Configuration): String {
+            return mergeLocaleTags(applicationLocaleTags(context), config.locales.toLanguageTags())
         }
 
         @JvmStatic

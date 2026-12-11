@@ -67,7 +67,7 @@ open class RuneActivity : Activity() {
     }
 
     private fun localeTags(config: Configuration): String {
-        return config.locales.toLanguageTags()
+        return RuneView.resolveLocaleTags(this, config)
     }
 
     @Suppress("DEPRECATION")
@@ -135,6 +135,7 @@ open class RuneActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        lastLocaleTags = localeTags(resources.configuration)
         runeView.onResume()
     }
 

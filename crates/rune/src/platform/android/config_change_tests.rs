@@ -628,13 +628,20 @@ fn page_stack_preserves_pages_scroll_text_focus_and_refreshes_config_across_recr
 
 #[test]
 fn abandoned_parked_token_cleanup_and_android_locale_sync() {
-    // Android Configuration.locales storage parses, deduplicates, and updates live.
-    let parsed = crate::platform::languages::set_android_languages_from_tags(" de-AT , , en-US , de-AT ");
-    assert_eq!(parsed, ["de-AT", "en-US"]);
-    assert_eq!(crate::platform::languages::android_languages(), Some(vec!["de-AT".into(), "en-US".into()]));
-    let next = crate::platform::languages::set_android_languages_from_tags("ja-JP,en-US");
-    assert_eq!(next, ["ja-JP", "en-US"]);
-    assert_eq!(crate::platform::languages::android_languages(), Some(vec!["ja-JP".into(), "en-US".into()]));
+    // Android LocaleManager + Configuration.locales storage parses, deduplicates, and updates live.
+    {
+        let _guard = crate::platform::languages::ANDROID_LANGUAGES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let parsed = crate::platform::languages::set_android_languages_from_tags(" de-AT , , en-US , de-AT ");
+        assert_eq!(parsed, ["de-AT", "en-US"]);
+        assert_eq!(crate::platform::languages::android_languages(), Some(vec!["de-AT".into(), "en-US".into()]));
+        assert_eq!(rune_core::languages::android_languages(), Some(vec!["de-AT".into(), "en-US".into()]));
+        let next = crate::platform::languages::set_android_languages_from_tags("ja-JP,en-US");
+        assert_eq!(next, ["ja-JP", "en-US"]);
+        assert_eq!(crate::platform::languages::android_languages(), Some(vec!["ja-JP".into(), "en-US".into()]));
+        crate::platform::languages::clear_android_languages();
+    }
 
     // Active host updates locales and schedules repaint; duplicate tags stay idle; stale detached tags ignored.
     let mut s = State::default();
@@ -736,13 +743,17 @@ fn kotlin_host_retains_runtime_on_config_change_and_destroys_on_real_exit() {
         "RuneView must declare nativeReattach, nativeDestroyParked, and nativeSetLocales JNI bridges",
     );
     assert!(
-        activity_src.contains("config.locales.toLanguageTags()")
+        activity_src.contains("RuneView.resolveLocaleTags(this, config)")
             && activity_src.contains("runeView.onLocalesChanged(locales)")
             && activity_src.contains("RuneView.destroyParkedHost(abandonedToken)")
+            && view_src.contains("LocaleManager::class.java")
+            && view_src.contains("lm.applicationLocales.toLanguageTags()")
+            && view_src.contains("Build.VERSION.SDK_INT < 33")
             && view_src.contains("config.locales.toLanguageTags()")
+            && view_src.contains("mergeLocaleTags(applicationLocaleTags(context), config.locales.toLanguageTags())")
             && view_src.contains("scheduleParkedHostWatchdog(token)")
             && view_src.contains("cancelParkedHostWatchdog("),
-        "RuneActivity and RuneView must sync Configuration.locales and clean up abandoned parked hosts",
+        "RuneActivity and RuneView must sync API 33+ LocaleManager + Configuration.locales and clean up abandoned parked hosts",
     );
     assert!(
         view_src.contains("holder.removeCallback(this)")

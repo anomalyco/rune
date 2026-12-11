@@ -56,3 +56,54 @@ fn posix_languages_is_empty_without_a_locale() {
     assert!(posix_languages(|_| None).is_empty());
     assert!(posix_languages(|name| (name == "LANG").then(|| "C.UTF-8".to_owned())).is_empty());
 }
+
+#[test]
+fn bcp47_tag_list_parsing_and_per_app_merging_deduplicate_in_order() {
+    assert_eq!(
+        parse_bcp47_tag_list(" de-DE , , en-US , de-DE , fr "),
+        vec!["de-DE", "en-US", "fr"],
+    );
+    assert!(parse_bcp47_tag_list(" ,  , ").is_empty());
+
+    // Per-app locales always win ahead of system locales, deduplicated in preference order.
+    assert_eq!(
+        merge_bcp47_tag_lists("fr, en-US", "de-DE, en-US, fr, ja-JP"),
+        vec!["fr", "en-US", "de-DE", "ja-JP"],
+    );
+    // Empty per-app list falls back cleanly to system locales.
+    assert_eq!(
+        merge_bcp47_tag_lists("", "de-DE,en-US"),
+        vec!["de-DE", "en-US"],
+    );
+    // Empty system list keeps per-app locales.
+    assert_eq!(
+        merge_bcp47_tag_lists("fr-CA, fr", ""),
+        vec!["fr-CA", "fr"],
+    );
+}
+
+#[test]
+fn android_language_store_tracks_initial_merged_and_live_updates() {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_android_languages();
+    assert_eq!(android_languages(), None);
+
+    let initial = set_android_languages_merged("", "de-DE, en-US");
+    assert_eq!(initial, vec!["de-DE", "en-US"]);
+    assert_eq!(android_languages(), Some(vec!["de-DE".into(), "en-US".into()]));
+
+    let per_app = set_android_languages_merged("fr, de-DE", "de-DE, en-US");
+    assert_eq!(per_app, vec!["fr", "de-DE", "en-US"]);
+    assert_eq!(
+        android_languages(),
+        Some(vec!["fr".into(), "de-DE".into(), "en-US".into()]),
+    );
+
+    let live = set_android_languages_from_tags("ja-JP, en-US, ja-JP");
+    assert_eq!(live, vec!["ja-JP", "en-US"]);
+    assert_eq!(android_languages(), Some(vec!["ja-JP".into(), "en-US".into()]));
+
+    clear_android_languages();
+    assert_eq!(android_languages(), None);
+}
