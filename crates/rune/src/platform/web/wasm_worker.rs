@@ -79,41 +79,67 @@ struct PendingJob {
     on_complete: Rc<RefCell<Option<Completion>>>,
 }
 
-struct LiveWorker {
-    id: Attempt,
-    handle: JsValue,
+/// Defers dropping retired `wasm_bindgen::Closure` containers onto the next microtask.
+///
+/// A JS->Wasm callback (`on_done`, timer `cb`, `on_ready`, `on_init_err`, `on_reply`, `on_error`)
+/// can synchronously dispose, abort, kill, or replace its own owner. Dropping a `Closure` while
+/// its own frame is still on the JS->Wasm call stack frees the closure underneath the running
+/// invocation; cancelling the JS handle immediately and deferring only the `Closure` drop
+/// prevents further callbacks without freeing the active frame.
+fn defer_drop<T: 'static>(value: T) {
+    wasm_bindgen_futures::spawn_local(async move {
+        drop(value);
+    });
+}
+
+struct LiveWorkerClosures {
     _on_ready: Closure<dyn FnMut()>,
     _on_init_err: Closure<dyn FnMut()>,
     _on_reply: Closure<dyn FnMut(js_sys::Uint8Array)>,
     _on_error: Closure<dyn FnMut()>,
 }
 
+struct LiveWorker {
+    id: Attempt,
+    handle: JsValue,
+    closures: Option<LiveWorkerClosures>,
+}
+
 impl Drop for LiveWorker {
     fn drop(&mut self) {
         terminate_worker_handle_js(&self.handle);
+        if let Some(closures) = self.closures.take() {
+            defer_drop(closures);
+        }
     }
 }
 
 struct ActiveTimer {
     id: i32,
-    _cb: Closure<dyn FnMut()>,
+    cb: Option<Closure<dyn FnMut()>>,
 }
 
 impl Drop for ActiveTimer {
     fn drop(&mut self) {
         cancel_timer_js(self.id);
+        if let Some(cb) = self.cb.take() {
+            defer_drop(cb);
+        }
     }
 }
 
 struct ActiveFetch {
     attempt: Attempt,
     handle: JsValue,
-    _on_done: Closure<dyn FnMut(JsValue)>,
+    on_done: Option<Closure<dyn FnMut(JsValue)>>,
 }
 
 impl Drop for ActiveFetch {
     fn drop(&mut self) {
         abort_fetch_handle_js(&self.handle);
+        if let Some(on_done) = self.on_done.take() {
+            defer_drop(on_done);
+        }
     }
 }
 
@@ -345,7 +371,11 @@ fn start_fetch(cell: &Rc<RefCell<Inner>>, attempt: Attempt) {
         drive(&strong, WorkerEvent::ModuleFetched { attempt, ok, now: now_ms_js() });
     });
     let handle = fetch_wasm_module_js(&url, max_bytes, timeout_ms, on_done.as_ref().unchecked_ref());
-    let prev = cell.borrow_mut().fetch.replace(ActiveFetch { attempt, handle, _on_done: on_done });
+    let prev = cell.borrow_mut().fetch.replace(ActiveFetch {
+        attempt,
+        handle,
+        on_done: Some(on_done),
+    });
     drop(prev);
 }
 
@@ -406,10 +436,12 @@ fn spawn(cell: &Rc<RefCell<Inner>>, id: Attempt) -> bool {
     let prev = cell.borrow_mut().live.replace(LiveWorker {
         id,
         handle,
-        _on_ready: on_ready,
-        _on_init_err: on_init_err,
-        _on_reply: on_reply,
-        _on_error: on_error,
+        closures: Some(LiveWorkerClosures {
+            _on_ready: on_ready,
+            _on_init_err: on_init_err,
+            _on_reply: on_reply,
+            _on_error: on_error,
+        }),
     });
     drop(prev);
     true
@@ -426,6 +458,6 @@ fn arm_timer(cell: &Rc<RefCell<Inner>>, attempt: Attempt, due: f64) {
     });
     let ms = (due - now_ms_js()).ceil().clamp(0.0, f64::from(i32::MAX)) as i32;
     let id = schedule_timer_js(ms, cb.as_ref().unchecked_ref());
-    let prev = cell.borrow_mut().timer.replace(ActiveTimer { id, _cb: cb });
+    let prev = cell.borrow_mut().timer.replace(ActiveTimer { id, cb: Some(cb) });
     drop(prev);
 }
