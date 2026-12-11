@@ -59,6 +59,10 @@ pub(crate) enum HandoverEvent {
     Built { checking_gpu: bool },
     /// An async browser error-scope check (`uber_check` or feature breaker) resolved.
     ChecksSettled { still_checking: bool },
+    /// A frame is about to run `step_runtime` while handing over. On `ReadyToFlip` (when no
+    /// async browser checks are pending), requests [`HandoverEffect::SyncGpuRenderer`] so the view
+    /// rebuilds with `RendererKind::Gpu` before the first visible GPU flip frame is encoded.
+    BeginStep { checking_gpu: bool },
     /// A frame is preparing to draw while handing over.
     PrepareFrame { checking_gpu: bool },
     /// `PrecheckFeatures` finished scanning the scene's layer features.
@@ -79,6 +83,10 @@ pub(crate) enum HandoverEvent {
 /// Side effects the web host performs for a [`HandoverState`] transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HandoverEffect {
+    /// Switch `RuntimeCore` to `RendererKind::Gpu` before stepping the visible flip frame so
+    /// frosted `backdrop_blur` and GPU-gated surfaces render with GPU blur on frame 1 of handover
+    /// with zero flat-tint pop.
+    SyncGpuRenderer,
     /// Precheck lazy layer features (`Isolation`, `PlusLighter`, `LayerBlur`) for the current
     /// instances without acquiring a surface texture or submitting a GPU frame.
     PrecheckFeatures,
@@ -118,6 +126,13 @@ impl HandoverState {
             (Self::WaitingChecks, HandoverEvent::ChecksSettled { still_checking: false }) => {
                 *self = Self::Building { built: true };
                 Effects::one(HandoverEffect::RequestRedraw)
+            }
+            (Self::ReadyToFlip, HandoverEvent::BeginStep { checking_gpu: false }) => {
+                Effects::one(HandoverEffect::SyncGpuRenderer)
+            }
+            (Self::ReadyToFlip, HandoverEvent::BeginStep { checking_gpu: true }) => {
+                *self = Self::WaitingChecks;
+                Effects::none()
             }
             (Self::Building { built: true } | Self::ReadyToFlip, HandoverEvent::PrepareFrame { checking_gpu: true }) => {
                 *self = Self::WaitingChecks;

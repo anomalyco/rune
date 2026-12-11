@@ -126,15 +126,21 @@ impl IslandManager {
                     let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false).await {
                         Ok((gpu, surface)) => {
                             let backend = gpu.adapter.get_info().backend;
-                            if backend == wgpu::Backend::BrowserWebGpu
+                            let renderer = if backend == wgpu::Backend::BrowserWebGpu
                                 && let Some(format) = super::super::pipelines::surface_render_format(&gpu, &surface, srgb_blend)
-                                && super::super::pipelines::warm(&gpu.device, format).await.is_some()
                             {
-                                crate::marks::mark("web.gpu.warmed");
-                            }
+                                let warmed = super::super::pipelines::warm(&gpu.device, format).await;
+                                if warmed.is_some() {
+                                    crate::marks::mark("web.gpu.warmed");
+                                }
+                                warmed
+                            } else {
+                                None
+                            };
                             if shared_core.quitting.load(std::sync::atomic::Ordering::Acquire)
                                 || control.unmount_requested()
                             {
+                                drop(renderer);
                                 gpu.device.destroy();
                                 // Mark the cancelled slot unmounted and wake `Wake::Islands` so
                                 // `IslandManager` removes the slot, unregisters its canvas ID from
@@ -143,7 +149,7 @@ impl IslandManager {
                                 gpu_proxy.send_event(Wake::Islands).ok();
                                 return;
                             }
-                            Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
+                            Ok(gpu::ReadyGpu { gpu, surface, renderer })
                         }
                         Err(err) => Err(err),
                     };

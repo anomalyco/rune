@@ -171,11 +171,23 @@ pub(crate) enum GpuStartPhase {
     NoBackend,
 }
 
-/// Explicit state machine scheduling CPU-first GPU acquisition after the first CPU frame.
+/// Explicit state machine scheduling CPU-first GPU acquisition (overlapping async WebGPU probe
+/// with pre-Frame-0 font boot when supported, and gating synchronous GPU / WebGL2 setup on a
+/// quiet window after the first CPU frame).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum GpuStartup {
     #[default]
     Idle,
+    /// Early async WebGPU probe started when the canvas is ready (in parallel with pre-Frame-0
+    /// font fetch/decode) on browsers that support `createRenderPipelineAsync`.
+    ProbingEarly {
+        webgl_enabled: bool,
+    },
+    /// The early pre-Frame-0 WebGPU probe failed; defer synchronous WebGL2 fallback or no-backend
+    /// reporting until Frame 0 presents (or hits non-degradable `NeedsGpu`).
+    EarlyWebGpuFailed {
+        webgl_enabled: bool,
+    },
     Scheduled {
         attempt: crate::machine::Attempt,
         first_at: crate::time::Instant,
@@ -195,6 +207,13 @@ pub(crate) enum GpuStartup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuStartupEvent {
+    /// Canvas is ready on a CPU-first page before Frame 0: starts the async WebGPU probe
+    /// immediately in parallel with font boot when `has_navigator_gpu && compiles_async`.
+    CanvasReady {
+        has_navigator_gpu: bool,
+        compiles_async: bool,
+        webgl_enabled: bool,
+    },
     FirstPresented {
         at: crate::time::Instant,
         has_navigator_gpu: bool,
@@ -259,6 +278,89 @@ impl GpuStartup {
         use crate::machine::Effects;
         use std::time::Duration;
         match (*self, event) {
+            (
+                Self::Idle,
+                GpuStartupEvent::CanvasReady { has_navigator_gpu, compiles_async, webgl_enabled },
+            ) => {
+                if has_navigator_gpu && compiles_async {
+                    *self = Self::ProbingEarly { webgl_enabled };
+                    Effects::one(GpuStartupEffect::AskWebGpu)
+                } else {
+                    Effects::none()
+                }
+            }
+            (Self::ProbingEarly { .. }, GpuStartupEvent::WebGpuSucceeded) => {
+                *self = Self::Done;
+                Effects::none()
+            }
+            (Self::ProbingEarly { webgl_enabled }, GpuStartupEvent::WebGpuFailed { .. }) => {
+                *self = Self::EarlyWebGpuFailed { webgl_enabled };
+                Effects::none()
+            }
+            (
+                Self::ProbingEarly { webgl_enabled },
+                GpuStartupEvent::FirstPresented { at, .. },
+            ) => {
+                *self = Self::ProbingWebGpu {
+                    first_at: at,
+                    drawn_at: at,
+                    webgl_enabled,
+                    urgent: false,
+                };
+                Effects::none()
+            }
+            (
+                Self::ProbingEarly { webgl_enabled },
+                GpuStartupEvent::NeedsGpu { at, .. },
+            ) => {
+                *self = Self::ProbingWebGpu {
+                    first_at: at,
+                    drawn_at: at,
+                    webgl_enabled,
+                    urgent: true,
+                };
+                Effects::none()
+            }
+            (
+                Self::EarlyWebGpuFailed { webgl_enabled },
+                GpuStartupEvent::FirstPresented { at, .. },
+            ) => {
+                let (phase, delay) = if webgl_enabled {
+                    (GpuStartPhase::WaitQuietForWebGl2, GPU_START_QUIET)
+                } else {
+                    (GpuStartPhase::NoBackend, Duration::ZERO)
+                };
+                let attempt = seq.next();
+                *self = Self::Scheduled {
+                    attempt,
+                    first_at: at,
+                    drawn_at: at,
+                    phase,
+                    webgl_enabled,
+                    urgent: false,
+                };
+                Effects::one(GpuStartupEffect::ScheduleCheck { attempt, delay })
+            }
+            (
+                Self::EarlyWebGpuFailed { webgl_enabled },
+                GpuStartupEvent::NeedsGpu { at, .. },
+            ) => {
+                let phase = if webgl_enabled {
+                    GpuStartPhase::StartWebGl2Now
+                } else {
+                    GpuStartPhase::NoBackend
+                };
+                let attempt = seq.next();
+                *self = Self::Scheduled {
+                    attempt,
+                    first_at: at,
+                    drawn_at: at,
+                    phase,
+                    webgl_enabled,
+                    urgent: true,
+                };
+                Effects::one(GpuStartupEffect::ScheduleCheck { attempt, delay: Duration::ZERO })
+            }
             (
                 Self::Idle,
                 GpuStartupEvent::FirstPresented { at, has_navigator_gpu, compiles_async, webgl_enabled },
@@ -399,3 +501,7 @@ impl GpuStartup {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "startup_tests.rs"]
+mod tests;

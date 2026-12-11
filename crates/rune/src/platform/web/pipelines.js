@@ -3,13 +3,14 @@
 // `createRenderPipelineAsync` with the same descriptor and answers immediately with a tiny
 // stand-in while recording the `GPUBindGroupLayout`s, `GPUPipelineLayout`s, and `GPUShaderModule`s
 // created for it.
-// Pass 2 (`beginReplay` / `endReplay`): once every async pipeline resolves, a second cached
+// Pass 2 (`beginReplay` / `endReplay`): once every async pipeline resolves, the Pass-2
 // `Renderer::try_new` receives the exact `GPUShaderModule`s, layouts, and async-compiled
-// `GPURenderPipeline`s from Pass 1, installing them directly into `DevicePipelineCache` so the real
-// renderer (and any shared-device islands) hit `DevicePipelineCache` with zero duplicate WGSL->MSL
-// compilation on Safari/WebKit and zero GPU-thread stall on Dawn/wgpu. Any replay miss sets
-// `replayMissed` and returns the stand-in without invoking synchronous `createRenderPipeline`, so
-// `pipelines::warm` evicts/aborts rather than caching an unvalidated pipeline.
+// `GPURenderPipeline`s from Pass 1, populating `DevicePipelineCache` (for shared-device islands
+// and format switches) and returning that live `Renderer` directly into `ReadyGpu` so `gpu_side`
+// skips a 3rd `Renderer::try_new` with zero duplicate WGSL->MSL compilation on Safari/WebKit and
+// zero GPU-thread stall on Dawn/wgpu. Any replay miss sets `replayMissed` and returns the stand-in
+// without invoking synchronous `createRenderPipeline`, so `pipelines::warm` evicts/aborts rather
+// than caching or returning an unvalidated pipeline.
 
 const HOOKED_METHODS = [
     'createBindGroupLayout',
@@ -308,7 +309,8 @@ export function replayMissed(diverted) {
     return Boolean(diverted?.replayMissed);
 }
 
-// Restores all original own property descriptors saved by `beginReplay` (or `divert`).
+// Restores all original own property descriptors saved by `beginReplay` (or `divert`) and clears
+// transient Pass-1 maps so only the returned live `Renderer` and `DevicePipelineCache` retain them.
 export function endReplay(diverted) {
     if (!diverted) return;
     if (diverted.replaySaved) {
@@ -318,6 +320,12 @@ export function endReplay(diverted) {
         restoreDevice(diverted.device, diverted.saved);
         diverted.saved = null;
     }
+    diverted.bgls?.clear();
+    diverted.layouts?.clear();
+    diverted.modules?.clear();
+    if (Array.isArray(diverted.entries)) diverted.entries.length = 0;
+    if (Array.isArray(diverted.started)) diverted.started.length = 0;
+    diverted.standIn = null;
 }
 
 function standInDescriptor(device, origShader) {

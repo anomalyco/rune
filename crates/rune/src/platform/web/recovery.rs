@@ -66,10 +66,21 @@ impl Browser {
         let side = match r.draw.fallback_to_cpu(canvas.as_ref(), self.transparent, make_event) {
             CpuFallbackOutcome::Switched { side, clear_last_presented } => {
                 if clear_last_presented { r.last_presented = None; }
+                if let Some(cpu) = r.draw.cpu_mut() { cpu.set_boot_cap(false); }
                 side
             }
             CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
-            CpuFallbackOutcome::UpdatedReason => return CpuCanvasFallback::UpdatedReason,
+            CpuFallbackOutcome::UpdatedReason => {
+                if let Some(cpu) = r.draw.cpu_mut() {
+                    cpu.set_boot_cap(false);
+                    if web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
+                        && let Some(w) = window
+                    {
+                        w.request_redraw();
+                    }
+                }
+                return CpuCanvasFallback::UpdatedReason;
+            }
             CpuFallbackOutcome::Unchanged => return CpuCanvasFallback::Unchanged,
         };
         if let Some(msg) = warn {
@@ -251,9 +262,8 @@ impl Browser {
             (r.app.compositor_features(), Some((r.size, r.app.rt().srgb_blend())))
         };
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
-        let (pending, warmed, proxy, shared) = (
+        let (pending, proxy, shared) = (
             self.pending_webgpu_recovery.clone(),
-            self.warmed.clone(),
             self.proxy.clone(),
             self.shared.clone(),
         );
@@ -266,18 +276,21 @@ impl Browser {
             let ready = match result {
                 Err(err) => Err(err),
                 Ok((gpu, surface)) => {
-                    if let Some((size, srgb)) = canvas_now
+                    let renderer = if let Some((size, srgb)) = canvas_now
                         && let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb, false)
-                        && let Some(w) = pipelines::warm(&gpu.device, format).await
                     {
-                        crate::marks::mark("web.gpu.warmed");
-                        *warmed.borrow_mut() = Some(w);
-                    }
-                    Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
+                        let warmed = pipelines::warm(&gpu.device, format).await;
+                        if warmed.is_some() {
+                            crate::marks::mark("web.gpu.warmed");
+                        }
+                        warmed
+                    } else {
+                        None
+                    };
+                    Ok(gpu::ReadyGpu { gpu, surface, renderer })
                 }
             };
             if shared.quitting.load(Ordering::Acquire) || proxy.send_event(Wake::WebGpuRecovered(probe)).is_err() {
-                warmed.borrow_mut().take();
                 if let Ok(ready_gpu) = ready {
                     drop(ready_gpu.renderer);
                     ready_gpu.gpu.device.destroy();
@@ -327,7 +340,6 @@ impl Browser {
             let side = made.and_then(|ready| {
                 gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
             });
-            self.warmed.borrow_mut().take();
             match side {
                 Ok(side) => {
                     use web_math::draw_mode::{WebDrawEffect, WebDrawEvent};

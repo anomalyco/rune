@@ -154,9 +154,10 @@ impl ApplicationHandler<Wake> for Browser {
         } else {
             *self.fonts.borrow_mut() = Some(Vec::new());
         }
-        // A page that starts on the CPU asks for the GPU once its first frame is presented
-        // (`gpu_startup`): asked at once, the browser's GPU process makes the adapter and
-        // compiles the renderer's pipelines while the first frame waits on it to show.
+        // When WebGPU compiles pipelines asynchronously (`browser_compiles_async`), start the
+        // async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode; if it lands
+        // before `start_app`, the page starts directly in `Draw::Gpu` and skips `CpuCanvas`
+        // allocation completely. Synchronous WebGPU/WebGL2 still waits until after CPU Frame 0.
         if let Some(adopted) = self.app.as_mut().and_then(|a| a.gpu.take()) {
             *self.pending.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
             if !fonts_empty {
@@ -164,6 +165,8 @@ impl ApplicationHandler<Wake> for Browser {
             }
         } else if self.start == Start::GpuFirst {
             self.ask_gpu();
+        } else if self.start.is_cpu_first() {
+            self.on_cpu_first_canvas_ready();
         }
         if fonts_empty {
             self.start_app(event_loop);
@@ -466,7 +469,6 @@ impl ApplicationHandler<Wake> for Browser {
         self.islands.close_all();
         let running = self.running.borrow_mut().take();
         if let Some(r) = running { r.close(); }
-        self.warmed.borrow_mut().take();
         let pending = self.pending.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
             drop(ready.renderer);

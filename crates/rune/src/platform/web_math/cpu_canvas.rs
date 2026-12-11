@@ -5,12 +5,70 @@
 use crate::render::cpu_boot::NeedsGpu;
 use crate::window::WebStart;
 
-use super::draw_mode::WebDrawMode;
+use super::draw_mode::{CpuReason, WebDrawMode};
 
 /// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip held by
 /// `CpuCanvas`. At `1290 px` width (3x phone viewport), `1290 * 256 * 4 = 1.26 MiB` instead of
 /// `13.76 MiB` for a full `1290 x 2796` viewport `ImageData`.
 pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
+
+/// Maximum device-pixel ratio used for a temporary `CpuReason::PendingGpu` boot canvas backing
+/// buffer. High-DPR displays (such as `3x` phones or `5K` Retina screens) keep CSS dimensions at
+/// `100% x 100%` while painting temporary boot frames at `<= 2.0x`, cutting permanent non-shrinking
+/// Wasm linear-memory growth and Frame-0 CPU raster work by ~55% at `3x` DPR.
+pub(crate) const CPU_BOOT_MAX_DPR: f32 = 2.0;
+
+/// Whether `reason` permits capping `CpuCanvas`'s physical backing buffer at [`CPU_BOOT_MAX_DPR`].
+/// Only the temporary initial boot state (`CpuReason::PendingGpu`) caps DPR; `CpuOnly` and
+/// permanent fallback or recovery modes render at full native DPR.
+pub(crate) const fn cpu_reason_caps_boot_dpr(reason: CpuReason) -> bool {
+    reason.awaits_initial_gpu()
+}
+
+/// Effective device-pixel ratio for `CpuCanvas` given `native_scale` and whether the temporary
+/// boot DPR cap is active.
+pub(crate) fn cpu_backing_scale(native_scale: f32, cap_boot_dpr: bool) -> f32 {
+    if cap_boot_dpr && native_scale.is_finite() && native_scale > CPU_BOOT_MAX_DPR {
+        CPU_BOOT_MAX_DPR
+    } else {
+        native_scale
+    }
+}
+
+/// Physical pixel backing dimensions for `CpuCanvas` when scaling `native_size` from
+/// `native_scale` to `backing_scale`.
+pub(crate) fn cpu_backing_size(
+    native_size: (u32, u32),
+    native_scale: f32,
+    backing_scale: f32,
+) -> (u32, u32) {
+    let w = native_size.0.max(1);
+    let h = native_size.1.max(1);
+    if !native_scale.is_finite()
+        || native_scale <= 0.0
+        || !backing_scale.is_finite()
+        || backing_scale <= 0.0
+        || backing_scale >= native_scale
+    {
+        return (w, h);
+    }
+    let ratio = backing_scale / native_scale;
+    (
+        ((w as f32) * ratio).round().max(1.0) as u32,
+        ((h as f32) * ratio).round().max(1.0) as u32,
+    )
+}
+
+/// Whether leaving `CpuReason::PendingGpu` for permanent CPU rendering needs an immediate redraw
+/// to upgrade a boot-capped `CpuCanvas` backing buffer (`cpu_size`) to full `native_size`.
+pub(crate) const fn cpu_needs_dpr_upgrade_redraw(
+    cpu_size: (u32, u32),
+    native_size: (u32, u32),
+) -> bool {
+    let nw = if native_size.0 > 0 { native_size.0 } else { 1 };
+    let nh = if native_size.1 > 0 { native_size.1 } else { 1 };
+    cpu_size.0 > 0 && cpu_size.1 > 0 && (cpu_size.0 != nw || cpu_size.1 != nh)
+}
 
 /// Reusable strip `ImageData` height for a canvas of height `canvas_h`: `min(canvas_h, 256)`.
 pub(crate) const fn cpu_strip_height(canvas_h: u32) -> u32 {
@@ -178,6 +236,20 @@ impl NeedsGpuLogMask {
 /// it in degraded fallback mode (different visual output from the GPU by design).
 pub(crate) const fn should_count_handover_drift(cpu_drawn: bool, cpu_degraded: bool) -> bool {
     cpu_drawn && !cpu_degraded
+}
+
+/// Like [`should_count_handover_drift`], and also skips drift comparison when the temporary boot
+/// `CpuCanvas` painted at a capped DPR (`cpu_size != gpu_size`), preventing out-of-bounds slices
+/// against the full-DPR GPU readback buffer.
+pub(crate) const fn should_count_handover_drift_for_size(
+    cpu_drawn: bool,
+    cpu_degraded: bool,
+    cpu_size: (u32, u32),
+    gpu_size: (u32, u32),
+) -> bool {
+    should_count_handover_drift(cpu_drawn, cpu_degraded)
+        && cpu_size.0 == gpu_size.0
+        && cpu_size.1 == gpu_size.1
 }
 
 /// Whether `Browser::gpu_came` may accept a resolved GPU device on a CPU-first or restoring page.

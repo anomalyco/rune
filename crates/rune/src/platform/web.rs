@@ -174,7 +174,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     proxy.send_event(Wake::Islands).ok();
     event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: false,
-        borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
+        borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running: Rc::default(),
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
@@ -230,7 +230,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let running: Rc<RefCell<Option<Running>>> = Rc::default();
     let panic_target = Some(panic_hook::register_target(true, None, shared.clone(), Rc::downgrade(&running)));
     event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
-        borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running,
+        borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running,
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
@@ -271,8 +271,6 @@ struct Browser {
     fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
     /// The GPU, once the browser answered for it.
     pending: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
-    /// The pipelines compiled ahead for that GPU (`pipelines::warm`), kept until its renderer is made.
-    warmed: Rc<RefCell<Option<pipelines::Warmed>>>,
     running: Rc<RefCell<Option<Running>>>,
     islands: islands::IslandManager,
     /// Shared WebGPU device reused across sibling canvas surfaces; destroyed in `exiting`.
@@ -504,6 +502,7 @@ impl Browser {
         if gpu_first && self.pending.borrow().is_none() { return; }
         let fonts = self.fonts.borrow_mut().take().unwrap_or_default();
         let mut terminal_init_error = None;
+        let mut early_gpu_fallback: Option<String> = None;
         let gpu = if gpu_first {
             let taken = self.pending.borrow_mut().take();
             match taken {
@@ -518,6 +517,20 @@ impl Browser {
                     }
                 }
                 None => return,
+            }
+        } else if self.start.is_cpu_first() {
+            let taken = if self.pending.borrow().as_ref().is_some_and(Result::is_ok) {
+                self.pending.borrow_mut().take()
+            } else {
+                None
+            };
+            match taken {
+                Some(Ok(gpu)) => {
+                    let (seq, startup) = &mut self.gpu_startup;
+                    let _ = startup.step(seq, web_math::GpuStartupEvent::WebGpuSucceeded);
+                    Some(gpu)
+                }
+                _ => None,
             }
         } else {
             None
@@ -619,6 +632,11 @@ impl Browser {
             Some(ready) => {
                 match gpu::gpu_side(ready, physical, app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
                     Ok(side) => {
+                        if !gpu_first
+                            && let Some(c) = window.canvas()
+                        {
+                            c.style().remove_property("opacity").ok();
+                        }
                         started_webgl = side.backend == wgpu::Backend::Gl;
                         if let Some(shared) = islands::clone_shared_webgpu(&side.gpu) {
                             if self.shared_webgpu.is_none() {
@@ -628,6 +646,20 @@ impl Browser {
                         }
                         app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                         Draw::Gpu(side)
+                    }
+                    Err(e) if !gpu_first => {
+                        web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({e})").into());
+                        crate::marks::mark("web.gpu.failed");
+                        let Some(canvas) = window.canvas() else { return };
+                        let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
+                            error("This page couldn't make a canvas to draw in.", Some(&canvas), self.embedded, self.document);
+                            self.end(event_loop);
+                            return;
+                        };
+                        crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                        app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+                        early_gpu_fallback = Some(e);
+                        Draw::Cpu { cpu, reason: web_math::draw_mode::CpuReason::InitFailed }
                     }
                     Err(e) => {
                         if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
@@ -651,7 +683,9 @@ impl Browser {
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
                 app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
-                Draw::Cpu { cpu, reason: web_math::draw_mode::CpuReason::for_start(self.start) }
+                let reason = web_math::draw_mode::CpuReason::for_start(self.start);
+                let cpu = cpu.with_boot_cap(web_math::cpu_canvas::cpu_reason_caps_boot_dpr(reason));
+                Draw::Cpu { cpu, reason }
             }
         };
         if started_webgl { self.ensure_webgl_watch(); }
@@ -690,6 +724,16 @@ impl Browser {
             self.proxy.send_event(Wake::Islands).ok();
         }
         crate::marks::mark("web.started");
+        if let Some(why) = early_gpu_fallback {
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                Some("main"),
+                format!("the page draws on the CPU ({why})"),
+            );
+            let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &why);
+        }
         if let Some(reason) = terminal_init_error {
             self.enter_terminal_gpu_loss(reason.clone());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
