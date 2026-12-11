@@ -549,7 +549,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_grid_full_rows,
         virtual_rows: _, virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager,
         virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates,
-        virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_visible_inset, virtual_items,
+        virtual_row_estimates_version, virtual_row_set_pos, virtual_row_labels, virtual_sticky_headers, virtual_visible_inset, virtual_items,
         retained, retained_layer, glide, help_icons: _,
         help_cut_target: _, help_cut_rest: _, help_delay: _, help_anchor: _,
         material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop,
@@ -576,6 +576,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_row_estimates.is_some() == virtual_row_estimates.is_some()
         && a.virtual_row_estimates_version == *virtual_row_estimates_version
         && a.virtual_row_set_pos.is_some() == virtual_row_set_pos.is_some()
+        && a.virtual_row_labels.is_some() == virtual_row_labels.is_some()
         && a.virtual_sticky_headers == *virtual_sticky_headers
         && a.virtual_visible_inset == *virtual_visible_inset
         && a.virtual_items.is_some() == virtual_items.is_some() && a.retained.is_some() == retained.is_some()

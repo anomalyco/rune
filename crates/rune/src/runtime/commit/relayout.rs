@@ -277,6 +277,7 @@ impl RuntimeCore {
                 let boundary_env = commit::remount::RemountBoundaryEnv {
                     has_active_selection: !selection.is_empty(),
                     has_focus_or_ime_pending: this.kbd.focus_request.is_some()
+                        || this.kbd.pending_virtual_focus.is_some()
                         || this.edit.caret_follow
                         || this.edit.caret_follow_check.is_some()
                         || this.edit.app_ime_owner.is_some(),

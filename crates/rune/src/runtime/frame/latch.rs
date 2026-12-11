@@ -153,6 +153,9 @@ impl RuntimeCore {
             self.kbd.access_keys.clear_saved_focus();
         }
         let had_explicit = tx.blur || tx.cold().is_some_and(|cold| cold.focus_to.is_some());
+        if had_explicit || matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
+            self.kbd.pending_virtual_focus = None;
+        }
         if std::mem::take(&mut tx.blur) {
             if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);

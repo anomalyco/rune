@@ -202,6 +202,8 @@ pub(crate) struct ElRare {
     pub(crate) virtual_row_estimates_version: Option<u64>,
     /// [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos).
     pub(crate) virtual_row_set_pos: Option<crate::el::virtual_rows::RowSetPos>,
+    /// [`El::virtual_row_labels`](crate::El::virtual_row_labels).
+    pub(crate) virtual_row_labels: Option<crate::el::virtual_rows::RowLabels>,
     /// [`El::virtual_sticky_headers`](crate::El::virtual_sticky_headers), sorted and deduplicated row indices.
     pub(crate) virtual_sticky_headers: Option<Rc<[usize]>>,
     /// [`El::visible_rows_inset`](crate::El::visible_rows_inset), clamped `(start, end)` occlusion inset in points.
@@ -293,7 +295,7 @@ impl Empty for ElRare {
         virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,
         virtual_selection_skip_eager: false, virtual_overscan: None, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,
-        virtual_row_estimates_version: None, virtual_row_set_pos: None,
+        virtual_row_estimates_version: None, virtual_row_set_pos: None, virtual_row_labels: None,
         virtual_sticky_headers: None, virtual_visible_inset: None, virtual_items: None, retained: None, retained_layer: None,
         expanded_memo: None, memo_identity: None, virtual_flat: VirtualFlat::None, glide: None,
         help_icons: Vec::new(), help_cut_target: None, help_cut_rest: 0, help_delay: None,

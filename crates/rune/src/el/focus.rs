@@ -355,6 +355,12 @@ impl El {
         /// groups (segments, tabs, radios, toolbars) move on Left and Right as well. Home and End
         /// jump to the ends. `list`, `tree` and `grid` stop at their ends, as NSTableView does;
         /// menus, popups and segments wrap.
+        ///
+        /// When wrapping a virtual list ([`El::virtual_rows`], [`El::virtual_cols`],
+        /// [`El::virtual_grid`], or [`El::virtualize`]), arrows, `Home`, `End`, `PageUp` /
+        /// `PageDown` (on `menu` and `listbox`), and type-select (with [`El::virtual_row_labels`])
+        /// navigate across the full logical row range, scrolling unmounted target rows into view
+        /// and transferring focus once mounted.
         [focus(group)] focus_group() => true;
         /// Opt-in 2D directional arrow focus navigation by laid-out geometry (as GTK 4's
         /// `gtk_widget_child_focus` and CSS Spatial Navigation do).
