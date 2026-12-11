@@ -7,6 +7,7 @@ mod combobox_multi;
 mod context_menu;
 #[allow(deprecated)]
 mod control_size;
+mod copy_button;
 mod dialog_select;
 mod diff;
 mod diff_code_font;
