@@ -8,6 +8,7 @@ use rune::{El, StateAccess, Tx, TxHandler, row, text};
 use super::bind::{LegacyCloseFn, SelectFn};
 use super::calendar::{DateConstraints, DisabledDateFn, day_key};
 use super::date_state::DateFieldState;
+use super::labels::DateLabels;
 use super::machine::{
     Change, DateSegment, DateSpec, PickerButtonState, date_segments, decorate_picker_button,
     seg_key,
@@ -50,9 +51,11 @@ impl Default for DatePickerConfig {
 }
 
 impl DatePickerConfig {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_button<St: PickerState>(
         &self,
         prefix: &str,
+        choose_date_label: &str,
         open: bool,
         controls: Option<String>,
         disabled: bool,
@@ -69,7 +72,14 @@ impl DatePickerConfig {
             }),
             None => row().child(text("...").unselectable().a11y_hidden()),
         };
-        let mut btn = decorate_picker_button(visual, button_key.clone(), open, controls, disabled);
+        let mut btn = decorate_picker_button(
+            visual,
+            button_key.clone(),
+            choose_date_label,
+            open,
+            controls,
+            disabled,
+        );
         let toggle = custom_toggle.or_else(|| {
             toggle_ctx.map(|(lens, min, max)| {
                 let (lens, cal, bk, today) = (
@@ -113,10 +123,13 @@ impl DatePickerConfig {
         let popover_key = [prefix, "-popover"].concat();
         let calendar_key = [prefix, "-calendar"].concat();
         let picker_btn_key = seg_key(prefix, "picker");
-        let popover_label = common
-            .label
-            .take()
-            .unwrap_or_else(|| "Choose date".to_owned());
+        let labels = common.labels.take();
+        let popover_label = common.label.take().unwrap_or_else(|| {
+            labels
+                .as_ref()
+                .map_or("Choose date", DateLabels::choose_date_label)
+                .to_owned()
+        });
         let lens = wire.map(SegmentFieldWiring::lens);
         let on_close = lens.map(|l| make_picker_close(l, &picker_btn_key));
         let on_close_any =
@@ -160,6 +173,7 @@ impl DatePickerConfig {
                     DatePickerEmbed {
                         key: calendar_key.clone(),
                         label: Some(popover_label.clone()),
+                        labels,
                         today: self.today,
                         min,
                         max,
@@ -344,7 +358,7 @@ impl DateField {
                     spec.order.separator(),
                 ));
             }
-            let fmt = self.common.state.format_segment(dseg);
+            let fmt = self.common.state.format_segment(dseg, self.common.labels.as_ref());
             let seg_el = self.common.build_segment(
                 wire.as_ref(),
                 dseg,
@@ -356,9 +370,15 @@ impl DateField {
             seg_row = seg_row.child(seg_el);
         }
 
+        let choose_date_label = self
+            .common
+            .labels
+            .as_ref()
+            .map_or("Choose date", DateLabels::choose_date_label);
         let picker_btn = self.show_picker.then(|| {
             self.picker.build_button(
                 &prefix,
+                choose_date_label,
                 picker_open,
                 Some(content_key(&[prefix.as_str(), "-popover"].concat())),
                 self.common.disabled || self.common.read_only,

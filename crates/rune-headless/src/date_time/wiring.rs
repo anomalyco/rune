@@ -10,6 +10,7 @@ use rune::{
 
 use super::bind::{ValueFn, notify, notify_change};
 use super::keys::{SegmentKey, SegmentOps, handle_segment_key};
+use super::labels::DateLabels;
 use super::machine::{
     Change, DateSegment, DateTimeSegment, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
     SegmentState, TimeSegment, apply_no_effect, decorate_segment, seg_key, step_segment_phase,
@@ -20,15 +21,21 @@ pub(super) type RenderSegmentFn<Seg> = Box<dyn Fn(SegmentState<'_, Seg>) -> El>;
 
 pub(super) trait FieldSegment: SegmentKey + 'static {
     fn seg_label(self) -> &'static str;
+    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str;
 }
 
-macro_rules! impl_field_segment {
-    ($($T:ty),+ $(,)?) => {
-        $(impl FieldSegment for $T { fn seg_label(self) -> &'static str { <$T>::label(self) } })+
-    };
+impl FieldSegment for DateSegment {
+    fn seg_label(self) -> &'static str { self.label() }
+    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.date_segment_label(self) }
 }
-
-impl_field_segment!(DateSegment, TimeSegment, DateTimeSegment);
+impl FieldSegment for TimeSegment {
+    fn seg_label(self) -> &'static str { self.label() }
+    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.time_segment_label(self) }
+}
+impl FieldSegment for DateTimeSegment {
+    fn seg_label(self) -> &'static str { self.label() }
+    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.date_time_segment_label(self) }
+}
 
 pub(super) struct FieldCommon<State, Value, Seg: Copy + Eq> {
     pub(super) state: State,
@@ -37,6 +44,7 @@ pub(super) struct FieldCommon<State, Value, Seg: Copy + Eq> {
     pub(super) max: Option<Value>,
     pub(super) allow_empty: bool,
     pub(super) label: Option<String>,
+    pub(super) labels: Option<DateLabels>,
     pub(super) description: Option<String>,
     pub(super) invalid: bool,
     pub(super) read_only: bool,
@@ -61,6 +69,7 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
             max: None,
             allow_empty: true,
             label: None,
+            labels: None,
             description: None,
             invalid: false,
             read_only: false,
@@ -87,7 +96,8 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
         show_invalid: bool,
     ) -> El {
         let active = !self.disabled && active_seg == Some(seg);
-        let (key, label) = (seg_key(prefix, seg.key_suffix()), seg.seg_label());
+        let key = seg_key(prefix, seg.key_suffix());
+        let label = self.labels.as_ref().map_or(seg.seg_label(), |l| seg.seg_label_with(l));
         let (inv, ro, off) = (show_invalid, self.read_only, self.disabled);
         let visual = match &self.render_segment {
             Some(f) => f(SegmentState {
@@ -164,6 +174,8 @@ macro_rules! impl_segmented_field_builders {
         pub fn allow_empty(mut self, allow: bool) -> Self { self.common.allow_empty = allow; self }
         /// Accessible name for the `role="group"` container.
         pub fn label(mut self, label: impl Into<String>) -> Self { self.common.label = $crate::nonblank(label); self }
+        /// Supplies localized accessible labels and placeholder text for segments and the calendar popover.
+        pub fn labels(mut self, labels: $crate::date_time::DateLabels) -> Self { self.common.labels = Some(labels); self }
         /// Accessible description for the `role="group"` container.
         pub fn description(mut self, description: impl Into<String>) -> Self { self.common.description = $crate::nonblank(description); self }
         /// Marks the field invalid in addition to internal validation.

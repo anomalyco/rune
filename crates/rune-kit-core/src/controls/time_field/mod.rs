@@ -190,6 +190,13 @@ macro_rules! impl_segmented_field_builders {
             self
         }
 
+        /// Supplies localized accessible labels and placeholder text for segments and the calendar
+        /// popover.
+        pub fn labels(mut self, labels: crate::DateLabels) -> Self {
+            self.inner = self.inner.labels(labels);
+            self
+        }
+
         /// Accessible description for the control (not drawn).
         pub fn description(mut self, description: impl Into<String>) -> Self {
             self.chrome.description = Some(description.into());

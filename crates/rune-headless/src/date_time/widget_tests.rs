@@ -359,3 +359,224 @@ fn headless_builders_render_with_zero_custom_slots() {
     assert_eq!(find_el(&rt, "dt0-minute").role, "spinbutton");
     assert_eq!(find_el(&rt, "p0-grid").role, "grid");
 }
+
+fn japanese_date_labels() -> DateLabels {
+    DateLabels::new()
+        .months(["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"])
+        .weekdays_short(["日", "月", "火", "水", "木", "金", "土"])
+        .weekdays_full(["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"])
+        .month_title_pattern("{year}年{month}")
+        .day_label_pattern("{year}年{month}{day}日 ({weekday})")
+        .prev_year("前年")
+        .prev_month("前月")
+        .next_month("翌月")
+        .next_year("翌年")
+        .calendar("カレンダー")
+        .choose_date("日付を選択")
+        .year("年")
+        .month("月")
+        .day("日")
+        .hour("時")
+        .minute("分")
+        .second("秒")
+        .period("午前/午後")
+        .am("午前")
+        .pm("午後")
+        .empty("空")
+        .year_placeholder("年年年年")
+}
+
+#[test]
+fn headless_date_picker_and_fields_apply_japanese_labels_and_preserve_slot_labels() {
+    struct App {
+        picker: DatePickerState,
+        custom_picker: DatePickerState,
+        date: DateFieldState,
+        empty_date: DateFieldState,
+        time: TimeFieldState,
+        dt: DateTimeFieldState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let ja = japanese_date_labels();
+        let mut layer = Vec::new();
+        let dp = DatePicker::new(&s.picker)
+            .key("jdp")
+            .labels(ja.clone())
+            .build();
+        let custom_dp = DatePicker::new(&s.custom_picker)
+            .key("cdp")
+            .labels(ja.clone())
+            .render_nav(|n| {
+                let custom = match n.action {
+                    CalendarNavAction::PrevYear => "Custom PY",
+                    CalendarNavAction::PrevMonth => "Custom PM",
+                    CalendarNavAction::NextMonth => "Custom NM",
+                    CalendarNavAction::NextYear => "Custom NY",
+                };
+                row().size(20.0, 20.0).label(custom).child(text(n.action.default_text()).a11y_hidden())
+            })
+            .render_weekday(|w| {
+                row()
+                    .size(20.0, 20.0)
+                    .label(format!("Custom {}", w.weekday.short_name()))
+                    .child(text(w.weekday.short_name()).a11y_hidden())
+            })
+            .render_day(|d| {
+                row()
+                    .size(20.0, 20.0)
+                    .label(format!("Custom day {}", d.day.date.day()))
+                    .child(text(d.day.date.day().to_string()).a11y_hidden())
+            })
+            .build();
+        let df = DateField::new(&s.date)
+            .key("jdf")
+            .labels(ja.clone())
+            .on_edit(|s: &mut App| &mut s.date)
+            .build(&mut layer);
+        let empty_df = DateField::new(&s.empty_date)
+            .key("edf")
+            .labels(ja.clone())
+            .show_picker(false)
+            .build(&mut layer);
+        let tf = TimeField::new(&s.time)
+            .key("jtf")
+            .hour_cycle(HourCycle::H12)
+            .show_seconds(true)
+            .labels(ja.clone())
+            .build();
+        let dtf = DateTimeField::new(&s.dt)
+            .key("jdt")
+            .hour_cycle(HourCycle::H12)
+            .labels(ja)
+            .render_segment(|seg| {
+                let mut el = row().size(28.0, 20.0).child(text(seg.display.to_owned()).a11y_hidden());
+                if seg.segment == DateTimeSegment::Date(DateSegment::Year) {
+                    el = el.label("Custom year slot");
+                }
+                el
+            })
+            .render_picker_button(|_| {
+                row().size(20.0, 20.0).label("Custom trigger").child(text("v").a11y_hidden())
+            })
+            .on_date_picker_toggle(|_: &mut App, _| {})
+            .build();
+        root(
+            col()
+                .padding(8.0)
+                .child(dp)
+                .child(custom_dp)
+                .child(df)
+                .child(empty_df)
+                .child(tf)
+                .child(dtf),
+            layer,
+        )
+    }
+
+    let d = DateValue::new(2026, 4, 15).unwrap();
+    let mut date_state = DateFieldState::new(Some(d));
+    date_state.open_picker(None);
+    let mut rt = Runtime::new(
+        App {
+            picker: DatePickerState::new(Some(d)),
+            custom_picker: DatePickerState::new(Some(d)),
+            date: date_state,
+            empty_date: DateFieldState::empty(),
+            time: TimeFieldState::new(TimeValue::new(15, 45, 10)),
+            dt: DateTimeFieldState::new(Some(DateTimeValue::new(d, TimeValue::hm(9, 5).unwrap()))),
+        },
+        view,
+        (600.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Localized headless DatePicker.
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("2026年4月")));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("日")));
+    assert_eq!(find_el(&rt, "jdp-grid").label.as_deref(), Some("カレンダー, 2026年4月"));
+    assert_eq!(find_el(&rt, "jdp-prev-year").label.as_deref(), Some("前年"));
+    assert_eq!(find_el(&rt, "jdp-prev-month").label.as_deref(), Some("前月"));
+    assert_eq!(find_el(&rt, "jdp-next-month").label.as_deref(), Some("翌月"));
+    assert_eq!(find_el(&rt, "jdp-next-year").label.as_deref(), Some("翌年"));
+    assert_eq!(find_el(&rt, "jdp-wd-0").label.as_deref(), Some("日曜日"));
+    assert_eq!(find_el(&rt, "jdp-wd-3").label.as_deref(), Some("水曜日"));
+    assert_eq!(find_el(&rt, &day_key("jdp", d)).label.as_deref(), Some("2026年4月15日 (水曜日)"));
+
+    // Custom render_nav, render_weekday, and render_day labels are NOT clobbered.
+    assert_eq!(find_el(&rt, "cdp-prev-year").label.as_deref(), Some("Custom PY"));
+    assert_eq!(find_el(&rt, "cdp-prev-month").label.as_deref(), Some("Custom PM"));
+    assert_eq!(find_el(&rt, "cdp-next-month").label.as_deref(), Some("Custom NM"));
+    assert_eq!(find_el(&rt, "cdp-next-year").label.as_deref(), Some("Custom NY"));
+    assert_eq!(find_el(&rt, "cdp-wd-0").label.as_deref(), Some("Custom Su"));
+    assert_eq!(find_el(&rt, &day_key("cdp", d)).label.as_deref(), Some("Custom day 15"));
+
+    // Localized DateField segments, trigger button, and embedded calendar popover.
+    assert_eq!(find_el(&rt, "jdf-year").label.as_deref(), Some("年"));
+    assert_eq!(find_el(&rt, "jdf-month").label.as_deref(), Some("月"));
+    assert_eq!(find_el(&rt, "jdf-day").label.as_deref(), Some("日"));
+    assert_eq!(find_el(&rt, "jdf-picker").label.as_deref(), Some("日付を選択"));
+    assert_eq!(find_el(&rt, "jdf-calendar-wd-0").label.as_deref(), Some("日曜日"));
+    assert_eq!(find_el(&rt, "jdf-calendar-prev-month").label.as_deref(), Some("前月"));
+    assert_eq!(
+        find_el(&rt, &day_key("jdf-calendar", d)).label.as_deref(),
+        Some("2026年4月15日 (水曜日)")
+    );
+
+    // Localized empty segment placeholder & a11y value, plus TimeField 12h period.
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("年年年年")));
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "edf-year").expect("empty year")["value"], "空");
+    assert_eq!(find_el(&rt, "jtf-hour").label.as_deref(), Some("時"));
+    assert_eq!(find_el(&rt, "jtf-minute").label.as_deref(), Some("分"));
+    assert_eq!(find_el(&rt, "jtf-second").label.as_deref(), Some("秒"));
+    assert_eq!(find_el(&rt, "jtf-period").label.as_deref(), Some("午前/午後"));
+    assert_eq!(find_a11y(&tree, "jtf-period").expect("period")["value"], "午後");
+
+    // Custom render_segment and render_picker_button labels are preserved while unset slots use DateLabels.
+    assert_eq!(find_el(&rt, "jdt-year").label.as_deref(), Some("Custom year slot"));
+    assert_eq!(find_el(&rt, "jdt-month").label.as_deref(), Some("月"));
+    assert_eq!(find_el(&rt, "jdt-picker").label.as_deref(), Some("Custom trigger"));
+}
+
+#[test]
+fn render_nav_receives_localized_nav_label() {
+    struct App {
+        picker: DatePickerState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let ja = japanese_date_labels().prev_year(String::from("前年"));
+        col().padding(8.0).child(
+            DatePicker::new(&s.picker)
+                .key("navdp")
+                .labels(ja)
+                .render_nav(|nav| {
+                    row()
+                        .size(24.0, 24.0)
+                        .label(nav.label)
+                        .child(text(nav.label.to_owned()).a11y_hidden())
+                })
+                .build(),
+        )
+    }
+
+    let d = DateValue::new(2026, 4, 15).unwrap();
+    let mut rt = Runtime::new(
+        App { picker: DatePickerState::new(Some(d)) },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    assert_eq!(find_el(&rt, "navdp-prev-year").label.as_deref(), Some("前年"));
+    assert_eq!(find_el(&rt, "navdp-prev-month").label.as_deref(), Some("前月"));
+    assert_eq!(find_el(&rt, "navdp-next-month").label.as_deref(), Some("翌月"));
+    assert_eq!(find_el(&rt, "navdp-next-year").label.as_deref(), Some("翌年"));
+    for expected in ["前年", "前月", "翌月", "翌年"] {
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some(expected)),
+            "expected render_nav to receive localized nav.label {expected:?}",
+        );
+    }
+}

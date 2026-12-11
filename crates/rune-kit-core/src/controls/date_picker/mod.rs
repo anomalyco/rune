@@ -12,8 +12,8 @@ use rune_headless::CalendarNavAction;
 pub use self::field::DateField;
 use crate::{DateValue, Kit, State, Weekday, glyphs};
 pub use rune_headless::{
-    CalendarDay, CalendarMonth, DateFieldState, DatePickerEffect, DatePickerEvent, DatePickerPhase, DatePickerState,
-    DatePopoverPhase, MonthGrid,
+    CalendarDay, CalendarMonth, DateFieldState, DateLabels, DatePickerEffect, DatePickerEvent, DatePickerPhase,
+    DatePickerState, DatePopoverPhase, MonthGrid,
 };
 
 const CELL_W: f32 = 32.0;
@@ -82,6 +82,9 @@ impl DatePicker {
         fn key(key: impl Into<String>);
         /// Accessible name for the calendar grid (defaults to `"Calendar, <Month YYYY>"`).
         fn label(label: impl Into<String>);
+        /// Supplies localized display names and accessible labels for months, weekdays, navigation
+        /// buttons, day cells, and the default calendar grid name.
+        fn labels(labels: DateLabels);
         /// Highlights `date` as today and marks its cell with `aria-current="date"`.
         fn today(date: DateValue);
         /// Sets the inclusive minimum selectable date.
@@ -117,6 +120,8 @@ impl DatePicker {
     /// Builds the calendar element using semantic tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
         let disabled = self.visual_state == State::Disabled;
+        let heading_labels = self.inner.labels_ref().cloned();
+        let wd_labels = heading_labels.clone();
         let kit_nav = k.clone();
         let heading_font = k.ty.ui_medium;
         let heading_color = k.c.text_strong;
@@ -156,20 +161,26 @@ impl DatePicker {
                 if nav.active { kit_nav.interactive(btn) } else { btn.opacity(0.45) }
             })
             .render_heading(move |month| {
+                let title = heading_labels
+                    .as_ref()
+                    .map_or_else(|| month.title(), |l| l.month_title(month));
                 row()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
                     .center()
-                    .child(text(month.title()).font(heading_font).color(heading_color).unselectable())
+                    .child(text(title).font(heading_font).color(heading_color).unselectable())
             })
             .render_weekday({
                 let (cw, wh) = (k.text_size(CELL_W), k.text_size(22.0));
                 move |wd| {
+                    let short = wd_labels
+                        .as_ref()
+                        .map_or_else(|| wd.weekday.short_name().to_owned(), |l| l.weekday_short(wd.weekday).to_owned());
                     row()
                         .size(cw, wh)
                         .center()
-                        .child(text(wd.weekday.short_name()).font(wd_font).color(wd_color).unselectable().a11y_hidden())
+                        .child(text(short).font(wd_font).color(wd_color).unselectable().a11y_hidden())
                 }
             })
             .render_day(move |d| {

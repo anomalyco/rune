@@ -360,3 +360,127 @@ fn picker_key_event_handles_rtl_shift_page_and_modifiers() {
     let ctrl = Mods { ctrl: true, ..Mods::default() };
     assert_eq!(picker_key_event(&KeyEvent { key: Key::Left, mods: ctrl }, Direction::Ltr, d), None);
 }
+
+#[test]
+fn date_labels_default_matches_english_verbatim() {
+    let labels = DateLabels::default();
+
+    for m in 1..=12 {
+        assert_eq!(labels.month_name(m), DateValue::month_name(m));
+        assert_eq!(labels.month_short_name(m), DateValue::month_short_name(m));
+    }
+    assert_eq!(labels.month_name(0), "");
+    assert_eq!(labels.month_name(13), "");
+    assert_eq!(labels.month_short_name(0), "");
+    assert_eq!(labels.month_short_name(13), "");
+
+    let weekdays = [
+        Weekday::Sunday,
+        Weekday::Monday,
+        Weekday::Tuesday,
+        Weekday::Wednesday,
+        Weekday::Thursday,
+        Weekday::Friday,
+        Weekday::Saturday,
+    ];
+    for wd in weekdays {
+        assert_eq!(labels.weekday_short(wd), wd.short_name());
+        assert_eq!(labels.weekday_full(wd), wd.full_name());
+    }
+
+    let apr2026 = CalendarMonth::new(2026, 4).unwrap();
+    assert_eq!(labels.month_title(apr2026), apr2026.title());
+    assert_eq!(apr2026.title_with(&labels), "April 2026");
+
+    let d = DateValue::new(2026, 4, 15).unwrap();
+    assert_eq!(labels.day_label(d), d.full_label());
+    assert_eq!(d.full_label_with(&labels), "Wednesday, April 15, 2026");
+
+    for action in [
+        CalendarNavAction::PrevYear,
+        CalendarNavAction::PrevMonth,
+        CalendarNavAction::NextMonth,
+        CalendarNavAction::NextYear,
+    ] {
+        assert_eq!(labels.nav_label(action), action.label());
+    }
+
+    assert_eq!(labels.calendar_label(), "Calendar");
+    assert_eq!(labels.grid_label(apr2026), "Calendar, April 2026");
+    assert_eq!(labels.choose_date_label(), "Choose date");
+
+    for seg in [DateSegment::Year, DateSegment::Month, DateSegment::Day] {
+        assert_eq!(labels.date_segment_label(seg), seg.label());
+        assert_eq!(labels.date_time_segment_label(DateTimeSegment::Date(seg)), seg.label());
+    }
+    for seg in [TimeSegment::Hour, TimeSegment::Minute, TimeSegment::Second, TimeSegment::Period] {
+        assert_eq!(labels.time_segment_label(seg), seg.label());
+        assert_eq!(labels.date_time_segment_label(DateTimeSegment::Time(seg)), seg.label());
+    }
+
+    assert_eq!(labels.am_label(), "AM");
+    assert_eq!(labels.pm_label(), "PM");
+    assert_eq!(labels.empty_value(), "empty");
+    assert_eq!(labels.date_placeholder(DateSegment::Year), "----");
+    assert_eq!(labels.date_placeholder(DateSegment::Month), "--");
+    assert_eq!(labels.date_placeholder(DateSegment::Day), "--");
+    assert_eq!(labels.time_placeholder_text(), "--");
+}
+
+#[test]
+fn date_labels_japanese_and_custom_formatters() {
+    let ja = DateLabels::new()
+        .months(["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"])
+        .weekdays_short(["日", "月", "火", "水", "木", "金", "土"])
+        .weekdays_full(["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"])
+        .month_title_pattern("{year}年{month}")
+        .day_label_pattern("{year}年{month}{day}日 ({weekday})")
+        .prev_year("前年")
+        .prev_month("前月")
+        .next_month("翌月")
+        .next_year("翌年")
+        .calendar("カレンダー")
+        .choose_date("日付を選択")
+        .year("年")
+        .month("月")
+        .day("日")
+        .hour("時")
+        .minute("分")
+        .second("秒")
+        .period("午前/午後")
+        .am("午前")
+        .pm("午後")
+        .empty("空");
+
+    let apr2026 = CalendarMonth::new(2026, 4).unwrap();
+    let d = DateValue::new(2026, 4, 15).unwrap();
+    assert_eq!(ja.month_title(apr2026), "2026年4月");
+    assert_eq!(ja.day_label(d), "2026年4月15日 (水曜日)");
+    assert_eq!(ja.grid_label(apr2026), "カレンダー, 2026年4月");
+    assert_eq!(ja.weekday_short(Weekday::Sunday), "日");
+    assert_eq!(ja.weekday_full(Weekday::Wednesday), "水曜日");
+    assert_eq!(ja.nav_label(CalendarNavAction::PrevYear), "前年");
+    assert_eq!(ja.nav_label(CalendarNavAction::PrevMonth), "前月");
+    assert_eq!(ja.nav_label(CalendarNavAction::NextMonth), "翌月");
+    assert_eq!(ja.nav_label(CalendarNavAction::NextYear), "翌年");
+    assert_eq!(ja.choose_date_label(), "日付を選択");
+    assert_eq!(ja.date_segment_label(DateSegment::Year), "年");
+    assert_eq!(ja.date_segment_label(DateSegment::Month), "月");
+    assert_eq!(ja.date_segment_label(DateSegment::Day), "日");
+    assert_eq!(ja.time_segment_label(TimeSegment::Hour), "時");
+    assert_eq!(ja.time_segment_label(TimeSegment::Minute), "分");
+    assert_eq!(ja.time_segment_label(TimeSegment::Second), "秒");
+    assert_eq!(ja.time_segment_label(TimeSegment::Period), "午前/午後");
+
+    let es = DateLabels::new()
+        .months([
+            "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+            "septiembre", "octubre", "noviembre", "diciembre",
+        ])
+        .month_title_pattern("{month} de {year}")
+        .format_day_label(|date, l| format!("{} de {} de {}", date.day(), l.month_name(date.month()), date.year()))
+        .format_grid_label(|m, l| format!("Calendario {}", l.month_title(m)));
+    assert_eq!(es.month_title(apr2026), "abril de 2026");
+    assert_eq!(es.day_label(d), "15 de abril de 2026");
+    assert_eq!(es.grid_label(apr2026), "Calendario abril de 2026");
+}

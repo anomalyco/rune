@@ -1,6 +1,7 @@
 //! Shared year/month/day slot storage, segment formatting, and pure math for date and date-time
 //! fields.
 
+use super::labels::DateLabels;
 use super::machine::{DateSegment, FormattedSegment, step_segment};
 use super::value::{DateValue, MAX_YEAR, MIN_YEAR, clamp_year};
 
@@ -132,6 +133,7 @@ impl DateSlots {
         &self,
         seg: DateSegment,
         typing: Option<(u32, u8)>,
+        labels: Option<&DateLabels>,
     ) -> FormattedSegment {
         let (value, width, empty, (min, max, fallback)) = match seg {
             DateSegment::Year => (
@@ -163,10 +165,10 @@ impl DateSlots {
                 }
             }
             None => FormattedSegment {
-                display: empty.to_owned(),
+                display: labels.map_or(empty, |l| l.date_placeholder(seg)).to_owned(),
                 placeholder: true,
                 range: Some((fallback, min, max, 1.0)),
-                a11y_value: "empty".to_owned(),
+                a11y_value: labels.map_or("empty", DateLabels::empty_value).to_owned(),
             },
         }
     }

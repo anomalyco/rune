@@ -2,6 +2,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::{ParseDateTimeError, parse_u8_fixed};
+use crate::date_time::DateLabels;
 
 /// Minimum supported civil year for [`DateValue`].
 pub(crate) const MIN_YEAR: i32 = 1;
@@ -319,6 +320,11 @@ impl DateValue {
             self.day,
             self.year,
         )
+    }
+
+    /// Human-readable full date label for assistive technology formatted with `labels`.
+    pub fn full_label_with(self, labels: &DateLabels) -> String {
+        labels.day_label(self)
     }
 
     /// Adds signed `days` to this civil date, returning `None` if the result falls outside

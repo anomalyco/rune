@@ -2,7 +2,7 @@ use rune::accesskit::{Action, ActionData};
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
-use crate::{DateOrder, DateValue, Weekday, root};
+use crate::{DateLabels, DateOrder, DateValue, Weekday, root};
 
 struct Harness {
     date: DateFieldState,
@@ -255,4 +255,74 @@ fn outside_click_closes_popover_and_disabled_date_marks_invalid() {
     assert!(rt.state.date.is_invalid());
     assert_ne!(rt.state.date.value(), Some(saturday));
     assert!(!rt.state.changes.contains(&Some(saturday)));
+}
+
+#[test]
+fn localized_labels_apply_to_date_field_segments_trigger_and_popover_calendar() {
+    struct JaFieldApp {
+        date: DateFieldState,
+    }
+    fn ja_field_view(s: &JaFieldApp, _: &mut Cx<JaFieldApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let ja = DateLabels::new()
+            .months(["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"])
+            .weekdays_short(["日", "月", "火", "水", "木", "金", "土"])
+            .weekdays_full(["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"])
+            .month_title_pattern("{year}年{month}")
+            .day_label_pattern("{year}年{month}{day}日 ({weekday})")
+            .prev_year("前年")
+            .prev_month("前月")
+            .next_month("翌月")
+            .next_year("翌年")
+            .calendar("カレンダー")
+            .choose_date("日付を選択")
+            .year("年")
+            .month("月")
+            .day("日");
+        let field = DateField::new(&s.date)
+            .key("jdue")
+            .labels(ja)
+            .on_edit(|s: &mut JaFieldApp| &mut s.date)
+            .build(&k, &mut layer);
+        root(col().padding(24.0).child(field), layer)
+    }
+
+    let d = DateValue::new(2026, 4, 15).unwrap();
+    let mut rt = Runtime::new(
+        JaFieldApp { date: DateFieldState::new(Some(d)) },
+        ja_field_view,
+        (460.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let find = |rt: &Runtime<JaFieldApp>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
+    };
+
+    assert_eq!(find(&rt, "jdue-year").label.as_deref(), Some("年"));
+    assert_eq!(find(&rt, "jdue-month").label.as_deref(), Some("月"));
+    assert_eq!(find(&rt, "jdue-day").label.as_deref(), Some("日"));
+    assert_eq!(find(&rt, "jdue-picker").label.as_deref(), Some("日付を選択"));
+
+    // Open calendar popover by clicking the localized trigger button.
+    let r = find(&rt, "jdue-picker").rect;
+    rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.date.is_picker_open());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("2026年4月")));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("日")));
+    assert_eq!(find(&rt, "jdue-calendar-wd-0").label.as_deref(), Some("日曜日"));
+    assert_eq!(find(&rt, "jdue-calendar-prev-month").label.as_deref(), Some("前月"));
+    assert_eq!(find(&rt, "jdue-calendar-next-month").label.as_deref(), Some("翌月"));
+    assert_eq!(
+        find(&rt, "jdue-calendar-day-2026-04-15").label.as_deref(),
+        Some("2026年4月15日 (水曜日)")
+    );
 }

@@ -1,5 +1,6 @@
 //! State container and segment-editing operations for [`DateField`](super::DateField).
 
+use super::labels::DateLabels;
 use super::machine::{
     Change, DateSegment, DateSpec, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
     apply_no_effect, next_field_id,
@@ -261,7 +262,11 @@ impl DateFieldState {
         Some((changed, self.value))
     }
 
-    pub(crate) fn format_segment(&self, seg: DateSegment) -> FormattedSegment {
-        self.slots.format_segment(seg, self.phase.typing_for(seg))
+    pub(crate) fn format_segment(
+        &self,
+        seg: DateSegment,
+        labels: Option<&DateLabels>,
+    ) -> FormattedSegment {
+        self.slots.format_segment(seg, self.phase.typing_for(seg), labels)
     }
 }

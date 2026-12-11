@@ -9,6 +9,7 @@ use super::date_field::{
     render_date_sep,
 };
 use super::dt_state::DateTimeFieldState;
+use super::labels::DateLabels;
 use super::machine::{
     Change, DateTimeSegment, DateTimeSpec, SegmentEditEvent, TimeSegment, TimeSeparator, TimeSpec,
     apply_no_effect, date_segments, date_time_segments, time_segments,
@@ -159,7 +160,10 @@ impl DateTimeField {
         let mut seg_row = segments_row(self.common.segments_container.take());
         let active_seg = self.common.state.phase.active_segment();
         let make_seg = |seg: DateTimeSegment| {
-            let fmt = self.common.state.format_segment(seg, &spec);
+            let fmt = self
+                .common
+                .state
+                .format_segment(seg, &spec, self.common.labels.as_ref());
             self.common
                 .build_segment(wire.as_ref(), seg, fmt, &prefix, active_seg, show_invalid)
         };
@@ -197,8 +201,14 @@ impl DateTimeField {
             } else {
                 self.date_picker_controls.take().filter(|s| !s.is_empty())
             };
+            let choose_date_label = self
+                .common
+                .labels
+                .as_ref()
+                .map_or("Choose date", DateLabels::choose_date_label);
             self.picker.build_button(
                 &prefix,
+                choose_date_label,
                 picker_open,
                 controls,
                 self.common.disabled || self.common.read_only,

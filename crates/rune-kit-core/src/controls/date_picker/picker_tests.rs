@@ -195,3 +195,55 @@ fn disabled_dates_min_max_today_and_a11y_grid_roles() {
     send_key(&mut rt, Key::Enter, Mods::default());
     assert_eq!(rt.state.picker.selected(), DateValue::new(2026, 4, 17));
 }
+
+#[test]
+fn localized_labels_render_japanese_heading_weekdays_days_and_nav() {
+    struct JaApp {
+        picker: DatePickerState,
+    }
+    fn ja_view(s: &JaApp, _: &mut Cx<JaApp>) -> El {
+        let k = Kit::neutral(true);
+        let ja = DateLabels::new()
+            .months(["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"])
+            .weekdays_short(["日", "月", "火", "水", "木", "金", "土"])
+            .weekdays_full(["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"])
+            .month_title_pattern("{year}年{month}")
+            .day_label_pattern("{year}年{month}{day}日 ({weekday})")
+            .prev_year("前年")
+            .prev_month("前月")
+            .next_month("翌月")
+            .next_year("翌年")
+            .calendar("カレンダー");
+        col()
+            .padding(16.0)
+            .child(DatePicker::new(&s.picker).key("jcal").labels(ja).build(&k))
+    }
+
+    let d = DateValue::new(2026, 4, 15).unwrap();
+    let mut rt = Runtime::new(
+        JaApp { picker: DatePickerState::new(Some(d)) },
+        ja_view,
+        (360.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let find = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
+    };
+
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("2026年4月")));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("日")));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("水")));
+    assert_eq!(find("jcal-grid").label.as_deref(), Some("カレンダー, 2026年4月"));
+    assert_eq!(find("jcal-prev-year").label.as_deref(), Some("前年"));
+    assert_eq!(find("jcal-prev-month").label.as_deref(), Some("前月"));
+    assert_eq!(find("jcal-next-month").label.as_deref(), Some("翌月"));
+    assert_eq!(find("jcal-next-year").label.as_deref(), Some("翌年"));
+    assert_eq!(find("jcal-wd-0").label.as_deref(), Some("日曜日"));
+    assert_eq!(find("jcal-wd-3").label.as_deref(), Some("水曜日"));
+    assert_eq!(find("jcal-day-2026-04-15").label.as_deref(), Some("2026年4月15日 (水曜日)"));
+}

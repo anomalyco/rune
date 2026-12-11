@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+use super::labels::DateLabels;
 use super::value::{DateValue, MAX_YEAR, MIN_YEAR, Weekday};
 
 /// Predicate for disabling individual dates (for example weekends or holidays).
@@ -97,6 +98,11 @@ impl CalendarMonth {
         out.push_str(name);
         write!(out, " {:04}", self.year).ok();
         out
+    }
+
+    /// Formatted heading using localized `labels` (for example `"April 2026"` or `"2026年4月"`).
+    pub fn title_with(self, labels: &DateLabels) -> String {
+        labels.month_title(self)
     }
 }
 

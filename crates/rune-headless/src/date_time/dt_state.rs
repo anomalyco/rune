@@ -1,5 +1,6 @@
 //! State container and segment-editing operations for [`DateTimeField`](super::DateTimeField).
 
+use super::labels::DateLabels;
 use super::machine::{
     Change, DateTimeSegment, DateTimeSpec, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
     apply_no_effect, next_field_id,
@@ -345,11 +346,14 @@ impl DateTimeFieldState {
         &self,
         seg: DateTimeSegment,
         spec: &DateTimeSpec,
+        labels: Option<&DateLabels>,
     ) -> FormattedSegment {
         let typing = self.phase.typing_for(seg);
         match seg {
-            DateTimeSegment::Date(dseg) => self.slots.format_segment(dseg, typing),
-            DateTimeSegment::Time(tseg) => self.time.format_segment(tseg, spec.time.cycle, typing),
+            DateTimeSegment::Date(dseg) => self.slots.format_segment(dseg, typing, labels),
+            DateTimeSegment::Time(tseg) => {
+                self.time.format_segment(tseg, spec.time.cycle, typing, labels)
+            }
         }
     }
 }
