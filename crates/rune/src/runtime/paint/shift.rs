@@ -168,7 +168,7 @@ pub(in crate::runtime) fn inh_key_from_base(
 }
 
 /// Populates `ShiftRec` for node `i` after it painted itself.
-pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
+pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unquantized_tri: bool) {
     let s = rt.env.scale;
     let n = &rt.tree.nodes[i];
     let cull = [
@@ -202,6 +202,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && (info.r[3] - info.r[1]).fract() == 0.0
         && info.r.iter().all(|&v| pixel_snap::quantize_px(v) == v);
     let mut shift_vis = common_ok
+        && !unquantized_tri
         && info.can_snap
         && !info.gliding
         && (!info.isolate || info.visible)

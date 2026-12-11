@@ -33,6 +33,10 @@ pub(in crate::runtime) enum RectSnap {
 /// `El::non_scaling_strokes`, else `k_px`). When `direct_turn` is `Some((angle, pivot))`,
 /// geometry and gradients rotate clockwise by `angle` radians about `pivot` (device px) directly
 /// without opening an offscreen layer.
+///
+/// Returns `true` when any emitted instance uses non-quantized local or window coordinates (such
+/// as expanded stroke triangles, gradient triangle meshes, or `!quantize` geometry) whose `f32`
+/// vertex placement is not associative under `Instance::translate_geometry` scroll shifts.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_shape(
     out: &mut Vec<Instance>,
@@ -48,7 +52,7 @@ pub(in crate::runtime) fn push_shape(
     clip: [f32; 4],
     fade: [f32; 4],
     mut outlines: Option<&mut crate::text::outline::OutlineStore>,
-) {
+) -> bool {
     let quantize = direct_turn.is_none() && !matches!(rect_snap, RectSnap::Exact { .. });
     let turn_sc = direct_turn.map(|(angle, pivot)| {
         let (sin, cos) = angle.sin_cos();
@@ -87,8 +91,10 @@ pub(in crate::runtime) fn push_shape(
             fade: [0; 4],
         });
     };
+    let mut unquantized = false;
     for op in &shape.ops {
         let before = out.len();
+        let mut op_unquantized = false;
         'op: {
             match op {
                 Op::Stroke { points, closed, width, cap, color } => {
@@ -105,6 +111,7 @@ pub(in crate::runtime) fn push_shape(
                         let join = if *cap == LineCap::Round { crate::shape::LineJoin::Round } else { crate::shape::LineJoin::Bevel };
                         let style = crate::shape::StrokeStyle::new().with_cap(*cap).with_join(join);
                         push_expanded_stroke(out, points, *closed, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
+                        op_unquantized = true;
                     }
                 }
                 Op::Segment { a, b, width, cap, color } => {
@@ -118,6 +125,7 @@ pub(in crate::runtime) fn push_shape(
                     } else {
                         let style = crate::shape::StrokeStyle::new().with_cap(*cap).with_join(crate::shape::LineJoin::Bevel);
                         push_expanded_stroke(out, &pts, false, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
+                        op_unquantized = true;
                     }
                 }
                 Op::Hidden => push_hidden(out),
@@ -135,6 +143,7 @@ pub(in crate::runtime) fn push_shape(
                         push_stroke_segments(out, points, *closed, *width * stroke_k_px * 0.5, style.cap() == LineCap::Round, quantize, &at, fill, clip, fade);
                     } else {
                         push_expanded_stroke(out, points, *closed, *width, style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
+                        op_unquantized = true;
                     }
                 }
                 Op::Fill { points, color, anti_alias } => {
@@ -250,18 +259,21 @@ pub(in crate::runtime) fn push_shape(
                     gradient::push_gradient_triangles(
                         out, points, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
                     );
+                    op_unquantized = true;
                 }
                 Op::FillCompoundGradient { contours, rule, gradient } => {
                     let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
                     gradient::push_gradient_triangles(
                         out, &verts, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
                     );
+                    op_unquantized = true;
                 }
                 Op::FillAreaGradient { area, gradient } => {
                     let (verts, tris) = area.triangles();
                     gradient::push_gradient_triangles(
                         out, verts, tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
                     );
+                    op_unquantized = true;
                 }
                 Op::RectGradient { rect, radii, gradient } => {
                     let [_, _, rw, rh] = *rect;
@@ -286,13 +298,18 @@ pub(in crate::runtime) fn push_shape(
                     gradient::push_gradient_triangles(
                         out, &pts, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
                     );
+                    op_unquantized = true;
                 }
             }
+        }
+        if out.len() > before && (op_unquantized || !quantize) {
+            unquantized = true;
         }
         if fixed && out.len() == before {
             push_hidden(out);
         }
     }
+    unquantized
 }
 fn resolve_rect_edges(rect: &[f32; 4], origin: [f32; 2], k: [f32; 2], rect_snap: RectSnap) -> [f32; 4] {
     let [rx, ry, rw, rh] = *rect;

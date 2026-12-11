@@ -268,7 +268,7 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     s: f32,
     srgb: bool,
     outlines: Option<&mut crate::text::outline::OutlineStore>,
-) {
+) -> bool {
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
     let k_px = a.sc * s;
@@ -307,11 +307,11 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else if a.draw < 1.0 {
-        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else {
-        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     }
 }
 
@@ -623,9 +623,9 @@ impl RuntimeCore {
             }
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             let scratch_start = scratch.len();
-            if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
-            }
+            let unquantized_tri = new_shape.as_deref().is_some_and(|shape| {
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
+            });
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
@@ -643,7 +643,7 @@ impl RuntimeCore {
             patches.push(LoopShapePatch {
                 node_idx: i, node_id: n.id, node_epoch: n.epoch, rev: spliced_rev,
                 shape_size: slot.emit.shape_size, staged_shape: new_shape, new_overlaps,
-                abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
+                unquantized_tri, abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
             });
         }
 
@@ -699,7 +699,7 @@ impl RuntimeCore {
                 slot.had_overlaps = p.new_overlaps;
             }
             self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
+            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.unquantized_tri);
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
@@ -731,6 +731,7 @@ struct LoopShapePatch {
     shape_size: [f32; 2],
     staged_shape: Option<std::rc::Rc<crate::Shape>>,
     new_overlaps: bool,
+    unquantized_tri: bool,
     abs_start: usize,
     abs_end: usize,
     scratch_start: usize,
