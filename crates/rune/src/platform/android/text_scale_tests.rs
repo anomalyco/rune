@@ -322,7 +322,7 @@ fn kotlin_host_forwards_configuration_font_scale_at_startup_and_live() {
         .find("override fun onAttachedToWindow()")
         .expect("RuneView onAttachedToWindow");
     let init_body = &view_src[init_start..init_start + init_end];
-    let native_init_pos = init_body.find("nativeInit()").expect("nativeInit in init");
+    let native_init_pos = init_body.find("nativeInit(").expect("nativeInit in init");
     let sync_pos = init_body.find("syncTextScale()").expect("syncTextScale in init");
     assert!(
         native_init_pos < sync_pos,
