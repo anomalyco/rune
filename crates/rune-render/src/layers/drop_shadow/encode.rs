@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::gpu::CompositeBindRef;
-use crate::layers::{Target, TargetEncodeSync};
+use crate::layers::Target;
+use crate::layers::encode::TargetEncodeSync;
 use crate::pass::ActivePass;
 use crate::{BlendMode, Renderer};
 

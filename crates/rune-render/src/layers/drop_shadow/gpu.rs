@@ -12,7 +12,8 @@ use super::{
     build_composite_plan, canon_bits, push_blur_pass_uniforms,
 };
 use super::pipelines::{DropShadowPipelines, make_accum_texture, make_r8_texture};
-use crate::layers::{Disposition, Planned, TargetEncodeSync, union};
+use crate::layers::encode::TargetEncodeSync;
+use crate::layers::{Disposition, Planned, union};
 use crate::{Blend, BlendMode, Instance, Kind, Renderer};
 
 /// Bucket granularity for `R8Unorm` alpha-blur textures (matches `layer_blur::WORK_BUCKET`).
