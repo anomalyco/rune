@@ -350,6 +350,17 @@ fn memo_and_region_rebuild_when_system_chrome_changes_leaving_unrelated_memos_ca
             .child(static_memo)
     }
 
+    struct Seeded {
+        fullscreen: SystemChrome,
+    }
+
+    fn seeded_view(s: &Seeded, cx: &mut Cx<Seeded>) -> El {
+        memo("seeded-chrome", 0u32, || {
+            let key = if cx.system_chrome() == s.fullscreen { "seeded-ok" } else { "seeded-miss" };
+            col().child(el().key(key).size(10.0, 10.0))
+        })
+    }
+
     let warnings_before = crate::memo::region_warnings().len();
     let mut rt = Runtime::new(
         S {
@@ -432,13 +443,8 @@ fn memo_and_region_rebuild_when_system_chrome_changes_leaving_unrelated_memos_ca
 
     // Seeding initial host preferences keeps Cx::system_chrome() in sync before frame 1.
     let mut seeded = Runtime::new(
-        (),
-        |_: &(), cx: &mut Cx<()>| {
-            memo("seeded-chrome", 0u32, || {
-                let key = if cx.system_chrome() == fullscreen { "seeded-ok" } else { "seeded-miss" };
-                col().child(el().key(key).size(10.0, 10.0))
-            })
-        },
+        Seeded { fullscreen },
+        seeded_view,
         (200.0, 100.0),
         Env::default(),
     );
