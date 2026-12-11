@@ -16,6 +16,7 @@ mod dpi_drag;
 pub(crate) mod drop_target;
 mod frame;
 mod hide_now;
+pub(crate) mod input_pane;
 pub(crate) mod jump_list;
 pub(crate) mod layered;
 mod minmaxinfo;

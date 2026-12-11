@@ -49,6 +49,7 @@ impl Host {
     /// One owed piece, unless input waits; true while more are owed, so the loop turns again.
     pub(in crate::window) fn post_frame_turn(&mut self) -> bool {
         self.wake_direct_manipulation_if_pending();
+        self.wake_input_pane_if_pending();
         if !self.post_frame_owed() { return false; }
         if input_waiting() { return true; }
         match self.chores {

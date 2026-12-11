@@ -505,6 +505,7 @@ impl Host {
                 span_note("startup.hook.session_lock", session_lock.name());
             }
         }
+        self.install_windows_input_pane();
     }
 
     pub(in crate::window) fn place(&mut self, event_loop: &ActiveEventLoop, request: crate::windows::PlaceRequest) {

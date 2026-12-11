@@ -91,7 +91,14 @@ impl Host {
             self.apply_frame_latency(next);
         }
         #[cfg(target_os = "windows")]
-        self.sync_subpixel_order();
+        {
+            self.sync_subpixel_order();
+            if self.sync_windows_input_pane_inset()
+                && let Some(l) = self.win.as_ref()
+            {
+                l.request_redraw();
+            }
+        }
         self.note_edr_screen_change();
     }
 
@@ -156,7 +163,10 @@ impl Host {
             #[cfg(target_os = "windows")]
             self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
             #[cfg(target_os = "windows")]
-            self.cancel_direct_manipulation();
+            {
+                self.cancel_direct_manipulation();
+                self.reset_windows_input_pane_inset();
+            }
             return;
         }
         #[cfg(target_os = "windows")]
@@ -164,6 +174,10 @@ impl Host {
             dm.resize(size.width, size.height);
         }
         let origin_moved = sync_screen_origin_core(app.rt_mut(), &l.window);
+        #[cfg(target_os = "windows")]
+        let kb_inset_changed = self.sync_windows_input_pane_inset();
+        #[cfg(not(target_os = "windows"))]
+        let kb_inset_changed = false;
         #[cfg(target_os = "windows")]
         if maximize_changed {
             self.sync_window_backdrop(true);
@@ -189,7 +203,7 @@ impl Host {
         }
         let viewport = (target_w as f32 / scale, target_h as f32 / scale);
         if !resized && viewport == app.rt().window_viewport() && scale == app.rt().window_scale() {
-            if restored || origin_moved || app.rt().stale() || self.frame_hold.is_holding() {
+            if restored || origin_moved || kb_inset_changed || app.rt().stale() || self.frame_hold.is_holding() {
                 l.request_redraw();
                 let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
             }
@@ -310,6 +324,12 @@ impl Host {
         }
         #[cfg(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
         self.sync_subpixel_order();
+        #[cfg(target_os = "windows")]
+        if self.sync_windows_input_pane_inset()
+            && let Some(l) = self.win.as_ref()
+        {
+            l.request_redraw();
+        }
         self.note_edr_screen_change();
     }
 }

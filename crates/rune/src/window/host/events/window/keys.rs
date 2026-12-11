@@ -152,6 +152,8 @@ impl Host {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }
+        #[cfg(target_os = "windows")]
+        self.sync_windows_input_pane_focus();
     }
 
     pub(super) fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
@@ -164,6 +166,10 @@ impl Host {
             )
         {
             return;
+        }
+        #[cfg(target_os = "windows")]
+        if event.state == ElementState::Pressed {
+            self.note_windows_hardware_key();
         }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;

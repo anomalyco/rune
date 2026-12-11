@@ -101,6 +101,7 @@ impl Host {
                 }
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
+                w.native.input_pane.clear();
                 w.native.native_views.detach_all();
                 self.menus.detach_window();
                 crate::platform::win32::destroy_window_now(&w.window);
@@ -108,6 +109,8 @@ impl Host {
             }
             self.clear_native_handle();
         }
+        #[cfg(target_os = "windows")]
+        self.reset_windows_input_pane_inset();
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
         self.settle_trace_presents();

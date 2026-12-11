@@ -339,7 +339,7 @@ impl RuntimeCore {
     /// Returns `None` when no editable field is focused, or when the focused field is read-only,
     /// disabled, authored-hidden, or exiting.
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "ios", test)),
+        not(any(target_os = "android", target_os = "ios", target_os = "windows", test)),
         allow(dead_code)
     )]
     pub(crate) fn focused_editable_input(&self) -> Option<(crate::InputMode, bool, bool)> {
@@ -375,7 +375,7 @@ impl RuntimeCore {
     /// kept focus.
     #[inline]
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "ios", test)),
+        not(any(target_os = "android", target_os = "ios", target_os = "windows", test)),
         allow(dead_code)
     )]
     pub(crate) fn take_field_tap(&mut self) -> bool {
