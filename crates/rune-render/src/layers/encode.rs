@@ -242,7 +242,7 @@ impl Renderer {
                 self.layers.element_shaders.as_ref().unwrap().encode(encoder, shader, &target.view);
             }
             if let Some(blur) = &target.blur {
-                self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
+                self.layers.blur.as_ref().unwrap().encode(encoder, blur, &self.layers.blur_pool, &target.view);
             }
             if l.drop_shadow.is_some() {
                 self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);

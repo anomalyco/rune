@@ -72,6 +72,7 @@ impl Renderer {
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
+            self.layers.release_blur_pool();
             self.layers.trim_retained(0);
         } else {
             let mut tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
@@ -95,6 +96,15 @@ impl Renderer {
                 max_dim,
                 self.max_texture_dim,
             );
+            // Release shared blur scratch before committing new targets when no layer blurs this
+            // frame so peak texture residency never holds stale scratch alongside new targets.
+            let has_render_blur = self.layers.plan.iter().enumerate().any(|(i, l)| {
+                l.blur > 0.0
+                    && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
+            });
+            if !has_render_blur {
+                self.layers.release_blur_pool();
+            }
             self.commit(device);
             self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging);
@@ -285,6 +295,53 @@ impl Renderer {
     fn paint_layers(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
         let stamp = self.layers.frame_stamp;
         let ctx = self.descriptor_ctx(staging);
+        let mut blur_primary: Option<([f32; 2], [u32; 2])> = None;
+        let mut blur_work: Option<([f32; 2], [u32; 2])> = None;
+        for index in 0..self.layers.plan.len() {
+            let l = self.layers.plan[index];
+            if l.blur <= 0.0 {
+                continue;
+            }
+            let Disposition::Render { rect, .. } = self.layers.planner.dispositions[index] else {
+                continue;
+            };
+            let Some(t) = self.layers.targets[index].as_ref() else {
+                continue;
+            };
+            if t.skip_render {
+                continue;
+            }
+            let size = [rect[2], rect[3]];
+            let sigma = l.blur.clamp(0.001, layer_blur::MAX_SIGMA);
+            let reduced = layer_blur::reduced_extent(size, sigma);
+            let cap = [t.texture.width(), t.texture.height()];
+            blur_primary = Some(match blur_primary {
+                Some((n, c)) => (
+                    [n[0].max(reduced[0]), n[1].max(reduced[1])],
+                    [c[0].max(cap[0]), c[1].max(cap[1])],
+                ),
+                None => (reduced, cap),
+            });
+            if reduced != size {
+                blur_work = Some(match blur_work {
+                    Some((n, c)) => (
+                        [n[0].max(reduced[0]), n[1].max(reduced[1])],
+                        [c[0].max(cap[0]), c[1].max(cap[1])],
+                    ),
+                    None => (reduced, cap),
+                });
+            }
+        }
+        if let Some((primary_need, primary_cap)) = blur_primary {
+            let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
+            let (allocs, invalidated) = self.layers.blur_pool.prepare(device, pipeline, primary_need, primary_cap, blur_work);
+            self.layers.allocations += u64::from(allocs);
+            if invalidated {
+                self.layers.clear_stale_blur_pool_bindings();
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.layers.watch_peak();
+        }
         for index in 0..self.layers.plan.len() {
             let l = self.layers.plan[index];
             match self.layers.planner.dispositions[index] {
@@ -327,13 +384,13 @@ impl Renderer {
                     if !skip_render {
                         if l.blur > 0.0 {
                             let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
+                            let pool = &self.layers.blur_pool;
                             if t.blur.is_none() {
-                                t.blur = Some(pipeline.scratch(device, &t.texture, [rect[2], rect[3]], l.blur));
-                                self.layers.allocations += 1;
+                                t.blur = Some(pipeline.scratch(device, &t.texture, pool));
                             }
-                            self.layers.allocations += u64::from(t.blur.as_mut().unwrap().prepare(
-                                device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
-                            ));
+                            t.blur.as_mut().unwrap().prepare(
+                                device, pipeline, staging, pool, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
+                            );
                         }
                         self.layers.slabs.write_projection_cached(slot, rect, ctx, &mut self.layers.descriptor_commit);
                     }
