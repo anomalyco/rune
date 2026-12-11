@@ -72,6 +72,7 @@ open class RuneView @JvmOverloads constructor(
     private var surfaceSecure = false
     private var surfaceAttached = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
+    private var mousePrimaryPressed = false
     private var votedRefreshHz: Float = 0f
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -902,6 +903,8 @@ open class RuneView @JvmOverloads constructor(
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 if (count <= 0) return false
+                mousePrimaryPressed = event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE &&
+                    (event.buttonState and MotionEvent.BUTTON_PRIMARY) != 0
                 emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
                 return true
             }
@@ -942,13 +945,18 @@ open class RuneView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_UP -> {
                 if (count <= 0) return false
+                val isPrimaryMouseRelease = mousePrimaryPressed
+                mousePrimaryPressed = false
                 emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
-                if ((flags and FLAG_CANCELED) == 0) {
+                if ((flags and FLAG_CANCELED) == 0 &&
+                    (event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE || isPrimaryMouseRelease)
+                ) {
                     performClick()
                 }
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                mousePrimaryPressed = false
                 val t = event.eventTime
                 for (p in 0 until count) {
                     emitPointerSample(MotionEvent.ACTION_CANCEL, flags, event, p, event.getX(p), event.getY(p), t)
@@ -1015,8 +1023,18 @@ open class RuneView @JvmOverloads constructor(
                 }
                 val button = event.actionButton
                 if (button == 0) return super.onGenericMotionEvent(event)
+                val pressed = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                if (pressed) {
+                    if (button == MotionEvent.BUTTON_PRIMARY) {
+                        mousePrimaryPressed = true
+                    }
+                } else if (button == MotionEvent.BUTTON_PRIMARY) {
+                    mousePrimaryPressed = event.buttonState == 0
+                } else if (event.buttonState == 0) {
+                    mousePrimaryPressed = false
+                }
                 nativeMouseButton(
-                    event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS,
+                    pressed,
                     event.getPointerId(0),
                     button,
                     event.getX(0),
@@ -1126,6 +1144,7 @@ open class RuneView @JvmOverloads constructor(
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceAttached = false
+        mousePrimaryPressed = false
         votedRefreshHz = 0f
         selectionOverlay.dismissAll()
         cancelFrame()
@@ -1541,6 +1560,7 @@ open class RuneView @JvmOverloads constructor(
     }
 
     fun onPause() {
+        mousePrimaryPressed = false
         clearRefreshRateVote(holder.surface)
         selectionOverlay.dismissAll()
         cancelFrame()
@@ -1642,6 +1662,7 @@ open class RuneView @JvmOverloads constructor(
     private fun teardownViewCallbacks() {
         detached = true
         unregisterComponentCallbacks()
+        mousePrimaryPressed = false
         imeEnabled = false
         imeAutofillHint = null
         imeAutofillOff = false

@@ -126,6 +126,7 @@ impl Drop for AttachGuard<'_> {
             let follow = machine::step(&mut self.host.state, Event::SurfaceDestroyed);
             for next in follow {
                 match next {
+                    Effect::PointerCancel => self.host.stack.cancel_pointer(),
                     Effect::CancelFrame => {
                         #[cfg(feature = "accessibility")]
                         self.host.a11y.reset_throttle();

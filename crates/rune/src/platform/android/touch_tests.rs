@@ -400,17 +400,52 @@ fn android_wheel_scrolls_vertical_horizontal_custom_handler_wheel_line_and_ctrl_
     assert_eq!(rt.state.wheels.len(), 1, "consumed Ctrl+wheel pinch must not also deliver on_wheel");
 }
 
+fn drive_android_stack(
+    m: &mut super::machine::State,
+    st: &mut super::stack::PageStack,
+    ev: super::machine::Event,
+) -> Vec<super::machine::Effect> {
+    use super::machine::Effect;
+    let fx: Vec<_> = super::machine::step(m, ev).into_iter().collect();
+    for effect in &fx {
+        match effect {
+            Effect::AttachSurface { viewport, scale } => st.set_viewport(*viewport, *scale),
+            Effect::SetActive(active) => st.set_host_focused(*active),
+            Effect::PointerHover { x, y, telemetry } => st.pointer_hover(*x, *y, *telemetry),
+            Effect::PointerMove { x, y, telemetry } => st.pointer_move(*x, *y, *telemetry),
+            Effect::PointerButton { x, y, button, pressed, telemetry } => {
+                st.mouse_button(*x, *y, *button, *pressed, *telemetry);
+            }
+            Effect::PointerCancel => st.cancel_pointer(),
+            Effect::PointerLeave => st.pointer_leave(),
+            Effect::Wheel(wheel) => st.wheel(*wheel),
+            _ => {}
+        }
+    }
+    fx
+}
+
+fn mouse_touch_ev(scale: f32, action: i32, btn: i32, x_dp: f32, y_dp: f32, t: i64) -> super::machine::Event {
+    super::machine::Event::Touch {
+        action, flags: 0, pointer_id: 0, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t,
+        telemetry: super::touch::RawAndroidTouchTelemetry {
+            tool_type: super::touch::TOOL_TYPE_MOUSE,
+            button_state: btn,
+            ..Default::default()
+        },
+    }
+}
+
 #[test]
 fn android_mouse_buttons_dedup_right_click_middle_click_drag_and_hover_cursor() {
     use std::sync::{Arc, Mutex};
-    use super::machine::{Effect, Event, State, step};
+    use super::machine::{Event, State};
     use super::stack::PageStack;
     use super::touch::{
         BUTTON_BACK, BUTTON_FORWARD, BUTTON_PRIMARY, BUTTON_SECONDARY, BUTTON_STYLUS_PRIMARY,
         BUTTON_TERTIARY, POINTER_ICON_ARROW, POINTER_ICON_GRAB, POINTER_ICON_GRABBING,
         POINTER_ICON_HAND, POINTER_ICON_NULL, POINTER_ICON_TEXT, RawAndroidMouseButton,
-        RawAndroidTouchTelemetry, TOOL_TYPE_MOUSE, android_button_to_pointer,
-        cursor_to_android_pointer_icon,
+        android_button_to_pointer, cursor_to_android_pointer_icon,
     };
     use crate::el::Cursor;
     use crate::{App, AppSpec, PointerButton, WindowSpec};
@@ -459,26 +494,9 @@ fn android_mouse_buttons_dedup_right_click_middle_click_drag_and_hover_cursor() 
     stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
 
     let mut machine = State::default();
-    let drive = |m: &mut State, st: &mut PageStack, ev: Event| {
-        for fx in step(m, ev) {
-            match fx {
-                Effect::AttachSurface { viewport, scale } => st.set_viewport(viewport, scale),
-                Effect::PointerHover { x, y, telemetry } => st.pointer_hover(x, y, telemetry),
-                Effect::PointerMove { x, y, telemetry } => st.pointer_move(x, y, telemetry),
-                Effect::PointerButton { x, y, button, pressed, telemetry } => st.mouse_button(x, y, button, pressed, telemetry),
-                Effect::PointerCancel => st.cancel_pointer(),
-                Effect::PointerLeave => st.pointer_leave(),
-                Effect::Wheel(wheel) => st.wheel(wheel),
-                _ => {}
-            }
-        }
-    };
-
+    let drive = drive_android_stack;
     let scale = 2.0f32;
-    let mouse_ev = |action: i32, btn: i32, x: f32, y: f32, t: i64| Event::Touch {
-        action, flags: 0, pointer_id: 0, x_px: x * scale, y_px: y * scale, time_ms: t,
-        telemetry: RawAndroidTouchTelemetry { tool_type: TOOL_TYPE_MOUSE, button_state: btn, ..Default::default() },
-    };
+    let mouse_ev = |action, btn, x, y, t| mouse_touch_ev(scale, action, btn, x, y, t);
     let btn_ev = |pressed: bool, bit: i32, x: f32, y: f32| Event::MouseButton(RawAndroidMouseButton {
         pressed, pointer_id: 0, button_bit: bit, x_px: x * scale, y_px: y * scale,
     });
@@ -567,6 +585,7 @@ fn android_scroll_mouse_button_and_hover_reject_detached_destroyed_and_unattache
     assert_eq!(s.mouse_buttons, BUTTON_SECONDARY);
 
     let detach_fx: Vec<_> = step(&mut s, Event::DetachForConfigChange).into_iter().collect();
+    assert!(detach_fx.contains(&Effect::PointerCancel), "detaching with held button must cancel pointer capture");
     assert!(detach_fx.contains(&Effect::DetachHost));
     assert_eq!(s.mouse_buttons, 0, "detaching must clear held mouse buttons");
 
@@ -581,4 +600,174 @@ fn android_scroll_mouse_button_and_hover_reject_detached_destroyed_and_unattache
     assert!(step(&mut s, scroll).is_empty());
     assert!(step(&mut s, btn_down).is_empty());
     assert!(step(&mut s, hover).is_empty());
+}
+
+#[test]
+fn android_mouse_hover_click_drag_and_wheel_share_logical_coordinates_at_2x_zoom() {
+    use std::sync::{Arc, Mutex};
+    use super::machine::{Event, State};
+    use super::stack::PageStack;
+    use super::touch::{BUTTON_PRIMARY, RawAndroidScroll};
+    use crate::el::{Cursor, PointerEvent, Tx};
+    use crate::{App, AppSpec, WheelEvent, WindowSpec};
+
+    #[derive(Default)]
+    struct Log { moves: Vec<PointerEvent>, clicks: Vec<Option<PointerEvent>>, wheels: Vec<WheelEvent> }
+    #[derive(Default)]
+    struct AppS { log: Arc<Mutex<Log>> }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let log_init = Arc::clone(&log);
+    let app = App::new(AppSpec::new("ZoomMouse", (360.0, 640.0), AppS::default, |_, cx: &mut Cx<AppS>| {
+        cx.zoom(2.0);
+        col().size(180.0, 320.0)
+            .child(el().key("top").size(180.0, 80.0).hit())
+            .child(
+                el().key("target").size(180.0, 100.0).hit().cursor(Cursor::Pointer)
+                    .on_pointer_move_local(|s: &mut AppS, ev: PointerEvent, _| s.log.lock().unwrap().moves.push(ev))
+                    .on_press(|s: &mut AppS, tx: &mut Tx| s.log.lock().unwrap().clicks.push(tx.press_point()))
+                    .on_wheel(|s: &mut AppS, ev: WheelEvent, _| { s.log.lock().unwrap().wheels.push(ev); true }),
+            )
+    }))
+    .init(move || AppS { log: log_init });
+
+    let mut stack = PageStack::new(Arc::new(|| {}));
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+
+    let (mut machine, scale) = (State::default(), 2.0f32);
+    let mouse_ev = |a, b, x, y, t| mouse_touch_ev(scale, a, b, x, y, t);
+    drive_android_stack(&mut machine, &mut stack, Event::Started);
+    drive_android_stack(&mut machine, &mut stack, Event::Resumed);
+    drive_android_stack(&mut machine, &mut stack, Event::SurfaceCreated { width_px: 720, height_px: 1280, scale, dark: true });
+    stack.step_top_frame(0.0);
+    assert_eq!(stack.top_runtime_core().unwrap().zoom(), 2.0);
+
+    // Window dp (120, 220) at 2.0x zoom maps to logical view (60, 110) and target-local (60, 30).
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_HOVER_MOVE, 0, 120.0, 220.0, 10));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(stack.top_cursor(), Cursor::Pointer);
+    assert_eq!(stack.top_runtime_core().unwrap().pointer(), Some((60.0, 110.0)));
+    let hover = *log.lock().unwrap().moves.last().expect("hover move delivered");
+    assert_eq!((hover.window_x, hover.window_y, hover.x, hover.y), (60.0, 110.0, 60.0, 30.0));
+
+    // Primary click at the exact same window dp lands on the exact same logical and local coordinate.
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 120.0, 220.0, 20));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_UP, 0, 120.0, 220.0, 30));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(stack.top_runtime_core().unwrap().pointer(), Some((60.0, 110.0)));
+    let click = log.lock().unwrap().clicks.pop().flatten().expect("click press_point");
+    assert_eq!((click.window_x, click.window_y, click.x, click.y), (60.0, 110.0, 60.0, 30.0));
+
+    // Mouse drag move to window dp (140, 250) lands on logical view (70, 125) and local (70, 45).
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 120.0, 220.0, 40));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_MOVE, BUTTON_PRIMARY, 140.0, 250.0, 50));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(stack.top_runtime_core().unwrap().pointer(), Some((70.0, 125.0)));
+    let drag_move = *log.lock().unwrap().moves.last().expect("drag move delivered");
+    assert_eq!((drag_move.window_x, drag_move.window_y, drag_move.x, drag_move.y, drag_move.pressing), (70.0, 125.0, 70.0, 45.0, true));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_UP, 0, 140.0, 250.0, 60));
+    stack.step_top_frame(1.0 / 60.0);
+
+    // Wheel at window dp (120, 220) lands on the exact same logical (60, 110) and local (60, 30) coordinate.
+    drive_android_stack(&mut machine, &mut stack, Event::Scroll(RawAndroidScroll {
+        x_px: 120.0 * scale, y_px: 220.0 * scale, h_scroll: 0.0, v_scroll: -1.0,
+        h_factor_px: 64.0 * scale, v_factor_px: 64.0 * scale, meta_state: 0,
+    }));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(stack.top_runtime_core().unwrap().pointer(), Some((60.0, 110.0)));
+    let wheel = *log.lock().unwrap().wheels.last().expect("wheel delivered");
+    assert_eq!((wheel.x, wheel.y), (60.0, 30.0));
+    assert_eq!((hover.x, hover.y), (click.x, click.y));
+    assert_eq!((click.x, click.y), (wheel.x, wheel.y));
+}
+
+#[test]
+fn android_surface_loss_mid_mouse_drag_cancels_pointer_capture_and_recovers() {
+    use std::sync::{Arc, Mutex};
+    use super::machine::{Effect, Event, State};
+    use super::stack::PageStack;
+    use super::touch::BUTTON_PRIMARY;
+    use crate::el::{Drag, Phase};
+    use crate::{App, AppSpec, WindowSpec};
+
+    #[derive(Default)]
+    struct Log { drags: Vec<(Phase, bool)>, clicks: usize }
+    #[derive(Default)]
+    struct AppS { log: Arc<Mutex<Log>> }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let log_init = Arc::clone(&log);
+    let app = App::new(AppSpec::new("SurfaceDrag", (360.0, 640.0), AppS::default, |_, _| {
+        col().size(360.0, 640.0)
+            .child(
+                el().key("drag").size(360.0, 200.0).hit()
+                    .on_drag(|s: &mut AppS, d: &mut Drag, _| s.log.lock().unwrap().drags.push((d.phase, d.cancelled()))),
+            )
+            .child(el().key("btn").size(360.0, 100.0).hit().on_press(|s: &mut AppS| s.log.lock().unwrap().clicks += 1))
+    }))
+    .init(move || AppS { log: log_init });
+
+    let mut stack = PageStack::new(Arc::new(|| {}));
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+
+    let (mut machine, scale) = (State::default(), 2.0f32);
+    let mouse_ev = |a, b, x, y, t| mouse_touch_ev(scale, a, b, x, y, t);
+    drive_android_stack(&mut machine, &mut stack, Event::Started);
+    drive_android_stack(&mut machine, &mut stack, Event::Resumed);
+    drive_android_stack(&mut machine, &mut stack, Event::SurfaceCreated { width_px: 720, height_px: 1280, scale, dark: true });
+    stack.step_top_frame(0.0);
+
+    // Start and move an active primary mouse drag, then lose the surface mid-drag.
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 100.0, 80.0, 10));
+    stack.step_top_frame(1.0 / 60.0);
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_MOVE, BUTTON_PRIMARY, 160.0, 100.0, 20));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(machine.mouse_buttons, BUTTON_PRIMARY);
+    assert!(stack.top_runtime_core().unwrap().pressing());
+    assert_eq!(log.lock().unwrap().drags, [(Phase::Down, false), (Phase::Move, false)]);
+
+    let loss_fx = drive_android_stack(&mut machine, &mut stack, Event::SurfaceDestroyed);
+    assert!(loss_fx.contains(&Effect::PointerCancel), "SurfaceDestroyed mid-drag must emit PointerCancel");
+    assert!(loss_fx.contains(&Effect::DetachSurface));
+    assert_eq!(machine.mouse_buttons, 0);
+    assert!(!stack.top_runtime_core().unwrap().pressing(), "pointer capture must not stay stuck");
+
+    // Recreate the surface: drag gets cancelled Up, late moves do not resume it, fresh clicks work.
+    drive_android_stack(&mut machine, &mut stack, Event::SurfaceCreated { width_px: 720, height_px: 1280, scale, dark: true });
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().drags, [(Phase::Down, false), (Phase::Move, false), (Phase::Up, true)]);
+
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_MOVE, 0, 180.0, 110.0, 30));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().drags.len(), 3, "stale drag must not keep receiving moves after surface loss");
+
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 100.0, 250.0, 40));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_UP, 0, 100.0, 250.0, 50));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().clicks, 1, "fresh click must succeed after surface recreation");
+
+    // Pause and Destroy while holding a button also emit PointerCancel cleanly.
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 100.0, 80.0, 60));
+    stack.step_top_frame(1.0 / 60.0);
+    let pause_fx = drive_android_stack(&mut machine, &mut stack, Event::Paused);
+    assert!(pause_fx.contains(&Effect::PointerCancel), "Paused mid-drag must emit PointerCancel");
+    assert_eq!(machine.mouse_buttons, 0);
+    assert!(!stack.top_runtime_core().unwrap().pressing());
+    drive_android_stack(&mut machine, &mut stack, Event::Resumed);
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(
+        log.lock().unwrap().drags,
+        [(Phase::Down, false), (Phase::Move, false), (Phase::Up, true), (Phase::Down, false), (Phase::Up, true)],
+        "PointerCancel + SetActive(false) must deliver cancelled Up exactly once",
+    );
+
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 100.0, 80.0, 70));
+    let destroy_fx = drive_android_stack(&mut machine, &mut stack, Event::Destroy);
+    assert!(destroy_fx.contains(&Effect::PointerCancel), "Destroy mid-drag must emit PointerCancel");
+    assert!(destroy_fx.contains(&Effect::Shutdown));
+    assert_eq!(machine.mouse_buttons, 0);
 }

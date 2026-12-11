@@ -407,6 +407,12 @@ pub(crate) fn decode_android_scroll(raw: RawAndroidScroll, scale: f32) -> Option
     Some(AndroidWheel { x, y, dx, dy, raw_h_ticks, raw_v_ticks, unrouted_dy, mods, notch })
 }
 
+#[inline]
+fn safe_zoom(core: &crate::runtime::RuntimeCore) -> f32 {
+    let zoom = core.zoom();
+    if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
+}
+
 /// Applies a decoded [`AndroidWheel`] to `core`, honoring `RuntimeCore::wheel_line()` overrides,
 /// desktop-matching `Ctrl+wheel` pinch-to-zoom, and pointer position sync.
 pub(crate) fn apply_android_wheel(
@@ -414,8 +420,7 @@ pub(crate) fn apply_android_wheel(
     app: &dyn crate::runtime::ViewDriver,
     wheel: AndroidWheel,
 ) {
-    let zoom = core.zoom();
-    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    let zoom = safe_zoom(core);
     let (vx, vy) = (wheel.x / zoom, wheel.y / zoom);
     if core.pointer() != Some((vx, vy)) {
         core.with_pointer_telemetry(PointerTelemetry::mouse(), |rt| rt.pointer_move(app, vx, vy));
@@ -446,8 +451,36 @@ pub(crate) fn apply_android_wheel(
     );
 }
 
-/// Applies a decoded Android mouse button press or release to `core`, syncing pointer position
-/// before delivering the button transition through `RuntimeCore::button_down` / `button_up`.
+/// Applies a decoded Android hover move in window dp to `core`, scaling into logical view
+/// points by `core.zoom()`.
+pub(crate) fn apply_android_hover(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &dyn crate::runtime::ViewDriver,
+    x: f32,
+    y: f32,
+    telemetry: PointerTelemetry,
+) {
+    let zoom = safe_zoom(core);
+    core.dispatch_platform_hover(app, x / zoom, y / zoom, telemetry);
+}
+
+/// Applies a decoded Android mouse drag move in window dp to `core`, scaling into logical view
+/// points by `core.zoom()`.
+pub(crate) fn apply_android_pointer_move(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &dyn crate::runtime::ViewDriver,
+    x: f32,
+    y: f32,
+    telemetry: PointerTelemetry,
+) {
+    let zoom = safe_zoom(core);
+    let (vx, vy) = (x / zoom, y / zoom);
+    core.with_pointer_telemetry(telemetry, |rt| rt.pointer_move(app, vx, vy));
+}
+
+/// Applies a decoded Android mouse button press or release in window dp to `core`, scaling into
+/// logical view points by `core.zoom()` and syncing pointer position before delivering the button
+/// transition through `RuntimeCore::button_down` / `button_up`.
 pub(crate) fn apply_android_mouse_button(
     core: &mut crate::runtime::RuntimeCore,
     app: &mut dyn crate::runtime::AppDriver,
@@ -457,14 +490,16 @@ pub(crate) fn apply_android_mouse_button(
     pressed: bool,
     telemetry: PointerTelemetry,
 ) {
+    let zoom = safe_zoom(core);
+    let (vx, vy) = (x / zoom, y / zoom);
     core.with_pointer_telemetry(telemetry, |rt| {
-        if rt.pointer() != Some((x, y)) {
-            rt.pointer_move(app, x, y);
+        if rt.pointer() != Some((vx, vy)) {
+            rt.pointer_move(app, vx, vy);
         }
         if pressed {
-            rt.button_down(app, x, y, button);
+            rt.button_down(app, vx, vy, button);
         } else {
-            rt.button_up(app, x, y, button);
+            rt.button_up(app, vx, vy, button);
         }
     });
 }

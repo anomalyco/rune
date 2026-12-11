@@ -376,12 +376,16 @@ fn request_frame(state: &mut State, effects: &mut Effects<Effect>) {
     }
 }
 
+fn clear_mouse_buttons(state: &mut State, effects: &mut Effects<Effect>) {
+    if std::mem::take(&mut state.mouse_buttons) != 0 { effects.push(Effect::PointerCancel); }
+}
+
 /// Clears the resumed/focused state, cancelling any scheduled frame, finishing open IME
 /// composition, and emitting `Effect::SetActive(false)` only on a real `true -> false` transition.
 fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
     let was_resumed = state.resumed;
     state.resumed = false;
-    state.mouse_buttons = 0;
+    clear_mouse_buttons(state, effects);
     if let Surface::Attached { frame_scheduled, .. } = &mut state.surface
         && *frame_scheduled
     {
@@ -402,7 +406,8 @@ fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
 }
 
 fn shutdown_parked(state: &mut State, effects: &mut Effects<Effect>) {
-    (state.detached, state.retain_token, state.mouse_buttons, state.destroyed, state.started, state.resumed) = (false, 0, 0, true, false, false);
+    clear_mouse_buttons(state, effects);
+    (state.detached, state.retain_token, state.destroyed, state.started, state.resumed) = (false, 0, true, false, false);
     effects.push(Effect::Shutdown);
 }
 
@@ -440,6 +445,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             dark,
         } => {
             if let Surface::Attached { frame_scheduled, .. } = state.surface {
+                clear_mouse_buttons(state, &mut effects);
                 if frame_scheduled {
                     effects.push(Effect::CancelFrame);
                 }
@@ -506,7 +512,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::SurfaceDestroyed => {
-            state.mouse_buttons = 0;
+            clear_mouse_buttons(state, &mut effects);
             if let Surface::Attached { frame_scheduled, .. } = state.surface {
                 if frame_scheduled {
                     effects.push(Effect::CancelFrame);
@@ -745,7 +751,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::Destroy => {
-            (state.destroyed, state.detached, state.retain_token, state.mouse_buttons, state.started, state.resumed) = (true, false, 0, 0, false, false);
+            clear_mouse_buttons(state, &mut effects);
+            (state.destroyed, state.detached, state.retain_token, state.started, state.resumed) = (true, false, 0, false, false);
             if state.ime_editor.take().is_some() {
                 effects.push(Effect::SetIme {
                     editor: None,

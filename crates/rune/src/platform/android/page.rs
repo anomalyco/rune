@@ -392,7 +392,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
-                let _ = core.dispatch_platform_hover(app, x, y, telemetry);
+                super::touch::apply_android_hover(core, app, x, y, telemetry);
             });
         }
     }
@@ -401,7 +401,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
-                core.with_pointer_telemetry(telemetry, |rt| rt.pointer_move(app, x, y));
+                super::touch::apply_android_pointer_move(core, app, x, y, telemetry);
             });
         }
     }
