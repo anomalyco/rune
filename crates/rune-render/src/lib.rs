@@ -384,6 +384,12 @@ impl Renderer {
         self.prefer_backdrop_blit = prefer;
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_retained_damage_policy(&mut self, policy: damaged::RetainedDamagePolicy) {
+        self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy = policy;
+    }
+
     /// Test-only: enables or disables routing eligible gray-glyph runs through the `24 B` compact
     /// GPU stream (default `true`), for 0-LSB pixel-parity comparison against the `128 B` wide path.
     /// Forgets both the wide instance upload baseline and any compact gray-glyph GPU state so

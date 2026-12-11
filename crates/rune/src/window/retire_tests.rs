@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{
     INITIAL_RETRY, MAX_RETRY, Retire, RetireEffect, RetireEvent, RetireSet, dedup_shared_arcs,
-    drain_host_gpus_for_drop, should_poll_dropped_gpu,
+    drain_host_gpus_for_drop, gpu_resources_dropped, should_poll_dropped_gpu,
 };
 use crate::render::loss_latch::{GpuLossLatch, GpuLossPolicy, TerminalLoss};
 use crate::render::residency::ResidencyDetail;
@@ -794,4 +794,29 @@ fn give_back_false_retires_dropped_retained_damage_non_blockingly_and_skips_empt
     if !overlapped {
         assert!(!busy.async_window, "give_back(false) with dropped damage must retire without blocking");
     }
+}
+
+#[test]
+fn gpu_resources_dropped_detects_shrunk_bytes_or_counts_and_ignores_steady_snapshots() {
+    use crate::render::{GpuResourceKind, GpuResourceUsage};
+
+    let mut base = GpuResourceUsage::new(1, 7);
+    base.kind_mut(GpuResourceKind::LayerTargetsSpare).add(1024 * 1024, 2);
+    base.kind_mut(GpuResourceKind::StagingBuffers).add(512 * 1024, 1);
+
+    // Identical or grown snapshots report false (no unnecessary poll on empty rests/trims).
+    assert!(!gpu_resources_dropped(&base, &base));
+    let mut grown = base;
+    grown.kind_mut(GpuResourceKind::LayerTargetsSpare).add(256 * 1024, 1);
+    assert!(!gpu_resources_dropped(&base, &grown));
+
+    // Dropping a spare target or shrinking a texture/buffer reports true.
+    let mut dropped_spare = base;
+    dropped_spare.kinds[GpuResourceKind::LayerTargetsSpare.index()].bytes = 512 * 1024;
+    dropped_spare.kinds[GpuResourceKind::LayerTargetsSpare.index()].count = 1;
+    assert!(gpu_resources_dropped(&base, &dropped_spare));
+
+    let mut shrunk_buffer = base;
+    shrunk_buffer.kinds[GpuResourceKind::StagingBuffers.index()].bytes = 256 * 1024;
+    assert!(gpu_resources_dropped(&base, &shrunk_buffer));
 }

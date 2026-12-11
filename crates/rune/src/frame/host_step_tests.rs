@@ -628,8 +628,8 @@ fn encoder_poll_order_matches_backend_and_vendor() {
     }
     assert_eq!(
         encoder_poll_order(wgpu::Backend::Dx12, INTEL_VENDOR_ID, false),
-        EncoderPoll::Skip,
-        "Intel D3D12 must skip per-frame poll"
+        EncoderPoll::Periodic(INTEL_DX12_POLL_INTERVAL),
+        "Intel D3D12 must poll periodically every 60 frames"
     );
     assert_eq!(encoder_poll_order(wgpu::Backend::Dx12, INTEL_VENDOR_ID, true), EncoderPoll::Skip);
 
@@ -647,11 +647,15 @@ fn encoder_poll_order_matches_backend_and_vendor() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn create_frame_encoder_poll_ordering_and_skip_cases() {
+    use std::sync::atomic::AtomicU32;
+
+    let counter = AtomicU32::new(0);
     let events = RefCell::new(Vec::new());
     let encoder = create_frame_encoder_with(
         wgpu::Backend::Vulkan,
         0x10de,
         false,
+        &counter,
         || {
             events.borrow_mut().push("create");
             7u32
@@ -670,6 +674,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
         wgpu::Backend::Dx12,
         0x10de,
         false,
+        &counter,
         || {
             events.borrow_mut().push("create");
             9u32
@@ -688,6 +693,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
         wgpu::Backend::Dx12,
         0x10de,
         false,
+        &counter,
         || events.borrow_mut().push("create"),
         || {
             events.borrow_mut().push("poll");
@@ -702,6 +708,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
         wgpu::Backend::Vulkan,
         0x10de,
         false,
+        &counter,
         || events.borrow_mut().push("create"),
         || {
             events.borrow_mut().push("poll");
@@ -714,7 +721,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
     for (backend, vendor, lost) in [
         (wgpu::Backend::Vulkan, 0x10de, true),
         (wgpu::Backend::Dx12, 0x10de, true),
-        (wgpu::Backend::Dx12, INTEL_VENDOR_ID, false),
+        (wgpu::Backend::Dx12, INTEL_VENDOR_ID, true),
         (wgpu::Backend::Metal, 0x106b, false),
         (wgpu::Backend::Gl, 0x10de, false),
         (wgpu::Backend::Noop, 0, false),
@@ -724,6 +731,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
             backend,
             vendor,
             lost,
+            &counter,
             || events.borrow_mut().push("create"),
             || {
                 events.borrow_mut().push("poll");
@@ -732,6 +740,126 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
             || events.borrow_mut().push("mark_lost"),
         );
         assert_eq!(*events.borrow(), vec!["create"], "{backend:?} vendor=0x{vendor:04x} lost={lost} must skip poll");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
+    use std::sync::atomic::AtomicU32;
+
+    let counter = AtomicU32::new(0);
+    let mut polls_1_to_59 = 0u32;
+    for frame in 1..INTEL_DX12_POLL_INTERVAL {
+        let events = RefCell::new(Vec::new());
+        create_frame_encoder_with(
+            wgpu::Backend::Dx12,
+            INTEL_VENDOR_ID,
+            false,
+            &counter,
+            || events.borrow_mut().push("create"),
+            || {
+                events.borrow_mut().push("poll");
+                polls_1_to_59 += 1;
+                Ok(wgpu::PollStatus::QueueEmpty)
+            },
+            || events.borrow_mut().push("mark_lost"),
+        );
+        assert_eq!(*events.borrow(), vec!["create"], "Intel DX12 frame {frame} must skip poll");
+    }
+    assert_eq!(polls_1_to_59, 0, "frames 1..59 must issue 0 polls");
+
+    // Frame 60: polls once before encoder creation.
+    let events = RefCell::new(Vec::new());
+    create_frame_encoder_with(
+        wgpu::Backend::Dx12,
+        INTEL_VENDOR_ID,
+        false,
+        &counter,
+        || events.borrow_mut().push("create"),
+        || {
+            events.borrow_mut().push("poll");
+            Ok(wgpu::PollStatus::QueueEmpty)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(*events.borrow(), vec!["poll", "create"], "Intel DX12 frame 60 must poll before create");
+
+    // Frames 61..119: 0 polls.
+    let mut polls_61_to_119 = 0u32;
+    for frame in (INTEL_DX12_POLL_INTERVAL + 1)..(INTEL_DX12_POLL_INTERVAL * 2) {
+        let events = RefCell::new(Vec::new());
+        create_frame_encoder_with(
+            wgpu::Backend::Dx12,
+            INTEL_VENDOR_ID,
+            false,
+            &counter,
+            || events.borrow_mut().push("create"),
+            || {
+                events.borrow_mut().push("poll");
+                polls_61_to_119 += 1;
+                Ok(wgpu::PollStatus::QueueEmpty)
+            },
+            || events.borrow_mut().push("mark_lost"),
+        );
+        assert_eq!(*events.borrow(), vec!["create"], "Intel DX12 frame {frame} must skip poll");
+    }
+    assert_eq!(polls_61_to_119, 0, "frames 61..119 must issue 0 polls");
+
+    // Frame 120: polls once before encoder creation and marks lost on PollFailed::Lost.
+    events.borrow_mut().clear();
+    create_frame_encoder_with(
+        wgpu::Backend::Dx12,
+        INTEL_VENDOR_ID,
+        false,
+        &counter,
+        || events.borrow_mut().push("create"),
+        || {
+            events.borrow_mut().push("poll");
+            Err(rune_gpu::health::PollFailed::Lost)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(
+        *events.borrow(),
+        vec!["poll", "mark_lost", "create"],
+        "Intel DX12 frame 120 must poll and mark lost before create",
+    );
+
+    // Lost Intel DX12 skips polling even on a 60th-frame boundary.
+    let at_boundary = AtomicU32::new(INTEL_DX12_POLL_INTERVAL - 1);
+    events.borrow_mut().clear();
+    create_frame_encoder_with(
+        wgpu::Backend::Dx12,
+        INTEL_VENDOR_ID,
+        true,
+        &at_boundary,
+        || events.borrow_mut().push("create"),
+        || {
+            events.borrow_mut().push("poll");
+            Ok(wgpu::PollStatus::QueueEmpty)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(*events.borrow(), vec!["create"], "lost Intel DX12 must skip periodic poll");
+
+    // Non-Intel DX12 keeps per-frame BeforeCreate polling on every frame.
+    let non_intel_counter = AtomicU32::new(0);
+    for frame in 1..=3u32 {
+        events.borrow_mut().clear();
+        create_frame_encoder_with(
+            wgpu::Backend::Dx12,
+            0x10de,
+            false,
+            &non_intel_counter,
+            || events.borrow_mut().push("create"),
+            || {
+                events.borrow_mut().push("poll");
+                Ok(wgpu::PollStatus::QueueEmpty)
+            },
+            || events.borrow_mut().push("mark_lost"),
+        );
+        assert_eq!(*events.borrow(), vec!["poll", "create"], "non-Intel DX12 frame {frame} must poll before create");
     }
 }
 

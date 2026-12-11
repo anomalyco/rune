@@ -95,7 +95,8 @@ impl Renderer {
                 self.draw_load_inner(encoder, dst_view, wgpu::LoadOp::Clear(clear), timestamps, owns_ring);
             }
             let mut d = lock(&self.damage);
-            d.retained.step(RetainedEvent::FinishDraw { partial: false });
+            let policy = d.policy;
+            d.retained.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
             d.copy_ring.note_whole(copy_target, (dst.width(), dst.height()));
             d.last_copy_plan.record(CopyPlan::Whole);
             d.scratch.stash_runs(runs);
@@ -177,7 +178,8 @@ impl Renderer {
             CopyPlan::Whole
         };
         // Behind until it's drawn: a frame that panics drawing leaves the next to draw whole.
-        d.retained.step(RetainedEvent::BeginDraw);
+        let policy = d.policy;
+        d.retained.step_with_policy(RetainedEvent::BeginDraw, policy);
         #[cfg(not(target_arch = "wasm32"))]
         let mut pixel = if looped && partial { d.pixel.take() } else { None };
         drop(guard);
@@ -360,7 +362,8 @@ impl Renderer {
         } else {
             retired_scroll = d.retained.take_scroll_back();
         }
-        d.retained.step(RetainedEvent::FinishDraw { partial });
+        let policy = d.policy;
+        d.retained.step_with_policy(RetainedEvent::FinishDraw { partial }, policy);
         if let Some(before) = blur_epoch_before
             && let Some((k, true)) = d.retained.as_allocated_mut()
         {
