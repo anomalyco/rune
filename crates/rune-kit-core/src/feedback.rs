@@ -361,7 +361,7 @@ impl ProgressCircle {
         let ink = self.color.unwrap_or(k.c.icon_muted);
         let track = self
             .track_color
-            .unwrap_or_else(|| k.alpha(ink, ink.a * PROGRESS_CIRCLE_TRACK_ALPHA));
+            .unwrap_or_else(|| ink.alpha(ink.a * PROGRESS_CIRCLE_TRACK_ALPHA));
         let size = non_neg(self.size.unwrap_or_else(|| k.text_size(16.0)));
         let shape = progress_circle_shape(size, self.thickness, value, ink, track);
         let e = report(el().role("progressbar"), Some(value), self.value_text);

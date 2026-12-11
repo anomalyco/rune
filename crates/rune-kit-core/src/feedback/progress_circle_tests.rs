@@ -273,7 +273,7 @@ fn progress_circle_draws_1000_distinct_values_without_quantization_or_icon_leaks
 
     let k = Kit::neutral(true);
     let ink_fill = k.c.icon_muted.premul_srgb(1.0);
-    let track_fill = k.alpha(k.c.icon_muted, k.c.icon_muted.a * 0.2).premul_srgb(1.0);
+    let track_fill = k.c.icon_muted.alpha(k.c.icon_muted.a * 0.2).premul_srgb(1.0);
 
     let mut rt = Runtime::new(0.0f32, view, (64.0, 64.0), Env::new(true, 1.0));
     assert!(!rt.frame(0.0));
@@ -331,4 +331,67 @@ fn progress_circle_draws_1000_distinct_values_without_quantization_or_icon_leaks
     assert_near(first.radii[1], 6.0, 0.05, "closed start y");
     assert_near(last.radii[2], first.radii[0], 0.05, "closed end meets start x");
     assert_near(last.radii[3], first.radii[1], 0.05, "closed end meets start y");
+}
+
+#[test]
+fn progress_circle_default_track_keeps_fixed_0_2_alpha_on_linear_light_kit() {
+    for dark in [false, true] {
+        let mut kit = rune::theme::with_blend(false, || Kit::neutral(dark));
+        kit.blend_over = Some(kit.c.bg_base);
+
+        let ink = kit.c.icon_muted;
+        let expected_track = ink.alpha(ink.a * 0.2);
+        let blend_adjusted = rune::theme::with_blend(false, || kit.alpha(ink, ink.a * 0.2));
+        assert!(
+            (blend_adjusted.a - expected_track.a).abs() > 1e-3,
+            "dark={dark}: linear-light kit.alpha must differ from fixed 0.2 alpha"
+        );
+
+        let custom_ink = Color { r: 0.2, g: 0.6, b: 0.9, a: 0.5 };
+        let expected_custom_track = custom_ink.alpha(custom_ink.a * 0.2);
+
+        let mut rt = Runtime::new(
+            (kit.clone(), custom_ink),
+            |(k, custom): &(Kit, Color), _: &mut Cx<(Kit, Color)>| {
+                row()
+                    .child(ProgressCircle::new(0.0).size(48.0).build(k).key("default-ink"))
+                    .child(
+                        ProgressCircle::new(0.0)
+                            .size(48.0)
+                            .color(*custom)
+                            .build(k)
+                            .key("custom-ink"),
+                    )
+            },
+            (120.0, 64.0),
+            Env::new(dark, 1.0),
+        );
+        rt.set_srgb_blend(false);
+        assert!(!rt.frame(0.0));
+
+        let default_want = expected_track.premul(1.0);
+        let blend_wrong = blend_adjusted.premul(1.0);
+        let custom_want = expected_custom_track.premul(1.0);
+        let close_fill = |a: [f32; 4], b: [f32; 4]| (0..4).all(|i| (a[i] - b[i]).abs() < 1e-4);
+
+        let default_tri = rt
+            .instances
+            .iter()
+            .find(|i| i.params[1] == KIND_TRIANGLE && close_fill(i.fill, default_want))
+            .expect("linear-light kit default track must keep fixed 0.2 alpha");
+        assert_near(default_tri.fill[3], ink.a * 0.2, 1e-4, "default track alpha");
+        assert!(
+            !rt.instances
+                .iter()
+                .any(|i| i.params[1] == KIND_TRIANGLE && close_fill(i.fill, blend_wrong)),
+            "dark={dark}: default track must not use blend_over-adjusted kit.alpha"
+        );
+
+        let custom_tri = rt
+            .instances
+            .iter()
+            .find(|i| i.params[1] == KIND_TRIANGLE && close_fill(i.fill, custom_want))
+            .expect("custom translucent color track must keep exact ink.a * 0.2");
+        assert_near(custom_tri.fill[3], custom_ink.a * 0.2, 1e-4, "custom track alpha");
+    }
 }
