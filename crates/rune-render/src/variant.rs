@@ -8,6 +8,8 @@
 //! builds Windfoil the first time text asks for outlines. A Windfoil that can't be built leaves
 //! the renderer Classic for good (`Unavailable`), and text falls back to its other rasterisers.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod coord;
 mod lcd;
 pub mod pinned;
 

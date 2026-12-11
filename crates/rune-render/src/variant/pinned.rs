@@ -25,6 +25,10 @@ use super::super::Blend;
 use super::super::dxbc;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::super::Kind;
+#[cfg(not(target_arch = "wasm32"))]
+use super::coord::{PinnedCoordinator, SharedJob};
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+use super::coord::{PinnedKey, PinnedWork, PublishOutcome, SubmitOutcome};
 #[cfg(any(target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 use super::DXBC_PINNED;
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
@@ -46,17 +50,35 @@ struct PinnedJob {
     thread: JoinHandle<()>,
 }
 
-/// Owns the active `rune-pinned-pipelines` background worker and any cancelled/finished handles
-/// awaiting join. Declared immediately after `effect_warm` on [`Renderer`] and `WarmRenderer` so
-/// [`Drop`] cancels and joins every worker before GPU resources on the renderer drop.
+#[cfg(not(target_arch = "wasm32"))]
+enum ActivePinned {
+    /// Standalone per-renderer worker (used when `DevicePipelineCache` is absent/bypassed, or
+    /// when tests invoke `PinnedState::spawn` directly).
+    Local(PinnedJob),
+    /// Shared per-device job running on `DevicePipelineCache`'s single `PinnedCoordinator` worker.
+    Shared {
+        format: wgpu::TextureFormat,
+        coord: Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
+        job: Arc<SharedJob<Vec<Option<wgpu::RenderPipeline>>>>,
+    },
+}
+
+/// Owns the active `rune-pinned-pipelines` background worker (or shared per-device build ticket)
+/// and any cancelled/finished handles awaiting join. Declared immediately after `effect_warm` on
+/// [`Renderer`] and `WarmRenderer` so [`Drop`] cancels and joins every worker before GPU
+/// resources on the renderer drop.
 #[derive(Default)]
 pub struct PinnedState {
     #[cfg(not(target_arch = "wasm32"))]
-    active: Option<PinnedJob>,
-    /// Cancelled or completed workers retained so `Drop` / `wait_pinned` joins every spawned
-    /// thread without stalling the UI thread during format changes or frame polling.
+    active: Option<ActivePinned>,
+    /// Cancelled or completed standalone workers retained so `Drop` / `wait_pinned` joins every
+    /// spawned thread without stalling the UI thread during format changes or frame polling.
     #[cfg(not(target_arch = "wasm32"))]
     draining: Vec<JoinHandle<()>>,
+    /// Per-device coordinators previously used by this renderer, retained until idle so `Drop` /
+    /// `wait_pinned` joins any retired shared worker before GPU teardown.
+    #[cfg(not(target_arch = "wasm32"))]
+    shared_draining: Vec<Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,32 +97,57 @@ impl PinnedState {
         { false }
     }
 
-    /// Cancels any active worker and moves its handle into `draining` without blocking the UI
-    /// thread, reaping any previously finished handles non-blockingly.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn track_shared(&mut self, coord: Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>) {
+        if !self.shared_draining.iter().any(|c| Arc::ptr_eq(c, &coord)) {
+            self.shared_draining.push(coord);
+        }
+    }
+
+    /// Cancels any active worker (or detaches from a shared build, cancelling it only when this
+    /// renderer was the last waiter) without blocking the UI thread, reaping finished handles.
     pub fn cancel_active(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some(job) = self.active.take() {
-                job.cancel.store(true, Ordering::Release);
-                drop(job.done);
-                self.draining.push(job.thread);
+            match self.active.take() {
+                Some(ActivePinned::Local(job)) => {
+                    job.cancel.store(true, Ordering::Release);
+                    drop(job.done);
+                    self.draining.push(job.thread);
+                }
+                Some(ActivePinned::Shared { coord, job, .. }) => {
+                    coord.detach_waiter(&job, true);
+                    self.track_shared(coord);
+                }
+                None => {}
             }
             self.reap_finished();
         }
     }
 
-    /// Cancels any active worker and joins both the active thread and every draining handle.
+    /// Cancels any active worker (or detaches from a shared build) and joins every owned worker
+    /// plus any idle shared coordinator worker before returning.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn cancel_and_join(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some(job) = self.active.take() {
-                job.cancel.store(true, Ordering::Release);
-                drop(job.done);
-                job.thread.join().ok();
+            match self.active.take() {
+                Some(ActivePinned::Local(job)) => {
+                    job.cancel.store(true, Ordering::Release);
+                    drop(job.done);
+                    job.thread.join().ok();
+                }
+                Some(ActivePinned::Shared { coord, job, .. }) => {
+                    coord.detach_waiter(&job, true);
+                    self.track_shared(coord);
+                }
+                None => {}
             }
             for handle in self.draining.drain(..) {
                 handle.join().ok();
+            }
+            for coord in self.shared_draining.drain(..) {
+                coord.join_if_idle();
             }
         }
     }
@@ -113,6 +160,15 @@ impl PinnedState {
                 self.draining.swap_remove(i).join().ok();
             } else {
                 i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < self.shared_draining.len() {
+            self.shared_draining[j].reap_finished();
+            if self.shared_draining[j].is_idle() {
+                self.shared_draining.swap_remove(j);
+            } else {
+                j += 1;
             }
         }
     }
@@ -138,8 +194,24 @@ impl PinnedState {
         else {
             return false;
         };
-        self.active = Some(PinnedJob { format, done, cancel, thread });
+        self.active = Some(ActivePinned::Local(PinnedJob { format, done, cancel, thread }));
         true
+    }
+
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "android",
+        target_os = "linux",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) fn attach_shared(
+        &mut self,
+        format: wgpu::TextureFormat,
+        coord: Arc<PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
+        job: Arc<SharedJob<Vec<Option<wgpu::RenderPipeline>>>>,
+    ) {
+        self.cancel_active();
+        self.active = Some(ActivePinned::Shared { format, coord, job });
     }
 }
 
@@ -173,6 +245,10 @@ pub fn compile_slots<T>(
 impl Renderer {
     /// Spawns background compilation of per-kind pinned pipelines (shipped DXBC on Windows;
     /// `wgpu::PipelineCache`-backed WGSL on hardware Vulkan). General shader draws until ready.
+    ///
+    /// When `device` has a registered [`super::super::pipelines::cache::DevicePipelineCache`],
+    /// concurrent renderers requesting the same `(format, precompiled)` share one in-flight build
+    /// and distinct keys serialize onto one on-demand `rune-pinned-pipelines` worker thread.
     #[cfg_attr(target_os = "windows", allow(unsafe_code))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "android", target_os = "linux")), allow(unused_variables))]
     pub fn start_pinned(&mut self, device: &wgpu::Device) {
@@ -180,53 +256,145 @@ impl Renderer {
         self.pinned_building.cancel_active();
         #[cfg(target_os = "windows")]
         if matches!(self.uber, Uber::Windfoil { source: Source::Precompiled, .. }) && self.vertex_entry == "vs" {
-            let device_cache = super::super::pipelines::cache::for_device(device);
-            if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_pinned(self.format, true)) {
-                self.pinned = Some(cached);
-                return;
-            }
-            let (device, layout, format) = (device.clone(), self.layout.clone(), self.format);
-            if self.pinned_building.spawn(format, move |cancel, sent| {
-                // Below normal, as the CPU frame's helpers are: on a two-core machine a cold driver cache makes this a
-                // 150 ms compile, which mustn't compete with the first input.
-                // SAFETY: this thread's pseudo-handle.
-                unsafe {
-                    windows_sys::Win32::System::Threading::SetThreadPriority(
-                        windows_sys::Win32::System::Threading::GetCurrentThread(),
-                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                    )
-                };
-                let Some(pinned) = make_pinned(&device, &layout, format, &cancel) else { return; };
-                if !pinned.is_empty() && let Some(c) = &device_cache {
-                    c.put_pinned(format, true, pinned.clone());
+            let format = self.format;
+            if let Some(cache) = super::super::pipelines::cache::for_device(device) {
+                if let Some(cached) = cache.get_pinned(format, true) {
+                    self.pinned = Some(cached);
+                    return;
                 }
-                sent.send(pinned).ok();
-            }) {
-                return;
+                let coord = cache.pinned_coordinator();
+                let key = PinnedKey { format, precompiled: true };
+                let cache_check = Arc::clone(&cache);
+                let weak_cache = Arc::downgrade(&cache);
+                let layout = &self.layout;
+                match coord.submit(
+                    key,
+                    || cache_check.get_pinned(format, true),
+                    || {
+                        let (device_w, layout_w) = (device.clone(), layout.clone());
+                        PinnedWork {
+                            build: Box::new(move |cancel| {
+                                // Below normal, as the CPU frame's helpers are: on a two-core machine a cold driver cache makes this a
+                                // 150 ms compile, which mustn't compete with the first input.
+                                // SAFETY: this thread's pseudo-handle.
+                                unsafe {
+                                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                                    )
+                                };
+                                make_pinned(&device_w, &layout_w, format, cancel)
+                            }),
+                            publish: Box::new(move |pinned| match weak_cache.upgrade() {
+                                Some(c) if pinned.is_empty() => {
+                                    if c.is_evicted() {
+                                        PublishOutcome::Rejected(pinned)
+                                    } else {
+                                        PublishOutcome::Published(None)
+                                    }
+                                }
+                                Some(c) => c.put_pinned_returning_displaced(format, true, pinned),
+                                None => PublishOutcome::Rejected(pinned),
+                            }),
+                            post_publish: Box::new(|| {}),
+                        }
+                    },
+                ) {
+                    SubmitOutcome::Hit(cached) => {
+                        self.pinned = Some(cached);
+                        return;
+                    }
+                    SubmitOutcome::InFlight(job) => {
+                        self.pinned_building.attach_shared(format, coord, job);
+                        return;
+                    }
+                    SubmitOutcome::Unavailable => {}
+                }
+            } else {
+                let (device, layout) = (device.clone(), self.layout.clone());
+                if self.pinned_building.spawn(format, move |cancel, sent| {
+                    // Below normal, as the CPU frame's helpers are: on a two-core machine a cold driver cache makes this a
+                    // 150 ms compile, which mustn't compete with the first input.
+                    // SAFETY: this thread's pseudo-handle.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::SetThreadPriority(
+                            windows_sys::Win32::System::Threading::GetCurrentThread(),
+                            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                        )
+                    };
+                    let Some(pinned) = make_pinned(&device, &layout, format, &cancel) else { return; };
+                    sent.send(pinned).ok();
+                }) {
+                    return;
+                }
             }
         }
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if matches!(self.uber, Uber::Windfoil { .. }) && self.vertex_entry == "vs"
             && builds_vulkan_pinned(device)
         {
-            let device_cache = super::super::pipelines::cache::for_device(device);
-            if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_pinned(self.format, false)) {
-                self.pinned = Some(cached);
-                return;
-            }
-            let (device, layout, format) = (device.clone(), self.layout.clone(), self.format);
-            if self.pinned_building.spawn(format, move |cancel, sent| {
-                let Some(pinned) = make_pinned_vulkan(&device, &layout, format, &cancel) else { return; };
-                if !pinned.is_empty() && let Some(c) = &device_cache {
-                    c.put_pinned(format, false, pinned.clone());
-                }
-                if cancel.load(Ordering::Acquire) {
+            let format = self.format;
+            if let Some(cache) = super::super::pipelines::cache::for_device(device) {
+                if let Some(cached) = cache.get_pinned(format, false) {
+                    self.pinned = Some(cached);
                     return;
                 }
-                super::super::pipelines::cache::flush_pipeline_cache_async(&device);
-                sent.send(pinned).ok();
-            }) {
-                return;
+                let coord = cache.pinned_coordinator();
+                let key = PinnedKey { format, precompiled: false };
+                let cache_check = Arc::clone(&cache);
+                let weak_cache = Arc::downgrade(&cache);
+                let layout = &self.layout;
+                match coord.submit(
+                    key,
+                    || cache_check.get_pinned(format, false),
+                    || {
+                        let (device_w, device_flush, layout_w) =
+                            (device.clone(), device.clone(), layout.clone());
+                        PinnedWork {
+                            build: Box::new(move |cancel| {
+                                make_pinned_vulkan(&device_w, &layout_w, format, cancel)
+                            }),
+                            publish: Box::new(move |pinned| match weak_cache.upgrade() {
+                                Some(c) if pinned.is_empty() => {
+                                    if c.is_evicted() {
+                                        PublishOutcome::Rejected(pinned)
+                                    } else {
+                                        PublishOutcome::Published(None)
+                                    }
+                                }
+                                Some(c) => c.put_pinned_returning_displaced(format, false, pinned),
+                                None => PublishOutcome::Rejected(pinned),
+                            }),
+                            post_publish: Box::new(move || {
+                                super::super::pipelines::cache::flush_pipeline_cache_async(
+                                    &device_flush,
+                                );
+                            }),
+                        }
+                    },
+                ) {
+                    SubmitOutcome::Hit(cached) => {
+                        self.pinned = Some(cached);
+                        return;
+                    }
+                    SubmitOutcome::InFlight(job) => {
+                        self.pinned_building.attach_shared(format, coord, job);
+                        return;
+                    }
+                    SubmitOutcome::Unavailable => {}
+                }
+            } else {
+                let (device, layout) = (device.clone(), self.layout.clone());
+                if self.pinned_building.spawn(format, move |cancel, sent| {
+                    let Some(pinned) = make_pinned_vulkan(&device, &layout, format, &cancel) else { return; };
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    super::super::pipelines::cache::flush_pipeline_cache_async(&device);
+                    sent.send(pinned).ok();
+                }) {
+                    return;
+                }
             }
         }
         self.pinned = Some(Vec::new());
@@ -237,7 +405,15 @@ impl Renderer {
     pub fn take_pinned(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let Some(job) = &self.pinned_building.active else {
+            enum PollOutcome {
+                Pending,
+                LocalReady(Vec<Option<wgpu::RenderPipeline>>),
+                LocalDisconnected,
+                SharedReady(Vec<Option<wgpu::RenderPipeline>>),
+                SharedAborted,
+            }
+
+            let Some(active) = &self.pinned_building.active else {
                 self.pinned_building.reap_finished();
                 return;
             };
@@ -245,29 +421,69 @@ impl Renderer {
             // frame draws pinned (the screen comparison forces the split on); every other build
             // never waits.
             #[cfg(feature = "frame-profile")]
-            let got = if super::super::pinned_forced() == Some(true) {
-                job.done.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
-            } else {
-                job.done.try_recv()
-            };
+            let forced = super::super::pinned_forced() == Some(true);
             #[cfg(not(feature = "frame-profile"))]
-            let got = job.done.try_recv();
-            match got {
-                Ok(pinned) => {
-                    let Some(job) = self.pinned_building.active.take() else { return; };
+            let forced = false;
+
+            let polled = match active {
+                ActivePinned::Local(job) => {
+                    let got = if forced {
+                        job.done.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+                    } else {
+                        job.done.try_recv()
+                    };
+                    match got {
+                        Ok(pinned) => PollOutcome::LocalReady(pinned),
+                        Err(mpsc::TryRecvError::Disconnected) => PollOutcome::LocalDisconnected,
+                        Err(mpsc::TryRecvError::Empty) => PollOutcome::Pending,
+                    }
+                }
+                ActivePinned::Shared { job, .. } => {
+                    let got = if forced { Some(job.wait()) } else { job.try_take() };
+                    match got {
+                        Some(Some(pinned)) => PollOutcome::SharedReady(pinned),
+                        Some(None) => PollOutcome::SharedAborted,
+                        None => PollOutcome::Pending,
+                    }
+                }
+            };
+
+            match polled {
+                PollOutcome::LocalReady(pinned) => {
+                    let Some(ActivePinned::Local(job)) = self.pinned_building.active.take() else { return; };
                     if job.format == self.format {
                         self.pinned = Some(pinned);
                     }
                     self.pinned_building.draining.push(job.thread);
                     self.pinned_building.reap_finished();
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let Some(job) = self.pinned_building.active.take() else { return; };
+                PollOutcome::LocalDisconnected => {
+                    let Some(ActivePinned::Local(job)) = self.pinned_building.active.take() else { return; };
                     self.pinned = Some(Vec::new());
                     self.pinned_building.draining.push(job.thread);
                     self.pinned_building.reap_finished();
                 }
-                Err(mpsc::TryRecvError::Empty) => {
+                PollOutcome::SharedReady(pinned) => {
+                    let Some(ActivePinned::Shared { format, coord, job }) = self.pinned_building.active.take() else {
+                        return;
+                    };
+                    coord.detach_waiter(&job, false);
+                    if format == self.format {
+                        self.pinned = Some(pinned);
+                    }
+                    self.pinned_building.track_shared(coord);
+                    self.pinned_building.reap_finished();
+                }
+                PollOutcome::SharedAborted => {
+                    let Some(ActivePinned::Shared { coord, job, .. }) = self.pinned_building.active.take() else {
+                        return;
+                    };
+                    coord.detach_waiter(&job, false);
+                    self.pinned = Some(Vec::new());
+                    self.pinned_building.track_shared(coord);
+                    self.pinned_building.reap_finished();
+                }
+                PollOutcome::Pending => {
                     self.pinned_building.reap_finished();
                 }
             }
@@ -281,15 +497,29 @@ impl Renderer {
     pub fn wait_pinned(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some(job) = self.pinned_building.active.take() {
-                let pinned = job.done.recv().unwrap_or_default();
-                job.thread.join().ok();
-                if job.format == self.format {
-                    self.pinned = Some(pinned);
+            match self.pinned_building.active.take() {
+                Some(ActivePinned::Local(job)) => {
+                    let pinned = job.done.recv().unwrap_or_default();
+                    job.thread.join().ok();
+                    if job.format == self.format {
+                        self.pinned = Some(pinned);
+                    }
                 }
+                Some(ActivePinned::Shared { format, coord, job }) => {
+                    let pinned = job.wait().unwrap_or_default();
+                    coord.detach_waiter(&job, false);
+                    if format == self.format {
+                        self.pinned = Some(pinned);
+                    }
+                    self.pinned_building.track_shared(coord);
+                }
+                None => {}
             }
             for handle in self.pinned_building.draining.drain(..) {
                 handle.join().ok();
+            }
+            for coord in self.pinned_building.shared_draining.drain(..) {
+                coord.join_if_idle();
             }
         }
     }

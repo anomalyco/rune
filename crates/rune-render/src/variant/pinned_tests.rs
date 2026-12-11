@@ -194,3 +194,65 @@ fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
     assert_eq!(stale_tri[PINNED_SLOT_RECT], Some("rect"));
     assert_eq!(stale_tri[PINNED_SLOT_TRIANGLE], None);
 }
+
+#[test]
+fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
+    use super::super::coord::{PinnedCoordinator, PinnedKey, PinnedWork, PublishOutcome, SubmitOutcome};
+
+    struct ExitMark(Arc<AtomicBool>);
+    impl Drop for ExitMark {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let coord = Arc::new(PinnedCoordinator::<Vec<Option<wgpu::RenderPipeline>>>::new());
+    let key = PinnedKey { format: wgpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let (started_tx, started_rx) = mpsc::channel();
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_w = Arc::clone(&exited);
+
+    let SubmitOutcome::InFlight(j1) = coord.submit(
+        key,
+        || None,
+        move || PinnedWork {
+            build: Box::new(move |cancel| {
+                let _mark = ExitMark(exited_w);
+                started_tx.send(()).ok();
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                None
+            }),
+            publish: Box::new(|_| PublishOutcome::Published(None)),
+            post_publish: Box::new(|| {}),
+        },
+    ) else {
+        panic!("expected InFlight");
+    };
+    started_rx.recv().expect("worker started");
+
+    let SubmitOutcome::InFlight(j2) = coord.submit(
+        key,
+        || None,
+        || panic!("second PinnedState must attach to existing build"),
+    ) else {
+        panic!("expected shared InFlight");
+    };
+
+    let mut s1 = PinnedState::default();
+    let mut s2 = PinnedState::default();
+    s1.attach_shared(key.format, Arc::clone(&coord), j1);
+    s2.attach_shared(key.format, Arc::clone(&coord), j2);
+    assert!(s1.is_building());
+    assert!(s2.is_building());
+
+    // Dropping the first renderer's PinnedState detaches without cancelling or stalling.
+    drop(s1);
+    assert!(!exited.load(Ordering::Acquire), "shared worker must keep running for s2");
+
+    // Dropping the final renderer's PinnedState cancels and joins the shared worker.
+    drop(s2);
+    assert!(exited.load(Ordering::Acquire), "last PinnedState::drop must join shared worker");
+    assert!(coord.is_idle());
+}
