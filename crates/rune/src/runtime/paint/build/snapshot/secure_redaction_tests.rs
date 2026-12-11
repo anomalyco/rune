@@ -382,20 +382,15 @@ fn revealed_secure_text_inputs_never_leak_to_measurer_or_snapshot() {
         );
     }
 
-    // Single-line revealed secure inputs emit matching per-character bullet masks.
-    let single_runs = runs_for(snap, "single");
-    assert_eq!(single_runs.len(), 1);
-    assert_valid_masked_run(single_runs[0], &"•".repeat(SINGLE_SECRET.chars().count()));
+    // Both single-line and multi-line revealed secure inputs emit the same constant-length
+    // MULTILINE_SECURE_MASK (zero password-length or line-count leak).
+    for key in ["single", "unicode", "sec_single"] {
+        let runs = runs_for(snap, key);
+        assert_eq!(runs.len(), 1, "expected 1 constant-length masked run for {key}: {runs:?}");
+        assert_valid_masked_run(runs[0], MULTILINE_SECURE_MASK);
+    }
 
-    let unicode_runs = runs_for(snap, "unicode");
-    assert_eq!(unicode_runs.len(), 1);
-    assert_valid_masked_run(unicode_runs[0], &"•".repeat(UNICODE_SECRET.chars().count()));
-
-    let sec_single_runs = runs_for(snap, "sec_single");
-    assert_eq!(sec_single_runs.len(), 1);
-    assert_valid_masked_run(sec_single_runs[0], &"•".repeat(SECRET_INPUT_SINGLE.chars().count()));
-
-    // Multi-line revealed secure inputs emit only fixed MULTILINE_SECURE_MASK (hiding length + lines).
+    // Multi-line revealed secure inputs emit the same constant-length MULTILINE_SECURE_MASK.
     let multi_runs = runs_for(snap, "multi");
     assert_eq!(multi_runs.len(), 1);
     assert_valid_masked_run(multi_runs[0], MULTILINE_SECURE_MASK);
@@ -530,7 +525,7 @@ fn revealed_secure_labels_bullet_secrets_and_secure_containers_never_leak() {
     }
     let bullet_runs = runs_for(snap, "bullet_secret");
     assert_eq!(bullet_runs.len(), 1);
-    assert_valid_masked_run(bullet_runs[0], BULLET_SECRET);
+    assert_valid_masked_run(bullet_runs[0], MULTILINE_SECURE_MASK);
 
     // Concealing back to hidden restores the masked TextMeasurer path while still leaking zero secrets.
     rt.update(|s, _| {
@@ -613,15 +608,17 @@ fn inherited_secure_container_children_bypass_shared_parley_cache() {
 }
 
 #[test]
-fn revealed_secure_snapshot_caret_and_selection_match_bullet_layout_not_plaintext_widths() {
+fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_leak() {
+    const SHORT_SECRET: &str = "iii";
     const WIDE_SECRET: &str = "WWWWWW";
-    const NARROW_SECRET: &str = "iiiiii";
+    const LONG_SECRET: &str = "nineteen-char-pass!";
     const MULTI_WIDE: &str = "W\nWWWWWWWW";
-    const MULTI_NARROW: &str = "iiii";
+    const MULTI_NARROW: &str = "iii";
+    assert_eq!(SHORT_SECRET.chars().count(), 3);
+    assert_eq!(LONG_SECRET.chars().count(), 19);
 
     struct SingleState {
         field: TextEdit,
-        revealed: bool,
     }
 
     fn single_view(s: &SingleState, _: &mut Cx<SingleState>) -> El {
@@ -631,19 +628,19 @@ fn revealed_secure_snapshot_caret_and_selection_match_bullet_layout_not_plaintex
                 .key("pw")
                 .single_line()
                 .secure()
-                .revealed(s.revealed)
+                .revealed(true)
                 .size(240.0, 32.0)
                 .on_edit(|st: &mut SingleState| &mut st.field),
         )
     }
 
     let inter_ts = || TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
-    let make_single = |secret: &str, revealed: bool| {
-        let mut field = TextEdit::new(secret).secure().revealed(revealed);
+    let make_single = |secret: &str, pos: usize| {
+        let mut field = TextEdit::new(secret).secure().revealed(true);
         field.focused = true;
-        field.set_selection(3, 3);
+        field.set_selection(pos, pos);
         let mut rt = Runtime::with_text(
-            SingleState { field, revealed },
+            SingleState { field },
             single_view,
             (280.0, 60.0),
             Env::new(true, 1.0),
@@ -676,52 +673,55 @@ fn revealed_secure_snapshot_caret_and_selection_match_bullet_layout_not_plaintex
             .expect("expected selection Fill command in snapshot")
     };
 
-    let mut rt_hidden = make_single(WIDE_SECRET, false);
-    let mut rt_wide = make_single(WIDE_SECRET, true);
-    let mut rt_narrow = make_single(NARROW_SECRET, true);
+    let mut rt_short = make_single(SHORT_SECRET, 1);
+    let mut rt_wide = make_single(WIDE_SECRET, 3);
+    let mut rt_long = make_single(LONG_SECRET, 12);
 
-    let snap_hidden = rt_hidden.frame_snapshot(0.0).snapshot;
+    let snap_short = rt_short.frame_snapshot(0.0).snapshot;
     let snap_wide = rt_wide.frame_snapshot(0.0).snapshot;
-    let snap_narrow = rt_narrow.frame_snapshot(0.0).snapshot;
+    let snap_long = rt_long.frame_snapshot(0.0).snapshot;
 
+    assert_zero_leak(&snap_short, &[], &[SHORT_SECRET]);
     assert_zero_leak(&snap_wide, &[], &[WIDE_SECRET, "WWW"]);
-    assert_zero_leak(&snap_narrow, &[], &[NARROW_SECRET, "iii"]);
+    assert_zero_leak(&snap_long, &[], &[LONG_SECRET, "nineteen", "pass!"]);
 
-    // Non-vacuous check: the real revealed plaintext Parley layouts truly have very different x
-    // positions at byte 3 ("WWW" vs "iii"), proving snapshot caret/selection cannot be using them.
-    let raw_caret_x = |rt: &Runtime<SingleState>| -> f32 {
+    // Non-vacuous check: the real revealed plaintext Parley layouts truly have very different
+    // advances and caret x positions across 3-char, 6-char wide, and 19-char secrets.
+    let raw_caret_x = |rt: &Runtime<SingleState>, byte: usize| -> f32 {
         let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pw")).unwrap();
-        node.text_layout().unwrap().view().caret(3, parley::Affinity::Downstream, 1.5).x0 as f32
+        node.text_layout().unwrap().view().caret(byte, parley::Affinity::Downstream, 1.5).x0 as f32
     };
-    assert!(
-        raw_caret_x(&rt_wide) - raw_caret_x(&rt_narrow) > 10.0,
-        "proportional font must give wider plaintext advance for 'WWW' ({}) than 'iii' ({})",
-        raw_caret_x(&rt_wide),
-        raw_caret_x(&rt_narrow)
-    );
+    assert!(raw_caret_x(&rt_wide, 3) - raw_caret_x(&rt_short, 1) > 10.0);
+    assert!(raw_caret_x(&rt_long, 12) - raw_caret_x(&rt_wide, 3) > 10.0);
 
-    // 1. Collapsed caret at char 3: revealed wide & narrow snapshots MUST match the hidden bullet caret.
-    let c_hidden = caret_rect(&snap_hidden);
-    let c_wide = caret_rect(&snap_wide);
-    let c_narrow = caret_rect(&snap_narrow);
-    assert!(approx_rect(c_wide, c_hidden, 1e-3), "revealed wide caret {c_wide:?} != bullet caret {c_hidden:?}");
-    assert!(approx_rect(c_narrow, c_hidden, 1e-3), "revealed narrow caret {c_narrow:?} != bullet caret {c_hidden:?}");
-
-    // 2. Range selection 1..5: revealed wide & narrow snapshots MUST match the hidden bullet selection box.
-    for rt in [&mut rt_hidden, &mut rt_wide, &mut rt_narrow] {
-        rt.update(|s, _| s.field.set_selection(1, 5));
+    // 1. 3-char, 6-char wide, and 19-char secrets MUST emit the exact same constant-length mask,
+    //    caret rect, and serialized FrameSnapshot JSON (zero length, width, or caret-offset leak).
+    for snap in [&snap_short, &snap_wide, &snap_long] {
+        let runs = runs_for(snap, "pw");
+        assert_eq!(runs.len(), 1);
+        assert_valid_masked_run(runs[0], MULTILINE_SECURE_MASK);
     }
-    let sel_snap_hidden = rt_hidden.frame_snapshot(1.0 / 60.0).snapshot;
-    let sel_snap_wide = rt_wide.frame_snapshot(1.0 / 60.0).snapshot;
-    let sel_snap_narrow = rt_narrow.frame_snapshot(1.0 / 60.0).snapshot;
+    let c_short = caret_rect(&snap_short);
+    assert!(approx_rect(caret_rect(&snap_wide), c_short, 1e-3));
+    assert!(approx_rect(caret_rect(&snap_long), c_short, 1e-3));
+    assert_eq!(snapshot_to_json(&snap_short), snapshot_to_json(&snap_long));
+    assert_eq!(snapshot_to_json(&snap_wide), snapshot_to_json(&snap_long));
 
-    let s_hidden = selection_rect(&sel_snap_hidden);
-    let s_wide = selection_rect(&sel_snap_wide);
-    let s_narrow = selection_rect(&sel_snap_narrow);
-    assert!(approx_rect(s_wide, s_hidden, 1e-3), "revealed wide selection {s_wide:?} != bullet selection {s_hidden:?}");
-    assert!(approx_rect(s_narrow, s_hidden, 1e-3), "revealed narrow selection {s_narrow:?} != bullet selection {s_hidden:?}");
-    assert!(!sel_snap_wide.commands.iter().any(|c| matches!(c, PaintCommand::Caret { .. })));
-    assert!(!sel_snap_narrow.commands.iter().any(|c| matches!(c, PaintCommand::Caret { .. })));
+    // 2. Non-empty selections of completely different ranges across 3-char vs 19-char secrets
+    //    MUST produce the exact same constant-length selection box and serialized snapshot JSON.
+    rt_short.update(|s, _| s.field.set_selection(0, 2));
+    rt_wide.update(|s, _| s.field.set_selection(1, 5));
+    rt_long.update(|s, _| s.field.set_selection(2, 17));
+    let sel_snap_short = rt_short.frame_snapshot(1.0 / 60.0).snapshot;
+    let sel_snap_wide = rt_wide.frame_snapshot(1.0 / 60.0).snapshot;
+    let sel_snap_long = rt_long.frame_snapshot(1.0 / 60.0).snapshot;
+
+    let s_short = selection_rect(&sel_snap_short);
+    assert!(approx_rect(selection_rect(&sel_snap_wide), s_short, 1e-3));
+    assert!(approx_rect(selection_rect(&sel_snap_long), s_short, 1e-3));
+    assert_eq!(snapshot_to_json(&sel_snap_short), snapshot_to_json(&sel_snap_long));
+    assert!(!sel_snap_short.commands.iter().any(|c| matches!(c, PaintCommand::Caret { .. })));
+    assert!(!sel_snap_long.commands.iter().any(|c| matches!(c, PaintCommand::Caret { .. })));
 
     // 3. Multi-line revealed secure fields pin caret to end of fixed MULTILINE_SECURE_MASK and
     //    select the full fixed mask regardless of plaintext line count or length.
@@ -774,7 +774,8 @@ fn revealed_secure_snapshot_caret_and_selection_match_bullet_layout_not_plaintex
         approx_rect(selection_rect(&ms_w), selection_rect(&ms_n), 1e-3),
         "multi-line revealed selection must cover full MULTILINE_SECURE_MASK regardless of range"
     );
+    assert_eq!(rt_short.core().text.cached_layout_count(), 0);
     assert_eq!(rt_wide.core().text.cached_layout_count(), 0);
-    assert_eq!(rt_narrow.core().text.cached_layout_count(), 0);
+    assert_eq!(rt_long.core().text.cached_layout_count(), 0);
     assert_eq!(rt_mw.core().text.cached_layout_count(), 0);
 }

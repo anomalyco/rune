@@ -243,47 +243,39 @@ impl RuntimeCore {
         let e = &inp.edit;
 
         // Unmasked secure fields (revealed secure inputs or inputs inside `.secure()` subtrees)
-        // must compute selection & caret geometry strictly on the masked bullet layout, never on
-        // the revealed plaintext layout (which would leak character widths via caret/selection x).
+        // must compute selection & caret geometry strictly on the constant-length masked bullet
+        // layout, never on the revealed plaintext layout (which would leak character widths or
+        // secret length via caret/selection coordinates).
         if let Some(m) = masked {
             if e.focused && !departing {
                 let flow = crate::text::TextFlow::Single(&m.layout);
+                let mask_len = m.text.len();
                 let (a, b) = e.range();
                 let (highlight, _) = inp
                     .selection_style
                     .map_or((inp.selection, None), |st| st.pick(window_focused));
                 let hl_color = scale_color_alpha(highlight, o);
                 if a != b && e.preedit().is_none() {
-                    let (da, db) = super::redacted::masked_selection_range(
-                        e, a, b, m.single_line_per_char, m.text.len(),
-                    );
+                    let (da, db) = super::redacted::masked_selection_range(a, b, mask_len);
                     if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                         emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
                     }
                 }
                 if (a == b || e.is_composing()) && input_caret.is_some() {
-                    let caret_byte = super::redacted::masked_byte_for_model(
-                        e, e.focus, m.single_line_per_char, m.text.len(),
-                    );
                     *active_caret = Some(Self::caret_rect_for_flow(
-                        flow, spec, caret_byte, e.affinity, inp.caret_style, origin, r[0], tk, s, gliding,
+                        flow, spec, mask_len, parley::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
                     ));
                 }
                 if e.has_extra_carets() && e.preedit().is_none() {
-                    for (sa, sf, aff) in e.secondary_carets() {
+                    for (sa, sf, _) in e.secondary_carets() {
                         if sa != sf {
-                            let (da, db) = super::redacted::masked_selection_range(
-                                e, sa, sf, m.single_line_per_char, m.text.len(),
-                            );
+                            let (da, db) = super::redacted::masked_selection_range(sa, sf, mask_len);
                             if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                                 emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
                             }
                         } else if input_caret.is_some() {
-                            let byte = super::redacted::masked_byte_for_model(
-                                e, sf, m.single_line_per_char, m.text.len(),
-                            );
                             self.paint.extra_carets_scratch.push(Self::caret_rect_for_flow(
-                                flow, spec, byte, aff, inp.caret_style, origin, r[0], tk, s, gliding,
+                                flow, spec, mask_len, parley::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
                             ));
                         }
                     }

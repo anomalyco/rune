@@ -4,71 +4,39 @@
 //!
 //! Keeps the visual layout untouched for the trusted GPU/CPU renderer while ensuring
 //! [`FrameSnapshot`] computes origins, scroll/clip, selection rectangles, caret coordinates, and
-//! [`PaintTextRun`]s strictly from the masked bullet layout (never the revealed plaintext layout),
-//! using uncached `Keep::Secret` shaping.
+//! [`PaintTextRun`]s strictly from a constant-length masked bullet layout (never the revealed
+//! plaintext layout or password length), using uncached `Keep::Secret` shaping.
 
 use super::{RunDeco, emit_layout_runs};
 use super::super::*;
 use super::super::super::*;
 
-/// Uncached Parley layout of a masked bullet string built strictly for [`Runtime::frame_snapshot`].
+/// Constant-length bullet mask emitted in [`Runtime::frame_snapshot`] for any non-empty unmasked
+/// secure field, label, or `.secure()` subtree descendant (hides both plaintext and exact length).
+const SECURE_SNAPSHOT_MASK: &str = crate::edit::MULTILINE_SECURE_MASK;
+
+/// Uncached Parley layout of a constant-length masked bullet string built strictly for
+/// [`Runtime::frame_snapshot`].
 pub(super) struct MaskedSnapshotLayout {
     pub(super) text: Arc<str>,
     pub(super) layout: std::rc::Rc<parley::Layout<Ink>>,
-    pub(super) single_line_per_char: bool,
 }
 
-/// Maps a model byte offset in `e.text` to the matching byte offset inside the masked display
-/// string, matching [`crate::edit::TextEdit::display_index`] for hidden secure fields.
+/// Maps a model selection byte range `(a, b)` onto the constant-length masked snapshot string,
+/// selecting the entire fixed mask whenever a non-empty selection is active (zero length/offset
+/// leak).
 #[inline]
-pub(super) fn masked_byte_for_model(
-    e: &crate::edit::TextEdit,
-    byte: usize,
-    single_line_per_char: bool,
-    mask_len: usize,
-) -> usize {
-    if mask_len == 0 {
-        return 0;
-    }
-    if single_line_per_char {
-        let mut b = byte.min(e.text.len());
-        while b > 0 && !e.text.is_char_boundary(b) {
-            b -= 1;
-        }
-        let prefix = &e.text[..b];
-        let chars = if prefix.is_ascii() { prefix.len() } else { prefix.chars().count() };
-        (chars * '•'.len_utf8()).min(mask_len)
-    } else {
-        mask_len
-    }
-}
-
-/// Maps a model selection byte range `(a, b)` in `e.text` to the matching byte range inside the
-/// masked display string, matching [`crate::edit::TextEdit::display_selection_range`] for hidden
-/// secure fields.
-#[inline]
-pub(super) fn masked_selection_range(
-    e: &crate::edit::TextEdit,
-    a: usize,
-    b: usize,
-    single_line_per_char: bool,
-    mask_len: usize,
-) -> (usize, usize) {
+pub(super) fn masked_selection_range(a: usize, b: usize, mask_len: usize) -> (usize, usize) {
     if a == b || mask_len == 0 {
-        return (0, 0);
-    }
-    if single_line_per_char {
-        (
-            masked_byte_for_model(e, a.min(b), true, mask_len),
-            masked_byte_for_model(e, a.max(b), true, mask_len),
-        )
+        (0, 0)
     } else {
         (0, mask_len)
     }
 }
 
 /// Horizontal scroll offset (device px) for a single-line masked snapshot layout, computed solely
-/// from `caret_byte` on the masked layout without reading or mutating `edit.input_scroll`.
+/// from `caret_byte` on the constant-length masked layout without reading or mutating
+/// `edit.input_scroll`.
 fn masked_single_line_offset(
     inp: &crate::el::InputSpec,
     caret_byte: usize,
@@ -100,32 +68,23 @@ fn masked_single_line_offset(
 }
 
 impl RuntimeCore {
-    /// Shapes an uncached (`Keep::Secret`) bullet-mask Parley layout for an unmasked secure node
-    /// during [`Runtime::frame_snapshot`].
+    /// Shapes an uncached (`Keep::Secret`) constant-length bullet-mask Parley layout for an
+    /// unmasked secure node during [`Runtime::frame_snapshot`].
     pub(super) fn build_masked_snapshot_layout(
         &mut self,
         i: usize,
         s: f32,
     ) -> Option<MaskedSnapshotLayout> {
-        let (mask_text, single_line_per_char, base_style) = {
+        let (mask_text, base_style) = {
             let n = &self.tree.nodes[i];
             let spec = n.text()?;
             let raw = spec.display_str(n.input.as_deref());
-            if raw.is_empty() {
-                (
-                    Arc::from(""),
-                    n.input.as_deref().is_some_and(|inp| inp.single_line && inp.edit.is_secure()),
-                    spec.style,
-                )
+            let mask_text: Arc<str> = if raw.is_empty() {
+                Arc::from("")
             } else {
-                match n.input.as_deref() {
-                    Some(inp) if inp.single_line && inp.edit.is_secure() => {
-                        let count = if raw.is_ascii() { raw.len() } else { raw.chars().count() };
-                        (Arc::from("•".repeat(count)), true, spec.style)
-                    }
-                    _ => (Arc::from(crate::edit::MULTILINE_SECURE_MASK), false, spec.style),
-                }
-            }
+                Arc::from(SECURE_SNAPSHOT_MASK)
+            };
+            (mask_text, spec.style)
         };
 
         let layout = {
@@ -151,11 +110,11 @@ impl RuntimeCore {
             self.text.layout_for_spec(&mask_input, s, None, line_alignment(spec))
         };
 
-        Some(MaskedSnapshotLayout { text: mask_text, layout, single_line_per_char })
+        Some(MaskedSnapshotLayout { text: mask_text, layout })
     }
 
     /// Computes single-line horizontal scroll & overflow strictly from `masked` (never from the
-    /// revealed plaintext layout).
+    /// revealed plaintext layout or secret length).
     pub(super) fn masked_single_scroll(
         &self,
         i: usize,
@@ -167,8 +126,7 @@ impl RuntimeCore {
     ) -> Option<(f32, bool)> {
         let inp = self.tree.nodes[i].input.as_ref().filter(|inp| inp.single_line)?;
         let flow = crate::text::TextFlow::Single(&masked.layout);
-        let caret_byte = masked_byte_for_model(&inp.edit, inp.edit.focus, masked.single_line_per_char, masked.text.len());
-        let raw_scroll = masked_single_line_offset(inp, caret_byte, flow, s, (x1 - x0) / tk.max(1e-4));
+        let raw_scroll = masked_single_line_offset(inp, masked.text.len(), flow, s, (x1 - x0) / tk.max(1e-4));
         Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
     }
 
