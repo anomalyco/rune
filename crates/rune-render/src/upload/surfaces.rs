@@ -19,14 +19,26 @@ impl Renderer {
         { false }
     }
 
-    /// A window's or overlay's first native surface: its renderer's pipeline compiles on a thread
-    /// of its own, and `done` runs once it's ready (the window's live wake, so the next frame
-    /// draws it). Until then `prepare_surfaces` draws no surface: a clip that's opening has no
-    /// picture yet anyway. Without this call, `prepare_surfaces` compiles in place.
+    /// A window's or overlay's first native surface: its renderer's pipelines (the window's own
+    /// format and every other target format already registered in `self.extra`) compile on a
+    /// thread of their own, and `done` runs once all of them are ready (the window's live wake,
+    /// so the next frame draws it). Until then `prepare_surfaces` draws no surface: a clip that's
+    /// opening has no picture yet anyway. Without this call, `prepare_surfaces` compiles in place.
     #[cfg(feature = "media")]
     pub fn build_surfaces(&mut self, device: &wgpu::Device, draws: &[rune_media::native_surface::SurfaceDraw], done: impl FnOnce() + Send + 'static) {
         if draws.is_empty() || self.surfaces.is_some() || self.surfaces_building.is_some() { return; }
-        self.surfaces_building = Some(rune_media::native_surface::SurfaceRenderer::build(device, self.format, Box::new(done)));
+        let mut extra = Vec::new();
+        for &(format, _) in &self.extra {
+            if format != self.format && !extra.contains(&format) {
+                extra.push(format);
+            }
+        }
+        self.surfaces_building = Some(rune_media::native_surface::SurfaceRenderer::build(
+            device,
+            self.format,
+            &extra,
+            Box::new(done),
+        ));
     }
 
     /// Whether the native-surface pipeline is still compiling (`build_surfaces`), so the frame
@@ -91,7 +103,21 @@ impl Renderer {
             }
             surfaces.set_srgb_blend(self.srgb_blend);
             surfaces.set_staging(self.uploads.staging(device, queue));
-            for (format, _) in &self.extra { surfaces.add_format(device, *format); }
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                let mut compiled = u64::from(surfaces.add_format(device, self.format));
+                for &(format, _) in &self.extra {
+                    compiled += u64::from(surfaces.add_format(device, format));
+                }
+                self.uploads.surface_format_compiles += compiled;
+            }
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            {
+                surfaces.ensure_format(device, self.format);
+                for &(format, _) in &self.extra {
+                    surfaces.ensure_format(device, format);
+                }
+            }
             self.surfaces = Some(surfaces);
         }
         let layer_fmt = self.layer_format();

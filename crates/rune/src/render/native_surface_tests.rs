@@ -486,3 +486,103 @@ fn native_surface_turns_with_el_rotate_on(gpu: Gpu) {
     assert_eq!(px(&live_turned, 12, 6), [255, 0, 0, 255], "live_rotation 90 deg CW top must be red");
     assert_eq!(px(&live_turned, 12, 18), [0, 0, 255, 255], "live_rotation 90 deg CW bottom must be blue");
 }
+
+on_each_backend!(
+    build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats,
+    build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_on_metal,
+    build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_on
+);
+fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_on(gpu: Gpu) {
+    use crate::native_surface::SurfaceDraw;
+
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 4,
+                height: 4,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [vec![255; 4 * 4 * 4], vec![]],
+            },
+            1,
+        )
+        .unwrap();
+    let draw = SurfaceDraw::new(surface, [0.0, 0.0, 16.0, 8.0]);
+
+    // 1. Formats already in `self.extra` (e.g. Rgba16Float for HDR/wide-color layers) compile off
+    // the UI thread in `build_surfaces`; `prepare_surfaces` hits existing pipelines with 0 compiles.
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
+        assert!(done_tx.send(()).is_ok());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("background surface build finished");
+    assert_eq!(renderer.uploads.surface_format_compiles, 0);
+
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
+    assert!(!renderer.surfaces_pending());
+    assert_eq!(
+        renderer.uploads.surface_format_compiles, 0,
+        "prepare_surfaces must not compile pre-known extra formats on the UI thread",
+    );
+    let surfaces = renderer.surfaces.as_ref().expect("surface renderer installed");
+    assert!(surfaces.has_format(OFFSCREEN_FORMAT));
+    assert!(surfaces.has_format(wgpu::TextureFormat::Rgba16Float));
+
+    // Repeating `prepare_surfaces` stays idempotent with zero compiles.
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
+    assert_eq!(renderer.uploads.surface_format_compiles, 0);
+
+    // Adding a brand new format after `surfaces` exists compiles lazily once.
+    renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(renderer.uploads.surface_format_compiles, 1);
+    assert!(
+        renderer
+            .surfaces
+            .as_ref()
+            .expect("surface renderer")
+            .has_format(wgpu::TextureFormat::Bgra8Unorm),
+    );
+    renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(renderer.uploads.surface_format_compiles, 1);
+
+    // 2. A format added AFTER `build_surfaces` started (while the background thread is in flight)
+    // is still compiled lazily by `prepare_surfaces`, while pre-known `Rgba16Float` is reused.
+    let mut late_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    late_renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let (late_tx, late_rx) = std::sync::mpsc::sync_channel(1);
+    late_renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
+        assert!(late_tx.send(()).is_ok());
+    });
+    late_renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    late_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("background surface build finished");
+
+    late_renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
+    assert_eq!(
+        late_renderer.uploads.surface_format_compiles, 1,
+        "only the format added after build_surfaces started should compile in prepare_surfaces",
+    );
+    let late_surfaces = late_renderer.surfaces.as_ref().expect("surface renderer installed");
+    assert!(late_surfaces.has_format(OFFSCREEN_FORMAT));
+    assert!(late_surfaces.has_format(wgpu::TextureFormat::Rgba16Float));
+    assert!(late_surfaces.has_format(wgpu::TextureFormat::Bgra8Unorm));
+
+    // 3. 8-bit SDR renderer with empty `self.extra` compiles zero extra formats on the UI thread.
+    let mut sdr = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let (sdr_tx, sdr_rx) = std::sync::mpsc::sync_channel(1);
+    sdr.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || {
+        assert!(sdr_tx.send(()).is_ok());
+    });
+    sdr_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("sdr background surface build finished");
+    sdr.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 8));
+    assert_eq!(sdr.uploads.surface_format_compiles, 0);
+    assert!(sdr.surfaces.as_ref().expect("sdr surface renderer").has_format(wgpu::TextureFormat::Bgra8Unorm));
+}

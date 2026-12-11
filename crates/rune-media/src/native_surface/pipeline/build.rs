@@ -25,6 +25,20 @@ fn blend_state(blend: Blend) -> wgpu::BlendState {
     }
 }
 
+/// Returns secondary target formats in input order, excluding `primary` and duplicates.
+pub(super) fn dedup_extra_formats(
+    primary: wgpu::TextureFormat,
+    extra: &[wgpu::TextureFormat],
+) -> Vec<wgpu::TextureFormat> {
+    let mut out = Vec::new();
+    for &format in extra {
+        if format != primary && !out.contains(&format) {
+            out.push(format);
+        }
+    }
+    out
+}
+
 fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -59,19 +73,26 @@ impl SurfaceRenderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let layout = Self::bind_layout(device);
         let pipeline = Self::pipeline(device, &layout, format, Blend::SourceOver);
-        Self::with_pipeline(device, format, layout, pipeline)
+        Self::with_pipeline(device, format, layout, pipeline, Vec::new())
     }
 
-    /// Starts compiling the renderer's pipeline on a thread of its own, and runs `done` once
-    /// it's ready. The shader compiler takes hundreds of milliseconds (FXC on Windows), which
-    /// on the UI thread froze a window's input and held the first picture back.
+    /// Starts compiling the renderer's primary and `extra` target-format pipelines on a thread
+    /// of their own, and runs `done` once all of them are ready. Duplicate formats and entries
+    /// matching `format` are skipped. The shader compiler takes hundreds of milliseconds (FXC on
+    /// Windows), which on the UI thread froze a window's input and held the first picture back.
     #[doc(hidden)]
-    pub fn build(device: &wgpu::Device, format: wgpu::TextureFormat, done: Box<dyn FnOnce() + Send>) -> Building {
+    pub fn build(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        extra: &[wgpu::TextureFormat],
+        done: Box<dyn FnOnce() + Send>,
+    ) -> Building {
+        let extra_formats = dedup_extra_formats(format, extra);
         #[cfg(target_arch = "wasm32")]
         {
             let _ = device;
             done();
-            Building { format }
+            Building { format, extra_formats }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -79,8 +100,14 @@ impl SurfaceRenderer {
             let (sender, built) = std::sync::mpsc::sync_channel(1);
             let (punch_sender, punch) = std::sync::mpsc::sync_channel(1);
             let (device_for, layout_for) = (device.clone(), layout.clone());
+            let extra_for = extra_formats.clone();
             let spawned = std::thread::Builder::new().name("rune-video-pipeline".into()).spawn(move || {
-                sender.send(Self::pipeline(&device_for, &layout_for, format, Blend::SourceOver)).ok();
+                let primary = Self::pipeline(&device_for, &layout_for, format, Blend::SourceOver);
+                let extra = extra_for
+                    .into_iter()
+                    .map(|f| (f, Self::pipeline(&device_for, &layout_for, f, Blend::SourceOver)))
+                    .collect();
+                sender.send((primary, extra)).ok();
                 done();
                 // A clip's layer (Windows) needs the punch; it compiles once the pictures can show.
                 #[cfg(target_os = "windows")]
@@ -89,32 +116,70 @@ impl SurfaceRenderer {
                 drop(punch_sender);
             });
             let ok = spawned.is_ok();
-            Building { format, layout, built: ok.then_some(built), punch: std::sync::Mutex::new(ok.then_some(punch)) }
+            Building {
+                format,
+                extra_formats,
+                layout,
+                built: ok.then_some(built),
+                punch: std::sync::Mutex::new(ok.then_some(punch)),
+            }
         }
     }
 
-    /// The renderer `building` made, once its pipeline is ready; a build whose thread couldn't
-    /// start compiles here.
+    /// The renderer `building` made, once its pipelines are ready; a build whose thread couldn't
+    /// start or exited before sending compiles here.
     #[doc(hidden)]
     pub fn finish(device: &wgpu::Device, building: &Building) -> Option<Self> {
         #[cfg(target_arch = "wasm32")]
         {
-            Some(Self::new(device, building.format))
+            let mut renderer = Self::new(device, building.format);
+            for &format in &building.extra_formats {
+                renderer.ensure_format(device, format);
+            }
+            Some(renderer)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let pipeline = match &building.built {
-                Some(built) => built.try_recv().ok()?,
-                None => Self::pipeline(device, &building.layout, building.format, Blend::SourceOver),
+            let build_sync = || {
+                (
+                    Self::pipeline(device, &building.layout, building.format, Blend::SourceOver),
+                    building
+                        .extra_formats
+                        .iter()
+                        .map(|&f| (f, Self::pipeline(device, &building.layout, f, Blend::SourceOver)))
+                        .collect(),
+                )
             };
-            let mut renderer = Self::with_pipeline(device, building.format, building.layout.clone(), pipeline);
-            // The punch arrives on this later.
-            renderer.punch_building = crate::lock::lock(&building.punch).take();
+            let (pipeline, extra, worker_live) = match &building.built {
+                Some(built) => match built.try_recv() {
+                    Ok((pipeline, extra)) => (pipeline, extra, true),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let (pipeline, extra) = build_sync();
+                        (pipeline, extra, false)
+                    }
+                },
+                None => {
+                    let (pipeline, extra) = build_sync();
+                    (pipeline, extra, false)
+                }
+            };
+            let mut renderer = Self::with_pipeline(device, building.format, building.layout.clone(), pipeline, extra);
+            if worker_live {
+                // The punch arrives on this later.
+                renderer.punch_building = crate::lock::lock(&building.punch).take();
+            }
             Some(renderer)
         }
     }
 
-    fn with_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, layout: wgpu::BindGroupLayout, pipeline: wgpu::RenderPipeline) -> Self {
+    fn with_pipeline(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        layout: wgpu::BindGroupLayout,
+        pipeline: wgpu::RenderPipeline,
+        extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let timing_pool = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
             Arc::new(TimingPool {
@@ -166,7 +231,7 @@ impl SurfaceRenderer {
             queries_used: std::sync::atomic::AtomicBool::new(false),
             pipeline,
             format,
-            extra: Vec::new(),
+            extra,
             additive: None,
             layout,
             sampler,
@@ -185,7 +250,7 @@ impl SurfaceRenderer {
         }
     }
 
-    fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    pub(super) fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("video"),
             entries: &[
@@ -281,10 +346,24 @@ impl SurfaceRenderer {
     }
 
     #[doc(hidden)]
-    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
+    pub fn has_format(&self, format: wgpu::TextureFormat) -> bool {
+        format == self.format || self.extra.iter().any(|(f, _)| *f == format)
+    }
+
+    #[doc(hidden)]
+    pub fn ensure_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if !self.has_format(format) {
             self.extra.push((format, Self::pipeline(device, &self.layout, format, Blend::SourceOver)));
         }
+    }
+
+    #[doc(hidden)]
+    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> bool {
+        if self.has_format(format) {
+            return false;
+        }
+        self.ensure_format(device, format);
+        true
     }
 
     #[doc(hidden)]

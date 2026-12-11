@@ -1,5 +1,7 @@
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 mod build;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod build_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod completion;
 mod external_texture;
@@ -44,7 +46,12 @@ impl SurfaceRenderer {
         panic!("native surfaces are unsupported on web")
     }
     #[doc(hidden)]
-    pub fn build(_: &wgpu::Device, _: wgpu::TextureFormat, _: Box<dyn FnOnce() + Send>) -> Building {
+    pub fn build(
+        _: &wgpu::Device,
+        _: wgpu::TextureFormat,
+        _: &[wgpu::TextureFormat],
+        _: Box<dyn FnOnce() + Send>,
+    ) -> Building {
         panic!("native surfaces are unsupported on web")
     }
     #[doc(hidden)]
@@ -58,7 +65,11 @@ impl SurfaceRenderer {
     #[doc(hidden)]
     pub fn set_staging(&mut self, _: rune_staging::Staging) { match self.0 {} }
     #[doc(hidden)]
-    pub fn add_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }
+    pub fn has_format(&self, _: wgpu::TextureFormat) -> bool { match self.0 {} }
+    #[doc(hidden)]
+    pub fn ensure_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }
+    #[doc(hidden)]
+    pub fn add_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) -> bool { match self.0 {} }
     #[doc(hidden)]
     pub fn add_plus_lighter(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }
     pub fn surface_texture(&mut self, _: &wgpu::Queue, _: &NativeSurface) -> Result<Option<ImportedSurface>, String> { match self.0 {} }
@@ -90,17 +101,22 @@ impl SurfaceRenderer {
     pub fn submit(&self, _: &wgpu::Queue, _: wgpu::CommandEncoder) -> wgpu::SubmissionIndex { match self.0 {} }
 }
 
-/// A renderer whose pipeline compiles on a thread of its own (`SurfaceRenderer::build`),
+#[cfg(not(target_arch = "wasm32"))]
+type BuiltPipelines = (wgpu::RenderPipeline, Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>);
+
+/// A renderer whose pipelines compile on a thread of their own (`SurfaceRenderer::build`),
 /// or synchronously on `wasm32` where OS threads are unavailable.
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 #[doc(hidden)]
 pub struct Building {
     format: wgpu::TextureFormat,
+    /// Deduplicated secondary target formats (`!= format`) compiled alongside `format`.
+    extra_formats: Vec<wgpu::TextureFormat>,
     #[cfg(not(target_arch = "wasm32"))]
     layout: wgpu::BindGroupLayout,
-    /// The compiled pipeline, once sent; None when the thread couldn't start.
+    /// The compiled primary and extra pipelines, once sent; None when the thread couldn't start.
     #[cfg(not(target_arch = "wasm32"))]
-    built: Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>,
+    built: Option<std::sync::mpsc::Receiver<BuiltPipelines>>,
     /// The punch pipeline (`SurfaceRenderer::set_punched`), compiled next on the same thread;
     /// the renderer takes the receiver.
     #[cfg(not(target_arch = "wasm32"))]
@@ -401,6 +417,11 @@ impl SurfaceRenderer {
         self.timing_pool
             .as_ref()
             .map_or(0, |p| p.buffers.lock().unwrap_or_else(|e| e.into_inner()).len())
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn extra_formats(&self) -> Vec<wgpu::TextureFormat> {
+        self.extra.iter().map(|(f, _)| *f).collect()
     }
 }
 
