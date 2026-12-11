@@ -39,6 +39,13 @@ pub(crate) struct Faces {
 }
 
 impl Faces {
+    /// Whether `(blob_id, index)` was recognized as a non-variable Windows system face during the
+    /// preceding [`corrections`] pass (so its DirectWrite weight match has already been verified).
+    #[inline]
+    pub(crate) fn is_non_variable_system_face(&self, blob_id: u64, index: u32) -> bool {
+        self.map.get(&(blob_id, index)).is_some_and(Option::is_some)
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         let table = self.map.capacity() * (std::mem::size_of::<((u64, u32), CachedSiblings)>() + 1);
         // Faces of one family share one `Rc` slice: count each once by address (an O(1) set

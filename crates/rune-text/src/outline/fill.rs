@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use rustc_hash::FxHashMap;
 
 use super::cover::{hint_y, integrate_x, moved, y_lanes_on};
-use super::lanes::{F4, Lanes};
+use super::lanes::{F8, Lanes, MAX_LANES};
 use super::store::OutlineStore;
 use crate::atlas::fill::{Fill, QueuedFill};
 
@@ -20,7 +20,7 @@ use crate::atlas::fill::{Fill, QueuedFill};
 /// root and fused multiply-adds, round differently. A subpixel mask (coverage 3) is three texels
 /// a pixel, each one subpixel's pixel-wide box.
 ///
-/// Texels are filled four at a time ([`F4`]), every lane the same arithmetic as one texel alone,
+/// Texels are filled eight at a time ([`F8`]), every lane the same arithmetic as one texel alone,
 /// so the bytes don't depend on the lanes. A piece wholly right of a texel adds a constant and one
 /// wholly left adds nothing, judged by the piece's whole extent as the shader judges it; and within
 /// a row a piece is only the stretch between its two y crossings, so a texel clear of that stretch
@@ -29,8 +29,8 @@ use crate::atlas::fill::{Fill, QueuedFill};
 /// meets a piece's stretch.
 pub(crate) fn fill_mask(store: &OutlineStore, fill: &Fill, at: [u32; 2], w: u32, h: u32, out: &mut Vec<u8>) {
     SCRATCH.with_borrow_mut(|s| {
-        rows_in::<F4>(s, store, fill, at[1], h);
-        texels_in::<F4>(s, fill.coverage, fill.pen[0], at[0], w, h, out, None);
+        rows_in::<F8>(s, store, fill, at[1], h);
+        texels_in::<F8>(s, fill.coverage, fill.pen[0], at[0], w, h, out, None);
     });
 }
 
@@ -110,8 +110,8 @@ struct Scratch {
     tail: Vec<f32>,
     ly: Vec<f32>,
     /// Per group of texels and piece, the piece's term in each lane; the integrals to fill in.
-    slots: Vec<[f32; 4]>,
-    started: Vec<[f32; 4]>,
+    slots: Vec<[f32; MAX_LANES]>,
+    started: Vec<[f32; MAX_LANES]>,
     jobs: Vec<Job>,
 }
 
@@ -228,7 +228,7 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
         }
     }
     for chunk in s.cands.chunks_mut(L::N) {
-        let mut v = [[0.0f32; 4]; 5];
+        let mut v = [[0.0f32; MAX_LANES]; 5];
         for k in 0..L::N {
             let c = &chunk[k.min(chunk.len() - 1)];
             [v[0][k], v[1][k], v[2][k], v[3][k], v[4][k]] = [c.q[0], c.q[1], c.q[2], c.lo, c.hi];
@@ -452,13 +452,13 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
         let n = rows.len();
         let groups = (w as usize).div_ceil(L::N);
         s.slots.clear();
-        s.slots.resize(groups * n, [0.0; 4]);
+        s.slots.resize(groups * n, [0.0; MAX_LANES]);
         s.started.clear();
         s.jobs.clear();
         for g in 0..groups {
             let c0 = (g * L::N) as u32;
             let lanes = (w - c0).min(L::N as u32) as usize;
-            let lxs: [f32; 4] = std::array::from_fn(|k| lx_of(c0 + k.min(lanes - 1) as u32));
+            let lxs: [f32; MAX_LANES] = std::array::from_fn(|k| lx_of(c0 + k.min(lanes - 1) as u32));
             let lx = L::load(&lxs);
             // How many pieces, in left-edge order, have started to span each lane's texel.
             let mut started = zero;
@@ -478,7 +478,7 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
                 };
                 let slot = g * n + k;
                 s.slots[slot] = constant.store();
-                let mut wanted = L::bits(integral) & ((1 << lanes) - 1);
+                let mut wanted = L::bits(integral) & ((1u32 << lanes) - 1);
                 while wanted != 0 {
                     let lane = wanted.trailing_zeros();
                     wanted &= wanted - 1;
@@ -488,7 +488,7 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
             s.started.push(started.store());
         }
         for chunk in s.jobs.chunks(L::N) {
-            let mut v = [[0.0f32; 4]; 8];
+            let mut v = [[0.0f32; MAX_LANES]; 8];
             for k in 0..L::N {
                 let j = chunk[k.min(chunk.len() - 1)];
                 let r = &rows[j.row as usize];
@@ -509,7 +509,10 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
         for g in 0..groups {
             let c0 = g * L::N;
             let lanes = (w as usize - c0).min(L::N);
-            let tails: [f32; 4] = s.started[g].map(|k| tail[k as usize]);
+            let mut tails = [0.0f32; MAX_LANES];
+            for k in 0..L::N {
+                tails[k] = tail[s.started[g][k] as usize];
+            }
             let acc = s.slots[g * n..(g + 1) * n].iter().fold(L::load(&tails), |acc, v| acc + L::load(v)).store();
             for (k, &v) in acc[..lanes].iter().enumerate() { out[base + c0 + k] = byte(v, hw); }
         }
@@ -591,4 +594,97 @@ pub(super) fn scratch_capacities_for_test() -> [usize; 11] {
         s.started.capacity(),
         s.jobs.capacity(),
     ])
+}
+
+#[cfg(test)]
+mod f8_tests {
+    use super::super::lanes::{F8, Lanes};
+    #[cfg(feature = "embedded-fonts")]
+    use super::super::lanes::{F4, Portable};
+    #[cfg(feature = "embedded-fonts")]
+    use super::{QueuedFill, fill_shared, share_rows};
+
+    #[test]
+    fn f8_lane_ops_match_scalar_bit_for_bit() {
+        let a = [-2.5f32, -0.0, 0.0, 0.25, 1.0, 3.5, 9.0, 16.25];
+        let b = [1.5f32, 0.0, -0.5, 0.25, 2.0, -4.0, 3.0, 2.5];
+        let fa = F8::load(&a);
+        let fb = F8::load(&b);
+
+        assert_eq!((fa + fb).store().map(f32::to_bits), std::array::from_fn(|i| (a[i] + b[i]).to_bits()));
+        assert_eq!((fa - fb).store().map(f32::to_bits), std::array::from_fn(|i| (a[i] - b[i]).to_bits()));
+        assert_eq!((fa * fb).store().map(f32::to_bits), std::array::from_fn(|i| (a[i] * b[i]).to_bits()));
+        assert_eq!((fa / F8::splat(2.5)).store().map(f32::to_bits), std::array::from_fn(|i| (a[i] / 2.5).to_bits()));
+        assert_eq!((-fa).store().map(f32::to_bits), std::array::from_fn(|i| (-a[i]).to_bits()));
+        let pos = fa.max(F8::splat(0.0));
+        assert_eq!(
+            pos.sqrt().store().map(f32::to_bits),
+            std::array::from_fn(|i| <f32 as Lanes>::max(a[i], 0.0).sqrt().to_bits()),
+        );
+
+        let lt = fa.lt(fb);
+        let le = fa.le(fb);
+        let ge = fa.ge(fb);
+        let gt = fa.gt(fb);
+        let ne = fa.ne(fb);
+        let expected_bits = |pred: fn(f32, f32) -> bool| -> u32 {
+            (0..8).fold(0u32, |acc, i| acc | (u32::from(pred(a[i], b[i])) << i))
+        };
+        assert_eq!(F8::bits(lt), expected_bits(|x, y| x < y));
+        assert_eq!(F8::bits(le), expected_bits(|x, y| x <= y));
+        assert_eq!(F8::bits(ge), expected_bits(|x, y| x >= y));
+        assert_eq!(F8::bits(gt), expected_bits(|x, y| x > y));
+        assert_eq!(F8::bits(ne), expected_bits(|x, y| x != y));
+        assert_eq!(F8::bits(F8::and(le, ne)), F8::bits(lt));
+        assert_eq!(F8::bits(F8::and_not(ge, gt)), expected_bits(|x, y| x == y));
+        assert_eq!(F8::bits(F8::same(lt, le)), expected_bits(|x, y| (x < y) == (x <= y)));
+        assert_eq!(
+            F8::select(lt, fa, fb).store().map(f32::to_bits),
+            std::array::from_fn(|i| (if a[i] < b[i] { a[i] } else { b[i] }).to_bits()),
+        );
+    }
+
+    #[cfg(feature = "embedded-fonts")]
+    #[test]
+    fn f8_fill_shared_matches_f4_portable_and_scalar_byte_for_byte() {
+        use crate::{FontSmoothing, SubpixelOrder, TextStyle, TextSystem, note_dual_source, outline};
+
+        note_dual_source(true);
+        for (smoothing, order) in [
+            (FontSmoothing::Windfoil, SubpixelOrder::Rgb),
+            (FontSmoothing::WindfoilRgb, SubpixelOrder::Rgb),
+            (FontSmoothing::WindfoilRgb, SubpixelOrder::Bgr),
+        ] {
+            let mut ts = TextSystem::default();
+            let _guard = ts.set_respect_user_font_smoothing(false);
+            ts.atlas.outlines.set_support(outline::Support::MasksOnly);
+            ts.set_font_smoothing(smoothing);
+            let _ = ts.set_subpixel_order(order);
+            let style = TextStyle::new(14.0, 500.0);
+            let layout = ts.layout_rich("il1MWQg08&@#%(){}[]", &[], style, 1.5, None);
+            let mut quads = Vec::new();
+            ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 16.0], 1.5, false, &mut quads);
+            let fills: Vec<QueuedFill> = ts
+                .atlas
+                .take_cpu_fills()
+                .into_iter()
+                .flat_map(|(_, v)| v)
+                .collect();
+            assert!(!fills.is_empty(), "expected queued Windfoil fills for {smoothing:?}/{order:?}");
+
+            for group in share_rows(&fills) {
+                let mut out_f8: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
+                let mut out_f4: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
+                let mut out_p4: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
+                let mut out_s1: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
+                fill_shared::<F8>(&ts.atlas.outlines, &fills, &group, &mut out_f8, None);
+                fill_shared::<F4>(&ts.atlas.outlines, &fills, &group, &mut out_f4, None);
+                fill_shared::<Portable>(&ts.atlas.outlines, &fills, &group, &mut out_p4, None);
+                fill_shared::<f32>(&ts.atlas.outlines, &fills, &group, &mut out_s1, None);
+                assert_eq!(out_f8, out_f4, "F8 vs F4 mismatch for {smoothing:?}/{order:?}");
+                assert_eq!(out_f8, out_p4, "F8 vs Portable mismatch for {smoothing:?}/{order:?}");
+                assert_eq!(out_f8, out_s1, "F8 vs f32 mismatch for {smoothing:?}/{order:?}");
+            }
+        }
+    }
 }

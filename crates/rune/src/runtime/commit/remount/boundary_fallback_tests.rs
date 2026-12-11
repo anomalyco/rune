@@ -2,15 +2,17 @@
 //! layout telemetry tests for `CommitKind::Remount` `LayoutBoundary`.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use crate::el::{GrowthSpec, col, el, row, text};
 use crate::runtime::Runtime;
-use crate::{Align, Color, Cx, El, Env, ScrollSpec, Side, TextStyle};
+use crate::{Align, Color, Cx, El, Env, Live, ScrollSpec, Side, TextStyle, VirtualItems};
 
 use super::boundary_parity_tests::{DT, assert_bit_exact_parity};
 
 #[test]
-fn ineligible_flex_grow_intrinsic_parent_and_baseline_fail_closed_with_exact_parity() {
+fn flex_sized_scrollports_admit_while_intrinsic_parent_and_baseline_fail_closed_with_exact_parity()
+{
     #[derive(Clone, Copy)]
     enum IneligibleStyle {
         FlexGrowScrollport,
@@ -111,21 +113,28 @@ fn ineligible_flex_grow_intrinsic_parent_and_baseline_fail_closed_with_exact_par
         }
     }
 
-    for (name, mode) in [
-        ("flex-grow", IneligibleStyle::FlexGrowScrollport),
-        ("flex-shrink", IneligibleStyle::FlexShrinkScrollport),
-        ("percent-width", IneligibleStyle::PercentWidthScrollport),
+    for (name, mode, expect_bounded) in [
+        ("flex-grow", IneligibleStyle::FlexGrowScrollport, true),
+        ("flex-shrink", IneligibleStyle::FlexShrinkScrollport, true),
+        (
+            "percent-width",
+            IneligibleStyle::PercentWidthScrollport,
+            true,
+        ),
         (
             "intrinsic-parent",
             IneligibleStyle::IntrinsicAutoHeightParent,
+            false,
         ),
         (
             "first-in-flow-baseline",
             IneligibleStyle::FirstInFlowWithoutHeader,
+            false,
         ),
         (
             "items-baseline-ancestor",
             IneligibleStyle::ItemsBaselineAncestor,
+            false,
         ),
     ] {
         let mut rt_cand = Runtime::new(mode, view, (400.0, 300.0), Env::new(true, 1.0));
@@ -157,20 +166,46 @@ fn ineligible_flex_grow_intrinsic_parent_and_baseline_fail_closed_with_exact_par
             rt_cand.stats.remounts > remounts0,
             "{name}: must still take Remount"
         );
-        assert_eq!(
-            rt_cand.stats.bounded_remounts, 0,
-            "{name}: must fail closed"
-        );
-        assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_full"));
-        assert_eq!(
-            rt_cand.stats.layout_placed_nodes,
-            rt_cand.stats.layout_total_nodes
-        );
         if rt_cand.core().commit.layout.supports_subtree_layout() {
-            assert!(
-                rt_cand.stats.remount_blocked_boundary_style > 0,
-                "{name}: {:?}",
-                rt_cand.stats
+            if expect_bounded {
+                assert!(
+                    rt_cand.stats.bounded_remounts > 0,
+                    "{name}: expected bounded remount, got {:?}",
+                    rt_cand.stats
+                );
+                assert_eq!(rt_cand.stats.remount_blocked_boundary_style, 0);
+                assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_bounded"));
+            } else {
+                assert_eq!(
+                    rt_cand.stats.bounded_remounts, 0,
+                    "{name}: must fail closed"
+                );
+                assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_full"));
+                assert_eq!(
+                    rt_cand.stats.layout_placed_nodes,
+                    rt_cand.stats.layout_total_nodes
+                );
+                assert!(
+                    rt_cand.stats.remount_blocked_boundary_style > 0,
+                    "{name}: {:?}",
+                    rt_cand.stats
+                );
+            }
+        }
+
+        // Resizing after bounded flex remounts must restore authored flex styles cleanly.
+        if expect_bounded {
+            rt_cand.set_viewport((480.0, 360.0), 1.0);
+            rt_ref.set_viewport((480.0, 360.0), 1.0);
+            rt_cand.frame(DT);
+            rt_ref.frame(DT);
+            while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+            assert_bit_exact_parity(
+                &rt_cand,
+                &rt_ref,
+                (480.0, 360.0),
+                1.0,
+                &format!("{name} post-resize"),
             );
         }
     }
@@ -248,7 +283,7 @@ fn ineligible_sticky_header_and_escaping_absolute_child_fail_closed_with_exact_p
             InteriorCase::VirtualStickyHeaders,
             false,
         ),
-        ("sticky-top-child", InteriorCase::StickyTopChild, false),
+        ("sticky-top-child", InteriorCase::StickyTopChild, true),
         (
             "escaping-absolute-child",
             InteriorCase::EscapingAbsoluteChild,
@@ -464,4 +499,449 @@ fn multi_pass_solver_and_placement_telemetry_sums_all_passes_preserving_layout_n
     assert_eq!(rt.stats.layout_text_visited_nodes, 1);
     #[cfg(not(feature = "baseline-taffy"))]
     assert!(rt.stats.layout_solver_visits > total);
+}
+
+#[test]
+fn untouched_sibling_virtual_list_and_settled_items_admit_bounded_remount_with_exact_parity() {
+    struct SettledItems;
+    impl VirtualItems for SettledItems {
+        fn version(&self) -> u64 {
+            1
+        }
+        fn keys(&self) -> Vec<String> {
+            vec!["acc-0".to_owned(), "acc-1".to_owned(), "acc-2".to_owned()]
+        }
+        fn build(&self, key: &str) -> El {
+            row().w_full().h(20.0).child(text(key.to_owned()))
+        }
+    }
+
+    struct App {
+        items: Rc<SettledItems>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let sidebar_list = col()
+            .key("side-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                80,
+                24.0,
+                |_: &App, i| Cow::Owned(format!("s-{i}")),
+                |_: &App, i| row().w_full().h(24.0).child(text(format!("Side {i}"))),
+            );
+        let sidebar = col()
+            .key("side-vp")
+            .w(180.0)
+            .h_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(sidebar_list);
+
+        let main_list = col()
+            .key("main-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                400,
+                30.0,
+                |_: &App, i| Cow::Owned(format!("m-{i}")),
+                |_: &App, i| {
+                    row()
+                        .w_full()
+                        .h(if i % 3 == 0 { 42.0 } else { 30.0 })
+                        .child(text(format!("Main row {i}")))
+                },
+            );
+        let main_pane = col()
+            .key("main-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(row().key("main-hdr").w_full().h(32.0).child(text("Header")))
+            .child(
+                col()
+                    .key("main-vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(main_list),
+            );
+
+        let settled = col()
+            .key("settled-items")
+            .w(120.0)
+            .h_full()
+            .virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>);
+
+        col()
+            .size(640.0, 320.0)
+            .child(
+                row()
+                    .key("top-bar")
+                    .w_full()
+                    .h(28.0)
+                    .child(text("Workspace")),
+            )
+            .child(
+                row()
+                    .key("body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .children([sidebar, main_pane, settled]),
+            )
+    }
+
+    let make = || {
+        Runtime::new(
+            App {
+                items: Rc::new(SettledItems),
+            },
+            view,
+            (640.0, 320.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let mut rt_cand = make();
+    let mut rt_ref = make();
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_blocked_multi_or_items = 0;
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..16 {
+        rt_cand.wheel(320.0, 180.0, -120.0);
+        rt_ref.wheel(320.0, 180.0, -120.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (640.0, 320.0),
+            1.0,
+            &format!("multi-list step {step}"),
+        );
+    }
+    assert!(rt_cand.stats.remounts > remounts0);
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "untouched sibling list + settled virtual_items must admit bounded remount: {:?}",
+            rt_cand.stats
+        );
+        assert_eq!(rt_cand.stats.remount_blocked_multi_or_items, 0);
+        assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), 0);
+    }
+}
+
+#[test]
+fn exterior_layout_reads_ime_cursor_and_paint_live_admit_while_interior_read_and_live_size_block() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        ExteriorReadsAndPaintLive,
+        InteriorLayoutRead,
+        InteriorLiveHeight,
+    }
+
+    struct App {
+        case: Case,
+        opacity: Live<f32>,
+        live_h: Live<f32>,
+    }
+
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        let _ = cx.layout_size("hdr");
+        let _ = cx.layout("ext-panel");
+        let _ = cx.layout_size("absent-panel");
+        if matches!(s.case, Case::InteriorLayoutRead) {
+            let _ = cx.layout_size("rows");
+        }
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &App, i| Cow::Owned(format!("r-{i}")),
+                |a: &App, i| {
+                    let mut r = row()
+                        .w_full()
+                        .h(28.0)
+                        .live_opacity(&a.opacity)
+                        .child(text(format!("Row {i}")));
+                    if matches!(a.case, Case::InteriorLiveHeight) {
+                        r = r.live_height(&a.live_h);
+                    }
+                    r
+                },
+            );
+        col()
+            .size(420.0, 300.0)
+            .child(
+                row()
+                    .key("hdr")
+                    .w_full()
+                    .h(36.0)
+                    .hold_landing_width()
+                    .child(text("Header"))
+                    .child(el().key("caret").size(2.0, 14.0).ime_cursor())
+                    .child(
+                        el().key("ext-panel")
+                            .size(40.0, 16.0)
+                            .live_opacity(&s.opacity),
+                    ),
+            )
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            )
+    }
+
+    for (name, case, expect_bounded) in [
+        (
+            "exterior-reads-and-paint-live",
+            Case::ExteriorReadsAndPaintLive,
+            true,
+        ),
+        ("interior-layout-read", Case::InteriorLayoutRead, false),
+        ("interior-live-height", Case::InteriorLiveHeight, false),
+    ] {
+        let make = || {
+            Runtime::new(
+                App {
+                    case,
+                    opacity: Live::new(0.9),
+                    live_h: Live::new(28.0),
+                },
+                view,
+                (420.0, 300.0),
+                Env::new(true, 1.0),
+            )
+        };
+        let mut rt_cand = make();
+        let mut rt_ref = make();
+        rt_ref.set_remount_layout_boundary(false);
+        rt_cand.frame(0.0);
+        rt_ref.frame(0.0);
+        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+        rt_cand.stats.bounded_remounts = 0;
+        rt_cand.stats.remount_blocked_cross_boundary = 0;
+        let remounts0 = rt_cand.stats.remounts;
+
+        for step in 0..16 {
+            rt_cand.wheel(200.0, 180.0, -110.0);
+            rt_ref.wheel(200.0, 180.0, -110.0);
+            rt_cand.frame(DT);
+            rt_ref.frame(DT);
+            assert_bit_exact_parity(
+                &rt_cand,
+                &rt_ref,
+                (420.0, 300.0),
+                1.0,
+                &format!("{name} step {step}"),
+            );
+        }
+        assert!(rt_cand.stats.remounts > remounts0, "{name}: must remount");
+        if rt_cand.core().commit.layout.supports_subtree_layout() {
+            if expect_bounded {
+                assert!(
+                    rt_cand.stats.bounded_remounts > 0,
+                    "{name}: expected bounded remount: {:?}",
+                    rt_cand.stats
+                );
+                assert_eq!(rt_cand.stats.remount_blocked_cross_boundary, 0);
+            } else {
+                assert_eq!(
+                    rt_cand.stats.bounded_remounts, 0,
+                    "{name}: must fail closed"
+                );
+                assert!(
+                    rt_cand.stats.remount_blocked_cross_boundary > 0,
+                    "{name}: expected CrossBoundary: {:?}",
+                    rt_cand.stats
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bounded_flex_scrollport_preserves_authored_margins_and_elements_after_remount() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("m-{i}")),
+                |_: &(), i| {
+                    row()
+                        .w_full()
+                        .h(28.0)
+                        .child(text(format!("Margin row {i}")))
+                },
+            );
+        col()
+            .size(440.0, 300.0)
+            .child(row().key("hdr").w_full().h(36.0).child(text("Header")))
+            .child(
+                col()
+                    .key("vp")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .ml(12.0)
+                    .mr(8.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            )
+    }
+
+    let mut rt_cand = Runtime::new((), view, (440.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), view, (440.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    for step in 0..12 {
+        rt_cand.wheel(220.0, 180.0, -110.0);
+        rt_ref.wheel(220.0, 180.0, -110.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (440.0, 300.0),
+            1.0,
+            &format!("margin-flex step {step}"),
+        );
+    }
+
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "expected bounded remount"
+        );
+        assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), 0);
+        assert!(
+            rt_cand.core().commit.reuse.above_fit_styles.is_empty(),
+            "pinned scrollport style must be restored immediately, not left in above_fit_styles"
+        );
+    }
+    let cand_vp = rt_cand
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vp"))
+        .expect("cand vp");
+    let ref_vp = rt_ref
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vp"))
+        .expect("ref vp");
+    assert_eq!(
+        cand_vp.margin,
+        [12.0, 0.0, 8.0, 0.0],
+        "Runtime::elements() must report authored margins intact after bounded flex remount"
+    );
+    assert_eq!(cand_vp.margin, ref_vp.margin);
+}
+
+#[test]
+fn visible_overflow_auto_min_flex_ancestor_fails_closed_with_exact_parity() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("v-{i}")),
+                |_: &(), i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+            );
+        // Flex ancestor with default Overflow::Visible and min_size: Auto (no min_h(0.0)):
+        // CSS Flexbox §4.5 automatic minimum size depends on child MIN_CONTENT, so it must fail closed.
+        let anc = col()
+            .key("visible-flex-anc")
+            .w_full()
+            .grow(1.0)
+            .child(row().key("sub-hdr").w_full().h(24.0).child(text("Sub")))
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            );
+        col()
+            .size(400.0, 300.0)
+            .child(row().key("hdr").w_full().h(36.0).child(text("Header")))
+            .child(anc)
+    }
+
+    let mut rt_cand = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_blocked_boundary_style = 0;
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..12 {
+        rt_cand.wheel(200.0, 180.0, -110.0);
+        rt_ref.wheel(200.0, 180.0, -110.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (400.0, 300.0),
+            1.0,
+            &format!("visible-auto-min-anc step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0);
+    assert_eq!(
+        rt_cand.stats.bounded_remounts, 0,
+        "Overflow::Visible + min_size: Auto flex ancestor must fail closed"
+    );
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.remount_blocked_boundary_style > 0,
+            "expected BoundaryStyle blocker: {:?}",
+            rt_cand.stats
+        );
+    }
 }

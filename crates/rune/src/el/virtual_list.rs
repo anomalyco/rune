@@ -228,10 +228,15 @@ pub(crate) const MAX_OVERSCAN: f32 = 8.0;
 const INDEXED_EDGE: f32 = 1.75;
 /// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
 const EAGER_EDGE: f32 = 0.5;
-/// How much of an index-built list's overscan, in viewports per side, may be new in one commit.
+/// How much of an index-built list's overscan, in viewports per side, may be new in one commit
+/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or during pinned fill.
 /// Rows past it mount over the next frames, so a jump or a prepended page doesn't shape it all
 /// in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
+/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when every visible
+/// row is already covered (`!viewport_uncovered`): spreads proactive offscreen overscan refill
+/// across frames (~1–2 rows/frame) while plenty of overscan buffer remains ahead of the reader.
+const INDEXED_PACED_BUDGET: f32 = 0.15;
 /// Initial offscreen overscan guard above the viewport (in viewports) on a freshly mounted or
 /// restored bottom-pinned indexed list; remaining overscan fills on subsequent frames.
 const PINNED_FIRST_GUARD: f32 = 0.05;

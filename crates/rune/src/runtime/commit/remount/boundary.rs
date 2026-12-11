@@ -18,17 +18,24 @@ pub(super) use solve::dirty_boundary_ancestors_to_root;
 pub(super) use validation::validate_interior_subtree;
 
 /// Runtime-level cross-boundary state captured before `Measurement` borrows `RuntimeCore`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::runtime) struct RemountBoundaryEnv {
     pub(in crate::runtime) has_active_selection: bool,
     pub(in crate::runtime) has_focus_or_ime_pending: bool,
     pub(in crate::runtime) has_active_flights: bool,
     pub(in crate::runtime) has_above_fit_styles: bool,
-    pub(in crate::runtime) has_spine_motion: bool,
+    pub(in crate::runtime) spine_motion_scrolls: Vec<NodeId>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_solve: bool,
     #[cfg(test)]
     pub(in crate::runtime) inject_mid_pass_epoch_bump: bool,
+}
+
+impl RemountBoundaryEnv {
+    #[inline]
+    pub(super) fn has_spine_motion_for(&self, scroll_id: NodeId) -> bool {
+        self.spine_motion_scrolls.contains(&scroll_id)
+    }
 }
 
 /// Concrete reason a `CommitKind::Remount` pass fell back from `LayoutBoundary` to full-root `solve`.
@@ -58,6 +65,15 @@ impl RemountBoundaryBlocker {
     }
 }
 
+/// Exterior `layout_read` whose pre-emit target was either absent (`None`) or strictly after
+/// `old_scroll_end`, so post-emit verification ensures no entering interior node shadows it.
+#[derive(Clone, Debug)]
+pub(super) struct DeferredExteriorRead {
+    pub(super) scope: Option<String>,
+    pub(super) selector: String,
+    pub(super) check_highlights: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct BoundaryCandidate {
     pub(super) old_scroll_idx: usize,
@@ -66,6 +82,7 @@ pub(super) struct BoundaryCandidate {
     pub(super) start_text_epoch: u64,
     pub(super) scale_bits: u32,
     pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
+    pub(super) deferred_layout_reads: Vec<DeferredExteriorRead>,
 }
 
 /// Linear exterior scanner and ancestor-dirtying stopper active during `EmitCtx::emit_range`.
@@ -81,6 +98,7 @@ pub(super) struct EmitBoundary {
     pub(super) any_kept_exterior_text: bool,
     pub(super) exterior_relayout_text: Vec<usize>,
     pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
+    pub(super) deferred_layout_reads: Vec<DeferredExteriorRead>,
 }
 
 impl EmitBoundary {
@@ -97,6 +115,7 @@ impl EmitBoundary {
             any_kept_exterior_text: false,
             exterior_relayout_text: Vec::new(),
             exterior_overlay_targets: c.exterior_overlay_targets,
+            deferred_layout_reads: c.deferred_layout_reads,
         }
     }
 
@@ -141,7 +160,7 @@ impl EmitBoundary {
             self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
             return;
         }
-        if n.ime_cursor() || n.is_secure() || node_has_boundary_hazard(n) {
+        if n.is_secure() || node_has_boundary_hazard(n) {
             self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
             return;
         }
@@ -158,7 +177,7 @@ impl EmitBoundary {
                 self.set_blocker(RemountBoundaryBlocker::SizingOrEpoch);
                 return;
             }
-            if n.input.is_some() {
+            if n.input.is_some() || spec.cold.advance_in.is_some() {
                 if spec.redacted {
                     self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
                 } else {
@@ -192,19 +211,118 @@ fn path_eq_or_under(path: &str, ancestor: &str) -> bool {
 }
 
 #[inline]
+pub(super) fn has_live_size(live: &[crate::live::Bound]) -> bool {
+    live.iter().any(|b| b.property.is_layout_size())
+}
+
+#[inline]
 fn node_has_boundary_hazard(n: &Node) -> bool {
-    if n.vis.cold.get().is_some_and(|vc| vc.hold_landing) {
-        return true;
-    }
     n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
         r.above.is_some()
             || r.span_y_of.is_some()
             || r.aspect_fit.is_some()
-            || r.sticky.is_some()
-            || r.matched.is_some()
-            || r.glide.is_some()
-            || !r.live.is_empty()
+            || has_live_size(&r.live)
     })
+}
+
+fn node_matches_highlight(n: &Node, scope: Option<&str>, selector: &str) -> bool {
+    if n.is_secure() || !path::in_scope(&n.path, scope) {
+        return false;
+    }
+    n.text().is_some_and(|t| {
+        !t.cold.highlights.is_empty()
+            && t.cold.highlights.iter().any(|h| {
+                h.key
+                    .as_deref()
+                    .is_some_and(|hkey| crate::flight::selects_under(selector, &n.path, hkey))
+            })
+    })
+}
+
+fn validate_exterior_layout_reads(
+    nodes: &[Node],
+    reads: &layout_read::LayoutReads,
+    seen: &layout_read::LayoutRects,
+    old_scroll_idx: usize,
+    old_scroll_end: usize,
+) -> Result<Vec<DeferredExteriorRead>, RemountBoundaryBlocker> {
+    if reads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let window_prefix = layout_read::window_key("");
+    let anchor_prefix = layout_read::anchor_key("");
+    let mut deferred = Vec::new();
+    for r in reads {
+        let key = r.key.as_str();
+        if key == layout_read::SELECTION
+            || key.starts_with(anchor_prefix.as_str())
+            || layout_read::field_selection_read_key(key).is_some()
+            || !seen.contains_key(key)
+        {
+            return Err(RemountBoundaryBlocker::CrossBoundary);
+        }
+        let raw = key.strip_prefix(window_prefix.as_str()).unwrap_or(key);
+        let (scope, selector) = layout_read::split_scoped_key(raw);
+        if selector.starts_with('\u{1}') {
+            return Err(RemountBoundaryBlocker::CrossBoundary);
+        }
+        if let Some(target_idx) = key_index::scan_first_in(nodes, scope, selector) {
+            if (old_scroll_idx..old_scroll_end).contains(&target_idx) {
+                return Err(RemountBoundaryBlocker::CrossBoundary);
+            }
+            if target_idx >= old_scroll_end {
+                deferred.push(DeferredExteriorRead {
+                    scope: scope.map(str::to_owned),
+                    selector: selector.to_owned(),
+                    check_highlights: false,
+                });
+            }
+        } else {
+            if nodes[old_scroll_idx..old_scroll_end]
+                .iter()
+                .any(|n| node_matches_highlight(n, scope, selector))
+            {
+                return Err(RemountBoundaryBlocker::CrossBoundary);
+            }
+            deferred.push(DeferredExteriorRead {
+                scope: scope.map(str::to_owned),
+                selector: selector.to_owned(),
+                check_highlights: true,
+            });
+        }
+    }
+    Ok(deferred)
+}
+
+pub(super) fn interior_shadows_deferred_reads(
+    nodes: &[Node],
+    new_scroll_idx: usize,
+    new_scroll_end: usize,
+    deferred: &[DeferredExteriorRead],
+) -> bool {
+    if deferred.is_empty() {
+        return false;
+    }
+    for (offset, n) in nodes[(new_scroll_idx + 1)..new_scroll_end]
+        .iter()
+        .enumerate()
+    {
+        let i = new_scroll_idx + 1 + offset;
+        let has_key = n.key.is_some();
+        for read in deferred {
+            let scope = read.scope.as_deref();
+            if has_key
+                && crate::flight::selects(&read.selector, &n.path, n.key.as_deref())
+                && key_index::node_in_scope(nodes, i, scope)
+            {
+                return true;
+            }
+            if read.check_highlights && node_matches_highlight(n, scope, &read.selector) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[inline]
@@ -262,24 +380,16 @@ impl Measurement<'_> {
     pub(super) fn admit_pre_emit(
         &self,
         plans: &[Plan],
-        skipped_virtuals: &[String],
-        skipped_items: &[String],
         skipped_indices: &[usize],
         on_spine: &[bool],
         start_text_epoch: u64,
-        env: RemountBoundaryEnv,
+        env: &RemountBoundaryEnv,
     ) -> Result<BoundaryCandidate, Option<RemountBoundaryBlocker>> {
         #[cfg(test)]
         if env.force_full_solve {
             return Err(None);
         }
-        if plans.len() != 1
-            || self.virtuals.len() != 1
-            || !self.virtual_items.is_empty()
-            || !skipped_virtuals.is_empty()
-            || !skipped_items.is_empty()
-            || !skipped_indices.is_empty()
-        {
+        if plans.len() != 1 {
             return Err(Some(RemountBoundaryBlocker::MultiOrItems));
         }
         let Plan::List(ListPlan {
@@ -337,6 +447,12 @@ impl Measurement<'_> {
         if *old_list_idx <= old_scroll_idx || *list_subtree_end > old_scroll_end {
             return Err(Some(RemountBoundaryBlocker::Scrollport));
         }
+        if skipped_indices
+            .iter()
+            .any(|&idx| (old_scroll_idx..old_scroll_end).contains(&idx))
+        {
+            return Err(Some(RemountBoundaryBlocker::MultiOrItems));
+        }
         let mut cur_anc = self.nodes[*old_list_idx].parent();
         let mut reached_scroll = false;
         while let Some(p) = cur_anc {
@@ -383,8 +499,7 @@ impl Measurement<'_> {
         if pinned_header.is_some() || v.sticky_headers.is_some() || scroll_node.has_portal_state() {
             return Err(Some(RemountBoundaryBlocker::InteriorHazard));
         }
-        if !self.layout_reads.is_empty()
-            || self.caret_read
+        if self.caret_read
             || focused.is_some()
             || !pinned.is_empty()
             || !v.selection.pins.rows().is_empty()
@@ -394,7 +509,7 @@ impl Measurement<'_> {
             || env.has_focus_or_ime_pending
             || env.has_active_flights
             || env.has_above_fit_styles
-            || env.has_spine_motion
+            || env.has_spine_motion_for(scroll_id)
             || self
                 .focused
                 .is_some_and(|f| path_eq_or_under(f, &v.scroll_path))
@@ -402,6 +517,14 @@ impl Measurement<'_> {
         {
             return Err(Some(RemountBoundaryBlocker::CrossBoundary));
         }
+        let deferred_layout_reads = validate_exterior_layout_reads(
+            self.nodes,
+            &self.layout_reads,
+            &self.layout_seen,
+            old_scroll_idx,
+            old_scroll_end,
+        )
+        .map_err(Some)?;
         validation::validate_boundary_style_and_spine(self.layout, self.nodes, old_scroll_idx)
             .map_err(Some)?;
         let has_portal_warnings = self
@@ -426,6 +549,7 @@ impl Measurement<'_> {
             start_text_epoch,
             scale_bits: self.env.scale.to_bits(),
             exterior_overlay_targets,
+            deferred_layout_reads,
         })
     }
 }

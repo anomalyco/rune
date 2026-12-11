@@ -255,12 +255,10 @@ impl Measurement<'_> {
         let start_text_epoch = text.text_epoch();
         let (emit_boundary, mut pre_blocker) = match self.admit_pre_emit(
             &plans,
-            &skipped.lists,
-            &skipped.items,
             &skipped.indices,
             &on_spine,
             start_text_epoch,
-            boundary_env,
+            &boundary_env,
         ) {
             Ok(candidate) => (Some(boundary::EmitBoundary::new(candidate)), None),
             Err(blocker) => (None, blocker),
@@ -334,7 +332,7 @@ impl Measurement<'_> {
                 &mut nodes,
                 &reused,
                 eb,
-                boundary_env,
+                &boundary_env,
             ) {
                 Ok(b_idx) => {
                     solved_boundary_idx = Some(b_idx);

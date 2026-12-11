@@ -62,6 +62,291 @@ fn zero_spacing_ranges_into(text: &str, ranges: &mut Vec<std::ops::Range<usize>>
     }
 }
 
+/// Quantized ascent/descent reach matching `inline_fit::quantized` for Pass 1 pre-resolution.
+#[inline]
+fn inline_quantized(ascent: f32, descent: f32, line: f32) -> (f32, f32) {
+    let (a, d) = (ascent.round(), descent.round());
+    let over = a + ((line - a - d) / 2.0).floor();
+    (over, line - over)
+}
+
+/// Tallest line height up to `own` fitting inside `(over, under)`, matching `inline_fit::fit`.
+fn inline_fit_height(a: f32, d: f32, own: f32, over: f32, under: f32) -> Option<f32> {
+    let (o, u) = inline_quantized(a, d, own);
+    if o <= over && u <= under {
+        return None;
+    }
+    let mut k = ((own - a - d) / 2.0).floor();
+    for _ in 0..64 {
+        let low = a + d + 2.0 * k;
+        let h = own.min(under + a + k).min(low + 2.0 - 1.0 / 64.0);
+        if a + k <= over && h >= low + 1e-3 && h > 0.0 {
+            return Some(h);
+        }
+        k -= 1.0;
+    }
+    Some(0.0)
+}
+
+/// Pre-resolves `inline_fit::mono_fits` line-height overrides from static span sizes and `strut`
+/// before Parley Pass 1 so paragraphs with inline `code` avoid a redundant full re-shape.
+fn predict_mono_fits(
+    text: &str,
+    spans: &[Span],
+    flat_styles: &[crate::SpanStyle],
+    pills: &[super::shape_styles::ShapedPill],
+    style: TextStyle,
+    scale: f32,
+    strut: (f32, f32),
+) -> Vec<(std::ops::Range<usize>, f32)> {
+    if !spans.iter().any(|s| s.mono) || style.size <= 0.0 || scale <= 0.0 {
+        return Vec::new();
+    }
+    let is_pad_char = |c: char| c.is_whitespace() || is_zero_width_format_control(c);
+    let room = |s: &Span| {
+        !s.mono
+            && s.size.is_some_and(|z| z < style.size)
+            && text
+                .get(s.start as usize..s.end as usize)
+                .is_some_and(|t| !t.is_empty() && t.chars().all(is_pad_char))
+    };
+    let rooms = SpanMap::new(spans.iter().filter(|s| room(s)).map(|s| {
+        (
+            (s.start as usize).min(text.len())..(s.end as usize).min(text.len()),
+            s.size.unwrap(),
+        )
+    }));
+    if rooms.is_empty() {
+        return Vec::new();
+    }
+    let (ascent, descent) = (strut.0 * style.size * scale, strut.1 * style.size * scale);
+    let line = style.line_px() * scale;
+    let (over, under) = inline_quantized(ascent, descent, line);
+    let mut out: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
+    rooms.for_each_in(0..text.len(), |r, sz_opt| {
+        let Some(sz_pt) = sz_opt else { return };
+        if pills
+            .iter()
+            .any(|p| p.stands.is_some() && p.range.start < r.end && r.start < p.range.end)
+        {
+            return;
+        }
+        let size = sz_pt * scale;
+        if size > style.size * scale + 1e-3 {
+            return;
+        }
+        let own = line / (style.size * scale) * size;
+        let Some(fit_px) =
+            inline_fit_height((strut.0 * size).round(), (strut.1 * size).round(), own, over, under)
+        else {
+            return;
+        };
+        let lh = fit_px / scale;
+        match out.last_mut() {
+            Some((last, v)) if last.end == r.start && *v == lh => last.end = r.end,
+            _ => out.push((r, lh)),
+        }
+    });
+    out.retain(|(r, _)| {
+        !flat_styles.iter().any(|s| {
+            s.span_line_height_mode().is_some_and(|m| m != LineHeightMode::Relative)
+                && (s.start() as usize) < r.end
+                && r.start < (s.end() as usize)
+        })
+    });
+    out
+}
+
+/// DirectWrite's weight tie-break (`IDWriteFontFamily::GetFirstMatchingFont`), matching
+/// `system_weight::nearest`.
+fn dw_nearest_weight(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<f32> {
+    let lean = |w: f32| (w - 400.0) * (wanted - 400.0);
+    weights.min_by(|a, b| {
+        (a - wanted)
+            .abs()
+            .total_cmp(&(b - wanted).abs())
+            .then_with(|| lean(*b).total_cmp(&lean(*a)))
+    })
+}
+
+/// Predicts DirectWrite weight override and synthetic-bold flag for the first populated family in
+/// `stack` when it is a non-variable Windows system family.
+fn predict_stack_dw_face(
+    fcx: &mut FontContext,
+    sys_ids: &[parley::fontique::FamilyId],
+    stack: &[FontFamilyName<'_>],
+    wanted: f32,
+    italic: bool,
+) -> (Option<f32>, bool) {
+    for fam in stack {
+        let FontFamilyName::Named(name) = fam else { continue };
+        let Some(fid) = fcx.collection.family_id(name.as_ref()) else { continue };
+        let Some(family) = fcx.collection.family(fid) else { continue };
+        if family.fonts().is_empty() {
+            continue;
+        }
+        if !sys_ids.contains(&fid) || family.fonts().iter().any(|f| f.has_weight_axis()) {
+            return (None, false);
+        }
+        let has_italic = italic
+            && family.fonts().iter().any(|f| {
+                f.width() == parley::fontique::FontWidth::NORMAL
+                    && f.style() != parley::fontique::FontStyle::Normal
+            });
+        let near = dw_nearest_weight(
+            wanted,
+            family
+                .fonts()
+                .iter()
+                .filter(|f| {
+                    f.width() == parley::fontique::FontWidth::NORMAL
+                        && if has_italic {
+                            f.style() != parley::fontique::FontStyle::Normal
+                        } else {
+                            f.style() == parley::fontique::FontStyle::Normal
+                        }
+                })
+                .map(|f| f.weight().value()),
+        );
+        let Some(near) = near else { return (None, false) };
+        let weight_override = (near != wanted).then_some(near);
+        let needs_bold = wanted >= 600.0 && near < 600.0;
+        return (weight_override, needs_bold);
+    }
+    (None, false)
+}
+
+/// Pre-resolves Windows DirectWrite weight overrides and synthetic-bold inks from static family
+/// stacks and loaded system faces before Parley Pass 1 using O(N) amortized `SpanMap` sweeps.
+#[allow(clippy::too_many_arguments)]
+fn predict_windows_weights_and_bold(
+    fcx: &mut FontContext,
+    font_files: &crate::fonts::system_fonts::LoadedFiles,
+    text: &str,
+    spans: &[Span],
+    weight_map: &SpanMap<f32>,
+    resolved_families: &[(std::ops::Range<usize>, Vec<FontFamilyName<'static>>)],
+    resolved_scripts: &[(std::ops::Range<usize>, Vec<FontFamilyName<'static>>)],
+    routed: &[(std::ops::Range<usize>, usize)],
+    pua_routed: &[(std::ops::Range<usize>, usize)],
+    style: TextStyle,
+    sans: &[FontFamilyName<'static>],
+    mono: &[FontFamilyName<'static>],
+) -> (Vec<(std::ops::Range<usize>, f32)>, Vec<(std::ops::Range<usize>, u32)>) {
+    if text.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let sys_ids = font_files.family_ids();
+    if sys_ids.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut pre_weights: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
+    let mut pre_bold_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let simple = spans.iter().all(|s| !(s.start < s.end && (s.mono || s.italic || s.weight.is_some())))
+        && resolved_families.is_empty()
+        && resolved_scripts.is_empty()
+        && routed.is_empty()
+        && pua_routed.is_empty();
+    if simple {
+        let (w_ov, needs_bold) = predict_stack_dw_face(fcx, &sys_ids, sans, style.weight, style.italic);
+        if let Some(w) = w_ov {
+            pre_weights.push((0..text.len(), w));
+        }
+        if needs_bold {
+            pre_bold_ranges.push(0..text.len());
+        }
+    } else {
+        let len = text.len();
+        let routed_map = SpanMap::new(
+            routed
+                .iter()
+                .chain(pua_routed.iter())
+                .map(|(r, _)| (r.start.min(len)..r.end.min(len), ())),
+        );
+        let script_map = SpanMap::new(
+            resolved_scripts
+                .iter()
+                .enumerate()
+                .map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)),
+        );
+        let family_map = SpanMap::new(
+            resolved_families
+                .iter()
+                .enumerate()
+                .map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)),
+        );
+        let mono_map = SpanMap::new(
+            spans
+                .iter()
+                .filter(|s| s.mono && s.start < s.end)
+                .map(|s| ((s.start as usize).min(len)..(s.end as usize).min(len), ())),
+        );
+        let italic_map = if style.italic {
+            SpanMap::empty()
+        } else {
+            SpanMap::new(
+                spans
+                    .iter()
+                    .filter(|s| s.italic && s.start < s.end)
+                    .map(|s| ((s.start as usize).min(len)..(s.end as usize).min(len), ())),
+            )
+        };
+        let mut cuts = Vec::with_capacity(
+            2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2,
+        );
+        cuts.push(0);
+        cuts.push(len);
+        for s in spans {
+            if s.start < s.end && (s.mono || s.italic || s.weight.is_some()) {
+                cuts.push((s.start as usize).min(len));
+                cuts.push((s.end as usize).min(len));
+            }
+        }
+        for (r, _) in resolved_families {
+            cuts.push(r.start.min(len));
+            cuts.push(r.end.min(len));
+        }
+        for (r, _) in resolved_scripts {
+            cuts.push(r.start.min(len));
+            cuts.push(r.end.min(len));
+        }
+        for (r, _) in routed.iter().chain(pua_routed.iter()) {
+            cuts.push(r.start.min(len));
+            cuts.push(r.end.min(len));
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for win in cuts.windows(2) {
+            let (a, b) = (win[0], win[1]);
+            if a >= b || routed_map.get(a).is_some() {
+                continue;
+            }
+            let stack = script_map
+                .get(a)
+                .map(|i| resolved_scripts[i].1.as_slice())
+                .or_else(|| family_map.get(a).map(|i| resolved_families[i].1.as_slice()))
+                .unwrap_or_else(|| if mono_map.get(a).is_some() { mono } else { sans });
+            let wanted = weight_map.get(a).unwrap_or(style.weight);
+            let italic = style.italic || italic_map.get(a).is_some();
+            let (w_ov, needs_bold) = predict_stack_dw_face(fcx, &sys_ids, stack, wanted, italic);
+            if let Some(w) = w_ov {
+                match pre_weights.last_mut() {
+                    Some((last, prev)) if last.end == a && *prev == w => last.end = b,
+                    _ => pre_weights.push((a..b, w)),
+                }
+            }
+            if needs_bold {
+                match pre_bold_ranges.last_mut() {
+                    Some(last) if last.end == a => last.end = b,
+                    _ => pre_bold_ranges.push(a..b),
+                }
+            }
+        }
+    }
+    let pre_bold = synthetic_bold::inks(&pre_bold_ranges, spans);
+    (pre_weights, pre_bold)
+}
+
 impl TextSystem {
     /// `shape` is [`shape_key`] of the same text when the caller already has it.
     #[allow(clippy::too_many_arguments)]
@@ -709,10 +994,9 @@ impl TextSystem {
         if keep != Keep::Secret && text.len() > super::cache::LAYOUT_CX_RESET_TEXT_BYTES {
             self.layout_cx_scratch.step(super::cache::LayoutCxScratchEvent::OversizedShape);
         }
-        let mut layout = Layout::default();
-        let no_quant = super::mono_cells::MonoQuant::EMPTY;
-        build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &[], &[], &[], &[], &no_quant);
-        // On Windows, system faces as DirectWrite picks them for each run's weight, as Chromium.
+        // Pre-resolve Windows DirectWrite weight/synthetic-bold overrides and inline-code padding
+        // fits from static font metrics before Pass 1, falling back to re-shape only if a dynamic
+        // fallback font or optical scale differs after shaping.
         let system = cfg!(target_os = "windows") && !self.font_files.is_empty();
         let weight_map = if system {
             SpanMap::new(spans.iter().filter_map(|s| s.weight.map(|w| (span_range(s), w))))
@@ -720,16 +1004,83 @@ impl TextSystem {
             SpanMap::empty()
         };
         let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
+        let (mut weights, pre_bold) = if system {
+            predict_windows_weights_and_bold(
+                &mut self.font_cx,
+                &self.font_files,
+                text,
+                spans,
+                &weight_map,
+                &scratch.resolved_styles.families,
+                &scratch.resolved_styles.scripts,
+                &scratch.routed,
+                &pua_routed,
+                style,
+                sans,
+                mono,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let pre_fits = if line_height_mode == LineHeightMode::Relative {
+            strut.map_or_else(Vec::new, |strut| {
+                predict_mono_fits(text, spans, &flat_styles, &scratch.pills, style, scale, strut)
+            })
+        } else {
+            Vec::new()
+        };
+        let mut layout = Layout::default();
+        let no_quant = super::mono_cells::MonoQuant::EMPTY;
+        build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &pre_fits, &[], &pre_bold, &no_quant);
+        // On Windows, verify system faces match DirectWrite's pick and optical scales after Pass 1.
         let font_scales = self.optical_scale_corrections(&layout, text, scale, style.family, &flat_styles, &mono_spans, &script_runs);
-        let weights = if system {
+        let mut weight_corr = if system {
             system_weight::corrections(&mut self.system_faces, &mut self.font_cx, &self.font_files, &layout, wanted)
         } else {
             Vec::new()
         };
-        if !weights.is_empty() || !font_scales.is_empty() {
-            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &[], &font_scales, &[], &no_quant);
+        if !weights.is_empty() {
+            let pre_map = SpanMap::new(weights.iter().map(|(r, w)| (r.clone(), *w)));
+            let corr_map = SpanMap::new(weight_corr.iter().map(|(r, w)| (r.clone(), *w)));
+            for line in layout.lines() {
+                for run in line.runs() {
+                    let range = run.text_range();
+                    if range.is_empty() || !pre_map.overlaps(range.clone()) {
+                        continue;
+                    }
+                    let font = run.font();
+                    // `system_weight::corrections` already verified every non-variable Windows
+                    // system face (primary or fallback, such as CJK Microsoft YaHei / Yu Gothic);
+                    // only restore raw `wanted` on variable or non-system faces that it ignores.
+                    if self.system_faces.is_non_variable_system_face(font.data.id(), font.index) {
+                        continue;
+                    }
+                    corr_map.for_each_in(range, |sub, already| {
+                        if already.is_some() {
+                            return;
+                        }
+                        pre_map.for_each_in(sub, |piece, pre_w| {
+                            let Some(pw) = pre_w else { return };
+                            weight_map.for_each_in(piece, |seg, span_w| {
+                                let w = span_w.unwrap_or(style.weight);
+                                if (w - pw).abs() > f32::EPSILON {
+                                    match weight_corr.last_mut() {
+                                        Some((last, prev)) if last.end == seg.start && *prev == w => last.end = seg.end,
+                                        _ => weight_corr.push((seg, w)),
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+            }
         }
-        // Inline code keeps inside the line box its text sets, as a browser's does.
+        if !weight_corr.is_empty() || !font_scales.is_empty() {
+            weights.extend(weight_corr);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &pre_fits, &font_scales, &pre_bold, &no_quant);
+        }
+        // Verify inline-code padding fits and synthetic bold against the shaped runs; re-shape
+        // only when a dynamic fallback or optical scale produced a different result than Pass 1.
         let mut fits = if line_height_mode == LineHeightMode::Relative {
             strut.map_or_else(Vec::new, |strut| inline_fit::mono_fits(&layout, text, spans, style, scale, strut))
         } else {
@@ -743,7 +1094,7 @@ impl TextSystem {
         } else {
             Vec::new()
         };
-        if !fits.is_empty() || !bold.is_empty() {
+        if fits != pre_fits || bold != pre_bold {
             build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &fits, &font_scales, &bold, &no_quant);
         }
         // The spacing each run got, against the spacing its own font needs.

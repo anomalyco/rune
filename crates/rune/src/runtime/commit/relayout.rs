@@ -192,23 +192,42 @@ impl RuntimeCore {
         self.commit_kind_with_blocker(tx).0
     }
 
-    fn remount_has_spine_motion(&self) -> bool {
-        if self.scene.store().active_len() == 0 { return false; }
-        if self.commit.virtuals.len() != 1 { return true; }
-        let Some(v) = self.commit.virtuals.values().next() else { return false };
-        let Some(&scroll_idx) = self.tree.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.tree.node_index.get(id)) else {
-            return true;
-        };
-        let (mut cur, mut steps) = (Some(scroll_idx), 0usize);
-        while let Some(idx) = cur {
-            let Some(n) = self.tree.nodes.get(idx) else { return true };
-            if self.scene.store().is_node_animating(n.id) { return true; }
-            steps += 1;
-            if steps > self.tree.nodes.len() { return true; }
-            cur = n.parent();
+    fn remount_spine_motion_scrolls(&self) -> Vec<NodeId> {
+        if self.scene.store().active_len() == 0 {
+            return Vec::new();
         }
-        false
+        let mut animating = Vec::new();
+        for v in self.commit.virtuals.values() {
+            let Some(&scroll_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
+            let Some(&scroll_idx) = self.tree.node_index.get(&scroll_id) else { continue };
+            let (mut cur, mut steps) = (Some(scroll_idx), 0usize);
+            while let Some(idx) = cur {
+                let Some(n) = self.tree.nodes.get(idx) else {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                };
+                if self.scene.store().is_node_animating(n.id) {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                }
+                steps += 1;
+                if steps > self.tree.nodes.len() {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                }
+                cur = n.parent();
+            }
+        }
+        animating
     }
+
+
 
     fn with_view_scopes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let _blend = crate::theme::scope(self.paint.srgb_blend());
@@ -261,7 +280,7 @@ impl RuntimeCore {
                         || this.edit.app_ime_owner.is_some(),
                     has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
                     has_above_fit_styles: !this.commit.reuse.above_fit_styles.is_empty(),
-                    has_spine_motion: this.remount_has_spine_motion(),
+                    spine_motion_scrolls: this.remount_spine_motion_scrolls(),
                     #[cfg(test)]
                     force_full_solve: this.commit.reuse.force_full_remount_solve,
                     #[cfg(test)]
