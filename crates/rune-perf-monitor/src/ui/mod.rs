@@ -492,7 +492,7 @@ impl<'a> PerfPanel<'a> {
         };
         let action_sink = self.state.action_sink();
         action_sink.set(on_action);
-        let view_ctx = PanelViewCtx {
+        let view_ctx: PanelViewCtx<'_, S> = PanelViewCtx {
             title: self.title,
             theme,
             pub_rev: self.state.pub_rev(),
