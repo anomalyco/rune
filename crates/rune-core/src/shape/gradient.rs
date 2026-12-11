@@ -516,6 +516,13 @@ impl super::Shape {
                 cap: *cap,
                 color: *color,
             },
+            super::Op::Segment { a, b, width, cap, color } => super::Op::Segment {
+                a: rot(*a),
+                b: rot(*b),
+                width: *width,
+                cap: *cap,
+                color: *color,
+            },
             super::Op::StrokeStyled { points, closed, width, style, color } => super::Op::StrokeStyled {
                 points: points.iter().copied().map(rot).collect(),
                 closed: *closed,

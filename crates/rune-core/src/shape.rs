@@ -80,6 +80,7 @@ pub enum FillRule {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Stroke { points: Vec<[f32; 2]>, closed: bool, width: f32, cap: LineCap, color: Color },
+    Segment { a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color },
     StrokeStyled { points: Vec<[f32; 2]>, closed: bool, width: f32, style: Box<StrokeStyle>, color: Color },
     Fill { points: Vec<[f32; 2]>, color: Color, anti_alias: bool },
     FillCompound { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, color: Color, anti_alias: bool },
@@ -157,6 +158,21 @@ impl Shape {
     /// A straight line from `a` to `b`.
     pub fn line(self, a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color) -> Shape {
         self.stroke_with(vec![a, b], false, width, cap, color)
+    }
+
+    /// A single straight line segment from `a` to `b` stored inline with zero heap allocation.
+    pub fn segment(
+        mut self,
+        a: [f32; 2],
+        b: [f32; 2],
+        width: f32,
+        cap: LineCap,
+        color: Color,
+    ) -> Shape {
+        if width > 0.0 {
+            self.ops.push(Op::Segment { a, b, width, cap, color });
+        }
+        self
     }
 
     fn push_fill(mut self, points: Vec<[f32; 2]>, color: Color, anti_alias: bool) -> Shape {
@@ -400,7 +416,8 @@ impl Shape {
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
-            Op::StrokeStyled { .. }
+            Op::Segment { .. }
+            | Op::StrokeStyled { .. }
             | Op::Fill { .. }
             | Op::FillCompound { .. }
             | Op::FillArea { .. }
@@ -439,6 +456,7 @@ impl Shape {
         };
         let total: f32 = self.ops.iter().map(|op| match op {
             Op::Stroke { points, closed, .. } | Op::StrokeStyled { points, closed, .. } => len(points, *closed),
+            Op::Segment { a, b, .. } => dist(*a, *b),
             _ => 0.0,
         }).sum();
         let (from, at) = (start * total, t * total);
@@ -487,6 +505,19 @@ impl Shape {
                     }
                     done += l;
                 }
+                Op::Segment { a, b, width, cap, color } => {
+                    let l = dist(*a, *b);
+                    let (lo, hi) = (from.max(done), at.min(done + l));
+                    if lo <= done && hi >= done + l {
+                        ops.push(op.clone());
+                    } else if hi > lo && l > 0.0 {
+                        let k0 = ((lo - done) / l).clamp(0.0, 1.0);
+                        let k1 = ((hi - done) / l).clamp(0.0, 1.0);
+                        let lerp = |k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+                        ops.push(Op::Segment { a: lerp(k0), b: lerp(k1), width: *width, cap: *cap, color: *color });
+                    }
+                    done += l;
+                }
                 _ => {
                     let a = fill_fade(total, done, at, t);
                     if a <= 0.0 {
@@ -504,7 +535,7 @@ impl Shape {
                         | Op::FillCompoundGradient { gradient, .. }
                         | Op::FillAreaGradient { gradient, .. }
                         | Op::RectGradient { gradient, .. } => *gradient = gradient.with_alpha(a),
-                        Op::Stroke { .. } | Op::StrokeStyled { .. } => unreachable!(),
+                        Op::Stroke { .. } | Op::StrokeStyled { .. } | Op::Segment { .. } => unreachable!(),
                     }
                     ops.push(next);
                 }

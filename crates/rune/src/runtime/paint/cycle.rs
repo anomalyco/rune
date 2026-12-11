@@ -633,6 +633,8 @@ impl CyclePaint {
     ) -> bool {
         self.slots.iter().any(|s| s.node == i)
             || self.dot_cycles.iter().any(|s| s.node == i)
+            || self.rotations.iter().any(|r| r.node == i || (r.at >= abs_start && r.at < abs_end))
+            || self.icons.iter().any(|ic| ic.at >= abs_start && ic.at < abs_end)
             || self.caret_pulse.as_ref().is_some_and(|cp| cp.node == i)
             || self.slides.iter().any(|sl| (i >= sl.window && i < sl.end) || (sl.instances.start < abs_end && abs_start < sl.instances.end))
             || self.track_slots.iter().any(|ts| i >= ts.node && i < ts.end)

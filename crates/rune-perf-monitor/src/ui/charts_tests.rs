@@ -5,7 +5,7 @@ use rune::{Cx, El, Env, Runtime, Shape, el};
 
 use super::{ChartOpts, PerfChartKind, build_live_shape, build_shape};
 use crate::ui::ring::{LiveBar, LiveRing, PLOT_CAPACITY, PixelGrid};
-use crate::ui::snapshot::{FramePoint, PanelSnapshot};
+use crate::ui::snapshot::{BinMetrics, FramePoint, PanelSnapshot};
 use crate::ui::theme::PerfTheme;
 
 fn make_ring(mode: usize) -> LiveRing {
@@ -200,9 +200,12 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
                 base_count,
                 "kind={kind:?} scale={scale} mode={mode}: GPU instance count must remain constant"
             );
-            // Inactive sentinel instances must stay strictly off-viewport (`x1 < 0, y1 < 0`).
+            // Inactive sentinel instances stay strictly off-clip (`x1 < 0, y1 < 0`) while
+            // remaining tight near `[0, 0]` so `PaintKeep` `shift::reach` is not inflated.
             for inst in rt.instances() {
-                if inst.rect[0] < -1000.0 {
+                if inst.rect[0] < 0.0 {
+                    assert!(inst.rect[0] >= -20.0 * scale);
+                    assert!(inst.rect[1] >= -20.0 * scale);
                     assert!(inst.rect[0] + inst.rect[2] < 0.0);
                     assert!(inst.rect[1] + inst.rect[3] < 0.0);
                 }
@@ -210,7 +213,8 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
         }
     }
 
-    // Verify visible rects of fixed-arity Alloc/TapeH/TapeV match static `build_shape` byte-for-byte.
+    // Verify visible instances of fixed-arity Histogram/Alloc/TapeH/TapeV (including bars, tips,
+    // over-ceiling caps, budget hairline, and non-collinear P99.5 segments) match `build_shape`.
     let mixed = make_ring(2);
     let mut snap = PanelSnapshot::default();
     snap.window.latency.budget_ms = 5.0;
@@ -225,11 +229,15 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
             work_ms: (bar.work_ms >= 0.0).then_some(f64::from(bar.work_ms)),
             input_to_frame_ms: None,
             ui_alloc_bytes: bar.alloc_bytes,
-            rolling_p995: None,
+            rolling_p995: (bar.p995_ms >= 0.0).then_some(BinMetrics {
+                lower_ms: f64::from(bar.p995_ms),
+                upper_exclusive_ms: None,
+            }),
         })
         .collect();
 
     for (kind, size) in [
+        (PerfChartKind::Histogram, [240.0, 80.0]),
         (PerfChartKind::Alloc, [240.0, 20.0]),
         (PerfChartKind::TapeH, [180.0, 24.0]),
         (PerfChartKind::TapeV, [28.0, 180.0]),
@@ -276,10 +284,20 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
         rt_live.frame(0.0);
         rt_static.frame(0.0);
 
+        if kind == PerfChartKind::Histogram {
+            // Live Histogram P99.5 segments must use inline `Op::Segment` (zero per-segment Vec
+            // heap allocations) and pre-blended opaque color (zero joint double-blending).
+            assert!(
+                !rt_live.instances().iter().any(|q| q.rect[0] >= 0.0
+                    && q.params[1] == rune::render::KIND_SEGMENT
+                    && q.fill[3] < 0.9995),
+                "Histogram P99.5 segments must be opaque to avoid round-cap joint double-blending"
+            );
+        }
         let visible_live: Vec<_> = rt_live
             .instances()
             .iter()
-            .filter(|q| q.rect[0] >= -1000.0)
+            .filter(|q| q.rect[0] >= 0.0)
             .copied()
             .collect();
         assert_eq!(
@@ -289,7 +307,9 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
         );
         for (a, b) in visible_live.iter().zip(rt_static.instances()) {
             assert_eq!(a.rect, b.rect, "{kind:?}: rect mismatch");
+            assert_eq!(a.radii, b.radii, "{kind:?}: radii mismatch");
             assert_eq!(a.fill, b.fill, "{kind:?}: fill mismatch");
+            assert_eq!(a.border, b.border, "{kind:?}: border mismatch");
             assert_eq!(a.params, b.params, "{kind:?}: params mismatch");
         }
     }

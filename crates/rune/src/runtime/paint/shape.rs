@@ -91,6 +91,19 @@ pub(in crate::runtime) fn push_shape(
                     push_expanded_stroke(out, points, *closed, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
                 }
             }
+            Op::Segment { a, b, width, cap, color } => {
+                let fill = premul(*color, opacity, srgb);
+                if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 {
+                    continue;
+                }
+                let pts = [*a, *b];
+                if *cap != LineCap::Square {
+                    push_stroke_segments(out, &pts, false, *width * stroke_k_px * 0.5, *cap == LineCap::Round, quantize, &at, fill, clip, fade);
+                } else {
+                    let style = crate::shape::StrokeStyle::new().with_cap(*cap).with_join(crate::shape::LineJoin::Bevel);
+                    push_expanded_stroke(out, &pts, false, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
+                }
+            }
             Op::StrokeStyled { points, closed, width, style, color } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 {

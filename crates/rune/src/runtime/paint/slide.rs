@@ -503,7 +503,12 @@ impl paint_state::PaintState {
         let plain = (i..end).all(|j| {
             let m = &nodes[j];
             m.handlers.get().is_none() && m.focus.get().is_none() && !m.vis_flags.hit() && m.input.is_none() && m.sticky.is_none()
-                && m.vis.effect.is_none() && m.material.is_none() && m.native_view.is_none() && m.help.is_none() && m.text_spec().is_none_or(|t| !t.selectable && t.cold.helps.is_empty()) && m.above.is_none() && m.matched.is_none() && !m.vis_flags.raise()
+                && !m.collapsing() && m.elided.is_none()
+                && m.vis.effect.is_none() && m.material.is_none() && m.native_view.is_none() && m.help.is_none()
+                && m.text_spec().is_none_or(|t| !t.selectable && !t.truncate && !t.truncate_fade
+                    && t.cold.helps.is_empty() && t.cold.live.is_none() && t.cold.middle_truncate.is_none()
+                    && t.cold.pills.is_empty() && t.cold.inline_boxes.is_empty() && t.cold.line_widgets.is_empty())
+                && m.above.is_none() && m.matched.is_none() && !m.vis_flags.raise()
         });
         if !plain { return Err("a slide over input"); }
         let still = (i..end).all(|j| {
@@ -772,9 +777,6 @@ impl paint_state::PaintState {
                 }
                 _ => {}
             }
-        }
-        for range in &c.spliced_shape_ranges {
-            patched.extend(range.start..range.end);
         }
     }
 }

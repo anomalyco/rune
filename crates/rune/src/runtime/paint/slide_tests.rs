@@ -920,3 +920,41 @@ fn counter_slide_short_label_sweeps_via_loop_step_with_parity_and_long_text_stay
         "long (> 128 glyph) counter-slide text must still refuse when glyphs cross the sheen edge"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn counter_slide_rejects_truncated_and_elided_text_without_unclipping() {
+    fn trunc_sheen_view(use_fade: &bool, _: &mut Cx<bool>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        let band = LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]).easing(Easing::LINEAR);
+        let counter = LoopSpec::slide(1.0, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR);
+        let mut lbl = text("A long label that must stay truncated inside its box")
+            .font(font)
+            .color(Color::WHITE)
+            .w(80.0);
+        lbl = if *use_fade { lbl.truncate_fade() } else { lbl.truncate() };
+        el().size(320.0, 48.0).child(
+            el().absolute(20.0, 12.0)
+                .size(60.0, 24.0)
+                .clip_fade(10.0, 0.0, 10.0, 0.0)
+                .looping(band)
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(120.0, 24.0)
+                        .looping(counter)
+                        .child(lbl),
+                ),
+        )
+    }
+
+    for use_fade in [false, true] {
+        let mut rt = Runtime::new(use_fade, trunc_sheen_view, (320.0, 48.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.core_mut().loop_step_checked(0.05),
+            Err("a slide over input"),
+            "use_fade={use_fade}: truncated/elided text inside counter-slide must be rejected by slide_fits"
+        );
+    }
+}

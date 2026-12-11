@@ -11,13 +11,7 @@
 
 use std::cell::RefCell;
 
-use rune::{LineCap, Shape, ShapeGradient};
-
-/// Off-viewport sentinel rect (`pixel_bounds == [0; 4]`) used for inactive fixed-arity slots in
-/// live bar charts so `push_shape` emits a constant instance count across frames without rendering
-/// any pixels or expanding partial-damage bounds.
-const OFFSCREEN_RECT: [f32; 4] = [-16_384.0, -16_384.0, 4.0, 4.0];
-const OFFSCREEN_PT: [f32; 2] = [-16_384.0, -16_384.0];
+use rune::{Color, LineCap, Shape, ShapeGradient};
 
 use crate::ui::donut::build_stage_ring;
 use crate::ui::ring::{
@@ -27,6 +21,29 @@ use crate::ui::ring::{
 use crate::ui::snapshot::{FramePoint, PanelSnapshot};
 use crate::ui::sparkline::build_memory_spark;
 use crate::ui::theme::PerfTheme;
+
+/// Tight off-clip sentinel (`pixel_bounds == [0; 4]`) placed just outside the chart tray clip
+/// (`pad <= 3 pt`) so inactive fixed-arity slots emit a constant instance count without rendering
+/// pixels or inflating `PaintKeep` `shift::reach`.
+const SENTINEL_RECT: [f32; 4] = [-12.0, -12.0, 4.0, 4.0];
+const SENTINEL_PT: [f32; 2] = [-10.0, -10.0];
+
+/// Pre-blends `fg` over opaque `bg` into an opaque color so round-capped P99.5 segments never
+/// double-blend at shared joints while matching the alpha-composited hue on `theme.surface_1`.
+#[inline]
+fn opaque_over(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    if a <= 0.0005 || a >= 0.9995 {
+        return fg;
+    }
+    let inv = 1.0 - a;
+    Color {
+        r: fg.r * a + bg.r * inv,
+        g: fg.g * a + bg.g * inv,
+        b: fg.b * a + bg.b * inv,
+        a: 1.0,
+    }
+}
 
 struct P995Scratch {
     pts: Vec<[f32; 2]>,
@@ -396,76 +413,59 @@ fn render_vertical_bars(
     let base_max = (y_zero - 1.0).max(y_budget);
     let tip_max = (y_budget - px).max(0.0);
 
+    let min_dim = if fixed_arity { px * 0.125 } else { 0.0 };
     if fixed_arity {
-        let min_dim = px * 0.125;
         let over_rect = if y_budget >= min_dim {
             [0.0, 0.0, w, y_budget]
         } else {
-            OFFSCREEN_RECT
+            SENTINEL_RECT
         };
         shape = shape.rect(over_rect, theme.chart_over);
+    } else if y_budget > 0.0 {
+        shape = shape.rect([0.0, 0.0, w, y_budget], theme.chart_over);
+    }
 
-        let slots = grid.visible.min(PLOT_CAPACITY);
-        let used = count.min(slots);
-        let empty_prefix = slots - used;
-        let mut bars = bars;
-        let mut p995_pts = [None::<[f32; 2]>; PLOT_CAPACITY];
-
-        for (slot_idx, p995_slot) in p995_pts.iter_mut().enumerate().take(slots) {
-            let bar = if slot_idx < empty_prefix {
-                None
-            } else {
-                bars.next()
-            };
-            let x0 = grid.slot_pos(slot_idx, slots);
-            let mut base_rect = OFFSCREEN_RECT;
-            let mut base_top = theme.bar_calm_top;
-            let mut tip_rect = OFFSCREEN_RECT;
-            let mut tip_top = theme.vermilion_top;
-            let mut cap_rect = OFFSCREEN_RECT;
-
-            if let Some(bar) = bar {
-                if let Some(ms) = bar.work_ms_pos() {
-                    let y_base = (pad_top + plot_h * (1.0 - ms.min(budget) * inv_ceil))
-                        .clamp(y_budget, base_max);
-                    let bh = y_zero - y_base;
-                    if bh >= min_dim {
-                        base_rect = [x0, y_base, bar_w, bh];
-                        if full {
-                            let t = ((y_base - y_budget) / calm_span).clamp(0.0, 1.0);
-                            base_top = theme.bar_calm_top.mix(theme.bar_calm, t);
-                        }
-                    }
-                    // Strict geometric boundary: vermilion ONLY for frames strictly `ms > budget`.
-                    if ms > budget {
-                        if y_budget >= min_dim {
-                            let y_top_f = pad_top + plot_h * (1.0 - ms.min(ceil) * inv_ceil);
-                            if y_budget_f - y_top_f > 0.15 {
-                                let y_top = y_top_f.clamp(0.0, tip_max);
-                                let th = y_budget - y_top;
-                                if th >= min_dim {
-                                    tip_rect = [x0, y_top, bar_w, th];
-                                    if full {
-                                        let t = ((y_top - pad_top) / tip_span).clamp(0.0, 1.0);
-                                        tip_top = theme.vermilion_top.mix(theme.vermilion, t);
-                                    }
-                                }
-                            }
-                        }
-                        if ms > ceil && cap_h >= min_dim {
-                            cap_rect = [x0, 0.0, bar_w, cap_h];
+    let push_bar = |mut shape: Shape, x0: f32, bar: Option<LiveBar>| -> Shape {
+        let mut base = None;
+        let mut tip = None;
+        let mut cap = None;
+        if let Some(ms) = bar.and_then(LiveBar::work_ms_pos) {
+            let y_base =
+                (pad_top + plot_h * (1.0 - ms.min(budget) * inv_ceil)).clamp(y_budget, base_max);
+            let bh = y_zero - y_base;
+            if bh > 0.0 && bh >= min_dim {
+                let t = ((y_base - y_budget) / calm_span).clamp(0.0, 1.0);
+                base = Some((
+                    [x0, y_base, bar_w, bh],
+                    theme.bar_calm_top.mix(theme.bar_calm, t),
+                ));
+            }
+            // Strict geometric boundary: vermilion ONLY for frames strictly `ms > budget`.
+            if ms > budget {
+                if y_budget > 0.0 && y_budget >= min_dim {
+                    let y_top_f = pad_top + plot_h * (1.0 - ms.min(ceil) * inv_ceil);
+                    if y_budget_f - y_top_f > 0.15 {
+                        let y_top = y_top_f.clamp(0.0, tip_max);
+                        let th = y_budget - y_top;
+                        if th > 0.0 && th >= min_dim {
+                            let t = ((y_top - pad_top) / tip_span).clamp(0.0, 1.0);
+                            tip = Some((
+                                [x0, y_top, bar_w, th],
+                                theme.vermilion_top.mix(theme.vermilion, t),
+                            ));
                         }
                     }
                 }
-                if full && let Some(q) = bar.p995_ms_opt() {
-                    *p995_slot = Some([
-                        x0 + bar_w * 0.5,
-                        pad_top + plot_h * (1.0 - q.clamp(0.0, ceil) * inv_ceil),
-                    ]);
+                if ms > ceil && cap_h >= min_dim {
+                    cap = Some([x0, 0.0, bar_w, cap_h]);
                 }
             }
-
-            shape = if full {
+        }
+        if fixed_arity {
+            let (base_rect, base_top) = base.unwrap_or((SENTINEL_RECT, theme.bar_calm_top));
+            let (tip_rect, tip_top) = tip.unwrap_or((SENTINEL_RECT, theme.vermilion_top));
+            let cap_rect = cap.unwrap_or(SENTINEL_RECT);
+            return if full {
                 shape
                     .rect_gradient(base_rect, ShapeGradient::vertical(base_top, theme.bar_calm))
                     .rect_gradient(tip_rect, ShapeGradient::vertical(tip_top, theme.vermilion))
@@ -477,8 +477,49 @@ fn render_vertical_bars(
                     .rect(cap_rect, theme.vermilion)
             };
         }
+        if let Some((r, top)) = base {
+            shape = if full {
+                shape.rect_gradient(r, ShapeGradient::vertical(top, theme.bar_calm))
+            } else {
+                shape.rect(r, theme.bar_calm_top)
+            };
+        }
+        if let Some((r, top)) = tip {
+            shape = if full {
+                shape.rect_gradient(r, ShapeGradient::vertical(top, theme.vermilion))
+            } else {
+                shape.rect(r, theme.vermilion)
+            };
+        }
+        if let Some(r) = cap {
+            shape = shape.rect(r, theme.vermilion);
+        }
+        shape
+    };
 
-        let line_h = hairline(px, h);
+    let line_h = hairline(px, h);
+    let p995_color = opaque_over(theme.p995, theme.surface_1);
+    if fixed_arity {
+        let slots = grid.visible.min(PLOT_CAPACITY);
+        let used = count.min(slots);
+        let empty_prefix = slots - used;
+        let mut bars = bars;
+        let mut p995_pts = [None::<[f32; 2]>; PLOT_CAPACITY];
+        for (slot_idx, p995_slot) in p995_pts.iter_mut().enumerate().take(slots) {
+            let bar = if slot_idx < empty_prefix {
+                None
+            } else {
+                bars.next()
+            };
+            let x0 = grid.slot_pos(slot_idx, slots);
+            shape = push_bar(shape, x0, bar);
+            if full && let Some(q) = bar.and_then(LiveBar::p995_ms_opt) {
+                *p995_slot = Some([
+                    x0 + bar_w * 0.5,
+                    pad_top + plot_h * (1.0 - q.clamp(0.0, ceil) * inv_ceil),
+                ]);
+            }
+        }
         shape = shape.rect(
             [0.0, y_budget.min(h - line_h), w, line_h],
             theme.chart_budget,
@@ -487,16 +528,12 @@ fn render_vertical_bars(
             for pair in p995_pts[..slots].windows(2) {
                 let (a, b) = match (pair[0], pair[1]) {
                     (Some(a), Some(b)) => (a, b),
-                    _ => (OFFSCREEN_PT, OFFSCREEN_PT),
+                    _ => (SENTINEL_PT, SENTINEL_PT),
                 };
-                shape = shape.line(a, b, 1.25, LineCap::Round, theme.p995);
+                shape = shape.segment(a, b, 1.25, LineCap::Round, p995_color);
             }
         }
         return shape;
-    }
-
-    if y_budget > 0.0 {
-        shape = shape.rect([0.0, 0.0, w, y_budget], theme.chart_over);
     }
 
     let emit_bars = |mut shape: Shape, mut scratch: Option<&mut P995Scratch>| -> Shape {
@@ -505,51 +542,9 @@ fn render_vertical_bars(
             sc.pts.clear();
             sc.runs.clear();
         }
-
         for (i, bar) in bars.enumerate() {
             let x0 = grid.slot_pos(i, count);
-            if let Some(ms) = bar.work_ms_pos() {
-                let y_base = (pad_top + plot_h * (1.0 - ms.min(budget) * inv_ceil))
-                    .clamp(y_budget, base_max);
-                let bh = y_zero - y_base;
-                if bh > 0.0 {
-                    shape = if full {
-                        let t = ((y_base - y_budget) / calm_span).clamp(0.0, 1.0);
-                        let top = theme.bar_calm_top.mix(theme.bar_calm, t);
-                        shape.rect_gradient(
-                            [x0, y_base, bar_w, bh],
-                            ShapeGradient::vertical(top, theme.bar_calm),
-                        )
-                    } else {
-                        shape.rect([x0, y_base, bar_w, bh], theme.bar_calm_top)
-                    };
-                }
-                // Strict geometric boundary: vermilion ONLY for frames strictly `ms > budget`.
-                if ms > budget {
-                    if y_budget > 0.0 {
-                        let y_top_f = pad_top + plot_h * (1.0 - ms.min(ceil) * inv_ceil);
-                        if y_budget_f - y_top_f > 0.15 {
-                            let y_top = y_top_f.clamp(0.0, tip_max);
-                            let th = y_budget - y_top;
-                            if th > 0.0 {
-                                shape = if full {
-                                    let t = ((y_top - pad_top) / tip_span).clamp(0.0, 1.0);
-                                    let top = theme.vermilion_top.mix(theme.vermilion, t);
-                                    shape.rect_gradient(
-                                        [x0, y_top, bar_w, th],
-                                        ShapeGradient::vertical(top, theme.vermilion),
-                                    )
-                                } else {
-                                    shape.rect([x0, y_top, bar_w, th], theme.vermilion)
-                                };
-                            }
-                        }
-                    }
-                    if ms > ceil {
-                        shape = shape.rect([x0, 0.0, bar_w, cap_h], theme.vermilion);
-                    }
-                }
-            }
+            shape = push_bar(shape, x0, Some(bar));
             if let Some(sc) = scratch.as_deref_mut() {
                 if let Some(q) = bar.p995_ms_opt() {
                     push_collinear_run_pt(
@@ -566,8 +561,6 @@ fn render_vertical_bars(
                 }
             }
         }
-
-        let line_h = hairline(px, h);
         shape = shape.rect(
             [0.0, y_budget.min(h - line_h), w, line_h],
             theme.chart_budget,
@@ -577,7 +570,7 @@ fn render_vertical_bars(
                 sc.runs.push((run_start, sc.pts.len()));
             }
             for &(start, end) in &sc.runs {
-                shape = shape.stroke(&sc.pts[start..end], 1.25, theme.p995);
+                shape = shape.stroke(&sc.pts[start..end], 1.25, p995_color);
             }
         }
         shape
@@ -633,7 +626,7 @@ fn render_alloc_bars(
                     bh,
                 ]
             } else {
-                OFFSCREEN_RECT
+                SENTINEL_RECT
             };
             shape = shape.rect(rect, theme.chart_alloc);
         }
@@ -697,7 +690,7 @@ fn render_tape_v_bars(
         let over_rect = if w - x_tip_start >= min_dim {
             [x_tip_start, 0.0, w - x_tip_start, h]
         } else {
-            OFFSCREEN_RECT
+            SENTINEL_RECT
         };
         shape = shape.rect(over_rect, theme.chart_over);
 
@@ -711,9 +704,9 @@ fn render_tape_v_bars(
             } else {
                 bars.next()
             };
-            let mut base_rect = OFFSCREEN_RECT;
-            let mut tip_rect = OFFSCREEN_RECT;
-            let mut cap_rect = OFFSCREEN_RECT;
+            let mut base_rect = SENTINEL_RECT;
+            let mut tip_rect = SENTINEL_RECT;
+            let mut cap_rect = SENTINEL_RECT;
             if let Some(ms) = bar.and_then(LiveBar::work_ms_pos) {
                 let y0 = grid.slot_pos(slot_idx, slots);
                 let base_end = (pad_left + ms.min(budget) * inv_ceil).clamp(base_min, x_tip_start);

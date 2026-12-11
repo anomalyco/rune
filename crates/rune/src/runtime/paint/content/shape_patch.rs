@@ -691,16 +691,16 @@ impl RuntimeCore {
     pub(in crate::runtime::paint) fn apply_loop_shape_splices(
         &mut self,
         mut plan: LoopShapePlan,
-        patched: &mut Vec<u32>,
     ) {
         let s = self.env.scale;
         for p in &mut plan.patches {
             let new_slice = &plan.scratch[p.scratch_start..p.scratch_end];
             if !new_slice.is_empty() {
                 self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
-                let range = (p.abs_start as u32)..(p.abs_end as u32);
-                patched.extend(range.clone());
-                self.paint.keep.cycles.record_spliced_shape_range(range);
+                self.paint
+                    .keep
+                    .cycles
+                    .record_spliced_shape_range((p.abs_start as u32)..(p.abs_end as u32));
                 if self.track_marks {
                     self.marks[p.abs_start..p.abs_end].fill(p.mark);
                     if p.mark != 0 { self.paint.has_compositor_markers = true; }

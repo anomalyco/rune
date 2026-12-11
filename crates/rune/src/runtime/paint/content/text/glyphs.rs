@@ -327,14 +327,17 @@ impl RuntimeCore {
                     spans.get(idx).and_then(|sp| sp.color)
                 }
             };
-            let counter_cull = if lands {
-                None
-            } else {
+            let plain_alpha_glyphs = !lands
+                && !has_grad
+                && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
+            let counter_cull = if plain_alpha_glyphs {
                 self.paint
                     .keep
                     .cycles
                     .open_counter_outer_clip(self.paint.glyph_scratch.len())
                     .map(|outer| [outer[0], clip[1], outer[2], clip[3]])
+            } else {
+                None
             };
             let cull_clip = counter_cull.unwrap_or(clip);
             let outer_culled = counter_cull.is_some();
