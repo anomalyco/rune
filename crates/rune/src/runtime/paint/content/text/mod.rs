@@ -85,18 +85,22 @@ impl RuntimeCore {
         if cover.is_none() && scale_motion == ScaleMotion::Live {
             self.paint.scale_frame = Some(AnotherFrame);
         }
+        let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
         let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && (gliding || rigid_gliding);
         let (glide, off) = if can_subpx_glide {
             let ox = r[0] - r[0].round();
             let oy = r[1] - r[1].round();
-            let eps = if self.text.draws_outlines() { pixel_snap::RIGID_EPS } else { 1.0 / 64.0 };
-            ([if ox.abs() < eps { 0.0 } else { ox }, if oy.abs() < eps { 0.0 } else { oy }], [ox, oy])
+            if !has_grad && self.text.draws_outlines() {
+                ([ox, oy], [ox, oy])
+            } else {
+                let eps = 1.0 / 64.0;
+                ([if ox.abs() < eps { 0.0 } else { ox }, if oy.abs() < eps { 0.0 } else { oy }], [ox, oy])
+            }
         } else {
             ([0.0; 2], [0.0; 2])
         };
-        let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
         let moving_outline = cover.is_none()
-            && (scale_motion != ScaleMotion::Still || glide[0] != 0.0 || glide[1] != 0.0);
+            && (scale_motion != ScaleMotion::Still || gliding || rigid_gliding);
         let place_masks = if has_grad {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false

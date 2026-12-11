@@ -373,8 +373,10 @@ impl RuntimeCore {
                     // scrolling glides smoothly sub-pixel via `RigidGlide`; snap to the device
                     // pixel grid (or exact end) on landing.
                     let raw = curve.value().clamp(0.0, st.max);
-                    let at_end = sp.stick_bottom && curve.ends_at_end() && (st.max - raw) * scale < 1.0;
-                    st.offset = if curve.done() || at_end {
+                    let at_end = sp.stick_bottom && curve.ends_at_end() && (st.max - raw) * scale <= 1.0 / 64.0;
+                    st.offset = if at_end {
+                        st.max
+                    } else if curve.done() {
                         scroll_wheel::on_grid_or_end(raw, st.max, scale)
                     } else {
                         raw

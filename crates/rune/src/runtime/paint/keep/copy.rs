@@ -39,14 +39,6 @@ impl RuntimeCore {
                 if !(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]) || pcold.rigid_corr != [0.0; 2] {
                     return None;
                 }
-                let s = self.env.scale;
-                let eff_x = pixel_snap::quantize_px(pinh.rigid[0] * s);
-                let eff_y = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
-                let frac = (pcold.rigid_gliding[0] && (eff_x - eff_x.round()).abs() >= pixel_snap::RIGID_EPS)
-                    || (pcold.rigid_gliding[1] && (eff_y - eff_y.round()).abs() >= pixel_snap::RIGID_EPS);
-                if !frac {
-                    return None;
-                }
             }
             None
         } else {

@@ -96,9 +96,12 @@ impl Glides {
             let mut gliding = [false; 2];
             for a in 0..2 {
                 if moving_hint[a] {
-                    phase[a] = RigidPhase::Moving { from_corr: 0.0, travel: RIGID_RELEASE_PX };
-                    corr[a] = 0.0;
-                    out_corr[a] = 0.0;
+                    // Start on the pre-motion snapped grid (`prev_snapped - rigid_start`) and
+                    // smoothly release `corr -> 0` over the first `RIGID_RELEASE_PX` of travel.
+                    let from_corr = if rest_corr[a].abs() < RIGID_EPS { 0.0 } else { rest_corr[a] };
+                    phase[a] = RigidPhase::Moving { from_corr, travel: 0.0 };
+                    corr[a] = from_corr;
+                    out_corr[a] = from_corr;
                     gliding[a] = true;
                 }
             }
@@ -173,10 +176,39 @@ impl Glides {
         (out_corr, gliding)
     }
 
-    /// Immediately lands `id`'s rigid glide at rest (used by explicit `stop_scroll`,
-    /// `interrupt_scroll_coast`, and `scroll_to_instant` jumps so idle halts settle in 0 frames).
+    /// Transitions `id`'s active rigid glide into smooth `RIGID_SETTLE` easing toward
+    /// `round(last_raw)` instead of deleting the track (used when interrupting an in-bounds
+    /// coast so sub-pixel residuals ease smoothly to the pixel grid without snapping).
     #[inline]
     pub(in crate::runtime) fn settle_rigid(&mut self, id: NodeId) {
+        let Some(tr) = self.rigid_tracks.get_mut(&id) else {
+            return;
+        };
+        let t = self.t;
+        for a in 0..2 {
+            let rc = round(tr.last_raw[a]) - tr.last_raw[a];
+            if self.settled || self.reduced_motion {
+                tr.phase[a] = RigidPhase::Rest;
+                tr.corr[a] = rc;
+                continue;
+            }
+            if matches!(tr.phase[a], RigidPhase::Moving { .. }) {
+                let from_corr = tr.corr[a];
+                if (rc - from_corr).abs() < RIGID_EPS {
+                    tr.phase[a] = RigidPhase::Rest;
+                    tr.corr[a] = rc;
+                } else {
+                    tr.phase[a] = RigidPhase::Settling { from_corr, since: t };
+                    self.easing = true;
+                }
+            }
+        }
+    }
+
+    /// Immediately lands `id`'s rigid glide at rest with zero follow-up frames (used by explicit
+    /// `stop_scroll`, `scroll_to_instant` jumps, and reduced-motion/opt-out cancellations).
+    #[inline]
+    pub(in crate::runtime) fn snap_rigid(&mut self, id: NodeId) {
         self.rigid_tracks.remove(&id);
     }
 

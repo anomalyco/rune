@@ -382,11 +382,12 @@ impl RuntimeCore {
         if is_scroll
             && let Some(st) = self.scroll.scrolls.get(&id)
         {
-            let stack_moving = self.scroll_stack(i).is_some_and(|ci| {
-                self.motion.stacks.get(&self.tree.nodes[ci].id).is_some_and(|stack| {
-                    stack.moving || stack.growing || stack.slides.shifts().next().is_some()
-                })
-            });
+            let stack_moving = self.motion.has_active_growth
+                && self.scroll_stack(i).is_some_and(|ci| {
+                    self.motion.stacks.get(&self.tree.nodes[ci].id).is_some_and(|stack| {
+                        stack.moving || stack.growing || stack.slides.shifts().next().is_some()
+                    })
+                });
             let touch_y = self
                 .pointer
                 .touch_scroll()
@@ -430,9 +431,10 @@ impl RuntimeCore {
             }
         }
         if is_growth && !next_cold.rigid_gliding[1] {
-            let stack_moving = self.motion.stacks.get(&id).is_some_and(|stack| {
-                stack.moving || stack.growing || stack.slides.shifts().next().is_some()
-            });
+            let stack_moving = self.motion.has_active_growth
+                && self.motion.stacks.get(&id).is_some_and(|stack| {
+                    stack.moving || stack.growing || stack.slides.shifts().next().is_some()
+                });
             let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
                 id,
                 raw,

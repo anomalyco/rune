@@ -476,14 +476,13 @@ pub(super) fn plan(
     {
         return None;
     }
-    let next_frac = (pcold.rigid_gliding[0] && (new_eff_x - new_eff_x.round()).abs() >= pixel_snap::RIGID_EPS)
-        || (pcold.rigid_gliding[1] && (new_eff_y - new_eff_y.round()).abs() >= pixel_snap::RIGID_EPS);
+    let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
     if (sr.flags & HAS_OUTLINE_GLYPH) != 0
-        && (!next_frac || pcold.rigid_corr != [0.0; 2] || !(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]))
+        && (!next_gliding || pcold.rigid_corr != [0.0; 2])
     {
         return None;
     }
-    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_frac && rt.text.draws_outlines() {
+    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && rt.text.draws_outlines() {
         return None;
     }
 

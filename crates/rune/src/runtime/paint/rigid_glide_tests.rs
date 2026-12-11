@@ -1,8 +1,8 @@
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{
-    Color, Cx, El, Env, FontSmoothing, Runtime, Spring, TextStyle, WheelCurve, WheelEvent, col,
-    el, text,
+    Color, Cx, El, Env, FontSmoothing, GesturePhase, Runtime, Spring, TextStyle, WheelCurve,
+    WheelEvent, col, el, text,
 };
 
 fn whole(v: f32) -> bool {
@@ -442,4 +442,144 @@ fn rigid_glide_unit_release_and_settle_timing() {
     let (_, gl_end) = g.rigid_glide(id, [0.0, 11.55], [false, false], [false, false], true);
     assert_eq!(gl_end, [false, false]);
     assert!(!g.easing());
+}
+
+#[test]
+fn rigid_glide_new_moving_track_releases_from_snapped_grid_and_settle_eases() {
+    let id = rune_motion::NodeId(101);
+    let mut g = super::Glides::default();
+    // Brand-new track already moving on frame 1 at fractional 10.35: starts on snapped grid
+    // (corr = -0.35 -> shift = 10.0) and smoothly releases over 1 px instead of snapping on frame 1.
+    g.begin_frame(0.0, [800.0, 600.0]);
+    let (c0, gl0) = g.rigid_glide(id, [0.0, 10.35], [false, true], [false, false], true);
+    assert_eq!(gl0, [false, true]);
+    assert!((c0[1] - (-0.35)).abs() < 1e-4, "new moving track must start on pre-motion grid: {c0:?}");
+
+    g.begin_frame(1.0 / 120.0, [800.0, 600.0]);
+    let (c1, gl1) = g.rigid_glide(id, [0.0, 10.75], [false, true], [false, false], true);
+    assert_eq!(gl1, [false, true]);
+    assert!((c1[1] - (-0.35 * 0.6)).abs() < 1e-3, "smooth release over first 1 px: {c1:?}");
+
+    g.begin_frame(2.0 / 120.0, [800.0, 600.0]);
+    let (c2, gl2) = g.rigid_glide(id, [0.0, 11.45], [false, true], [false, false], true);
+    assert_eq!(gl2, [false, true]);
+    assert_eq!(c2[1], 0.0, "fully released after >= 1 px travel");
+
+    // settle_rigid eases the residual instead of deleting the track.
+    g.settle_rigid(id);
+    assert!(g.easing(), "settle_rigid must ease fractional residual");
+
+    g.begin_frame(2.0 / 120.0 + super::RIGID_SETTLE * 0.5, [800.0, 600.0]);
+    let (cmid, glmid) = g.rigid_glide(id, [0.0, 11.45], [false, false], [false, false], true);
+    assert_eq!(glmid, [false, true]);
+    assert!((cmid[1] - (-0.225)).abs() < 0.02, "mid-settle smoothstep after settle_rigid: {cmid:?}");
+
+    g.begin_frame(2.0 / 120.0 + super::RIGID_SETTLE + 0.01, [800.0, 600.0]);
+    let (_, gl_end) = g.rigid_glide(id, [0.0, 11.45], [false, false], [false, false], true);
+    assert_eq!(gl_end, [false, false]);
+    assert!(!g.easing());
+}
+
+#[test]
+fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(220.0, 180.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..20).map(|i| {
+                let mut r = el().key(format!("r{i}")).size(200.0, 24.0);
+                if i == 2 {
+                    r = r
+                        .fill(Color::WHITE.alpha(0.8))
+                        .child(text("Integer cross").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE));
+                }
+                r
+            }))
+    }
+
+    let mut rt = Runtime::new((), view, (220.0, 180.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+    rt.frame(0.0);
+
+    let mut saw_integer_crossing = false;
+    for step in 1..=6 {
+        // 0.5 px/frame at 1x crosses exact integer pixels on steps 2, 4, 6.
+        rt.wheel(100.0, 90.0, -0.5);
+        rt.frame(1.0 / 120.0);
+        let box_y = fill_y_by_alpha(&rt, 0.8);
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!glyphs.is_empty());
+        assert!(
+            glyphs.iter().all(|g| g.radii[3] == 1.0),
+            "step={step} (box_y={box_y}): Windfoil must stay on Emit::Outline across integer crossings mid-glide"
+        );
+        if whole(box_y) {
+            saw_integer_crossing = true;
+        }
+    }
+    assert!(saw_integer_crossing, "expected exact integer crossing mid-glide");
+
+    for _ in 0..45 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    let settled: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(!settled.is_empty());
+    assert!(
+        settled.iter().all(|g| g.radii[3] == 0.0),
+        "settled Windfoil text must return to Emit::Atlas"
+    );
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
+#[test]
+fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..80).map(|i| {
+                let alpha = if i == 8 { 0.85 } else { 0.3 };
+                el().key(format!("r{i}")).size(180.0, 24.0).fill(Color::WHITE.alpha(alpha))
+            }))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_trackpad_momentum(true);
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    rt.wheel_event(WheelEvent::new(0.0, -50.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true));
+    rt.frame(1.0 / 60.0);
+    rt.wheel_event(WheelEvent::new(0.0, -50.0).at(100.0, 100.0).phase(GesturePhase::Moved).precise(true));
+    rt.frame(1.0 / 60.0);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 100.0).phase(GesturePhase::Ended).precise(true));
+    assert!(rt.frame(1.0 / 60.0), "coast active");
+
+    let y0 = fill_y_by_alpha(&rt, 0.85);
+    let residual = (y0 - y0.round()).abs();
+    assert!(residual > 0.05, "expected fractional coast position, got {y0}");
+
+    rt.pointer_down(100.0, 100.0);
+    rt.pointer_up(100.0, 100.0);
+    let mut ys = vec![y0];
+    for _ in 0..30 {
+        let moving = rt.frame(1.0 / 120.0);
+        ys.push(fill_y_by_alpha(&rt, 0.85));
+        if !moving {
+            break;
+        }
+    }
+    assert!(
+        (ys[1] - ys[0]).abs() < residual * 0.5,
+        "interrupting in-bounds coast must ease residual rather than snap on frame 1: {ys:?}"
+    );
+    assert!(whole(*ys.last().unwrap()), "lands crisp on whole pixel after settle: {ys:?}");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
 }

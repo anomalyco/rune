@@ -216,10 +216,27 @@ impl RuntimeCore {
         let s = cap.dpi_scale;
         let dx_pt = pose.translation.x - pose.scroll_delta.x;
         let dy_pt = pose.translation.y - pose.scroll_delta.y;
-        let (dx_px, dy_px) = if pose.has_active_motion {
-            (dx_pt * s, dy_pt * s)
+        let inst_start = cap.inst_start.min(self.instances.len());
+        // Match `shift.rs` and `cycle/scroll.rs`: reject fractional translation when the
+        // fallback slice contains integer-baked atlas glyph masks (`Kind::Glyph` with
+        // `radii[3] == 0.0`) or unboxed shapes (`Segment`/`Triangle`), or during active
+        // `RigidGlide` landing, so fallback replay never translates integer masks fractionally
+        // and then snaps on settle.
+        let has_integer_baked = self.instances[inst_start..].iter().any(|inst| {
+            matches!(inst.kind(), Some(Kind::Segment | Kind::Triangle))
+                || (matches!(inst.kind(), Some(Kind::Glyph)) && inst.radii[3] == 0.0)
+        });
+        let raw_dx_px = dx_pt * s;
+        let raw_dy_px = dy_pt * s;
+        let subpx_motion = pose.has_active_motion
+            && !has_integer_baked
+            && !self.paint.pixel_snap.easing()
+            && ((raw_dx_px - raw_dx_px.round()).abs() >= crate::runtime::paint::pixel_snap::RIGID_EPS
+                || (raw_dy_px - raw_dy_px.round()).abs() >= crate::runtime::paint::pixel_snap::RIGID_EPS);
+        let (dx_px, dy_px) = if subpx_motion {
+            (raw_dx_px, raw_dy_px)
         } else {
-            ((dx_pt * s).round(), (dy_pt * s).round())
+            (raw_dx_px.round(), raw_dy_px.round())
         };
         let dx_pt_snapped = dx_px / s;
         let dy_pt_snapped = dy_px / s;
@@ -231,7 +248,7 @@ impl RuntimeCore {
             cap.base_bounds.h,
         );
         let eff_clip_px = if cap.spec.scroll.is_some() {
-            let snap_edge = |v: f32| if pose.has_active_motion { v } else { v.round() };
+            let snap_edge = |v: f32| if subpx_motion { v } else { v.round() };
             [
                 cap.outer_clip_px[0].max(snap_edge(shifted_bounds.x * s)),
                 cap.outer_clip_px[1].max(snap_edge(shifted_bounds.y * s)),
@@ -248,8 +265,6 @@ impl RuntimeCore {
             eff_clip_px[3] / s,
         ];
         let clip_empty = eff_clip_px[2] <= eff_clip_px[0] || eff_clip_px[3] <= eff_clip_px[1];
-
-        let inst_start = cap.inst_start.min(self.instances.len());
         if pose.opacity <= 0.0 || clip_empty {
             self.instances.truncate(inst_start);
             if self.track_marks && self.marks.len() > inst_start {

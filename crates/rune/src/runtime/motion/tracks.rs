@@ -38,6 +38,8 @@ pub(crate) struct MotionState {
     /// Why the last frame was animating, as [`AnimSource`] bits, for traces.
     pub(in crate::runtime) anim_sources: u16,
     loops_active: bool,
+    /// At least one growth stack is moving, growing, or sliding this frame (`place_growth_rows`).
+    pub(in crate::runtime) has_active_growth: bool,
     /// Some node ran on a scaled clock (`El::time_scale`) at the last commit.
     time_scaled: bool,
     /// Motion has a cause (`Tx::unprompted`): a commit no input in this window caused mounts and
@@ -112,6 +114,7 @@ impl MotionState {
             reveal_fps: 0.0,
             anim_sources: 0,
             loops_active: false,
+            has_active_growth: false,
             time_scaled: false,
             motion_needs_cause: false,
             loops: HashMap::default(),

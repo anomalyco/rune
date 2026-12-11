@@ -562,12 +562,11 @@ impl RuntimeCore {
             if !is_int_step && (sl.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0 {
                 return Err("motion: a scroll");
             }
-            let next_frac = (sl.rigid_gliding[0] && (target_snap[0] - target_snap[0].round()).abs() >= pixel_snap::RIGID_EPS)
-                || (sl.rigid_gliding[1] && (target_snap[1] - target_snap[1].round()).abs() >= pixel_snap::RIGID_EPS);
-            if (sl.flags & HAS_OUTLINE_GLYPH) != 0 && (!next_frac || !(sl.rigid_gliding[0] || sl.rigid_gliding[1])) {
+            let next_gliding = sl.rigid_gliding[0] || sl.rigid_gliding[1];
+            if (sl.flags & HAS_OUTLINE_GLYPH) != 0 && !next_gliding {
                 return Err("motion: a scroll");
             }
-            if (sl.flags & HAS_ATLAS_GLYPH) != 0 && next_frac && self.text.draws_outlines() {
+            if (sl.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && self.text.draws_outlines() {
                 return Err("motion: a scroll");
             }
             let (tsx, tsy, tdpx, tdpy) = (target_snap[0] - paint_snap[0], target_snap[1] - paint_snap[1], total_ddx * s, total_ddy * s);

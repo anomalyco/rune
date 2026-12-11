@@ -377,7 +377,7 @@ fn coasting_interrupts_immediately_on_next_trackpad_pointer_wheel_or_touch() {
     let at_click = scroll_offset(&rt, "list").0;
     rt.pointer_down(150.0, 150.0);
     rt.pointer_up(150.0, 150.0);
-    assert!(!rt.frame(DT), "pointer press must stop coasting immediately");
+    assert!(settle(&mut rt, 10) <= 8, "pointer press halts coast and eases sub-pixel settle");
     assert!((scroll_offset(&rt, "list").0 - at_click).abs() < 1e-6);
 
     // 2. Next trackpad Began catches coast without jumping, and Ended releases cleanly.
@@ -388,7 +388,7 @@ fn coasting_interrupts_immediately_on_next_trackpad_pointer_wheel_or_touch() {
     assert!(!rt.frame(DT), "Began must catch and hold coasting");
     assert!((scroll_offset(&rt, "list").0 - at_catch).abs() < 1e-6);
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
-    assert!(!rt.frame(DT));
+    assert!(settle(&mut rt, 10) <= 8);
 
     // 3. Mouse wheel notch mid-coast cancels coast and hands off cleanly to WheelCurve.
     let mut rt = trackpad_rt();
