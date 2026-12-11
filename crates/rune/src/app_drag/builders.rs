@@ -147,9 +147,11 @@ impl El {
     /// Drop targets take no ordinary pointer hits, so placing one around or over interactive
     /// elements leaves clicks, hover, and context menus untouched.
     ///
-    /// Calling `on_payload_drop` replaces any previously registered drop handler on this element
-    /// (including typed handlers from [`El::on_payload_drop_as`]) and accepts any payload type
-    /// permitted by [`El::accepts_payload`].
+    /// Calling `on_payload_drop` replaces the drop handler on this element. If typed handlers were
+    /// previously registered via [`El::on_payload_drop_as`], their accepted payload type filter(s)
+    /// are preserved so unregistered payload types remain rejected and can bubble to ancestor
+    /// targets; on a fresh element, `on_payload_drop` accepts any payload type permitted by
+    /// [`El::accepts_payload`].
     ///
     /// To accept several concrete payload types on one target, either chain
     /// [`El::on_payload_drop_as`] calls or dispatch manually here using
@@ -197,9 +199,10 @@ impl El {
     /// earlier handler for `T` while keeping handlers for other types.
     ///
     /// Calling `on_payload_drop_as` after an untyped [`El::on_payload_drop`] replaces the untyped
-    /// handler with typed dispatch; conversely, calling [`El::on_payload_drop`] afterward replaces
-    /// all typed handlers with untyped dispatch. For dynamic or tag-based matching across payload
-    /// types, use [`El::on_payload_drop`] with [`DragPayload::downcast_ref`] instead.
+    /// handler with typed dispatch; calling [`El::on_payload_drop`] after `on_payload_drop_as`
+    /// replaces the handler while preserving the previously registered payload type filter(s). For
+    /// dynamic or tag-based matching across payload types, use [`El::on_payload_drop`] with
+    /// [`DragPayload::downcast_ref`] instead.
     ///
     /// ```
     /// use rune::el;

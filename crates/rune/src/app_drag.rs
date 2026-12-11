@@ -456,9 +456,20 @@ impl PayloadDropSlot {
         }
     }
 
-    #[inline]
     pub(crate) fn set_untyped(&mut self, f: PayloadDropFn) {
-        *self = Self::Untyped(f);
+        match self {
+            Self::None | Self::Untyped(_) => {
+                *self = Self::Untyped(f);
+            }
+            Self::TypedOne(_, slot) => {
+                *slot = f;
+            }
+            Self::TypedMany(entries) => {
+                for (_, slot) in entries.iter_mut() {
+                    *slot = f.clone();
+                }
+            }
+        }
     }
 
     pub(crate) fn insert_typed(&mut self, ty: TypeId, f: PayloadDropFn) {

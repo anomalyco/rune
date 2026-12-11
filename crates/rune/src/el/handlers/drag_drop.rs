@@ -144,8 +144,8 @@ impl El {
     /// [`El::on_payload_drop`] accepting a pre-erased [`PayloadDropHandler`] without an extra `Rc`
     /// allocation.
     ///
-    /// Replaces any previously installed untyped or typed ([`El::on_payload_drop_as`]) drop
-    /// handlers on this element.
+    /// Replaces any previously installed drop handler on this element while preserving any payload
+    /// type filter(s) already registered by [`El::on_payload_drop_as`].
     #[inline]
     pub fn on_payload_drop_handler(mut self, handler: PayloadDropHandler) -> Self {
         self.handlers

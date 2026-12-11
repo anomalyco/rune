@@ -347,8 +347,10 @@ fn interaction_between_on_payload_drop_and_on_payload_drop_as() {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
+        PlainUntyped,
         TypedThenUntyped,
         TypedThenErasedUntyped,
+        MultiTypedThenUntyped,
         UntypedThenTyped,
     }
 
@@ -368,8 +370,17 @@ fn interaction_between_on_payload_drop_and_on_payload_drop_as() {
             .on_drag_payload(|s: &MixApp| Some(s.drag.into_payload()))
             .on_payload_drag_end(|s: &mut MixApp, outcome, _| s.ends.push(outcome));
 
-        let base = el().key("target").absolute(120.0, 20.0).size(180.0, 140.0);
-        let dst = match s.mode {
+        let base = el().key("target").size(140.0, 120.0);
+        let inner = match s.mode {
+            Mode::PlainUntyped => base.on_payload_drop(|s: &mut MixApp, p, _, _| {
+                if p.is::<Alpha>() {
+                    s.drops.push("plain-alpha");
+                } else if p.is::<Beta>() {
+                    s.drops.push("plain-beta");
+                } else if p.is::<Gamma>() {
+                    s.drops.push("plain-gamma");
+                }
+            }),
             Mode::TypedThenUntyped => base
                 .on_payload_drop_as(|s: &mut MixApp, _: &Alpha, _, _| s.drops.push("typed-alpha"))
                 .on_payload_drop(|s: &mut MixApp, p, _, _| {
@@ -388,18 +399,38 @@ fn interaction_between_on_payload_drop_and_on_payload_drop_as() {
                         s.drops.push("erased-beta");
                     }
                 })),
+            Mode::MultiTypedThenUntyped => base
+                .on_payload_drop_as(|s: &mut MixApp, _: &Alpha, _, _| s.drops.push("typed-alpha"))
+                .on_payload_drop_as(|s: &mut MixApp, _: &Beta, _, _| s.drops.push("typed-beta"))
+                .on_payload_drop(|s: &mut MixApp, p, _, _| {
+                    if p.is::<Alpha>() {
+                        s.drops.push("multi-untyped-alpha");
+                    } else if p.is::<Beta>() {
+                        s.drops.push("multi-untyped-beta");
+                    } else if p.is::<Gamma>() {
+                        s.drops.push("multi-untyped-gamma");
+                    }
+                }),
             Mode::UntypedThenTyped => base
                 .on_payload_drop(|s: &mut MixApp, _, _, _| s.drops.push("untyped"))
                 .on_payload_drop_as(|s: &mut MixApp, _: &Alpha, _, _| s.drops.push("typed-alpha"))
                 .on_payload_drop_as(|s: &mut MixApp, _: &Beta, _, _| s.drops.push("typed-beta")),
         };
 
-        col().w_full().h_full().child(src).child(dst)
+        let outer = el()
+            .key("outer")
+            .absolute(120.0, 20.0)
+            .size(200.0, 160.0)
+            .on_payload_drop_as(|s: &mut MixApp, _: &Beta, _, _| s.drops.push("outer-beta"))
+            .on_payload_drop_as(|s: &mut MixApp, _: &Gamma, _, _| s.drops.push("outer-gamma"))
+            .child(inner);
+
+        col().w_full().h_full().child(src).child(outer)
     }
 
     let mut rt = Runtime::new(
         MixApp {
-            mode: Mode::TypedThenUntyped,
+            mode: Mode::PlainUntyped,
             drag: DragKind::Alpha(1),
             drops: Vec::new(),
             ends: Vec::new(),
@@ -411,13 +442,30 @@ fn interaction_between_on_payload_drop_and_on_payload_drop_as() {
     let mut t = 0.0;
     rt.frame(t);
 
-    // 1. on_payload_drop after on_payload_drop_as clears the type filter and replaces dispatch.
+    // 1. Plain on_payload_drop on a fresh element remains untyped and accepts every payload type.
     assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
     rt.state.drag = DragKind::Beta(2);
     assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
-    assert_eq!(rt.state.drops, ["untyped-alpha", "untyped-beta"]);
+    rt.state.drag = DragKind::Gamma(3);
+    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
+    assert_eq!(rt.state.drops, ["plain-alpha", "plain-beta", "plain-gamma"]);
 
-    // 2. on_payload_drop_handler after on_payload_drop_as behaves identically.
+    // 2. on_payload_drop after on_payload_drop_as::<Alpha> replaces the handler while preserving
+    //    the Alpha type filter, so Beta is rejected by target and bubbles to outer.
+    rt.update(|s, _| {
+        s.mode = Mode::TypedThenUntyped;
+        s.drag = DragKind::Alpha(1);
+        s.drops.clear();
+        s.ends.clear();
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
+    rt.state.drag = DragKind::Beta(2);
+    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("outer"));
+    assert_eq!(rt.state.drops, ["untyped-alpha", "outer-beta"]);
+
+    // 3. on_payload_drop_handler after on_payload_drop_as::<Alpha> preserves the Alpha filter too.
     rt.update(|s, _| {
         s.mode = Mode::TypedThenErasedUntyped;
         s.drag = DragKind::Alpha(1);
@@ -428,10 +476,27 @@ fn interaction_between_on_payload_drop_and_on_payload_drop_as() {
     rt.frame(t);
     assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
     rt.state.drag = DragKind::Beta(2);
-    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
-    assert_eq!(rt.state.drops, ["erased-alpha", "erased-beta"]);
+    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("outer"));
+    assert_eq!(rt.state.drops, ["erased-alpha", "outer-beta"]);
 
-    // 3. on_payload_drop_as after on_payload_drop replaces untyped dispatch and restricts types.
+    // 4. on_payload_drop after chained typed handlers preserves all registered types (Alpha, Beta)
+    //    while still letting unregistered Gamma bubble to outer.
+    rt.update(|s, _| {
+        s.mode = Mode::MultiTypedThenUntyped;
+        s.drag = DragKind::Alpha(1);
+        s.drops.clear();
+        s.ends.clear();
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
+    rt.state.drag = DragKind::Beta(2);
+    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
+    rt.state.drag = DragKind::Gamma(3);
+    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("outer"));
+    assert_eq!(rt.state.drops, ["multi-untyped-alpha", "multi-untyped-beta", "outer-gamma"]);
+
+    // 5. on_payload_drop_as after on_payload_drop replaces untyped dispatch and restricts types.
     rt.update(|s, _| {
         s.mode = Mode::UntypedThenTyped;
         s.drag = DragKind::Alpha(1);
@@ -444,14 +509,14 @@ fn interaction_between_on_payload_drop_and_on_payload_drop_as() {
     rt.state.drag = DragKind::Beta(2);
     assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("target"));
     rt.state.drag = DragKind::Gamma(3);
-    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t), None);
-    assert_eq!(rt.state.drops, ["typed-alpha", "typed-beta"]);
+    assert_eq!(drag_and_drop(&mut rt, (160.0, 80.0), &mut t).as_deref(), Some("outer"));
+    assert_eq!(rt.state.drops, ["typed-alpha", "typed-beta", "outer-gamma"]);
     assert_eq!(
         rt.state.ends,
         [
             PayloadDragOutcome::Dropped,
             PayloadDragOutcome::Dropped,
-            PayloadDragOutcome::Cancelled,
+            PayloadDragOutcome::Dropped,
         ]
     );
 }
