@@ -4,10 +4,15 @@
 
 mod clip;
 mod image;
+mod image_sample;
 mod shadow;
 
 pub(super) use clip::Clip;
+#[cfg(test)]
 pub(super) use image::image;
+pub(super) use image_sample::{
+    ImageRow, PreparedImage, is_span_opaque, swizzle_opaque_rgba_to_bgra,
+};
 pub(super) use shadow::{SHADOW_INSIDE, shadow_cov, shadow_row};
 
 use crate::render::instance::shader_consts;
