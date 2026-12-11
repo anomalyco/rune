@@ -94,6 +94,13 @@ fn concurrent_writers_do_not_clobber_temp_files() {
 
 #[test]
 fn the_config_directory_follows_the_platform_and_the_override() {
+    #[cfg(target_os = "android")]
+    let _android_lock = crate::dirs::ANDROID_DIRS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "android")]
+    crate::dirs::clear_android_dirs();
+
     let env = |pairs: &'static [(&str, &str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.into());
     assert_eq!(config_dir(env(&[("RUNE_PREFS_DIR", "/scratch"), ("HOME", "/home/x")])), Some(PathBuf::from("/scratch")));
     assert_eq!(config_dir(env(&[])), None);
@@ -101,7 +108,25 @@ fn the_config_directory_follows_the_platform_and_the_override() {
     assert_eq!(config_dir(env(&[("HOME", "/h")])), Some(PathBuf::from("/h/Library/Application Support")));
     #[cfg(target_os = "windows")]
     assert_eq!(config_dir(env(&[("APPDATA", "C:\\Roaming")])), Some(PathBuf::from("C:\\Roaming")));
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    #[cfg(target_os = "android")]
+    {
+        assert_eq!(config_dir(env(&[("HOME", "/h")])), None);
+        assert!(crate::dirs::set_android_files_dir("/data/user/0/com.example/files"));
+        assert_eq!(
+            config_dir(env(&[])),
+            Some(PathBuf::from("/data/user/0/com.example/files/config")),
+        );
+        assert_eq!(
+            config_dir(env(&[("RUNE_DIRS_ROOT", "/root")])),
+            Some(PathBuf::from("/root/config")),
+        );
+        assert_eq!(
+            config_dir(env(&[("RUNE_PREFS_DIR", "/scratch")])),
+            Some(PathBuf::from("/scratch")),
+        );
+        crate::dirs::clear_android_dirs();
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
     {
         assert_eq!(config_dir(env(&[("HOME", "/h")])), Some(PathBuf::from("/h/.config")));
         assert_eq!(config_dir(env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/xdg")])), Some(PathBuf::from("/xdg")));

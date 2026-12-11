@@ -243,6 +243,8 @@ pub use overlay::{Availability, OverlayHandle, OverlaySpec, ScreenEdge};
 pub use pixels::Pixels;
 pub use platform::accent::{SystemAccent, system_accent};
 #[cfg(target_os = "android")]
+pub use platform::android;
+#[cfg(target_os = "android")]
 #[doc(hidden)]
 pub use platform::android as __android;
 #[cfg(target_os = "windows")]

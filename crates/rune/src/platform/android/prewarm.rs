@@ -2,7 +2,7 @@
 //! (`platform::embed::prewarm()`).
 //!
 //! `App::run` and `run_windows` start [`crate::platform::embed::prewarm`] automatically inside
-//! `nativeInit` (after `capture_cache_dir_from_view` captures Android's cache directory and unless
+//! `nativeInit` (after `dirs::capture_from_view` captures Android's app directories and unless
 //! skipped by `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or `App::with_gpu`), and apps may still
 //! call it earlier ahead of `surfaceCreated` (mirroring Apple's `embed::prewarm()`). A single
 //! background worker creates a surfaceless shared `Gpu` (reusing `ANDROID_SHARED_GPU` if the UI
