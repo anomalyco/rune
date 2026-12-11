@@ -330,7 +330,9 @@ impl Reads {
                 | Read::PopupOpen(..)
                 | Read::EdrHeadroom(..)
                 | Read::ShaderStatus(..)
-                | Read::NetworkStatus(..) => {}
+                | Read::NetworkStatus(..)
+                | Read::ClockGeneration(..)
+                | Read::WallWake(..) => {}
             }
         }
     }

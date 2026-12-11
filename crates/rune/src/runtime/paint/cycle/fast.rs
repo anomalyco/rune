@@ -461,7 +461,7 @@ impl RuntimeCore {
         if self.has_pending_after_presented() { Some("an after_presented callback") }
         else if self.text.async_fallbacks_ready() { Some("async system font fallbacks") }
         else if !self.surfaces.is_empty() { Some("a native surface") }
-        else if self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock) { Some("a poll that steps every frame") }
+        else if self.frame.next_wake_deadline(self.clock).is_some_and(|t| t <= self.clock) { Some("a poll that steps every frame") }
         else if self.reveal_fps() > 0.0 && self.time_scale > 0.0 && self.motion.has_fading_reveals(&self.scene) { Some("a reveal") }
         else { None }
     }

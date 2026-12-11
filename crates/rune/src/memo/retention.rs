@@ -101,7 +101,9 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
             | super::reads::Read::PopupOpen(..)
             | super::reads::Read::EdrHeadroom(..)
             | super::reads::Read::ShaderStatus(..)
-            | super::reads::Read::NetworkStatus(..) => 0,
+            | super::reads::Read::NetworkStatus(..)
+            | super::reads::Read::ClockGeneration(..)
+            | super::reads::Read::WallWake(..) => 0,
         };
         bytes = bytes.saturating_add(cap as u64);
     }
