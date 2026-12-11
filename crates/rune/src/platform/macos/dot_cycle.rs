@@ -19,7 +19,7 @@ use std::rc::Rc;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{MainThreadMarker, msg_send};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, ns_string};
 use rune_motion::NodeId;
@@ -167,12 +167,12 @@ unsafe fn new_layer(scale: f64) -> Option<Retained<AnyObject>> {
 /// # Safety
 /// `layer` must be a live `CALayer` accessed on the main thread.
 unsafe fn set_layer_color(layer: &AnyObject, rgba: [f32; 4], space: BackgroundColorSpace) {
-    let ns_color = background::ns_color(rgba, space);
-    // SAFETY: `ns_color` stays retained across `CGColor` and `setBackgroundColor:`, which retains
-    // the resulting `CGColorRef` on `layer`.
+    let Some(cg_color) = background::cg_color(rgba, space) else { return };
+    let cg_ptr: *const CGColor = CFRetained::as_ptr(&cg_color).as_ptr().cast_const();
+    // SAFETY: `cg_color` stays retained across `setBackgroundColor:`, which retains the
+    // resulting `CGColorRef` on `layer`.
     unsafe {
-        let cg_color: *const CGColor = msg_send![&*ns_color, CGColor];
-        let _: () = msg_send![layer, setBackgroundColor: cg_color];
+        let _: () = msg_send![layer, setBackgroundColor: cg_ptr];
     }
 }
 

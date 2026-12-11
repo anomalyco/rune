@@ -11,12 +11,11 @@ use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_app_kit::NSColor;
 use objc2_core_graphics::{CGColor, CGColorSpace};
 use objc2_foundation::NSString;
 use rune_motion::NodeId;
 
-use super::background::{BackgroundColorSpace, linear_color_to_srgb};
+use super::background::{BackgroundColorSpace, cg_color, linear_color_to_srgb};
 use super::{
     ANIMATION_KEY, DotCycleColorConfig, DotCycleLayers, HOST_Z_POSITION, phase_begin_time,
     set_layer_color,
@@ -390,8 +389,8 @@ unsafe fn layer_bg_color(layer: &AnyObject) -> (*const CGColor, [f64; 4], Option
 }
 
 /// Verifies `set_layer_color` sends typed `CGColor` (`^{CGColor=}`) rather than `*const c_void`
-/// (`^v`) to both `-[NSColor CGColor]` and `-[CALayer setBackgroundColor:]`, satisfying `objc2`'s
-/// strict debug message-encoding checks without `relax-void-encoding`.
+/// (`^v`) to `-[CALayer setBackgroundColor:]`, satisfying `objc2`'s strict debug message-encoding
+/// checks without `relax-void-encoding`.
 #[test]
 fn set_layer_srgb_color_uses_typed_cgcolor_encoding() {
     crate::testing::on_main();
@@ -479,24 +478,21 @@ fn dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_na
         assert!((rgba[1] - expected_grey).abs() < 1e-5, "unmanaged #808080 g: got {}", rgba[1]);
         assert!((rgba[2] - expected_grey).abs() < 1e-5, "unmanaged #808080 b: got {}", rgba[2]);
         assert_approx(rgba[3], 0.8, "unmanaged #808080 alpha");
-        assert!(
-            !matches!(
-                space_name.as_deref(),
-                Some("kCGColorSpaceSRGB" | "kCGColorSpaceExtendedSRGB")
-            ),
-            "unmanaged SDR must not tag dot layer as managed sRGB, got {space_name:?}",
+        assert_eq!(
+            space_name.as_deref(),
+            Some("kCGColorSpaceDeviceRGB"),
+            "unmanaged SDR dot layer must use kCGColorSpaceDeviceRGB",
         );
-        let [er, eg, eb, ea] = expected_mid.map(|c| f64::from(c) as CGFloat);
-        let expected_dev = NSColor::colorWithDeviceRed_green_blue_alpha(er, eg, eb, ea);
-        let expected_dev_cg: *const CGColor = msg_send![&*expected_dev, CGColor];
+        let expected_dev =
+            cg_color(expected_mid, BackgroundColorSpace::DeviceRgb).expect("DeviceRgb CGColor");
         assert!(
-            CGColor::equal_to_color(bg_ptr.as_ref(), expected_dev_cg.as_ref()),
-            "unmanaged dot layer CGColor must match NSColor deviceRGBColorSpace",
+            CGColor::equal_to_color(bg_ptr.as_ref(), Some(&expected_dev)),
+            "unmanaged dot layer CGColor must match DeviceRgb CGColor",
         );
-        let expected_srgb = NSColor::colorWithSRGBRed_green_blue_alpha(er, eg, eb, ea);
-        let expected_srgb_cg: *const CGColor = msg_send![&*expected_srgb, CGColor];
+        let expected_srgb =
+            cg_color(expected_mid, BackgroundColorSpace::Srgb).expect("Srgb CGColor");
         assert!(
-            !CGColor::equal_to_color(bg_ptr.as_ref(), expected_srgb_cg.as_ref()),
+            !CGColor::equal_to_color(bg_ptr.as_ref(), Some(&expected_srgb)),
             "unmanaged dot layer CGColor must differ from managed sRGB CGColor",
         );
     }
@@ -528,11 +524,12 @@ fn dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_na
     assert_eq!(host.slot_pointers_for_test(), ptrs);
     // SAFETY: `dot0` is a live `CALayer` owned by `host` on the main thread.
     unsafe {
-        let (_, rgba, _) = layer_bg_color(&*dot0);
+        let (_, rgba, space_name) = layer_bg_color(&*dot0);
         assert_approx(rgba[0], 1.0, "SDR-clamped P3 r");
         assert_approx(rgba[1], 0.0, "SDR-clamped P3 g");
         assert_approx(rgba[2], 0.0, "SDR-clamped P3 b");
         assert_approx(rgba[3], 1.0, "SDR-clamped P3 a");
+        assert_eq!(space_name.as_deref(), Some("kCGColorSpaceSRGB"));
     }
 
     // 4. Non-finite color channels sanitize to 0.0 and `matches` stabilizes on the next frame

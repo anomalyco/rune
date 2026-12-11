@@ -181,24 +181,79 @@ impl WindowBackgroundSync {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod native {
+    use std::ptr::NonNull;
+
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSColor, NSWindow};
-    use objc2_core_foundation::CGFloat;
+    use objc2_app_kit::{NSColor, NSColorSpace, NSWindow};
+    use objc2_core_foundation::{CFRetained, CGFloat};
+    use objc2_core_graphics::{
+        CGColor, CGColorSpace, kCGColorSpaceExtendedSRGB, kCGColorSpaceSRGB,
+    };
 
     use super::{BackgroundColorSpace, WindowBackground};
 
+    #[inline]
+    fn has_extended_rgb(rgba: [f32; 4]) -> bool {
+        rgba[..3].iter().any(|&c| !(0.0..=1.0).contains(&c))
+    }
+
     /// Constructs an AppKit `NSColor` from encoded straight-alpha `[r, g, b, a]` channels in
-    /// `space` (`NSColor::colorWithSRGBRed_green_blue_alpha` for managed sRGB / extended sRGB,
-    /// or `NSColor::colorWithDeviceRed_green_blue_alpha` for unmanaged SDR).
-    pub(crate) fn ns_color(rgba: [f32; 4], space: BackgroundColorSpace) -> Retained<NSColor> {
-        let [r, g, b, a] = rgba.map(|c| f64::from(c) as CGFloat);
+    /// `space`:
+    /// - `BackgroundColorSpace::Srgb` with out-of-`[0, 1]` RGB explicitly uses
+    ///   `NSColorSpace::extendedSRGBColorSpace()` so Display P3 / wide-color channels stay
+    ///   unclamped across macOS SDKs (including macOS 27, where
+    ///   `colorWithSRGBRed:green:blue:alpha:` returns `sRGBColorSpace` and clamps on `.CGColor`).
+    /// - `BackgroundColorSpace::Srgb` within `[0, 1]` uses `colorWithSRGBRed:green:blue:alpha:`.
+    /// - `BackgroundColorSpace::DeviceRgb` uses `colorWithDeviceRed:green:blue:alpha:`.
+    pub(super) fn ns_color(rgba: [f32; 4], space: BackgroundColorSpace) -> Retained<NSColor> {
+        let comps: [CGFloat; 4] = rgba.map(|c| f64::from(c) as CGFloat);
         match space {
-            BackgroundColorSpace::Srgb => NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a),
+            BackgroundColorSpace::Srgb if has_extended_rgb(rgba) => {
+                let cs = NSColorSpace::extendedSRGBColorSpace();
+                // SAFETY: `comps` is a live 4-element `CGFloat` array matching
+                // `extendedSRGBColorSpace` (3 color components + alpha = 4).
+                unsafe {
+                    NSColor::colorWithColorSpace_components_count(
+                        &cs,
+                        NonNull::from(&comps).cast::<CGFloat>(),
+                        4,
+                    )
+                }
+            }
+            BackgroundColorSpace::Srgb => {
+                NSColor::colorWithSRGBRed_green_blue_alpha(comps[0], comps[1], comps[2], comps[3])
+            }
             BackgroundColorSpace::DeviceRgb => {
-                NSColor::colorWithDeviceRed_green_blue_alpha(r, g, b, a)
+                NSColor::colorWithDeviceRed_green_blue_alpha(comps[0], comps[1], comps[2], comps[3])
             }
         }
+    }
+
+    /// Constructs a CoreGraphics `CGColor` directly from encoded straight-alpha `[r, g, b, a]`
+    /// channels in `space`, bypassing `-[NSColor CGColor]` so `DeviceRgb` stays
+    /// `kCGColorSpaceDeviceRGB` and extended-sRGB Display P3 channels stay unclamped in
+    /// `kCGColorSpaceExtendedSRGB` across macOS SDKs.
+    pub(crate) fn cg_color(
+        rgba: [f32; 4],
+        space: BackgroundColorSpace,
+    ) -> Option<CFRetained<CGColor>> {
+        let cs = match space {
+            BackgroundColorSpace::DeviceRgb => CGColorSpace::new_device_rgb(),
+            BackgroundColorSpace::Srgb if has_extended_rgb(rgba) => {
+                // SAFETY: `kCGColorSpaceExtendedSRGB` is an immutable CoreGraphics static constant.
+                CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedSRGB }))
+            }
+            BackgroundColorSpace::Srgb => {
+                // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics static constant.
+                CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            }
+        }?;
+        let comps: [CGFloat; 4] = rgba.map(|c| f64::from(c) as CGFloat);
+        // SAFETY: `comps` is a live 4-element `CGFloat` array matching the 3-channel RGB + alpha
+        // layout of `cs`; `CGColorCreate` copies the components synchronously.
+        unsafe { CGColor::new(Some(&cs), comps.as_ptr()) }
     }
 
     /// Small seam over `NSWindow` so macOS unit tests verify `NSWindow::setBackgroundColor:`
@@ -247,7 +302,7 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::{apply_window_background, ns_color};
+pub(crate) use native::{apply_window_background, cg_color};
 
 #[cfg(test)]
 #[path = "background_tests.rs"]
