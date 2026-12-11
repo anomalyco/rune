@@ -19,6 +19,10 @@
 #[cfg(all(target_os = "ios", feature = "accessibility"))]
 mod accessibility;
 #[cfg(any(target_os = "ios", test))]
+pub(crate) mod chrome;
+#[cfg(test)]
+mod chrome_tests;
+#[cfg(any(target_os = "ios", test))]
 pub(crate) mod context_menu;
 #[cfg(test)]
 mod context_menu_tests;

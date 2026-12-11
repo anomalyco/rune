@@ -153,6 +153,7 @@ pub(in crate::window) fn classify_latched_wake_event(event: &crate::window::Wake
         | WakeEvent::SizeLimits(_, _)
         | WakeEvent::AspectRatio(_, _)
         | WakeEvent::KeepAwake(_, _)
+        | WakeEvent::SystemChrome(_, _)
         | WakeEvent::Opacity(_, _) => LatchedWakeAction::NonGpuShell,
         _ => LatchedWakeAction::Drop,
     }

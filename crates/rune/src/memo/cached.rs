@@ -582,6 +582,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::NetworkStatus(..) => "network_status".into(),
             Read::ClockGeneration(..) => "clock_generation".into(),
             Read::WallWake(..) => "wall_wake".into(),
+            Read::SystemChrome(..) => "system_chrome".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }

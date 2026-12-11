@@ -40,6 +40,12 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         keep_awake(keep_awake: bool) => keep_awake;
+        /// Initial mobile system chrome preferences (supported orientations, status bar visibility
+        /// and style, home indicator auto-hide, and deferred screen-edge system gestures). Applied
+        /// natively on iOS (`UIViewController`); stored as a zero-overhead no-op on desktop and
+        /// web. Update at runtime with [`Tx::set_system_chrome`](crate::Tx::set_system_chrome) or
+        /// [`WindowHandle::set_system_chrome`](crate::WindowHandle::set_system_chrome).
+        system_chrome(chrome: crate::SystemChrome) => system_chrome;
         /// Preferred native light or dark chrome for this window, applied on creation and retained
         /// across native recreation. Defaults to [`ColorScheme::System`](crate::ColorScheme::System).
         ///

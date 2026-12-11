@@ -217,6 +217,15 @@ impl InCanvasManager {
                     }
                 }
             }
+            WakeEvent::SystemChrome(idx, chrome) => {
+                if let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                    win.handle().set_system_chrome_state(chrome);
+                    if let Some(rt) = win.rt_mut() {
+                        let _ = rt.set_system_chrome(chrome);
+                        let _ = rt.host.system_chrome.take_change();
+                    }
+                }
+            }
             WakeEvent::Frame(idx, req) => {
                 if self.apply_frame_request(idx, req) {
                     out.changed = true;
@@ -263,6 +272,7 @@ impl InCanvasManager {
                                 let _ = rt.host.represented_file.take_change();
                                 let _ = rt.host.document_edited.take_change();
                                 rt.host.confirm_leave.take_change();
+                                let _ = rt.host.system_chrome.take_change();
                                 let _ = rt.host.window_keep_awake.take();
                                 rt.refuse_user_presence();
                                 (

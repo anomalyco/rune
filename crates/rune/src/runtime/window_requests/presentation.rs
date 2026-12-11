@@ -96,7 +96,6 @@ impl<T: PartialEq> Latched<T> {
     }
 
     /// Returns the latest value (applied or pending) for native creation/recreation.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn current(&self) -> Option<&T> {
         match self {
             Latched::Unset => None,

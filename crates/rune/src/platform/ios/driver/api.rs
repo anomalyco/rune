@@ -48,7 +48,12 @@ pub(in crate::platform::ios) trait IosApp {
     fn set_hour_cycle(&mut self, cycle: crate::HourCycle);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
-    fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve);
+    fn animate_keyboard_inset(
+        &mut self,
+        target: f32,
+        duration_secs: f32,
+        curve: crate::KeyboardCurve,
+    );
     fn take_keyboard_dismiss_request(&mut self) -> bool;
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
@@ -71,7 +76,12 @@ pub(in crate::platform::ios) trait IosApp {
         time_secs: f64,
         telemetry: crate::el::PointerTelemetry,
     );
-    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool;
+    fn pointer_hover(
+        &mut self,
+        x: f32,
+        y: f32,
+        telemetry: crate::el::PointerTelemetry,
+    ) -> bool;
     fn pointer_leave(&mut self) -> bool;
     fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget;
     fn current_pointer_target(&self) -> crate::runtime::PointerTarget;
@@ -122,7 +132,9 @@ pub(in crate::platform::ios) trait IosApp {
     fn drain_background_remote_notifications(&mut self);
     fn take_haptics(&mut self) -> Vec<Haptic>;
     fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32);
-    fn take_native_view_focus_command(&mut self) -> Option<crate::native_view::focus::ResponderCommand>;
+    fn take_native_view_focus_command(
+        &mut self,
+    ) -> Option<crate::native_view::focus::ResponderCommand>;
     fn apply_native_view_focus_events(
         &mut self,
         events: Vec<crate::native_view::focus::PlatformFocusEvent>,
@@ -138,5 +150,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn cancel_file_dialogs(&mut self);
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
     fn cancel_shares(&mut self);
+    fn current_system_chrome(&self) -> crate::SystemChrome;
+    fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome>;
     fn shutdown(&mut self);
 }

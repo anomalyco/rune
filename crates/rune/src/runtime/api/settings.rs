@@ -167,6 +167,17 @@ impl<S: 'static> Runtime<S> {
         /// pending CPU-first handover or in an unclassified headless/web runtime, matching
         /// [`Cx::render_tier`](crate::Cx::render_tier).
         pub fn render_tier() -> Option<crate::RenderTier>;
+        /// Active per-screen mobile system chrome preferences, matching
+        /// [`Cx::system_chrome`](crate::Cx::system_chrome).
+        pub fn system_chrome() -> crate::SystemChrome;
+    }
+
+    /// Sets what [`Cx::system_chrome`](crate::Cx::system_chrome) reports and queues the update
+    /// for mobile hosts, marking the view dirty when the preferences change. Returns `true` when
+    /// the stored value changed.
+    #[inline(always)]
+    pub fn set_system_chrome(&mut self, chrome: crate::SystemChrome) -> bool {
+        self.core_mut().set_system_chrome(chrome)
     }
 
     runtime_core_forwarders! { @host

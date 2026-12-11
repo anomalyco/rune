@@ -108,6 +108,11 @@ impl Member for Window {
                     if let Some(h) = &self.handle { h.set_keep_awake_state(on); }
                     self.app.rt_mut().set_keep_awake(on);
                 }
+                WakeEvent::SystemChrome(_, chrome) => {
+                    if let Some(h) = &self.handle { h.set_system_chrome_state(chrome); }
+                    _ = self.app.rt_mut().set_system_chrome(chrome);
+                    _ = self.app.rt_mut().host.system_chrome.take_change();
+                }
 
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
@@ -214,6 +219,11 @@ impl Member for Window {
                 && let Some(h) = &self.handle
             {
                 h.set_keep_awake_state(keep_awake);
+            }
+            if let Some(chrome) = rt.host.system_chrome.take_change().copied()
+                && let Some(h) = &self.handle
+            {
+                h.set_system_chrome_state(chrome);
             }
         }
         self.idle = !animating && self.frame_anim.is_none() && !self.opacity.is_animating();

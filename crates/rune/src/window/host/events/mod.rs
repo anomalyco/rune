@@ -50,6 +50,7 @@ impl Host {
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
         self.apply_tx_keep_awake();
+        self.apply_tx_system_chrome();
 
         if let Some(scheme) = self.shared.take_color_scheme() {
             self.set_app_color_scheme(scheme);

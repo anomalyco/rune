@@ -143,6 +143,35 @@ impl WindowHandle {
         self.native.opacity_xor.store(encode_opacity_xor(opacity), Ordering::Release);
     }
 
+    /// Updates per-screen mobile system chrome preferences (supported orientations, status bar
+    /// visibility and style, home indicator auto-hide, and deferred screen-edge system gestures).
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply once it does.
+    /// Applied natively on iOS (`UIViewController`); tracked as a zero-overhead no-op on desktop
+    /// and web. Read the latest requested preferences immediately with [`Self::system_chrome`].
+    pub fn set_system_chrome(&self, chrome: crate::SystemChrome) {
+        if self.is_closed() { return; }
+        self.set_system_chrome_state(chrome);
+        self.send(move |slot| WakeEvent::SystemChrome(slot, chrome));
+    }
+
+    /// Current mobile system chrome preferences requested for this window
+    /// ([`App::system_chrome`](crate::App::system_chrome), [`Self::set_system_chrome`], or
+    /// [`crate::Tx::set_system_chrome`]).
+    pub fn system_chrome(&self) -> crate::SystemChrome {
+        crate::SystemChrome::from_packed_u16(self.native.system_chrome.load(Ordering::Acquire))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn seed_system_chrome(&self, chrome: crate::SystemChrome) {
+        let encoded = 0x8000 | chrome.to_packed_u16();
+        _ = self.native.system_chrome.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub(crate) fn set_system_chrome_state(&self, chrome: crate::SystemChrome) {
+        self.native.system_chrome.store(0x8000 | chrome.to_packed_u16(), Ordering::Release);
+    }
+
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn reapply_win32_opacity(&self, window: &winit::window::Window) {
         let opacity = self.opacity();

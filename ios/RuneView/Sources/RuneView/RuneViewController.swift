@@ -1,4 +1,5 @@
 #if os(iOS)
+import CRuneView
 import Foundation
 import UIKit
 
@@ -15,6 +16,14 @@ public final class RuneViewController: UIViewController {
 
     private let factory: ViewFactory
     private var keyboardObservers: [NSObjectProtocol] = []
+    private var systemChrome = RuneIosSystemChrome(
+        orientation_mask: 0,
+        has_orientations: false,
+        status_bar_hidden: false,
+        status_bar_style: 0,
+        home_indicator_auto_hidden: false,
+        deferred_system_gesture_edges: 0
+    )
 
     public init(factory: @escaping ViewFactory, handle: RuneViewHandle = RuneViewHandle()) {
         self.factory = factory
@@ -33,6 +42,29 @@ public final class RuneViewController: UIViewController {
         }
     }
 
+    public override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        if systemChrome.has_orientations && systemChrome.orientation_mask != 0 {
+            return UIInterfaceOrientationMask(rawValue: UInt(systemChrome.orientation_mask))
+        }
+        return super.supportedInterfaceOrientations
+    }
+
+    public override var prefersStatusBarHidden: Bool {
+        systemChrome.status_bar_hidden
+    }
+
+    public override var preferredStatusBarStyle: UIStatusBarStyle {
+        UIStatusBarStyle(rawValue: Int(systemChrome.status_bar_style)) ?? .default
+    }
+
+    public override var prefersHomeIndicatorAutoHidden: Bool {
+        systemChrome.home_indicator_auto_hidden
+    }
+
+    public override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        UIRectEdge(rawValue: UInt(systemChrome.deferred_system_gesture_edges))
+    }
+
     public override func loadView() {
         guard let raw = factory() else {
             assertionFailure("RuneViewController factory returned nil")
@@ -42,6 +74,7 @@ public final class RuneViewController: UIViewController {
         let runeView = Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()
         handle.attach(runeView)
         self.view = runeView
+        syncSystemChrome(notifyUIKit: false)
     }
 
     public override func viewDidLoad() {
@@ -62,6 +95,43 @@ public final class RuneViewController: UIViewController {
     public override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         handle.memoryWarning()
+    }
+
+    @objc internal func runeSystemChromeDidChange() {
+        syncSystemChrome(notifyUIKit: true)
+    }
+
+    private func syncSystemChrome(notifyUIKit: Bool) {
+        guard isViewLoaded else { return }
+        let raw = Unmanaged.passUnretained(view).toOpaque()
+        let next = rune_ios_view_system_chrome(raw)
+        let prev = systemChrome
+        let orientationsChanged = prev.has_orientations != next.has_orientations
+            || prev.orientation_mask != next.orientation_mask
+        let statusBarChanged = prev.status_bar_hidden != next.status_bar_hidden
+            || prev.status_bar_style != next.status_bar_style
+        let homeIndicatorChanged =
+            prev.home_indicator_auto_hidden != next.home_indicator_auto_hidden
+        let deferredEdgesChanged =
+            prev.deferred_system_gesture_edges != next.deferred_system_gesture_edges
+        systemChrome = next
+        guard notifyUIKit else { return }
+        if statusBarChanged {
+            setNeedsStatusBarAppearanceUpdate()
+        }
+        if homeIndicatorChanged {
+            setNeedsUpdateOfHomeIndicatorAutoHidden()
+        }
+        if deferredEdgesChanged {
+            setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        }
+        if orientationsChanged {
+            if #available(iOS 16.0, *) {
+                setNeedsUpdateOfSupportedInterfaceOrientations()
+            } else {
+                UIViewController.attemptRotationToDeviceOrientation()
+            }
+        }
     }
 
     private func installKeyboardObservers() {

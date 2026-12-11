@@ -72,6 +72,9 @@ pub(super) struct BoxedApp<S: 'static> {
     on_quit: Option<fn(&mut S, &mut Tx)>,
     on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
     handle: WindowHandle,
+    handle_events: Arc<std::sync::Mutex<Vec<crate::window::WakeEvent>>>,
+    system_chrome: crate::SystemChrome,
+    pending_system_chrome: Option<crate::SystemChrome>,
     #[cfg(feature = "accessibility")]
     root_name: String,
     announced: bool,
@@ -99,6 +102,7 @@ impl<S: 'static> BoxedApp<S> {
         let incoming = crate::open_url::incoming::listen(&app);
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
+        let system_chrome = app.system_chrome;
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
@@ -136,7 +140,10 @@ impl<S: 'static> BoxedApp<S> {
             on_close,
             on_quit,
             on_edr_headroom,
-            handle: WindowHandle::new("main"),
+            handle: { let h = WindowHandle::new("main"); h.seed_system_chrome(system_chrome); h },
+            handle_events: Arc::new(std::sync::Mutex::new(Vec::new())),
+            system_chrome,
+            pending_system_chrome: None,
             #[cfg(feature = "accessibility")]
             root_name,
             announced: false,
@@ -184,6 +191,21 @@ impl<S: 'static> BoxedApp<S> {
         }
     }
 
+    fn drain_handle_events(&mut self) {
+        let events = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.handle_events));
+        for event in events {
+            if let crate::window::WakeEvent::SystemChrome(_, chrome) = event {
+                self.handle.set_system_chrome_state(chrome);
+                if let Some(host) = self.host.as_mut() {
+                    _ = host.runtime_mut().core_mut().set_system_chrome(chrome);
+                } else if self.system_chrome != chrome {
+                    self.system_chrome = chrome;
+                    self.pending_system_chrome = Some(chrome);
+                }
+            }
+        }
+    }
+
     fn announce_created(&mut self) {
         if !self.announced {
             self.announced = true;
@@ -211,7 +233,9 @@ impl<S: 'static> Drop for BoxedApp<S> {
 
 impl<S: 'static> IosApp for BoxedApp<S> {
     fn connect_waker(&mut self, wake: Waker) {
-        self.shared.connect(wake);
+        self.shared.connect(wake.clone());
+        let events = Arc::clone(&self.handle_events);
+        self.handle.bind_callback(Arc::new(move |ev| { crate::sync::lock_unpoisoned(&events).push(ev); wake(); }), 0);
     }
 
     unsafe fn attach_layer(
@@ -264,6 +288,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
+            rt.core_mut().seed_system_chrome(self.system_chrome);
             rt.set_wide_color_depth(self.wide_color_depth);
             picker::enable_host_file_dialogs(rt.core_mut());
             rt.core_mut().host.share_sheets = true;
@@ -304,13 +329,11 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         let eff = effective_dark(self.color_scheme, dark);
         if let Some(host) = &mut self.host { host.runtime_mut().set_system_dark(eff); }
     }
-
     fn set_accent(&mut self, accent: SystemAccent) {
         self.accent = accent;
         crate::platform::accent::set_ios_accent(accent);
         if let Some(host) = &mut self.host { host.runtime_mut().set_system_accent(accent); }
     }
-
     fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
         if let Some(host) = &mut self.host { host.runtime_mut().set_system_reduced_motion(reduced); }
@@ -638,6 +661,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {
+        self.drain_handle_events();
         let host = self.host.as_mut()?;
         let _ = host.receive_clipboard();
         let _ = self.remote_notifications.drain(host.runtime_mut());
@@ -751,6 +775,21 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
     }
 
+    fn current_system_chrome(&self) -> crate::SystemChrome {
+        self.host.as_ref().map_or(self.system_chrome, |h| h.runtime().system_chrome())
+    }
+    fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome> {
+        self.drain_handle_events();
+        if let Some(host) = self.host.as_mut()
+            && let Some(chrome) = host.runtime_mut().core_mut().take_system_chrome_change()
+        {
+            self.system_chrome = chrome;
+            self.pending_system_chrome = None;
+            self.handle.set_system_chrome_state(chrome);
+            return Some(chrome);
+        }
+        self.pending_system_chrome.take()
+    }
     fn shutdown(&mut self) {
         self.menus = None;
         self.incoming = Listeners::default();

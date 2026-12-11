@@ -429,6 +429,14 @@ impl RuntimeCore {
         if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
         if let Some(confirm) = tx.take_cold(|cold| &mut cold.confirm_leave) { self.host.confirm_leave.set(confirm); }
+        if let Some(chrome) = tx.take_cold(|cold| &mut cold.system_chrome) {
+            if self.host.system_chrome == crate::runtime::window_requests::Latched::Unset && chrome == crate::SystemChrome::default() {
+                self.host.system_chrome.seed(chrome);
+            } else {
+                self.host.system_chrome.set(chrome);
+            }
+            self.host.system_chrome_cell.set(self.system_chrome());
+        }
         let announcements = tx.take_cold(|cold| &mut cold.announcements);
         if !announcements.is_empty() {
             let a11y_active = self.host.a11y().is_some();

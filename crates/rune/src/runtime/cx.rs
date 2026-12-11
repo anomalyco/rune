@@ -98,6 +98,7 @@ pub(crate) struct CxCore {
     pub(super) full_screen: bool,
     pub(super) has_native_menubar: bool,
     pub(super) keep_awake: bool,
+    pub(super) system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
@@ -259,6 +260,11 @@ impl CxCore {
         self.window_size_read.set(true);
         crate::memo::read_window_size(self.window_size);
         self.window_size
+    }
+    pub(crate) fn system_chrome(&self) -> crate::SystemChrome {
+        let value = self.system_chrome.get();
+        crate::memo::read_system_chrome(&self.system_chrome, value);
+        value
     }
     pub(crate) fn clear_chrome(&mut self) {
         self.window_key = None;

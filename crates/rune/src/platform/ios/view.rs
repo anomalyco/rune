@@ -89,6 +89,7 @@ pub(super) struct ViewInner {
 struct ViewCell {
     slot: Arc<WakeSlot>,
     pump: EventPump,
+    system_chrome: std::sync::atomic::AtomicU16,
     inner: RefCell<Option<ViewInner>>,
     text_host: RefCell<TextInputHost>,
     selection_host: RefCell<selection::SelectionUiHost>,
@@ -643,9 +644,11 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         nv.set_wake(std::rc::Rc::new(move || wake_nv()));
         nv
     };
+    let initial_chrome = app.current_system_chrome().to_packed_u16();
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
         pump: EventPump::new(),
+        system_chrome: std::sync::atomic::AtomicU16::new(initial_chrome),
         inner: RefCell::new(Some(ViewInner {
             state: State::default(),
             app,
@@ -801,6 +804,27 @@ pub(super) unsafe fn dispatch_scroll_to_top(view: *mut c_void) {
     }
     // SAFETY: main-thread call on a live `RuneView`.
     unsafe { step::step_view(view.cast::<AnyObject>(), Event::ScrollToTop) };
+}
+
+/// Reads the current [`crate::SystemChrome`] stored on a live `RuneView`.
+pub(super) unsafe fn read_view_system_chrome(view: &AnyObject) -> crate::SystemChrome {
+    // SAFETY: caller guarantees `view` is a live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(view) };
+    if cell.is_null() {
+        return crate::SystemChrome::default();
+    }
+    // SAFETY: `system_chrome` is an immutable-address atomic on the live `ViewCell`.
+    let packed = unsafe { (*(&raw const (*cell).system_chrome)).load(std::sync::atomic::Ordering::Acquire) };
+    crate::SystemChrome::from_packed_u16(packed)
+}
+
+/// Reads the current [`crate::SystemChrome`] for C FFI callers on the main thread.
+pub(super) unsafe fn read_system_chrome(view: *mut c_void) -> crate::SystemChrome {
+    if view.is_null() || MainThreadMarker::new().is_none() {
+        return crate::SystemChrome::default();
+    }
+    // SAFETY: caller guarantees `view` is a live `RuneView *` on the main thread.
+    unsafe { read_view_system_chrome(&*view.cast::<AnyObject>()) }
 }
 
 /// Tears down and releases a retained `RuneView *` returned by [`view`] / [`view_app`].

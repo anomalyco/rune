@@ -171,6 +171,24 @@ impl Host {
         }
     }
 
+    /// `WindowHandle::set_system_chrome`: updates runtime and handle state as a desktop no-op.
+    pub(in crate::window) fn set_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.native_handle.set_system_chrome_state(chrome);
+        if self.app.rt_mut().set_system_chrome(chrome)
+            && let Some(w) = self.win.as_ref().filter(|_| self.life.shown())
+        {
+            w.request_redraw();
+        }
+        _ = self.app.rt_mut().host.system_chrome.take_change();
+    }
+
+    /// `Tx::set_system_chrome`: drains pending mobile system chrome changes and syncs `WindowHandle`.
+    pub(in crate::window) fn apply_tx_system_chrome(&mut self) {
+        if let Some(chrome) = self.app.rt_mut().host.system_chrome.take_change().copied() {
+            self.native_handle.set_system_chrome_state(chrome);
+        }
+    }
+
     /// `Tx::set_represented_file` and `Tx::set_document_edited`: applies macOS document state
     /// changes set since the shell last checked. Retained in `HostState` across native window
     /// recreation; no-op off macOS.

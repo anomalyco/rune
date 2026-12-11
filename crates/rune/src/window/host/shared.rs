@@ -246,6 +246,7 @@ impl Host {
                 windows_window,
                 exclude_from_capture: None,
                 keep_awake: false,
+                system_chrome: crate::SystemChrome::default(),
                 color_scheme,
                 window_backdrop,
                 resize_anchor,

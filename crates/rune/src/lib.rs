@@ -446,8 +446,9 @@ pub use window::geometry::WindowGeometry;
 pub use window::heap_trim_test as __heap_trim;
 pub use window::wm_state::{DecorationMode, TiledEdges, WindowActions, WindowManagerState};
 pub use window::{
-    Attention, ColorScheme, CpuFirst, FrameLanded, KeyboardDispatch, PointerDispatch, ResizeSync,
-    WideColorBlend, WideColorDepth, WindowBackdrop, WindowHandle, spec as windows,
+    Attention, ColorScheme, CpuFirst, FrameLanded, KeyboardDispatch, Orientations, PointerDispatch,
+    ResizeSync, ScreenEdges, StatusBarStyle, SystemChrome, WideColorBlend, WideColorDepth,
+    WindowBackdrop, WindowHandle, spec as windows,
 };
 pub use windows::{
     AnyWindowSpec, Display, MacColorSpace, MacTabbingMode, MacWindowOptions, ResizeAnchor,

@@ -217,6 +217,7 @@ unsafe fn step_view_inner(
     let mut pending_selection_ui = selection::PendingSelectionUi::default();
     let mut pending_pointer = pointer::PendingPointerUi::default();
     let mut pending_drag_drop_teardown = false;
+    let mut pending_system_chrome: Option<crate::SystemChrome> = None;
     let mut pending = PendingModal::default();
     cell.pump.dispatch_handled(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
@@ -237,6 +238,7 @@ unsafe fn step_view_inner(
                 &mut pending_selection_ui,
                 &mut pending_pointer,
                 &mut pending_drag_drop_teardown,
+                &mut pending_system_chrome,
                 &mut pending_notifications,
             )
         };
@@ -251,6 +253,7 @@ unsafe fn step_view_inner(
                 &mut pending_selection_ui,
                 &mut pending_pointer,
                 &mut pending_drag_drop_teardown,
+                &mut pending_system_chrome,
             )
         };
         if let Some(p) = pick.pick
@@ -266,6 +269,15 @@ unsafe fn step_view_inner(
         true
     });
     let teardown_context_menu = pending_pointer.teardown;
+    if let Some(chrome) = pending_system_chrome {
+        cell.system_chrome
+            .store(chrome.to_packed_u16(), std::sync::atomic::Ordering::Release);
+        if cell.slot.is_alive() {
+            // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+            // orientation/status-bar callbacks cannot double-borrow `ViewCell`.
+            unsafe { crate::platform::ios::chrome::sync_view_controller_chrome(view, chrome) };
+        }
+    }
     if !pending_pointer.is_empty() {
         // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
         // `UIPointerInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
@@ -333,6 +345,7 @@ unsafe fn run_event(
     selection_ui: &mut selection::PendingSelectionUi,
     pending_pointer: &mut pointer::PendingPointerUi,
     pending_drag_drop_teardown: &mut bool,
+    pending_system_chrome: &mut Option<crate::SystemChrome>,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) -> PendingModal {
     let mut pending = PendingModal::default();
@@ -390,6 +403,9 @@ unsafe fn run_event(
                         #[cfg(feature = "accessibility")]
                         if accessibility::is_assistive_running() {
                             inner.a11y.activate();
+                        }
+                        if let Some(chrome) = inner.app.take_system_chrome_change() {
+                            *pending_system_chrome = Some(chrome);
                         }
                     }
                 }
@@ -570,6 +586,9 @@ unsafe fn run_event(
                         selection::sync_after_frame(inner, selection_ui);
                         if inner.state.hovering {
                             pending_pointer.sync_target = Some(inner.app.current_pointer_target());
+                        }
+                        if let Some(chrome) = inner.app.take_system_chrome_change() {
+                            *pending_system_chrome = Some(chrome);
                         }
                         if inner.active_picker.is_none()
                             && pending.pick.is_none()
