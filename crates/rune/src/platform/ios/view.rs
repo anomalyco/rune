@@ -85,7 +85,7 @@ pub(super) struct ViewInner {
     pub(super) field_touch: FieldTouchState,
     pub(super) edit_menu: EditMenuState,
     pub(super) undo_gestures: UndoGestureState,
-    pub(super) inspect: inspect::IosInspectController,
+    pub(in crate::platform::ios::view) inspect: inspect::IosInspectController,
 }
 
 struct ViewCell {

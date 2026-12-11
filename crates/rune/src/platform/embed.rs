@@ -603,8 +603,8 @@ impl<S: 'static> LayerHost<S> {
                 self.rt.core_mut().sync_os_hour_cycle(hc);
             }
         }
-        drop(self.receive_clipboard());
-        drop(self.receive_frame_captures());
+        _ = self.receive_clipboard();
+        _ = self.receive_frame_captures();
         let out: EmbedFrame = embed_frame::run_embed_frame_at(self, target).into();
         self.flush_clipboard();
         out

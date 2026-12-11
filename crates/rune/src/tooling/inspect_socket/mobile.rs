@@ -1,5 +1,14 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+#![cfg_attr(
+    not(any(
+        all(
+            any(target_os = "android", target_os = "ios"),
+            any(feature = "tooling", feature = "hot", debug_assertions)
+        ),
+        test
+    )),
+    allow(dead_code)
+)]
 
 //! Shared UI-thread coordinator connecting `--inspect-socket` (`rune-inspect` v2 JSON-RPC) to
 //! mobile hosts (Android `PageStack` and iOS `RuneView` / `LayerHost`) over strict loopback TCP

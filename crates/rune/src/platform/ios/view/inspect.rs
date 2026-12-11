@@ -234,7 +234,7 @@ mod active {
         queue: &mut VecDeque<Event>,
         push_wake_on_redraw: bool,
     ) {
-        drop(inner.app.receive_frame_captures());
+        _ = inner.app.receive_frame_captures();
         let Some(mut bridge) = inner.inspect.inner.bridge.take() else {
             return;
         };
@@ -244,7 +244,7 @@ mod active {
                 app: &mut *inner.app,
                 redraw_requested: false,
             };
-            drop(bridge.drain_requests(&mut adapter, now));
+            _ = bridge.drain_requests(&mut adapter, now);
             bridge.poll_waits(&mut adapter, now);
             adapter.redraw_requested
         };
@@ -285,7 +285,7 @@ impl IosInspectController {
         }
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
         {
-            drop((explicit, waker));
+            _ = (explicit, waker);
             Self {}
         }
     }
@@ -294,21 +294,27 @@ impl IosInspectController {
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         self.inner.ensure_bound(waker);
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        drop(waker);
+        {
+            _ = waker;
+        }
     }
 
     pub(super) fn detach(&mut self, app: &mut dyn IosApp) {
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         self.inner.detach(app);
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        drop(app);
+        {
+            _ = app;
+        }
     }
 
     pub(super) fn shutdown(&mut self, app: &mut dyn IosApp) {
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         self.inner.shutdown(app);
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        drop(app);
+        {
+            _ = app;
+        }
     }
 }
 
@@ -322,7 +328,7 @@ pub(super) fn pump(
     active::pump(inner, slot, queue, push_wake_on_redraw);
     #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     {
-        drop((slot, queue, push_wake_on_redraw));
-        drop(inner.app.receive_frame_captures());
+        _ = (slot, queue, push_wake_on_redraw);
+        _ = inner.app.receive_frame_captures();
     }
 }

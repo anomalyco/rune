@@ -110,7 +110,7 @@ impl MobileInspectHost for PageStackInspect<'_> {
                 result = Some(func(rt, driver));
             }
         });
-        drop(self.stack.pump());
+        _ = self.stack.pump();
         result
     }
 

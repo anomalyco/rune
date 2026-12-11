@@ -112,14 +112,14 @@ mod active {
     }
 
     pub(super) fn pump_host(env: *mut JNIEnv, host: &mut Host) -> bool {
-        drop(host.stack.receive_frame_captures());
+        _ = host.stack.receive_frame_captures();
         let Some(mut bridge) = host.inspect.take() else {
             return false;
         };
         let now = crate::time::now();
         let redraw = {
             let mut adapter = PageStackInspect::new(&mut host.stack);
-            drop(bridge.drain_requests(&mut adapter, now));
+            _ = bridge.drain_requests(&mut adapter, now);
             bridge.poll_waits(&mut adapter, now);
             adapter.redraw_requested
         };
@@ -144,14 +144,18 @@ pub(super) fn set_explicit_endpoint(endpoint: Option<String>) {
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     active::set_explicit_endpoint(endpoint);
     #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-    drop(endpoint);
+    {
+        _ = endpoint;
+    }
 }
 
 pub(super) fn maybe_bind_host(host: &mut Host) {
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     active::maybe_bind_host(host);
     #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-    drop(host);
+    {
+        _ = host;
+    }
 }
 
 pub(super) fn pump_host(env: *mut JNIEnv, host: &mut Host) -> bool {
@@ -161,8 +165,8 @@ pub(super) fn pump_host(env: *mut JNIEnv, host: &mut Host) -> bool {
     }
     #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     {
-        drop(env);
-        drop(host.stack.receive_frame_captures());
+        _ = env;
+        _ = host.stack.receive_frame_captures();
         false
     }
 }
@@ -171,7 +175,9 @@ pub(super) fn shutdown_host(host: &mut Host) {
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     active::shutdown_host(host);
     #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-    drop(host);
+    {
+        _ = host;
+    }
 }
 
 unsafe extern "system" fn native_configure_inspect_socket(
@@ -183,6 +189,8 @@ unsafe extern "system" fn native_configure_inspect_socket(
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         active::configure_from_jni(env, this, endpoint);
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        drop((env, this, endpoint));
+        {
+            _ = (env, this, endpoint);
+        }
     });
 }

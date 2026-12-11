@@ -585,7 +585,7 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
                 return false;
             }
             host.stack.pump();
-            drop(super::inspect::pump_host(env, host));
+            _ = super::inspect::pump_host(env, host);
             #[cfg(feature = "accessibility")]
             { host.stack.a11y_receive(&mut host.a11y); }
             if !host.state.resumed {

@@ -1,5 +1,14 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+#![cfg_attr(
+    not(any(
+        all(
+            any(target_os = "android", target_os = "ios"),
+            any(feature = "tooling", feature = "hot", debug_assertions)
+        ),
+        test
+    )),
+    allow(dead_code)
+)]
 
 //! Strict loopback-only TCP (`127.0.0.1:<port>`, `[::1]:<port>`) and Android/Linux abstract Unix
 //! domain socket (`localabstract:<name>`) transport for opt-in mobile `--inspect-socket` hosts.
@@ -235,18 +244,30 @@ mod native {
         idle_disconnect: Arc<AtomicBool>,
         global_inflight: Arc<AtomicUsize>,
     ) -> Result<LoopbackGuard, String> {
+        let transport_label = endpoint.transport_label();
         match endpoint {
-            LoopbackEndpoint::Tcp(addr) => {
-                start_tcp(*addr, req_tx, wake, idle_disconnect, global_inflight)
-            }
-            LoopbackEndpoint::AbstractUnix(name) => {
-                start_abstract_unix(name, req_tx, wake, idle_disconnect, global_inflight)
-            }
+            LoopbackEndpoint::Tcp(addr) => start_tcp(
+                *addr,
+                transport_label,
+                req_tx,
+                wake,
+                idle_disconnect,
+                global_inflight,
+            ),
+            LoopbackEndpoint::AbstractUnix(name) => start_abstract_unix(
+                name,
+                transport_label,
+                req_tx,
+                wake,
+                idle_disconnect,
+                global_inflight,
+            ),
         }
     }
 
     fn start_tcp(
         addr: SocketAddr,
+        transport_label: &'static str,
         req_tx: mpsc::SyncSender<IncomingRequest>,
         wake: crate::runtime::Waker,
         idle_disconnect: Arc<AtomicBool>,
@@ -301,7 +322,7 @@ mod native {
 
             Ok(LoopbackGuard {
                 bound_tcp: Some(bound),
-                transport_label: "tcp-loopback",
+                transport_label,
                 stopped,
                 wake_tx: Some(wake_tx),
                 done,
@@ -329,7 +350,7 @@ mod native {
 
             Ok(LoopbackGuard {
                 bound_tcp: Some(bound),
-                transport_label: "tcp-loopback",
+                transport_label,
                 stopped,
                 done,
                 listener_thread: Some(listener_thread),
@@ -340,6 +361,7 @@ mod native {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn start_abstract_unix(
         name: &str,
+        transport_label: &'static str,
         req_tx: mpsc::SyncSender<IncomingRequest>,
         wake: crate::runtime::Waker,
         idle_disconnect: Arc<AtomicBool>,
@@ -387,7 +409,7 @@ mod native {
 
         Ok(LoopbackGuard {
             bound_tcp: None,
-            transport_label: "unix-abstract",
+            transport_label,
             stopped,
             wake_tx: Some(wake_tx),
             done,
@@ -398,6 +420,7 @@ mod native {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn start_abstract_unix(
         _name: &str,
+        _transport_label: &'static str,
         _req_tx: mpsc::SyncSender<IncomingRequest>,
         _wake: crate::runtime::Waker,
         _idle_disconnect: Arc<AtomicBool>,

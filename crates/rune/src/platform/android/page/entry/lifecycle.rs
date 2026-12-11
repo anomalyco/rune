@@ -629,8 +629,8 @@ impl<S: 'static> TypedPage<S> {
             self.damage.reset();
             self.renderer_generation = generation;
         }
-        drop(self.clipboard.receive_core(rt.core_mut()));
-        drop(self.frame_capture.receive_core(rt.core_mut()));
+        _ = self.clipboard.receive_core(rt.core_mut());
+        _ = self.frame_capture.receive_core(rt.core_mut());
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
         let damage = &mut self.damage;
         let capture_sink = self.frame_capture.sink();
