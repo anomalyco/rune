@@ -59,7 +59,7 @@ fn query_low_memory() -> bool {
     static EVENT: OnceLock<usize> = OnceLock::new();
     // SAFETY: the notification handle is created once and lives for the process lifetime.
     let event = *EVENT.get_or_init(|| {
-        unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) } as usize
+        (unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) }) as usize
     });
     let mut low = 0;
     // SAFETY: `event` is a valid low-memory resource notification handle and `low` is a writable BOOL.

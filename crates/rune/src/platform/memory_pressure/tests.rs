@@ -177,7 +177,8 @@ fn cgroup_v2_path_and_memory_limit_classification() {
         parse_cgroup_v2_path("0::/user.slice/user-1000.slice/app.scope\n"),
         Some("/user.slice/user-1000.slice/app.scope")
     );
-    assert_eq!(parse_cgroup_v2_path("0::/\n"), None);
+    assert_eq!(parse_cgroup_v2_path("0::/\n"), Some("/"));
+    assert_eq!(parse_cgroup_v2_path("0::\n"), None);
     assert_eq!(parse_cgroup_v2_path("0::/../escape\n"), None);
     assert_eq!(parse_cgroup_v2_path("1:memory:/legacy\n"), None);
 

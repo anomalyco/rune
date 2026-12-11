@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ unsafe extern "C" {
 }
 
 static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
-static ACTIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_GENERATION: Mutex<u64> = Mutex::new(0);
 
 pub(super) fn low_memory() -> bool {
     LOW_MEMORY.load(Ordering::Acquire)
@@ -65,7 +65,7 @@ extern "C" fn on_memory_pressure(raw: *mut c_void) {
         // SAFETY: `raw` is the live `Box<SourceContext>` installed by `MacMemoryPressureWatch::new`,
         // guaranteed valid until `on_cancel` runs after all event handlers complete.
         let ctx = unsafe { &*raw.cast::<SourceContext>() };
-        if ACTIVE_GENERATION.load(Ordering::Acquire) != ctx.generation {
+        if *ACTIVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner()) != ctx.generation {
             return;
         }
         // SAFETY: `ctx.source` is the active dispatch source invoking this handler.
@@ -78,7 +78,8 @@ extern "C" fn on_memory_pressure(raw: *mut c_void) {
             let mut gate = ctx.gate.lock().unwrap_or_else(|e| e.into_inner());
             gate.observe(level, now)
         };
-        if ACTIVE_GENERATION.load(Ordering::Acquire) != ctx.generation {
+        let active = ACTIVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+        if *active != ctx.generation {
             return;
         }
         LOW_MEMORY.store(outcome.low_memory, Ordering::Release);
@@ -136,8 +137,12 @@ impl MacMemoryPressureWatch {
         if source.is_null() {
             return None;
         }
-        let generation = ACTIVE_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        LOW_MEMORY.store(false, Ordering::Release);
+        let generation = {
+            let mut active = ACTIVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.wrapping_add(1);
+            LOW_MEMORY.store(false, Ordering::Release);
+            *active
+        };
         let ctx = Box::into_raw(Box::new(SourceContext {
             source,
             generation,
@@ -159,8 +164,11 @@ impl MacMemoryPressureWatch {
 
 impl Drop for MacMemoryPressureWatch {
     fn drop(&mut self) {
-        ACTIVE_GENERATION.fetch_add(1, Ordering::AcqRel);
-        LOW_MEMORY.store(false, Ordering::Release);
+        {
+            let mut active = ACTIVE_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.wrapping_add(1);
+            LOW_MEMORY.store(false, Ordering::Release);
+        }
         // SAFETY: `self.source` was resumed in `new`; cancelling triggers `on_cancel` to free
         // `SourceContext` after any in-flight handler completes, and `dispatch_release` drops our
         // ownership reference.

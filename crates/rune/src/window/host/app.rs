@@ -46,7 +46,7 @@ pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launc
 /// non-launcher windows, trims Rune's rest caches, invokes `on_rest` (if any) followed by
 /// `on_memory_warning` (if any), and returns whether a still-visible window (`!all`) became stale
 /// and needs a redraw.
-pub(in crate::window) fn memory_warning_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
+pub(crate) fn memory_warning_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
     if all && !launcher {
         app.rt_mut().drop_images();
     }

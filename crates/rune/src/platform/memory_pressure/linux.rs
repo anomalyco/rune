@@ -2,6 +2,8 @@
 //! (when inside a memory-limited cgroup v2) cgroup `memory.pressure` / `memory.current` +
 //! `memory.max`, throttled cleanly and gated with hysteresis + cooldown.
 
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -16,6 +18,8 @@ use super::{
 
 /// Minimum interval between procfs / cgroupfs memory-pressure reads.
 const LINUX_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Upper bound on bytes read from any procfs / cgroupfs control file.
+const MAX_PROC_READ_BYTES: u64 = 64 * 1024;
 
 struct LinuxState {
     last_probe: Option<Instant>,
@@ -51,20 +55,32 @@ impl LinuxState {
 static STATE: Mutex<LinuxState> = Mutex::new(LinuxState::new());
 static CGROUP_V2_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+fn read_capped_to_string(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(MAX_PROC_READ_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 fn cgroup_v2_dir() -> Option<&'static Path> {
     CGROUP_V2_DIR
         .get_or_init(|| {
-            let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+            let text = read_capped_to_string(Path::new("/proc/self/cgroup"))?;
             let rel = parse_cgroup_v2_path(&text)?;
-            let dir = PathBuf::from(format!("/sys/fs/cgroup{rel}"));
+            let dir = if rel == "/" {
+                PathBuf::from("/sys/fs/cgroup")
+            } else {
+                PathBuf::from(format!("/sys/fs/cgroup{rel}"))
+            };
             dir.is_dir().then_some(dir)
         })
         .as_deref()
 }
 
 fn probe_psi_file(path: &Path) -> MemoryPressure {
-    std::fs::read_to_string(path)
-        .ok()
+    read_capped_to_string(path)
         .and_then(|text| parse_proc_pressure_memory(&text))
         .map(classify_psi_memory)
         .unwrap_or(MemoryPressure::Normal)
@@ -72,17 +88,16 @@ fn probe_psi_file(path: &Path) -> MemoryPressure {
 
 fn probe_linux_memory() -> MemoryPressure {
     let psi = probe_psi_file(Path::new("/proc/pressure/memory"));
-    let meminfo = std::fs::read_to_string("/proc/meminfo")
-        .ok()
+    let meminfo = read_capped_to_string(Path::new("/proc/meminfo"))
         .and_then(|text| parse_proc_meminfo(&text))
         .map(classify_meminfo)
         .unwrap_or(MemoryPressure::Normal);
     let mut level = psi.max(meminfo);
     if let Some(dir) = cgroup_v2_dir() {
         level = level.max(probe_psi_file(&dir.join("memory.pressure")));
-        if let (Ok(current), Ok(max)) = (
-            std::fs::read_to_string(dir.join("memory.current")),
-            std::fs::read_to_string(dir.join("memory.max")),
+        if let (Some(current), Some(max)) = (
+            read_capped_to_string(&dir.join("memory.current")),
+            read_capped_to_string(&dir.join("memory.max")),
         ) && let Some(cgroup_level) = classify_cgroup_memory(&current, &max)
         {
             level = level.max(cgroup_level);

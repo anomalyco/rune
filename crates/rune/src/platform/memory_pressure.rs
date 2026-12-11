@@ -205,16 +205,14 @@ pub(crate) fn classify_meminfo(info: MemInfo) -> MemoryPressure {
     }
 }
 
-/// Extracts a non-root cgroup v2 relative path from Linux `/proc/self/cgroup` (`0::<path>`).
+/// Extracts the cgroup v2 path from Linux `/proc/self/cgroup` (`0::<path>`), including
+/// namespace-root `"/"`.
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
 pub(crate) fn parse_cgroup_v2_path(text: &str) -> Option<&str> {
     for line in text.lines() {
         if let Some(path) = line.strip_prefix("0::") {
             let path = path.trim();
-            if path.len() > 1
-                && path.starts_with('/')
-                && !path.split('/').any(|seg| seg == "..")
-            {
+            if path.starts_with('/') && !path.split('/').any(|seg| seg == "..") {
                 return Some(path);
             }
         }
