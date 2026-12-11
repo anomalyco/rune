@@ -699,6 +699,8 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
     let _ = text.layout_rich(&huge, &[], style, 1.0, Some(600.0));
     text.end_commit();
     for _ in 0..4 {
+        // Keep the ~740 KiB cached entry live (> 384 KiB stale cap) via cache hit without shaping.
+        let _ = text.layout_rich(&huge, &[], style, 1.0, Some(600.0));
         text.end_commit();
     }
     assert_eq!(super::take_layout_cx_resets(), 1, "initial oversized shape resets once after 4 quiet commits");

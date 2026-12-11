@@ -68,8 +68,9 @@ impl GlyphCache {
             self.entries = Default::default();
         } else {
             let cap = self.entries.len().max(16);
-            if self.entries.capacity() > cap.saturating_add(cap >> 2) {
-                self.entries.shrink_to(cap);
+            let target = cap.saturating_add(cap >> 2);
+            if self.entries.capacity() > target {
+                self.entries.shrink_to(target);
             }
         }
         self.sync_gauge();

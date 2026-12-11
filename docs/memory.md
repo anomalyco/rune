@@ -37,7 +37,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ## Trim Cadence, Memo Retention & Staging
 
 - **Three-tier trim cadence (`crates/rune/src/window/state/rest.rs`):**
-  - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims (including 4x-hysteresis `ImageAtlas` shelf shrink, movable high-`y` slot compaction, 2x-hysteresis active `Uploads` shadow shrink, unconditional `promoted` scratch release, and 4x-hysteresis `Renderer::instances` shrink), drops `wgpu::ShaderModule`s and DX12 `shader_cache`, demotes quiet `>= 2 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and clears `loop_units`, while preserving warm-switch caches and `VkPipelineCache`.
+  - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims (including 4x-hysteresis `ImageAtlas` shelf shrink, movable high-`y` slot compaction, `> 1.15x -> 1.0625x` active `Uploads` shadow shrink, unconditional `promoted` scratch release, and 4x-hysteresis `Renderer::instances` shrink), drops `wgpu::ShaderModule`s and DX12 `shader_cache`, demotes quiet `>= 1 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and compact-glyph CPU shadows and clears `loop_units`, while preserving warm-switch caches and `VkPipelineCache`.
   - `GiveBackUnused` (`REST_AFTER = 10 s` idle / `PRESSED_AFTER = 1 s` low-mem): evicts cold caches, flushes and releases `wgpu::PipelineCache`, runs `App::on_rest`, and shrinks swap and scratch buffers.
   - `GiveBackAll` / `release_hidden`: drops GPU targets and CPU backing while preserving IDs, focus, scroll and timers.
 - **Launch prewarm (`crates/rune/src/window/event_loop.rs`, `crates/rune/src/app/run.rs`):**

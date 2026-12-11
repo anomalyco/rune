@@ -290,3 +290,66 @@ fn glyph_cache_entries_table_shrinks_with_1_25x_hysteresis_and_syncs_gauge() {
     assert_eq!(ts.glyph_cache.entries.capacity(), rest_cap);
     drop(held);
 }
+
+#[test]
+fn idle_rest_224_to_225_to_224_cycle_does_not_thrash_entries_table() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    let style = TextStyle::new(13.0, 400.0);
+
+    // Seed 225 cached entries so the table allocates 512 buckets (`capacity == 448`).
+    ts.begin_frame();
+    let mut held = Vec::with_capacity(225);
+    for i in 0..225 {
+        let l = ts.layout_rich(&format!("gc cycle {i:03}"), &[], style, 1.0, None);
+        let _ = cached(&mut ts, &l, [0.0, 0.0], 1.0, false, all.clone());
+        held.push(l);
+    }
+    let peak_cap = ts.glyph_cache.entries.capacity();
+    assert!(
+        peak_cap >= 448,
+        "225 entries should allocate a 512-bucket table, got cap {peak_cap}",
+    );
+
+    // Repeated 224 -> 225 -> 224 rest/wake cycles keep 25% headroom (`224 * 1.25 = 280 > 224`)
+    // instead of shrinking to 0 free slots and rehashing back to 512 buckets on the next entry.
+    for cycle in 0..3 {
+        ts.begin_frame();
+        for l in &held[..224] {
+            let _ = cached(&mut ts, l, [0.0, 0.0], 1.0, false, all.clone());
+        }
+        ts.rest();
+        assert_eq!(ts.glyph_cache.len(), 224);
+        assert_eq!(
+            ts.glyph_cache.entries.capacity(),
+            peak_cap,
+            "cycle {cycle}: idle rest at 224 entries must preserve 25% headroom without shrinking to 0 slack",
+        );
+
+        let _ = cached(&mut ts, &held[224], [0.0, 0.0], 1.0, false, all.clone());
+        assert_eq!(ts.glyph_cache.len(), 225);
+        assert_eq!(
+            ts.glyph_cache.entries.capacity(),
+            peak_cap,
+            "cycle {cycle}: waking to 225 entries must not rehash/regrow",
+        );
+        if procwatch::gauges_enabled() {
+            assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+        }
+    }
+
+    // Dropping further to 160 entries (`160 * 1.25 = 200 <= 224`) still shrinks cleanly.
+    ts.begin_frame();
+    for l in &held[..160] {
+        let _ = cached(&mut ts, l, [0.0, 0.0], 1.0, false, all.clone());
+    }
+    ts.rest();
+    assert_eq!(ts.glyph_cache.len(), 160);
+    assert!(
+        ts.glyph_cache.entries.capacity() < peak_cap,
+        "idle rest at 160 entries must still shrink below {peak_cap}, got {}",
+        ts.glyph_cache.entries.capacity(),
+    );
+    drop(held);
+}

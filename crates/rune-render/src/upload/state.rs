@@ -247,9 +247,9 @@ impl Uploads {
         if self.lists.is_empty() {
             self.lists = Vec::new();
         } else {
-            let cap = self.lists.len().saturating_add(self.lists.len() >> 2);
-            if self.lists.capacity() > cap {
-                self.lists.shrink_to(cap);
+            let target = self.lists.len();
+            if self.lists.capacity() > target.saturating_add(target >> 1) {
+                self.lists.shrink_to(target.saturating_add(target >> 2));
             }
         }
         self.promoted = Vec::new();

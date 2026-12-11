@@ -207,7 +207,7 @@ fn active_trim_unused_shrinks_oversized_shadow_drops_promoted_and_shrinks_instan
     );
 
     // Active workload settles to 1024 instances (< SHADOW_QUIET_AFTER): shadow trims burst slack
-    // down to 25% warm headroom and promoted scratch drops to 0 without demoting Shadow -> Hashes.
+    // down to 1.0625x warm headroom and promoted scratch drops to 0 without demoting Shadow -> Hashes.
     let steady: Vec<Instance> = (0..1_024).map(|i| square((i % 32) as f32, (i / 32) as f32)).collect();
     renderer.prepare_ui(device, queue, &mut atlas, &steady, SIZE);
     assert_eq!(renderer.uploads.shadow_len(), 1_024);
@@ -219,8 +219,8 @@ fn active_trim_unused_shrinks_oversized_shadow_drops_promoted_and_shrinks_instan
     );
     assert_eq!(renderer.uploads.shadow_len(), 1_024);
     assert!(
-        renderer.uploads.shadow_capacity() <= 1_536,
-        "oversized active shadow must trim burst slack to warm headroom, got cap {}",
+        renderer.uploads.shadow_capacity() <= 1_150,
+        "oversized active shadow must trim burst slack to 1.0625x headroom, got cap {}",
         renderer.uploads.shadow_capacity(),
     );
     assert_eq!(renderer.uploads.promoted_capacity(), 0, "active trim must drop promoted scratch");

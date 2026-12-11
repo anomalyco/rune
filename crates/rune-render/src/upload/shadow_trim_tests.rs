@@ -214,18 +214,30 @@ fn trim_unused_shadow_shrinks_active_clears_scratch_and_demotes_when_quiet() {
 }
 
 #[test]
-fn clear_transient_scratch_shrinks_non_empty_lists_with_1_25x_hysteresis_and_syncs_gauge() {
+fn clear_transient_scratch_shrinks_non_empty_lists_with_deadband_and_syncs_gauge() {
     let mut uploads = Uploads::default();
-    uploads.lists = Vec::with_capacity(4_096);
+    let now = rune_core::time::now();
+
+    // Exact 1.5x capacity stays inside the deadband (no shrink).
+    uploads.lists = Vec::with_capacity(1_500);
     for i in 0..1_000 {
         uploads
             .lists
             .push(rect_inst((i % 32) as f32, (i / 32) as f32));
     }
+    uploads.trim_unused_shadow(now);
+    assert_eq!(
+        uploads.lists.capacity(),
+        1_500,
+        "1.5x lists capacity must stay untouched inside the >1.5x -> 1.25x deadband",
+    );
+
+    // Oversized capacity (> 1.5x) shrinks to 1.25x headroom and syncs the gauge.
+    uploads.lists.reserve_exact(4_096 - uploads.lists.len());
+    assert!(uploads.lists.capacity() >= 4_096);
     uploads.sync_gauge();
     let gauge_before = uploads.gauge.bytes();
 
-    let now = rune_core::time::now();
     uploads.trim_unused_shadow(now);
     assert_eq!(uploads.lists.len(), 1_000);
     let cap = uploads.lists.capacity();
@@ -239,7 +251,10 @@ fn clear_transient_scratch_shrinks_non_empty_lists_with_1_25x_hysteresis_and_syn
         assert!(uploads.gauge.bytes() < gauge_before);
     }
 
-    // Repeat trim at 1.25x headroom is a no-op (no thrash).
+    // Repeat trim and a 1-element shrink stay inside the deadband (zero oscillation).
+    uploads.trim_unused_shadow(now);
+    assert_eq!(uploads.lists.capacity(), cap);
+    uploads.lists.pop();
     uploads.trim_unused_shadow(now);
     assert_eq!(uploads.lists.capacity(), cap);
 
