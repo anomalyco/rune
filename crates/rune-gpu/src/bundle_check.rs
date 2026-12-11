@@ -9,8 +9,23 @@ use std::ops::Range;
 use crate::features::{SampleCounts, texture_format_features};
 
 /// `Ok(())` when `ok` holds, otherwise `Err(err())`: the message is only built on failure.
+#[inline]
 fn check(ok: bool, err: impl FnOnce() -> String) -> Result<(), String> {
-    if ok { Ok(()) } else { Err(err()) }
+    if ok { Ok(()) } else { Err(fail(err)) }
+}
+
+/// Runs the message builder of a failed [`check`] out of line so validation stays spill-free.
+#[cold]
+#[inline(never)]
+fn fail(err: impl FnOnce() -> String) -> String {
+    err()
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }
 
 /// Maximum number of color attachments supported inline (matching Metal `Apple2+` / `Mac2` and
@@ -74,9 +89,9 @@ fn sample_count_flag(sample_count: u32) -> Result<wgpu::TextureFormatFeatureFlag
         2 => Ok(F::MULTISAMPLE_X2),
         4 => Ok(F::MULTISAMPLE_X4),
         8 => Ok(F::MULTISAMPLE_X8),
-        other => Err(format!(
+        other => Err(invalid(format_args!(
             "unsupported render bundle sample_count {other} (expected 1, 2, 4, or 8)"
-        )),
+        ))),
     }
 }
 
@@ -339,10 +354,10 @@ pub(crate) fn validate_immediates(
         format!("immediate data length {data_len} must be a multiple of {align} bytes")
     })?;
     let len_u32 = u32::try_from(data_len)
-        .map_err(|_| format!("immediate data length {data_len} exceeds u32 range"))?;
+        .map_err(|_| invalid(format_args!("immediate data length {data_len} exceeds u32 range")))?;
     let end = offset
         .checked_add(len_u32)
-        .ok_or_else(|| format!("immediate range offset {offset} + length {len_u32} overflows"))?;
+        .ok_or_else(|| invalid(format_args!("immediate range offset {offset} + length {len_u32} overflows")))?;
     let cap = layout_immediates.min(max_immediate_size);
     check(end <= cap, || {
         format!("immediate range {offset}..{end} exceeds pipeline immediate size {cap}")

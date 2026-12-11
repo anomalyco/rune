@@ -106,15 +106,22 @@ pub(super) fn insert_interactive_tree(
 
 fn normalize_interactive_rel(raw: &str, max_segments: usize) -> Result<String, String> {
     if raw.contains('\\') {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "interactive asset relative path must use '/' separators: {raw:?}"
-        ));
+        )));
     }
     let trimmed = raw.strip_prefix("./").unwrap_or(raw);
     if !is_safe_relative_subpath(trimmed, max_segments) {
-        return Err(format!("unsafe interactive asset relative path {raw:?}"));
+        return Err(invalid(format_args!("unsafe interactive asset relative path {raw:?}")));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }
 
 fn checked_add_len(acc: u64, len: usize) -> Result<u64, String> {

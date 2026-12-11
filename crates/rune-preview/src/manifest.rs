@@ -62,6 +62,13 @@ pub const RECOMMENDED_INTERACTIVE_WARN_BYTES: u64 = 2 * 1024 * 1024;
 /// Number of leading hex characters from the 256-bit `blake3` digest used in asset filenames.
 pub const HASH_PREFIX_LEN: usize = 16;
 
+/// Builds a parse error message off the success path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Computes the canonical 64-character lowercase hex `blake3` digest of `bytes`.
 pub fn content_hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().as_str().to_owned()
@@ -277,9 +284,9 @@ impl PreviewTheme {
         match raw {
             "dark" => Ok(Self::Dark),
             "light" => Ok(Self::Light),
-            other => Err(format!(
+            other => Err(invalid(format_args!(
                 "invalid theme '{other}'; expected 'dark' or 'light'"
-            )),
+            ))),
         }
     }
 }
@@ -325,7 +332,7 @@ impl AssetRole {
             .iter()
             .find(|&&(_, name)| name == raw)
             .map(|&(role, _)| role)
-            .ok_or_else(|| format!("unknown asset role '{raw}'"))
+            .ok_or_else(|| invalid(format_args!("unknown asset role '{raw}'")))
     }
 
     /// Returns `true` when this asset is downloaded only after the reviewer clicks
