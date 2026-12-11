@@ -45,6 +45,7 @@ pub mod file_dialog;
 pub mod hot;
 pub mod jump_list;
 pub mod labels;
+pub mod lazy;
 pub mod login_item;
 pub mod memo;
 pub mod message_dialog;
@@ -207,6 +208,10 @@ pub use input::window_event::{
 pub use jump_list::{JumpItem, JumpList, set_jump_list};
 pub use labels::{Label, set_labels};
 pub use latest::Latest;
+pub use lazy::{
+    LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep, LazyView,
+    lazy_el, lazy_state_el,
+};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
 pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
