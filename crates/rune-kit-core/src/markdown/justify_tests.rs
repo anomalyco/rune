@@ -448,7 +448,8 @@ fn streaming_justify_keeps_closed_line_starts_stable_and_upgrades_on_close() {
         let after_next = text_line_starts(&rt, PARA, line_px);
         assert_eq!(after_next, static_fit, "width={width}: settled paragraph must remain total-fit");
 
-        // Flipping `streaming(false)` directly without a blank line also upgrades to total-fit.
+        // Flipping `streaming(false)` directly without a blank line keeps the already-drawn
+        // greedy layout so line breaks and paragraph height never jump on the idle settle commit.
         let mut direct = Runtime::new(
             StreamState { src: PARA.to_owned(), width, streaming: true, justify: true, reveal: None },
             stream_view,
@@ -456,6 +457,7 @@ fn streaming_justify_keeps_closed_line_starts_stable_and_upgrades_on_close() {
             Env::new(true, 1.0),
         );
         direct.frame(0.0);
+        let before_settle = text_line_starts(&direct, PARA, line_px);
         direct.update(|s, tx| {
             s.streaming = false;
             tx.instant();
@@ -463,8 +465,8 @@ fn streaming_justify_keeps_closed_line_starts_stable_and_upgrades_on_close() {
         direct.frame(1.0 / 60.0);
         assert_eq!(
             text_line_starts(&direct, PARA, line_px),
-            static_fit,
-            "width={width}: streaming(false) must upgrade open tail to total-fit",
+            before_settle,
+            "width={width}: streaming(false) must preserve already-drawn greedy breaks without jumping",
         );
     }
 }
@@ -559,4 +561,146 @@ fn streaming_justify_keeps_atoms_whole_and_nested_tails_stable() {
         prev_quote = cur;
     }
     assert!(prev_quote.len() >= 3);
+}
+
+#[test]
+fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology() {
+    use rune::render::{KIND_GLYPH, KIND_LAYER, unpack_clip_radii};
+
+    struct SettleState {
+        src: String,
+        streaming: bool,
+    }
+
+    const CODE_RADIUS: f32 = 10.0;
+    const WIDTH: f32 = 240.0;
+    let doc = format!("{SETTLED_PARA}\n\n```rust\nfn settle() -> usize {{\n    42\n}}\n```\n\n{PARA}");
+    let style = MarkdownStyle::neutral(true).code_block_radius(CODE_RADIUS);
+    let line_px = style.body.line_px();
+
+    let view = |s: &SettleState, _: &mut Cx<SettleState>| {
+        let style = MarkdownStyle::neutral(true).code_block_radius(CODE_RADIUS);
+        col().w(WIDTH).child(
+            Markdown::new(s.src.as_str())
+                .streaming(s.streaming)
+                .justify(true)
+                .render(&style)
+                .key("md"),
+        )
+    };
+
+    let mut rt = Runtime::new(
+        SettleState { src: doc.clone(), streaming: true },
+        view,
+        (WIDTH + 40.0, 2000.0),
+        Env::new(true, 1.0),
+    );
+    let (drew_stream, log_stream) = capture_para_justifies(|| rt.frame(0.0));
+    assert!(drew_stream);
+    assert_eq!(
+        log_stream,
+        vec![
+            (SETTLED_PARA.to_owned(), ParaJustify::TotalFit),
+            (PARA.to_owned(), ParaJustify::Greedy),
+        ],
+    );
+
+    let snapshot = |rt: &Runtime<SettleState>| {
+        let md_h = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("md"))
+            .expect("md root")
+            .rect[3];
+        let code_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.role == "code")
+            .expect("code card")
+            .rect;
+        let code_glyphs: Vec<([f32; 4], [u32; 4])> = rt
+            .instances
+            .iter()
+            .filter(|i| {
+                i.params[1] == KIND_GLYPH
+                    && i.rect[0] >= code_rect[0] - 1.0
+                    && i.rect[1] >= code_rect[1] - 1.0
+                    && i.rect[0] + i.rect[2] <= code_rect[0] + code_rect[2] + 1.0
+                    && i.rect[1] + i.rect[3] <= code_rect[1] + code_rect[3] + 1.0
+            })
+            .map(|i| (i.clip, i.fade))
+            .collect();
+        let layer_count = rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER).count();
+        (
+            md_h,
+            text_line_starts(rt, SETTLED_PARA, line_px),
+            text_line_starts(rt, PARA, line_px),
+            code_rect,
+            code_glyphs,
+            layer_count,
+        )
+    };
+
+    let before = snapshot(&rt);
+    assert!(!before.4.is_empty(), "expected painted code glyphs inside code card");
+    assert!(
+        before.4.iter().all(|(_, f)| unpack_clip_radii(f[3]) == [CODE_RADIUS; 4]),
+        "streaming code block must clip glyphs with code_block_radius",
+    );
+
+    // Flipping streaming(true) -> streaming(false) must keep paragraph line breaks, heights,
+    // total document height, code rounded clip radii, and layer count identical.
+    rt.update(|s, tx| {
+        s.streaming = false;
+        tx.instant();
+    });
+    let (drew_settled, log_settled) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    assert!(drew_settled);
+    assert_eq!(
+        log_settled,
+        vec![
+            (SETTLED_PARA.to_owned(), ParaJustify::TotalFit),
+            (PARA.to_owned(), ParaJustify::Greedy),
+        ],
+    );
+    let after = snapshot(&rt);
+    assert_eq!(after.0, before.0, "markdown root height jumped on streaming(true) -> streaming(false)");
+    assert_eq!(after.1, before.1, "settled paragraph shifted on streaming(true) -> streaming(false)");
+    assert_eq!(after.2, before.2, "trailing paragraph re-broke or changed height on settle");
+    assert_eq!(after.3, before.3, "code card rect changed on settle");
+    assert_eq!(after.4, before.4, "code block clip/fade topology changed on streaming(true) -> streaming(false)");
+    assert_eq!(after.5, before.5, "layer topology count changed on streaming(true) -> streaming(false)");
+
+    // Subsequent settled re-renders (unchanged or with trailing whitespace) must stay stable.
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let after_rerender = snapshot(&rt);
+    assert_eq!(after_rerender.2, before.2, "settled trailing paragraph must stay greedy on re-render");
+    assert_eq!(after_rerender.4, before.4, "code block clip topology must stay stable on re-render");
+
+    rt.update(|s, tx| {
+        s.src.push_str("\n\n");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let after_trailing_ws = snapshot(&rt);
+    assert_eq!(after_trailing_ws.2, before.2, "settled trailing paragraph must stay greedy with trailing blank line");
+    assert_eq!(after_trailing_ws.4, before.4, "code block clip topology must stay stable with trailing blank line");
+
+    // A fresh static runtime that never streamed still renders the trailing paragraph with TotalFit.
+    let mut static_rt = Runtime::new(
+        SettleState { src: doc, streaming: false },
+        view,
+        (WIDTH + 40.0, 2000.0),
+        Env::new(true, 1.0),
+    );
+    let (_, static_log) = capture_para_justifies(|| static_rt.frame(0.0));
+    assert_eq!(
+        static_log,
+        vec![
+            (SETTLED_PARA.to_owned(), ParaJustify::TotalFit),
+            (PARA.to_owned(), ParaJustify::TotalFit),
+        ],
+        "fresh static runtime must remain unaffected by another runtime's streamed greedy paragraphs",
+    );
 }

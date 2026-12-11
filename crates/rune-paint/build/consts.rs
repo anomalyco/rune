@@ -334,11 +334,16 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
         "OUTLINE_MODE_SLUG",
         capture_once(outline_path, "outline_glyph slug", &outline_glyph_fn, "if (mode == {}) { return outline_slug(")[0],
     );
-    let outline_mode_rgb = parse_u32(
+    let rgb_caps = capture_once(
         outline_path,
-        "OUTLINE_MODE_RGB",
-        capture_once(outline_path, "outline_glyph rgb", &outline_glyph_fn, "if (mode == {} && OUTLINE_SUBPIXEL) { return outline_rgb(")[0],
+        "outline_glyph subpixel rgb/bgr",
+        &outline_glyph_fn,
+        "if ((mode == {} || mode == {}) && OUTLINE_SUBPIXEL) { return outline_rgb(rec, hint, local, i.radii.z, i.border.z, hw, mode == {}); }",
     );
+    let outline_mode_rgb = parse_u32(outline_path, "OUTLINE_MODE_RGB", rgb_caps[0]);
+    let outline_mode_bgr = parse_u32(outline_path, "OUTLINE_MODE_BGR", rgb_caps[1]);
+    let outline_mode_bgr_arg = parse_u32(outline_path, "OUTLINE_MODE_BGR arg", rgb_caps[2]);
+    assert_eq!(outline_mode_bgr, outline_mode_bgr_arg, "{outline_path}: outline_glyph BGR mode check and outline_rgb flag differ");
     let lcd_mask_fn = wgsl_block(outline_path, &outline_code, "fn", "lcd_mask");
     let lcd_stride = parse_u32(outline_path, "lcd_mask stride", capture_once(outline_path, "lcd_mask stride", &lcd_mask_fn, "i32(p.x) * {},")[0]);
     assert_eq!(lcd_stride as f32, outline_stride, "{outline_path}: lcd_mask and outline_glyph subpixel strides differ");
@@ -487,6 +492,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
     writeln!(out, "pub const OUTLINE_TEX_WIDTH: u32 = {outline_tex_width};").unwrap();
     writeln!(out, "pub const OUTLINE_MODE_SLUG: u32 = {outline_mode_slug};").unwrap();
     writeln!(out, "pub const OUTLINE_MODE_RGB: u32 = {outline_mode_rgb};").unwrap();
+    writeln!(out, "pub const OUTLINE_MODE_BGR: u32 = {outline_mode_bgr};").unwrap();
     writeln!(out, "pub const OUTLINE_MODE_SUBPIXEL_MASK: u32 = {outline_mode_subpixel_mask};").unwrap();
     writeln!(out, "pub const OUTLINE_SUBPIXEL_STRIDE: f32 = {outline_stride_lit};").unwrap();
 

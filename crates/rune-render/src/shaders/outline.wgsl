@@ -267,8 +267,9 @@ var<private> lcd_cov: vec4<f32>;
 
 // A glyph instance drawn from its outline (`text::Outline`): radii = pen, scale, zoom; border =
 // record, hint, radius, coverage (0: Windfoil's box, 1: Slug's rays, 2: Windfoil's box about
-// each subpixel, 3: one subpixel per texel, filling a subpixel mask three texels a pixel). Rest px,
-// y up, a device pixel 1 / zoom of them across.
+// each subpixel in RGB order, 3: one subpixel per texel, filling a subpixel mask three texels a
+// pixel, 4: Windfoil's box about each subpixel in BGR order). Rest px, y up, a device pixel
+// 1 / zoom of them across.
 fn outline_glyph(i: Out, screen: vec2<f32>) -> f32 {
     let z = i.radii.w;
     let rec = u32(i.border.x);
@@ -281,8 +282,8 @@ fn outline_glyph(i: Out, screen: vec2<f32>) -> f32 {
     if (mode == 1u) {
         return outline_slug(rec, hint, local, i.radii.z, i.border.z, hw);
     }
-    if (mode == 2u && OUTLINE_SUBPIXEL) {
-        return outline_rgb(rec, hint, local, i.radii.z, i.border.z, hw);
+    if ((mode == 2u || mode == 4u) && OUTLINE_SUBPIXEL) {
+        return outline_rgb(rec, hint, local, i.radii.z, i.border.z, hw, mode == 4u);
     }
     return outline_coverage(rec, hint, local, i.radii.z, i.border.z, hw, hw);
 }
@@ -291,10 +292,12 @@ fn outline_glyph(i: Out, screen: vec2<f32>) -> f32 {
 // its grayscale coverage; the subpixel variant (render/variant.rs) sets it.
 const OUTLINE_SUBPIXEL: bool = false;
 
-// A subpixel glyph's three coverages, red to blue, each a pixel-wide box about its subpixel's
-// centre (FreeType's light LCD filter, thirds, which keeps the colour fringes faint).
-fn outline_rgb(rec: u32, hint: u32, local: vec2<f32>, scale: f32, r: f32, hw: f32) -> f32 {
-    let third = vec2<f32>(2.0 * hw / 3.0, 0.0);
+// A subpixel glyph's three coverages, red to blue (or blue to red when `bgr` is set), each a
+// pixel-wide box about its subpixel's centre (FreeType's light LCD filter, thirds, which keeps
+// the colour fringes faint).
+fn outline_rgb(rec: u32, hint: u32, local: vec2<f32>, scale: f32, r: f32, hw: f32, bgr: bool) -> f32 {
+    let dir = select(1.0, -1.0, bgr);
+    let third = vec2<f32>(dir * 2.0 * hw / 3.0, 0.0);
     let c = vec3<f32>(
         outline_coverage(rec, hint, local - third, scale, r, hw, hw),
         outline_coverage(rec, hint, local, scale, r, hw, hw),

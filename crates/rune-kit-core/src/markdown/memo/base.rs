@@ -47,6 +47,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
         cfg, src: _, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
         current_block_key: _, code_frame: _, trailing_last_line: _, flow: _,
+        settled_greedy_tail: _,
     } = r;
     let Markdown {
         src: _, stream_key: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion,

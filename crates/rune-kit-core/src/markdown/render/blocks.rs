@@ -59,7 +59,7 @@ impl Renderer<'_> {
                 trailing_end: top_level,
                 trailing_row: top_level,
                 in_item: false,
-                open_tail: self.streaming || self.reveal_lines.is_some(),
+                open_tail: self.streaming || self.reveal_lines.is_some() || self.settled_greedy_tail,
                 allow_memo: true,
                 idx: 0,
                 prev_mb: 0.0,
@@ -80,7 +80,7 @@ impl Renderer<'_> {
         let frame = RenderFrame::Blocks {
             blocks: &blocks[range.clone()], pre: Some(&pre[range.clone()]), maps: map_slice,
             names: Vec::new(), base_idx: range.start, top_level: true, trailing_end: is_final,
-            trailing_row: false, in_item: false, open_tail: is_final && (self.streaming || self.reveal_lines.is_some()),
+            trailing_row: false, in_item: false, open_tail: is_final && (self.streaming || self.reveal_lines.is_some() || self.settled_greedy_tail),
             allow_memo, idx: 0, prev_mb: cursor.prev_mb, after_heading: cursor.after_heading,
             last_dir: cursor.last_dir, col: col().w_full(), pending: None,
         };
@@ -188,7 +188,7 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map)),
+            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map, &inl.text)),
             Block::Heading(l, inl) => self
                 .para(
                     InlineBlockKind::Heading(*l),

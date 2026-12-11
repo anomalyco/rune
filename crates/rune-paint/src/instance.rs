@@ -551,7 +551,8 @@ impl Instance {
             return false;
         }
         if self.radii[3] > 0.0 {
-            (self.border[3] + 0.5) as u32 == shader_consts::OUTLINE_MODE_RGB
+            let mode = (self.border[3] + 0.5) as u32;
+            mode == shader_consts::OUTLINE_MODE_RGB || mode == shader_consts::OUTLINE_MODE_BGR
         } else {
             let filtered = self.uv[2] > 0.0 || self.params[0] != 0.0;
             self.radii[0] > shader_consts::FLAG_ON_THRESHOLD && !filtered

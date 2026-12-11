@@ -591,21 +591,25 @@ impl Markdown {
             && self.trailing_last_line.is_none()
             && !(cfg!(feature = "mermaid") && src_ref.contains("mermaid"))
             && !has_math(src_ref);
+        let settled_greedy_tail = !self.streaming
+            && self.justify
+            && self.reveal_lines.is_none()
+            && render::has_streamed_greedy_doc(src_ref, self.dialect, self.input_transform.as_ref());
         let root = if can_cache {
             let h = rune::memo::digest(&(
                 src_ref, style, &self.block_keys, &self.highlights, self.reveal.to_bits(),
                 self.reveal_unit, self.dialect,
-                [self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify],
+                [self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify, settled_greedy_tail],
                 self.reveal_lines.map(f32::to_bits), self.missing_image, self.tentative,
             ));
-            rune::memo::cached(h, || self.render_uncached(style, borrowed_src))
+            rune::memo::cached(h, || self.render_uncached(style, borrowed_src, settled_greedy_tail))
         } else {
-            self.render_uncached(style, borrowed_src)
+            self.render_uncached(style, borrowed_src, settled_greedy_tail)
         };
         if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
     }
 
-    fn render_uncached(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>) -> El {
+    fn render_uncached(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>, settled_greedy_tail: bool) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
@@ -655,6 +659,7 @@ impl Markdown {
             next_source: Cell::new(0), next_diff: Cell::new(0),
             tasks, next_task: Cell::new(0),
             current_block_key: RefCell::new("b0".into()), code_frame, flow: Cell::default(),
+            settled_greedy_tail,
         };
         let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
         // The document reads the way its first words do; until any arrive, the way it was asked.

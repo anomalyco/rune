@@ -30,6 +30,83 @@ fn pad_styles_slot() -> Rc<RefCell<PadStyles>> {
     rune::runtime_slot(PadStyles::default, Some(rest_pad_styles))
 }
 
+/// Maximum streamed-greedy paragraph entries retained per runtime (`128 * 16 B = 2 KiB` cap).
+const MAX_GREEDY_PARAS: usize = 128;
+
+/// Per-runtime record of streaming paragraphs laid out under [`ParaJustify::Greedy`] so flipping
+/// `Markdown::streaming(true) -> streaming(false)` preserves their line breaks and height on the
+/// settle commit instead of snapping to [`ParaJustify::TotalFit`].
+#[derive(Default)]
+struct GreedyStreamed {
+    entries: Vec<(u64, u64)>,
+    next: usize,
+}
+
+impl GreedyStreamed {
+    fn record(&mut self, doc_key: u64, para_key: u64) {
+        let entry = (doc_key, para_key);
+        if self.entries.contains(&entry) {
+            return;
+        }
+        if self.entries.len() < MAX_GREEDY_PARAS {
+            self.entries.push(entry);
+        } else {
+            let idx = self.next % MAX_GREEDY_PARAS;
+            self.entries[idx] = entry;
+            self.next = (idx + 1) % MAX_GREEDY_PARAS;
+        }
+    }
+
+    fn remove(&mut self, doc_key: u64, para_key: u64) {
+        if let Some(pos) = self.entries.iter().position(|&e| e == (doc_key, para_key)) {
+            self.entries.swap_remove(pos);
+            if self.next > self.entries.len() {
+                self.next = 0;
+            }
+        }
+    }
+
+    fn has_doc(&self, doc_key: u64) -> bool {
+        self.entries.iter().any(|&(d, _)| d == doc_key)
+    }
+
+    fn has_para(&self, doc_key: u64, para_key: u64) -> bool {
+        self.entries.contains(&(doc_key, para_key))
+    }
+}
+
+fn greedy_streamed_slot() -> Rc<RefCell<GreedyStreamed>> {
+    rune::runtime_slot(GreedyStreamed::default, None)
+}
+
+fn greedy_doc_key(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> u64 {
+    let trimmed = src.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    hash_of((trimmed, dialect, transform.map(InputTransform::id)))
+}
+
+fn greedy_para_key(doc_key: u64, map: Option<&SpanMap>, text: &str) -> u64 {
+    let span = map.and_then(|m| {
+        let start = m.0.iter().map(|e| e.src_start).min()?;
+        let end = m.0.iter().map(|e| e.src_end).max()?;
+        Some((start, end))
+    });
+    hash_of((doc_key, span, text))
+}
+
+/// Whether the active live `Runtime` laid out an open streaming paragraph of this document under
+/// [`ParaJustify::Greedy`].
+pub(in crate::markdown) fn has_streamed_greedy_doc(
+    src: &str,
+    dialect: Dialect,
+    transform: Option<&InputTransform>,
+) -> bool {
+    if rune::current_runtime_id() == 0 {
+        return false;
+    }
+    let doc_key = greedy_doc_key(src, dialect, transform);
+    greedy_streamed_slot().borrow().has_doc(doc_key)
+}
+
 /// Computes the font size (always `<= font.size`) and per-atom letter spacing that set `PAD`
 /// (two `U+202F` spaces in `font`) to `pad` points per side, matching CSS `padding: 0 <pad>px`
 /// without altering line height or baseline on native, web, or fallback fonts lacking `U+202F`.
@@ -448,9 +525,10 @@ impl Renderer<'_> {
     }
 
     /// Justification mode for a `Block::Para`: keeps greedy breaks on an actively growing
-    /// streaming tail (without [`Markdown::reveal_lines`]) and applies total-fit to settled
-    /// blocks, closed trailing paragraphs, whole documents, and line-revealed paragraphs.
-    pub(in crate::markdown) fn para_justify(&self, open_tail: bool, map: Option<&SpanMap>) -> ParaJustify {
+    /// streaming tail (without [`Markdown::reveal_lines`]) and preserves greedy breaks when that
+    /// same paragraph settles via `streaming(true) -> streaming(false)`, while applying total-fit
+    /// to settled blocks, blank-line-closed paragraphs, static documents, and line-revealed tails.
+    pub(in crate::markdown) fn para_justify(&self, open_tail: bool, map: Option<&SpanMap>, text: &str) -> ParaJustify {
         if !self.justify {
             return ParaJustify::Ragged;
         }
@@ -460,10 +538,23 @@ impl Renderer<'_> {
             && (self.input_transform.is_some()
                 || !tail_para_closed(self.src, map, self.flow.get().quoted));
         if live_tail {
-            ParaJustify::Greedy
-        } else {
-            ParaJustify::TotalFit
+            if rune::current_runtime_id() != 0 {
+                let doc_key = greedy_doc_key(self.src, self.dialect, self.input_transform.as_ref());
+                let para_key = greedy_para_key(doc_key, map, text);
+                greedy_streamed_slot().borrow_mut().record(doc_key, para_key);
+            }
+            return ParaJustify::Greedy;
         }
+        if open_tail && self.reveal_lines.is_none() && rune::current_runtime_id() != 0 {
+            let doc_key = greedy_doc_key(self.src, self.dialect, self.input_transform.as_ref());
+            let para_key = greedy_para_key(doc_key, map, text);
+            if self.streaming {
+                greedy_streamed_slot().borrow_mut().remove(doc_key, para_key);
+            } else if self.settled_greedy_tail && greedy_streamed_slot().borrow().has_para(doc_key, para_key) {
+                return ParaJustify::Greedy;
+            }
+        }
+        ParaJustify::TotalFit
     }
 
     pub(in crate::markdown) fn para(&self, kind: InlineBlockKind, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: ParaJustify) -> El {

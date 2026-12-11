@@ -293,7 +293,7 @@ fn windfoil_rgb_vs_bgr_swaps_outer_channels_and_separates_caches() {
 }
 
 #[test]
-fn moving_windfoil_rgb_outline_uses_grayscale_box_on_bgr() {
+fn moving_windfoil_rgb_outline_uses_bgr_subpixel_coverage_matching_atlas() {
     note_dual_source(true);
     let mut text = TextSystem::default();
     let _changed = text.set_respect_user_font_smoothing(false);
@@ -303,17 +303,83 @@ fn moving_windfoil_rgb_outline_uses_grayscale_box_on_bgr() {
 
     let style = TextStyle::new(16.0, 400.0);
     let mut rgb_out = Vec::new();
-    text.glyphs("A", style, 1.0, [4.0, 20.0], &mut rgb_out);
-    assert_eq!(rgb_out[0].outline.expect("outline quad").coverage, 2);
+    text.glyphs("Hemp", style, 1.0, [4.0, 20.0], &mut rgb_out);
+    assert!(!rgb_out.is_empty());
+    assert!(rgb_out.iter().all(|q| q.outline.expect("outline quad").coverage == 2));
 
     assert!(text.set_subpixel_order(SubpixelOrder::Bgr));
     let mut bgr_out = Vec::new();
-    text.glyphs("A", style, 1.0, [4.0, 20.0], &mut bgr_out);
-    assert_eq!(
-        bgr_out[0].outline.expect("outline quad").coverage,
-        0,
-        "moving outline on BGR falls back to grayscale box to avoid inverted shader fringes"
-    );
+    text.glyphs("Hemp", style, 1.0, [4.0, 20.0], &mut bgr_out);
+    assert_eq!(bgr_out.len(), rgb_out.len());
+    for (rq, bq) in rgb_out.iter().zip(&bgr_out) {
+        let ro = rq.outline.expect("rgb outline");
+        let bo = bq.outline.expect("bgr outline");
+        assert_eq!(bo.coverage, 4, "moving outline on BGR must emit BGR subpixel mode (4), not grayscale");
+        assert_eq!(bq.rect, rq.rect);
+        assert_eq!(bo.pen, ro.pen);
+        assert_eq!(bo.scale, ro.scale);
+        assert_eq!(bo.zoom, ro.zoom);
+        assert_eq!(bo.record, ro.record);
+        assert_eq!(bo.hint, ro.hint);
+        assert_eq!(bo.radius, ro.radius);
+    }
+
+    // Resting BGR atlas masks at the exact same placement must match BGR outline subpixel ordering.
+    text.set_emit(outline::Emit::Atlas);
+    let mut bgr_atlas = Vec::new();
+    text.glyphs("Hemp", style, 1.0, [4.0, 20.0], &mut bgr_atlas);
+    assert_eq!(bgr_atlas.len(), bgr_out.len());
+
+    let mut saw_asymmetric = false;
+    for (bq, aq) in bgr_out.iter().zip(&bgr_atlas) {
+        assert!(aq.lcd, "resting BGR quad must be an LCD atlas mask");
+        assert_eq!(aq.rect, bq.rect, "resting BGR atlas rect must match moving outline rect");
+        let bo = bq.outline.expect("bgr outline");
+        let atlas_bytes = read_atlas_lcd_bytes(&text, aq);
+        let w = aq.rect[2].round() as u32;
+        let h = aq.rect[3].round() as u32;
+        let hw = 0.5 / bo.zoom;
+        let third = 2.0 * hw / 3.0;
+
+        for py_i in 0..h {
+            for px_i in 0..w {
+                let sx = bq.rect[0] + px_i as f32 + 0.5;
+                let sy = bq.rect[1] + py_i as f32 + 0.5;
+                let local = [(sx - bo.pen[0]) / bo.zoom, (bo.pen[1] - sy) / bo.zoom];
+                let cov = |dx: f32| {
+                    outline::coverage(
+                        &text.atlas.outlines,
+                        bo.record,
+                        bo.hint,
+                        [local[0] + dx, local[1]],
+                        bo.scale,
+                        bo.radius,
+                        hw,
+                    )
+                };
+                // RGB samples (-third, 0, +third); BGR flips sign to (+third, 0, -third).
+                let rgb_c = [cov(-third), cov(0.0), cov(third)];
+                let bgr_c = [cov(third), cov(0.0), cov(-third)];
+                assert_eq!(bgr_c[0], rgb_c[2]);
+                assert_eq!(bgr_c[1], rgb_c[1]);
+                assert_eq!(bgr_c[2], rgb_c[0]);
+
+                let idx = ((py_i * w + px_i) * 3) as usize;
+                let expected = [atlas_bytes[idx], atlas_bytes[idx + 1], atlas_bytes[idx + 2]];
+                let got = bgr_c.map(|v| (v * 255.0).round() as u8);
+                for ch in 0..3 {
+                    assert!(
+                        got[ch].abs_diff(expected[ch]) <= 1,
+                        "BGR outline vs atlas mismatch at ({px_i},{py_i}) ch={ch}: outline={got:?} atlas={expected:?}",
+                    );
+                }
+                if expected[0].abs_diff(expected[2]) >= 16 {
+                    saw_asymmetric = true;
+                }
+            }
+        }
+    }
+    assert!(saw_asymmetric, "expected asymmetric subpixel edge coverage comparing BGR outline vs atlas");
 }
 
 #[test]

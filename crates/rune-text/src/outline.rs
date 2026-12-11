@@ -58,7 +58,7 @@ pub struct Outline {
     pub hint: u32,
     /// The dilation radius, rest px.
     pub radius: f32,
-    /// The coverage function (`coretext_match::Coverage`): 0 Windfoil's box, 1 Slug's rays.
+    /// The coverage function (`coretext_match::Coverage`): 0 Windfoil's box, 1 Slug's rays, 2 RGB subpixel, 4 BGR subpixel.
     #[doc(hidden)]
     pub coverage: u32,
 }
