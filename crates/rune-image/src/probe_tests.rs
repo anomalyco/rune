@@ -467,11 +467,11 @@ fn gif_bmp_ico_avif_and_jxl_probe_metadata() {
         Ok(RasterInfo { encoded_size: [64, 32], upright_size: Some([64, 32]) }),
     );
 
-    // Container/codestream-oriented formats omit upright_size rather than guessing.
+    // AVIF stills report upright_size from primary-item irot/imir; JPEG XL omits upright_size.
     let avif = minimal_avif_still(320, 180);
     assert_eq!(
         probe_raster(&avif, ImageLimits::new()),
-        Ok(RasterInfo { encoded_size: [320, 180], upright_size: None }),
+        Ok(RasterInfo { encoded_size: [320, 180], upright_size: Some([320, 180]) }),
     );
     let jxl = jxl_codestream(320, 180);
     assert_eq!(

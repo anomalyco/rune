@@ -23,8 +23,8 @@ pub struct RasterInfo {
     /// Declared pixel dimensions `[width, height]` in the encoded raster header.
     pub encoded_size: [u32; 2],
     /// Upright display pixel dimensions `[width, height]` after orientation transforms (including
-    /// swapped axes for quarter-turn EXIF rotations), or `None` when orientation cannot be
-    /// determined from bounded headers alone.
+    /// swapped axes for quarter-turn EXIF or AVIF `irot` rotations), or `None` when orientation
+    /// cannot be determined from bounded headers alone.
     pub upright_size: Option<[u32; 2]>,
 }
 
@@ -116,9 +116,11 @@ fn upright_size_for_validated(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> 
         || header::is_ico(bytes)
     {
         Some([w, h])
+    } else if crate::avif::is_avif(bytes) {
+        crate::avif::upright_size(bytes, w, h)
     } else {
-        // AVIF (ISO-BMFF irot/imir/clap) and JPEG XL (ImageMetadata orientation) require deeper
-        // container/codestream inspection that can vary by decoder; omit upright_size.
+        // JPEG XL (ImageMetadata orientation) and KTX2 require deeper codestream inspection that
+        // can vary by decoder; omit upright_size.
         None
     }
 }
