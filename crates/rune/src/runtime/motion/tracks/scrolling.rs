@@ -305,6 +305,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 continue;
             };
+            let mut hand_frame = false;
             match st.mode {
                 ScrollMode::Pinned(_) if sp.stick_bottom && !handled_stop => {
                     let before = st.offset;
@@ -330,7 +331,7 @@ impl RuntimeCore {
                     };
                     note_offset_source(st, before, source);
                     if track_hand && snap_hand && dt > 0.0 && (st.offset - before).abs() > 1e-6 {
-                        st.hand_moved(now);
+                        hand_frame = true;
                     }
                 }
                 ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
@@ -348,7 +349,7 @@ impl RuntimeCore {
                     };
                     note_offset_source(st, before, crate::ScrollSource::Momentum);
                     if track_hand && dt > 0.0 && (st.offset.clamp(0.0, st.max) - before).abs() > 1e-6 {
-                        st.hand_moved(now);
+                        hand_frame = true;
                     }
                     moving = true;
                 }
@@ -381,7 +382,7 @@ impl RuntimeCore {
                     // the end growing under it restarts its segment every frame a reply grows.
                     let pins = sp.stick_bottom && curve.ends_at_end() && st.offset == st.max;
                     if track_hand && dt > 0.0 && ((st.offset - before).abs() > 1e-6 || !(curve.done() || pins)) {
-                        st.hand_moved(now);
+                        hand_frame = true;
                     }
                     if curve.done() || pins {
                         st.land(sp.stick_bottom);
@@ -429,6 +430,9 @@ impl RuntimeCore {
                 self.disarm_stop_if_past(i);
             } else if !now_pinned {
                 self.sync_stop_state(i, sp.stick_bottom);
+            }
+            if hand_frame {
+                self.note_hand_scroll_frame(id, now);
             }
             if sp.stick_bottom && axes.y() && let Some(slack_dt) = slack_dt {
                 moving |= self.step_slack(i, slack_dt);
