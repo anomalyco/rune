@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::app::{CloseResponse, WindowRequests};
 #[cfg(target_os = "android")]
-use crate::frame::clock::FrameClock;
-#[cfg(target_os = "android")]
 use crate::platform::embed::EmbedFrame;
 #[cfg(test)]
 use crate::runtime::HostRuntime;
@@ -100,7 +98,27 @@ pub(super) trait AndroidPage {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn pointer_move(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+        env: StackEnv,
+        wake: &Waker,
+    );
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn cancel_pointer(&mut self);
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn pointer_leave(&mut self);
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker);
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn cursor(&self) -> crate::el::Cursor;
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(target_os = "android")]
@@ -372,8 +390,41 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
-                let _ = core.dispatch_platform_hover(app, x, y, telemetry);
+                super::touch::apply_android_hover(core, app, x, y, telemetry);
             });
+        }
+    }
+
+    fn pointer_move(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker) {
+        self.ensure_runtime(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                super::touch::apply_android_pointer_move(core, app, x, y, telemetry);
+            });
+        }
+    }
+
+    fn mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+        env: StackEnv,
+        wake: &Waker,
+    ) {
+        self.ensure_runtime(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                super::touch::apply_android_mouse_button(core, app, x, y, button, pressed, telemetry);
+            });
+        }
+    }
+
+    fn cancel_pointer(&mut self) {
+        if let Some(rt) = &mut self.rt {
+            rt.core_mut().cancel_pointer();
         }
     }
 
@@ -381,6 +432,19 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         if let Some(rt) = &mut self.rt {
             rt.core_mut().pointer_leave();
         }
+    }
+
+    fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker) {
+        self.ensure_runtime(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                super::touch::apply_android_wheel(core, app, wheel);
+            });
+        }
+    }
+
+    fn cursor(&self) -> crate::el::Cursor {
+        self.rt.as_ref().map_or(crate::el::Cursor::Default, |rt| rt.core().cursor())
     }
 
     #[cfg(target_os = "android")]
@@ -614,18 +678,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     #[cfg(target_os = "android")]
     fn drop_renderer(&mut self) {
-        if let Some(c) = self.compositor.as_mut() {
-            c.release_gpu();
-        }
-        self.renderer = None;
-        self.damage.reset();
-        self.renderer_generation = 0;
-        self.renderer_gpu_generation = 0;
-        if let Some(rt) = self.rt.as_mut() {
-            let core = rt.core_mut();
-            core.invalidate_text_atlas();
-            core.images.invalidate();
-        }
+        self.drop_renderer_inner();
     }
 
     #[cfg(target_os = "android")]
@@ -636,51 +689,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         wake: &Waker,
         target: Option<crate::time::Instant>,
     ) -> Result<EmbedFrame, String> {
-        self.ensure_runtime(env, wake);
-        let Some(rt) = &mut self.rt else {
-            return Ok(EmbedFrame::default());
-        };
-        let effective_transparent =
-            surface.sync_transparent(self.transparent, rt.core().srgb_blend());
-        rt.core_mut().transparent = effective_transparent;
-        let clock = self
-            .clock
-            .get_or_insert_with(|| FrameClock::new(crate::time::now()));
-        let generation = surface.generation();
-        let gpu_generation = surface.gpu_generation();
-        if self.renderer.is_none() || self.renderer_gpu_generation != gpu_generation {
-            if self.renderer.is_some() {
-                if let Some(c) = self.compositor.as_mut() {
-                    c.release_gpu();
-                }
-                self.renderer = None;
-                let core = rt.core_mut();
-                core.invalidate_text_atlas();
-                core.images.invalidate();
-            }
-            let renderer = surface.new_renderer(rt.core_mut())?;
-            self.renderer = Some(renderer);
-            self.damage.reset();
-            self.renderer_generation = generation;
-            self.renderer_gpu_generation = gpu_generation;
-        } else if self.renderer_generation != generation {
-            if let Some(renderer) = &mut self.renderer {
-                surface.sync_renderer(renderer, rt.core_mut());
-            }
-            self.damage.reset();
-            self.renderer_generation = generation;
-        }
-        let _ = self.clipboard.receive_core(rt.core_mut());
-        let renderer = self.renderer.as_mut().expect("renderer initialized above");
-        let damage = &mut self.damage;
-        let outcome = rt.with_runtime_mut(|rt| {
-            surface.draw_page(renderer, damage, clock, &mut self.compositor, rt, target)
-        });
-        self.clipboard.flush_core(rt.core_mut());
-        if outcome.drew {
-            self.notify_ready_after_draw();
-        }
-        Ok(outcome)
+        self.draw_inner(surface, env, wake, target)
     }
 
     #[cfg(test)]

@@ -218,8 +218,40 @@ impl PageStack {
         if let Some(top) = self.top_page_mut() { top.pointer_hover(x, y, telemetry, env, &wake); }
     }
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn pointer_move(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.pointer_move(x, y, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+    ) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() {
+            top.mouse_button(x, y, button, pressed, telemetry, env, &wake);
+        }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn cancel_pointer(&mut self) {
+        if let Some(top) = self.top_page_mut() { top.cancel_pointer(); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn pointer_leave(&mut self) {
         if let Some(top) = self.top_page_mut() { top.pointer_leave(); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn wheel(&mut self, wheel: super::touch::AndroidWheel) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.wheel(wheel, env, &wake); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn top_cursor(&self) -> crate::el::Cursor {
+        self.top_page().map_or(crate::el::Cursor::Default, AndroidPage::cursor)
     }
 
     #[cfg(target_os = "android")]

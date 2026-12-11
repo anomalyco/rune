@@ -72,6 +72,8 @@ pub(crate) struct State {
     pub(crate) detached: bool,
     /// Non-zero token identifying a parked host awaiting `ReattachActivity` or `DestroyParked`.
     pub(crate) retain_token: u64,
+    /// Bitmask of currently pressed Android mouse buttons (`MotionEvent.BUTTON_*`).
+    pub(crate) mouse_buttons: i32,
     pub(crate) destroyed: bool,
 }
 
@@ -95,6 +97,7 @@ impl Default for State {
             ime_editor: None,
             detached: false,
             retain_token: 0,
+            mouse_buttons: 0,
             destroyed: false,
         }
     }
@@ -190,6 +193,10 @@ pub(crate) enum Event {
         time_ms: i64,
         telemetry: touch::RawAndroidTouchTelemetry,
     },
+    /// One Android `MotionEvent.ACTION_SCROLL` sample from `RuneView.onGenericMotionEvent`.
+    Scroll(touch::RawAndroidScroll),
+    /// One Android `MotionEvent.ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE` mouse button event.
+    MouseButton(touch::RawAndroidMouseButton),
     /// Activity destroyed for a configuration change (`isChangingConfigurations == true`):
     /// release the old `Activity`/`RuneView` and surface while keeping the Rust runtime parked.
     DetachForConfigChange,
@@ -249,6 +256,20 @@ pub(crate) enum Effect {
     },
     /// Deliver a stylus/mouse hover exit (`ACTION_HOVER_EXIT`).
     PointerLeave,
+    /// Deliver a mouse pointer move (`ACTION_MOVE` with `TOOL_TYPE_MOUSE`) in logical dp.
+    PointerMove { x: f32, y: f32, telemetry: crate::el::PointerTelemetry },
+    /// Deliver a mouse button press or release (`Primary`, `Secondary`, `Middle`, `Back`, `Forward`).
+    PointerButton {
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+    },
+    /// Cancel an active mouse pointer capture (`ACTION_CANCEL` or `FLAG_CANCELED`).
+    PointerCancel,
+    /// Deliver a decoded mouse-wheel or touchpad scroll in logical dp.
+    Wheel(touch::AndroidWheel),
     /// Queue `Key::Escape`, run one synchronous zero-dt frame to route it, and feed
     /// [`Event::BackDone`] with whether Rune consumed the key (`Runtime::take_key_consumed`).
     DispatchBack,
@@ -291,53 +312,16 @@ fn px_to_viewport(w: u32, h: u32, scale: f32) -> (f32, f32) { (w as f32 / scale,
 fn px_to_dp(px: i32, scale: f32) -> f32 { (px.max(0) as f32) / scale }
 
 #[cfg(any(target_os = "android", test))]
-/// Stride (number of `i32` slots) per feature in `RuneView.nativeDisplayFeatures`:
-/// `[left, top, right, bottom, type, state]`.
-pub(crate) const DISPLAY_FEATURE_STRIDE: usize = 6;
-
+mod display_features;
+#[cfg(target_os = "android")]
+pub(crate) use display_features::DISPLAY_FEATURE_STRIDE;
 #[cfg(any(target_os = "android", test))]
-pub(crate) const ANDROID_FOLD_TYPE_FOLD: i32 = 1;
-#[cfg(any(target_os = "android", test))]
-pub(crate) const ANDROID_FOLD_TYPE_HINGE: i32 = 2;
-#[cfg(any(target_os = "android", test))]
-pub(crate) const ANDROID_FOLD_STATE_FLAT: i32 = 1;
-#[cfg(any(target_os = "android", test))]
-pub(crate) const ANDROID_FOLD_STATE_HALF_OPENED: i32 = 2;
-
-/// Decodes packed physical-pixel `FoldingFeature` tuples (`[left, top, right, bottom, type, state]`)
-/// into logical-dp [`DisplayFeature`]s. Unknown types/states, inverted rects, and degenerate
-/// zero-area point rects (`width == 0 && height == 0`) are skipped; zero-width vertical folds and
-/// zero-height horizontal folds are preserved.
-#[cfg(any(target_os = "android", test))]
-pub(crate) fn decode_display_features(packed: &[i32], scale: f32) -> Vec<crate::DisplayFeature> {
-    let scale = sanitize_scale(scale);
-    let mut out = Vec::with_capacity(packed.len() / DISPLAY_FEATURE_STRIDE);
-    for chunk in packed.chunks_exact(DISPLAY_FEATURE_STRIDE) {
-        let kind = match chunk[4] {
-            ANDROID_FOLD_TYPE_FOLD => crate::DisplayFeatureKind::Fold,
-            ANDROID_FOLD_TYPE_HINGE => crate::DisplayFeatureKind::Hinge,
-            _ => continue,
-        };
-        let state = match chunk[5] {
-            ANDROID_FOLD_STATE_FLAT => crate::DisplayFeatureState::Flat,
-            ANDROID_FOLD_STATE_HALF_OPENED => crate::DisplayFeatureState::HalfOpened,
-            _ => continue,
-        };
-        let (left, top, right, bottom) = (chunk[0], chunk[1], chunk[2], chunk[3]);
-        if right < left || bottom < top {
-            continue;
-        }
-        let l = px_to_dp(left, scale);
-        let t = px_to_dp(top, scale);
-        let r = px_to_dp(right, scale);
-        let b = px_to_dp(bottom, scale);
-        if r <= l && b <= t {
-            continue;
-        }
-        out.push(crate::DisplayFeature::from_edges(l, t, r, b, kind, state));
-    }
-    out
-}
+pub(crate) use display_features::decode_display_features;
+#[cfg(test)]
+pub(crate) use display_features::{
+    ANDROID_FOLD_STATE_FLAT, ANDROID_FOLD_STATE_HALF_OPENED, ANDROID_FOLD_TYPE_FOLD,
+    ANDROID_FOLD_TYPE_HINGE,
+};
 
 /// Schedules a Choreographer frame when drawing is possible and no frame is already scheduled;
 /// otherwise remembers `pending_wake` so drawing starts once resumed with a live surface.
@@ -355,11 +339,16 @@ fn request_frame(state: &mut State, effects: &mut Effects<Effect>) {
     }
 }
 
+fn clear_mouse_buttons(state: &mut State, effects: &mut Effects<Effect>) {
+    if std::mem::take(&mut state.mouse_buttons) != 0 { effects.push(Effect::PointerCancel); }
+}
+
 /// Clears the resumed/focused state, cancelling any scheduled frame, finishing open IME
 /// composition, and emitting `Effect::SetActive(false)` only on a real `true -> false` transition.
 fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
     let was_resumed = state.resumed;
     state.resumed = false;
+    clear_mouse_buttons(state, effects);
     if let Surface::Attached { frame_scheduled, .. } = &mut state.surface
         && *frame_scheduled
     {
@@ -380,6 +369,7 @@ fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
 }
 
 fn shutdown_parked(state: &mut State, effects: &mut Effects<Effect>) {
+    clear_mouse_buttons(state, effects);
     (state.detached, state.retain_token, state.destroyed, state.started, state.resumed) = (false, 0, true, false, false);
     effects.push(Effect::Shutdown);
 }
@@ -418,6 +408,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             dark,
         } => {
             if let Surface::Attached { frame_scheduled, .. } = state.surface {
+                clear_mouse_buttons(state, &mut effects);
                 if frame_scheduled {
                     effects.push(Effect::CancelFrame);
                 }
@@ -484,6 +475,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::SurfaceDestroyed => {
+            clear_mouse_buttons(state, &mut effects);
             if let Surface::Attached { frame_scheduled, .. } = state.surface {
                 if frame_scheduled {
                     effects.push(Effect::CancelFrame);
@@ -680,42 +672,22 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry } => {
-            let Surface::Attached { scale, .. } = state.surface else {
-                return effects;
-            };
-            let id = touch::pointer_id_to_u64(pointer_id);
-            let telemetry = touch::raw_telemetry_to_pointer(id, telemetry, scale);
-            if let Some(hover) = touch::action_to_hover(action) {
-                if telemetry.kind == crate::PointerKind::Touch {
-                    return effects;
-                }
-                match hover {
-                    touch::HoverAction::Move => {
-                        let Some((x, y)) = touch::px_to_dp_point(x_px, y_px, scale) else {
-                            return effects;
-                        };
-                        effects.push(Effect::PointerHover { x, y, telemetry });
-                    }
-                    touch::HoverAction::Exit => effects.push(Effect::PointerLeave),
-                }
+            let Surface::Attached { scale, .. } = state.surface else { return effects };
+            if touch::step_touch(&mut state.mouse_buttons, scale, action, flags, pointer_id, x_px, y_px, time_ms, telemetry, &mut effects) {
                 request_frame(state, &mut effects);
-                return effects;
             }
-            let Some(phase) = touch::action_to_phase(action, flags) else {
-                return effects;
-            };
-            let Some((x, y)) = touch::px_to_dp_point(x_px, y_px, scale) else {
-                return effects;
-            };
-            effects.push(Effect::Touch {
-                id,
-                phase,
-                x,
-                y,
-                time_secs: touch::event_time_ms_to_secs(time_ms),
-                telemetry,
-            });
-            request_frame(state, &mut effects);
+        }
+        Event::Scroll(raw) => {
+            let Surface::Attached { scale, .. } = state.surface else { return effects };
+            if touch::step_scroll(scale, raw, &mut effects) {
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::MouseButton(raw) => {
+            let Surface::Attached { scale, .. } = state.surface else { return effects };
+            if touch::step_mouse_button(&mut state.mouse_buttons, scale, raw, &mut effects) {
+                request_frame(state, &mut effects);
+            }
         }
         Event::DetachForConfigChange => {
             pause_activity(state, &mut effects);
@@ -742,6 +714,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::Destroy => {
+            clear_mouse_buttons(state, &mut effects);
             (state.destroyed, state.detached, state.retain_token, state.started, state.resumed) = (true, false, 0, false, false);
             if state.ime_editor.take().is_some() {
                 effects.push(Effect::SetIme {

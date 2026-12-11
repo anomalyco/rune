@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +21,7 @@ use crate::platform::android::input::{self, MappedKey, TextInputAction};
 use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
-use crate::platform::android::{a11y, document, haptics, links, logcat, presence_jni, selection_jni};
+use crate::platform::android::{a11y, document, links, logcat, presence_jni, selection_jni};
 use crate::Key;
 
 use super::emit::{dispatch, dispatch_with_target};
@@ -67,6 +67,8 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeStop", c"()V", native_stop as *const () as *mut c_void),
             jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
             jni_method(c"nativeTouch", c"(IIIIIFFFFFFFJ)V", native_touch as *const () as *mut c_void),
+            jni_method(c"nativeScroll", c"(FFFFFFI)V", native_scroll as *const () as *mut c_void),
+            jni_method(c"nativeMouseButton", c"(ZIIFF)V", native_mouse_button as *const () as *mut c_void),
             jni_method(c"nativeTouchControls", c"(Z)V", native_touch_controls as *const () as *mut c_void),
             jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
             jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
@@ -93,88 +95,6 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         unsafe { bridge::register_clipboard_natives(env) };
         JNI_VERSION_1_6
     })
-}
-
-unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridge> {
-    // SAFETY: `env` and `view` are valid JNI handles passed to `nativeInit`.
-    unsafe {
-        let get_class = (**env).GetObjectClass?;
-        let new_global = (**env).NewGlobalRef?;
-        let cls = get_class(env, view);
-        if cls.is_null() {
-            jni_clear_exception(env);
-            return None;
-        }
-        // `method_id` clears each failed lookup's exception before the next lookup runs.
-        let get_method = |name: &CStr, sig: &CStr| bridge::method_id(env, cls, name, sig);
-        let schedule_frame = get_method(c"scheduleFrame", c"()V");
-        let cancel_frame = get_method(c"cancelFrame", c"()V");
-        let schedule_wake_after = get_method(c"scheduleWakeAfter", c"(J)V");
-        let post_wake = get_method(c"postWake", c"()V");
-        let perform_haptic = get_method(c"performHaptic", c"(I)V");
-        let set_ime_state = get_method(c"setImeState", c"(ZZIILjava/lang/String;ZIIII)V");
-        let update_ime_selection = get_method(c"updateImeSelection", c"(IIII)V");
-        let schedule_a11y_wake_after = get_method(c"scheduleA11yWakeAfter", c"(JJ)V");
-        let cancel_a11y_wake = get_method(c"cancelA11yWake", c"()V");
-        let start_document_pick = get_method(
-            c"startDocumentPick",
-            c"(JZZLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V",
-        );
-        let open_document_fd =
-            get_method(c"openDocumentFd", c"(Ljava/lang/String;Ljava/lang/String;)I");
-        if schedule_frame.is_null()
-            || cancel_frame.is_null()
-            || schedule_wake_after.is_null()
-            || post_wake.is_null()
-            || perform_haptic.is_null()
-            || set_ime_state.is_null()
-            || update_ime_selection.is_null()
-            || schedule_a11y_wake_after.is_null()
-            || cancel_a11y_wake.is_null()
-            || start_document_pick.is_null()
-            || open_document_fd.is_null()
-        {
-            if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
-            return None;
-        }
-        let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
-        let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
-        let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
-        let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
-        let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
-        let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
-        let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
-        if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
-        if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
-        if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
-        crate::platform::android::pipeline_cache::capture_cache_dir_from_view(env, view);
-        let global = new_global(env, view);
-        if global.is_null() {
-            jni_clear_exception(env);
-            return None;
-        }
-        let api_level = haptics::read_sdk_int(env);
-        Some(ViewBridge {
-            obj: global,
-            schedule_frame,
-            cancel_frame,
-            schedule_wake_after,
-            post_wake,
-            perform_haptic,
-            set_ime_state,
-            update_ime_selection,
-            schedule_a11y_wake_after,
-            cancel_a11y_wake,
-            api_level,
-            start_document_pick,
-            start_user_presence,
-            open_document_fd,
-            update_selection_ui,
-            set_surface_translucent,
-            set_exclude_from_capture,
-            target_refresh_hz,
-        })
-    }
 }
 
 pub(crate) fn deliver_file_pick_from_jni(env: *mut JNIEnv, id: u64, answer: PickAnswer) {
@@ -249,13 +169,13 @@ unsafe extern "system" fn native_init(
 ) {
     jni_guard((), || {
         // Shut down any previous (or abandoned parked) host outside the `HOST` borrow and before
-        // `build_view_bridge` installs the new view's `LINK_VIEW` target.
+        // `ViewBridge::bind` installs the new view's `LINK_VIEW` target.
         let old = HOST.with(|slot| slot.borrow_mut().take());
         if let Some(mut old) = old {
             old.shutdown(env);
         }
         // SAFETY: `env` and `this` are valid JNI handles for `RuneView`.
-        let Some(bridge) = (unsafe { build_view_bridge(env, this) }) else {
+        let Some(bridge) = (unsafe { ViewBridge::bind(env, this) }) else {
             eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
             return;
         };
@@ -558,6 +478,43 @@ unsafe extern "system" fn native_touch(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn native_scroll(
+    env: *mut JNIEnv,
+    this: jobject,
+    x_px: jfloat,
+    y_px: jfloat,
+    h_scroll: jfloat,
+    v_scroll: jfloat,
+    h_factor_px: jfloat,
+    v_factor_px: jfloat,
+    meta_state: jint,
+) {
+    jni_guard((), || {
+        let raw = crate::platform::android::touch::RawAndroidScroll {
+            x_px, y_px, h_scroll, v_scroll, h_factor_px, v_factor_px, meta_state,
+        };
+        dispatch(env, this, Event::Scroll(raw), ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_mouse_button(
+    env: *mut JNIEnv,
+    this: jobject,
+    pressed: jboolean,
+    pointer_id: jint,
+    button_bit: jint,
+    x_px: jfloat,
+    y_px: jfloat,
+) {
+    jni_guard((), || {
+        let raw = crate::platform::android::touch::RawAndroidMouseButton {
+            pressed: pressed != JNI_FALSE, pointer_id, button_bit, x_px, y_px,
+        };
+        dispatch(env, this, Event::MouseButton(raw), ptr::null_mut());
+    })
+}
+
 unsafe extern "system" fn native_touch_controls(env: *mut JNIEnv, this: jobject, touch: jboolean) {
     jni_guard((), || {
         let _ = dispatch(env, this, Event::TouchControlsChanged(touch != JNI_FALSE), ptr::null_mut());
@@ -654,7 +611,7 @@ unsafe extern "system" fn native_reattach(
             return JNI_FALSE;
         }
         // SAFETY: `env` and `this` are valid JNI handles for the recreated `RuneView`.
-        let Some(new_bridge) = (unsafe { build_view_bridge(env, this) }) else {
+        let Some(new_bridge) = (unsafe { ViewBridge::bind(env, this) }) else {
             eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks on reattach");
             return JNI_FALSE;
         };
@@ -678,6 +635,7 @@ unsafe extern "system" fn native_reattach(
             };
             host.surface_translucent = false;
             host.exclude_from_capture = false;
+            host.pointer_icon = crate::platform::android::touch::POINTER_ICON_ARROW;
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);

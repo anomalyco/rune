@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
-    self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_bool, call_void_long,
-    jni_clear_exception, jni_delete_global_ref, to_jstring_ref,
+    self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_bool, call_void_int,
+    call_void_long, jni_clear_exception, jni_delete_global_ref, to_jstring_ref,
 };
 use crate::platform::android::document;
 use crate::platform::android::editor::EditorConfig;
@@ -126,6 +126,7 @@ impl Drop for AttachGuard<'_> {
             let follow = machine::step(&mut self.host.state, Event::SurfaceDestroyed);
             for next in follow {
                 match next {
+                    Effect::PointerCancel => self.host.stack.cancel_pointer(),
                     Effect::CancelFrame => {
                         #[cfg(feature = "accessibility")]
                         self.host.a11y.reset_throttle();
@@ -175,6 +176,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
     let mut pending_exclude_from_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
+    let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
@@ -347,8 +349,26 @@ pub(super) fn dispatch_with_target(
                 Effect::PointerHover { x, y, telemetry } => {
                     host.stack.pointer_hover(x, y, telemetry);
                 }
+                Effect::PointerMove { x, y, telemetry } => {
+                    host.stack.pointer_move(x, y, telemetry);
+                }
+                Effect::PointerButton { x, y, button, pressed, telemetry } => {
+                    if pressed {
+                        let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
+                        host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
+                    }
+                    host.stack.mouse_button(x, y, button, pressed, telemetry);
+                }
+                Effect::PointerCancel => {
+                    host.stack.cancel_pointer();
+                }
                 Effect::PointerLeave => {
                     host.stack.pointer_leave();
+                }
+                Effect::Wheel(wheel) => {
+                    let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
+                    host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
+                    host.stack.wheel(wheel);
                 }
                 Effect::DispatchBack => {
                     let consumed = host.stack.handle_back() == BackOutcome::Consumed;
@@ -564,6 +584,7 @@ pub(super) fn dispatch_with_target(
                 pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             }
             pending_translucent = host.take_surface_translucent_sync(env);
+            pending_pointer_icon = host.take_pointer_icon_sync(env);
         }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
@@ -582,6 +603,11 @@ pub(super) fn dispatch_with_target(
         // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
         // not borrowed (needed because `SurfaceHolder.setFormat` can synchronously re-enter).
         unsafe { call_void_bool(env, obj.obj(), method, translucent) };
+    }
+    if let Some((obj, method, icon_type)) = pending_pointer_icon {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
+        // not borrowed.
+        unsafe { call_void_int(env, obj.obj(), method, icon_type) };
     }
 
     #[cfg(feature = "accessibility")]

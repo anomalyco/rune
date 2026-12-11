@@ -51,8 +51,58 @@ pub(crate) const TOOL_TYPE_MOUSE: i32 = 3;
 /// `MotionEvent.TOOL_TYPE_ERASER` (4) — inverted eraser end of a stylus.
 pub(crate) const TOOL_TYPE_ERASER: i32 = 4;
 
+/// `MotionEvent.BUTTON_PRIMARY` (`1 << 0` = 1) — primary (left) mouse button.
+pub(crate) const BUTTON_PRIMARY: i32 = 1 << 0;
+/// `MotionEvent.BUTTON_SECONDARY` (`1 << 1` = 2) — secondary (right) mouse button.
+pub(crate) const BUTTON_SECONDARY: i32 = 1 << 1;
+/// `MotionEvent.BUTTON_TERTIARY` (`1 << 2` = 4) — tertiary (middle) mouse button.
+pub(crate) const BUTTON_TERTIARY: i32 = 1 << 2;
+/// `MotionEvent.BUTTON_BACK` (`1 << 3` = 8) — mouse back button.
+pub(crate) const BUTTON_BACK: i32 = 1 << 3;
+/// `MotionEvent.BUTTON_FORWARD` (`1 << 4` = 16) — mouse forward button.
+pub(crate) const BUTTON_FORWARD: i32 = 1 << 4;
 /// `MotionEvent.BUTTON_STYLUS_PRIMARY` (`1 << 5` = 32) — primary stylus barrel button.
 pub(crate) const BUTTON_STYLUS_PRIMARY: i32 = 1 << 5;
+
+/// Bitmask of all Android mouse buttons mapped to Rune [`crate::PointerButton`]s.
+pub(crate) const MOUSE_BUTTON_MASK: i32 =
+    BUTTON_PRIMARY | BUTTON_SECONDARY | BUTTON_TERTIARY | BUTTON_BACK | BUTTON_FORWARD;
+
+/// Deterministic mapping table from Android `MotionEvent.BUTTON_*` bits to [`crate::PointerButton`].
+const MOUSE_BUTTONS: [(i32, crate::PointerButton); 5] = [
+    (BUTTON_PRIMARY, crate::PointerButton::Primary),
+    (BUTTON_SECONDARY, crate::PointerButton::Secondary),
+    (BUTTON_TERTIARY, crate::PointerButton::Middle),
+    (BUTTON_BACK, crate::PointerButton::Back),
+    (BUTTON_FORWARD, crate::PointerButton::Forward),
+];
+
+/// Fallback scroll step in logical dp per unit `AXIS_VSCROLL` / `AXIS_HSCROLL` when
+/// `ViewConfiguration.getScaledVerticalScrollFactor()` / `getScaledHorizontalScrollFactor()`
+/// is unavailable (API < 26 or non-positive), matching Android's 64 dp default.
+pub(crate) const DEFAULT_SCROLL_FACTOR_DP: f32 = 64.0;
+
+// Android API 24+ `android.view.PointerIcon.TYPE_*` constants.
+pub(crate) const POINTER_ICON_NULL: i32 = 0;
+pub(crate) const POINTER_ICON_ARROW: i32 = 1000;
+pub(crate) const POINTER_ICON_HAND: i32 = 1002;
+pub(crate) const POINTER_ICON_HELP: i32 = 1003;
+pub(crate) const POINTER_ICON_WAIT: i32 = 1004;
+pub(crate) const POINTER_ICON_CELL: i32 = 1006;
+pub(crate) const POINTER_ICON_CROSSHAIR: i32 = 1007;
+pub(crate) const POINTER_ICON_TEXT: i32 = 1008;
+pub(crate) const POINTER_ICON_ALIAS: i32 = 1010;
+pub(crate) const POINTER_ICON_COPY: i32 = 1011;
+pub(crate) const POINTER_ICON_NO_DROP: i32 = 1012;
+pub(crate) const POINTER_ICON_ALL_SCROLL: i32 = 1013;
+pub(crate) const POINTER_ICON_HORIZONTAL_DOUBLE_ARROW: i32 = 1014;
+pub(crate) const POINTER_ICON_VERTICAL_DOUBLE_ARROW: i32 = 1015;
+pub(crate) const POINTER_ICON_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW: i32 = 1016;
+pub(crate) const POINTER_ICON_TOP_LEFT_DIAGONAL_DOUBLE_ARROW: i32 = 1017;
+pub(crate) const POINTER_ICON_ZOOM_IN: i32 = 1018;
+pub(crate) const POINTER_ICON_ZOOM_OUT: i32 = 1019;
+pub(crate) const POINTER_ICON_GRAB: i32 = 1020;
+pub(crate) const POINTER_ICON_GRABBING: i32 = 1021;
 
 /// Raw hover action decoded from an Android `MotionEvent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,4 +262,389 @@ pub(crate) fn px_to_dp_point(x_px: f32, y_px: f32, scale: f32) -> Option<(f32, f
     }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     Some((x_px / s, y_px / s))
+}
+
+/// Raw `MotionEvent.ACTION_SCROLL` sample forwarded from `RuneView.onGenericMotionEvent`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RawAndroidScroll {
+    /// Pointer X in physical view pixels (`MotionEvent.getX(0)`).
+    pub x_px: f32,
+    /// Pointer Y in physical view pixels (`MotionEvent.getY(0)`).
+    pub y_px: f32,
+    /// `MotionEvent.getAxisValue(MotionEvent.AXIS_HSCROLL)` (`-1.0` left .. `+1.0` right).
+    pub h_scroll: f32,
+    /// `MotionEvent.getAxisValue(MotionEvent.AXIS_VSCROLL)` (`-1.0` down .. `+1.0` up).
+    pub v_scroll: f32,
+    /// `ViewConfiguration.getScaledHorizontalScrollFactor()` in physical pixels (`<= 0` falls back).
+    pub h_factor_px: f32,
+    /// `ViewConfiguration.getScaledVerticalScrollFactor()` in physical pixels (`<= 0` falls back).
+    pub v_factor_px: f32,
+    /// `MotionEvent.getMetaState()`.
+    pub meta_state: i32,
+}
+
+/// Decoded Android mouse-wheel or touchpad scroll in logical dp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AndroidWheel {
+    pub x: f32,
+    pub y: f32,
+    /// Horizontal content delta in logical dp (positive moves content right, matching `WheelEvent::dx`).
+    pub dx: f32,
+    /// Vertical content delta in logical dp (positive moves content down, matching `WheelEvent::dy`).
+    pub dy: f32,
+    /// Raw horizontal axis units in Rune sign convention (`-AXIS_HSCROLL`).
+    pub raw_h_ticks: f32,
+    /// Raw vertical axis units in Rune sign convention (`+AXIS_VSCROLL`), preserved in `WheelEvent::ticks`.
+    pub raw_v_ticks: f32,
+    /// Pre-shift vertical delta in logical dp when Shift routed a vertical wheel into `dx`.
+    pub unrouted_dy: Option<f32>,
+    pub mods: crate::Mods,
+    pub notch: bool,
+}
+
+/// Raw `MotionEvent.ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE` mouse button event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RawAndroidMouseButton {
+    pub pressed: bool,
+    pub pointer_id: i32,
+    /// `MotionEvent.getActionButton()` bit (`BUTTON_PRIMARY`, `BUTTON_SECONDARY`, etc.).
+    pub button_bit: i32,
+    pub x_px: f32,
+    pub y_px: f32,
+}
+
+#[inline]
+fn clean_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Maps one Android `MotionEvent.BUTTON_*` bit (from `getActionButton()`) to a Rune
+/// [`crate::PointerButton`]. Returns `None` for non-mouse buttons (such as stylus barrel bits).
+#[inline]
+pub(crate) fn android_button_to_pointer(button_bit: i32) -> Option<crate::PointerButton> {
+    match button_bit {
+        BUTTON_PRIMARY => Some(crate::PointerButton::Primary),
+        BUTTON_SECONDARY => Some(crate::PointerButton::Secondary),
+        BUTTON_TERTIARY => Some(crate::PointerButton::Middle),
+        BUTTON_BACK => Some(crate::PointerButton::Back),
+        BUTTON_FORWARD => Some(crate::PointerButton::Forward),
+        _ => None,
+    }
+}
+
+/// Maps a Rune [`crate::el::Cursor`] to an Android API 24+ `PointerIcon.TYPE_*` constant.
+#[inline]
+pub(crate) const fn cursor_to_android_pointer_icon(cursor: crate::el::Cursor) -> i32 {
+    use crate::el::Cursor;
+    match cursor {
+        Cursor::Default | Cursor::Image(_) => POINTER_ICON_ARROW,
+        Cursor::Pointer => POINTER_ICON_HAND,
+        Cursor::Text => POINTER_ICON_TEXT,
+        Cursor::Grab => POINTER_ICON_GRAB,
+        Cursor::Grabbing => POINTER_ICON_GRABBING,
+        Cursor::NotAllowed => POINTER_ICON_NO_DROP,
+        Cursor::Move | Cursor::AllScroll => POINTER_ICON_ALL_SCROLL,
+        Cursor::ResizeColumn | Cursor::ResizeEw | Cursor::ResizeE | Cursor::ResizeW => {
+            POINTER_ICON_HORIZONTAL_DOUBLE_ARROW
+        }
+        Cursor::ResizeRow | Cursor::ResizeNs | Cursor::ResizeN | Cursor::ResizeS => {
+            POINTER_ICON_VERTICAL_DOUBLE_ARROW
+        }
+        Cursor::ResizeNwse => POINTER_ICON_TOP_LEFT_DIAGONAL_DOUBLE_ARROW,
+        Cursor::ResizeNesw => POINTER_ICON_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW,
+        Cursor::Alias => POINTER_ICON_ALIAS,
+        Cursor::Copy => POINTER_ICON_COPY,
+        Cursor::Crosshair => POINTER_ICON_CROSSHAIR,
+        Cursor::Cell => POINTER_ICON_CELL,
+        Cursor::ZoomIn => POINTER_ICON_ZOOM_IN,
+        Cursor::ZoomOut => POINTER_ICON_ZOOM_OUT,
+        Cursor::Help => POINTER_ICON_HELP,
+        Cursor::Progress | Cursor::Wait => POINTER_ICON_WAIT,
+        Cursor::Hidden => POINTER_ICON_NULL,
+    }
+}
+
+/// Decodes a raw Android `MotionEvent.ACTION_SCROLL` sample into logical dp [`AndroidWheel`].
+///
+/// Android's `AXIS_VSCROLL` is positive upward (scroll viewport up / move content down, matching
+/// Rune's `+dy`), while `AXIS_HSCROLL` is positive rightward (scroll viewport right / move content
+/// left, opposite Rune's `+dx`). Holding Shift without Ctrl turns a purely vertical wheel into
+/// horizontal scroll while preserving `raw_v_ticks` and `unrouted_dy`, matching desktop hosts.
+pub(crate) fn decode_android_scroll(raw: RawAndroidScroll, scale: f32) -> Option<AndroidWheel> {
+    let (x, y) = px_to_dp_point(raw.x_px, raw.y_px, scale)?;
+    if !raw.h_scroll.is_finite() || !raw.v_scroll.is_finite() {
+        return None;
+    }
+    if raw.h_scroll == 0.0 && raw.v_scroll == 0.0 {
+        return None;
+    }
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let v_step = if raw.v_factor_px.is_finite() && raw.v_factor_px > 0.0 {
+        raw.v_factor_px / s
+    } else {
+        DEFAULT_SCROLL_FACTOR_DP
+    };
+    let h_step = if raw.h_factor_px.is_finite() && raw.h_factor_px > 0.0 {
+        raw.h_factor_px / s
+    } else {
+        v_step
+    };
+    let raw_h_ticks = clean_zero(-raw.h_scroll);
+    let raw_v_ticks = clean_zero(raw.v_scroll);
+    let raw_dx = clean_zero(raw_h_ticks * h_step);
+    let raw_dy = clean_zero(raw_v_ticks * v_step);
+    if !raw_dx.is_finite() || !raw_dy.is_finite() {
+        return None;
+    }
+    let mods = super::input::map_mods(raw.meta_state);
+    let shift_turn = mods.shift && !mods.ctrl && raw_dx == 0.0 && raw_dy != 0.0;
+    let (dx, dy, unrouted_dy) = if shift_turn {
+        (raw_dy, 0.0, Some(raw_dy))
+    } else {
+        (raw_dx, raw_dy, None)
+    };
+    let notch = raw.h_scroll.fract() == 0.0 && raw.v_scroll.fract() == 0.0;
+    Some(AndroidWheel { x, y, dx, dy, raw_h_ticks, raw_v_ticks, unrouted_dy, mods, notch })
+}
+
+#[inline]
+fn safe_zoom(core: &crate::runtime::RuntimeCore) -> f32 {
+    let zoom = core.zoom();
+    if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
+}
+
+/// Applies a decoded [`AndroidWheel`] to `core`, honoring `RuntimeCore::wheel_line()` overrides,
+/// desktop-matching `Ctrl+wheel` pinch-to-zoom, and pointer position sync.
+pub(crate) fn apply_android_wheel(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &dyn crate::runtime::ViewDriver,
+    wheel: AndroidWheel,
+) {
+    let zoom = safe_zoom(core);
+    let (vx, vy) = (wheel.x / zoom, wheel.y / zoom);
+    if core.pointer() != Some((vx, vy)) {
+        core.with_pointer_telemetry(PointerTelemetry::mouse(), |rt| rt.pointer_move(app, vx, vy));
+    }
+    let (dx, dy, unrouted_dy) = if let Some(line) = core.wheel_line() {
+        let raw_dx = clean_zero(wheel.raw_h_ticks * line);
+        let raw_dy = clean_zero(wheel.raw_v_ticks * line);
+        if wheel.mods.shift && !wheel.mods.ctrl && raw_dx == 0.0 && raw_dy != 0.0 {
+            (raw_dy, 0.0, Some(raw_dy))
+        } else {
+            (raw_dx, raw_dy, None)
+        }
+    } else {
+        (wheel.dx, wheel.dy, wheel.unrouted_dy)
+    };
+    if wheel.mods.ctrl && !wheel.mods.alt && core.pinch_wheel(vx, vy, dy, Some(wheel.raw_v_ticks)) {
+        return;
+    }
+    core.wheel_event(
+        crate::WheelEvent::new(dx / zoom, dy / zoom)
+            .at(vx, vy)
+            .mods(wheel.mods)
+            .phase(crate::GesturePhase::Moved)
+            .precise(false)
+            .notch(wheel.notch)
+            .ticks(Some(wheel.raw_v_ticks))
+            .unrouted_dy(unrouted_dy.map(|d| d / zoom)),
+    );
+}
+
+/// Applies a decoded Android hover move in window dp to `core`, scaling into logical view
+/// points by `core.zoom()`.
+pub(crate) fn apply_android_hover(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &dyn crate::runtime::ViewDriver,
+    x: f32,
+    y: f32,
+    telemetry: PointerTelemetry,
+) {
+    let zoom = safe_zoom(core);
+    core.dispatch_platform_hover(app, x / zoom, y / zoom, telemetry);
+}
+
+/// Applies a decoded Android mouse drag move in window dp to `core`, scaling into logical view
+/// points by `core.zoom()`.
+pub(crate) fn apply_android_pointer_move(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &dyn crate::runtime::ViewDriver,
+    x: f32,
+    y: f32,
+    telemetry: PointerTelemetry,
+) {
+    let zoom = safe_zoom(core);
+    let (vx, vy) = (x / zoom, y / zoom);
+    core.with_pointer_telemetry(telemetry, |rt| rt.pointer_move(app, vx, vy));
+}
+
+/// Applies a decoded Android mouse button press or release in window dp to `core`, scaling into
+/// logical view points by `core.zoom()` and syncing pointer position before delivering the button
+/// transition through `RuntimeCore::button_down` / `button_up`.
+pub(crate) fn apply_android_mouse_button(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    x: f32,
+    y: f32,
+    button: crate::PointerButton,
+    pressed: bool,
+    telemetry: PointerTelemetry,
+) {
+    let zoom = safe_zoom(core);
+    let (vx, vy) = (x / zoom, y / zoom);
+    core.with_pointer_telemetry(telemetry, |rt| {
+        if rt.pointer() != Some((vx, vy)) {
+            rt.pointer_move(app, vx, vy);
+        }
+        if pressed {
+            rt.button_down(app, vx, vy, button);
+        } else {
+            rt.button_up(app, vx, vy, button);
+        }
+    });
+}
+
+/// Decodes one `Event::Touch` sample for `machine::step`, routing hover, mouse buttons/moves,
+/// and finger/stylus touch cleanly while deduplicating mouse button state against
+/// `ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE`. Returns `true` when a frame should be scheduled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_touch(
+    mouse_buttons: &mut i32,
+    scale: f32,
+    action: i32,
+    flags: i32,
+    pointer_id: i32,
+    x_px: f32,
+    y_px: f32,
+    time_ms: i64,
+    raw: RawAndroidTouchTelemetry,
+    effects: &mut crate::machine::Effects<super::machine::Effect>,
+) -> bool {
+    use super::machine::Effect;
+    let id = pointer_id_to_u64(pointer_id);
+    let telemetry = raw_telemetry_to_pointer(id, raw, scale);
+    if let Some(hover) = action_to_hover(action) {
+        if telemetry.kind == PointerKind::Touch {
+            return false;
+        }
+        match hover {
+            HoverAction::Move => {
+                let Some((x, y)) = px_to_dp_point(x_px, y_px, scale) else {
+                    return false;
+                };
+                effects.push(Effect::PointerHover { x, y, telemetry });
+            }
+            HoverAction::Exit => effects.push(Effect::PointerLeave),
+        }
+        return true;
+    }
+    let Some(phase) = action_to_phase(action, flags) else {
+        return false;
+    };
+    if telemetry.kind == PointerKind::Mouse {
+        return match phase {
+            TouchPhase::Cancelled => {
+                *mouse_buttons = 0;
+                effects.push(Effect::PointerCancel);
+                true
+            }
+            TouchPhase::Moved => {
+                let Some((x, y)) = px_to_dp_point(x_px, y_px, scale) else {
+                    return false;
+                };
+                effects.push(Effect::PointerMove { x, y, telemetry });
+                true
+            }
+            TouchPhase::Started => {
+                let Some((x, y)) = px_to_dp_point(x_px, y_px, scale) else {
+                    return false;
+                };
+                let pressed_bits = raw.button_state & MOUSE_BUTTON_MASK;
+                let mut changed = false;
+                for (bit, button) in MOUSE_BUTTONS {
+                    if (pressed_bits & bit) != 0 && (*mouse_buttons & bit) == 0 {
+                        *mouse_buttons |= bit;
+                        effects.push(Effect::PointerButton { x, y, button, pressed: true, telemetry });
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            TouchPhase::Ended => {
+                let Some((x, y)) = px_to_dp_point(x_px, y_px, scale) else {
+                    return false;
+                };
+                let still_held = raw.button_state & MOUSE_BUTTON_MASK;
+                let mut changed = false;
+                for (bit, button) in MOUSE_BUTTONS {
+                    if (*mouse_buttons & bit) != 0 && (still_held & bit) == 0 {
+                        *mouse_buttons &= !bit;
+                        effects.push(Effect::PointerButton { x, y, button, pressed: false, telemetry });
+                        changed = true;
+                    }
+                }
+                changed
+            }
+        };
+    }
+    let Some((x, y)) = px_to_dp_point(x_px, y_px, scale) else {
+        return false;
+    };
+    effects.push(Effect::Touch {
+        id,
+        phase,
+        x,
+        y,
+        time_secs: event_time_ms_to_secs(time_ms),
+        telemetry,
+    });
+    true
+}
+
+/// Decodes one `Event::Scroll` sample for `machine::step`. Returns `true` when a frame should be scheduled.
+pub(crate) fn step_scroll(
+    scale: f32,
+    raw: RawAndroidScroll,
+    effects: &mut crate::machine::Effects<super::machine::Effect>,
+) -> bool {
+    let Some(wheel) = decode_android_scroll(raw, scale) else {
+        return false;
+    };
+    effects.push(super::machine::Effect::Wheel(wheel));
+    true
+}
+
+/// Decodes one `Event::MouseButton` (`ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE`) sample for
+/// `machine::step`, deduplicating against `mouse_buttons` tracked across `ACTION_DOWN` / `ACTION_UP`.
+/// Returns `true` when a frame should be scheduled.
+pub(crate) fn step_mouse_button(
+    mouse_buttons: &mut i32,
+    scale: f32,
+    raw: RawAndroidMouseButton,
+    effects: &mut crate::machine::Effects<super::machine::Effect>,
+) -> bool {
+    let Some(button) = android_button_to_pointer(raw.button_bit) else {
+        return false;
+    };
+    let Some((x, y)) = px_to_dp_point(raw.x_px, raw.y_px, scale) else {
+        return false;
+    };
+    let already_held = (*mouse_buttons & raw.button_bit) != 0;
+    if raw.pressed == already_held {
+        return false;
+    }
+    if raw.pressed {
+        *mouse_buttons |= raw.button_bit;
+    } else {
+        *mouse_buttons &= !raw.button_bit;
+    }
+    let telemetry = PointerTelemetry::mouse_with_id(pointer_id_to_u64(raw.pointer_id));
+    effects.push(super::machine::Effect::PointerButton {
+        x,
+        y,
+        button,
+        pressed: raw.pressed,
+        telemetry,
+    });
+    true
 }
