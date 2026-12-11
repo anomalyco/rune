@@ -80,10 +80,9 @@ impl AsyncPresenter {
     /// Creates a lazy presenter that wakes the UI event loop via `wake` when an off-thread
     /// `BitBlt` fails so idle windows still recover even if `WM_PAINT` swallows `InvalidateRect`.
     pub(crate) fn with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self {
-            wake: Some(wake),
-            ..Self::default()
-        }
+        let mut this = Self::default();
+        this.wake = Some(wake);
+        this
     }
 
     /// Consumes a pending off-thread `BitBlt` failure wake flag posted to the UI event loop.
