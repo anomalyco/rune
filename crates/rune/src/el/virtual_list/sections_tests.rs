@@ -7,12 +7,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::*;
-use crate::{Cx, El, Env, GridSection, GridSectionItem, Runtime, ScrollSpec, col, el, row, text};
+use crate::{Cx, El, ElementInfo, Env, GridSection, GridSectionItem, Runtime, ScrollSpec, col, el, row, text};
 
 fn scroll_y_of<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     let st = rt.core().semantic_view().scroll_state(n.id).expect("scroll state");
     (st.offset, st.max)
+}
+
+fn find_elem<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
+    rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key))
 }
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
@@ -230,14 +234,14 @@ fn virtual_grid_sections_eight_sections_full_width_headers_sticky_reflow_and_vir
     );
 
     // 3. Full-width header 0 spans full 800pt container width (not truncated to 720pt tracks).
-    let hdr0 = rt.find("hdr-0").expect("hdr-0 mounted");
+    let hdr0 = find_elem(&rt, "hdr-0").expect("hdr-0 mounted");
     assert!(hdr0.rect[0].abs() < 0.05, "hdr-0 x={}, expected 0", hdr0.rect[0]);
     assert!(hdr0.rect[1].abs() < 0.05, "hdr-0 y={}, expected 0", hdr0.rect[1]);
     assert!((hdr0.rect[2] - 800.0).abs() < 0.5, "hdr-0 w={}, expected 800", hdr0.rect[2]);
     assert!((hdr0.rect[3] - HEADER_H).abs() < 0.5, "hdr-0 h={}, expected {HEADER_H}", hdr0.rect[3]);
 
     // First tile of section 0 sits right below hdr-0 at col 0.
-    let t0_0 = rt.find("t-0-0").expect("t-0-0 mounted");
+    let t0_0 = find_elem(&rt, "t-0-0").expect("t-0-0 mounted");
     assert!(t0_0.rect[0].abs() < 0.05, "t-0-0 x={}", t0_0.rect[0]);
     assert!(
         (t0_0.rect[1] - (HEADER_H + GAP)).abs() < 0.5,
@@ -262,7 +266,7 @@ fn virtual_grid_sections_eight_sections_full_width_headers_sticky_reflow_and_vir
     assert_eq!(rt.stats.rebuilds, rebuilds0, "scrolling sectioned grid must record 0 rebuilds");
     assert!(rt.stats.remounts > remounts0, "scrolling sectioned grid must record remounts");
 
-    let hdr0_stuck = rt.find("hdr-0").expect("hdr-0 must stay pinned while scrolling section 0");
+    let hdr0_stuck = find_elem(&rt, "hdr-0").expect("hdr-0 must stay pinned while scrolling section 0");
     assert!(
         hdr0_stuck.rect[1].abs() < 0.5,
         "pinned hdr-0 y={}, expected 0.0",
@@ -279,14 +283,14 @@ fn virtual_grid_sections_eight_sections_full_width_headers_sticky_reflow_and_vir
     //    Section 1's header MUST start on a fresh full-width row below that partial row, and
     //    t-1-0 MUST start at col 0 below hdr-1 (NEVER in col 6 of section 0's partial row).
     let boundary_scroll = (hdr_ys_7[1] - 220.0).max(0.0);
-    rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, f64::from(boundary_scroll)));
+    rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, boundary_scroll));
     settle(&mut rt);
     let (scroll_b, _) = scroll_y_of(&rt, "scroll");
     let scroll_b = scroll_b as f32;
 
-    let last_sec0 = rt.find("t-0-250").expect("last tile of section 0 mounted");
-    let hdr1 = rt.find("hdr-1").expect("hdr-1 mounted");
-    let first_sec1 = rt.find("t-1-0").expect("first tile of section 1 mounted");
+    let last_sec0 = find_elem(&rt, "t-0-250").expect("last tile of section 0 mounted");
+    let hdr1 = find_elem(&rt, "hdr-1").expect("hdr-1 mounted");
+    let first_sec1 = find_elem(&rt, "t-1-0").expect("first tile of section 1 mounted");
 
     let expected_last_col = 250 % 7; // col 5
     let expected_last_x = expected_last_col as f32 * (CELL + GAP);
@@ -327,10 +331,10 @@ fn virtual_grid_sections_eight_sections_full_width_headers_sticky_reflow_and_vir
 
     // 6. Scroll deep into section 2: hdr-2 pins at top, hdr-0 is unmounted.
     let sec2_mid = hdr_ys_7[2] + 900.0;
-    rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, f64::from(sec2_mid)));
+    rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, sec2_mid));
     settle(&mut rt);
-    assert!(rt.find("hdr-0").is_none(), "hdr-0 must be unmounted deep in section 2");
-    let hdr2_stuck = rt.find("hdr-2").expect("hdr-2 must be pinned in section 2");
+    assert!(find_elem(&rt, "hdr-0").is_none(), "hdr-0 must be unmounted deep in section 2");
+    let hdr2_stuck = find_elem(&rt, "hdr-2").expect("hdr-2 must be pinned in section 2");
     assert!(hdr2_stuck.rect[1].abs() < 0.5, "pinned hdr-2 y={}", hdr2_stuck.rect[1]);
     assert!((hdr2_stuck.rect[2] - 800.0).abs() < 0.5, "pinned hdr-2 w={}", hdr2_stuck.rect[2]);
 
@@ -363,7 +367,7 @@ fn virtual_grid_sections_eight_sections_full_width_headers_sticky_reflow_and_vir
     );
 
     // Anchor tile stays mounted & visible after reflow.
-    let anchor_after = rt.find(&anchor_key).expect("anchor tile must remain mounted after reflow");
+    let anchor_after = find_elem(&rt, &anchor_key).expect("anchor tile must remain mounted after reflow");
     assert!(
         anchor_after.visible[2] > 0.0 && anchor_after.visible[3] > 0.0,
         "anchor tile {anchor_key} must remain visible after reflow: {:?}",
@@ -371,7 +375,7 @@ fn virtual_grid_sections_eight_sections_full_width_headers_sticky_reflow_and_vir
     );
 
     // Pinned header 2 updates to the new 420pt container width.
-    let hdr2_reflow = rt.find("hdr-2").expect("hdr-2 stays pinned after reflow");
+    let hdr2_reflow = find_elem(&rt, "hdr-2").expect("hdr-2 stays pinned after reflow");
     assert!(
         (hdr2_reflow.rect[2] - 420.0).abs() < 0.5,
         "reflowed hdr-2 w={}, expected 420.0",
@@ -412,7 +416,7 @@ fn virtual_grid_sections_eight_sections_full_width_headers_sticky_reflow_and_vir
     for _ in 0..12 {
         rt.frame(1.0 / 60.0);
     }
-    let last_tile = rt.find("t-7-248").expect("t-7-248 mounted");
+    let last_tile = find_elem(&rt, "t-7-248").expect("t-7-248 mounted");
     assert!(
         last_tile.visible[2] > 0.0 && last_tile.visible[3] > 0.0,
         "t-7-248 must be visible: {:?}",
@@ -549,8 +553,7 @@ fn virtual_grid_full_rows_multi_section_visible_no_overlap_and_resize() {
                 assert!(
                     (e.rect[1] - want_y).abs() < 0.5,
                     "w={width} {k} y={}, expected {want_y}",
-                    e.rect[1],
-                    want_y
+                    e.rect[1]
                 );
             }
         }
@@ -617,12 +620,12 @@ fn virtual_grid_sections_erased_handles_empty_sections_and_fixed_cols() {
 
     let (hdr_ys, tile_ys, _) = expected_sectioned_geometry(&COUNTS, 3, HEADER_H, CELL, GAP);
     for (sec, &want_y) in hdr_ys.iter().enumerate() {
-        let h = rt.find(&format!("eh-{sec}")).expect("erased header mounted");
+        let h = find_elem(&rt, &format!("eh-{sec}")).expect("erased header mounted");
         assert!(h.rect[0].abs() < 0.5, "eh-{sec} x={}", h.rect[0]);
         assert!((h.rect[1] - want_y).abs() < 0.5, "eh-{sec} y={}, expected {want_y}", h.rect[1]);
         assert!((h.rect[2] - 500.0).abs() < 0.5, "eh-{sec} w={}, expected 500", h.rect[2]);
     }
-    let t2_0 = rt.find("et-2-0").expect("et-2-0 mounted");
+    let t2_0 = find_elem(&rt, "et-2-0").expect("et-2-0 mounted");
     assert!(t2_0.rect[0].abs() < 0.5, "et-2-0 x={}", t2_0.rect[0]);
     assert!(
         (t2_0.rect[1] - tile_ys[2]).abs() < 0.5,
@@ -630,11 +633,136 @@ fn virtual_grid_sections_erased_handles_empty_sections_and_fixed_cols() {
         t2_0.rect[1],
         tile_ys[2]
     );
-    let t2_3 = rt.find("et-2-3").expect("et-2-3 mounted");
+    let t2_3 = find_elem(&rt, "et-2-3").expect("et-2-3 mounted");
     assert!(t2_3.rect[0].abs() < 0.5, "et-2-3 x={}", t2_3.rect[0]);
     assert!(
         (t2_3.rect[1] - (tile_ys[2] + CELL + GAP)).abs() < 0.5,
         "et-2-3 y={}",
         t2_3.rect[1]
     );
+}
+
+/// A sticky section header must end at any subsequent section header (sticky or non-sticky) so it
+/// never stays pinned over a following non-sticky section.
+#[test]
+fn sticky_section_header_ends_at_subsequent_non_sticky_section() {
+    // Bookkeeping check: sticky sec 0 (0 + 5 tiles), non-sticky sec 1 (6 + 10 tiles),
+    // sticky sec 2 (17 + 3 tiles), empty sticky sec 3 (21 + 0 tiles), non-sticky sec 4 (22 + 2 tiles).
+    let full_rows: Rc<[GridFullRow]> = Rc::from([
+        GridFullRow { item: 0, height: Some(32.0) },
+        GridFullRow { item: 6, height: Some(32.0) },
+        GridFullRow { item: 17, height: Some(32.0) },
+        GridFullRow { item: 21, height: Some(32.0) },
+        GridFullRow { item: 22, height: Some(32.0) },
+    ]);
+    let mut v = VirtualList::default();
+    v.set_estimate(96.0);
+    v.set_gap(8.0);
+    v.set_keys((0..25).map(|i| format!("k{i}")).collect(), 0, None);
+    assert!(v.set_grid_layout(4, Some(full_rows)));
+    assert!(v.set_sticky_headers(Some(Rc::from([0, 17, 21]))));
+
+    // Row indices at cols = 4:
+    // row 0: [0] hdr0 (sticky), rows 1..3: [1..6] tiles,
+    // row 3: [6] hdr1 (non-sticky), rows 4..7: [7..17] tiles,
+    // row 7: [17] hdr2 (sticky), row 8: [18..21] tiles,
+    // row 9: [21] hdr3 (sticky, empty),
+    // row 10: [22] hdr4 (non-sticky), row 11: [23..25] tiles.
+    assert_eq!(v.section_end(0), Some(v.row_end(3)));
+    assert_eq!(v.section_end(6), None);
+    assert_eq!(v.section_end(17), Some(v.row_end(9)));
+    assert_eq!(v.section_end(21), Some(v.row_end(10)));
+
+    v.place(2..6);
+    assert_eq!(v.pinned_header, Some(0));
+    v.place(3..8);
+    assert_eq!(v.pinned_header, None);
+    v.place(5..9);
+    assert_eq!(v.pinned_header, None);
+    v.place(8..12);
+    assert_eq!(v.pinned_header, Some(17));
+    v.place(11..12);
+    assert_eq!(v.pinned_header, None);
+
+    // End-to-end headless Runtime check with mixed sticky / non-sticky / sticky sections.
+    const COUNTS: [usize; 3] = [60, 80, 60];
+    const CELL: f32 = 96.0;
+    const HEADER_H: f32 = 32.0;
+    const GAP: f32 = 8.0;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let specs = [
+            GridSection::new(COUNTS[0]).header_height(HEADER_H).sticky(),
+            GridSection::new(COUNTS[1]).header_height(HEADER_H),
+            GridSection::new(COUNTS[2]).header_height(HEADER_H).sticky(),
+        ];
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("grid")
+                    .w_full()
+                    .gap(GAP)
+                    .virtual_overscan(0.5, 0.25)
+                    .virtual_grid_sections(
+                        specs,
+                        (CELL, CELL),
+                        |_: &(), item| match item {
+                            GridSectionItem::Header(sec) => Cow::Owned(format!("mh-{sec}")),
+                            GridSectionItem::Tile { section, index } => {
+                                Cow::Owned(format!("mt-{section}-{index}"))
+                            }
+                        },
+                        |_: &(), item| match item {
+                            GridSectionItem::Header(sec) => {
+                                row().w_full().h(HEADER_H).child(text(format!("Mixed {sec}")))
+                            }
+                            GridSectionItem::Tile { section, index } => {
+                                el().size(CELL, CELL).child(text(format!("{section}:{index}")))
+                            }
+                        },
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (800.0, 600.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let (hdr_ys, _, _) = expected_sectioned_geometry(&COUNTS, 7, HEADER_H, CELL, GAP);
+
+    // Inside sticky section 0: mh-0 pins at y=0.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 300.0));
+    settle(&mut rt);
+    let mh0 = find_elem(&rt, "mh-0").expect("mh-0 pinned in section 0");
+    assert!(mh0.rect[1].abs() < 0.5, "mh-0 y={}, expected 0.0", mh0.rect[1]);
+
+    // Just past non-sticky section 1's header (overscan still touches section 0):
+    // mh-0 must already be pushed completely above the viewport, never pinned over section 1.
+    let sec1_near = hdr_ys[1] + 50.0;
+    rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, sec1_near));
+    settle(&mut rt);
+    if let Some(mh0_past) = find_elem(&rt, "mh-0") {
+        assert!(
+            mh0_past.rect[1] + mh0_past.rect[3] <= 0.5 && mh0_past.visible[3] <= 0.0,
+            "mh-0 must not stay pinned over non-sticky section 1: rect={:?} visible={:?}",
+            mh0_past.rect,
+            mh0_past.visible
+        );
+    }
+
+    // Deep inside non-sticky section 1: mh-0 and non-sticky mh-1 are both unmounted.
+    let sec1_deep = hdr_ys[1] + 600.0;
+    rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, sec1_deep));
+    settle(&mut rt);
+    assert!(find_elem(&rt, "mh-0").is_none(), "mh-0 must unmount deep in non-sticky section 1");
+    assert!(find_elem(&rt, "mh-1").is_none(), "non-sticky mh-1 must not pin");
+
+    // Inside sticky section 2: mh-2 pins cleanly at y=0.
+    let sec2_mid = hdr_ys[2] + 300.0;
+    rt.update(move |_, tx| tx.scroll_to_instant("scroll", 0.0, sec2_mid));
+    settle(&mut rt);
+    let mh2 = find_elem(&rt, "mh-2").expect("mh-2 pinned in section 2");
+    assert!(mh2.rect[1].abs() < 0.5, "mh-2 y={}, expected 0.0", mh2.rect[1]);
 }

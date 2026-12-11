@@ -180,6 +180,16 @@ impl GridRowMap {
         self.is_active() && self.breaks.binary_search_by_key(&item, |b| b.item).is_ok()
     }
 
+    /// Item index of the first full-width row strictly after `item` (`O(log S)`).
+    #[inline]
+    pub(crate) fn next_full_row_after(&self, item: usize) -> Option<usize> {
+        if !self.is_active() {
+            return None;
+        }
+        let pos = self.breaks.partition_point(|b| b.item <= item);
+        self.breaks.get(pos).map(|b| b.item)
+    }
+
     /// Initial estimated height configured for full-width row `row`, if any (`O(log S)`).
     #[inline]
     pub(crate) fn full_row_height(&self, row: usize) -> Option<f32> {
