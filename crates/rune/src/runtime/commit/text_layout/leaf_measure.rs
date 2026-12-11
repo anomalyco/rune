@@ -200,7 +200,7 @@ fn compute_layout_inner(
                     spec.max_lines as usize,
                     parley::Alignment::Start,
                 ))
-            } else if text.has_measurer() && spec.spans.is_empty() {
+            } else if text.has_measurer() && spec.spans.is_empty() && !nodes[i].has_unmasked_secret() {
                 let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
                 let tw = if spec.wrap {
                     match avail.width {

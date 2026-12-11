@@ -10,6 +10,7 @@ mod atoms;
 mod custom;
 mod deco;
 mod field;
+mod redacted;
 
 use super::*;
 use super::super::*;
@@ -521,9 +522,13 @@ impl RuntimeCore {
         }
 
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
+        let redacted = self.tree.node_is_secure(i);
+        let unmasked_secret = redacted && self.tree.nodes[i].has_unmasked_text_if_secure();
 
         // Block backgrounds, block markers & line fills.
-        self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, color, clip);
+        if !redacted {
+            self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, color, clip);
+        }
 
         // Field placeholder, selection, composition underlines, spellcheck, extra carets.
         self.paint.extra_carets_scratch.clear();
@@ -537,7 +542,7 @@ impl RuntimeCore {
             &mut active_caret, &mut selected_ink,
         );
 
-        let rows = {
+        let (rows, has_fx, has_grad, base_style) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
@@ -549,36 +554,20 @@ impl RuntimeCore {
             if let TextLayout::Paragraphs(p) = laid && p.waiting() {
                 self.paint.text_rows.insert(n.id, (rows.start, rows.end));
             }
-            rows
+            (rows, spec.has_glyph_effects(), spec.has_text_gradient(), spec.style)
         };
 
         // Span backgrounds, highlights, underline/strikethrough/overline decorations, inline icons/images.
-        self.snapshot_text_decorations(
-            i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
-        );
-
-        // Selectable read-only marks, selection, and browse caret.
-        self.snapshot_selectable_text(
-            i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
-            sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
-        );
-
-        // Shaped UTF-8 text runs (diagnostics for text effects / gradients).
-        let (has_fx, has_grad, redacted, base_style) = {
-            let n = &self.tree.nodes[i];
-            let Some(spec) = &n.text() else {
-                if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                    rec.pop_one();
-                }
-                return;
-            };
-            (
-                spec.has_glyph_effects(),
-                spec.has_text_gradient(),
-                spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure()),
-                spec.style,
-            )
-        };
+        if !redacted {
+            self.snapshot_text_decorations(
+                i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
+            );
+            // Selectable read-only marks, selection, and browse caret.
+            self.snapshot_selectable_text(
+                i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
+                sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
+            );
+        }
         if has_fx {
             self.paint.snapshot_warn("text_effect", key.as_deref());
         }
@@ -622,7 +611,9 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
         };
-        if !lands {
+        if !lands && unmasked_secret {
+            self.snapshot_redacted_text_runs(i, &key, x0, x1, y0, y1, off, glide, s, inv_s, tk, o, color, clip, base_style, &base_family);
+        } else if !lands {
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) {
                 let reveal = if spec.cold.advance_in.is_none() {

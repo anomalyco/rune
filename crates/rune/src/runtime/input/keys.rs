@@ -718,11 +718,12 @@ impl RuntimeCore {
         if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
             return Some(l);
         }
+        let allow_custom = !n.has_unmasked_secret();
         let ins = self.tree.tables.node_inset(n);
         let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
         spec.replace_content(n.input.as_ref()?.edit.display().0.into());
         let input = spec.as_text_input(s, false);
-        if self.text.has_measurer() && spec.spans.is_empty() {
+        if allow_custom && self.text.has_measurer() && spec.spans.is_empty() {
             let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
             let pw = crate::runtime::commit::text_layout::plain_wrap(&spec);
             if let Some(custom) = self.text.try_layout_custom(&input, tw, pw, line_alignment(&spec), spec.exact_lines, s) {

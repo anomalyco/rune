@@ -283,7 +283,9 @@ impl RuntimeCore {
         }
 
         // Spellcheck markers (emit flat underline rect with `role: "spelling"`).
-        if let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, read_only, departing, shown_bytes) {
+        if !self.tree.node_is_secure(i)
+            && let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, read_only, departing, shown_bytes)
+        {
             let n = &self.tree.nodes[i];
             let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else { return };
             let (flow, e) = (laid.view(), &inp.edit);

@@ -313,6 +313,27 @@ impl Node {
             || self.text().is_some_and(|t| t.redacted)
             || self.input.as_ref().is_some_and(|i| i.edit.is_secure())
     }
+    /// Whether this node's laid-out text holds unmasked secret plaintext rather than plain
+    /// non-secret text or a hidden bullet mask.
+    ///
+    /// Hidden secure fields and hidden secure labels hold only masked bullets (`'•'`) and return
+    /// `false`. Revealed secure fields, revealed secure labels, and non-masked text inside a
+    /// `.secure()` ancestor return `true` so external measurers and snapshots never see plaintext.
+    pub(crate) fn has_unmasked_secret(&self) -> bool {
+        (self.in_secure() || self.is_secure()) && self.has_unmasked_text_if_secure()
+    }
+    /// Assuming this node is secure (itself or via an ancestor), whether its laid-out text holds
+    /// unmasked plaintext rather than a hidden bullet mask.
+    pub(crate) fn has_unmasked_text_if_secure(&self) -> bool {
+        let Some(spec) = self.text() else {
+            return false;
+        };
+        if let Some(inp) = self.input.as_deref() {
+            !inp.edit.is_masked()
+        } else {
+            !(spec.redacted && !spec.cold.secure_revealed)
+        }
+    }
     /// Whether a press, hover or drag can go to this node itself.
     pub(in crate::runtime) fn has_primary_handler(&self) -> bool {
         self.handlers.get().is_some_and(crate::el::Handlers::has_primary)

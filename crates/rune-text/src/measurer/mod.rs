@@ -108,8 +108,10 @@ pub enum LineEnd {
 
 /// Input parameters passed to [`TextMeasurer::layout`].
 ///
-/// For secure/redacted fields, `display` contains only the masked display string (such as
-/// `"••••"`), never the underlying secret value.
+/// For hidden secure/redacted fields, `display` contains only the masked display string (such as
+/// `"••••"` or `"••••••••••••"`), never the underlying secret value. Revealed secure fields,
+/// revealed secure labels, and text inside secure subtrees bypass [`TextMeasurer`] completely
+/// and are shaped strictly by Rune's built-in shaper.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
 pub struct TextMeasureRequest<'a> {
@@ -264,6 +266,13 @@ pub(super) fn non_neg_finite(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
+/// Defense-in-depth: a `redacted` input may cross [`TextMeasurer`] only when its `content`
+/// holds masked display characters (bullets and truncation ellipses), never raw secret plaintext.
+#[inline]
+fn is_masked_redacted_display(content: &str) -> bool {
+    content.chars().all(|c| matches!(c, '•' | '…' | '.'))
+}
+
 /// Whether `spec` at `align` is a plain-text leaf eligible for [`TextMeasurer`].
 ///
 /// Leaves whose paragraph base direction resolves to RTL fall back to Parley because
@@ -271,7 +280,8 @@ pub(super) fn non_neg_finite(v: f32) -> f32 {
 /// [`crate::TextFlow::Custom`] always reports LTR flow.
 #[inline]
 fn is_plain_measurable(spec: &TextInput<'_>, align: Alignment) -> bool {
-    align != Alignment::Justify
+    (!spec.redacted || is_masked_redacted_display(spec.content))
+        && align != Alignment::Justify
         && spec.base() != parley::BaseDirection::Rtl
         && spec.spans.is_empty()
         && spec.pills.is_empty()
