@@ -8,6 +8,7 @@ use crate::tok::TextStyle;
 
 mod decorations;
 mod flags;
+mod path;
 mod ranges;
 mod shared_spans;
 mod storage;
@@ -15,6 +16,7 @@ mod style_ref;
 mod text_str;
 
 pub use decorations::{LineFill, TextShadow, TextStroke};
+pub use path::{TextAnchor, TextPath};
 pub(crate) use decorations::{Elide, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_STROKE_WIDTH};
 pub(crate) use flags::{TextDir, TextDirEvent, TextFlags, step_text_dir};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
@@ -419,7 +421,7 @@ impl TextSpec {
     /// Like [`Self::by_paragraph`], inspecting an already-resolved `content` slice.
     pub(crate) fn by_paragraph_for(&self, content: &str, input: bool) -> bool {
         (input || self.by_line) && !self.redacted && !self.truncate && !self.truncate_fade
-            && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
+            && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none() && self.cold.text_path.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()

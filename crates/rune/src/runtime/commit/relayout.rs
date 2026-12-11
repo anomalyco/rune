@@ -425,6 +425,15 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
     if spec.positioned().is_some() {
         return finish_text_layout(n, None, None, text.text_epoch());
     }
+    if spec.has_text_path() {
+        let layout = text.layout_for_spec(
+            &spec.as_text_input(scale, false),
+            scale,
+            None,
+            parley::Alignment::Start,
+        );
+        return finish_text_layout(n, Some(TextLayout::Single(layout)), None, text.text_epoch());
+    }
     // A cell of a run draws from the run's layout (and keeps it cached) instead of its own.
     let run = spec.cold.advance_in.as_ref().map(|(run, at)| (text.run_layout(run, spec.style, scale), *at));
     if let Some((r, _)) = run.filter(|(r, at)| r.x(*at).is_some()) {

@@ -112,6 +112,7 @@ mod text_indent;
 mod text_keys;
 mod text_line_height_mode;
 mod text_no_wrap_range;
+mod text_path;
 mod text_quads;
 mod text_range_projection;
 mod text_rebreak;

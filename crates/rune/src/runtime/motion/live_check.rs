@@ -353,6 +353,7 @@ impl NodePrint {
                 (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
             }), None),
             ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
+            ("text path", |t| key(|h| t.cold.text_path.as_deref().map(crate::TextPath::hash_bits).hash(h)), None),
             ("span styles", |t| key(|h| t.cold.span_styles.hash(h)), None),
             ("font features", |t| key(|h| t.cold.font_features.hash(h)), None),
             ("mono tab columns", |t| u64::from(t.cold.mono_tab_columns.get()), None),

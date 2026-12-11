@@ -222,6 +222,48 @@ impl El {
         self
     }
 
+    /// Lays out this single-line, non-selectable text element along a [`TextPath`](crate::TextPath).
+    ///
+    /// Shapes text through Rune's own font resolution, fallback, spans, and
+    /// [`TextStyle`](crate::TextStyle), placing each shaped cluster at its advance midpoint along
+    /// the path, rotating glyphs to the path's forward tangent, clipping clusters whose midpoint
+    /// falls outside `0..=path_length`, and exposing one accessibility text node without per-glyph
+    /// offscreen layers. Ignored on non-text elements and editable text fields.
+    #[inline]
+    pub fn text_path(mut self, path: crate::el::TextPath) -> Self {
+        self.set_text_path(Some(path));
+        self
+    }
+
+    /// [`El::text_path`] in place; pass `None` to restore normal horizontal text layout.
+    #[inline]
+    pub fn set_text_path(&mut self, path: Option<crate::el::TextPath>) -> &mut Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        if let Some(t) = &mut self.text {
+            if let Some(path) = path {
+                t.selectable = false;
+                t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
+                let next = Some(Box::new(path));
+                let changed = match (&t.cold.text_path, &next) {
+                    (Some(a), Some(b)) => !a.eq_bits(b),
+                    _ => true,
+                };
+                if changed {
+                    t.cold.text_path = next;
+                }
+            } else if let Some(rare) = t
+                .cold
+                .get_mut_if_some()
+                .and_then(|c| c.rare.get_mut_if_some())
+            {
+                rare.text_path = None;
+            }
+        }
+        self
+    }
+
     /// A filled disc in a list's outside marker column. The column's inline end is where the
     /// item's text begins; its top is the top of the first line. Its width, and thus wrapping,
     /// is up to the caller. The disc's diameter and inset resolve from the primary font's

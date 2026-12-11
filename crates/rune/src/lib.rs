@@ -140,13 +140,13 @@ pub use el::{
     ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec,
     ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
-    SystemContextMenuBuildHandler, TextGeometryLine, TextHelp, TextShadow, TextStr, TextStroke,
-    TouchHandler, Tx, TxHandler, ValueHandler, VirtualItems, VisibleRows, VisibleRowsDetailHandler,
-    VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect, anchor_rect_in, auto_grow, canvas,
-    canvas_live, canvas_vector, canvas_vector_fit, canvas_with, canvas_with_live, col, edit_access,
-    edit_access_opt, effect, el, grid, hairline, icon, lottie, lottie_fit, lottie_static,
-    positioned_text, rich, rich_shared, row, rule, secret_edit_access, secret_edit_access_opt,
-    secret_input, spacer, text, text_input, text_static,
+    SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
+    TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualItems, VisibleRows,
+    VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
+    anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
+    canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
+    lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,
+    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
 };
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
@@ -409,7 +409,7 @@ pub use session_lock::{SessionLockEvent, SessionLockHandle, session_lock_support
 pub use shape::{
     Area, DEFAULT_DIAGRAM_PATH_TOLERANCE, DEFAULT_MITER_LIMIT, DiagramPaintKind, DiagramPathKey,
     DiagramPathSpec, DiagramPathTransform, FillRule, Gradient as ShapeGradient, LineCap, LineJoin,
-    Path, PathBackendChoice, PathBudget, PathCommand, PathFallbackReason, Shape, StrokeStyle,
+    Path, PathBackendChoice, PathBudget, PathCommand, PathFallbackReason, PathSample, Shape, StrokeStyle,
 };
 pub use share::{Share, ShareError, ShareResult, SharedContent};
 pub use shortcuts::{

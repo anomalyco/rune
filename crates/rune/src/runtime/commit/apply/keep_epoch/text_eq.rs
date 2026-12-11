@@ -74,7 +74,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         source_uncopied, a11y_replacements, source_a11y_replacements,
         span_styles, font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
-        text_stroke, text_shadows, code_block_style, text_gradient,
+        text_stroke, text_shadows, code_block_style, text_gradient, text_path,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
     opt_box_eq(&a.source, source)
@@ -136,6 +136,11 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && a.text_shadows == *text_shadows
         && a.code_block_style == *code_block_style
         && opt_box_eq(&a.text_gradient, text_gradient)
+        && match (&a.text_path, text_path) {
+            (None, None) => true,
+            (Some(pa), Some(pb)) => pa.eq_bits(pb),
+            _ => false,
+        }
 }
 
 fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::Cold<crate::el::TextCold>) -> bool {

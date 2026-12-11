@@ -143,6 +143,15 @@ fn compute_layout_inner(
                 });
                 return Size { width: known.width.unwrap_or(iw), height: known.height.unwrap_or(ih) };
             }
+            if let Some(tp) = spec.text_path() {
+                let [iw, ih] = tp.view_box_size().unwrap_or_else(|| {
+                    tp.path().bounds().map_or([0.0, 0.0], |[bx, by, bw, bh]| {
+                        let min_h = spec.style.line_px().max(spec.style.size).max(0.0);
+                        [(bx + bw).max(0.0), (by + bh).max(min_h).max(0.0)]
+                    })
+                });
+                return Size { width: known.width.unwrap_or(iw), height: known.height.unwrap_or(ih) };
+            }
             // `known` is the border box; `avail` is already the content box (known or styled
             // size, clamped, less padding and border), which is what `lay_out_text` wraps at.
             let w = if spec.wrap {

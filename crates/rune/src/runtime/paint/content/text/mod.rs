@@ -5,6 +5,7 @@ mod effects;
 mod field;
 mod glyphs;
 mod gradient;
+mod path;
 
 pub(in crate::runtime) use gradient::GradientGlyphCache;
 
@@ -86,11 +87,12 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
         let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
+        let has_path = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_path);
         let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || rigid_gliding);
         let (glide, off) = if can_subpx_glide {
             let ox = r[0] - r[0].round();
             let oy = r[1] - r[1].round();
-            let eps = if !has_grad && self.text.draws_outline_glides() {
+            let eps = if !has_grad && !has_path && self.text.draws_outline_glides() {
                 1.0 / 256.0
             } else {
                 1.0 / 64.0
@@ -106,7 +108,7 @@ impl RuntimeCore {
             && (scale_motion != ScaleMotion::Still
                 || rotated
                 || (self.text.outline_gliding() && subpx_glide));
-        let place_masks = if has_grad {
+        let place_masks = if has_grad || has_path {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false
         } else {
@@ -197,23 +199,27 @@ impl RuntimeCore {
             ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades, loop_vis,
             input_caret, caret: None, selected_ink: None, rows: 0.0..0.0, inline_image_wake: None,
         };
-        self.paint_block_and_line_fills(&leaf);
-        self.paint_text_field(&mut leaf);
-        {
-            let n = &self.tree.nodes[i];
-            let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
-                self.text.set_emit(crate::text::outline::Emit::Atlas);
-                return None;
-            };
-            leaf.rows = crate::runtime::text_fill::visible_text_rows(spec, rest_origin[1], shown, tk, raster, s);
-            if let crate::text::TextLayout::Paragraphs(p) = laid && p.waiting() {
-                self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
+        if has_path {
+            self.paint_text_path_glyphs(&leaf, glyph_count);
+        } else {
+            self.paint_block_and_line_fills(&leaf);
+            self.paint_text_field(&mut leaf);
+            {
+                let n = &self.tree.nodes[i];
+                let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
+                    self.text.set_emit(crate::text::outline::Emit::Atlas);
+                    return None;
+                };
+                leaf.rows = crate::runtime::text_fill::visible_text_rows(spec, rest_origin[1], shown, tk, raster, s);
+                if let crate::text::TextLayout::Paragraphs(p) = laid && p.waiting() {
+                    self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
+                }
             }
+            self.paint_text_decorations(&mut leaf, &link_fx);
+            self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
+            self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
+            self.paint_text_carets(&leaf);
         }
-        self.paint_text_decorations(&mut leaf, &link_fx);
-        self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
-        self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
-        self.paint_text_carets(&leaf);
         if self.paint.is_capturing_retained() {
             self.record_captured_text_coverage(&leaf);
         }

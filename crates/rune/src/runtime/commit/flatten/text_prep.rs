@@ -68,6 +68,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.line_layouts(..)`")
     } else if t.cold.text_columns.is_active() {
         Some("it has `.text_columns(..)`")
+    } else if t.cold.text_path.is_some() {
+        Some("it has `.text_path(..)`")
     } else {
         None
     }
@@ -183,6 +185,18 @@ pub(super) fn prepare_text(
             t.conceal();
         }
     }
+    if input.is_none()
+        && text.as_deref().is_some_and(TextSpec::has_text_path)
+        && let Some(t) = text
+    {
+        t.selectable = false;
+        t.flags.set(crate::el::TextFlags::SELECTABLE_CURSOR, false);
+        t.wrap = false;
+        t.truncate = false;
+        t.truncate_fade = false;
+        t.max_lines = 0;
+        t.by_line = false;
+    }
     if text.as_deref().and_then(TextSpec::positioned).is_some() {
         return text_measure_key(text.as_deref(), input, scale);
     }
@@ -231,6 +245,7 @@ pub(super) fn text_measure_key(
         ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
         ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets)
         ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts)
+        ^ t.text_path().map_or(0, |tp| tp.hash_bits() ^ 0x7465_7874_7061_7468)
         ^ super::super::text_layout::placeholder_measure_key(input, t, scale).rotate_left(29));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
     let secure_measure = text.is_some_and(|t| t.redacted);

@@ -324,7 +324,7 @@ impl paint_state::PaintState {
                     || t.cold.get().is_some_and(|tc| {
                         !tc.helps.is_empty() || !tc.links.is_empty() || !tc.line_layouts.is_empty()
                             || tc.live.is_some() || tc.advance_in.is_some() || !tc.highlights.is_empty()
-                            || !tc.pills.is_empty() || !tc.inline_boxes.is_empty() || tc.text_gradient.is_some()
+                            || !tc.pills.is_empty() || !tc.inline_boxes.is_empty() || tc.text_gradient.is_some() || tc.text_path.is_some()
                             || !tc.strikes.is_empty() || !tc.double_strikes.is_empty()
                             || !tc.double_underlines.is_empty() || !tc.overlines.is_empty()
                             || !tc.text_decorations.is_empty()
