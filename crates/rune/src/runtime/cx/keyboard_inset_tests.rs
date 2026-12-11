@@ -17,7 +17,7 @@ fn focus_key<S: 'static>(rt: &mut Runtime<S>, key: &str) {
     let (x, y) = rt.find(key).expect("key exists");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    drop(rt.frame(0.0));
+    _ = rt.frame(0.0);
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn zero_duration_and_reduced_motion_snap_keyboard_inset_immediately() {
     let mut rt = Runtime::new(
         (),
         |_: &(), cx: &mut Cx<()>| {
-            drop(cx.keyboard_inset());
+            _ = cx.keyboard_inset();
             el().size(393.0, 852.0)
         },
         (393.0, 852.0),
@@ -301,16 +301,16 @@ fn on_drag_mode_dismisses_keyboard_and_blurs_focused_field_while_none_keeps_it_o
         Env::default(),
     );
     rt_none.window_focus(true);
-    drop(rt_none.frame(0.0));
+    _ = rt_none.frame(0.0);
     focus_key(&mut rt_none, "composer");
     assert!(rt_none.state.focused);
     rt_none.set_keyboard_inset(312.0);
-    drop(rt_none.frame(0.0));
+    _ = rt_none.frame(0.0);
 
     rt_none.touch(1, TouchPhase::Started, 100.0, 300.0, 0.0);
     rt_none.touch(1, TouchPhase::Moved, 100.0, 340.0, 0.016);
     rt_none.touch(1, TouchPhase::Ended, 100.0, 340.0, 0.032);
-    drop(rt_none.frame(0.016));
+    _ = rt_none.frame(0.016);
     assert!(!rt_none.keyboard_dismiss_requested());
     assert_eq!(rt_none.keyboard_inset(), 312.0);
     assert!(rt_none.state.focused);
@@ -329,11 +329,11 @@ fn on_drag_mode_dismisses_keyboard_and_blurs_focused_field_while_none_keeps_it_o
             Env::default(),
         );
         rt.window_focus(true);
-        drop(rt.frame(0.0));
+        _ = rt.frame(0.0);
         focus_key(&mut rt, "composer");
         assert!(rt.state.focused);
         rt.set_keyboard_inset(312.0);
-        drop(rt.frame(0.0));
+        _ = rt.frame(0.0);
 
         rt.touch(1, TouchPhase::Started, 100.0, 200.0, 0.0);
         rt.touch(1, TouchPhase::Moved, 100.0, 230.0, 0.016);
@@ -347,7 +347,7 @@ fn on_drag_mode_dismisses_keyboard_and_blurs_focused_field_while_none_keeps_it_o
         assert!(rt.keyboard_inset() > 0.0 && rt.keyboard_inset() < 312.0);
 
         rt.touch(1, TouchPhase::Ended, 100.0, 230.0, 0.066);
-        drop(rt.frame(0.30));
+        _ = rt.frame(0.30);
         assert!(!rt.core().host.keyboard_inset_animating());
         assert_eq!(rt.keyboard_inset(), 0.0);
     }
@@ -367,10 +367,10 @@ fn interactive_mode_tracks_finger_across_keyboard_edge_and_dismisses_or_restores
         Env::default(),
     );
     rt.window_focus(true);
-    drop(rt.frame(0.0));
+    _ = rt.frame(0.0);
     focus_key(&mut rt, "composer");
     rt.set_keyboard_inset(312.0);
-    drop(rt.frame(0.0));
+    _ = rt.frame(0.0);
 
     // 1. Drag downward across keyboard top edge (852 - 312 = 540), release ABOVE midpoint -> restore.
     rt.touch(1, TouchPhase::Started, 100.0, 400.0, 0.0);
@@ -381,7 +381,7 @@ fn interactive_mode_tracks_finger_across_keyboard_edge_and_dismisses_or_restores
     rt.touch(1, TouchPhase::Moved, 100.0, 600.0, 0.50);
     assert!(rt.keyboard_interactive_dismiss_active());
     assert!((rt.keyboard_inset() - 252.0).abs() < 1e-2);
-    drop(rt.frame(0.016));
+    _ = rt.frame(0.016);
     assert!((rt.keyboard_inset() - 252.0).abs() < 1e-2);
 
     // Slow release at y=600 (inset 252 > 156 midpoint): restores smoothly without dismissing.
@@ -392,7 +392,7 @@ fn interactive_mode_tracks_finger_across_keyboard_edge_and_dismisses_or_restores
     assert!(rt.frame(0.02));
     assert!(rt.keyboard_inset() > 252.0 && rt.keyboard_inset() < 312.0);
     assert!(rt.state.focused, "restored drag must keep field focused");
-    drop(rt.frame(0.30));
+    _ = rt.frame(0.30);
     assert!(!rt.core().host.keyboard_inset_animating());
     assert_eq!(rt.keyboard_inset(), 312.0);
 
@@ -410,7 +410,7 @@ fn interactive_mode_tracks_finger_across_keyboard_edge_and_dismisses_or_restores
     assert!(rt.frame(0.02));
     assert!(!rt.state.focused, "dismissed drag blurs focused field");
     assert!(rt.keyboard_inset() > 0.0 && rt.keyboard_inset() < 112.0);
-    drop(rt.frame(0.30));
+    _ = rt.frame(0.30);
     assert!(!rt.core().host.keyboard_inset_animating());
     assert_eq!(rt.keyboard_inset(), 0.0);
 }
@@ -429,10 +429,10 @@ fn interactive_mode_fast_downward_flick_dismisses_and_cancelled_touch_restores()
         Env::default(),
     );
     rt.window_focus(true);
-    drop(rt.frame(0.0));
+    _ = rt.frame(0.0);
     focus_key(&mut rt, "composer");
     rt.set_keyboard_inset(312.0);
-    drop(rt.frame(0.0));
+    _ = rt.frame(0.0);
 
     // Cancelled touch past midpoint restores instead of dismissing.
     rt.touch(1, TouchPhase::Started, 100.0, 400.0, 0.0);
@@ -442,7 +442,7 @@ fn interactive_mode_fast_downward_flick_dismisses_and_cancelled_touch_restores()
     rt.touch(1, TouchPhase::Cancelled, 100.0, 760.0, 0.10);
     assert!(!rt.keyboard_dismiss_requested());
     assert_eq!(rt.keyboard_inset_target(), 312.0);
-    drop(rt.frame(0.30));
+    _ = rt.frame(0.30);
     assert!(!rt.core().host.keyboard_inset_animating());
     assert_eq!(rt.keyboard_inset(), 312.0);
     assert!(rt.state.focused);
@@ -455,7 +455,7 @@ fn interactive_mode_fast_downward_flick_dismisses_and_cancelled_touch_restores()
     rt.touch(2, TouchPhase::Ended, 100.0, 600.0, 1.09);
     assert!(rt.take_keyboard_dismiss_request());
     assert_eq!(rt.keyboard_inset_target(), 0.0);
-    drop(rt.frame(0.30));
+    _ = rt.frame(0.30);
     assert!(!rt.core().host.keyboard_inset_animating());
     assert_eq!(rt.keyboard_inset(), 0.0);
     assert!(!rt.state.focused);

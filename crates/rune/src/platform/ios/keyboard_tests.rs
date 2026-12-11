@@ -111,7 +111,7 @@ fn notification_parser_extracts_begin_end_duration_and_curve() {
 #[test]
 fn ios_machine_emits_animated_keyboard_inset_and_snaps_under_reduced_motion_or_zero_duration() {
     let mut s = State::default();
-    drop(step(
+    _ = step(
         &mut s,
         Event::WindowAttached {
             viewport: (393.0, 852.0),
@@ -119,8 +119,8 @@ fn ios_machine_emits_animated_keyboard_inset_and_snaps_under_reduced_motion_or_z
             dark: true,
             safe_area: [59.0, 0.0, 34.0, 0.0],
         },
-    ));
-    drop(step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }));
+    );
+    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
 
     // Normal UIKit notification emits AnimateKeyboardInset and wakes display link.
     let fx: Vec<_> = step(
@@ -146,7 +146,7 @@ fn ios_machine_emits_animated_keyboard_inset_and_snaps_under_reduced_motion_or_z
         ]
     );
     assert_eq!(s.keyboard_inset, 312.0);
-    drop(step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }));
+    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
 
     // Zero-duration hide snaps via SetKeyboardInset.
     let snap: Vec<_> = step(
@@ -161,11 +161,11 @@ fn ios_machine_emits_animated_keyboard_inset_and_snaps_under_reduced_motion_or_z
     .into_iter()
     .collect();
     assert_eq!(snap, vec![Effect::SetKeyboardInset(0.0), Effect::StartDisplayLink]);
-    drop(step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }));
+    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
 
     // Reduce Motion enabled: even positive-duration notification snaps via SetKeyboardInset.
-    drop(step(&mut s, Event::ReduceMotionChanged(true)));
-    drop(step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }));
+    _ = step(&mut s, Event::ReduceMotionChanged(true));
+    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
     let rm: Vec<_> = step(
         &mut s,
         Event::KeyboardInsetAnimated {
@@ -199,11 +199,11 @@ fn session_manager_dismiss_active_resigns_once_and_reopens_on_field_tap() {
         crate::Env::default(),
     );
     rt.window_focus(true);
-    drop(rt.frame(0.0));
+    _ = rt.frame(0.0);
     let (x, y) = rt.find("f").expect("field key exists");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    drop(rt.frame(0.0));
+    _ = rt.frame(0.0);
 
     let mut mgr = SessionManager::default();
     let open = mgr.sync(sample_runtime(rt.core_mut()));
