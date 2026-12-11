@@ -351,11 +351,28 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
     let mut rt_a = make_window(imgs[0..4].to_vec());
     let mut rt_b = make_window(imgs[0..4].to_vec());
 
-    // First draw in BOTH windows: 0 UI-thread texture creates and 0 UI-thread writes!
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
+            blits_before,
+            "all 32 off-thread Shared Metal head & tail uploads must open 0 MTLBlitCommandEncoders"
+        );
+    }
+
+    // First draw in BOTH windows: 0 UI-thread texture creates, 0 UI-thread writes, and 0 upload blits!
     let _reset = rune_render::take_image_upload_thread_counters();
     rt_a.frame(0.0);
-    r_a.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_a, &mut rt_a);
+    r_a.upload_images(&gpu.device, &gpu.queue, &mut rt_a.images);
     rt_b.frame(0.0);
+    r_b.upload_images(&gpu.device, &gpu.queue, &mut rt_b.images);
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
+            blits_before,
+            "binding shared tails & heads in both windows must open 0 MTLBlitCommandEncoders"
+        );
+    }
+    r_a.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_a, &mut rt_a);
     r_b.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_b, &mut rt_b);
     let first_ui = rune_render::take_image_upload_thread_counters();
     assert_eq!(first_ui.textures_created, 0, "UI thread must create 0 image textures");
@@ -389,10 +406,13 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
     }
 
     if rune_gpu::uses_shared_textures(&gpu.device) {
+        // Exactly 3 blits across the whole test: one `Offscreen::copy` readback per
+        // `render_runtime_to_offscreen` call (r_a frame 0, r_b frame 0, r_a steady frame) —
+        // zero image-upload or draw-path `MTLBlitCommandEncoder`s!
         assert_eq!(
-            rune_gpu::metal_blit_encoders_created(),
-            blits_before,
-            "Apple Silicon Shared Metal image uploads must open 0 MTLBlitCommandEncoders"
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device) - blits_before,
+            3,
+            "only the 3 Offscreen::copy readbacks may open MTLBlitCommandEncoders (0 for image uploads/draws)"
         );
     }
 
@@ -439,7 +459,7 @@ fn batched_offthread_uploads_coalesce_command_encoders() {
 
     if rune_gpu::uses_shared_textures(&gpu.device) {
         assert_eq!(
-            rune_gpu::metal_blit_encoders_created(),
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
             blits_before,
             "Shared Metal path must open 0 blit encoders"
         );

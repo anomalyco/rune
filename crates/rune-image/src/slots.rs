@@ -188,7 +188,7 @@ impl Slots {
     }
 
     /// Hash lookups performed since the table was made, so tests can verify single-probe hits.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub(crate) fn probes(&self) -> usize {
         self.probes.0.load(std::sync::atomic::Ordering::Relaxed)
     }

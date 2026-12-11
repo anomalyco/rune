@@ -61,7 +61,6 @@ impl Shared {
         }
     }
 
-    #[cfg(test)]
     pub(in super::super) fn blit_encoders(&self) -> u64 {
         self.blit_encoders.load(Ordering::Relaxed)
     }

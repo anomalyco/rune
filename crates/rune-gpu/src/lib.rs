@@ -132,6 +132,21 @@ pub fn metal_blit_encoders_created() -> u64 {
     }
 }
 
+/// Per-device count of `MTLBlitCommandEncoder` instances created on `device` when it belongs to
+/// Rune's native Metal backend (0 otherwise).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn metal_device_blit_encoders_created(device: &wgpu::Device) -> u64 {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::device_blit_encoders_created(device)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        0
+    }
+}
+
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one
 /// clear line (or use wgpu's noop backend when `test-gpu-noop` is enabled for non-pixel tests)

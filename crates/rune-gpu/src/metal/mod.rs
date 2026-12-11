@@ -279,6 +279,14 @@ pub fn blit_encoders_created() -> u64 {
     submit::blit_encoders_created()
 }
 
+/// Per-device count of `MTLBlitCommandEncoder` instances created on `device` when it belongs to
+/// Rune's native Metal backend (0 otherwise).
+pub fn device_blit_encoders_created(device: &wgpu::Device) -> u64 {
+    device
+        .as_custom::<MetalDevice>()
+        .map_or(0, |d| d.shared.blit_encoders())
+}
+
 /// Returns `true` unless `texture` is a native Metal `Shared` texture currently referenced by
 /// an open encoder, finished command buffer, queued upload, or in-flight GPU submission.
 /// Never blocks or waits on the GPU.
