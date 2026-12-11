@@ -9,23 +9,42 @@
 #![allow(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_foundation::NSString;
 
-use super::{MacSignal, MacWakeState, PowerEmit, step_mac};
+use super::{MacSignal, MacWakeState, PowerEmit, mac_idle_from_secs, step_mac};
+
+/// `kCGEventSourceStateCombinedSessionState`.
+const CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+/// `kCGAnyInputEventType` (`~0u32`).
+const CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
+    fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
 }
 
 fn main_display_asleep() -> bool {
     // SAFETY: `CGMainDisplayID` and `CGDisplayIsAsleep` are pure CoreGraphics display queries.
     unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
+}
+
+pub(super) fn system_idle_time() -> Option<Duration> {
+    // SAFETY: `CGEventSourceSecondsSinceLastEventType` is a pure, thread-safe CoreGraphics
+    // query returning a `CFTimeInterval` (`f64`) with no retained resources.
+    let secs = unsafe {
+        CGEventSourceSecondsSinceLastEventType(
+            CG_EVENT_SOURCE_STATE_COMBINED_SESSION,
+            CG_ANY_INPUT_EVENT_TYPE,
+        )
+    };
+    mac_idle_from_secs(secs)
 }
 
 /// Active macOS workspace and distributed notification observers for system sleep, wake,

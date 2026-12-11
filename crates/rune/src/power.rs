@@ -1,5 +1,6 @@
-//! System power, screen-lock, and user-session lifecycle events (`PowerEvent`) and the
-//! cross-platform watcher backing [`App::on_power`](crate::App::on_power).
+//! System power, screen-lock, user-session lifecycle events ([`PowerEvent`]), system-wide input
+//! idle time ([`system_idle_time`]), and the cross-platform watcher backing
+//! [`App::on_power`](crate::App::on_power).
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[path = "power/linux.rs"]
@@ -10,6 +11,8 @@ mod macos;
 #[cfg(target_os = "windows")]
 #[path = "power/win32.rs"]
 mod win32;
+
+use std::time::Duration;
 
 /// System power, screen-lock, and user-session transitions delivered to
 /// [`App::on_power`](crate::App::on_power) and [`WindowSpec::on_power`](crate::WindowSpec::on_power).
@@ -41,6 +44,80 @@ pub enum PowerEvent {
     /// do not currently emit this event; headless scripts deliver it with
     /// `{"power": "session-inactive"}`.
     SessionInactive,
+}
+
+/// Returns how long the user has been idle across the entire OS session (time since the last
+/// keyboard, pointer, or other HID input event in any application), or `None` when the platform
+/// or desktop environment cannot report it.
+///
+/// Unlike [`last_input`](crate::last_input), which only tracks input delivered to this process's
+/// own windows, `system_idle_time` reflects activity in other applications as well.
+///
+/// - **macOS:** queries `CGEventSourceSecondsSinceLastEventType` for the combined session state
+///   (`kCGAnyInputEventType`). Returns `None` if CoreGraphics reports a non-finite or negative
+///   interval.
+/// - **Windows:** queries `GetLastInputInfo` and subtracts from `GetTickCount()` with wrapping
+///   32-bit arithmetic so the ~49.7-day tick rollover stays accurate.
+/// - **Linux (with the `dbus` feature):** queries `org.gnome.Mutter.IdleMonitor.GetIdletime`
+///   (milliseconds) on the session bus, falling back to
+///   `org.freedesktop.ScreenSaver.GetSessionIdleTime` (seconds) at `/org/freedesktop/ScreenSaver`
+///   and `/ScreenSaver`. Returns `None` without `dbus`, on headless/CI sessions, or on
+///   compositors that expose neither interface.
+/// - **iOS, Android, web (`wasm32`), and other platforms:** returns `None`.
+pub fn system_idle_time() -> Option<Duration> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_idle_time()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32::system_idle_time()
+    }
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    {
+        linux::system_idle_time()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "dbus"),
+    )))]
+    {
+        None
+    }
+}
+
+/// Converts a macOS `CGEventSourceSecondsSinceLastEventType` reading (`CFTimeInterval` in
+/// seconds) into an idle [`Duration`]. Returns `None` for non-finite (`NaN`, `±Inf`), negative,
+/// or out-of-range values rather than fabricating a duration.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn mac_idle_from_secs(secs: f64) -> Option<Duration> {
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs).ok()
+}
+
+/// Computes Windows idle duration from a `GetTickCount()` reading (`now_ms`) and
+/// `LASTINPUTINFO::dwTime` (`last_input_ms`) using wrapping 32-bit subtraction to handle the
+/// ~49.7-day `u32` tick counter rollover.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+pub(crate) fn win_idle_from_ticks(now_ms: u32, last_input_ms: u32) -> Duration {
+    Duration::from_millis(u64::from(now_ms.wrapping_sub(last_input_ms)))
+}
+
+/// Converts a GNOME Mutter `org.gnome.Mutter.IdleMonitor.GetIdletime` reading (milliseconds)
+/// into a [`Duration`].
+#[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+pub(crate) fn linux_mutter_idle_from_ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+/// Converts an `org.freedesktop.ScreenSaver.GetSessionIdleTime` reading (seconds) into a
+/// [`Duration`].
+#[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+pub(crate) fn linux_screensaver_idle_from_secs(secs: u32) -> Duration {
+    Duration::from_secs(u64::from(secs))
 }
 
 /// [`App::on_power`](crate::App::on_power)'s hook signature.

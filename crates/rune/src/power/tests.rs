@@ -252,3 +252,72 @@ fn win32_power_watch_receives_power_broadcast_and_session_lock_messages() {
         vec![PowerEvent::WillSleep, PowerEvent::DidWake { user: true }],
     );
 }
+
+#[test]
+fn win_idle_from_ticks_handles_normal_elapsed_and_32bit_wraparound() {
+    assert_eq!(win_idle_from_ticks(2_500, 1_000), Duration::from_millis(1_500));
+    assert_eq!(win_idle_from_ticks(42, 42), Duration::ZERO);
+    assert_eq!(win_idle_from_ticks(0, 0), Duration::ZERO);
+    // 32-bit GetTickCount() rollover (~49.7 days): u32::MAX -> 10 spans 11 ms.
+    assert_eq!(win_idle_from_ticks(10, u32::MAX), Duration::from_millis(11));
+    assert_eq!(win_idle_from_ticks(0, u32::MAX), Duration::from_millis(1));
+    assert_eq!(win_idle_from_ticks(500, u32::MAX - 999), Duration::from_millis(1_500));
+    assert_eq!(
+        win_idle_from_ticks(u32::MAX, 0),
+        Duration::from_millis(u64::from(u32::MAX)),
+    );
+}
+
+#[test]
+fn mac_idle_from_secs_handles_valid_negative_and_non_finite_values() {
+    assert_eq!(mac_idle_from_secs(f64::NAN), None);
+    assert_eq!(mac_idle_from_secs(f64::INFINITY), None);
+    assert_eq!(mac_idle_from_secs(f64::NEG_INFINITY), None);
+    assert_eq!(mac_idle_from_secs(-1.0), None);
+    assert_eq!(mac_idle_from_secs(-0.000_1), None);
+    assert_eq!(mac_idle_from_secs(f64::MAX), None);
+    assert_eq!(mac_idle_from_secs(0.0), Some(Duration::ZERO));
+    assert_eq!(mac_idle_from_secs(-0.0), Some(Duration::ZERO));
+    assert_eq!(mac_idle_from_secs(42.5), Some(Duration::from_millis(42_500)));
+    assert_eq!(mac_idle_from_secs(0.25), Some(Duration::from_millis(250)));
+}
+
+#[test]
+fn linux_dbus_idle_conversions_preserve_milliseconds_and_seconds() {
+    assert_eq!(linux_mutter_idle_from_ms(0), Duration::ZERO);
+    assert_eq!(linux_mutter_idle_from_ms(1_250), Duration::from_millis(1_250));
+    assert_eq!(linux_mutter_idle_from_ms(60_000), Duration::from_secs(60));
+    assert_eq!(linux_mutter_idle_from_ms(u64::MAX), Duration::from_millis(u64::MAX));
+
+    assert_eq!(linux_screensaver_idle_from_secs(0), Duration::ZERO);
+    assert_eq!(linux_screensaver_idle_from_secs(42), Duration::from_secs(42));
+    assert_eq!(
+        linux_screensaver_idle_from_secs(u32::MAX),
+        Duration::from_secs(u64::from(u32::MAX)),
+    );
+}
+
+#[test]
+fn system_idle_time_public_api_is_callable_without_panicking() {
+    let from_root: Option<Duration> = crate::system_idle_time();
+    let from_mod: Option<Duration> = crate::power::system_idle_time();
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "dbus"),
+    )))]
+    {
+        assert_eq!(from_root, None);
+        assert_eq!(from_mod, None);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "dbus"),
+    ))]
+    {
+        // Both entry points delegate to the same platform query; on live sessions both return
+        // `Some`, while headless/CI environments may return `None`.
+        assert_eq!(from_root.is_some(), from_mod.is_some());
+    }
+}
