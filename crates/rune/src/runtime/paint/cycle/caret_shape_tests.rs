@@ -534,7 +534,26 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     rt.core_mut().wall_start = Some(crate::time::now());
     rt.frame(0.0);
 
-    let render_whole = |rt: &mut Runtime<ArmShapeState>| -> Vec<u8> {
+    let render_whole = |rev_val: u64, steps: usize, clock: f64, expected: &[Instance]| -> Vec<u8> {
+        let mut ref_rt = Runtime::new(
+            ArmShapeState {
+                rev: Rc::new(Cell::new(rev_val)),
+            },
+            view,
+            (size.0 as f32, size.1 as f32),
+            Env::new(true, 1.0),
+        );
+        ref_rt.set_system_reduced_motion(false);
+        ref_rt.frame(0.0);
+        for _ in 0..steps {
+            ref_rt.core_mut().set_loop_check_clock(clock);
+            ref_rt.frame(DT);
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(expected),
+            bytemuck::cast_slice::<Instance, u8>(&ref_rt.core().instances),
+            "loop_step instances must match independent reference runtime bit-for-bit"
+        );
         let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
@@ -556,13 +575,13 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         let tv = tex.create_view(&Default::default());
         let rb =
             rune_staging::Readback::new(&gpu.device, "shape-splice-whole-rb", size.0, size.1, 4);
-        let clear = rt.clear_color();
-        fresh.set_fade_stops(rt.fade_stops());
+        let clear = ref_rt.clear_color();
+        fresh.set_fade_stops(ref_rt.fade_stops());
         fresh.prepare_ui(
             &gpu.device,
             &gpu.queue,
-            &mut rt.text.atlas,
-            &rt.instances,
+            &mut ref_rt.text.atlas,
+            &ref_rt.instances,
             size,
         );
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -673,7 +692,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     );
     assert_eq!(
         px6,
-        render_whole(&mut rt),
+        render_whole(1, 5, rt.core().clock, &rt.core().instances),
         "missed-drawable rev-1 splice must recover pixel-identically"
     );
 
@@ -691,7 +710,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     );
     assert_eq!(
         px7,
-        render_whole(&mut rt),
+        render_whole(2, 6, rt.core().clock, &rt.core().instances),
         "live rev-2 shape splice must match fresh render pixel-identically"
     );
 }

@@ -22,6 +22,26 @@ use crate::ui::snapshot::{FramePoint, PanelSnapshot};
 use crate::ui::sparkline::build_memory_spark;
 use crate::ui::theme::PerfTheme;
 
+const ALPHA_EPS: f32 = 0.0005;
+
+#[inline]
+fn fixed_rect(shape: Shape, rect: Option<[f32; 4]>, color: Color) -> Shape {
+    match rect {
+        Some(r) if color.a > ALPHA_EPS => shape.rect(r, color),
+        _ => shape.hidden(),
+    }
+}
+
+#[inline]
+fn fixed_vgrad(shape: Shape, rect: Option<([f32; 4], Color)>, bot: Color) -> Shape {
+    match rect {
+        Some((r, top)) if top.a > ALPHA_EPS || bot.a > ALPHA_EPS => {
+            shape.rect_gradient(r, ShapeGradient::vertical(top, bot))
+        }
+        _ => shape.hidden(),
+    }
+}
+
 /// Pre-blends `fg` over opaque `bg` into an opaque color so round-capped P99.5 segments never
 /// double-blend at shared joints while matching the alpha-composited hue on `theme.surface_1`.
 #[inline]
@@ -408,10 +428,11 @@ fn render_vertical_bars(
     let tip_max = (y_budget - px).max(0.0);
 
     let min_dim = if fixed_arity { px * 0.125 } else { 0.0 };
-    if y_budget > 0.0 && y_budget >= min_dim {
+    if fixed_arity {
+        let over = (y_budget >= min_dim).then_some([0.0, 0.0, w, y_budget]);
+        shape = fixed_rect(shape, over, theme.chart_over);
+    } else if y_budget > 0.0 {
         shape = shape.rect([0.0, 0.0, w, y_budget], theme.chart_over);
-    } else if fixed_arity {
-        shape = shape.hidden();
     }
 
     let push_bar = |mut shape: Shape, x0: f32, bar: Option<LiveBar>| -> Shape {
@@ -450,14 +471,24 @@ fn render_vertical_bars(
                 }
             }
         }
+        if fixed_arity {
+            shape = if full {
+                let s = fixed_vgrad(shape, base, theme.bar_calm);
+                let s = fixed_vgrad(s, tip, theme.vermilion);
+                fixed_rect(s, cap, theme.vermilion)
+            } else {
+                let s = fixed_rect(shape, base.map(|(r, _)| r), theme.bar_calm_top);
+                let s = fixed_rect(s, tip.map(|(r, _)| r), theme.vermilion);
+                fixed_rect(s, cap, theme.vermilion)
+            };
+            return shape;
+        }
         if let Some((r, top)) = base {
             shape = if full {
                 shape.rect_gradient(r, ShapeGradient::vertical(top, theme.bar_calm))
             } else {
                 shape.rect(r, theme.bar_calm_top)
             };
-        } else if fixed_arity {
-            shape = shape.hidden();
         }
         if let Some((r, top)) = tip {
             shape = if full {
@@ -465,13 +496,9 @@ fn render_vertical_bars(
             } else {
                 shape.rect(r, theme.vermilion)
             };
-        } else if fixed_arity {
-            shape = shape.hidden();
         }
         if let Some(r) = cap {
             shape = shape.rect(r, theme.vermilion);
-        } else if fixed_arity {
-            shape = shape.hidden();
         }
         shape
     };
@@ -527,17 +554,19 @@ fn render_vertical_bars(
             }
         }
 
-        shape = shape.rect(
-            [0.0, y_budget.min(h - line_h), w, line_h],
-            theme.chart_budget,
-        );
+        let budget_rect = [0.0, y_budget.min(h - line_h), w, line_h];
+        shape = if fixed_arity {
+            fixed_rect(shape, Some(budget_rect), theme.chart_budget)
+        } else {
+            shape.rect(budget_rect, theme.chart_budget)
+        };
         if let Some(sc) = scratch {
             if sc.pts.len().saturating_sub(run_start) >= 2 {
                 sc.runs.push((run_start, sc.pts.len()));
             }
             if fixed_arity {
                 let mut emitted = 0usize;
-                if p995_color.a > 0.0005 {
+                if p995_color.a > ALPHA_EPS {
                     for &(start, end) in &sc.runs {
                         for pair in sc.pts[start..end].windows(2) {
                             shape =
@@ -597,22 +626,19 @@ fn render_alloc_bars(
             } else {
                 bars.next()
             };
-            if max_bytes > 0
-                && let Some(b) = bar.and_then(|bar| bar.alloc_bytes).filter(|&b| b > 0)
-            {
-                let bh = ((b as f32) * inv_max).clamp(min_bar, y_zero);
-                shape = shape.rect(
+            let rect = (max_bytes > 0)
+                .then(|| bar.and_then(|bar| bar.alloc_bytes).filter(|&b| b > 0))
+                .flatten()
+                .map(|b| {
+                    let bh = ((b as f32) * inv_max).clamp(min_bar, y_zero);
                     [
                         grid.slot_pos(slot_idx, slots),
                         (y_zero - bh).max(0.0),
                         grid.bar_pt,
                         bh,
-                    ],
-                    theme.chart_alloc,
-                );
-            } else {
-                shape = shape.hidden();
-            }
+                    ]
+                });
+            shape = fixed_rect(shape, rect, theme.chart_alloc);
         }
         return shape;
     }
@@ -671,11 +697,8 @@ fn render_tape_v_bars(
 
     if fixed_arity {
         let min_dim = px * 0.125;
-        if w - x_tip_start >= min_dim {
-            shape = shape.rect([x_tip_start, 0.0, w - x_tip_start, h], theme.chart_over);
-        } else {
-            shape = shape.hidden();
-        }
+        let over = (w - x_tip_start >= min_dim).then_some([x_tip_start, 0.0, w - x_tip_start, h]);
+        shape = fixed_rect(shape, over, theme.chart_over);
 
         let slots = grid.visible.min(PLOT_CAPACITY);
         let used = count.min(slots);
@@ -711,20 +734,11 @@ fn render_tape_v_bars(
                     }
                 }
             }
-            shape = match base {
-                Some(r) => shape.rect(r, theme.bar_calm_top),
-                None => shape.hidden(),
-            };
-            shape = match tip {
-                Some(r) => shape.rect(r, theme.vermilion),
-                None => shape.hidden(),
-            };
-            shape = match cap {
-                Some(r) => shape.rect(r, theme.vermilion),
-                None => shape.hidden(),
-            };
+            shape = fixed_rect(shape, base, theme.bar_calm_top);
+            shape = fixed_rect(shape, tip, theme.vermilion);
+            shape = fixed_rect(shape, cap, theme.vermilion);
         }
-        return shape.rect([x_budget, 0.0, line_w, h], theme.chart_budget);
+        return fixed_rect(shape, Some([x_budget, 0.0, line_w, h]), theme.chart_budget);
     }
 
     if x_tip_start < w {
