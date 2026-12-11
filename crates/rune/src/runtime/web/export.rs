@@ -21,7 +21,9 @@ pub(crate) use page::{page, page_with_count, page_with_limit};
 pub use snapshot::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
-pub(crate) use snapshot::{BODY_MARK, CSS_MARK, StaticHtmlReadFn, escape_style_text, fill_template};
+#[cfg(test)]
+pub(crate) use snapshot::{BODY_MARK, CSS_MARK};
+pub(crate) use snapshot::{StaticHtmlReadFn, fill_template};
 
 /// One element of the exported tree, in document order.
 #[derive(Debug, Clone, PartialEq)]
