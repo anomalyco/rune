@@ -275,6 +275,9 @@ pub struct VisualRare {
     /// Per-element tri-state overrides for screen-unit scaling (`El::scale_mode`,
     /// `El::live_scale_screen`, `El::non_scaling_strokes`, `El::screen_text`).
     pub(crate) screen_units: crate::el::ScreenUnitOverride,
+    /// `El::screen_box`: cancel inherited ancestor user scale while preserving this element's own
+    /// scale so this box and its subtree draw, cull, and hit-test in screen units (not inherited).
+    pub(crate) screen_box: bool,
 }
 
 impl VisualCold {
@@ -442,5 +445,6 @@ impl Empty for VisualRare {
         mark: 0,
         paint_order: 0,
         screen_units: crate::el::ScreenUnitOverride::INHERIT,
+        screen_box: false,
     };
 }

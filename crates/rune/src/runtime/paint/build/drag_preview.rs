@@ -549,7 +549,7 @@ impl RuntimeCore {
                 continue;
             }
             let mut pinh_clips = if is_root { (NO_CLIP, NO_CLIP) } else { self.paint.inh_clips_of(&pinh) };
-            let pcold = *self.paint.inh_cold_of(&pinh);
+            let mut pcold = *self.paint.inh_cold_of(&pinh);
             let n = &self.tree.nodes[i];
             let own = p.opacity;
             let effective_opacity = (own * pinh.opacity).clamp(0.0, 1.0);
@@ -567,8 +567,8 @@ impl RuntimeCore {
                 (pinh_clips.1, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
 
             let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
-            let (_, own_sc, sc, _) = pose::resolve_screen_text_scale(
-                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy(), ScaleMotion::Still,
+            let (screen_fit, own_sc, sc, _) = pose::resolve_screen_scale(
+                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy(), ScaleMotion::Still, ScaleMotion::Still,
             );
             let pivot = match n.vis.origin {
                 Some([ox, oy]) => [p.rect.x + ox * p.rect.w, p.rect.y + oy * p.rect.h],
@@ -579,7 +579,9 @@ impl RuntimeCore {
                 pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pinh.scale,
                 pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pinh.scale,
             ];
-            let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
+            let (anchor, anchor_to) = if screen_fit == pose::ScreenFit::Box {
+                pose::rebase_screen_box(&mut pinh, &mut pcold, centre, centre_to, sc, 1.0)
+            } else if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             let blur = pcold.blur + p.blur * sc;
             let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
             let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);

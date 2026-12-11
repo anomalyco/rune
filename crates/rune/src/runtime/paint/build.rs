@@ -258,23 +258,32 @@ impl RuntimeCore {
             };
             let scale_animating = prop_scale_anim || cpu_presence_scales || own_scale_anim;
             let own_scale_moving = cpu_presence_scales || own_scale_anim;
-            let scale_lands_at_one = pcold.scale_lands_at_one && pose::own_scale_lands_at_one(
+            let own_scale_lands_at_one = pose::own_scale_lands_at_one(
                 store, n.id, p.phase, own_loop_scaling, scale_settling, state_scale_end,
                 p_scale_target.unwrap_or(static_k), loop_scale, cpu_presence_scales, prop_scale_anim, cpu_pres_scale,
             );
-            let raw_motion = pinh.scale_motion.max(if !has_live_scale && (scale_animating || scale_settling) {
+            let own_motion = if !has_live_scale && (scale_animating || scale_settling) {
                 ScaleMotion::Moving
             } else if has_live_scale && (scale_settling || scale_animating) {
                 ScaleMotion::Live
             } else {
                 ScaleMotion::Still
-            });
-            let (screen_text, own_sc, sc, scale_motion) = pose::resolve_screen_text_scale(
-                n, n.vis.resolve_screen_units(pcold.screen_units), is_flight, pinh.scale, own_sc, raw_motion,
+            };
+            let (screen_fit, own_sc, sc, scale_motion) = pose::resolve_screen_scale(
+                n, n.vis.resolve_screen_units(pcold.screen_units), is_flight, pinh.scale, own_sc, pinh.scale_motion.max(own_motion), own_motion,
             );
-            let scale_lands_at_one = screen_text || scale_lands_at_one;
-            let p_scale_tracked = !screen_text && !has_live_scale && pinh.scale_motion != ScaleMotion::Live && (p_scale_target.is_some() || pinh.scale_tracked());
-            let scale_target = if p_scale_tracked { pcold.scale_target * own_sc_rest * p_scale_target.unwrap_or(static_k) } else { sc };
+            let (screen_box, screen_text, screen_cancel) = (screen_fit == pose::ScreenFit::Box, screen_fit == pose::ScreenFit::Text, screen_fit != pose::ScreenFit::Scaled);
+            let scale_lands_at_one = match screen_fit {
+                pose::ScreenFit::Text => true,
+                pose::ScreenFit::Box => own_scale_lands_at_one,
+                pose::ScreenFit::Scaled => pcold.scale_lands_at_one && own_scale_lands_at_one,
+            };
+            let p_scale_tracked = match screen_fit {
+                pose::ScreenFit::Scaled => !has_live_scale && pinh.scale_motion != ScaleMotion::Live && (p_scale_target.is_some() || pinh.scale_tracked()),
+                pose::ScreenFit::Box => !has_live_scale && p_scale_target.is_some(),
+                pose::ScreenFit::Text => false,
+            };
+            let scale_target = if p_scale_tracked { (if screen_box { 1.0 } else { pcold.scale_target }) * own_sc_rest * p_scale_target.unwrap_or(static_k) } else { sc };
             let press_target = if has_press_offset {
                 [store.target(n.id, P_PRESS_OX).unwrap_or(0.0), store.target(n.id, P_PRESS_OY).unwrap_or(0.0)]
             } else {
@@ -303,7 +312,9 @@ impl RuntimeCore {
             let centre = [pivot[0] + pinh.dx, pivot[1] + pinh.dy];
             let centre_to = [pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pinh.scale,
                 pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pinh.scale];
-            let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
+            let (anchor, anchor_to) = if screen_box {
+                pose::rebase_screen_box(&mut pinh, &mut pcold, centre, centre_to, sc, 1.0)
+            } else if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             // A pressed element still hits at its resting size, so a press near its edge stays inside.
             let press_anchor = centre_to;
             let blur = pcold.blur + p.blur * sc;
@@ -372,13 +383,13 @@ impl RuntimeCore {
             });
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-            let opens_snap_layer = !screen_text && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
+            let opens_snap_layer = !screen_cancel && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
             let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
             let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let frac_rest_edges = if snaps && !steps { pose::frac_rest_edges(&self.scene, n, base_edges, raw_edges, size_frac) } else { None };
             let pos_gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some());
-            let gliding = pos_gliding || (!screen_text && snaps && !unscaled);
+            let gliding = pos_gliding || (!screen_cancel && snaps && !unscaled);
             let mut self_origin_state = if n.above.is_some() || is_flight || self.paint.self_origin_delta.is_empty() {
                 ([0.0; 2], [0.0; 2])
             } else {
@@ -465,7 +476,7 @@ impl RuntimeCore {
             let sp = scroll_pose::resolve_scroll_pose_y(
                 &self.scene, n.id, masked_pose.map(|mp| mp.exact), r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
                 n.vis.origin, size_frac, sz, off_d_rest, &pinh, &pcold, rigid[1],
-                self.paint.pixel_snap.layer_rigid_y(pcold.snap_layer), own_sc, sc, unscaled, snap_disabled, is_flight, s,
+                self.paint.pixel_snap.layer_rigid_y(pcold.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
             );
             let r_paint_exact = sp.r_paint_exact;
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));

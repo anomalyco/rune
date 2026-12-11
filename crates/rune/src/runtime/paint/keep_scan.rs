@@ -266,7 +266,8 @@ fn own_key_with(
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || rt.modal_member(i);
     let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3));
+    let screen_box = rt.tree.nodes[i].vis.screen_box();
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4));
     if has_versioned_shape
         && let Some(sb) = rt.tree.nodes[i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
@@ -279,7 +280,7 @@ fn own_key_with(
 #[inline]
 pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
     let own = match ctx.plain_own {
-        Some(default_own) if !rt.tree.nodes[i].virtual_list() => default_own,
+        Some(default_own) if !rt.tree.nodes[i].virtual_list() && !rt.tree.nodes[i].vis.screen_box() => default_own,
         _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
     };
     let flags = rt.paint.keep.scan_flags[i];
