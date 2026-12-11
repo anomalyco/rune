@@ -12,7 +12,10 @@ use crate::platform::web_math;
 
 impl Running {
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
-        if let Some(redraw) = self.in_canvas_window_input(event, window) { return self.frame_touch.mark_full_if(redraw); }
+        let wheel_meta = matches!(event, WindowEvent::MouseWheel { .. })
+            .then(|| super::take_web_wheel_meta(&self.input.handle))
+            .flatten();
+        if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
@@ -97,11 +100,12 @@ impl Running {
                 // desktop mouse wheels so WheelLock uses its idle timeout.
                 let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
-                let input = crate::input::host_events::web_mouse_wheel_input_with_cancel(
+                let input = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta, phase, cancelled, scale,
                     crate::window::map_mods(self.input.mods),
                     self.input.is_mac,
                     points,
+                    wheel_meta,
                 );
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }

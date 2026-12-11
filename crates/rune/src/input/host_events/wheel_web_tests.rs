@@ -1,0 +1,340 @@
+use winit::dpi::PhysicalPosition;
+use winit::event::MouseScrollDelta;
+
+use super::*;
+use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, ScrollSpec, col, el};
+
+const DT: f64 = 1.0 / 60.0;
+
+fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
+    let id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing scroll viewport {key}"))
+        .id;
+    let st = rt.core().semantic_view().scroll_state(id).unwrap();
+    (st.offset, st.x.offset)
+}
+
+fn board_view(_: &(), _: &mut Cx<()>) -> El {
+    col().size(200.0, 200.0).child(
+        col()
+            .key("board")
+            .size(200.0, 200.0)
+            .scroll_xy()
+            .child(el().size(2000.0, 2000.0)),
+    )
+}
+
+fn web_px_input(
+    dx: f32,
+    dy: f32,
+    wdx: Option<f32>,
+    wdy: Option<f32>,
+    scale: f32,
+    mods: Mods,
+    is_mac: bool,
+) -> WheelInput {
+    let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        f64::from(-dx * scale),
+        f64::from(-dy * scale),
+    ));
+    let meta = WebWheelMeta {
+        delta_mode: 0,
+        delta_x: dx,
+        delta_y: dy,
+        wheel_delta_x: wdx,
+        wheel_delta_y: wdy,
+    };
+    web_mouse_wheel_input_with_meta(delta, GesturePhase::Moved, false, scale, mods, is_mac, 40.0, Some(meta))
+}
+
+fn settle_frames<S: 'static>(rt: &mut Runtime<S>, max_frames: usize) -> bool {
+    for _ in 0..max_frames {
+        if !rt.frame(DT) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn decode_web_wheel_meta_validates_lanes_and_handles_absent_wheel_delta() {
+    assert_eq!(
+        decode_web_wheel_meta(&[0.0, 0.0, 100.0, 0.0, -120.0]),
+        Some(WebWheelMeta {
+            delta_mode: 0,
+            delta_x: 0.0,
+            delta_y: 100.0,
+            wheel_delta_x: Some(0.0),
+            wheel_delta_y: Some(-120.0),
+        }),
+    );
+    assert_eq!(
+        decode_web_wheel_meta(&[0.0, 0.0, 100.0, f64::NAN, f64::NAN]),
+        Some(WebWheelMeta {
+            delta_mode: 0,
+            delta_x: 0.0,
+            delta_y: 100.0,
+            wheel_delta_x: None,
+            wheel_delta_y: None,
+        }),
+    );
+    assert_eq!(decode_web_wheel_meta(&[f64::NAN, 0.0, 100.0, 0.0, -120.0]), None);
+    assert_eq!(decode_web_wheel_meta(&[-1.0, 0.0, 100.0, 0.0, -120.0]), None);
+    assert_eq!(decode_web_wheel_meta(&[0.0, f64::INFINITY, 0.0, 0.0, -120.0]), None);
+}
+
+#[test]
+fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
+    let plain = Mods::default();
+
+    // Windows/Linux Chromium discrete mouse wheel across browser zoom levels and OS line settings,
+    // plus macOS Chromium/Safari discrete mouse wheels.
+    let cases = [
+        // (delta_y, wheel_delta_y, scale, is_mac, expected_ticks)
+        (100.0_f32, -120.0_f32, 1.0_f32, false, -1.0_f32), // 100% zoom, 3 lines
+        (80.0, -120.0, 1.25, false, -1.0),                 // 125% zoom, 3 lines
+        (66.67, -120.0, 1.5, false, -1.0),                 // 150% zoom, 3 lines
+        (33.33, -120.0, 1.0, false, -1.0),                 // 1-line OS setting
+        (200.0, -120.0, 1.0, false, -1.0),                 // 6-line OS setting
+        (200.0, -240.0, 2.0, false, -2.0),                 // coalesced 2-notch scroll
+        (10.0, -120.0, 2.0, true, -1.0),                   // macOS Safari/Chrome discrete click
+        (53.0, -120.0, 2.0, true, -1.0),                   // macOS Chrome accelerated click
+    ];
+    for (dy, wdy, scale, is_mac, expected_ticks) in cases {
+        let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, is_mac);
+        assert!(input.notch && !input.precise, "expected notch for dy={dy}, wdy={wdy}, mac={is_mac}: {input:?}");
+        assert_eq!(input.ticks, Some(expected_ticks));
+        assert!((input.dy + dy).abs() < 1e-3, "scroll distance must stay 1:1 with browser CSS px");
+    }
+
+    // End-to-end smooth glide across multiple frames on default AppConfig (wheel_glide = true).
+    let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    let input = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 2.0, plain, false);
+    assert_eq!(web_wheel(rt.core_mut(), input, false, false), (true, None));
+    assert!(rt.frame(DT), "first frame after Chrome mouse-wheel notch must start WheelEase");
+    assert_eq!(scroll_offset(&rt, "board").0, 0.0, "ease starts from rest on its first frame");
+    assert!(rt.frame(DT), "second frame must still be easing");
+    let mid = scroll_offset(&rt, "board").0;
+    assert!(mid > 0.0 && mid < 100.0, "expected intermediate eased offset in (0, 100), got {mid}");
+
+    // Stacking a second notch mid-ease smoothly retargets to 180.0 (125% zoom 80 px notch).
+    let second = web_px_input(0.0, 80.0, Some(0.0), Some(-120.0), 1.25, plain, false);
+    assert_eq!(web_wheel(rt.core_mut(), second, false, false), (true, None));
+    assert!(settle_frames(&mut rt, 60), "stacked web wheel ease must settle idle");
+    assert!(
+        (scroll_offset(&rt, "board").0 - 180.0).abs() < 1e-2,
+        "expected landed target 180.0, got {:?}",
+        scroll_offset(&rt, "board"),
+    );
+
+    // Fallback when legacy wheelDelta is absent or zero on Windows/Linux: exact 100/120 multiples
+    // classify as notches, while macOS without wheelDelta and non-multiples remain precise.
+    let synth_100 = web_px_input(0.0, 100.0, None, None, 1.0, plain, false);
+    assert!(synth_100.notch && !synth_100.precise && synth_100.ticks == Some(-1.0));
+    let synth_120 = web_px_input(0.0, -240.0, Some(0.0), Some(0.0), 1.0, plain, false);
+    assert!(synth_120.notch && !synth_120.precise && synth_120.ticks == Some(2.0));
+    let synth_mac = web_px_input(0.0, 100.0, None, None, 1.0, plain, true);
+    assert!(!synth_mac.notch && synth_mac.precise && synth_mac.ticks.is_none());
+    let synth_diag = web_px_input(100.0, 100.0, None, None, 1.0, plain, false);
+    assert!(!synth_diag.notch && synth_diag.precise && synth_diag.ticks.is_none());
+}
+
+#[test]
+fn web_trackpad_pixel_deltas_stay_precise_and_land_immediately_without_ease() {
+    let plain = Mods::default();
+
+    // Fast swipe hitting 40 px / 80 px matches Blink/WebKit's continuous formula `wheelDelta == -3 * delta`,
+    // small deltas, diagonal swipes, and sub-pixel diagonal deltas all stay precise.
+    let trackpad_cases = [
+        (0.0_f32, 40.0_f32, Some(0.0_f32), Some(-120.0_f32), false),
+        (0.0, 80.0, Some(0.0), Some(-240.0), true),
+        (0.0, 3.0, Some(0.0), Some(-9.0), false),
+        (4.0, 12.0, Some(-12.0), Some(-36.0), true),
+        (0.2, 40.0, Some(0.0), Some(-120.0), true),
+        (0.0, 15.0, Some(0.0), Some(-45.0), false), // high-res free-spinning wheel fraction
+    ];
+    for (dx, dy, wdx, wdy, is_mac) in trackpad_cases {
+        let input = web_px_input(dx, dy, wdx, wdy, 2.0, plain, is_mac);
+        assert!(!input.notch && input.precise && input.ticks.is_none(), "must stay precise: {input:?}");
+    }
+
+    let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    // 40 px fast trackpad swipe lands 1:1 immediately with ZERO ease frames.
+    let fast = web_px_input(0.0, 40.0, Some(0.0), Some(-120.0), 2.0, plain, false);
+    assert_eq!(web_wheel(rt.core_mut(), fast, false, false), (true, None));
+    assert_eq!(scroll_offset(&rt, "board").0, 40.0, "trackpad must move 1:1 immediately");
+    assert!(!rt.frame(DT), "trackpad swipe must not schedule WheelEase frames");
+
+    // Small delta lands 1:1 immediately.
+    let small = web_px_input(0.0, 3.0, Some(0.0), Some(-9.0), 2.0, plain, false);
+    assert_eq!(web_wheel(rt.core_mut(), small, false, false), (true, None));
+    assert_eq!(scroll_offset(&rt, "board").0, 43.0);
+    assert!(!rt.frame(DT));
+
+    // WheelLock::DeltaKind mixed run: once a run is Precise, a subsequent synthetic 100 px
+    // frame within RUN_IDLE stays precise (1:1, no ease) rather than oscillating into glide.
+    let stray = web_px_input(0.0, 100.0, None, None, 1.0, plain, false);
+    assert!(stray.notch, "standalone synthetic 100 px classifies as notch");
+    assert_eq!(web_wheel(rt.core_mut(), stray, false, false), (true, None));
+    assert_eq!(scroll_offset(&rt, "board").0, 143.0, "active precise run must stay 1:1");
+    assert!(!rt.frame(DT), "active precise run must not start WheelEase");
+}
+
+#[test]
+fn web_discrete_mouse_wheel_respects_wheel_glide_toggle_and_reduced_motion() {
+    let plain = Mods::default();
+    let notch = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, plain, false);
+
+    // 1. App::wheel_glide(false) lands 1:1 immediately with no ease frames.
+    let spec = crate::AppSpec::new("web-wheel-glide-off", (200.0, 200.0), Default::default, board_view);
+    let mut rt_app_off = crate::App::new(spec)
+        .wheel_glide(false)
+        .headless_runtime((200.0, 200.0), Env::new(true, 1.0));
+    rt_app_off.frame(0.0);
+    rt_app_off.pointer_move(100.0, 100.0);
+    assert_eq!(web_wheel(rt_app_off.core_mut(), notch, false, false), (true, None));
+    assert_eq!(scroll_offset(&rt_app_off, "board").0, 100.0);
+    assert!(!rt_app_off.frame(DT), "App::wheel_glide(false) must skip WheelEase");
+
+    // 2. Runtime::set_wheel_glide(false) lands 1:1 immediately with no ease frames.
+    let mut rt_off = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_off.set_wheel_glide(false);
+    rt_off.frame(0.0);
+    rt_off.pointer_move(100.0, 100.0);
+    assert_eq!(web_wheel(rt_off.core_mut(), notch, false, false), (true, None));
+    assert_eq!(scroll_offset(&rt_off, "board").0, 100.0);
+    assert!(!rt_off.frame(DT), "Runtime::set_wheel_glide(false) must skip WheelEase");
+
+    // 3. System reduced_motion lands 1:1 immediately with no ease frames.
+    let mut rt_rm = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_rm.set_system_reduced_motion(true);
+    rt_rm.frame(0.0);
+    rt_rm.pointer_move(100.0, 100.0);
+    assert_eq!(web_wheel(rt_rm.core_mut(), notch, false, false), (true, None));
+    assert_eq!(scroll_offset(&rt_rm, "board").0, 100.0);
+    assert!(!rt_rm.frame(DT), "reduced_motion must skip WheelEase");
+}
+
+#[test]
+fn web_discrete_mouse_wheel_routes_scroll_x_wheel_and_shift_wheel_horizontally() {
+    fn strip_view(_: &(), _: &mut Cx<()>) -> El {
+        let strip = col()
+            .key("strip")
+            .w_full()
+            .h(100.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .child(el().w(900.0).h(100.0));
+        col()
+            .key("page")
+            .size(300.0, 300.0)
+            .scroll(ScrollSpec::default())
+            .child(col().w_full().h(1000.0).child(strip))
+    }
+
+    // 1. El::scroll_x_wheel(true) receives vertical Chromium discrete wheel (`!precise && notch`)
+    //    and glides horizontally while leaving the outer vertical page untouched.
+    let mut rt = Runtime::new((), strip_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 50.0);
+
+    let vertical_notch = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, Mods::default(), false);
+    assert_eq!(web_wheel(rt.core_mut(), vertical_notch, false, false), (true, None));
+    assert!(rt.frame(DT), "scroll_x_wheel notch must start XMotion::Wheel ease");
+    assert!(rt.frame(DT));
+    let mid_x = scroll_offset(&rt, "strip").1;
+    assert!(mid_x > 0.0 && mid_x < 100.0, "expected mid-glide x in (0, 100), got {mid_x}");
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_offset(&rt, "strip").1 - 100.0).abs() < 1e-2);
+    assert_eq!(scroll_offset(&rt, "page").0, 0.0);
+
+    // Trackpad vertical swipe over the same scroll_x_wheel strip stays precise and scrolls `page`.
+    rt.frame(1.0);
+    let trackpad = web_px_input(0.0, 40.0, Some(0.0), Some(-120.0), 1.0, Mods::default(), false);
+    assert_eq!(web_wheel(rt.core_mut(), trackpad, false, false), (true, None));
+    assert_eq!(scroll_offset(&rt, "page").0, 40.0);
+    assert!((scroll_offset(&rt, "strip").1 - 100.0).abs() < 1e-2);
+    assert!(!rt.frame(DT));
+
+    // 2. Shift+wheel (both browser-swapped deltaX and unswapped deltaY) eases horizontally on board.
+    let mut rt_shift = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_shift.frame(0.0);
+    rt_shift.pointer_move(100.0, 100.0);
+    let shift = Mods { shift: true, ..Mods::default() };
+
+    // Browser-swapped Shift+wheel (Chrome/Edge Windows & macOS AppKit).
+    let swapped = web_px_input(100.0, 0.0, Some(-120.0), Some(0.0), 1.0, shift, false);
+    assert!(swapped.notch && !swapped.precise && swapped.ticks == Some(0.0));
+    assert_eq!(web_wheel(rt_shift.core_mut(), swapped, false, false), (true, None));
+    assert!(rt_shift.frame(DT));
+    assert!(rt_shift.frame(DT));
+    let mid_swapped = scroll_offset(&rt_shift, "board").1;
+    assert!(mid_swapped > 0.0 && mid_swapped < 100.0, "got {mid_swapped}");
+    assert!(settle_frames(&mut rt_shift, 60));
+    assert!((scroll_offset(&rt_shift, "board").1 - 100.0).abs() < 1e-2);
+    assert_eq!(scroll_offset(&rt_shift, "board").0, 0.0);
+
+    // Unswapped Shift+wheel (deltaX == 0, deltaY == 100): web_mouse_wheel_input swaps into dx.
+    rt_shift.frame(1.0);
+    let unswapped = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, shift, false);
+    assert!(unswapped.notch && !unswapped.precise && unswapped.ticks == Some(-1.0));
+    assert_eq!(unswapped.unrouted_dy, Some(-100.0));
+    assert_eq!(web_wheel(rt_shift.core_mut(), unswapped, false, false), (true, None));
+    assert!(rt_shift.frame(DT));
+    assert!(settle_frames(&mut rt_shift, 60));
+    assert!((scroll_offset(&rt_shift, "board").1 - 200.0).abs() < 1e-2);
+    assert_eq!(scroll_offset(&rt_shift, "board").0, 0.0);
+}
+
+#[test]
+fn web_ctrl_wheel_pinch_stays_pinch_and_ctrl_alt_wheel_scrolls_as_notch() {
+    #[derive(Default)]
+    struct S {
+        pinches: Vec<crate::MagnifyEvent>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("board")
+                .size(200.0, 200.0)
+                .scroll_xy()
+                .on_magnify(|s: &mut S, ev, _| {
+                    s.pinches.push(ev);
+                    true
+                })
+                .child(el().size(2000.0, 2000.0)),
+        )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let ctrl_wheel = web_px_input(0.0, -100.0, Some(0.0), Some(120.0), 1.0, ctrl, false);
+    assert!(!ctrl_wheel.notch && ctrl_wheel.precise && ctrl_wheel.ticks.is_none());
+    assert_eq!(web_wheel(rt.core_mut(), ctrl_wheel, false, false), (true, Some(true)));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pinches.len(), 1);
+    assert_eq!(scroll_offset(&rt, "board"), (0.0, 0.0));
+
+    // Ctrl+Alt+wheel is NOT pinch: classifies as a discrete notch and glides smoothly.
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..Mods::default() };
+    let ctrl_alt_wheel = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, ctrl_alt, false);
+    assert!(ctrl_alt_wheel.notch && !ctrl_alt_wheel.precise && ctrl_alt_wheel.ticks == Some(-1.0));
+    assert_eq!(web_wheel(rt.core_mut(), ctrl_alt_wheel, false, false), (true, None));
+    assert!(rt.frame(DT));
+    assert!(settle_frames(&mut rt, 60));
+    assert_eq!(rt.state.pinches.len(), 1);
+    assert!((scroll_offset(&rt, "board").0 - 100.0).abs() < 1e-2);
+}

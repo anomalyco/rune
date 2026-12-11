@@ -481,7 +481,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         fullScreen: false,
-        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
+        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, lastWheelMeta: null, wheelMetaBuf: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
@@ -1580,10 +1580,17 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             meta: event.metaKey,
         });
     };
+    // Capture raw WheelEvent metadata (`deltaMode`, `deltaX`, `deltaY`, `wheelDeltaX`,
+    // `wheelDeltaY`) synchronously before winit's bubble-phase canvas listener maps
+    // `DOM_DELTA_PIXEL` into `MouseScrollDelta::PixelDelta` and discards wheel tick units.
+    listen(canvas, 'wheel', event => {
+        if (!h.forwarding) recordWheelMeta(h, event);
+    }, { capture: true, passive: true });
     if (!fitHeight) {
         // Ctrl+wheel (a touchpad's pinch) is the browser's zoom unless Rune pinched something with
         // it: Rune hears the wheel first (winit's listener is older) and says so (`syncWheel`).
         listen(canvas, 'wheel', event => {
+            h.lastWheelMeta = null;
             forwardPageWheel(event);
             const used = h.wheelUsed;
             h.wheelUsed = false;
@@ -1627,7 +1634,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }, { passive: true });
         }
     } else {
-        listen(canvas, 'wheel', forwardPageWheel, { passive: true });
+        listen(canvas, 'wheel', event => {
+            h.lastWheelMeta = null;
+            forwardPageWheel(event);
+        }, { passive: true });
     }
     if (!page && !embedded) {
         // Printing prints what's on screen (the canvas, and the mirror's text over it, which the
@@ -2928,6 +2938,32 @@ export function syncWheel(h, used) {
     h.wheelUsed = used;
 }
 
+// Consumes the raw `WheelEvent` metadata captured before winit's canvas listener ran, writing
+// `[deltaMode, deltaX, deltaY, wheelDeltaX, wheelDeltaY]` into `out` (`NaN` for absent legacy
+// `wheelDelta*` fields) and clearing it so stale metadata never leaks into later events.
+export function takeWheelMeta(h, out) {
+    const meta = h.lastWheelMeta;
+    h.lastWheelMeta = null;
+    if (!meta) {
+        if (out && out.length >= 5) {
+            out[0] = Number.NaN;
+            out[1] = Number.NaN;
+            out[2] = Number.NaN;
+            out[3] = Number.NaN;
+            out[4] = Number.NaN;
+        }
+        return false;
+    }
+    if (out && out.length >= 5) {
+        out[0] = meta[0];
+        out[1] = meta[1];
+        out[2] = meta[2];
+        out[3] = meta[3];
+        out[4] = meta[4];
+    }
+    return true;
+}
+
 // Whether a Rune `on_magnify` or `on_rotate` handler claimed the Safari `gesturestart` it just heard.
 export function syncGesture(h, used) {
     h.gestureUsed = !!used;
@@ -3062,6 +3098,31 @@ function placeField(field, [x, y, w, height], shiftY = 0) {
     Object.assign(field.style, { left: `${x}px`, top: `${y - shiftY}px`, width: `${w}px`, height: `${height}px`, pointerEvents: 'none' });
 }
 
+function recordWheelMeta(h, event) {
+    if (!event) {
+        h.lastWheelMeta = null;
+        return;
+    }
+    const mode = typeof event.deltaMode === 'number' && Number.isFinite(event.deltaMode) && event.deltaMode >= 0
+        ? Math.trunc(event.deltaMode)
+        : 0;
+    const dx = typeof event.deltaX === 'number' && Number.isFinite(event.deltaX) ? event.deltaX : 0;
+    const dy = typeof event.deltaY === 'number' && Number.isFinite(event.deltaY) ? event.deltaY : 0;
+    const wdx = typeof event.wheelDeltaX === 'number' && Number.isFinite(event.wheelDeltaX) ? event.wheelDeltaX : Number.NaN;
+    const wdy = typeof event.wheelDeltaY === 'number' && Number.isFinite(event.wheelDeltaY) ? event.wheelDeltaY : Number.NaN;
+    let buf = h.wheelMetaBuf;
+    if (!buf) {
+        buf = new Float64Array(5);
+        h.wheelMetaBuf = buf;
+    }
+    buf[0] = mode;
+    buf[1] = dx;
+    buf[2] = dy;
+    buf[3] = wdx;
+    buf[4] = wdy;
+    h.lastWheelMeta = buf;
+}
+
 function forwardWheelToCanvas(h, event) {
     const init = {
         deltaX: event.deltaX ?? 0,
@@ -3082,10 +3143,16 @@ function forwardWheelToCanvas(h, event) {
     const forwarded = typeof WheelEvent === 'function'
         ? new WheelEvent('wheel', init)
         : Object.assign({ type: 'wheel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+    // Record the original event's raw wheel metadata before dispatching the synthetic WheelEvent,
+    // because `new WheelEvent(...)` does not carry legacy `wheelDeltaX` / `wheelDeltaY`.
+    recordWheelMeta(h, event);
     h.forwarding = true;
     let notCancelled;
     try { notCancelled = h.canvas.dispatchEvent(forwarded); }
-    finally { h.forwarding = false; }
+    finally {
+        h.forwarding = false;
+        h.lastWheelMeta = null;
+    }
     if (notCancelled === false || forwarded.defaultPrevented) event.preventDefault();
 }
 
@@ -5611,6 +5678,8 @@ export function destroy(h) {
     h.touchLen = 0;
     h.pointerMoveTelemetry.length = 0;
     h.lastPointerTelemetry = null;
+    h.lastWheelMeta = null;
+    h.wheelMetaBuf = null;
     h.activeTouchId = null;
     cancelA11y(h);
     for (const remove of h.listeners) remove();

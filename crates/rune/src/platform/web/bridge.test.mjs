@@ -7,6 +7,7 @@ class FakeNode {
         this.style = { cssText: '', setProperty() {} };
         this._attrs = new Map();
         this.listeners = new Map();
+        this._captureListeners = new Map();
         this.children = [];
         this.parentElement = null;
         this.tabIndex = 0;
@@ -81,22 +82,37 @@ class FakeNode {
         this.append(...nodes);
     }
 
-    addEventListener(name, handler) {
+    addEventListener(name, handler, options) {
+        const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
         let list = this.listeners.get(name);
         if (!list) { list = []; this.listeners.set(name, list); }
         list.push(handler);
+        if (capture) {
+            let set = this._captureListeners.get(name);
+            if (!set) { set = new Set(); this._captureListeners.set(name, set); }
+            set.add(handler);
+        }
     }
 
-    removeEventListener(name, handler) {
+    removeEventListener(name, handler, options) {
+        const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
         const list = this.listeners.get(name);
         if (!list) return;
         const i = list.indexOf(handler);
         if (i >= 0) list.splice(i, 1);
+        if (capture) this._captureListeners.get(name)?.delete(handler);
     }
 
     dispatchEvent(event) {
         event.target ??= this;
-        for (const handler of [...(this.listeners.get(event.type) ?? [])]) handler(event);
+        const all = [...(this.listeners.get(event.type) ?? [])];
+        const caps = this._captureListeners.get(event.type);
+        if (caps && caps.size > 0) {
+            for (const handler of all) if (caps.has(handler)) handler(event);
+            for (const handler of all) if (!caps.has(handler)) handler(event);
+        } else {
+            for (const handler of all) handler(event);
+        }
     }
 
     append(...nodes) {
@@ -9729,4 +9745,164 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
             bridge.destroy(h);
         }
     }
+});
+
+test('takeWheelMeta captures raw WheelEvent metadata before winit, clears on consume/bubble, and preserves forwarded wheelDelta', () => {
+    const { win, canvas, h } = setup();
+    const out = new Float64Array(5);
+    const seen = [];
+    // Simulate winit's bubble-phase wheel listener registered before bridge.mount by unshifting it.
+    const canvasWheels = canvas.listeners.get('wheel') ?? [];
+    canvasWheels.unshift(() => {
+        const buf = new Float64Array(5);
+        const ok = bridge.takeWheelMeta(h, buf);
+        seen.push({ ok, vals: [...buf] });
+    });
+    canvas.listeners.set('wheel', canvasWheels);
+    try {
+        assert.equal(bridge.takeWheelMeta(h, out), false);
+        assert.ok(Number.isNaN(out[0]));
+
+        // 1. Direct canvas wheel captures metadata in capture phase before winit runs, and consume clears it.
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 100,
+            wheelDeltaX: 0,
+            wheelDeltaY: -120,
+            preventDefault() {},
+        });
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].ok, true);
+        assert.deepEqual(seen[0].vals, [0, 0, 100, 0, -120]);
+        assert.equal(bridge.takeWheelMeta(h, out), false, 'consume must clear lastWheelMeta');
+        assert.ok(Number.isNaN(out[0]));
+
+        // 2. Absent legacy wheelDelta fields (e.g. Firefox or spec-only WheelEvent) write NaN in lanes 3..4.
+        seen.length = 0;
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 1,
+            deltaX: 0,
+            deltaY: 3,
+            preventDefault() {},
+        });
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].ok, true);
+        assert.equal(seen[0].vals[0], 1);
+        assert.equal(seen[0].vals[1], 0);
+        assert.equal(seen[0].vals[2], 3);
+        assert.ok(Number.isNaN(seen[0].vals[3]));
+        assert.ok(Number.isNaN(seen[0].vals[4]));
+
+        // 3. Unconsumed metadata (e.g. DOM_DELTA_PAGE dropped by winit) is cleared in bubble phase
+        //    so stale metadata can never leak into a later event.
+        canvasWheels.shift(); // temporarily remove simulated winit consumer
+        canvas.dispatchEvent({
+            type: 'wheel',
+            target: canvas,
+            deltaMode: 2,
+            deltaX: 0,
+            deltaY: 1,
+            wheelDeltaX: 0,
+            wheelDeltaY: -120,
+            preventDefault() {},
+        });
+        assert.equal(bridge.takeWheelMeta(h, out), false, 'bubble cleanup must clear unconsumed wheel metadata');
+
+        // Re-attach simulated winit consumer and verify forwarded wheel events from a11y,
+        // nativeViews, and clickThroughEmpty preserve the original wheelDeltaX/wheelDeltaY
+        // even when global WheelEvent does not copy legacy wheelDelta properties.
+        canvasWheels.unshift(() => {
+            const buf = new Float64Array(5);
+            const ok = bridge.takeWheelMeta(h, buf);
+            seen.push({ ok, vals: [...buf] });
+        });
+        const savedWheelEvent = globalThis.WheelEvent;
+        Object.defineProperty(globalThis, 'WheelEvent', {
+            value: class FakeWheelEvent {
+                constructor(type, init = {}) {
+                    this.type = type;
+                    this.deltaMode = init.deltaMode ?? 0;
+                    this.deltaX = init.deltaX ?? 0;
+                    this.deltaY = init.deltaY ?? 0;
+                    this.deltaZ = init.deltaZ ?? 0;
+                    this.wheelDeltaX = 0; // mirrors browser new WheelEvent(...) zeroing legacy fields
+                    this.wheelDeltaY = 0;
+                    this.defaultPrevented = false;
+                }
+                preventDefault() { this.defaultPrevented = true; }
+            },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            // 4a. Forwarded wheel from a11y overlay layer.
+            seen.length = 0;
+            h.a11y.dispatchEvent({
+                type: 'wheel',
+                target: h.a11y,
+                deltaMode: 0,
+                deltaX: 0,
+                deltaY: 80,
+                wheelDeltaX: 0,
+                wheelDeltaY: -120,
+                clientX: 40,
+                clientY: 20,
+                preventDefault() {},
+            });
+            assert.equal(seen.length, 1);
+            assert.equal(seen[0].ok, true);
+            assert.deepEqual(seen[0].vals, [0, 0, 80, 0, -120], 'a11y forwarded wheel must preserve original wheelDeltaY');
+            assert.equal(bridge.takeWheelMeta(h, out), false, 'forwarded wheel must clear metadata in finally');
+
+            // 4b. Forwarded wheel from nativeViews overlay layer.
+            const clipEl = globalThis.document.createElement('div');
+            const containerEl = globalThis.document.createElement('div');
+            bridge.attachNativeView(h, 1, clipEl, containerEl);
+            seen.length = 0;
+            h.nativeViews.dispatchEvent({
+                type: 'wheel',
+                target: containerEl,
+                deltaMode: 0,
+                deltaX: 100,
+                deltaY: 0,
+                wheelDeltaX: -120,
+                wheelDeltaY: 0,
+                preventDefault() {},
+            });
+            assert.equal(seen.length, 1);
+            assert.equal(seen[0].ok, true);
+            assert.deepEqual(seen[0].vals, [0, 100, 0, -120, 0], 'nativeViews forwarded wheel must preserve original wheelDeltaX');
+            assert.equal(bridge.takeWheelMeta(h, out), false);
+        } finally {
+            Object.defineProperty(globalThis, 'WheelEvent', { value: savedWheelEvent, configurable: true, writable: true });
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+
+    // 5. fitHeight mode also clears unconsumed wheel metadata in bubble phase and cleans up on destroy.
+    const fit = setup({ fitHeight: true });
+    try {
+        fit.canvas.dispatchEvent({
+            type: 'wheel',
+            target: fit.canvas,
+            deltaMode: 0,
+            deltaX: 0,
+            deltaY: 100,
+            wheelDeltaX: 0,
+            wheelDeltaY: -120,
+            preventDefault() {},
+        });
+        assert.equal(bridge.takeWheelMeta(fit.h, out), false, 'fitHeight bubble cleanup must clear unconsumed wheel metadata');
+    } finally {
+        bridge.destroy(fit.h);
+    }
+    assert.equal((fit.canvas.listeners.get('wheel') ?? []).length, 0, 'destroy must remove canvas wheel listeners');
+    assert.equal(bridge.takeWheelMeta(fit.h, out), false);
+    void win;
 });
