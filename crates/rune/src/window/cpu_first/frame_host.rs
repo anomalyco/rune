@@ -475,6 +475,23 @@ pub(in crate::window) fn backoff_to_refresh(win: &mut Win) {
     win.backoff_step(BackoffEvent::At(next));
 }
 
+/// Initial window-scoped [`RenderTier`](crate::RenderTier) when opening a window on
+/// `CpuPainter`: settled [`RenderTier::SoftwareCpu`](crate::RenderTier::SoftwareCpu) when no
+/// background GPU handover will run (`!handover_possible`, `CpuFirst::Only`, or permanent GPU
+/// startup failure), and `None` (pending) while `CpuFirst::Auto` awaits its idle handover probe.
+#[inline]
+pub(in crate::window) const fn initial_cpu_render_tier(
+    mode: crate::CpuFirst,
+    gpu_failed: bool,
+    handover_possible: bool,
+) -> Option<crate::RenderTier> {
+    if !handover_possible || gpu_failed || matches!(mode, crate::CpuFirst::Only) {
+        Some(crate::RenderTier::SoftwareCpu)
+    } else {
+        None
+    }
+}
+
 /// Parameters for [`install_cpu_win`].
 pub(in crate::window) struct CpuWinInit {
     pub(in crate::window) size: (u32, u32),
@@ -484,6 +501,7 @@ pub(in crate::window) struct CpuWinInit {
     pub(in crate::window) visible: bool,
     pub(in crate::window) settle_reveal: bool,
     pub(in crate::window) launcher: bool,
+    pub(in crate::window) render_tier: Option<crate::RenderTier>,
 }
 
 /// Initializes runtime/host CPU-first state and installs `host.win` for a newly opened window.
@@ -504,6 +522,7 @@ pub(in crate::window) fn install_cpu_win(
         );
         rt.set_viewport((w, h), init.scale);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
+        rt.set_render_tier(init.render_tier);
         if init.settle_reveal {
             rt.settle_reveal();
         }

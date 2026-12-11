@@ -67,7 +67,11 @@ impl OverlayCore {
         #[cfg(target_os = "macos")]
         {
             let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-            self.panel = Some(crate::platform::macos::Panel::adopt(&window, self.at, self.interactive, &self.options, self.macos_color_space, self.wide_color, wake)?);
+            let Some(panel) = crate::platform::macos::Panel::adopt(&window, self.at, self.interactive, &self.options, self.macos_color_space, self.wide_color, wake) else {
+                crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
+                return None;
+            };
+            self.panel = Some(panel);
             let panel = self.panel.as_ref().unwrap();
             if let Some(level) = self.macos_level { panel.set_level(level); }
             let native = (Some(panel.window_number()), crate::OverlayCapabilities::placed(

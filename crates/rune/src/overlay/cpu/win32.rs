@@ -157,7 +157,7 @@ impl OverlayCore {
             crate::render::cpu_boot::attach_text(&mut rt.text.atlas);
             rt.transparent = true;
             rt.set_viewport(self.at.size, scale);
-            rt.set_renderer_kind(RendererKind::Cpu);
+            crate::overlay::surface::apply_attached_cpu_renderer(rt);
             #[cfg(feature = "windows-system-material")]
             rt.paint.set_windows_acrylic_materials(false);
         }
@@ -217,7 +217,11 @@ impl OverlayCore {
         );
         self.cpu_layered_failed = true;
         self.release_cpu();
-        app.rt_mut().set_renderer_kind(RendererKind::Gpu);
+        {
+            let rt = app.rt_mut();
+            rt.set_renderer_kind(RendererKind::Gpu);
+            crate::overlay::surface::clear_detached_render_tier(rt);
+        }
         self.prepare(app, event_loop, showing);
     }
 

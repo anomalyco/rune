@@ -160,6 +160,7 @@ pub use rune_render::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render::PINNED_KINDS;
 pub use rune_render::PrewarmEffects;
+pub use rune_render::RenderTier;
 pub use rune_render::RendererKind;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(unused_imports))]
@@ -238,6 +239,20 @@ pub mod metal {
     pub use crate::gpu::metal::{
         Obj, Owner, raw_device, signal_event_on_finish, texture_from_raw, wait_for_event,
     };
+}
+
+/// Classifies an attached GPU adapter into [`RenderTier::HardwareGpu`] or
+/// [`RenderTier::SoftwareGpu`] using its actual adapter identity (never OS heuristics or
+/// remote-session transport).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn render_tier_for_adapter(info: &wgpu::AdapterInfo) -> RenderTier {
+    #[cfg(not(target_arch = "wasm32"))]
+    let software = crate::gpu::pick::is_software_info(info);
+    #[cfg(target_arch = "wasm32")]
+    let software = crate::gpu::fallback::is_software_adapter(info)
+        || crate::gpu::present_policy::is_dx12_warp(info);
+    RenderTier::for_gpu(software)
 }
 
 /// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, or browser

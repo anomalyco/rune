@@ -164,6 +164,7 @@ impl Host {
         let lost_epoch = self.gpu.as_ref().map(|(_, r)| r.device_key().as_u64());
         self.clear_gpu_residency(lost_epoch);
         self.gpu = None;
+        self.app.rt_mut().set_render_tier(None);
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
             self.parked_gpu = None;

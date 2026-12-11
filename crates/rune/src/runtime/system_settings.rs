@@ -119,6 +119,7 @@ impl window_requests::HostState {
 
     host_settings! { @set_gen
         set_primary_pointer(cx::PrimaryPointer) => primary_pointer;
+        set_render_tier(Option<crate::RenderTier>) => render_tier;
     }
 
     host_settings! { @set_scroll
@@ -269,6 +270,9 @@ impl RuntimeCore {
         pub(crate) fn window_backdrop -> crate::WindowBackdrop => window_backdrop;
         #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-system-material"), test)), allow(dead_code))]
         pub(crate) fn renderer_kind -> crate::RendererKind => renderer_kind;
+        /// Settled rendering tier backing this window (`None` while pending or unclassified),
+        /// matching [`Cx::render_tier`](crate::Cx::render_tier).
+        pub fn render_tier -> Option<crate::RenderTier> => render_tier;
         /// What [`Cx::system_contrast`] currently reports.
         #[cfg_attr(not(any(test, target_os = "linux", all(target_os = "windows", feature = "windows-system-material"))), allow(dead_code))]
         pub(crate) fn system_contrast -> Option<crate::SystemContrast> => system_contrast;
@@ -354,6 +358,11 @@ impl RuntimeCore {
         /// as BCP 47 tags in preference order. Empty and duplicate tags are dropped. A change re-runs
         /// the view and its memos. Returns whether the normalized language list changed.
         pub fn set_languages(languages: Vec<String>);
+        /// Sets the window-scoped settled rendering tier reported by [`Cx::render_tier`] and
+        /// [`Self::render_tier`] (`None` while pending or unclassified). A real transition marks the
+        /// view dirty and bumps memo environment inputs once; re-setting the same value is a no-op.
+        /// Returns whether the stored tier changed.
+        pub fn set_render_tier(tier: Option<crate::RenderTier>);
     }
 
     pub(crate) fn window_key_rc(&self) -> Option<Rc<str>> { self.host.window_key.clone() }

@@ -515,3 +515,69 @@ fn cpu_overlay_subscribes_text_scale_and_repaints_on_system_text_scale_change() 
     assert!(matches!(resized, CpuPaintOutcome::Presented { degraded: None, .. }));
     assert_eq!(engine.presenter().seam().updates.len(), 2);
 }
+
+#[test]
+fn overlay_surface_attach_and_detach_sync_render_tier() {
+    use crate::RenderTier;
+    use crate::overlay::surface::{apply_attached_cpu_renderer, apply_attached_gpu_renderer};
+
+    let host_spec = crate::tooling::AppSpec::new("host", (300.0, 200.0), || (), |_, _| el());
+    let (mut overlay, _handle) = crate::overlay::app::Overlay::new(
+        OverlaySpec::new("tier-hud", (240.0, 80.0), |_: &(), _| el())
+            .options(OverlayOptions::default())
+            .release_gpu_when_hidden(),
+        (),
+        &host_spec,
+    );
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // Hardware GPU surface attachment sets both RendererKind::Gpu and RenderTier::HardwareGpu.
+    let hw_info = wgpu::AdapterInfo {
+        name: "NVIDIA GeForce RTX".into(),
+        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12)
+    };
+    apply_attached_gpu_renderer(overlay.rt.core_mut(), &hw_info);
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Gpu);
+    assert_eq!(overlay.rt.render_tier(), Some(RenderTier::HardwareGpu));
+
+    // Hiding a `release_gpu_when_hidden` overlay parks/detaches its surface and clears render_tier.
+    overlay.mark_shown_for_test();
+    overlay.hide();
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // Software GPU adapter attachment reports RenderTier::SoftwareGpu; surface_refused clears it.
+    let sw_info = wgpu::AdapterInfo {
+        name: "Microsoft Basic Render Driver".into(),
+        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12)
+    };
+    apply_attached_gpu_renderer(overlay.rt.core_mut(), &sw_info);
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Gpu);
+    assert_eq!(overlay.rt.render_tier(), Some(RenderTier::SoftwareGpu));
+    overlay.surface_refused("device lost".into());
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // Windows CPU layered overlay attachment sets both RendererKind::Cpu and RenderTier::SoftwareCpu.
+    apply_attached_cpu_renderer(overlay.rt.core_mut());
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Cpu);
+    assert_eq!(overlay.rt.render_tier(), Some(RenderTier::SoftwareCpu));
+    overlay.layer_output_gone();
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // Closing an attached overlay clears render_tier back to None.
+    apply_attached_gpu_renderer(overlay.rt.core_mut(), &hw_info);
+    assert_eq!(overlay.rt.render_tier(), Some(RenderTier::HardwareGpu));
+    overlay.close_host();
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // A retained overlay (`Release::Keep`) keeps its settled tier across a simple hide.
+    let (mut kept, _kept_handle) = crate::overlay::app::Overlay::new(
+        OverlaySpec::new("kept-hud", (240.0, 80.0), |_: &(), _| el())
+            .options(OverlayOptions::default()),
+        (),
+        &host_spec,
+    );
+    apply_attached_gpu_renderer(kept.rt.core_mut(), &hw_info);
+    kept.mark_shown_for_test();
+    kept.hide();
+    assert_eq!(kept.rt.render_tier(), Some(RenderTier::HardwareGpu));
+}

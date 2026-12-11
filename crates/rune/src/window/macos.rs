@@ -61,7 +61,8 @@ mod live {
     use crate::window::chrome::mac;
     use crate::window::cpu_first::frame_host::{
         CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh,
-        install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_frames, run_cpu_frame,
+        initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint,
+        paint_cpu_frames, run_cpu_frame,
     };
     use crate::window::host::Host;
     use crate::window::state::{RestEvent, rest};
@@ -219,6 +220,7 @@ mod live {
             let init = CpuWinInit {
                 size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 has_alpha, visible, settle_reveal: (self.shown || launcher) && !built, launcher,
+                render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, false),
             };
             install_cpu_win(self, window, a11y, native, init);
             self.sync_window_backdrop(false);
