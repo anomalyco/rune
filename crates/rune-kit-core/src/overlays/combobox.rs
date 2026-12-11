@@ -425,6 +425,7 @@ impl ComboboxCore {
     }
 
     fn build_open_popover(self, k: &Kit, trigger: Option<El>, bind: &dyn ComboboxBind) -> Popover {
+        let close_on_choose = self.should_close_on_choose();
         let name = self.label.unwrap_or(self.placeholder);
         let menu_w = if self.menu_width.fixed.is_none() && self.menu_width.match_trigger {
             let value_key = trigger_key(&[self.key.as_str(), "-value"].concat());
@@ -464,7 +465,6 @@ impl ComboboxCore {
             .active_descendant(active.map(|i| combobox_option_key(&self.key, &self.options[i].id)));
         // Without it, an edit's commit is instant: the filtered rows and the height land with the text.
         let multiple = self.multiple;
-        let close_on_choose = self.should_close_on_choose();
         let backspace_remove = multiple.then(|| self.selected.last().cloned()).flatten();
         let selection = if multiple {
             ComboSelection::Multiple(Rc::from(self.selected))
