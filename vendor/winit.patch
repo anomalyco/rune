@@ -4074,14 +4074,14 @@ index 79f5c11..f060883 100644
      }
  
 diff --git a/src/platform_impl/linux/x11/ime/callbacks.rs b/src/platform_impl/linux/x11/ime/callbacks.rs
-index fa0fa5c..af70baf 100644
+index fa0fa5c..c8fd773 100644
 --- a/src/platform_impl/linux/x11/ime/callbacks.rs
 +++ b/src/platform_impl/linux/x11/ime/callbacks.rs
 @@ -139,6 +139,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
              }
              result.map_err(ReplaceImError::ContextCreationFailed)?
          };
-+        if unsafe { (*inner).focused_windows.contains(window) } {
++        if is_allowed && unsafe { (*inner).focused_windows.contains(window) } {
 +            let _ = new_context.focus(xconn);
 +        }
          new_contexts.insert(*window, Some(new_context));
@@ -4095,6 +4095,51 @@ index fa0fa5c..af70baf 100644
      Ok(())
  }
  
+diff --git a/src/platform_impl/linux/x11/ime/context.rs b/src/platform_impl/linux/x11/ime/context.rs
+index 2c6c075..71b00a5 100644
+--- a/src/platform_impl/linux/x11/ime/context.rs
++++ b/src/platform_impl/linux/x11/ime/context.rs
+@@ -184,6 +184,7 @@ pub struct ImeContext {
+     pub(crate) ic: ffi::XIC,
+     pub(crate) ic_spot: ffi::XPoint,
+     pub(crate) allowed: bool,
++    has_preedit_style: bool,
+     // Since the data is passed shared between X11 XIM callbacks, but couldn't be directly free
+     // from there we keep the pointer to automatically deallocate it.
+     _client_data: Box<ImeContextClientData>,
+@@ -232,6 +233,7 @@ impl ImeContext {
+             ic,
+             ic_spot: ffi::XPoint { x: 0, y: 0 },
+             allowed,
++            has_preedit_style: allowed,
+             _client_data: unsafe { Box::from_raw(client_data) },
+         };
+ 
+@@ -341,6 +343,24 @@ impl ImeContext {
+         self.allowed
+     }
+ 
++    pub(crate) fn has_preedit_style(&self) -> bool {
++        self.has_preedit_style
++    }
++
++    pub(crate) fn set_allowed(&mut self, allowed: bool) {
++        self.allowed = allowed;
++    }
++
++    pub(crate) fn reset(&self, xconn: &Arc<XConnection>) -> Result<(), XError> {
++        unsafe {
++            let committed = (xconn.xlib.Xutf8ResetIC)(self.ic);
++            if !committed.is_null() {
++                (xconn.xlib.XFree)(committed.cast());
++            }
++        }
++        xconn.check_errors()
++    }
++
+     // Set the spot for preedit text. Setting spot isn't working with libX11 when preedit callbacks
+     // are being used. Certain IMEs do show selection window, but it's placed in bottom left of the
+     // window and couldn't be changed.
 diff --git a/src/platform_impl/linux/x11/ime/inner.rs b/src/platform_impl/linux/x11/ime/inner.rs
 index da1ccf4..8918686 100644
 --- a/src/platform_impl/linux/x11/ime/inner.rs
@@ -4122,10 +4167,18 @@ index da1ccf4..8918686 100644
              event_sender,
              is_destroyed: false,
 diff --git a/src/platform_impl/linux/x11/ime/mod.rs b/src/platform_impl/linux/x11/ime/mod.rs
-index 0a419c8..56d934b 100644
+index 0a419c8..204fbf1 100644
 --- a/src/platform_impl/linux/x11/ime/mod.rs
 +++ b/src/platform_impl/linux/x11/ime/mod.rs
-@@ -153,6 +153,7 @@ impl Ime {
+@@ -146,13 +146,14 @@ impl Ime {
+             return None;
+         }
+         if let Some(Some(context)) = self.inner.contexts.get(&window) {
+-            Some(context.ic)
++            context.is_allowed().then_some(context.ic)
+         } else {
+             None
+         }
      }
  
      pub fn remove_context(&mut self, window: ffi::Window) -> Result<bool, XError> {
@@ -4133,7 +4186,7 @@ index 0a419c8..56d934b 100644
          if let Some(Some(context)) = self.inner.contexts.remove(&window) {
              unsafe {
                  self.inner.destroy_ic_if_necessary(context.ic)?;
-@@ -164,17 +165,21 @@ impl Ime {
+@@ -164,17 +165,24 @@ impl Ime {
      }
  
      pub fn focus(&mut self, window: ffi::Window) -> Result<bool, XError> {
@@ -4143,6 +4196,9 @@ index 0a419c8..56d934b 100644
          }
          if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
 -            context.focus(&self.xconn).map(|_| true)
++            if !context.is_allowed() {
++                return Ok(false);
++            }
 +            context.focus(&self.xconn)?;
 +            let _ = self.xconn.flush_requests();
 +            Ok(true)
@@ -4156,33 +4212,58 @@ index 0a419c8..56d934b 100644
          if self.is_destroyed() {
              return Ok(false);
          }
-@@ -199,17 +204,35 @@ impl Ime {
+@@ -199,17 +207,63 @@ impl Ime {
              return;
          }
  
 -        if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
--            if allowed == context.is_allowed() {
--                return;
++        let was_focused = self.inner.focused_windows.contains(&window);
++
++        if let Some(Some(context)) = self.inner.contexts.get_mut(&window) {
+             if allowed == context.is_allowed() {
+                 return;
+             }
++            // Rune: once this window has a preedit-capable XIC, keep it alive across
++            // `set_ime_allowed(false/true)` transitions instead of calling `XDestroyIC` +
++            // `XCreateIC`. Destroying the XIC deletes the input context in fcitx5 and
++            // resets its active input method back to the default layout on every focus loss.
++            if context.has_preedit_style() {
++                if allowed {
++                    context.set_allowed(true);
++                    if was_focused {
++                        let _ = context.focus(&self.xconn);
++                    }
++                } else {
++                    let _ = context.reset(&self.xconn);
++                    let _ = context.unfocus(&self.xconn);
++                    context.set_allowed(false);
++                }
++                let _ = self.xconn.flush_requests();
++                let event = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
++                self.inner
++                    .event_sender
++                    .send((window, event))
++                    .expect("Failed to send enabled event");
++                return;
++            }
+         }
+ 
+-        // Remove context for that window.
+-        let _ = self.remove_context(window);
 +        let prev_spot = match self.inner.contexts.get(&window) {
-+            Some(Some(context)) if allowed == context.is_allowed() => return,
 +            Some(Some(context)) => {
 +                (context.ic_spot.x != 0 || context.ic_spot.y != 0).then_some(context.ic_spot)
 +            },
 +            _ => None,
 +        };
 +
-+        let was_focused = self.inner.focused_windows.contains(&window);
-+
 +        // Remove context for that window without dropping its focus tracking.
 +        if let Some(Some(context)) = self.inner.contexts.remove(&window) {
 +            unsafe {
 +                let _ = self.inner.destroy_ic_if_necessary(context.ic);
-             }
-         }
++            }
++        }
  
--        // Remove context for that window.
--        let _ = self.remove_context(window);
--
 -        // Create new context supporting IME input.
 -        let _ = self.create_context(window, allowed);
 +        // Create new context supporting IME input and restore focus/spot immediately so the

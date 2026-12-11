@@ -146,7 +146,7 @@ impl Ime {
             return None;
         }
         if let Some(Some(context)) = self.inner.contexts.get(&window) {
-            Some(context.ic)
+            context.is_allowed().then_some(context.ic)
         } else {
             None
         }
@@ -170,6 +170,9 @@ impl Ime {
             return Ok(false);
         }
         if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
+            if !context.is_allowed() {
+                return Ok(false);
+            }
             context.focus(&self.xconn)?;
             let _ = self.xconn.flush_requests();
             Ok(true)
@@ -204,15 +207,43 @@ impl Ime {
             return;
         }
 
+        let was_focused = self.inner.focused_windows.contains(&window);
+
+        if let Some(Some(context)) = self.inner.contexts.get_mut(&window) {
+            if allowed == context.is_allowed() {
+                return;
+            }
+            // Rune: once this window has a preedit-capable XIC, keep it alive across
+            // `set_ime_allowed(false/true)` transitions instead of calling `XDestroyIC` +
+            // `XCreateIC`. Destroying the XIC deletes the input context in fcitx5 and
+            // resets its active input method back to the default layout on every focus loss.
+            if context.has_preedit_style() {
+                if allowed {
+                    context.set_allowed(true);
+                    if was_focused {
+                        let _ = context.focus(&self.xconn);
+                    }
+                } else {
+                    let _ = context.reset(&self.xconn);
+                    let _ = context.unfocus(&self.xconn);
+                    context.set_allowed(false);
+                }
+                let _ = self.xconn.flush_requests();
+                let event = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
+                self.inner
+                    .event_sender
+                    .send((window, event))
+                    .expect("Failed to send enabled event");
+                return;
+            }
+        }
+
         let prev_spot = match self.inner.contexts.get(&window) {
-            Some(Some(context)) if allowed == context.is_allowed() => return,
             Some(Some(context)) => {
                 (context.ic_spot.x != 0 || context.ic_spot.y != 0).then_some(context.ic_spot)
             },
             _ => None,
         };
-
-        let was_focused = self.inner.focused_windows.contains(&window);
 
         // Remove context for that window without dropping its focus tracking.
         if let Some(Some(context)) = self.inner.contexts.remove(&window) {

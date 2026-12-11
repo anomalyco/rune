@@ -529,7 +529,7 @@ pub(crate) fn ime_sync_step_with(
     let had_pending_dead_key =
         (focus_moved || pointer_pressed) && matches!(ime_state.dead_key, dead_key::State::Pending);
     if focus_moved {
-        reset |= ime_state.composing() || had_pending_dead_key;
+        reset |= ime_state.composing();
         ime_state.reset_dead_key();
     } else if pointer_pressed {
         ime_state.reset_dead_key();
@@ -735,3 +735,7 @@ pub(crate) fn sync_ime(
 #[cfg(test)]
 #[path = "ime_win32_tests.rs"]
 mod win32_tests;
+
+#[cfg(test)]
+#[path = "ime_linux_tests.rs"]
+mod linux_tests;

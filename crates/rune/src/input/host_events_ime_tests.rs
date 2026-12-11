@@ -496,10 +496,7 @@ fn should_take_select_waits_for_non_empty_preedit_or_commit() {
     assert_eq!(pending_select, None);
 }
 
-const FOCUS_MOVE_ALWAYS_RESETS_IME: bool = cfg!(any(
-    target_os = "android",
-    all(unix, not(target_os = "macos"), not(target_os = "ios")),
-));
+const FOCUS_MOVE_ALWAYS_RESETS_IME: bool = cfg!(target_os = "android");
 
 #[test]
 fn ime_sync_disabled_to_disabled_emits_zero_ops_without_dead_key_and_cancels_pending_dead_key() {
@@ -555,7 +552,7 @@ fn ime_sync_disabled_to_disabled_emits_zero_ops_without_dead_key_and_cancels_pen
     );
 
     // End-to-end: moving focus between non-input controls emits 0 ops when no dead key is pending
-    // (even on Linux/Android where FocusEffect::Moved sets ime_reset = true).
+    // (even on Android where FocusEffect::Moved sets ime_reset = true).
     let mut rt = Runtime::new(
         (),
         |_: &(), _: &mut Cx<()>| {
@@ -656,8 +653,8 @@ fn ime_sync_enabled_to_enabled_skips_cancel_without_preedit_and_resets_with_pree
     assert_eq!(ops.contains(&ImeOp::Cancel), FOCUS_MOVE_ALWAYS_RESETS_IME);
     let first_area = step.cursor_area.expect("first field cursor area");
 
-    // 2. Enabled -> Enabled without preedit: Windows/macOS skip Cancel and SetAllowed toggle;
-    // Linux/Wayland (zwp_text_input_v3) and Android preserve the full disable/enable reset.
+    // 2. Enabled -> Enabled without preedit: desktop platforms (Windows/macOS/Linux) skip Cancel
+    // and SetAllowed toggle; Android preserves the full reset.
     let (sx, sy) = rt.find("second").unwrap();
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
@@ -830,7 +827,7 @@ fn ime_sync_enabled_to_enabled_updates_purpose_without_toggle_when_idle_and_canc
     let first = ime_sync_step(rt.core_mut(), &mut ime, true);
     assert_eq!(first.set_purpose, Some(ImePurpose::Terminal));
 
-    // Idle Terminal ime_cursor -> Normal text_input: updates purpose + cursor area (no toggle on Windows/macOS).
+    // Idle Terminal ime_cursor -> Normal text_input: updates purpose + cursor area (no toggle on desktop).
     let (fx, fy) = rt.find("field").unwrap();
     rt.pointer_down(fx, fy);
     rt.pointer_up(fx, fy);

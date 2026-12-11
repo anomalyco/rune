@@ -139,7 +139,7 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
             }
             result.map_err(ReplaceImError::ContextCreationFailed)?
         };
-        if unsafe { (*inner).focused_windows.contains(window) } {
+        if is_allowed && unsafe { (*inner).focused_windows.contains(window) } {
             let _ = new_context.focus(xconn);
         }
         new_contexts.insert(*window, Some(new_context));
