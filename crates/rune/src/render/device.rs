@@ -60,8 +60,14 @@ static DIRECT_VULKAN_BYPASSED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_VIEWS: u32 = 16_384;
 
-/// Vulkan loaders crash when two threads create instances or devices at once (seen with
-/// parallel GPU tests on lavapipe), so Rune creates them one at a time.
+/// Serializes Vulkan loader initialization (which crashes when two threads create instances or
+/// devices concurrently, seen with parallel GPU tests on lavapipe) and adapter/device creation
+/// (`enumerate_adapters`, `request_adapter`, `request_device`, and D3D12 `release_removed_device`).
+///
+/// Lock invariant: never held across diagnostic hooks, `dx12_compiler::flush_fallback_notice`, or
+/// Windows DX12 `wgpu::Instance::new` (`Gpu::wgpu_instance` on Windows and
+/// `Gpu::wgpu_dx12_hwnd_instance`), because `wgpu-hal`'s DX12 init invokes `log::*` macros whose
+/// subscribers could otherwise re-enter `GPU_INIT` and deadlock.
 pub(super) static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Failure returned by [`Gpu::try_for_display_with_requirement`].
@@ -364,12 +370,12 @@ impl Gpu {
     pub(crate) fn wgpu_instance() -> wgpu::Instance {
         #[cfg(target_os = "windows")]
         let instance = {
-            let instance = {
-                let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-                let instance = Self::wgpu_instance_on(Self::active_backends(), false);
-                crate::marks::mark("gpu.instance");
-                instance
-            };
+            // Windows uses DX12 exclusively (`active_backends() == Backends::DX12`), so instance
+            // creation never touches Vulkan loaders or D3D12 device-removal serialization. Keep
+            // both `GPU_INIT` and `MADE_INSTANCES` unlocked across `wgpu::Instance::new` so
+            // `wgpu-hal` `log::*` callbacks and diagnostic hooks never run under internal GPU locks.
+            let instance = Self::wgpu_instance_on(Self::active_backends(), false);
+            crate::marks::mark("gpu.instance");
             crate::gpu::dx12_compiler::flush_fallback_notice();
             instance
         };

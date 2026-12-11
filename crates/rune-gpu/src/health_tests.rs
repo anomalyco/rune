@@ -1,4 +1,4 @@
-use super::{ErrorLog, Note, cached_instance, with_error_scopes_using};
+use super::{ErrorLog, Note, cached_instance, cached_instance_unlocked, with_error_scopes_using};
 #[cfg(target_os = "windows")]
 use super::instance_is_current;
 
@@ -121,6 +121,153 @@ fn cached_instance_reuses_current_and_replaces_stale_in_place() {
     let after = cached_instance(&mut cache, 1, false, |&id| id == 3, || make(true));
     assert_eq!(after, 3);
     assert_eq!(next_id.get(), 3);
+}
+
+#[test]
+fn cached_instance_unlocked_releases_lock_across_create_reentry_and_drop() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    type Cache = Mutex<Vec<(u8, bool, Tracked)>>;
+
+    struct TrackedInner {
+        id: u32,
+        cache: Arc<Cache>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedInner {
+        fn drop(&mut self) {
+            assert!(
+                self.cache.try_lock().is_ok(),
+                "instance {} must not be dropped while the cache mutex is held",
+                self.id,
+            );
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone)]
+    struct Tracked(Arc<TrackedInner>);
+
+    impl Tracked {
+        fn id(&self) -> u32 {
+            self.0.id
+        }
+    }
+
+    let cache: Arc<Cache> = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let make = |id: u32| {
+        Tracked(Arc::new(TrackedInner {
+            id,
+            cache: Arc::clone(&cache),
+            drops: Arc::clone(&drops),
+        }))
+    };
+
+    // 1. Cold miss: cache mutex must be unlocked during `create`.
+    let first = cached_instance_unlocked(
+        &cache,
+        1,
+        false,
+        |_| true,
+        || true,
+        || {
+            assert!(
+                cache.try_lock().is_ok(),
+                "cache mutex must be released before calling create",
+            );
+            (make(1), false)
+        },
+    );
+    assert_eq!(first.id(), 1);
+    assert_eq!(cache.lock().unwrap().len(), 1);
+
+    // 2. Cache hit reuses the existing entry without invoking create or should_cache.
+    let reused = cached_instance_unlocked(
+        &cache,
+        1,
+        false,
+        |_| true,
+        || panic!("should_cache must not run on a cache hit"),
+        || panic!("create must not run on a cache hit"),
+    );
+    assert_eq!(reused.id(), 1);
+    drop(reused);
+
+    // 3. Re-entrant lookup/insert during `create` (e.g. from a `log` subscriber) must not
+    //    deadlock; the outer call reuses the winner and drops its redundant instance unlocked.
+    let raced = cached_instance_unlocked(
+        &cache,
+        2,
+        false,
+        |_| true,
+        || true,
+        || {
+            let inner = cached_instance_unlocked(
+                &cache,
+                2,
+                false,
+                |_| true,
+                || true,
+                || (make(2), false),
+            );
+            assert_eq!(inner.id(), 2);
+            (make(3), false)
+        },
+    );
+    assert_eq!(raced.id(), 2, "outer caller must share the already-cached current instance");
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        1,
+        "redundant fresh instance 3 must be dropped outside the cache lock",
+    );
+    assert_eq!(cache.lock().unwrap().len(), 2);
+    drop(raced);
+
+    // 4. Stale replacement updates in place and drops the retired stale entry outside the lock.
+    drop(first);
+    let refreshed = cached_instance_unlocked(
+        &cache,
+        1,
+        false,
+        |entry| entry.id() != 1,
+        || true,
+        || {
+            assert!(cache.try_lock().is_ok(), "cache mutex must stay unlocked on stale refresh");
+            (make(4), false)
+        },
+    );
+    assert_eq!(refreshed.id(), 4);
+    assert_eq!(cache.lock().unwrap().len(), 2, "stale entry must be replaced in place");
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        2,
+        "retired stale instance 1 must be dropped outside the cache lock",
+    );
+    drop(refreshed);
+
+    // 5. `should_cache() == false` skips inserting into the cache.
+    let uncached = cached_instance_unlocked(
+        &cache,
+        3,
+        false,
+        |_| true,
+        || false,
+        || (make(5), false),
+    );
+    assert_eq!(uncached.id(), 5);
+    assert_eq!(cache.lock().unwrap().len(), 2);
+    drop(uncached);
+    assert_eq!(drops.load(Ordering::Relaxed), 3);
+
+    // Drain outside Drop so `cache` is unlocked when the last cached instances drop.
+    let drained: Vec<_> = cache.lock().unwrap().drain(..).collect();
+    drop(drained);
+    assert_eq!(drops.load(Ordering::Relaxed), 5);
 }
 
 #[cfg(target_os = "windows")]
