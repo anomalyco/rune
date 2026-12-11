@@ -783,3 +783,165 @@ fn exterior_layout_reads_ime_cursor_and_paint_live_admit_while_interior_read_and
         }
     }
 }
+
+#[test]
+fn bounded_flex_scrollport_preserves_authored_margins_and_elements_after_remount() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("m-{i}")),
+                |_: &(), i| {
+                    row()
+                        .w_full()
+                        .h(28.0)
+                        .child(text(format!("Margin row {i}")))
+                },
+            );
+        col()
+            .size(440.0, 300.0)
+            .child(row().key("hdr").w_full().h(36.0).child(text("Header")))
+            .child(
+                col()
+                    .key("vp")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .ml(12.0)
+                    .mr(8.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            )
+    }
+
+    let mut rt_cand = Runtime::new((), view, (440.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), view, (440.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    for step in 0..12 {
+        rt_cand.wheel(220.0, 180.0, -110.0);
+        rt_ref.wheel(220.0, 180.0, -110.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (440.0, 300.0),
+            1.0,
+            &format!("margin-flex step {step}"),
+        );
+    }
+
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "expected bounded remount"
+        );
+        assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), 0);
+        assert!(
+            rt_cand.core().commit.reuse.above_fit_styles.is_empty(),
+            "pinned scrollport style must be restored immediately, not left in above_fit_styles"
+        );
+    }
+    let cand_vp = rt_cand
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vp"))
+        .expect("cand vp");
+    let ref_vp = rt_ref
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vp"))
+        .expect("ref vp");
+    assert_eq!(
+        cand_vp.margin,
+        [12.0, 0.0, 8.0, 0.0],
+        "Runtime::elements() must report authored margins intact after bounded flex remount"
+    );
+    assert_eq!(cand_vp.margin, ref_vp.margin);
+}
+
+#[test]
+fn visible_overflow_auto_min_flex_ancestor_fails_closed_with_exact_parity() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("v-{i}")),
+                |_: &(), i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+            );
+        // Flex ancestor with default Overflow::Visible and min_size: Auto (no min_h(0.0)):
+        // CSS Flexbox §4.5 automatic minimum size depends on child MIN_CONTENT, so it must fail closed.
+        let anc = col()
+            .key("visible-flex-anc")
+            .w_full()
+            .grow(1.0)
+            .child(row().key("sub-hdr").w_full().h(24.0).child(text("Sub")))
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            );
+        col()
+            .size(400.0, 300.0)
+            .child(row().key("hdr").w_full().h(36.0).child(text("Header")))
+            .child(anc)
+    }
+
+    let mut rt_cand = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_blocked_boundary_style = 0;
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..12 {
+        rt_cand.wheel(200.0, 180.0, -110.0);
+        rt_ref.wheel(200.0, 180.0, -110.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (400.0, 300.0),
+            1.0,
+            &format!("visible-auto-min-anc step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0);
+    assert_eq!(
+        rt_cand.stats.bounded_remounts, 0,
+        "Overflow::Visible + min_size: Auto flex ancestor must fail closed"
+    );
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.remount_blocked_boundary_style > 0,
+            "expected BoundaryStyle blocker: {:?}",
+            rt_cand.stats
+        );
+    }
+}

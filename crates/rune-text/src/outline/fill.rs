@@ -598,8 +598,11 @@ pub(super) fn scratch_capacities_for_test() -> [usize; 11] {
 
 #[cfg(test)]
 mod f8_tests {
-    use super::super::lanes::{F4, F8, Lanes, Portable};
-    use super::*;
+    use super::super::lanes::{F8, Lanes};
+    #[cfg(feature = "embedded-fonts")]
+    use super::super::lanes::{F4, Portable};
+    #[cfg(feature = "embedded-fonts")]
+    use super::{QueuedFill, fill_shared, share_rows};
 
     #[test]
     fn f8_lane_ops_match_scalar_bit_for_bit() {

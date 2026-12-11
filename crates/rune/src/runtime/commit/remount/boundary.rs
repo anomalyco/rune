@@ -14,7 +14,7 @@ use super::*;
 mod overlay;
 mod solve;
 mod validation;
-pub(super) use solve::{dirty_boundary_ancestors_to_root, restore_pinned_scrolls_by_id};
+pub(super) use solve::dirty_boundary_ancestors_to_root;
 pub(super) use validation::validate_interior_subtree;
 
 /// Runtime-level cross-boundary state captured before `Measurement` borrows `RuntimeCore`.
@@ -25,7 +25,6 @@ pub(in crate::runtime) struct RemountBoundaryEnv {
     pub(in crate::runtime) has_active_flights: bool,
     pub(in crate::runtime) has_above_fit_styles: bool,
     pub(in crate::runtime) spine_motion_scrolls: Vec<NodeId>,
-    pub(in crate::runtime) pinned_scroll_styles: Vec<(NodeId, CompactStyle)>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_solve: bool,
     #[cfg(test)]
@@ -36,13 +35,6 @@ impl RemountBoundaryEnv {
     #[inline]
     pub(super) fn has_spine_motion_for(&self, scroll_id: NodeId) -> bool {
         self.spine_motion_scrolls.contains(&scroll_id)
-    }
-
-    #[inline]
-    pub(super) fn orig_style_for(&self, scroll_id: NodeId) -> Option<&CompactStyle> {
-        self.pinned_scroll_styles
-            .iter()
-            .find_map(|(id, st)| (*id == scroll_id).then_some(st))
     }
 }
 
@@ -533,13 +525,8 @@ impl Measurement<'_> {
             old_scroll_end,
         )
         .map_err(Some)?;
-        validation::validate_boundary_style_and_spine(
-            self.layout,
-            self.nodes,
-            old_scroll_idx,
-            env.orig_style_for(scroll_id),
-        )
-        .map_err(Some)?;
+        validation::validate_boundary_style_and_spine(self.layout, self.nodes, old_scroll_idx)
+            .map_err(Some)?;
         let has_portal_warnings = self
             .portal_warnings
             .as_deref()

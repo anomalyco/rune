@@ -227,46 +227,7 @@ impl RuntimeCore {
         animating
     }
 
-    fn split_remount_above_fit(&self) -> (bool, Vec<(NodeId, CompactStyle)>) {
-        if self.commit.reuse.above_fit_styles.is_empty() {
-            return (false, Vec::new());
-        }
-        let mut has_above_fit = false;
-        let mut pinned_scrolls = Vec::new();
-        for (idx, orig) in &self.commit.reuse.above_fit_styles {
-            if let Some(n) = self.tree.nodes.get(*idx)
-                && n.scroll.is_some()
-                && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.above.is_none())
-            {
-                pinned_scrolls.push((n.id, orig.clone()));
-            } else {
-                has_above_fit = true;
-            }
-        }
-        (has_above_fit, pinned_scrolls)
-    }
 
-    fn restore_pinned_scroll_styles(&mut self) {
-        if self.commit.reuse.above_fit_styles.is_empty() {
-            return;
-        }
-        let nodes = &self.tree.nodes;
-        let taffy = &mut self.commit.layout;
-        self.commit.reuse.above_fit_styles.retain(|(i, orig)| {
-            let Some(n) = nodes.get(*i) else { return true };
-            if n.scroll.is_none()
-                || n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.above.is_some())
-            {
-                return true;
-            }
-            taffy.set_style_and_mark_ancestors(
-                n.taffy,
-                orig.clone(),
-                std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-            );
-            false
-        });
-    }
 
     fn with_view_scopes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let _blend = crate::theme::scope(self.paint.srgb_blend());
@@ -305,17 +266,12 @@ impl RuntimeCore {
             let (m, text) = self.reused_measurement(app, false);
             return match m.relayout(text, &prev_above_fit, prev_root_height, tx) {
                 Some(measured) => Measured { selection, ..measured },
-                None => {
-                    self.restore_pinned_scroll_styles();
-                    self.refresh_layout_seen();
-                    self.measure(app, tx)
-                }
+                None => { self.refresh_layout_seen(); self.measure(app, tx) }
             };
         }
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
-                let (has_above_fit_styles, pinned_scroll_styles) = this.split_remount_above_fit();
                 let boundary_env = commit::remount::RemountBoundaryEnv {
                     has_active_selection: !selection.is_empty(),
                     has_focus_or_ime_pending: this.kbd.focus_request.is_some()
@@ -323,9 +279,8 @@ impl RuntimeCore {
                         || this.edit.caret_follow_check.is_some()
                         || this.edit.app_ime_owner.is_some(),
                     has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
-                    has_above_fit_styles,
+                    has_above_fit_styles: !this.commit.reuse.above_fit_styles.is_empty(),
                     spine_motion_scrolls: this.remount_spine_motion_scrolls(),
-                    pinned_scroll_styles,
                     #[cfg(test)]
                     force_full_solve: this.commit.reuse.force_full_remount_solve,
                     #[cfg(test)]
@@ -334,19 +289,10 @@ impl RuntimeCore {
                 let (m, text) = this.reused_measurement(app, true);
                 match m.remount_virtuals(text, boundary_env) {
                     commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
-                    commit::remount::RemountOutcome::Retry => {
-                        this.restore_pinned_scroll_styles();
-                        this.refresh_layout_seen();
-                        this.measure_retry(app, tx)
-                    }
-                    commit::remount::RemountOutcome::Fallback => {
-                        this.restore_pinned_scroll_styles();
-                        this.refresh_layout_seen();
-                        this.measure(app, tx)
-                    }
+                    commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
+                    commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }
                     commit::remount::RemountOutcome::FallbackBlocked(path, blocker) => {
                         blocker.warn_virtual_fallback(this.commit.watch.cause, &path);
-                        this.restore_pinned_scroll_styles();
                         this.refresh_layout_seen();
                         this.measure(app, tx)
                     }
@@ -395,9 +341,6 @@ impl RuntimeCore {
             }
             self.commit.set_state_unchanged(false);
         }
-        // Restore any temporarily pinned flex scrollport styles before a full view rebuild so
-        // memo-reused scrollports recover their authored styles.
-        self.restore_pinned_scroll_styles();
         // A full view rebuild resets any stalled virtual_items fill so fresh app state can fill.
         self.commit.virtual_items.reset_fill();
         // A first commit has no layout to refresh from: its view is given the last launch's

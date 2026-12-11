@@ -34,28 +34,6 @@ pub(in crate::runtime::commit::remount) fn dirty_boundary_ancestors_to_root(
     }
 }
 
-/// Restores authored flex/percent/auto styles of any previously pinned boundary scrollports onto
-/// `taffy` and dirties their ancestors up to root `0` before a full-root solve.
-pub(in crate::runtime::commit::remount) fn restore_pinned_scrolls_by_id(
-    taffy: &mut LayoutEngine,
-    nodes: &[Node],
-    pinned: &[(NodeId, CompactStyle)],
-) {
-    if pinned.is_empty() {
-        return;
-    }
-    for (pin_id, orig) in pinned {
-        if let Some(idx) = nodes.iter().position(|n| n.id == *pin_id) {
-            let n = &nodes[idx];
-            taffy.set_style_and_mark_ancestors(
-                n.taffy,
-                orig.clone(),
-                std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-            );
-        }
-    }
-}
-
 fn style_ready_for_subtree(st: &CompactStyle, bl: BoxLayout) -> bool {
     let w = st.size().width.into_raw();
     let h = st.size().height.into_raw();
@@ -150,7 +128,9 @@ impl Measurement<'_> {
         reused: &[memo_reuse::ReusedSpan],
         emit_boundary: EmitBoundary,
         env: &RemountBoundaryEnv,
-    ) -> Result<(usize, Vec<(usize, CompactStyle)>), (RemountBoundaryBlocker, Option<usize>)> {
+    ) -> Result<usize, (RemountBoundaryBlocker, Option<usize>)> {
+        #[cfg(not(test))]
+        let _ = env;
         let new_scroll_idx = emit_boundary.new_scroll_idx;
         if let Some(blocker) = emit_boundary.blocker {
             return Err((blocker, new_scroll_idx));
@@ -208,7 +188,6 @@ impl Measurement<'_> {
         }
 
         let scale = self.env.scale;
-        let scroll_id = nodes[new_scroll_idx].id;
         let scroll_taffy = nodes[new_scroll_idx].taffy;
         let old_scroll_bl = taffy.box_layout(scroll_taffy);
         let sub_room = Size {
@@ -220,10 +199,7 @@ impl Measurement<'_> {
             taffy.mark_dirty_and_ancestors(scroll_taffy, std::iter::empty());
             None
         } else {
-            let orig = env
-                .orig_style_for(scroll_id)
-                .cloned()
-                .unwrap_or_else(|| taffy.style(scroll_taffy).clone());
+            let orig = taffy.style(scroll_taffy).clone();
             let pinned = pinned_subtree_style(&orig, old_scroll_bl);
             taffy.set_style_and_mark_ancestors(scroll_taffy, pinned, std::iter::empty());
             Some(orig)
@@ -252,12 +228,15 @@ impl Measurement<'_> {
         }
 
         let new_scroll_bl = taffy.box_layout(scroll_taffy);
+        // Immediately restore the authored style on `scroll_taffy` (preserving resolved geometry
+        // and `first_baseline` while invalidating cached `LayoutInput` keys) so no downstream
+        // reader, resize, retained pass, or fallback ever sees the temporary pinned style.
+        if let Some(orig) = newly_pinned_orig {
+            taffy.restore_style_after_subtree(scroll_taffy, orig);
+        }
         if text.text_epoch() != start_text_epoch
             || !box_layout_bit_exact(old_scroll_bl, new_scroll_bl)
         {
-            if let Some(orig) = newly_pinned_orig {
-                taffy.set_style_and_mark_ancestors(scroll_taffy, orig, std::iter::empty());
-            }
             if self.committing {
                 self.stats.layout_solver_visits = self
                     .stats
@@ -324,9 +303,6 @@ impl Measurement<'_> {
             )
             .is_err()
         {
-            if let Some(orig) = newly_pinned_orig {
-                taffy.set_style_and_mark_ancestors(scroll_taffy, orig, std::iter::empty());
-            }
             if self.committing {
                 self.stats.layout_solver_visits = self
                     .stats
@@ -354,20 +330,6 @@ impl Measurement<'_> {
             self.node_index.insert(id, i);
         }
 
-        let mut out_above_fit = Vec::new();
-        for (pin_id, orig) in &env.pinned_scroll_styles {
-            if *pin_id == scroll_id {
-                if newly_pinned_orig.is_none() {
-                    out_above_fit.push((new_scroll_idx, orig.clone()));
-                }
-            } else if let Some(&idx) = self.node_index.get(pin_id) {
-                out_above_fit.push((idx, orig.clone()));
-            }
-        }
-        if let Some(orig) = newly_pinned_orig {
-            out_above_fit.push((new_scroll_idx, orig));
-        }
-
         if any_kept && self.committing {
             text.touch_kept_layouts();
         }
@@ -385,7 +347,7 @@ impl Measurement<'_> {
                 .layout_text_visited_nodes
                 .saturating_add(text_visited);
         }
-        Ok((new_scroll_idx, out_above_fit))
+        Ok(new_scroll_idx)
     }
 
     #[allow(clippy::too_many_arguments)]

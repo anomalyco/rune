@@ -177,7 +177,6 @@ fn predict_stack_dw_face(
     stack: &[FontFamilyName<'_>],
     wanted: f32,
     italic: bool,
-    predicted_keys: &mut Vec<(u64, u32)>,
 ) -> (Option<f32>, bool) {
     for fam in stack {
         let FontFamilyName::Named(name) = fam else { continue };
@@ -212,23 +211,13 @@ fn predict_stack_dw_face(
         let Some(near) = near else { return (None, false) };
         let weight_override = (near != wanted).then_some(near);
         let needs_bold = wanted >= 600.0 && near < 600.0;
-        if weight_override.is_some() {
-            for f in family.fonts() {
-                if let Some(blob) = f.load(Some(&mut fcx.source_cache)) {
-                    let key = (blob.id(), f.index());
-                    if !predicted_keys.contains(&key) {
-                        predicted_keys.push(key);
-                    }
-                }
-            }
-        }
         return (weight_override, needs_bold);
     }
     (None, false)
 }
 
 /// Pre-resolves Windows DirectWrite weight overrides and synthetic-bold inks from static family
-/// stacks and loaded system faces before Parley Pass 1.
+/// stacks and loaded system faces before Parley Pass 1 using O(N) amortized `SpanMap` sweeps.
 #[allow(clippy::too_many_arguments)]
 fn predict_windows_weights_and_bold(
     fcx: &mut FontContext,
@@ -243,25 +232,23 @@ fn predict_windows_weights_and_bold(
     style: TextStyle,
     sans: &[FontFamilyName<'static>],
     mono: &[FontFamilyName<'static>],
-) -> (Vec<(std::ops::Range<usize>, f32)>, Vec<(std::ops::Range<usize>, u32)>, Vec<(u64, u32)>) {
+) -> (Vec<(std::ops::Range<usize>, f32)>, Vec<(std::ops::Range<usize>, u32)>) {
     if text.is_empty() {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new());
     }
     let sys_ids = font_files.family_ids();
     if sys_ids.is_empty() {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new());
     }
     let mut pre_weights: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
     let mut pre_bold_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut predicted_keys: Vec<(u64, u32)> = Vec::new();
     let simple = spans.iter().all(|s| !(s.start < s.end && (s.mono || s.italic || s.weight.is_some())))
         && resolved_families.is_empty()
         && resolved_scripts.is_empty()
         && routed.is_empty()
         && pua_routed.is_empty();
     if simple {
-        let (w_ov, needs_bold) =
-            predict_stack_dw_face(fcx, &sys_ids, sans, style.weight, style.italic, &mut predicted_keys);
+        let (w_ov, needs_bold) = predict_stack_dw_face(fcx, &sys_ids, sans, style.weight, style.italic);
         if let Some(w) = w_ov {
             pre_weights.push((0..text.len(), w));
         }
@@ -270,7 +257,43 @@ fn predict_windows_weights_and_bold(
         }
     } else {
         let len = text.len();
-        let mut cuts = Vec::with_capacity(2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2);
+        let routed_map = SpanMap::new(
+            routed
+                .iter()
+                .chain(pua_routed.iter())
+                .map(|(r, _)| (r.start.min(len)..r.end.min(len), ())),
+        );
+        let script_map = SpanMap::new(
+            resolved_scripts
+                .iter()
+                .enumerate()
+                .map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)),
+        );
+        let family_map = SpanMap::new(
+            resolved_families
+                .iter()
+                .enumerate()
+                .map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)),
+        );
+        let mono_map = SpanMap::new(
+            spans
+                .iter()
+                .filter(|s| s.mono && s.start < s.end)
+                .map(|s| ((s.start as usize).min(len)..(s.end as usize).min(len), ())),
+        );
+        let italic_map = if style.italic {
+            SpanMap::empty()
+        } else {
+            SpanMap::new(
+                spans
+                    .iter()
+                    .filter(|s| s.italic && s.start < s.end)
+                    .map(|s| ((s.start as usize).min(len)..(s.end as usize).min(len), ())),
+            )
+        };
+        let mut cuts = Vec::with_capacity(
+            2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2,
+        );
         cuts.push(0);
         cuts.push(len);
         for s in spans {
@@ -295,36 +318,17 @@ fn predict_windows_weights_and_bold(
         cuts.dedup();
         for win in cuts.windows(2) {
             let (a, b) = (win[0], win[1]);
-            if a >= b {
+            if a >= b || routed_map.get(a).is_some() {
                 continue;
             }
-            if routed.iter().any(|(r, _)| r.start <= a && a < r.end)
-                || pua_routed.iter().any(|(r, _)| r.start <= a && a < r.end)
-            {
-                continue;
-            }
-            let stack = resolved_scripts
-                .iter()
-                .rev()
-                .find_map(|(r, st)| (r.start <= a && a < r.end).then_some(st.as_slice()))
-                .or_else(|| {
-                    resolved_families
-                        .iter()
-                        .rev()
-                        .find_map(|(r, st)| (r.start <= a && a < r.end).then_some(st.as_slice()))
-                })
-                .unwrap_or_else(|| {
-                    if spans.iter().any(|s| s.mono && (s.start as usize) <= a && a < (s.end as usize)) {
-                        mono
-                    } else {
-                        sans
-                    }
-                });
+            let stack = script_map
+                .get(a)
+                .map(|i| resolved_scripts[i].1.as_slice())
+                .or_else(|| family_map.get(a).map(|i| resolved_families[i].1.as_slice()))
+                .unwrap_or_else(|| if mono_map.get(a).is_some() { mono } else { sans });
             let wanted = weight_map.get(a).unwrap_or(style.weight);
-            let italic = style.italic
-                || spans.iter().any(|s| s.italic && (s.start as usize) <= a && a < (s.end as usize));
-            let (w_ov, needs_bold) =
-                predict_stack_dw_face(fcx, &sys_ids, stack, wanted, italic, &mut predicted_keys);
+            let italic = style.italic || italic_map.get(a).is_some();
+            let (w_ov, needs_bold) = predict_stack_dw_face(fcx, &sys_ids, stack, wanted, italic);
             if let Some(w) = w_ov {
                 match pre_weights.last_mut() {
                     Some((last, prev)) if last.end == a && *prev == w => last.end = b,
@@ -340,7 +344,7 @@ fn predict_windows_weights_and_bold(
         }
     }
     let pre_bold = synthetic_bold::inks(&pre_bold_ranges, spans);
-    (pre_weights, pre_bold, predicted_keys)
+    (pre_weights, pre_bold)
 }
 
 impl TextSystem {
@@ -1000,7 +1004,7 @@ impl TextSystem {
             SpanMap::empty()
         };
         let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
-        let (mut weights, pre_bold, predicted_keys) = if system {
+        let (mut weights, pre_bold) = if system {
             predict_windows_weights_and_bold(
                 &mut self.font_cx,
                 &self.font_files,
@@ -1016,7 +1020,7 @@ impl TextSystem {
                 mono,
             )
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new())
         };
         let pre_fits = if line_height_mode == LineHeightMode::Relative {
             strut.map_or_else(Vec::new, |strut| {
@@ -1045,7 +1049,10 @@ impl TextSystem {
                         continue;
                     }
                     let font = run.font();
-                    if predicted_keys.contains(&(font.data.id(), font.index)) {
+                    // `system_weight::corrections` already verified every non-variable Windows
+                    // system face (primary or fallback, such as CJK Microsoft YaHei / Yu Gothic);
+                    // only restore raw `wanted` on variable or non-system faces that it ignores.
+                    if self.system_faces.is_non_variable_system_face(font.data.id(), font.index) {
                         continue;
                     }
                     corr_map.for_each_in(range, |sub, already| {

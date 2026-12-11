@@ -312,6 +312,30 @@ impl LayoutStore {
         }
     }
 
+    /// Restores `id`'s authored style immediately after a temporarily pinned
+    /// [`Self::compute_subtree_layout`] pass: preserves resolved `box_rect`, `inset`, and
+    /// `first_baseline`, keeps `FINAL_VALID_BIT` set so ancestor dirty propagation cannot
+    /// early-stop, and invalidates all cached `LayoutInput` keys so future solves cannot hit on
+    /// the temporary pinned style.
+    #[inline]
+    pub fn restore_style_after_subtree(&mut self, id: SlotId, style: CompactStyle) {
+        let Self {
+            slots,
+            cache_overflows,
+            grid_infos,
+            resolved_insets,
+            ..
+        } = self;
+        let slot = &mut slots[id.0 as usize];
+        preserve_inline_inset(slot, id.0, &style, resolved_insets);
+        slot.style = style;
+        if !grid_infos.is_empty() && slot.style.display() != Display::Grid {
+            grid_infos.remove(&(id.0 as u64));
+        }
+        slot.cache
+            .invalidate_for_style_restore(&mut slot.cache_overflow, cache_overflows);
+    }
+
     /// Clears `id`'s and its ancestors' layout caches without modifying style.
     #[inline]
     pub fn mark_dirty_and_ancestors(&mut self, id: SlotId, ancestors: impl IntoIterator<Item = SlotId>) {

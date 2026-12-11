@@ -39,6 +39,47 @@ struct SkippedVirtuals {
     indices: Vec<usize>,
 }
 
+/// Whether the direct child rows currently mounted under `old_list_idx` in `nodes` match
+/// `v.mounted_indices()` in exact key order, flow/pinned state, and pinned inset, with no extra
+/// out-of-range focused or selection-pinned rows mounted.
+fn list_children_match_mounted(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    old_list_idx: usize,
+    v: &crate::el::virtual_list::VirtualList,
+) -> bool {
+    let pinned_top = v
+        .pinned_header
+        .map_or(0.0, |h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
+    let mut expected = v.mounted_indices();
+    let mut cur = old_list_idx + 1;
+    while cur < nodes.len() && nodes[cur].parent().is_some_and(|p| p >= old_list_idx) {
+        debug_assert_eq!(nodes[cur].parent(), Some(old_list_idx));
+        let Some(row_i) = expected.next() else {
+            return false;
+        };
+        if nodes[cur].key.as_deref() != Some(v.keys[row_i].as_str()) {
+            return false;
+        }
+        if v.pinned_header == Some(row_i) {
+            if nodes[cur].in_flow()
+                || taffy.style(nodes[cur].taffy).inset().top
+                    != taffy::style::LengthPercentageAuto::length(pinned_top)
+            {
+                return false;
+            }
+        } else if !nodes[cur].in_flow() {
+            return false;
+        }
+        let mut row_end = cur + 1;
+        while row_end < nodes.len() && nodes[row_end].parent().is_some_and(|p| p >= cur) {
+            row_end += 1;
+        }
+        cur = row_end;
+    }
+    expected.next().is_none()
+}
+
 /// Whether a staged `virtual_items` container already has the exact same mounted direct children
 /// in the exact same order, so its entire subtree can move intact as a single `ReusedSpan`.
 fn items_plan_unchanged(nodes: &[Node], plan: &virtual_items::ItemsPlan) -> bool {
@@ -92,16 +133,6 @@ impl Measurement<'_> {
                 }
                 skipped.lists.push(path.clone());
             }
-        }
-        if skipped.lists.is_empty() {
-            self.virtual_inputs.clear();
-        } else {
-            // Untouched ineligible lists stay moved intact, so preserve their offscreen focused inputs.
-            self.virtual_inputs.retain(|p, _| {
-                skipped.lists
-                    .iter()
-                    .any(|sp| p.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
-            });
         }
         // Plan outer lists before nested ones, matching `window_tree` pre-order.
         ordered_virtuals.sort_unstable_by_key(|(idx, _)| *idx);
@@ -162,7 +193,8 @@ impl Measurement<'_> {
             let unchanged = window_unchanged
                 && focused.is_none()
                 && pinned_rows.is_empty()
-                && v.selection.pins.texts().is_empty();
+                && v.selection.pins.texts().is_empty()
+                && list_children_match_mounted(self.nodes, self.layout, old_list_idx, v);
             if unchanged {
                 // Skip dirtying untouched sibling virtual lists so their entire subtree moves
                 // intact as a single `ReusedSpan` and keeps its `flattened_lists` & row memos.
@@ -419,6 +451,21 @@ impl Measurement<'_> {
                     );
                 }
             }
+        }
+
+        // Filter `virtual_inputs` after all untouched (ineligible or unchanged) lists and
+        // `virtual_items` containers have been classified so their offscreen focused inputs stay
+        // preserved while dirty lists rebuild theirs below.
+        if skipped.lists.is_empty() && skipped.items.is_empty() {
+            self.virtual_inputs.clear();
+        } else {
+            self.virtual_inputs.retain(|p, _| {
+                skipped
+                    .lists
+                    .iter()
+                    .chain(skipped.items.iter())
+                    .any(|sp| p.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
+            });
         }
 
         self.apply_remount_plan(text, boundary_env, plans, &skipped)

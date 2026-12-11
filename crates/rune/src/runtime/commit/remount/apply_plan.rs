@@ -334,20 +334,15 @@ impl Measurement<'_> {
                 eb,
                 &boundary_env,
             ) {
-                Ok((b_idx, pinned_above_fit)) => {
+                Ok(b_idx) => {
                     solved_boundary_idx = Some(b_idx);
-                    (taffy, nodes, pinned_above_fit)
+                    (taffy, nodes, Vec::new())
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
                     if let Some(b_idx) = b_idx_opt {
                         boundary::dirty_boundary_ancestors_to_root(&mut taffy, &nodes, b_idx);
                     }
-                    boundary::restore_pinned_scrolls_by_id(
-                        &mut taffy,
-                        &nodes,
-                        &boundary_env.pinned_scroll_styles,
-                    );
                     if text.text_epoch() != start_text_epoch {
                         for n in nodes.iter().filter(|n| n.text().is_some()) {
                             taffy.mark_dirty_and_ancestors(
@@ -361,24 +356,9 @@ impl Measurement<'_> {
                 }
             }
         } else {
-            boundary::restore_pinned_scrolls_by_id(
-                &mut taffy,
-                &nodes,
-                &boundary_env.pinned_scroll_styles,
-            );
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         if self.measure_virtuals(&nodes, false, None) {
-            for (idx, orig) in &above_fit_styles {
-                if let Some(n) = nodes.get(*idx) {
-                    layout.set_style_and_mark_ancestors(
-                        n.taffy,
-                        orig.clone(),
-                        std::iter::successors(n.parent(), |&p| nodes[p].parent())
-                            .map(|p| nodes[p].taffy),
-                    );
-                }
-            }
             if let Some(b_idx) = solved_boundary_idx {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }

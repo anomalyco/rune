@@ -416,6 +416,10 @@ impl BaselineLayoutStore {
         slot.mutated = true;
     }
 
+    pub fn restore_style_after_subtree(&mut self, id: SlotId, style: CompactStyle) {
+        self.set_style_and_mark_ancestors(id, style, core::iter::empty());
+    }
+
     pub fn mark_dirty_and_ancestors(&mut self, id: SlotId, _ancestors: impl IntoIterator<Item = SlotId>) {
         let tid = self.slots[id.0 as usize].as_ref().unwrap().taffy_id;
         drop(self.tree.mark_dirty(tid));

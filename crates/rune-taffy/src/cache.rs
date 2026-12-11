@@ -367,6 +367,24 @@ impl CompactCache {
         ClearState::Cleared
     }
 
+    /// Invalidates all `ComputeSize` entries and poisons the `PerformLayout` cache key so no
+    /// subsequent layout pass can falsely hit after a temporarily pinned subtree style is
+    /// restored, while keeping `FINAL_VALID_BIT` and `baseline_first` so `first_baseline()`
+    /// stays exact and `mark_dirty_and_ancestors` cannot early-stop beneath warm ancestors.
+    #[inline]
+    pub(crate) fn invalidate_for_style_restore(
+        &mut self,
+        overflow: &mut u32,
+        pool: &mut CacheOverflowPool,
+    ) {
+        self.strip_overflow_measures(overflow, pool);
+        self.final_entry.meta &= !(INLINE_MEASURE_MASK | (INLINE_MEASURE_MASK << RECENT_SHIFT));
+        self.set_next_measure_entry(0);
+        // Every valid `CacheKey::from_input` sets at least one axis sign bit in `parent_size`,
+        // so `0` can never match any future `LayoutInput`.
+        self.final_entry.parent_size = 0;
+    }
+
     /// Drops overflow `ComputeSize` entries (`1..9`) during idle rest while preserving inline
     /// `m0` and `final_entry` (including any `cold_final` payload) so no warm ancestor ever sits
     /// above an emptied intermediate node and breaks `mark_dirty_and_ancestors` early-stop.

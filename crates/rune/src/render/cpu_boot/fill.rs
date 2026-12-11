@@ -239,7 +239,7 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
             out.clear();
             out.reserve(need);
         }
-        outline::fill_shared::<outline::F4>(store, queued, group, &mut buf.masks[..group.len()], None);
+        outline::fill_shared::<outline::F8>(store, queued, group, &mut buf.masks[..group.len()], None);
         buf.state = GroupState::Ready;
     };
     let exec = exec(texels.div_ceil(TEXELS_PER_THREAD).max(1) as usize);

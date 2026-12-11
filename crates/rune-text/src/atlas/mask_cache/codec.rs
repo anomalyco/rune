@@ -163,7 +163,7 @@ impl Snapshot {
             let fills_slice: &[QueuedFill] = if active_indices.is_some() { &active_fills } else { &self.fills };
             for group in outline::share_rows(fills_slice) {
                 let mut outs: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                outline::fill_shared::<outline::F4>(&store, fills_slice, &group, &mut outs, None);
+                outline::fill_shared::<outline::F8>(&store, fills_slice, &group, &mut outs, None);
                 for (&i, bytes) in group.iter().zip(outs) {
                     let dst = active_indices.as_ref().map_or(i as usize, |m| m[i as usize]);
                     filled[dst] = bytes;

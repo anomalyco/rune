@@ -13,9 +13,6 @@ fn min_bound_preserves(d: LengthPercentageAuto, actual: f32) -> bool {
         || (raw.tag() == CompactLength::LENGTH_TAG
             && raw.value().is_finite()
             && raw.value() <= actual)
-        || (raw.tag() == CompactLength::PERCENT_TAG
-            && raw.value().is_finite()
-            && raw.value() >= 0.0)
 }
 
 #[inline]
@@ -25,9 +22,6 @@ fn max_bound_preserves(d: LengthPercentageAuto, actual: f32) -> bool {
         || (raw.tag() == CompactLength::LENGTH_TAG
             && raw.value().is_finite()
             && raw.value() >= actual)
-        || (raw.tag() == CompactLength::PERCENT_TAG
-            && raw.value().is_finite()
-            && raw.value() >= 0.0)
 }
 
 #[inline]
@@ -40,14 +34,6 @@ fn is_definite_dim(d: Dimension) -> bool {
 #[inline]
 fn is_auto_dim(d: Dimension) -> bool {
     d.into_raw().tag() == CompactLength::AUTO_TAG
-}
-
-#[inline]
-fn is_auto_or_definite_lpa(d: LengthPercentageAuto) -> bool {
-    let raw = d.into_raw();
-    raw.tag() == CompactLength::AUTO_TAG
-        || ((raw.tag() == CompactLength::LENGTH_TAG || raw.tag() == CompactLength::PERCENT_TAG)
-            && raw.value().is_finite())
 }
 
 #[inline]
@@ -96,13 +82,24 @@ fn child_definite_in_flex_parent(
                 parent_st.flex_direction(),
                 FlexDirection::Row | FlexDirection::RowReverse
             );
-            let (main_sz, cross_sz, main_min, cross_min, main_actual, cross_actual) = if row_parent
-            {
+            let ov = CoreStyle::overflow(st);
+            let (
+                main_sz,
+                cross_sz,
+                main_min,
+                cross_min,
+                main_max,
+                main_ov,
+                main_actual,
+                cross_actual,
+            ) = if row_parent {
                 (
                     st.size().width,
                     st.size().height,
                     st.min_size().width,
                     st.min_size().height,
+                    st.max_size().width,
+                    ov.x,
                     bl.w,
                     bl.h,
                 )
@@ -112,12 +109,30 @@ fn child_definite_in_flex_parent(
                     st.size().width,
                     st.min_size().height,
                     st.min_size().width,
+                    st.max_size().height,
+                    ov.y,
                     bl.h,
                     bl.w,
                 )
             };
             let main_def = is_definite_dim(st.flex_basis())
                 || (is_auto_dim(st.flex_basis()) && is_definite_dim(main_sz));
+            let main_min_ok = if main_min.into_raw().tag() == CompactLength::AUTO_TAG {
+                // Flexbox §4.5 automatic minimum size (`min-size: auto`): Taffy queries child
+                // MIN_CONTENT unless overflow on the parent's main axis is `Hidden | Scroll`
+                // (`Overflow::Clip` is not a scroll container in Taffy 0.15) or `size`/`max-size`
+                // caps the main axis to a definite pixel length `<= main_actual`.
+                let definite_cap = |raw: CompactLength| {
+                    raw.tag() == CompactLength::LENGTH_TAG
+                        && raw.value().is_finite()
+                        && raw.value() <= main_actual
+                };
+                matches!(main_ov, Overflow::Hidden | Overflow::Scroll)
+                    || definite_cap(main_sz.into_raw())
+                    || definite_cap(main_max.into_raw())
+            } else {
+                min_bound_preserves(main_min, main_actual)
+            };
             let cross_stretched = is_auto_dim(cross_sz)
                 && parent_st.flex_wrap() == FlexWrap::NoWrap
                 && match st.align_self() {
@@ -128,10 +143,7 @@ fn child_definite_in_flex_parent(
                     ),
                 };
             let cross_def = is_definite_dim(cross_sz) || cross_stretched;
-            main_def
-                && cross_def
-                && min_bound_preserves(main_min, main_actual)
-                && min_bound_preserves(cross_min, cross_actual)
+            main_def && main_min_ok && cross_def && min_bound_preserves(cross_min, cross_actual)
         }
         Position::Fixed | Position::Sticky => false,
     }
@@ -141,13 +153,11 @@ pub(super) fn validate_boundary_style_and_spine(
     taffy: &LayoutEngine,
     nodes: &[Node],
     old_scroll_idx: usize,
-    orig_scroll_style: Option<&CompactStyle>,
 ) -> Result<(), RemountBoundaryBlocker> {
     let scroll_node = &nodes[old_scroll_idx];
-    let Some(mounted_st) = taffy.mounted_style(scroll_node.id.0, scroll_node.taffy) else {
+    let Some(st) = taffy.mounted_style(scroll_node.id.0, scroll_node.taffy) else {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     };
-    let st = orig_scroll_style.unwrap_or(mounted_st);
     let ov = CoreStyle::overflow(st);
     if !matches!(ov.x, Overflow::Hidden | Overflow::Clip)
         || ov.y != Overflow::Scroll
@@ -260,7 +270,7 @@ pub(super) fn validate_boundary_style_and_spine(
                 pst.max_size().height,
             ]
             .into_iter()
-            .all(is_auto_or_definite_lpa)
+            .all(is_auto_or_fixed_lpa)
         {
             return Err(RemountBoundaryBlocker::BoundaryStyle);
         }
