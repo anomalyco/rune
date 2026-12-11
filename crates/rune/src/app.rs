@@ -193,6 +193,8 @@ pub struct App<S: 'static> {
     pub(crate) windows_window: crate::WindowsWindowOptions,
     pub(crate) exclude_from_capture: Option<bool>,
     pub(crate) keep_awake: bool,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) confirm_leave: bool,
     pub(crate) color_scheme: crate::ColorScheme,
     pub(crate) window_backdrop: crate::WindowBackdrop,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -332,6 +334,7 @@ impl<S: 'static> App<S> {
             windows_window: crate::WindowsWindowOptions::default(),
             exclude_from_capture: None,
             keep_awake: false,
+            confirm_leave: false,
             color_scheme: crate::ColorScheme::System,
             window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None,

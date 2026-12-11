@@ -40,6 +40,7 @@ pub(super) struct PendingApp {
     pub(super) preserve_host_focus: bool,
     pub(super) srgb_blend: bool,
     pub(super) keep_awake: bool,
+    pub(super) confirm_leave: bool,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
@@ -126,6 +127,7 @@ pub(super) trait WebApp {
     fn sync_shared_state(&mut self) -> bool { false }
     fn install_state_notify(&mut self, _notify: Box<dyn Fn(u64)>) {}
     fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> { Vec::new() }
+    fn run_on_quit(&mut self);
     #[cfg(debug_assertions)]
     fn save_dev_state(&self) -> Option<Vec<u8>>;
 }
@@ -311,6 +313,7 @@ pub(super) struct TypedWebApp<S: 'static> {
     shared: Arc<Shared<S>>,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    on_quit: Option<fn(&mut S, &mut crate::Tx)>,
     #[cfg(debug_assertions)]
     dev_state: Option<crate::app::DevState<S>>,
 }
@@ -328,6 +331,7 @@ impl<S: 'static> TypedWebApp<S> {
         let families = app.spec.families;
         let srgb_blend = app.runtime.srgb_blend;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
+        let on_quit = app.on_quit;
         Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
             let observability = crate::frame::stage::new_host_observability(app.observability.take(), window_key.as_deref());
@@ -367,7 +371,8 @@ impl<S: 'static> TypedWebApp<S> {
                     defaults,
                     #[cfg(debug_assertions)]
                     dev_state,
-                );
+                )
+                .with_on_quit(on_quit);
                 Box::new(SharedWebApp {
                     rt: shared_rt,
                     shared_core,
@@ -379,6 +384,7 @@ impl<S: 'static> TypedWebApp<S> {
                     shared,
                     compositor,
                     on_frame_drawn,
+                    on_quit,
                     #[cfg(debug_assertions)]
                     dev_state,
                 })
@@ -424,6 +430,7 @@ impl<S: 'static> TypedWebApp<S> {
         let preserve_host_focus = app.preserve_host_focus;
         let srgb_blend = app.runtime.srgb_blend;
         let keep_awake = app.keep_awake;
+        let confirm_leave = app.confirm_leave;
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
@@ -462,6 +469,7 @@ impl<S: 'static> TypedWebApp<S> {
             preserve_host_focus,
             srgb_blend,
             keep_awake,
+            confirm_leave,
             cpu_first,
             gpu_loss_policy,
             font_urls,
@@ -537,6 +545,13 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         clipboard.paste_event(&mut self.rt, content, image.map(pasted_image_fn));
     }
 
+    fn run_on_quit(&mut self) {
+        let Some(f) = self.on_quit else { return };
+        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
+            self.rt.update(f);
+        });
+    }
+
     #[cfg(debug_assertions)]
     fn save_dev_state(&self) -> Option<Vec<u8>> {
         self.dev_state.as_ref().map(|ds| ds.save(&self.rt.state))
@@ -568,6 +583,7 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     fn paste_event(&mut self, clipboard: &crate::clipboard::Client, content: crate::ClipboardContent, image: Option<&JsValue>) {
         clipboard.paste_event_core(self.rt.rt_mut(), content, image.map(pasted_image_fn));
     }
+    fn run_on_quit(&mut self) { self.rt.run_on_quit(); }
     fn state_group(&self) -> Option<u64> { Some(self.rt.state_group()) }
     fn sync_shared_state(&mut self) -> bool { self.rt.sync_from_shared() }
     fn install_state_notify(&mut self, notify: Box<dyn Fn(u64)>) { self.rt.set_on_mutate(notify); }

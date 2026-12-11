@@ -302,6 +302,32 @@ impl Tx {
         self.cold_mut().document_edited = Some(edited);
     }
 
+    /// On web (`wasm32`), arms (`true`) or disarms (`false`) the browser's native "Leave site?"
+    /// confirmation prompt (`beforeunload` with `preventDefault()` and `returnValue = ""`) when
+    /// the user closes, reloads, or navigates away from the tab.
+    ///
+    /// Rune attaches the `beforeunload` listener only while `confirm` is `true` and detaches it
+    /// immediately when set back to `false` (or when the app quits or unmounts), so clean tabs
+    /// keep full browser back/forward cache (bfcache) eligibility. Repeated calls with the same
+    /// value are a no-op; multiple calls in one turn merge last-call-wins. Pair with
+    /// [`App::on_quit`](crate::App::on_quit) to flush unsaved state synchronously on `pagehide`.
+    /// No-op on native desktop, mobile, overlays, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, Tx, el};
+    ///
+    /// App::new(AppSpec::new("Draft", (640.0, 480.0), || false, |_, _| {
+    ///     el().on_press(|dirty: &mut bool, tx: &mut Tx| {
+    ///         *dirty = true;
+    ///         tx.set_confirm_leave(true);
+    ///     })
+    /// }))
+    /// .run();
+    /// ```
+    pub fn set_confirm_leave(&mut self, confirm: bool) {
+        self.cold_mut().confirm_leave = Some(confirm);
+    }
+
     /// Have a screen reader say `text` after this handler, without moving focus: a reply that
     /// finished, a request that arrived, an item that moved. `Polite` waits for the reader to
     /// finish what it's saying; `Assertive` interrupts it (errors and requests that block

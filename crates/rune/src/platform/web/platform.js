@@ -1260,3 +1260,168 @@ export function printRgbaPages(dims, buffers, css, title) {
     const html = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><title>${title}</title><style data-rune-print>${css}</style></head><body>${pagesHtml}</body></html>`;
     return printHtml(html);
 }
+
+const pageLifecyclesByWindow = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+function getWindowLifecycleState(win) {
+    if (!win || typeof win.addEventListener !== 'function') return null;
+    let state = pageLifecyclesByWindow?.get(win) ?? null;
+    if (state) return state;
+    state = {
+        win,
+        entries: new Set(),
+        beforeUnloadListener: null,
+        pageHideListener: null,
+        unloadListener: null,
+        pageShowListener: null,
+    };
+    pageLifecyclesByWindow?.set(win, state);
+    return state;
+}
+
+function syncWindowBeforeUnload(state) {
+    if (!state) return;
+    const { win } = state;
+    let anyDirty = false;
+    for (const entry of state.entries) {
+        if (!entry.disposed && entry.confirmLeave) {
+            anyDirty = true;
+            break;
+        }
+    }
+    if (anyDirty && !state.beforeUnloadListener) {
+        state.beforeUnloadListener = (event) => {
+            if (!event) return;
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            try { event.returnValue = ''; } catch {}
+        };
+        try {
+            win.addEventListener('beforeunload', state.beforeUnloadListener);
+        } catch {
+            state.beforeUnloadListener = null;
+        }
+    } else if (!anyDirty && state.beforeUnloadListener) {
+        try {
+            win.removeEventListener('beforeunload', state.beforeUnloadListener);
+        } catch {}
+        state.beforeUnloadListener = null;
+    }
+}
+
+function attachWindowLifecycleListeners(state) {
+    const { win } = state;
+    if (!state.pageHideListener) {
+        state.pageHideListener = () => {
+            for (const entry of [...state.entries]) {
+                if (entry.disposed || entry.flushed) continue;
+                entry.flushed = true;
+                try { entry.onPageHide?.(); } catch {}
+            }
+        };
+        try {
+            win.addEventListener('pagehide', state.pageHideListener);
+        } catch {
+            state.pageHideListener = null;
+        }
+    }
+    // Only attach `unload` as a fallback when `pagehide` is not advertised on `window`:
+    // attaching `unload` in modern browsers disqualifies the page from bfcache.
+    if (!state.unloadListener && !('onpagehide' in win)) {
+        state.unloadListener = () => {
+            for (const entry of [...state.entries]) {
+                if (entry.disposed || entry.flushed) continue;
+                entry.flushed = true;
+                try { entry.onPageHide?.(); } catch {}
+            }
+        };
+        try {
+            win.addEventListener('unload', state.unloadListener);
+        } catch {
+            state.unloadListener = null;
+        }
+    }
+    if (!state.pageShowListener) {
+        state.pageShowListener = (event) => {
+            const persisted = Boolean(event?.persisted);
+            for (const entry of [...state.entries]) {
+                if (entry.disposed) continue;
+                if (persisted) entry.flushed = false;
+                try { entry.onPageShow?.(persisted); } catch {}
+            }
+        };
+        try {
+            win.addEventListener('pageshow', state.pageShowListener);
+        } catch {
+            state.pageShowListener = null;
+        }
+    }
+}
+
+function detachWindowLifecycleListenersIfEmpty(state) {
+    if (!state || state.entries.size > 0) return;
+    const { win } = state;
+    if (typeof win.removeEventListener === 'function') {
+        if (state.beforeUnloadListener) {
+            try { win.removeEventListener('beforeunload', state.beforeUnloadListener); } catch {}
+        }
+        if (state.pageHideListener) {
+            try { win.removeEventListener('pagehide', state.pageHideListener); } catch {}
+        }
+        if (state.unloadListener) {
+            try { win.removeEventListener('unload', state.unloadListener); } catch {}
+        }
+        if (state.pageShowListener) {
+            try { win.removeEventListener('pageshow', state.pageShowListener); } catch {}
+        }
+    }
+    state.beforeUnloadListener = null;
+    state.pageHideListener = null;
+    state.unloadListener = null;
+    state.pageShowListener = null;
+    pageLifecyclesByWindow?.delete(win);
+}
+
+// Registers `pagehide` flush, bfcache `pageshow` re-arming, and an opt-in `beforeunload`
+// dirty-state guard for one Rune web app or island. `beforeunload` is only attached while at
+// least one live handle has `confirmLeave === true`, preserving browser bfcache eligibility for
+// clean tabs.
+export function installPageLifecycle(onPageHide, onPageShow) {
+    const win = globalThis.window;
+    const state = getWindowLifecycleState(win);
+    if (!state) {
+        return { state: null, onPageHide: null, onPageShow: null, confirmLeave: false, flushed: false, disposed: true };
+    }
+    const entry = {
+        state,
+        onPageHide: typeof onPageHide === 'function' ? onPageHide : null,
+        onPageShow: typeof onPageShow === 'function' ? onPageShow : null,
+        confirmLeave: false,
+        flushed: false,
+        disposed: false,
+    };
+    state.entries.add(entry);
+    attachWindowLifecycleListeners(state);
+    return entry;
+}
+
+export function setConfirmLeave(handle, enabled) {
+    if (!handle || handle.disposed || !handle.state) return;
+    const next = Boolean(enabled);
+    if (handle.confirmLeave === next) return;
+    handle.confirmLeave = next;
+    syncWindowBeforeUnload(handle.state);
+}
+
+export function disposePageLifecycle(handle) {
+    if (!handle || handle.disposed) return;
+    handle.disposed = true;
+    handle.confirmLeave = false;
+    handle.onPageHide = null;
+    handle.onPageShow = null;
+    const state = handle.state;
+    handle.state = null;
+    if (!state) return;
+    state.entries.delete(handle);
+    syncWindowBeforeUnload(state);
+    detachWindowLifecycleListenersIfEmpty(state);
+}

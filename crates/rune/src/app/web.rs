@@ -268,6 +268,29 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, opts in (`true`) or out (`false`, the default) of the browser's native "Leave
+    /// site?" confirmation prompt (`beforeunload` with `preventDefault()` and
+    /// `returnValue = ""`) when the user closes, reloads, or navigates away from the tab.
+    ///
+    /// Rune attaches the `beforeunload` listener only while this guard is `true` (and detaches it
+    /// immediately when cleared or on app teardown) so clean tabs keep full browser back/forward
+    /// cache (bfcache) eligibility. Toggle it dynamically as unsaved edits appear or are saved with
+    /// [`Tx::set_confirm_leave`](crate::Tx::set_confirm_leave), and pair with
+    /// [`App::on_quit`](Self::on_quit) to flush state synchronously on `pagehide`. Ignored on
+    /// native, mobile, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Draft", (640.0, 480.0), || (), |_, _| el()))
+    ///     .confirm_leave(true)
+    ///     .run();
+    /// ```
+    pub fn confirm_leave(mut self, confirm: bool) -> Self {
+        self.confirm_leave = confirm;
+        self
+    }
+
     /// Add a font file (TrueType, OpenType, or WOFF2) to [`AppSpec::fonts`] by URL, so a web
     /// app shares one download with the page's own `@font-face`. On web the browser fetches
     /// it, relative to the page, while the GPU starts, and the first frame waits for it; WOFF2

@@ -37,6 +37,12 @@ extern "C" {
     #[wasm_bindgen(js_name = watchDocumentFonts)]
     pub(crate) fn watch_document_fonts(callback: &js_sys::Function) -> js_sys::Function;
     pub(super) fn viewport(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool) -> js_sys::Function;
+    #[wasm_bindgen(js_name = installPageLifecycle)]
+    pub(super) fn install_page_lifecycle(on_page_hide: &js_sys::Function, on_page_show: &js_sys::Function) -> JsValue;
+    #[wasm_bindgen(js_name = setConfirmLeave)]
+    pub(super) fn set_confirm_leave(handle: &JsValue, enabled: bool);
+    #[wasm_bindgen(js_name = disposePageLifecycle)]
+    pub(super) fn dispose_page_lifecycle(handle: &JsValue);
     #[wasm_bindgen(js_name = preferredLanguages)]
     pub(crate) fn preferred_languages() -> js_sys::Array;
     #[wasm_bindgen(catch, js_name = printPdf)]

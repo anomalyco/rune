@@ -2083,3 +2083,129 @@ test('viewport caches 100lvh via ResizeObserver without reading largest.offsetHe
     dispose();
     assert.equal(largestObs.disconnected, true);
 });
+
+test('installPageLifecycle attaches beforeunload only while confirmLeave is true and preserves bfcache on modern windows', () => {
+    const { win } = installDom();
+    win.onpagehide = null;
+    const handle = platform.installPageLifecycle(() => {}, () => {});
+
+    // Clean tab: neither beforeunload nor unload is attached, preserving full bfcache eligibility.
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 1);
+
+    // Repeating false does not attach beforeunload.
+    platform.setConfirmLeave(handle, false);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+
+    // Marking dirty attaches beforeunload once; dispatching prevents default and sets returnValue = "".
+    platform.setConfirmLeave(handle, true);
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    let prevented = false;
+    const ev = {
+        type: 'beforeunload',
+        returnValue: undefined,
+        preventDefault() { prevented = true; },
+    };
+    win.dispatchEvent(ev);
+    assert.equal(prevented, true);
+    assert.equal(ev.returnValue, '');
+
+    // Clearing dirty detaches beforeunload immediately.
+    platform.setConfirmLeave(handle, false);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    let preventedClean = false;
+    const cleanEv = {
+        type: 'beforeunload',
+        returnValue: undefined,
+        preventDefault() { preventedClean = true; },
+    };
+    win.dispatchEvent(cleanEv);
+    assert.equal(preventedClean, false);
+    assert.equal(cleanEv.returnValue, undefined);
+
+    // Re-arm and dispose: all listeners detach cleanly and later calls are ignored.
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    platform.disposePageLifecycle(handle);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
+
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+});
+
+test('installPageLifecycle flushes once across pagehide + unload, re-arms on bfcache pageshow, and detaches on dispose', () => {
+    const { win } = installDom();
+    // Omit win.onpagehide to exercise the legacy unload fallback + double-fire guard.
+    let flushes = 0;
+    const pageShows = [];
+    const handle = platform.installPageLifecycle(() => { flushes += 1; }, persisted => pageShows.push(persisted));
+
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 1);
+
+    // pagehide flushes synchronously once; a trailing unload or second pagehide must not double-fire.
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    win.dispatchEvent({ type: 'unload' });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushes, 1);
+
+    // Non-bfcache pageshow (persisted: false) does not re-arm flush.
+    win.dispatchEvent({ type: 'pageshow', persisted: false });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushes, 1);
+    assert.deepEqual(pageShows, [false]);
+
+    // bfcache restore (persisted: true) re-arms flush so the next pagehide fires again.
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    assert.deepEqual(pageShows, [false, true]);
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    win.dispatchEvent({ type: 'unload' });
+    assert.equal(flushes, 2);
+
+    // Teardown removes every listener and suppresses any future events.
+    platform.disposePageLifecycle(handle);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    win.dispatchEvent({ type: 'unload' });
+    assert.equal(flushes, 2);
+});
+
+test('installPageLifecycle coordinates beforeunload across multiple mounted islands on one window', () => {
+    const { win } = installDom();
+    win.onpagehide = null;
+    let flushesA = 0;
+    let flushesB = 0;
+    const a = platform.installPageLifecycle(() => { flushesA += 1; });
+    const b = platform.installPageLifecycle(() => { flushesB += 1; });
+
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    platform.setConfirmLeave(a, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    platform.setConfirmLeave(b, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+
+    // Disposing A keeps beforeunload attached because B is still dirty.
+    platform.disposePageLifecycle(a);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+
+    // pagehide flushes only live island B.
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushesA, 0);
+    assert.equal(flushesB, 1);
+
+    // Disposing B detaches beforeunload and all shared window listeners.
+    platform.disposePageLifecycle(b);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
+});
