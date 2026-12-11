@@ -416,6 +416,9 @@ impl QueueState {
         if let Some(old) = old.filter(|old| Some(*old) != offer_id) {
             self.destroy_offer(old);
         }
+        if self.clipboard.is_none() {
+            rune_transfer::clipboard::wayland::notify_external_selection(has_offer);
+        }
         crate::clipboard::watch::notify_wayland_focused_selection(seat_name, has_offer);
     }
 

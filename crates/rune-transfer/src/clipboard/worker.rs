@@ -399,10 +399,19 @@ fn run_worker<B: Backend>(
                 Some(at) => recv.recv_timeout(at.saturating_duration_since(rune_core::time::now())),
                 None => recv.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
-            if let Some(cb) = &mut clipboard { core.tick(cb); }
+            if let Some(cb) = &mut clipboard {
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+                cb.refresh_ownership();
+                core.tick(cb);
+            }
             match received {
                 Ok(Request::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Ok(Request::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(Request::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if clipboard.as_ref().is_some_and(|cb| !cb.is_alive()) {
+                        clipboard = None;
+                    }
+                    continue;
+                }
                 Ok(request) => request,
             }
         };
@@ -418,6 +427,10 @@ fn run_worker<B: Backend>(
                 idle_since = Some(rune_core::time::now());
             }
             continue;
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        if let Some(cb) = &mut clipboard {
+            cb.refresh_ownership();
         }
         if clipboard.as_ref().is_some_and(|cb| !cb.is_alive()) { clipboard = None; }
         if clipboard.is_none() {

@@ -2,6 +2,8 @@
 //! all Linux/BSD builds, both default and `wayland_only`), or, on compositors without them
 //! (GNOME), over the `wl_data_device` a window holds (`platform::wayland::drop`).
 
+#[cfg(any(x11, test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -73,6 +75,50 @@ pub(super) fn pump_clipboard() {
     if let Some(h) = WINDOW_HOOKS.get() {
         (h.pump_clipboard)();
     }
+}
+
+/// Packed external `wl_data_device.selection` state observed when Rune's `wl_data_device` does
+/// not own the selection: bit 0 is `has_offer`, upper 63 bits hold a monotonic generation.
+#[cfg(any(x11, test))]
+static EXTERNAL_SELECTION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(x11, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExternalSelection {
+    pub(super) generation: u64,
+    pub(super) has_offer: bool,
+}
+
+#[cfg(any(x11, test))]
+impl ExternalSelection {
+    fn unpack(packed: u64) -> Self {
+        Self { generation: packed >> 1, has_offer: (packed & 1) != 0 }
+    }
+}
+
+/// Called by `platform::wayland::drop`'s `wl_data_device.selection` handler whenever the
+/// compositor delivers a selection event while Rune's `wl_data_device` does not own the
+/// selection. Advances the external-selection generation and wakes the clipboard worker only if it
+/// is already running (never spawning a thread).
+#[doc(hidden)]
+pub fn notify_external_selection(has_offer: bool) {
+    #[cfg(any(x11, test))]
+    {
+        let _ = EXTERNAL_SELECTION.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let next_gen = (cur >> 1).wrapping_add(1);
+            Some((next_gen << 1) | u64::from(has_offer))
+        });
+        super::native::send_if_running(super::Request::Wake);
+    }
+    #[cfg(not(any(x11, test)))]
+    {
+        let _ = has_offer;
+    }
+}
+
+#[cfg(any(x11, test))]
+pub(super) fn external_selection() -> ExternalSelection {
+    ExternalSelection::unpack(EXTERNAL_SELECTION.load(Ordering::Acquire))
 }
 
 /// Live Wayland data-control clipboard backend supporting `ext_data_control_v1` and

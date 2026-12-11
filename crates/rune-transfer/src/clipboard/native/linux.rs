@@ -1,5 +1,7 @@
 //! Native clipboard backend selection and dispatch on Unix desktops.
 
+#[cfg(any(x11, test))]
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 use zeroize::Zeroizing;
@@ -7,6 +9,8 @@ use zeroize::Zeroizing;
 #[cfg(x11)]
 use crate::clipboard::wayland;
 use crate::clipboard::wayland::DataControlBoard;
+#[cfg(any(x11, test))]
+use crate::clipboard::wayland::ExternalSelection;
 #[cfg(x11)]
 use crate::clipboard::x11::wire::X11Board;
 use crate::clipboard::{Backend, ClipboardContent, ClipboardOffer, ClipboardWrite};
@@ -69,6 +73,23 @@ fn clear_arboard_ownership(owns_selection: &mut bool, clear_result: &Result<(), 
     }
 }
 
+/// Attempts to hand off a replacement write from an active XWayland (`X11` / `Arboard`) fallback
+/// to GNOME's native `wl_data_device`.
+///
+/// Writes to `window_device` *before* replacing the fallback so a failed handoff (such as missing
+/// input serial or timeout) preserves the prior fallback owner and its active selection.
+#[cfg(any(x11, test))]
+fn try_handoff_write<W>(
+    open_window_device: impl FnOnce() -> Option<W>,
+    write_window_device: impl FnOnce(&mut W) -> Result<(), String>,
+) -> Option<Result<W, String>> {
+    let mut wl = open_window_device()?;
+    Some(match write_window_device(&mut wl) {
+        Ok(()) => Ok(wl),
+        Err(err) => Err(err),
+    })
+}
+
 /// Resolves a Wayland primary-selection read, falling back to an on-demand X11 `PRIMARY` read
 /// only when `DataControlBoard` is backed by a window's `wl_data_device` (GNOME, which cannot
 /// read `PRIMARY` over `wl_data_device`) and returned `None`.
@@ -87,6 +108,204 @@ fn read_wayland_primary<T>(
     None
 }
 
+#[cfg(any(x11, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WrittenKind {
+    /// Plain text (including secrets: only a keyed hash is stored, never plaintext).
+    Text(u64),
+    /// HTML plus its plain-text companion (`arboard` writes both).
+    Html { html: u64, text: u64 },
+    /// Image dimensions written via `arboard::Clipboard::set_image`.
+    Image { width: u32, height: u32 },
+    /// File-list keyed hash written via `arboard::Set::file_list`.
+    Files(u64),
+}
+
+#[cfg(any(x11, test))]
+impl WrittenKind {
+    fn from_write(keys: &RandomState, copy: &ClipboardWrite) -> Self {
+        let content = copy.content();
+        if copy.is_secret() || !content.is_rich() {
+            return Self::Text(keys.hash_one(content.text()));
+        }
+        if !content.files().is_empty() {
+            return Self::Files(keys.hash_one(content.files()));
+        }
+        if let Some(image) = content.image() {
+            let (width, height) = image.size();
+            return Self::Image { width, height };
+        }
+        if let Some(html) = content.html().filter(|h| !h.is_empty()) {
+            return Self::Html {
+                html: keys.hash_one(html),
+                text: keys.hash_one(content.text()),
+            };
+        }
+        Self::Text(keys.hash_one(content.text()))
+    }
+
+    fn matches_text(self, keys: &RandomState, text: Option<&str>) -> bool {
+        match self {
+            Self::Text(expected) | Self::Html { text: expected, .. } => {
+                text.is_some_and(|t| keys.hash_one(t) == expected)
+            }
+            Self::Image { .. } | Self::Files(_) => text.is_none_or(str::is_empty),
+        }
+    }
+
+    fn matches_content(
+        self,
+        keys: &RandomState,
+        all: bool,
+        content: Option<&ClipboardContent>,
+    ) -> bool {
+        match self {
+            Self::Text(expected) => content.is_some_and(|c| {
+                c.html().is_none()
+                    && (!all || (c.image().is_none() && c.files().is_empty()))
+                    && keys.hash_one(c.text()) == expected
+            }),
+            Self::Html { html, text } => content.is_some_and(|c| {
+                c.html().is_some_and(|h| keys.hash_one(h) == html)
+                    && keys.hash_one(c.text()) == text
+            }),
+            Self::Image { width, height } => {
+                if all {
+                    content.is_some_and(|c| {
+                        c.image().is_some_and(|img| img.size() == (width, height))
+                            && c.text().is_empty()
+                            && c.html().is_none()
+                            && c.files().is_empty()
+                    })
+                } else {
+                    content.is_none_or(|c| c.text().is_empty() && c.html().is_none())
+                }
+            }
+            Self::Files(expected) => {
+                if all {
+                    content.is_some_and(|c| {
+                        !c.files().is_empty()
+                            && keys.hash_one(c.files()) == expected
+                            && c.text().is_empty()
+                            && c.html().is_none()
+                            && c.image().is_none()
+                    })
+                } else {
+                    content.is_none_or(|c| c.text().is_empty() && c.html().is_none())
+                }
+            }
+        }
+    }
+}
+
+/// Tracks whether an `arboard` fallback still owns the OS selection, clearing ownership when
+/// `clear()` succeeds, a focused Wayland write supersedes it, a read observes foreign content, or
+/// a Wayland `wl_data_device.selection` event reports an external takeover or clear.
+#[cfg(any(x11, test))]
+struct ArboardOwnership {
+    keys: RandomState,
+    owns_selection: bool,
+    written: Option<WrittenKind>,
+    seen_external_gen: u64,
+}
+
+#[cfg(any(x11, test))]
+impl ArboardOwnership {
+    fn new(external_gen: u64) -> Self {
+        Self {
+            keys: RandomState::new(),
+            owns_selection: false,
+            written: None,
+            seen_external_gen: external_gen,
+        }
+    }
+
+    fn owns_selection(&self) -> bool {
+        self.owns_selection
+    }
+
+    fn record_write(&mut self, copy: &ClipboardWrite, external_gen: u64) {
+        self.owns_selection = true;
+        self.written = Some(WrittenKind::from_write(&self.keys, copy));
+        self.seen_external_gen = external_gen;
+    }
+
+    fn record_write_offer(&mut self, offer: &ClipboardOffer, external_gen: u64) {
+        self.record_write(&ClipboardWrite::new(offer.to_content()), external_gen);
+    }
+
+    fn record_clear(&mut self, clear_result: &Result<(), String>) {
+        clear_arboard_ownership(&mut self.owns_selection, clear_result);
+        if !self.owns_selection {
+            self.written = None;
+        }
+    }
+
+    fn note_external_write(&mut self) {
+        self.owns_selection = false;
+        self.written = None;
+    }
+
+    fn observe_text(&mut self, text: Option<&str>) {
+        if !self.owns_selection {
+            return;
+        }
+        let still_ours = self.written.is_some_and(|w| w.matches_text(&self.keys, text));
+        if !still_ours {
+            self.owns_selection = false;
+            self.written = None;
+        }
+    }
+
+    fn observe_content(&mut self, all: bool, content: Option<&ClipboardContent>) {
+        if !self.owns_selection {
+            return;
+        }
+        let still_ours = self
+            .written
+            .is_some_and(|w| w.matches_content(&self.keys, all, content));
+        if !still_ours {
+            self.owns_selection = false;
+            self.written = None;
+        }
+    }
+
+    fn reconcile_external<T>(
+        &mut self,
+        external: ExternalSelection,
+        source: &mut T,
+        read_text: impl FnOnce(&mut T) -> Option<Zeroizing<String>>,
+        read_content_all: impl FnOnce(&mut T) -> Option<ClipboardContent>,
+    ) {
+        if !self.owns_selection {
+            self.seen_external_gen = external.generation;
+            return;
+        }
+        if external.generation == self.seen_external_gen {
+            return;
+        }
+        self.seen_external_gen = external.generation;
+        if !external.has_offer {
+            self.owns_selection = false;
+            self.written = None;
+            return;
+        }
+        match self.written {
+            Some(WrittenKind::Text(_)) => {
+                let text = read_text(source);
+                self.observe_text(text.as_deref().map(String::as_str));
+            }
+            Some(WrittenKind::Html { .. } | WrittenKind::Image { .. } | WrittenKind::Files(_)) => {
+                let content = read_content_all(source);
+                self.observe_content(true, content.as_ref());
+            }
+            None => {
+                self.owns_selection = false;
+            }
+        }
+    }
+}
+
 pub(super) enum LinuxBoard {
     Wayland(DataControlBoard),
     #[cfg(x11)]
@@ -94,7 +313,7 @@ pub(super) enum LinuxBoard {
     #[cfg(x11)]
     Arboard {
         board: arboard::Clipboard,
-        owns_selection: bool,
+        ownership: ArboardOwnership,
     },
 }
 
@@ -122,20 +341,12 @@ impl LinuxBoard {
             #[cfg(x11)]
             SelectedBackend::X11(x) => Some(Self::X11(x)),
             #[cfg(x11)]
-            SelectedBackend::Arboard(board) => Some(Self::Arboard { board, owns_selection: false }),
+            SelectedBackend::Arboard(board) => Some(Self::Arboard {
+                board,
+                ownership: ArboardOwnership::new(wayland::external_selection().generation),
+            }),
             #[cfg(not(x11))]
             SelectedBackend::X11(never) | SelectedBackend::Arboard(never) => match never {},
-        }
-    }
-
-    /// Upgrades an XWayland (`X11` or `Arboard`) fallback straight to GNOME's native
-    /// `wl_data_device` when a new write is about to replace the selection anyway.
-    #[cfg(x11)]
-    fn upgrade_to_window_device(&mut self) {
-        if matches!(self, Self::X11(_) | Self::Arboard { .. })
-            && let Some(wl) = DataControlBoard::window_device()
-        {
-            *self = Self::Wayland(wl);
         }
     }
 }
@@ -143,16 +354,24 @@ impl LinuxBoard {
 impl Backend for LinuxBoard {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
         #[cfg(x11)]
-        self.upgrade_to_window_device();
+        if matches!(self, Self::X11(_) | Self::Arboard { .. })
+            && let Some(res) =
+                try_handoff_write(DataControlBoard::window_device, |wl| wl.write(copy))
+        {
+            let wl = res?;
+            *self = Self::Wayland(wl);
+            return Ok(());
+        }
         match self {
             Self::Wayland(b) => b.write(copy),
             #[cfg(x11)]
             Self::X11(b) => b.write(copy),
             #[cfg(x11)]
-            Self::Arboard { board, owns_selection } => {
+            Self::Arboard { board, ownership } => {
+                let gen_before = wayland::external_selection().generation;
                 let res = board.write(copy);
                 if res.is_ok() {
-                    *owns_selection = true;
+                    ownership.record_write(copy, gen_before);
                 }
                 res
             }
@@ -160,16 +379,25 @@ impl Backend for LinuxBoard {
     }
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
         #[cfg(x11)]
-        self.upgrade_to_window_device();
+        if matches!(self, Self::X11(_) | Self::Arboard { .. })
+            && let Some(res) = try_handoff_write(DataControlBoard::window_device, |wl| {
+                wl.write_offer(offer, secret)
+            })
+        {
+            let wl = res?;
+            *self = Self::Wayland(wl);
+            return Ok(());
+        }
         match self {
             Self::Wayland(b) => b.write_offer(offer, secret),
             #[cfg(x11)]
             Self::X11(b) => b.write_offer(offer, secret),
             #[cfg(x11)]
-            Self::Arboard { board, owns_selection } => {
+            Self::Arboard { board, ownership } => {
+                let gen_before = wayland::external_selection().generation;
                 let res = board.write_offer(offer, secret);
                 if res.is_ok() {
-                    *owns_selection = true;
+                    ownership.record_write_offer(offer, gen_before);
                 }
                 res
             }
@@ -181,7 +409,11 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.text(),
             #[cfg(x11)]
-            Self::Arboard { board, .. } => board.text(),
+            Self::Arboard { board, ownership } => {
+                let res = board.text();
+                ownership.observe_text(res.as_deref().map(String::as_str));
+                res
+            }
         }
     }
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
@@ -190,7 +422,11 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.content(all),
             #[cfg(x11)]
-            Self::Arboard { board, .. } => board.content(all),
+            Self::Arboard { board, ownership } => {
+                let res = board.content(all);
+                ownership.observe_content(all, res.as_ref());
+                res
+            }
         }
     }
     fn available_formats(&mut self) -> Vec<String> {
@@ -199,7 +435,13 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.available_formats(),
             #[cfg(x11)]
-            Self::Arboard { board, .. } => board.available_formats(),
+            Self::Arboard { board, ownership } => {
+                let content = board.content(true);
+                ownership.observe_content(true, content.as_ref());
+                content
+                    .map(|c| ClipboardOffer::from_content(&c).format_names())
+                    .unwrap_or_default()
+            }
         }
     }
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
@@ -208,7 +450,11 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.read_format(mime),
             #[cfg(x11)]
-            Self::Arboard { board, .. } => board.read_format(mime),
+            Self::Arboard { board, ownership } => {
+                let content = board.content(true);
+                ownership.observe_content(true, content.as_ref());
+                content.and_then(|c| ClipboardOffer::from_content(&c).resolve(mime))
+            }
         }
     }
     fn primary_text(&mut self) -> Option<String> {
@@ -258,9 +504,9 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.clear(),
             #[cfg(x11)]
-            Self::Arboard { board, owns_selection } => {
+            Self::Arboard { board, ownership } => {
                 let res = Backend::clear(board);
-                clear_arboard_ownership(owns_selection, &res);
+                ownership.record_clear(&res);
                 res
             }
         }
@@ -274,14 +520,21 @@ impl Backend for LinuxBoard {
             Self::Arboard { board, .. } => board.handles_own_lost_notice(),
         }
     }
-    fn prepare_for_overwrite(&mut self) {
-        #[cfg(x11)]
-        self.upgrade_to_window_device();
-    }
     fn note_external_write(&mut self) {
         #[cfg(x11)]
-        if let Self::Arboard { owns_selection, .. } = self {
-            *owns_selection = false;
+        if let Self::Arboard { ownership, .. } = self {
+            ownership.note_external_write();
+        }
+    }
+    fn refresh_ownership(&mut self) {
+        #[cfg(x11)]
+        if let Self::Arboard { board, ownership } = self {
+            ownership.reconcile_external(
+                wayland::external_selection(),
+                board,
+                Backend::text,
+                |b| b.content(true),
+            );
         }
     }
     fn holds_selection(&self) -> bool {
@@ -290,7 +543,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.holds_selection(),
             #[cfg(x11)]
-            Self::Arboard { owns_selection, .. } => *owns_selection,
+            Self::Arboard { ownership, .. } => ownership.owns_selection(),
         }
     }
     fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -310,9 +563,11 @@ impl Backend for LinuxBoard {
                 fallback_is_alive(b.is_alive(), b.holds_selection(), wayland::has_clipboard())
             }
             #[cfg(x11)]
-            Self::Arboard { board, owns_selection } => {
-                fallback_is_alive(board.is_alive(), *owns_selection, wayland::has_clipboard())
-            }
+            Self::Arboard { board, ownership } => fallback_is_alive(
+                board.is_alive(),
+                ownership.owns_selection(),
+                wayland::has_clipboard(),
+            ),
         }
     }
 }
