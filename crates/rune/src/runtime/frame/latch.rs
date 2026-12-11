@@ -42,9 +42,11 @@ impl RuntimeCore {
             0
         };
         let asked = if ordered { one.cold().and_then(|cold| cold.minimize_order) } else { None };
-        if had_cold {
-            self.run_pick_reads(app, &mut one);
-        }
+        let picks_dirtied = if had_cold {
+            self.run_pick_reads(app, &mut one)
+        } else {
+            false
+        };
         let minimize = if asked.is_some() && one.cold().and_then(|cold| cold.minimize_order) == asked {
             one.take_cold(|cold| &mut cold.minimize_order)
         } else {
@@ -72,6 +74,7 @@ impl RuntimeCore {
                     }))
         });
         let mut stale = changed
+            || picks_dirtied
             || (!dirty_before && self.commit.dirty)
             || (had_cold && self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before)
             || cold_stale

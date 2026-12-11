@@ -584,22 +584,24 @@ impl RuntimeCore {
         elements
     }
 
+    /// Runs queued pick/element/damage/GPU reads and returns whether any callback dirtied commit.
     #[inline]
-    pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
-        let Some(cold) = tx.cold() else { return };
+    pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        let Some(cold) = tx.cold() else { return false };
         if cold.pick_reads.is_empty() && cold.highlight_reads.is_empty() && cold.gpu_resource_reads.is_empty() {
-            return;
+            return false;
         }
-        self.run_pick_reads_cold(app, tx);
+        self.run_pick_reads_cold(app, tx)
     }
 
     #[cold]
     #[inline(never)]
-    fn run_pick_reads_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+    fn run_pick_reads_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
         self.capture_highlight_read_anchors(tx);
         let mut elements: Option<Vec<ElementInfo>> = None;
         let mut frame_damage: Option<FrameDamage> = None;
         let mut ran_shared = false;
+        let mut dirtied = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
             // earlier `Tx::minimize`), while scoping `live_only`/`local_only` (and restoring commit
@@ -645,19 +647,23 @@ impl RuntimeCore {
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
             (tx.live_only, tx.local_only) = (outer.0, outer.1);
-            if !ok { ran_shared = true; break; }
+            if !ok { ran_shared = true; dirtied = true; break; }
             if ran_cb {
                 if cb_live { (tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion) = (outer.2, outer.3, outer.4, outer.5, outer.6); }
-                else { self.commit.dirty = true; }
+                else { self.commit.dirty = true; dirtied = true; }
                 if !stayed_local { ran_shared = true; }
             }
         }
+        let had_gpu = !self.host.companion.gpu_resources_hosted()
+            && tx.cold().is_some_and(|cold| !cold.gpu_resource_reads.is_empty());
         self.run_headless_gpu_resource_reads(app, tx, &mut ran_shared);
+        dirtied |= had_gpu;
         if ran_shared { app.notify_state_changed(); }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
         self.capture_highlight_read_anchors(tx);
         let again = tx.take_cold(|cold| &mut cold.pick_reads);
         if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
+        dirtied
     }
 
     /// The presented rotation, scale and shadows of the element keyed `key`, exiting or not, as

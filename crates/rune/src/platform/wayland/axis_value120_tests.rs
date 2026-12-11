@@ -118,6 +118,9 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
         assert!((scroll_y(&rt) - expected_total).abs() < 1e-3, "after value120={v120}: {}", scroll_y(&rt));
     }
 
+    // A fresh notched wheel run (outside `RUN_IDLE` of the preceding fractional sub-detent run,
+    // which intentionally stays `Precise` for free-spinning wheels) glides on `WheelCurve`.
+    let mut rt_notch = scroll_rt();
     let lines = value120_to_lines(120);
     let delta = MouseScrollDelta::LineDelta(0.0, lines);
     let (dx, dy) = wheel_delta(delta, 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
@@ -125,7 +128,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
     assert!(notch);
     assert_eq!(
         wheel_core(
-            rt.core_mut(),
+            rt_notch.core_mut(),
             WheelInput {
                 dx,
                 dy,
@@ -142,7 +145,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
         ),
         WheelOutcome::Scrolled,
     );
-    assert!(rt.frame(1.0 / 60.0), "whole detent value120=120 must glide on WheelCurve");
+    assert!(rt_notch.frame(1.0 / 60.0), "whole detent value120=120 must glide on WheelCurve");
 }
 
 #[test]

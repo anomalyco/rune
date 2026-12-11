@@ -560,3 +560,103 @@ fn cyclic_and_oob_parent_links_terminate_cleanly_in_input_ancestor_walks() {
     assert_eq!(rt.core().highlight_row(leaf), None);
     assert!(!rt.core().focus_ring_owner_focused(leaf));
 }
+
+#[test]
+fn menu_in_front_stacked_dialog_allows_front_dialog_selection_and_blocks_rear_and_bg() {
+    struct S;
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("root")
+            .size(400.0, 300.0)
+            .child(el().key("bg-leaf").size(80.0, 20.0))
+            .child(
+                col()
+                    .key("rear-dialog")
+                    .role("dialog")
+                    .size(200.0, 120.0)
+                    .modal(true, |_: &mut S| {})
+                    .child(el().key("rear-leaf").size(80.0, 20.0)),
+            )
+            .child(
+                col()
+                    .key("front-dialog")
+                    .role("dialog")
+                    .size(200.0, 120.0)
+                    .modal(true, |_: &mut S| {})
+                    .child(el().key("front-leaf").size(80.0, 20.0))
+                    .child(
+                        col()
+                            .key("front-menu")
+                            .role("menu")
+                            .size(100.0, 60.0)
+                            .modal(true, |_: &mut S| {})
+                            .child(el().key("menu-leaf").size(80.0, 20.0)),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(S, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let find_idx = |key: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key}"))
+    };
+    let rear_dialog = find_idx("rear-dialog");
+    let front_dialog = find_idx("front-dialog");
+    let front_menu = find_idx("front-menu");
+    let bg = find_idx("bg-leaf");
+    let rear = find_idx("rear-leaf");
+    let front = find_idx("front-leaf");
+    let menu = find_idx("menu-leaf");
+
+    // Dialog modals containing a menu child are never misclassified as menu modals.
+    assert!(!rt.core().is_menu_modal(rear_dialog));
+    assert!(!rt.core().is_menu_modal(front_dialog));
+    assert!(rt.core().is_menu_modal(front_menu));
+
+    // Menu itself is directly allowed (inside active modal scope).
+    assert!(rt.core().allowed(menu));
+    assert!(rt.core().selection_allowed(menu));
+
+    // Front dialog is shadowed only by the open menu, not by the rear sibling dialog.
+    assert!(!rt.core().allowed(front));
+    assert!(rt.core().blocked_only_by_menu_modal(front));
+    assert!(rt.core().selection_allowed(front));
+
+    // Rear dialog and background remain blocked by the front dialog beneath the menu.
+    assert!(!rt.core().blocked_only_by_menu_modal(rear));
+    assert!(!rt.core().selection_allowed(rear));
+    assert!(!rt.core().blocked_only_by_menu_modal(bg));
+    assert!(!rt.core().selection_allowed(bg));
+}
+
+#[test]
+fn alertdialog_modal_with_direct_menu_child_is_not_classified_as_menu_modal() {
+    struct S;
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().key("root").size(300.0, 200.0).child(
+            col()
+                .key("alert")
+                .role("alertdialog")
+                .size(200.0, 120.0)
+                .modal(true, |_: &mut S| {})
+                .child(col().key("inline-menu").role("menu").size(100.0, 60.0)),
+        )
+    }
+
+    let mut rt = Runtime::new(S, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let alert = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("alert"))
+        .expect("missing alert node");
+    assert!(!rt.core().is_menu_modal(alert));
+}

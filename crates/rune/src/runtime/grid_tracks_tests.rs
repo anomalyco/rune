@@ -228,8 +228,8 @@ fn memo_reuse_invalidates_when_align_content_justify_or_grid_auto_flow_changes()
     fn view(s: &S, _: &mut Cx<S>) -> El {
         col().w(300.0)
             .child(
-                memo("m_ac", 0u64, || {
-                    row().key("wrap").size(100.0, 100.0).flex_wrap()
+                memo("wrap", 0u64, || {
+                    row().size(100.0, 100.0).flex_wrap()
                         .child(el().key("w0").size(40.0, 20.0))
                         .child(el().key("w1").size(40.0, 20.0))
                         .child(el().key("w2").size(40.0, 20.0))
@@ -237,8 +237,8 @@ fn memo_reuse_invalidates_when_align_content_justify_or_grid_auto_flow_changes()
                 .align_content(s.ac),
             )
             .child(
-                memo("m_ji", 0u64, || {
-                    el().key("jgrid").w(200.0).equal_columns(2)
+                memo("jgrid", 0u64, || {
+                    el().w(200.0).equal_columns(2)
                         .child(el().key("ja").size(40.0, 20.0))
                         .child(el().key("jb").size(40.0, 20.0))
                 })
@@ -246,11 +246,11 @@ fn memo_reuse_invalidates_when_align_content_justify_or_grid_auto_flow_changes()
             )
             .child(
                 el().key("jsgrid").w(200.0).equal_columns(2).justify_items(JustifyItems::Start)
-                    .child(memo("m_js", 0u64, || el().key("js_item").size(40.0, 20.0)).justify_self(s.js)),
+                    .child(memo("js_item", 0u64, || el().size(40.0, 20.0)).justify_self(s.js)),
             )
             .child(
-                memo("m_flow", 0u64, || {
-                    el().key("fgrid").size(200.0, 100.0)
+                memo("fgrid", 0u64, || {
+                    el().size(200.0, 100.0)
                         .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
                         .grid_rows(&[GridTrack::fixed(50.0), GridTrack::fixed(50.0)])
                         .child(el().key("f0"))

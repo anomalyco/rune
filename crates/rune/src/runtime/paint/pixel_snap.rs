@@ -256,6 +256,8 @@ pub(in crate::runtime) struct Glides {
     size: [f32; 2],
     /// A layer's correction still has a visible way to go.
     easing: bool,
+    /// This paint is settling (`Tx::settle` / `settle_all`): scaled layers land without easing.
+    settled: bool,
 }
 
 /// Frames a glide outlives its node's last paint (a cached subtree, a removed node).
@@ -347,6 +349,7 @@ impl Glides {
         (self.t, self.size) = (t, size);
         self.now.clear();
         self.easing = false;
+        self.settled = false;
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
@@ -364,6 +367,13 @@ impl Glides {
         crate::runtime::rest::shrink_map(&mut self.glides, 16);
         crate::runtime::rest::shrink_map(&mut self.layers, 16);
         crate::runtime::rest::shrink_vec(&mut self.now, 16);
+    }
+
+    /// Marks this paint pass as settling (`Tx::settle` / `settle_all`) so scaled layers land
+    /// immediately at rest without scheduling an extra easing frame.
+    #[inline]
+    pub(in crate::runtime) fn set_settled(&mut self, settled: bool) {
+        self.settled = settled;
     }
 
     /// Whether a scaled layer's correction is still easing in or out: the last paint asks for
@@ -392,7 +402,12 @@ impl Glides {
             x * x * (3.0 - 2.0 * x)
         };
         let to;
-        if reach(affine(l.pose, cur), size) > 1.0 / 256.0 || (l.pose.sc <= 1e-6) != (sc <= 1e-6) {
+        if self.settled {
+            l.pose = cur;
+            l.phase = LayerPhase::Rest { since: f64::NEG_INFINITY };
+            l.outs = [(cur, 0.0); 2];
+            to = 1.0;
+        } else if reach(affine(l.pose, cur), size) > 1.0 / 256.0 || (l.pose.sc <= 1e-6) != (sc <= 1e-6) {
             if let LayerPhase::Rest { since } = l.phase {
                 // It drew `f` of this rest's correction, and `1 - f` of what the rests before it
                 // still drew.
