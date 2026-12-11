@@ -2,23 +2,58 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::thread::JoinHandle;
+use std::time::Duration;
 
 use super::queue::{
-    CompletedJob, EnqueueStatus, InFlight, Priority, Queued, Shared, WaitOutcome, WorkerExitGuard,
+    CompletedJob, EnqueueStatus, InFlight, Priority, QueueState, Queued, Shared, WaitOutcome,
+    WorkerExitGuard,
 };
 use crate::pipelines::cache::ElementShaderPipelineKey;
 
+/// How long an idle `rune-element-shader` worker lingers after draining its queue before exiting
+/// and returning its stack and allocator arena to the OS (matching `rune_core::task`'s `LINGER`).
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleAction {
+    Wait(Option<Duration>),
+    Exit,
+}
+
+fn next_idle_action(
+    last_active: rune_core::time::Instant,
+    idle_timeout: Duration,
+    now: rune_core::time::Instant,
+) -> IdleAction {
+    let Some(due) = last_active.checked_add(idle_timeout) else {
+        return IdleAction::Wait(None);
+    };
+    if now >= due {
+        IdleAction::Exit
+    } else {
+        IdleAction::Wait(Some(due.saturating_duration_since(now)))
+    }
+}
+
+fn alloc_worker_id<J, P>(state: &mut QueueState<J, P>) -> u64 {
+    let id = state.next_worker_id;
+    state.next_worker_id = state.next_worker_id.wrapping_add(1).max(1);
+    state.live_worker_id = Some(id);
+    state.active_workers += 1;
+    id
+}
+
 /// Generic single-worker deduplicating queue core (parameterized so unit tests exercise every
-/// concurrency, cancellation, priority-promotion, and panic path without requiring a GPU).
+/// concurrency, cancellation, priority-promotion, idle-exit, and panic path without requiring a
+/// GPU).
 pub struct WorkerCore<J: Send + 'static, P: Send + 'static> {
     pub shared: Arc<Shared<J, P>>,
-    pub thread: Option<JoinHandle<()>>,
+    pub idle_timeout: Duration,
 }
 
 impl<J: Send + 'static, P: Send + 'static> Default for WorkerCore<J, P> {
     fn default() -> Self {
-        Self { shared: Arc::new(Shared::default()), thread: None }
+        Self::with_idle_timeout(DEFAULT_IDLE_TIMEOUT)
     }
 }
 
@@ -29,6 +64,10 @@ impl<J: Send + 'static, P: Send + 'static> Drop for WorkerCore<J, P> {
 }
 
 impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
+    pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
+        Self { shared: Arc::new(Shared::default()), idle_timeout }
+    }
+
     pub fn enqueue<F>(
         &mut self,
         key: ElementShaderPipelineKey,
@@ -40,7 +79,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
     where
         F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
     {
-        let need_spawn = {
+        let spawn_id = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown || self.shared.cancel.load(Ordering::Acquire) {
                 drop(state);
@@ -78,9 +117,13 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 } else if wake.is_some() {
                     state.pending[idx].wake = wake;
                 }
+                let respawn = state.live_worker_id.is_none().then(|| alloc_worker_id(&mut state));
                 drop(state);
                 drop(payload);
-                return EnqueueStatus::Pending;
+                return match respawn {
+                    Some(id) => self.spawn_worker(id, key, compile),
+                    None => EnqueueStatus::Pending,
+                };
             }
             let queued = Queued { key, priority, wake, payload };
             match priority {
@@ -94,33 +137,50 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 }
                 Priority::Prewarm => state.pending.push_back(queued),
             }
-            self.thread.is_none() || state.worker_exited
+            state.live_worker_id.is_none().then(|| alloc_worker_id(&mut state))
         };
-        if !need_spawn {
+        let Some(worker_id) = spawn_id else {
             self.shared.work_cv.notify_one();
             return EnqueueStatus::Pending;
-        }
-        if let Some(old) = self.thread.take() {
-            old.join().ok();
-        }
-        {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.worker_exited = false;
-        }
+        };
+        self.spawn_worker(worker_id, key, compile)
+    }
+
+    fn spawn_worker<F>(
+        &mut self,
+        worker_id: u64,
+        key: ElementShaderPipelineKey,
+        compile: F,
+    ) -> EnqueueStatus
+    where
+        F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
+    {
         let shared = Arc::clone(&self.shared);
+        let idle_timeout = self.idle_timeout;
         match std::thread::Builder::new()
             .name("rune-element-shader".into())
-            .spawn(move || run_worker_loop(shared, compile))
+            .spawn(move || run_worker_loop(shared, worker_id, idle_timeout, compile))
         {
             Ok(handle) => {
-                self.thread = Some(handle);
-                self.shared.work_cv.notify_one();
+                // Detach so an idle-exited worker returns its stack and OS handle immediately
+                // without waiting for another enqueue or `Renderer::drop`; `shutdown_and_join`
+                // synchronizes on `active_workers == 0` via `done_cv`.
+                drop(handle);
                 EnqueueStatus::Pending
             }
             Err(_) => {
                 let removed = {
                     let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.pending.iter().position(|j| j.key == key).and_then(|i| state.pending.remove(i))
+                    state.active_workers = state.active_workers.saturating_sub(1);
+                    if state.live_worker_id == Some(worker_id) {
+                        state.live_worker_id = None;
+                    }
+                    self.shared.done_cv.notify_all();
+                    state
+                        .pending
+                        .iter()
+                        .position(|j| j.key == key)
+                        .and_then(|i| state.pending.remove(i))
                 };
                 drop(removed);
                 EnqueueStatus::SpawnFailed
@@ -139,7 +199,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 WaitOutcome::CompileLocally
             } else {
                 while state.in_flight.as_ref().is_some_and(|f| f.key == key)
-                    && !state.worker_exited
+                    && state.active_workers > 0
                     && !state.shutdown
                 {
                     state = self.shared.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -204,8 +264,9 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
             (pending, completed)
         };
         drop(dropped);
-        if let Some(handle) = self.thread.take() {
-            handle.join().ok();
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.active_workers > 0 {
+            state = self.shared.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -213,7 +274,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
     pub fn wait_all(&mut self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         while (!state.pending.is_empty() || state.in_flight.is_some())
-            && !state.worker_exited
+            && state.live_worker_id.is_some()
             && !state.shutdown
         {
             state = self.shared.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -222,38 +283,91 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_live_thread(&self) -> bool {
-        self.thread.as_ref().is_some_and(|h| !h.is_finished())
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).active_workers > 0
     }
 }
 
-fn run_worker_loop<J, P, F>(shared: Arc<Shared<J, P>>, compile: F)
-where
+fn run_worker_loop<J, P, F>(
+    shared: Arc<Shared<J, P>>,
+    worker_id: u64,
+    idle_timeout: Duration,
+    compile: F,
+) where
     J: Send + 'static,
     P: Send + 'static,
     F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
 {
-    let _guard = WorkerExitGuard { shared: Arc::clone(&shared) };
+    let _guard = WorkerExitGuard { shared: Arc::clone(&shared), worker_id };
+    // Moving `compile` into `run_worker_jobs` guarantees the closure (and any captured handles)
+    // drops before `WorkerExitGuard` decrements `active_workers` and wakes `shutdown_and_join`.
+    run_worker_jobs(&shared, worker_id, idle_timeout, compile);
+}
+
+fn run_worker_jobs<J, P, F>(
+    shared: &Arc<Shared<J, P>>,
+    worker_id: u64,
+    idle_timeout: Duration,
+    compile: F,
+) where
+    J: Send + 'static,
+    P: Send + 'static,
+    F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
+{
+    let mut last_active = rune_core::time::now();
     loop {
         let job = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.shutdown || shared.cancel.load(Ordering::Acquire) {
+                    if state.live_worker_id == Some(worker_id) {
+                        state.live_worker_id = None;
+                    }
+                    shared.done_cv.notify_all();
                     return;
                 }
                 if let Some(job) = state.pending.pop_front() {
-                    state.in_flight = Some(InFlight { key: job.key, wake: job.wake.clone() });
+                    state.in_flight =
+                        Some(InFlight { key: job.key, wake: job.wake.clone(), worker_id });
                     break job;
                 }
-                state = shared.work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                let now = rune_core::time::now();
+                match next_idle_action(last_active, idle_timeout, now) {
+                    IdleAction::Exit => {
+                        // Queue was just checked empty under `state`: clear `live_worker_id`
+                        // before unlocking so any concurrent `enqueue` spawns a fresh worker
+                        // rather than stranding a job on this exiting thread.
+                        if state.live_worker_id == Some(worker_id) {
+                            state.live_worker_id = None;
+                        }
+                        state.pending.shrink_to_fit();
+                        shared.done_cv.notify_all();
+                        return;
+                    }
+                    IdleAction::Wait(Some(dur)) => {
+                        state = shared
+                            .work_cv
+                            .wait_timeout(state, dur)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                    IdleAction::Wait(None) => {
+                        state = shared.work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
             }
         };
 
         if shared.cancel.load(Ordering::Acquire) {
-            {
+            let cancelled_flight = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.in_flight = None;
+                let active = state.in_flight.take_if(|f| f.worker_id == worker_id);
+                if state.live_worker_id == Some(worker_id) {
+                    state.live_worker_id = None;
+                }
                 shared.done_cv.notify_all();
-            }
+                active
+            };
+            drop(cancelled_flight);
             drop(job);
             return;
         }
@@ -266,7 +380,7 @@ where
         let cancelled = shared.cancel.load(Ordering::Acquire);
         let (wake, discarded) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let active = state.in_flight.take();
+            let active = state.in_flight.take_if(|f| f.worker_id == worker_id);
             if cancelled || state.shutdown {
                 shared.done_cv.notify_all();
                 (None, Some(outcome))
@@ -281,5 +395,6 @@ where
         if let Some(wake) = wake {
             wake.notify();
         }
+        last_active = rune_core::time::now();
     }
 }
