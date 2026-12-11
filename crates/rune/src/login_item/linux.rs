@@ -10,10 +10,21 @@ use super::{LoginItemError, LoginItemStatus};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Normalises `app_id` into a `<app-id>.desktop` filename without doubling `.desktop`.
+/// Formats a bare application ID (`rune::set_app_id`, `LoginItemOptions::app_id`, or the
+/// executable stem) as its XDG autostart `<app-id>.desktop` filename.
+///
+/// Bare Wayland `app_id` / X11 `WM_CLASS` values never carry a `.desktop` filename extension, so
+/// reverse-DNS IDs ending in `.desktop` (such as `ai.opencode.desktop` or `org.telegram.desktop`)
+/// preserve that segment and map to `<app-id>.desktop` (`ai.opencode.desktop.desktop`).
 pub(super) fn desktop_filename(app_id: &str) -> String {
-    let stem = app_id.strip_suffix(".desktop").unwrap_or(app_id);
-    [stem, ".desktop"].concat()
+    [app_id, ".desktop"].concat()
+}
+
+/// Legacy XDG autostart filename written by earlier Rune versions that stripped a trailing
+/// `.desktop` segment before appending `.desktop`. Only applies when `app_id` itself ends in
+/// `.desktop`.
+pub(super) fn legacy_desktop_filename(app_id: &str) -> Option<&str> {
+    (app_id.ends_with(".desktop") && app_id.len() > ".desktop".len()).then_some(app_id)
 }
 
 /// Resolves the XDG autostart directory from environment variables per the XDG Base Directory
@@ -139,6 +150,34 @@ pub(super) fn format_exec_line(exe: &str, args: &[String]) -> String {
     out
 }
 
+/// Unescapes a Desktop Entry `string` / `localestring` value (`\s`, `\n`, `\t`, `\r`, `\\`).
+fn unescape_desktop_string(value: &str) -> Cow<'_, str> {
+    if !value.as_bytes().contains(&b'\\') {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Builds the full `.desktop` file contents for an XDG autostart entry.
 pub(super) fn format_desktop_entry(display_name: &str, exe: &str, args: &[String]) -> String {
     format!(
@@ -148,12 +187,46 @@ pub(super) fn format_desktop_entry(display_name: &str, exe: &str, args: &[String
     )
 }
 
-/// Parses an XDG autostart `.desktop` file's `[Desktop Entry]` section into [`LoginItemStatus`].
-pub(super) fn parse_desktop_entry_status(contents: &str) -> LoginItemStatus {
+fn format_desktop_entry_for_app(
+    app_id: &str,
+    display_name: &str,
+    exe: &str,
+    args: &[String],
+) -> String {
+    let mut out = format_desktop_entry(display_name, exe, args);
+    out.push_str("X-Rune-AppId=");
+    out.push_str(&escape_desktop_string(app_id));
+    out.push('\n');
+    out
+}
+
+struct DesktopEntryInfo<'a> {
+    exec: Option<&'a str>,
+    rune_app_id: Option<&'a str>,
+    hidden: bool,
+    gnome_enabled: Option<bool>,
+}
+
+impl DesktopEntryInfo<'_> {
+    fn status(&self) -> LoginItemStatus {
+        if self.hidden || self.gnome_enabled == Some(false) {
+            LoginItemStatus::Disabled
+        } else if self.exec.is_some_and(|v| !v.is_empty()) {
+            LoginItemStatus::Enabled
+        } else {
+            LoginItemStatus::Disabled
+        }
+    }
+}
+
+fn parse_desktop_entry(contents: &str) -> DesktopEntryInfo<'_> {
+    let mut info = DesktopEntryInfo {
+        exec: None,
+        rune_app_id: None,
+        hidden: false,
+        gnome_enabled: None,
+    };
     let mut in_desktop_entry = false;
-    let mut has_exec = false;
-    let mut hidden = false;
-    let mut gnome_enabled: Option<bool> = None;
 
     for raw_line in contents.lines() {
         let line = raw_line.trim();
@@ -171,34 +244,89 @@ pub(super) fn parse_desktop_entry_status(contents: &str) -> LoginItemStatus {
         let key = key.trim();
         let value = value.trim();
         match key {
-            "Exec" => has_exec = !value.is_empty(),
-            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            "Exec" => info.exec = Some(value),
+            "X-Rune-AppId" => info.rune_app_id = Some(value),
+            "Hidden" => info.hidden = value.eq_ignore_ascii_case("true"),
             "X-GNOME-Autostart-enabled" => {
                 if value.eq_ignore_ascii_case("true") {
-                    gnome_enabled = Some(true);
+                    info.gnome_enabled = Some(true);
                 } else if value.eq_ignore_ascii_case("false") {
-                    gnome_enabled = Some(false);
+                    info.gnome_enabled = Some(false);
                 }
             }
             _ => {}
         }
     }
 
-    if hidden || gnome_enabled == Some(false) {
-        LoginItemStatus::Disabled
-    } else if has_exec {
-        LoginItemStatus::Enabled
-    } else {
-        LoginItemStatus::Disabled
-    }
+    info
 }
 
-pub(super) fn status_in_dir(dir: &Path, app_id: &str) -> LoginItemStatus {
-    let path = dir.join(desktop_filename(app_id));
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => parse_desktop_entry_status(&contents),
-        Err(_) => LoginItemStatus::Disabled,
+/// Parses an XDG autostart `.desktop` file's `[Desktop Entry]` section into [`LoginItemStatus`].
+pub(super) fn parse_desktop_entry_status(contents: &str) -> LoginItemStatus {
+    parse_desktop_entry(contents).status()
+}
+
+/// Acquires an exclusive advisory lock on a dotfile beside `file_name` inside `dir`
+/// (`<dir>/.<file_name>.lock`, ignored by XDG autostart scanners which only read `*.desktop`).
+/// Keeping the lock in `dir` guarantees all processes targeting the same autostart directory share
+/// the exact same lock regardless of `$TMPDIR`.
+fn open_autostart_lock(dir: &Path, file_name: &str) -> std::io::Result<std::fs::File> {
+    let lock_path = dir.join(format!(".{file_name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn legacy_entry_matches(
+    info: &DesktopEntryInfo<'_>,
+    app_id: &str,
+    current_exe: Option<&str>,
+    expected_args: &[String],
+) -> bool {
+    if let Some(recorded_id) = info.rune_app_id {
+        return unescape_desktop_string(recorded_id) == app_id;
     }
+    let Some(exe) = current_exe.filter(|e| !e.is_empty()) else {
+        return false;
+    };
+    info.exec.is_some_and(|exec| exec == format_exec_line(exe, expected_args))
+}
+
+fn matches_legacy_file(
+    legacy_path: &Path,
+    app_id: &str,
+    current_exe: Option<&str>,
+    expected_args: &[String],
+) -> Option<LoginItemStatus> {
+    let contents = std::fs::read_to_string(legacy_path).ok()?;
+    let info = parse_desktop_entry(&contents);
+    legacy_entry_matches(&info, app_id, current_exe, expected_args).then(|| info.status())
+}
+
+pub(super) fn status_in_dir(
+    dir: &Path,
+    app_id: &str,
+    current_exe: Option<&str>,
+    expected_args: &[String],
+) -> LoginItemStatus {
+    let path = dir.join(desktop_filename(app_id));
+    if let Ok(contents) = std::fs::read_to_string(&path)
+        && parse_desktop_entry_status(&contents) == LoginItemStatus::Enabled
+    {
+        return LoginItemStatus::Enabled;
+    }
+    if let Some(legacy_name) = legacy_desktop_filename(app_id)
+        && let Some(status) =
+            matches_legacy_file(&dir.join(legacy_name), app_id, current_exe, expected_args)
+    {
+        return status;
+    }
+    LoginItemStatus::Disabled
 }
 
 pub(super) fn enable_in_dir(
@@ -212,36 +340,83 @@ pub(super) fn enable_in_dir(
         .map_err(|e| failed("create autostart directory", &e))?;
     let file = desktop_filename(app_id);
     let target = dir.join(&file);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{file}.{}.{seq}.tmp", std::process::id()));
-    let contents = format_desktop_entry(display_name, exe, args);
-    if let Err(e) = std::fs::write(&tmp, contents.as_bytes()) {
-        std::fs::remove_file(&tmp).ok();
-        return Err(failed("write autostart file", &e));
+    {
+        let _target_lock =
+            open_autostart_lock(dir, &file).map_err(|e| failed("lock autostart file", &e))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{file}.{}.{seq}.tmp", std::process::id()));
+        let contents = format_desktop_entry_for_app(app_id, display_name, exe, args);
+        if let Err(e) = std::fs::write(&tmp, contents.as_bytes()) {
+            std::fs::remove_file(&tmp).ok();
+            return Err(failed("write autostart file", &e));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            std::fs::remove_file(&tmp).ok();
+            return Err(failed("install autostart file", &e));
+        }
     }
-    if let Err(e) = std::fs::rename(&tmp, &target) {
-        std::fs::remove_file(&tmp).ok();
-        return Err(failed("install autostart file", &e));
+    // Best-effort cleanup of the pre-fix legacy file now that `<app-id>.desktop` is installed;
+    // never check or remove it without holding its lock.
+    if let Some(legacy_name) = legacy_desktop_filename(app_id)
+        && let Ok(_legacy_lock) = open_autostart_lock(dir, legacy_name)
+    {
+        let legacy_path = dir.join(legacy_name);
+        if matches_legacy_file(&legacy_path, app_id, Some(exe), args).is_some() {
+            std::fs::remove_file(&legacy_path).ok();
+        }
     }
     Ok(LoginItemStatus::Enabled)
 }
 
-pub(super) fn disable_in_dir(dir: &Path, app_id: &str) -> Result<LoginItemStatus, LoginItemError> {
-    let target = dir.join(desktop_filename(app_id));
-    match std::fs::remove_file(&target) {
-        Ok(()) => Ok(LoginItemStatus::Disabled),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoginItemStatus::Disabled),
-        Err(e) => Err(failed("remove autostart file", &e)),
+pub(super) fn disable_in_dir(
+    dir: &Path,
+    app_id: &str,
+    current_exe: Option<&str>,
+    expected_args: &[String],
+) -> Result<LoginItemStatus, LoginItemError> {
+    let file = desktop_filename(app_id);
+    {
+        let _target_lock = match open_autostart_lock(dir, &file) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LoginItemStatus::Disabled);
+            }
+            Err(e) => return Err(failed("lock autostart file", &e)),
+        };
+        let target = dir.join(&file);
+        match std::fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failed("remove autostart file", &e)),
+        }
     }
+    if let Some(legacy_name) = legacy_desktop_filename(app_id) {
+        let _legacy_lock = match open_autostart_lock(dir, legacy_name) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LoginItemStatus::Disabled);
+            }
+            Err(e) => return Err(failed("lock autostart file", &e)),
+        };
+        let legacy_path = dir.join(legacy_name);
+        if matches_legacy_file(&legacy_path, app_id, current_exe, expected_args).is_some() {
+            match std::fs::remove_file(&legacy_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(failed("remove autostart file", &e)),
+            }
+        }
+    }
+    Ok(LoginItemStatus::Disabled)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) mod live {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::{
         autostart_dir_from_env, autostart_exe_from_env, disable_in_dir, enable_in_dir,
-        status_in_dir,
+        legacy_desktop_filename, status_in_dir,
     };
     use crate::login_item::{
         LoginItemError, LoginItemOptions, LoginItemStatus, resolve_app_id, resolve_display_name,
@@ -249,6 +424,11 @@ pub(super) mod live {
 
     fn in_flatpak() -> bool {
         Path::new("/.flatpak-info").exists()
+    }
+
+    fn current_exe_for_legacy(app_id: &str) -> Option<PathBuf> {
+        legacy_desktop_filename(app_id)?;
+        autostart_exe_from_env(|k| std::env::var_os(k), std::env::current_exe).ok()
     }
 
     pub(in super::super) fn status(options: &LoginItemOptions) -> LoginItemStatus {
@@ -262,7 +442,8 @@ pub(super) mod live {
         let Some(dir) = autostart_dir_from_env(|k| std::env::var_os(k)) else {
             return LoginItemStatus::Unsupported;
         };
-        status_in_dir(&dir, &id)
+        let exe = current_exe_for_legacy(&id);
+        status_in_dir(&dir, &id, exe.as_deref().and_then(Path::to_str), options.launch_args())
     }
 
     pub(in super::super) fn enable(
@@ -293,7 +474,8 @@ pub(super) mod live {
         let dir = autostart_dir_from_env(|k| std::env::var_os(k)).ok_or_else(|| {
             LoginItemError::Unsupported("no XDG_CONFIG_HOME or HOME directory found".into())
         })?;
-        disable_in_dir(&dir, &id)
+        let exe = current_exe_for_legacy(&id);
+        disable_in_dir(&dir, &id, exe.as_deref().and_then(Path::to_str), options.launch_args())
     }
 
     pub(in super::super) fn open_settings() -> Result<(), LoginItemError> {
