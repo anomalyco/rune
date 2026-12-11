@@ -19,8 +19,8 @@
 //!   hands each warning to a callback.
 //! - [`serve`]: a fresh snapshot as JSON on a loopback port, for a dev panel or `curl`.
 //!
-//! [`usage`] reads process memory and CPU time on macOS, Windows, and Linux; [`snapshot`] and
-//! [`watch`] are macOS-only for now and return `None` / no-op elsewhere.
+//! [`usage`] reads process memory and CPU time on macOS, Windows, Linux, and Android;
+//! [`snapshot`] and [`watch`] are macOS-only for now and return `None` / no-op elsewhere.
 
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 

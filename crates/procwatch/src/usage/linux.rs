@@ -1,4 +1,4 @@
-//! Linux `/proc/self/status` memory counters and `getrusage(RUSAGE_SELF)` CPU time.
+//! Linux and Android `/proc/self/status` memory counters and `getrusage(RUSAGE_SELF)` CPU time.
 
 use std::io::Read;
 use std::time::Duration;
@@ -8,22 +8,37 @@ use super::Usage;
 const LINE_CAP: usize = 256;
 const READ_BUF: usize = 4096;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn memory_usage() -> Usage {
-    match std::fs::File::open("/proc/self/status") {
-        Ok(file) => parse_proc_status_reader(file),
+    memory_usage_with(|| std::fs::File::open("/proc/self/status"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn usage() -> Usage {
+    usage_with(|| std::fs::File::open("/proc/self/status"), read_cpu_time)
+}
+
+/// Reads memory counters from `open`, degrading gracefully to `Usage::default()` on I/O or
+/// permission errors (such as restricted Android SELinux `/proc` access).
+pub(crate) fn memory_usage_with<R: Read>(open: impl FnOnce() -> std::io::Result<R>) -> Usage {
+    match open() {
+        Ok(reader) => parse_proc_status_reader(reader),
         Err(_) => Usage::default(),
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn usage() -> Usage {
-    let mut out = memory_usage();
-    out.cpu_time = read_cpu_time();
+/// Reads memory counters from `open` and CPU time from `cpu` independently so a failure in
+/// either source preserves the other.
+pub(crate) fn usage_with<R: Read>(
+    open: impl FnOnce() -> std::io::Result<R>,
+    cpu: impl FnOnce() -> Option<Duration>,
+) -> Usage {
+    let mut out = memory_usage_with(open);
+    out.cpu_time = cpu();
     out
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 fn read_cpu_time() -> Option<Duration> {
     read_cpu_time_with(|ptr| {
@@ -32,7 +47,7 @@ fn read_cpu_time() -> Option<Duration> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 pub(crate) fn read_cpu_time_with(
     call: impl FnOnce(*mut libc::rusage) -> libc::c_int,

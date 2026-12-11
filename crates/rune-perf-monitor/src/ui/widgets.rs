@@ -7,7 +7,13 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use rune::{Color, Direction, El, LineCap, Shape, Side, Tx, col, el, row, text};
+mod icons;
+
+use icons::{
+    bolt_shape, chevron_shape, close_shape, copy_shape, dock_bottom_shape, dock_right_shape,
+    download_shape, pause_shape, play_shape, reset_shape,
+};
+use rune::{Color, Direction, El, Shape, Side, Tx, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, build_shape_with_budget};
 use crate::ui::dock::PerfLayout;
@@ -42,6 +48,7 @@ pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub export_busy: bool,
     pub viewport: [f32; 2],
     pub avail_height: Option<f32>,
+    pub saved_layout: PerfLayout,
     pub forced_compact: bool,
     pub close_shortcut_hint: Option<&'a str>,
     pub on_action: ActionSink,
@@ -249,146 +256,6 @@ fn icon_button<S: 'static>(
             .on_press(move |s: &mut S, tx: &mut Tx| sink.dispatch(s, action, tx));
     }
     btn.child(glyph)
-}
-
-/// Pure-vector symmetric upward chevron drawn via [`Shape`] (no SVG/resvg required).
-fn chevron_shape(size: f32, color: Color) -> Shape {
-    let s = size / 16.0;
-    let pts = vec![[4.5 * s, 9.5 * s], [8.0 * s, 6.5 * s], [11.5 * s, 9.5 * s]];
-    Shape::new().stroke_with(pts, false, 1.15, LineCap::Round, color)
-}
-
-fn close_shape(size: f32, color: Color) -> Shape {
-    let m = size * 0.27;
-    let hi = size - m;
-    Shape::new()
-        .line([m, m], [hi, hi], 1.15, LineCap::Round, color)
-        .line([hi, m], [m, hi], 1.15, LineCap::Round, color)
-}
-
-fn download_shape(size: f32, color: Color) -> Shape {
-    let c = size * 0.5;
-    let top = size * 0.18;
-    let tip = size * 0.64;
-    let arm = size * 0.22;
-    let base = size * 0.82;
-    let edge = size * 0.2;
-    let far = size - edge;
-    let head = vec![[c - arm, tip - arm], [c, tip], [c + arm, tip - arm]];
-    Shape::new()
-        .line([c, top], [c, tip], 1.2, LineCap::Round, color)
-        .stroke_with(head, false, 1.2, LineCap::Round, color)
-        .line([edge, base], [far, base], 1.2, LineCap::Round, color)
-}
-
-fn pause_shape(size: f32, color: Color) -> Shape {
-    let top = size * 0.22;
-    let bot = size * 0.78;
-    let lx = size * 0.35;
-    let rx = size * 0.65;
-    Shape::new()
-        .line([lx, top], [lx, bot], 1.5, LineCap::Round, color)
-        .line([rx, top], [rx, bot], 1.5, LineCap::Round, color)
-}
-
-fn play_shape(size: f32, color: Color) -> Shape {
-    let lx = size * 0.30;
-    let rx = size * 0.78;
-    let top = size * 0.22;
-    let bot = size * 0.78;
-    let mid = size * 0.5;
-    Shape::new().fill(vec![[lx, top], [rx, mid], [lx, bot]], color)
-}
-
-fn bolt_shape(size: f32, color: Color) -> Shape {
-    let s = size / 16.0;
-    let pts = vec![
-        [9.0 * s, 1.8 * s],
-        [3.6 * s, 9.0 * s],
-        [7.8 * s, 9.0 * s],
-        [7.0 * s, 14.2 * s],
-        [12.4 * s, 7.0 * s],
-        [8.2 * s, 7.0 * s],
-    ];
-    Shape::new().stroke_with(pts, true, 1.15, LineCap::Round, color)
-}
-
-fn reset_shape(size: f32, color: Color) -> Shape {
-    let s = size / 16.0;
-    let cx = 8.0 * s;
-    let cy = 8.0 * s;
-    let r = 4.8 * s;
-    let steps = 16usize;
-    let a0 = 180.0f32.to_radians();
-    let a1 = (-138.0f32).to_radians();
-    let mut arc = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
-        let (sn, cs) = a.sin_cos();
-        arc.push([cx + r * cs, cy + r * sn]);
-    }
-    let arrow = vec![[3.0 * s, 2.6 * s], [3.0 * s, 5.2 * s], [5.6 * s, 5.2 * s]];
-    Shape::new()
-        .stroke_with(arc, false, 1.15, LineCap::Round, color)
-        .stroke_with(arrow, false, 1.15, LineCap::Round, color)
-}
-
-fn copy_shape(size: f32, color: Color) -> Shape {
-    let s = size / 16.0;
-    let front = vec![
-        [5.4 * s, 5.4 * s],
-        [13.0 * s, 5.4 * s],
-        [13.0 * s, 13.4 * s],
-        [5.4 * s, 13.4 * s],
-    ];
-    let back = vec![
-        [10.6 * s, 5.4 * s],
-        [10.6 * s, 2.6 * s],
-        [2.8 * s, 2.6 * s],
-        [2.8 * s, 10.6 * s],
-        [5.4 * s, 10.6 * s],
-    ];
-    Shape::new()
-        .stroke_with(front, true, 1.1, LineCap::Round, color)
-        .stroke_with(back, false, 1.1, LineCap::Round, color)
-}
-
-fn dock_right_shape(size: f32, color: Color) -> Shape {
-    let s = size / 16.0;
-    let frame = vec![
-        [2.2 * s, 2.8 * s],
-        [13.8 * s, 2.8 * s],
-        [13.8 * s, 13.2 * s],
-        [2.2 * s, 13.2 * s],
-    ];
-    Shape::new()
-        .stroke_with(frame, true, 1.1, LineCap::Round, color)
-        .line(
-            [10.0 * s, 2.8 * s],
-            [10.0 * s, 13.2 * s],
-            1.1,
-            LineCap::Round,
-            color,
-        )
-}
-
-fn dock_bottom_shape(size: f32, color: Color) -> Shape {
-    let s = size / 16.0;
-    let frame = vec![
-        [2.2 * s, 2.8 * s],
-        [13.8 * s, 2.8 * s],
-        [13.8 * s, 13.2 * s],
-        [2.2 * s, 13.2 * s],
-    ];
-    Shape::new()
-        .stroke_with(frame, true, 1.1, LineCap::Round, color)
-        .line(
-            [2.2 * s, 10.0 * s],
-            [13.8 * s, 10.0 * s],
-            1.1,
-            LineCap::Round,
-            color,
-        )
 }
 
 fn freeze_strings(frozen: bool) -> (&'static str, &'static str, Control) {
@@ -659,6 +526,7 @@ pub(crate) fn bottom_dock_width<S: 'static>(ctx: &PanelViewCtx<'_, S>, include_d
 #[derive(Hash)]
 struct DockMemoKey<'a> {
     layout: PerfLayout,
+    saved_layout: PerfLayout,
     top_bits: u32,
     frozen: bool,
     export_enabled: bool,
@@ -675,6 +543,7 @@ impl<'a> DockMemoKey<'a> {
         let w = &ctx.snapshot.window;
         Self {
             layout,
+            saved_layout: ctx.saved_layout,
             top_bits,
             frozen: w.capture == Capture::Frozen,
             export_enabled: ctx.export_enabled,
@@ -752,7 +621,7 @@ pub(crate) fn right_full_dock_width<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> f3
 }
 
 /// Pinned right-edge dock for `RightFull` (`[Dock] [Pause] [Export?] [Collapse?] [Close]`) and
-/// `RightTape` (`[Expand?] [Close]`).
+/// `RightTape` (`[Expand] [Close]`, or `[Dock] [Close]` when narrow auto-compact hides expand).
 pub(crate) fn pinned_right_dock<S: 'static>(ctx: &PanelViewCtx<'_, S>, layout: PerfLayout) -> El {
     let w = &ctx.snapshot.window;
     let dock_ver = DockMemoKey::new(ctx, layout, 0);
@@ -790,6 +659,19 @@ pub(crate) fn pinned_right_dock<S: 'static>(ctx: &PanelViewCtx<'_, S>, layout: P
                     11.5,
                 ));
             }
+        } else if ctx.forced_compact {
+            let bottom_target = if ctx.saved_layout.is_compact() {
+                PerfLayout::BottomTape
+            } else {
+                PerfLayout::BottomFull
+            };
+            controls = controls.child(dock_icon_button(
+                "rt-flip",
+                ctx,
+                bottom_target,
+                RIGHT_CTL_SIZE,
+                11.0,
+            ));
         }
         if let Some(t) = toggle {
             controls = controls.child(t);
