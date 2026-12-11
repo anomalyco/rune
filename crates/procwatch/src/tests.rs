@@ -57,7 +57,7 @@ fn peak_keeps_up(footprint: u64, peak: u64) -> bool {
     peak > 0 && peak + (1 << 20) >= footprint
 }
 
-#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", target_os = "android"))]
 fn assert_cpu_time_advances(before: Duration) -> Duration {
     let mut acc = 0u64;
     let t0 = now();
@@ -433,42 +433,60 @@ fn windows_cpu_time_conversion_and_failure_isolation() {
     assert_eq!(mem_only.cpu_time, None);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn assert_proc_status_memory(u: Usage) {
+    #[cfg(target_os = "linux")]
+    {
+        let resident = u.resident.unwrap();
+        let peak = u.resident_peak.unwrap();
+        assert!(resident > 0, "{u:?}");
+        assert!(peak >= resident, "{u:?}");
+        assert!(u.anonymous_resident.is_some(), "{u:?}");
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Restricted Android SELinux policies or kernels may deny `/proc/self/status` or omit
+        // `RssAnon`; validate invariants whenever counters are reported.
+        if let Some(resident) = u.resident {
+            assert!(resident > 0, "{u:?}");
+            if let Some(peak) = u.resident_peak {
+                assert!(peak >= resident, "{u:?}");
+            }
+        }
+        if let Some(peak) = u.resident_peak {
+            assert!(peak > 0, "{u:?}");
+        }
+    }
+    assert_eq!(u.footprint, None);
+    assert_eq!(u.footprint_peak, None);
+    assert_eq!(u.private_commit, None);
+    assert_eq!(u.fds, None);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn memory_usage_reads_linux_proc_status_without_cpu() {
     let allocs_before = alloc::thread_allocations();
     let u = memory_usage();
     assert_eq!(alloc::thread_allocations(), allocs_before);
-    let resident = u.resident.unwrap();
-    let peak = u.resident_peak.unwrap();
-    assert!(resident > 0, "{u:?}");
-    assert!(peak >= resident, "{u:?}");
-    assert!(u.anonymous_resident.is_some(), "{u:?}");
-    assert_eq!(u.footprint, None);
-    assert_eq!(u.footprint_peak, None);
-    assert_eq!(u.private_commit, None);
-    assert_eq!(u.fds, None);
+    assert_proc_status_memory(u);
     assert_eq!(u.cpu_time, None);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn usage_reads_linux_proc_status_counters() {
     let u = usage();
-    let resident = u.resident.unwrap();
-    let peak = u.resident_peak.unwrap();
-    assert!(resident > 0, "{u:?}");
-    assert!(peak >= resident, "{u:?}");
-    assert!(u.anonymous_resident.is_some(), "{u:?}");
-    let cpu_before = u.cpu_time.unwrap();
-    assert_cpu_time_advances(cpu_before);
-    assert_eq!(u.footprint, None);
-    assert_eq!(u.footprint_peak, None);
-    assert_eq!(u.private_commit, None);
-    assert_eq!(u.fds, None);
+    assert_proc_status_memory(u);
+    #[cfg(target_os = "linux")]
+    assert_cpu_time_advances(u.cpu_time.unwrap());
+    #[cfg(target_os = "android")]
+    if let Some(cpu_before) = u.cpu_time {
+        assert_cpu_time_advances(cpu_before);
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[allow(unsafe_code)]
 fn linux_failed_getrusage_never_reads_output() {
@@ -495,7 +513,7 @@ fn linux_failed_getrusage_never_reads_output() {
     assert_eq!(ok, Some(Duration::new(4, 100_000_000)));
 }
 
-#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "android")))]
 #[test]
 fn usage_is_unknown_on_unsupported_platforms() {
     assert_eq!(usage(), Usage::default());
@@ -554,6 +572,80 @@ fn linux_proc_status_parser_handles_edge_cases() {
         }
     }
     assert_eq!(usage::linux::parse_proc_status_reader(FailingReader), Usage::default());
+}
+
+#[test]
+fn linux_and_android_proc_status_fallback_and_failure_isolation() {
+    use std::io::{Cursor, Error, ErrorKind, Read};
+
+    // Android /proc/self/status with extra kernel fields and optional RssAnon omitted.
+    let android_status = concat!(
+        "Name:\tcom.example.rune\n",
+        "CoreDumping:\t0\n",
+        "THP_enabled:\t0\n",
+        "untag_mask:\t0xffffffffffffffff\n",
+        "VmHWM:\t  184320 kB\n",
+        "VmRSS:\t  143360 kB\n",
+        "RssFile:\t   61440 kB\n",
+    );
+    let u = usage::linux::parse_proc_status_reader(Cursor::new(android_status.as_bytes()));
+    assert_eq!(u.resident, Some(143_360 * 1024));
+    assert_eq!(u.resident_peak, Some(184_320 * 1024));
+    assert_eq!(u.anonymous_resident, None);
+
+    // EINTR during read is retried cleanly without losing bytes.
+    struct InterruptedOnce<'a> {
+        interrupted: bool,
+        inner: Cursor<&'a [u8]>,
+    }
+    impl Read for InterruptedOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(Error::from(ErrorKind::Interrupted));
+            }
+            self.inner.read(buf)
+        }
+    }
+    let retried = usage::linux::parse_proc_status_reader(InterruptedOnce {
+        interrupted: false,
+        inner: Cursor::new(b"VmRSS:\t4096 kB\nRssAnon:\t1024 kB\n".as_slice()),
+    });
+    assert_eq!(retried.resident, Some(4096 * 1024));
+    assert_eq!(retried.anonymous_resident, Some(1024 * 1024));
+
+    // SELinux EACCES on open or read degrades to Usage::default() without panicking.
+    let denied_open = usage::linux::memory_usage_with(|| -> std::io::Result<Cursor<&[u8]>> {
+        Err(Error::from(ErrorKind::PermissionDenied))
+    });
+    assert_eq!(denied_open, Usage::default());
+
+    struct DeniedReader;
+    impl Read for DeniedReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(Error::from(ErrorKind::PermissionDenied))
+        }
+    }
+    assert_eq!(usage::linux::parse_proc_status_reader(DeniedReader), Usage::default());
+
+    // Failure isolation: EACCES on /proc/self/status preserves cpu_time; failed getrusage preserves memory.
+    let cpu_only = usage::linux::usage_with(
+        || -> std::io::Result<Cursor<&[u8]>> { Err(Error::from(ErrorKind::PermissionDenied)) },
+        || Some(Duration::from_secs(2)),
+    );
+    assert_eq!(cpu_only.resident, None);
+    assert_eq!(cpu_only.resident_peak, None);
+    assert_eq!(cpu_only.anonymous_resident, None);
+    assert_eq!(cpu_only.cpu_time, Some(Duration::from_secs(2)));
+
+    let mem_only = usage::linux::usage_with(
+        || Ok(Cursor::new(b"VmRSS:\t2048 kB\nVmHWM:\t4096 kB\nRssAnon:\t1024 kB\n")),
+        || None,
+    );
+    assert_eq!(mem_only.resident, Some(2048 * 1024));
+    assert_eq!(mem_only.resident_peak, Some(4096 * 1024));
+    assert_eq!(mem_only.anonymous_resident, Some(1024 * 1024));
+    assert_eq!(mem_only.cpu_time, None);
 }
 
 #[test]

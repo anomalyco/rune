@@ -31,6 +31,8 @@ mod waterfall;
 mod widgets;
 
 #[cfg(test)]
+mod dock_tests;
+#[cfg(test)]
 mod fast_paths_tests;
 #[cfg(test)]
 mod memory_tests;
@@ -511,6 +513,7 @@ impl<'a> PerfPanel<'a> {
             export_busy: self.export_busy,
             viewport,
             avail_height: avail_h,
+            saved_layout,
             forced_compact,
             close_shortcut_hint: self.close_shortcut_hint.as_deref(),
             on_action: action_sink,
