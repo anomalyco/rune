@@ -451,7 +451,7 @@ fn overlay_default_metrics_match_explicit_kit_defaults() {
         border_color: None,
         close_button_size: None,
     };
-    const LITERAL_POPUP_ROW: PopupRowMetrics = PopupRowMetrics { height: 28.0, radius: 4.0 };
+    const LITERAL_POPUP_ROW: PopupRowMetrics = PopupRowMetrics { height: 28.0, radius: 4.0, selected_fill: None };
     const LITERAL_SELECT: SelectMetrics = SelectMetrics { chevron: 16.0, chevron_box: 20.0 };
     const LITERAL_POPOVER: PopoverMetrics = PopoverMetrics {
         min_width: 200.0,

@@ -30,7 +30,7 @@ fn overlay_metrics_defaults_follow_radius_scale_and_sanitize_bad_floats() {
         DialogMetrics::kit(&k),
         DialogMetrics { radius: 6.0, padding: 16.0, title: None, fill: None, border_width: 0.0, border_color: None, close_button_size: None }
     );
-    assert_eq!(PopupRowMetrics::kit(&k), PopupRowMetrics { height: 28.0, radius: 4.0 });
+    assert_eq!(PopupRowMetrics::kit(&k), PopupRowMetrics { height: 28.0, radius: 4.0, selected_fill: None });
     assert_eq!(SelectMetrics::kit(&k), SelectMetrics { chevron: 16.0, chevron_box: 20.0 });
     assert_eq!(PopoverMetrics::kit(&k), PopoverMetrics { min_width: 200.0, max_width: 320.0, border_width: 1.0, border_color: None });
     assert_eq!(
@@ -59,7 +59,7 @@ fn overlay_metrics_defaults_follow_radius_scale_and_sanitize_bad_floats() {
             let mut k = Kit::neutral(true);
             k.radius = Radius { xs: *bad, sm: *bad, md: *bad, lg: *bad, xl: *bad };
             k.metrics.dialog = Some(DialogMetrics { radius: *bad, padding: *bad, border_width: *bad, ..DialogMetrics::kit(&k) });
-            k.metrics.popup_row = Some(PopupRowMetrics { height: *bad, radius: *bad });
+            k.metrics.popup_row = Some(PopupRowMetrics { height: *bad, radius: *bad, selected_fill: None });
             k.metrics.select = Some(SelectMetrics { chevron: *bad, chevron_box: *bad });
             k.metrics.popover = Some(PopoverMetrics { min_width: *bad, max_width: *bad, border_width: *bad, border_color: None });
             k.metrics.menu = Some(MenuMetrics {
@@ -202,7 +202,7 @@ fn compact_menu_follows_popup_row_metrics_for_hit_area_highlight_and_keys() {
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut k = Kit::neutral(true);
-        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r });
+        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r, selected_fill: None });
         let mut layer = Vec::new();
         let trigger = Menu::new("m")
             .trigger(Button::new("Open").on_press(|s: &mut State| s.open = true).build(&k))
@@ -261,7 +261,7 @@ fn select_follows_popup_row_and_chevron_metrics_including_scroll_into_view() {
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut k = Kit::neutral(true);
-        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r });
+        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r, selected_fill: None });
         k.metrics.select = Some(SelectMetrics { chevron: s.chevron, chevron_box: s.chevron_box });
         let mut layer = Vec::new();
         let options: Vec<String> = (0..20).map(|i| format!("Option {i:02}")).collect();
@@ -341,7 +341,7 @@ fn popup_list_and_combobox_share_one_virtual_row_height_and_row_radius_override(
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut k = Kit::neutral(true);
-        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r });
+        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r, selected_fill: None });
         let mut layer = Vec::new();
         let items: Vec<_> = (0..s.count).map(|i| PopupItem::new(format!("id-{i}"), format!("Item {i:02}"))).collect();
         let mut pl = PopupList::<State>::new("pl", "anchor")
