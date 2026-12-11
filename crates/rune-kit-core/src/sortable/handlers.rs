@@ -212,6 +212,7 @@ impl<S: 'static> DragHandlers<S> {
             (prev_target, prev_noop, prev_drop_onto, prev_scroll, prev_dragged_rect, point)
         };
         let Some(point) = point else {
+            self.measure.reset_scroll_resync();
             tx.live_only();
             return;
         };
@@ -308,6 +309,8 @@ impl<S: 'static> DragHandlers<S> {
             }
             PointerCommit::None => self.apply_effects(s, turn.effects, tx, focus_when_shown),
         }
+        let is_pointer_dragging = matches!(self.access(s).phase(), SortablePhase::PointerDragging { .. });
+        self.measure.set_pointer_dragging(is_pointer_dragging);
         let update_ghost = match self.presentation {
             SortableDragPresentation::Ghost { .. } => true,
             SortableDragPresentation::Lift => track_lift_ghost,
@@ -444,6 +447,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
             let before = st.is_held();
             st.observe_pointer([p.window_x, p.window_y]);
             if before && !st.is_held() {
+                ctx.measure.reset_scroll_resync();
                 tx.animated();
             } else {
                 tx.live_only();

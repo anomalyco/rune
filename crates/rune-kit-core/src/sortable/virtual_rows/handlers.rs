@@ -199,6 +199,7 @@ fn resync_virtual_drag_on_scroll<S: 'static>(s: &mut S, tx: &mut Tx, ctx: &Virtu
         SortablePhase::PointerDragging { from_index, item_id, .. } => Some((*from_index, item_id.clone())),
         _ => None,
     }) else {
+        ctx.core.measure.reset_scroll_resync();
         tx.live_only();
         return;
     };
@@ -286,6 +287,7 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
             let before = st.is_held();
             st.observe_pointer([p.window_x, p.window_y]);
             if before && !st.is_held() {
+                ctx.core.measure.reset_scroll_resync();
                 let vm = ctx.core.measure.virtual_measure();
                 vm.clear_drag_indices();
                 vm.clear_drag_content();

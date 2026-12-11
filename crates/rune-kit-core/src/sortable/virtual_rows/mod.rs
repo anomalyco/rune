@@ -269,10 +269,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         SortablePhase::PointerDragging { item_id, from_index, .. } => Some((item_id.clone(), *from_index)),
         _ => None,
     };
-    let is_pointer_dragging = pointer_drag_info.is_some();
-    if !is_pointer_dragging {
-        measure.reset_scroll_resync();
-    }
+    let is_pointer_dragging = pointer_drag_info.is_some() && access.is_some();
+    measure.set_pointer_dragging(is_pointer_dragging);
     let pressed_or_dragged_id: Option<String> = match snapshot.phase() {
         SortablePhase::Pressed { item_id, .. } | SortablePhase::PointerDragging { item_id, .. } => {
             Some(item_id.clone())

@@ -49,6 +49,7 @@ pub(crate) struct SortableMeasure {
     ghost_window_pos: Cell<Option<[f32; 2]>>,
     scroll_pos: Cell<ScrollPos>,
     painted_scroll: Cell<[f32; 2]>,
+    pointer_dragging: Cell<bool>,
     scroll_resync_pending: Cell<bool>,
     last_list_drawn_rect: Cell<Option<[f32; 4]>>,
     has_viewport: Cell<bool>,
@@ -90,6 +91,7 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         ghost_window_pos: Cell::new(None),
         scroll_pos: Cell::new(ScrollPos::default()),
         painted_scroll: Cell::new([0.0; 2]),
+        pointer_dragging: Cell::new(false),
         scroll_resync_pending: Cell::new(false),
         last_list_drawn_rect: Cell::new(None),
         has_viewport: Cell::new(false),
@@ -143,7 +145,15 @@ impl SortableMeasure {
     /// Handles a scroll offset update from [`watch_scroll_inner`], marking any active pointer drag
     /// for target resync and shifting [`Self::ghost_offset`] in the same frame when the ghost lives
     /// inside a scrolled external host.
+    ///
+    /// When no pointer drag is active, only the cached scroll position is updated so idle scrolling
+    /// skips movement checks and leaves `scroll_resync_pending` untouched.
     fn on_scroll_offset(&self, at: ScrollPos) {
+        if !self.pointer_dragging.get() {
+            self.scroll_pos.set(at);
+            self.painted_scroll.set(at.offset);
+            return;
+        }
         let prev_painted = self.painted_scroll.get();
         let scroll_moved = (at.offset[0] - prev_painted[0]).abs() > 1e-4
             || (at.offset[1] - prev_painted[1]).abs() > 1e-4;
@@ -162,6 +172,16 @@ impl SortableMeasure {
         }
     }
 
+    /// Updates whether a pointer drag is currently active on this list, clearing scroll-resync
+    /// tracking whenever no pointer drag is in flight.
+    pub(crate) fn set_pointer_dragging(&self, active: bool) {
+        if active {
+            self.pointer_dragging.set(true);
+        } else {
+            self.reset_scroll_resync();
+        }
+    }
+
     /// Records the latest drawn rect of the list container during an active pointer drag and
     /// returns `true` if its origin moved since the previous observation.
     pub(crate) fn note_list_drawn_rect(&self, rect: [f32; 4]) -> bool {
@@ -171,7 +191,9 @@ impl SortableMeasure {
 
     /// Marks the active drag as needing a target resync once the current frame's painted rects land.
     pub(crate) fn mark_scroll_resync_pending(&self) {
-        self.scroll_resync_pending.set(true);
+        if self.pointer_dragging.get() {
+            self.scroll_resync_pending.set(true);
+        }
     }
 
     /// Consumes the pending scroll-resync flag, returning `true` if a scroll or virtual remount
@@ -183,9 +205,20 @@ impl SortableMeasure {
     /// Clears scroll-resync tracking and cached ghost window coordinates when no pointer drag is
     /// active so idle scrolling incurs zero wakes or extra work.
     pub(crate) fn reset_scroll_resync(&self) {
+        self.pointer_dragging.set(false);
         self.scroll_resync_pending.set(false);
         self.last_list_drawn_rect.set(None);
         self.ghost_window_pos.set(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_resync_pending(&self) -> bool {
+        self.scroll_resync_pending.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pointer_dragging(&self) -> bool {
+        self.pointer_dragging.get()
     }
 
     /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position, keeping

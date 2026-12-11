@@ -433,6 +433,7 @@ impl<S: 'static> SortableList<S> {
         if matches!(self.snapshot.phase(), SortablePhase::PointerDragging { .. })
             && let Some(access) = self.access.take()
         {
+            measure.set_pointer_dragging(true);
             list = wire_scroll_resync_handler(
                 list,
                 DragHandlers {

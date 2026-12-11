@@ -3,11 +3,12 @@
 //! lands drops at the post-scroll index, and adds zero idle overhead when no drag is active.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use rune::{Cx, El, Env, GesturePhase, Runtime, ScrollSpec, WheelEvent, col, el, text};
 
+use super::measure::{SortableMeasure, for_list};
 use super::*;
 use crate::Kit;
 
@@ -51,10 +52,12 @@ struct WheelScrollApp {
     presentation: SortableDragPresentation,
     moves: Vec<SortableMove>,
     builds: Rc<Cell<usize>>,
+    measure: OnceCell<Rc<SortableMeasure>>,
 }
 
 fn wheel_scroll_view(s: &WheelScrollApp, _: &mut Cx<WheelScrollApp>) -> El {
     s.builds.set(s.builds.get() + 1);
+    let _ = s.measure.get_or_init(|| for_list("wheel"));
     let k = Kit::neutral(true);
     let list = SortableList::new("wheel")
         .items(
@@ -93,6 +96,7 @@ fn wheel_and_trackpad_scroll_while_pointer_stationary_resyncs_target_and_drops_a
             presentation,
             moves: Vec::new(),
             builds,
+            measure: OnceCell::new(),
         };
         let mut rt = Runtime::new(app, wheel_scroll_view, (240.0, 160.0), Env::new(true, 1.0));
         settle(&mut rt);
@@ -172,6 +176,9 @@ fn wheel_and_trackpad_scroll_while_pointer_stationary_resyncs_target_and_drops_a
         assert_eq!(rt.state.moves[0].from_index, 0, "{label}");
         assert_eq!(rt.state.moves[0].to_index, 6, "{label}: drop must land at post-scroll index 6");
         assert_eq!(rt.state.items[6], "i0", "{label}: item order must reflect post-scroll drop");
+        let measure = rt.state.measure.get().expect("measure should be captured during view build");
+        assert!(!measure.is_pointer_dragging(), "{label}: pointer_dragging must clear after drop");
+        assert!(!measure.scroll_resync_pending(), "{label}: scroll_resync_pending must clear after drop");
         assert_eq!(rt.wake_deadline(), None, "{label}: runtime must rest after drop");
     }
 }
@@ -353,9 +360,14 @@ fn idle_wheel_scroll_without_active_drag_causes_zero_view_rebuilds_and_wakes() {
         presentation: SortableDragPresentation::Lift,
         moves: Vec::new(),
         builds: builds.clone(),
+        measure: OnceCell::new(),
     };
     let mut rt = Runtime::new(app, wheel_scroll_view, (240.0, 160.0), Env::new(true, 1.0));
     settle(&mut rt);
+
+    let measure = Rc::clone(rt.state.measure.get().expect("measure should be captured during view build"));
+    assert!(!measure.is_pointer_dragging(), "idle list must not report active pointer drag");
+    assert!(!measure.scroll_resync_pending(), "idle list must start with scroll_resync_pending == false");
 
     let builds_before = builds.get();
     rt.wheel(40.0, 78.0, -200.0);
@@ -372,6 +384,47 @@ fn idle_wheel_scroll_without_active_drag_causes_zero_view_rebuilds_and_wakes() {
         builds_before,
         "idle wheel scroll without an active drag must not trigger view rebuilds"
     );
+    assert!(
+        !measure.scroll_resync_pending(),
+        "idle wheel scroll without an active drag must leave scroll_resync_pending == false"
+    );
     assert_eq!(rt.wake_deadline(), None, "idle wheel scroll must leave no pending wake");
     assert!(!rt.frame(1.0 / 60.0), "idle list must rest after wheel scroll");
+
+    // After a pointer drag completes, subsequent idle scrolling must also keep
+    // pointer_dragging == false and scroll_resync_pending == false.
+    let r6 = rect_of(&rt, &item_key("wheel", "i6"));
+    let sx = r6[0] + 20.0;
+    let sy = r6[1] + r6[3] * 0.5;
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx, sy + 16.0);
+    settle(&mut rt);
+    assert!(measure.is_pointer_dragging(), "active pointer drag must set pointer_dragging == true");
+    rt.pointer_up(sx, sy + 16.0);
+    settle(&mut rt);
+    assert!(!measure.is_pointer_dragging(), "completed drag must clear pointer_dragging");
+    assert!(!measure.scroll_resync_pending(), "completed drag must leave scroll_resync_pending == false");
+
+    let builds_after_drag = builds.get();
+    rt.wheel(40.0, 78.0, 120.0);
+    settle(&mut rt);
+    let r0_scrolled_back = rect_of(&rt, &item_key("wheel", "i0"));
+    assert!(
+        r0_scrolled_back[1] > r0_after[1] + 50.0,
+        "post-drag idle wheel scroll should move list back up: before={}, after={}",
+        r0_after[1],
+        r0_scrolled_back[1]
+    );
+    assert_eq!(
+        builds.get(),
+        builds_after_drag,
+        "post-drag idle wheel scroll must not trigger view rebuilds"
+    );
+    assert!(
+        !measure.scroll_resync_pending(),
+        "post-drag idle wheel scroll must leave scroll_resync_pending == false"
+    );
+    assert_eq!(rt.wake_deadline(), None, "post-drag idle wheel scroll must leave no pending wake");
+    assert!(!rt.frame(1.0 / 60.0), "list must rest after post-drag idle wheel scroll");
 }
