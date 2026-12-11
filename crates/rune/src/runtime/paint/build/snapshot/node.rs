@@ -185,7 +185,9 @@ impl RuntimeCore {
             }
             #[cfg(feature = "media")]
             if let Some((surface, _)) = &self.tree.nodes[i].vis.surface {
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker()) {
+                let drawn_px = primitives::drawn_pixel_size(w, h);
+                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
+                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
                     let wait = pulled
                         .due
                         .map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());

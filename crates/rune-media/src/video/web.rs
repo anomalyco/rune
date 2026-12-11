@@ -26,11 +26,11 @@ pub(super) use self::tracks::{
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use super::phases::{Item, LOAD_PATIENCE};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-use super::{Kind, MediaSource, MediaStream, Meta, Shared, playback_enabled};
+use super::{Kind, MediaSource, MediaStream, Meta, Shared, VirtualFrameRequest, VirtualPicture, playback_enabled};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use crate::lock::lock;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-use crate::native_surface::{ByteFrame, NativeSurface};
+use crate::native_surface::NativeSurface;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use rune_core::time::Instant;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -598,7 +598,7 @@ pub(super) fn probe(_: &mut Native, source: &MediaSource, headers: &[(String, St
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-pub(super) fn decode(_: &mut Native, source: &MediaSource, headers: &[(String, String)], _: f64) -> Result<(ByteFrame, f64), String> {
+pub(super) fn decode(_: &mut Native, source: &MediaSource, headers: &[(String, String)], _: VirtualFrameRequest) -> Result<(VirtualPicture, f64), String> {
     validate_source(source, headers, Kind::Video)?;
     Err("headless video decoding isn't supported on web".into())
 }

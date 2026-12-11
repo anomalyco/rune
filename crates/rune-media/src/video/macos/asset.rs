@@ -3,13 +3,14 @@
 
 #![allow(unsafe_code)]
 
+use super::reader::VirtualReader;
 use super::stream::{self, StreamAsset, StreamHandle};
 use super::{Decoded, Native};
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 #[cfg(feature = "ogg-audio")]
 use crate::video::foreign;
 use crate::video::thumbnails::{DecodedFrame, ThumbnailPrecision};
-use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta};
+use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta, VirtualFrameRequest, VirtualPicture};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2_av_foundation::{
@@ -463,21 +464,26 @@ pub(super) fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
 }
 
 pub(in crate::video) fn probe(native: &mut Native, source: &MediaSource, headers: &[(String, String)], kind: Kind) -> Result<Meta, String> {
-    let (mut asset, meta) = open(source, headers, kind, &native.decoded)?;
-    if kind == Kind::Video {
-        native.generator = Some(generator(&asset, None));
-        native._stream = asset.take_handle();
-    }
-    Ok(meta)
+    autoreleasepool(|_| {
+        let (stream_asset, meta) = open(source, headers, kind, &native.decoded)?;
+        if kind == Kind::Video {
+            native.virtual_reader = Some(VirtualReader::new(stream_asset, source)?);
+        }
+        Ok(meta)
+    })
 }
 
-pub(in crate::video) fn decode(native: &mut Native, source: &MediaSource, headers: &[(String, String)], at: f64) -> Result<(ByteFrame, f64), String> {
-    if native.generator.is_none() {
-        let mut asset = asset(source, headers)?;
-        native.generator = Some(generator(&asset, None));
-        native._stream = asset.take_handle();
+pub(in crate::video) fn decode(
+    native: &mut Native,
+    source: &MediaSource,
+    headers: &[(String, String)],
+    req: VirtualFrameRequest,
+) -> Result<(VirtualPicture, f64), String> {
+    if native.virtual_reader.is_none() {
+        let stream_asset = asset(source, headers)?;
+        native.virtual_reader = Some(VirtualReader::new(stream_asset, source)?);
     }
-    image(native.generator.as_ref().unwrap(), at)
+    native.virtual_reader.as_mut().unwrap().decode(req)
 }
 
 /// A clip's frame at `at` upright (as posters and headless runs show it), and as its buffer

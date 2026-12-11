@@ -38,6 +38,8 @@ pub(crate) struct PaintState {
     pub(super) windows_acrylic_materials: bool,
     /// A drawn video is playing or seeking: keep drawing frames.
     pub(super) videos_active: bool,
+    /// Wall milliseconds spent opening or decoding virtual-clock media during the current frame.
+    pub(in crate::runtime) video_decode_ms: f64,
     /// A visible `El::shader` opted into the runtime clock: keep drawing frames.
     pub(super) shader_clocks_active: bool,
     /// Custom `El::shader` passes emitted for this frame's `instances`.
@@ -224,6 +226,7 @@ impl PaintState {
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
             videos_active: false,
+            video_decode_ms: 0.0,
             shader_clocks_active: false,
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
@@ -482,6 +485,26 @@ impl PaintState {
     #[inline]
     pub(crate) fn videos_active(&self) -> bool {
         self.videos_active
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn video_decode_ms(&self) -> f64 {
+        self.video_decode_ms
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn take_video_decode_ms(&mut self) -> f64 {
+        std::mem::take(&mut self.video_decode_ms)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn add_video_decode_ms(&mut self, ms: f64) {
+        if ms.is_finite() && ms > 0.0 {
+            self.video_decode_ms += ms;
+        }
     }
 
     #[cfg(test)]

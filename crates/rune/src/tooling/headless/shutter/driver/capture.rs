@@ -31,6 +31,7 @@ pub(super) fn run_shuttered_frame(
 
     let mut any_animating = false;
     let mut total_update_ms = 0.0;
+    let mut total_decode_ms = 0.0;
     let mut chrome = None;
     let mut encoded_stamp = None;
 
@@ -106,6 +107,7 @@ pub(super) fn run_shuttered_frame(
         }
         let sub_update_ms = sub_start.elapsed().as_secs_f64() * 1000.0;
         total_update_ms += sub_update_ms;
+        total_decode_ms += win.app.rt_mut().paint.take_video_decode_ms();
         if is_first_sub && let Some(tool) = state.cpu_boot.borrow_mut().as_mut() {
             tool.frame(win.app.rt_mut(), (state.wp, state.hp), ctx.k, (sub_update_ms * 1e6) as u64, ctx.k == state.snap_frame);
         }
@@ -277,12 +279,14 @@ pub(super) fn run_shuttered_frame(
             cpu_ms,
         });
     }
+    let ui_ms = (ms - total_decode_ms).max(0.0);
     state.idle &= !any_animating;
-    state.cpu_ms.push(ms);
+    state.cpu_ms.push(ui_ms);
     if ctx.k > 0 {
-        if any_animating { state.anim_ms.push(ms); } else { state.rest_ms.push(ms); }
+        if any_animating { state.anim_ms.push(ui_ms); } else { state.rest_ms.push(ui_ms); }
     }
     if let Some(tr) = state.trace.as_mut() && (!state.args.capture_crop_requested() || state.crop_locked) {
+        win.app.rt_mut().paint.add_video_decode_ms(total_decode_ms);
         tr.frame_timed_core(win.app.rt_mut(), ctx.real_t * 1000.0, ms, FrameTiming::default());
     }
     if let Some(g) = state.gate.as_mut() {

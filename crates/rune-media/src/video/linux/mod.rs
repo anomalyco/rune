@@ -37,11 +37,11 @@ use self::state::{
 #[cfg(target_os = "linux")]
 use super::phases::Item;
 #[cfg(target_os = "linux")]
-use super::{Kind, MediaSource, Meta, Shared, playback_enabled};
+use super::{Kind, MediaSource, Meta, Shared, VirtualFrameRequest, VirtualPicture, playback_enabled};
 #[cfg(target_os = "linux")]
 use crate::lock::lock;
 #[cfg(target_os = "linux")]
-use crate::native_surface::{ByteFrame, NativeSurface};
+use crate::native_surface::{ByteFrame, NativeSurface, Orient};
 #[cfg(target_os = "linux")]
 use rune_core::time::Instant;
 #[cfg(target_os = "linux")]
@@ -180,16 +180,17 @@ pub(super) fn decode(
     native: &mut Native,
     source: &MediaSource,
     headers: &[(String, String)],
-    at: f64,
-) -> Result<(ByteFrame, f64), String> {
+    req: VirtualFrameRequest,
+) -> Result<(VirtualPicture, f64), String> {
     if native.still.is_none() {
         let _meta = probe(native, source, headers, Kind::Video)?;
     }
-    native
+    let (frame, pts) = native
         .still
         .as_mut()
         .ok_or_else(|| "no playable video track".to_owned())?
-        .decode_at(at)
+        .decode_at(req.at)?;
+    Ok((VirtualPicture::Bytes { frame, orient: Orient::UP }, pts))
 }
 
 #[cfg(target_os = "linux")]

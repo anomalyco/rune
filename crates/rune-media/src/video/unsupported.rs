@@ -25,7 +25,7 @@ pub(super) fn probe(_: &mut Native, _: &MediaSource, _: &[(String, String)], kin
     Err(unsupported(kind))
 }
 
-pub(super) fn decode(_: &mut Native, _: &MediaSource, _: &[(String, String)], _: f64) -> Result<(ByteFrame, f64), String> {
+pub(super) fn decode(_: &mut Native, _: &MediaSource, _: &[(String, String)], _: VirtualFrameRequest) -> Result<(VirtualPicture, f64), String> {
     Err(unsupported(Kind::Video))
 }
 

@@ -196,14 +196,17 @@ impl NativeSurface {
     }
 
     /// Pull this frame's picture from the surface's video, if it has one.
+    /// `drawn_px` is the surface's drawn pixel size `(width, height)` when known, allowing
+    /// virtual-clock decodes to scale down to the drawn size instead of full natural resolution.
     #[doc(hidden)]
     pub fn pull_video(
         &self,
         clock: crate::video::Clock,
         wake: &Arc<rune_core::live::Wake>,
+        drawn_px: Option<(u32, u32)>,
     ) -> Option<crate::video::Pulled> {
         let video = self.video()?;
-        Some(video.pull(self, clock, wake))
+        Some(video.pull(self, clock, wake, drawn_px))
     }
 
     pub fn set_waker(&self, waker: rune_core::Waker) {

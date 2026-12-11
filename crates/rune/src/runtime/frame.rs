@@ -173,6 +173,7 @@ impl RuntimeCore {
     /// frame or a sleeping host's gap belongs to old tracks, never to targets first observed
     /// on this frame.
     pub(crate) fn frame_split(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
+        self.paint.video_decode_ms = 0.0;
         self.motion.clear_handovers();
         let _ = self.take_share_answers();
         // Like a native shell: the logical clock follows host time (timers, poll), while

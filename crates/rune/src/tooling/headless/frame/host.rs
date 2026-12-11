@@ -337,10 +337,12 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 cpu_ms,
             });
         }
+        let decode_ms = self.app.rt().paint.video_decode_ms();
+        let ui_ms = (ms - decode_ms).max(0.0);
         s.idle &= !info.animating;
-        s.cpu_ms.push(ms);
+        s.cpu_ms.push(ui_ms);
         if self.k > 0 {
-            if info.animating { s.anim_ms.push(ms) } else { s.rest_ms.push(ms) }
+            if info.animating { s.anim_ms.push(ui_ms) } else { s.rest_ms.push(ui_ms) }
         }
         if s.has_comp {
             // Pace like a display link so a compositor's async readbacks (GPU timers) land between frames.
