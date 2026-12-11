@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use rune::machine::{Attempt, Effects};
 use rune::{
-    Anim, Color, Cx, Direction, Drag, DragHandler, El, KeyEvent, KeyHandler, Live, Phase, Spring,
-    StateAccess, SwipeEdge, Transition, Tx, TxHandler, col, el, row, text,
+    Anim, Color, Cx, Direction, Drag, DragHandler, El, KeyEvent, KeyHandler, Live, LiveRegion,
+    Phase, Spring, StateAccess, SwipeEdge, Transition, Tx, TxHandler, col, el, row, text,
 };
 
 pub use rune_headless::navigation_stack::{
@@ -56,6 +56,10 @@ struct LiveSlide {
     width: Cell<f32>,
     drag_active: Cell<bool>,
     last_attempt: Cell<Option<Attempt>>,
+    last_focus_gen: Cell<Option<u64>>,
+    pending_focus_ring: Cell<Option<bool>>,
+    focus_returns: RefCell<Vec<Option<String>>>,
+    pending_focus_return: RefCell<Option<(u64, String)>>,
     unmanaged_swipe: RefCell<Option<UnmanagedSwipe>>,
 }
 
@@ -72,13 +76,11 @@ struct UnmanagedSwipe {
 impl LiveSlide {
     fn new() -> Self {
         Self {
-            top_offset: Live::new([0.0, 0.0]),
-            underlay_offset: Live::new([0.0, 0.0]),
-            scrim_opacity: Live::new(0.0),
-            width: Cell::new(0.0),
-            drag_active: Cell::new(false),
-            last_attempt: Cell::new(None),
-            unmanaged_swipe: RefCell::new(None),
+            top_offset: Live::new([0.0, 0.0]), underlay_offset: Live::new([0.0, 0.0]),
+            scrim_opacity: Live::new(0.0), width: Cell::new(0.0), drag_active: Cell::new(false),
+            last_attempt: Cell::new(None), last_focus_gen: Cell::new(None),
+            pending_focus_ring: Cell::new(None), focus_returns: RefCell::new(Vec::new()),
+            pending_focus_return: RefCell::new(None), unmanaged_swipe: RefCell::new(None),
         }
     }
     fn snap_rest(&self) {
@@ -125,6 +127,8 @@ pub struct NavigationPage {
     content: El,
     bar_fill: Option<Color>,
     background: Option<Color>,
+    initial_focus: Option<String>,
+    focus_return: Option<String>,
 }
 
 impl NavigationPage {
@@ -133,7 +137,7 @@ impl NavigationPage {
         Self {
             key: key.into(), title: title.into(), back_label: None, hide_back_button: false,
             hide_bar: false, leading: Vec::new(), trailing: Vec::new(), content,
-            bar_fill: None, background: None,
+            bar_fill: None, background: None, initial_focus: None, focus_return: None,
         }
     }
     /// Sets custom text and accessible name on this page's back button (blank falls back to default).
@@ -150,6 +154,10 @@ impl NavigationPage {
     pub fn bar_fill(mut self, color: Color) -> Self { self.bar_fill = Some(color); self }
     /// Overrides the page body surface fill (defaults to `kit.c.page`).
     pub fn background(mut self, color: Color) -> Self { self.background = Some(color); self }
+    /// Sets the element key focused when this page becomes active via [`NavigationEffect::FocusTop`].
+    pub fn initial_focus(mut self, key: impl Into<String>) -> Self { self.initial_focus = nonblank(key); self }
+    /// Sets the element key on the underlying page to restore focus to when this page pops.
+    pub fn focus_return(mut self, key: impl Into<String>) -> Self { self.focus_return = nonblank(key); self }
 }
 
 /// Styled cross-platform navigation stack builder backed by [`NavigationStackState`].
@@ -234,6 +242,22 @@ impl<'a, Id> NavigationStack<'a, Id> {
     pub fn on_back_handler(mut self, handler: TxHandler) -> Self { self.on_back = Some(handler); self }
 }
 
+impl<Id: Clone> NavigationStack<'_, Id> {
+    /// Pushes `id` onto `state` at `tx.clock()` and schedules any transition wake timer on `tx`.
+    /// The mounted [`NavigationStack`] consumes [`NavigationEffect::FocusTop`] on the same frame
+    /// to move focus onto the newly active page and politely announce its title.
+    pub fn push(state: &mut NavigationStackState<Id>, id: Id, tx: &mut Tx) {
+        for eff in state.push_at(id, tx.clock()) {
+            if let NavigationEffect::WakeAt { due, .. } = eff { tx.wake_at(due); }
+        }
+    }
+    /// Pops the top page from `state` at `tx.clock()`, schedules any transition wake timer on
+    /// `tx`, and returns the removed page identifier when `state.can_pop()` was true.
+    pub fn pop(state: &mut NavigationStackState<Id>, tx: &mut Tx) -> Option<Id> {
+        consume_nav_effects(state.pop_at(tx.clock()), None, tx)
+    }
+}
+
 impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
     /// Binds this stack directly to its app-owned [`NavigationStackState`] field.
     pub fn bind<S: 'static>(
@@ -270,10 +294,13 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             .then(|| self.make_drag_handler(&slot, cfg))
             .flatten();
 
-        let mut layers = Vec::with_capacity(3);
+        let active_page = self.render_or_empty(self.state.top());
+        let focus_sync = self.plan_focus_sync(&slot, &active_page);
+
+        let mut layers = Vec::with_capacity(4);
         match self.state.phase() {
             NavigationPhase::Idle => {
-                let mut front = self.build_page_layer(k, self.render_or_empty(self.state.top()), LayerKind::Active, can_pop, rtl, back_handler.clone());
+                let mut front = self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone());
                 if reduced { front = front.transition(Transition::none()); }
                 layers.push(front.live_offset(&slot.top_offset));
             }
@@ -284,7 +311,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 layers.push(build_scrim(&self.key, k, &slot, slide_anim));
                 let mut front = crate::shadows(
                     k,
-                    self.build_page_layer(k, self.render_or_empty(self.state.top()), LayerKind::Active, can_pop, rtl, back_handler.clone()),
+                    self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone()),
                     &k.elevation.floating,
                 );
                 if !reduced && measured_w > 0.0 {
@@ -295,7 +322,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 layers.push(front.live_offset(slot.top_offset.smooth_with(slide_anim)));
             }
             NavigationPhase::Popping { removed, .. } => {
-                let dest = self.build_page_layer(k, self.render_or_empty(self.state.top()), LayerKind::Active, can_pop, rtl, back_handler.clone())
+                let dest = self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone())
                     .live_offset(slot.underlay_offset.smooth_with(slide_anim));
                 layers.push(dest);
                 layers.push(build_scrim(&self.key, k, &slot, slide_anim));
@@ -315,12 +342,13 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 }
                 let front = crate::shadows(
                     k,
-                    self.build_page_layer(k, self.render_or_empty(self.state.top()), LayerKind::Active, can_pop, rtl, back_handler.clone()),
+                    self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone()),
                     &k.elevation.floating,
                 ).live_offset(slot.top_offset.smooth_with(slide_anim));
                 layers.push(front);
             }
         }
+        if let Some(sentinel) = focus_sync { layers.push(sentinel); }
 
         if self.pointer_edge_swipe && let Some(handler) = drag_handler.clone() {
             let strip_w = cfg.edge_width + if rtl { self.safe_area[1] } else { self.safe_area[3] };
@@ -367,6 +395,55 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             Some(render) => render(id),
             None => NavigationPage::new("empty", "", el()),
         }
+    }
+
+    fn plan_focus_sync(&self, slot: &Rc<LiveSlide>, active_page: &NavigationPage) -> Option<El> {
+        let focus_gen = self.state.focus_generation();
+        let depth = self.state.depth();
+        let popped_return = {
+            let mut returns = slot.focus_returns.borrow_mut();
+            let drained = if returns.len() > depth { returns.drain(depth..).last().flatten() } else { None };
+            if returns.len() < depth { returns.resize(depth, None); }
+            returns[depth - 1] = active_page.focus_return.clone();
+            let mut pending = slot.pending_focus_return.borrow_mut();
+            if let Some(key) = drained { *pending = Some((focus_gen, key)); }
+            pending.as_ref().and_then(|(g, k)| (*g == focus_gen).then(|| k.clone()))
+        };
+        let needs_sync = match slot.last_focus_gen.get() {
+            None => { slot.last_focus_gen.set(Some(focus_gen)); false }
+            Some(last) => last != focus_gen,
+        };
+        if !needs_sync { return None; }
+
+        let active_title = nonblank(active_page.title.as_str());
+        let active_scope = format!("{}-page-{}", self.key, active_page.key);
+        let default_target = if !active_page.hide_bar && active_title.is_some() {
+            [self.key.as_str(), "-title"].concat()
+        } else {
+            active_scope.clone()
+        };
+        let target = if self.state.last_direction() == Some(NavigationDirection::Pop) {
+            popped_return.or_else(|| active_page.initial_focus.clone()).unwrap_or(default_target)
+        } else {
+            active_page.initial_focus.clone().unwrap_or(default_target)
+        };
+        let due = self.state.due().map(|(_, due)| due);
+        let sync_slot = Rc::clone(slot);
+        Some(
+            el().key(format!("{}-focus-sync-{focus_gen}", self.key))
+                .size(0.0, 0.0).pin(Some(0.0), None, None, Some(0.0))
+                .transition(Transition::none()).inert().a11y_hidden()
+                .on_mount_handler(TxHandler::any(move |tx: &mut Tx| {
+                    if sync_slot.last_focus_gen.get() == Some(focus_gen) { tx.live_only(); return; }
+                    sync_slot.last_focus_gen.set(Some(focus_gen));
+                    let ring = sync_slot.pending_focus_ring.take().unwrap_or_else(|| tx.by_keys() || tx.focus_visible());
+                    *sync_slot.pending_focus_return.borrow_mut() = None;
+                    if !tx.focus_within(&active_scope) { tx.focus(target.clone(), ring); }
+                    if let Some(title) = &active_title { tx.announce(title.clone(), LiveRegion::Polite); }
+                    if let Some(due) = due { tx.wake_at(due); }
+                    tx.live_only();
+                })),
+        )
     }
 
     fn sync_live(&self, slot: &LiveSlide, measured_w: f32, cfg: NavigationSwipeConfig, rtl: bool, reduced: bool) {
@@ -428,7 +505,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 if !nav.can_pop() { return; }
                 let reduced = explicit_reduced || nav.reduced_motion();
                 if explicit_reduced && !nav.reduced_motion() { drop(nav.set_reduced_motion(true)); }
-                let popped = extract_pop_and_schedule(nav.pop_at(tx.clock()), tx);
+                let popped = consume_nav_effects(nav.pop_at(tx.clock()), Some(&slot), tx);
                 (popped, reduced, slot.width.get(), nav.due().map(|(a, _)| a))
             };
             if popped.is_some() {
@@ -465,7 +542,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                         if !nav.can_pop() { tx.live_only(); return; }
                         if explicit_reduced && !nav.reduced_motion() { drop(nav.set_reduced_motion(true)); }
                         let cfg = nav.swipe_config();
-                        drop(extract_pop_and_schedule(nav.begin_swipe(width, now), tx));
+                        drop(consume_nav_effects(nav.begin_swipe(width, now), Some(&slot), tx));
                         slot.drag_active.set(true);
                         slot.last_attempt.set(None);
                         slot.snap_offsets(page_offsets(0.0, width, cfg, rtl));
@@ -553,10 +630,14 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             LayerKind::Departing => [self.key.as_str(), "-departing"].concat(),
         };
         let [safe_top, safe_right, safe_bottom, safe_left] = self.safe_area;
+        let has_title = !page.title.trim().is_empty();
         let mut layer = col()
             .key(format!("{prefix}-page-{}", page.key))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(page.background.unwrap_or(k.c.page));
+        if matches!(kind, LayerKind::Active) && (page.hide_bar || !has_title) {
+            layer = layer.focusable(true).tab_index(-1).keyboard_focus_only();
+        }
 
         if !page.hide_bar {
             let mut leading = Vec::with_capacity(page.leading.len() + 1);
@@ -570,7 +651,10 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             leading.extend(page.leading);
 
             let mut title_el = text(page.title.clone()).key([prefix.as_str(), "-title"].concat()).font(k.ty.ui_medium).color(k.c.text_base).truncate();
-            if matches!(kind, LayerKind::Active) { title_el = title_el.role("heading"); }
+            if matches!(kind, LayerKind::Active) {
+                title_el = title_el.role("heading");
+                if has_title { title_el = title_el.focusable(true).tab_index(-1).keyboard_focus_only(); }
+            }
 
             let center = row().key([prefix.as_str(), "-bar-center"].concat()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center().px(TITLE_CLEARANCE_X).child(title_el);
@@ -641,13 +725,18 @@ fn update_unmanaged(sw: &mut UnmanagedSwipe, travel: f32, width: f32, now: f64) 
     sw.last_time = now;
 }
 
-fn extract_pop_and_schedule<Id>(effects: Effects<NavigationEffect<Id>>, tx: &mut Tx) -> Option<Id> {
+fn consume_nav_effects<Id>(effects: Effects<NavigationEffect<Id>>, slot: Option<&LiveSlide>, tx: &mut Tx) -> Option<Id> {
     let mut popped = None;
     for eff in effects {
         match eff {
             NavigationEffect::Popped(id) => popped = Some(id),
             NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
-            _ => {}
+            NavigationEffect::FocusTop => {
+                if let Some(s) = slot { s.pending_focus_ring.set(Some(tx.by_keys() || tx.focus_visible())); }
+            }
+            NavigationEffect::Pushed(_) | NavigationEffect::Replaced { .. }
+            | NavigationEffect::SwipeLiveChanged { .. } | NavigationEffect::SwipeCommitted { .. }
+            | NavigationEffect::SwipeCancelled { .. } => {}
         }
     }
     popped
@@ -688,7 +777,9 @@ fn apply_swipe_end_effects<Id>(
             }
             NavigationEffect::Popped(id) => popped = Some(id),
             NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
-            _ => {}
+            NavigationEffect::FocusTop => slot.pending_focus_ring.set(Some(tx.by_keys() || tx.focus_visible())),
+            NavigationEffect::Pushed(_) | NavigationEffect::Replaced { .. }
+            | NavigationEffect::SwipeLiveChanged { .. } => {}
         }
     }
     popped

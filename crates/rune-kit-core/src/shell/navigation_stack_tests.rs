@@ -88,6 +88,29 @@ fn settle(rt: &mut Runtime<App>) {
     rt.frame(1.0 / 60.0);
 }
 
+fn polite_announcements<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
+    rt.accessibility_tree()
+        .nodes
+        .into_iter()
+        .filter_map(|(_, n)| {
+            (n.live() == Some(rune::accesskit::Live::Polite))
+                .then(|| n.label().map(str::to_owned))
+                .flatten()
+        })
+        .collect()
+}
+
+fn latest_announcement<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    polite_announcements(rt)
+        .into_iter()
+        .next()
+        .map(|s| s.trim_end_matches('\u{200B}').to_owned())
+}
+
+fn focused_info<S: 'static>(rt: &Runtime<S>) -> Option<rune::ElementInfo> {
+    rt.elements().into_iter().find(|e| e.focused)
+}
+
 #[test]
 fn push_pop_back_button_a11y_and_safe_area() {
     let mut rt = Runtime::new(App::new(Page::Home), view, (390.0, 844.0), Env::new(true, 1.0));
@@ -361,4 +384,218 @@ fn hidden_bar_page_omits_toolbar_and_still_supports_edge_swipe() {
     rt.touch(1, TouchPhase::Ended, 200.0, 300.0, 0.4);
     rt.frame(0.1);
     assert_eq!(rt.state.nav.entries(), &[Page::Home]);
+}
+
+#[test]
+fn push_moves_focus_off_inert_underlay_announces_title_and_steady_frames_keep_focus() {
+    let mut rt = Runtime::new(App::new(Page::Home), view, (390.0, 844.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(polite_announcements(&rt).is_empty(), "initial root mount must not announce");
+
+    // Focus a control on Home before pushing Detail(42).
+    rt.update(|_, tx| tx.focus("home-add", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("home-add"));
+
+    // App-driven push_at moves focus off the inert underlay onto Detail(42) and announces its title.
+    rt.update(|s, tx| {
+        drop(s.nav.push_at(Page::Detail(42), tx.clock()));
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.presented_focus_key(), Some("nav-title"));
+    let focused = focused_info(&rt).expect("pushed page must receive focus");
+    assert!(!focused.inert, "focus must not remain on inert underlay");
+    assert!(
+        focused.path.contains("nav-page-detail-42"),
+        "focus must land inside active pushed page, got {}",
+        focused.path
+    );
+    assert!(focused.focus_visible, "keyboard focus modality preserved across push");
+    let after_push_raw = polite_announcements(&rt);
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Item 42"));
+
+    // Moving focus manually and stepping steady frames (including settling timer) must not re-steal
+    // focus or re-announce the page title.
+    rt.update(|_, tx| tx.focus("nav-back", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("nav-back"));
+    assert!(rt.state.nav.poll(10.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.presented_focus_key(), Some("nav-back"), "steady frames must not steal focus");
+    assert_eq!(polite_announcements(&rt), after_push_raw, "steady frames must not re-announce");
+
+    // Back-button click pops Detail(42), moves focus onto Home, and announces Home.
+    rt.click("nav-back");
+    assert_eq!(rt.state.nav.entries(), &[Page::Home]);
+    assert_eq!(rt.presented_focus_key(), Some("nav-title"));
+    let home_focus = focused_info(&rt).expect("revealed page must receive focus");
+    assert!(!home_focus.inert);
+    assert!(
+        home_focus.path.contains("nav-page-home"),
+        "focus must move onto revealed page, got {}",
+        home_focus.path
+    );
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Home"));
+}
+
+#[test]
+fn escape_browser_back_and_edge_swipe_pop_restore_focus_and_announce() {
+    let mut rt = Runtime::new(App::new(Page::Home), view, (400.0, 700.0), Env::new(true, 1.0));
+    rt.state.nav.set_reduced_motion(true);
+    settle(&mut rt);
+
+    // Push via NavigationStack::push helper.
+    rt.update(|s, tx| {
+        NavigationStack::push(&mut s.nav, Page::Detail(1), tx);
+        NavigationStack::push(&mut s.nav, Page::Settings, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("nav-title"));
+    assert!(
+        focused_info(&rt).expect("settings focused").path.contains("nav-page-settings")
+    );
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Settings"));
+
+    // Escape pops Settings -> Detail(1), moving focus onto Detail(1) with keyboard ring and announcing.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nav.entries(), &[Page::Home, Page::Detail(1)]);
+    let detail_focus = focused_info(&rt).expect("detail focused after Escape");
+    assert!(!detail_focus.inert);
+    assert!(detail_focus.path.contains("nav-page-detail-1"));
+    assert!(detail_focus.focus_visible, "Escape pop preserves keyboard focus ring");
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Item 1"));
+
+    // BrowserBack works immediately without manually focusing nav-back because focus is inside the stack.
+    rt.key(KeyEvent { key: Key::BrowserBack, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nav.entries(), &[Page::Home]);
+    assert!(focused_info(&rt).expect("home focused after BrowserBack").path.contains("nav-page-home"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Home"));
+
+    // Edge swipe cancel preserves manual focus and does not re-announce; committed swipe focuses + announces.
+    rt.update(|s, tx| NavigationStack::push(&mut s.nav, Page::Detail(7), tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Item 7"));
+    rt.update(|_, tx| tx.focus("nav-back", true));
+    rt.frame(1.0 / 60.0);
+    let raw_before_cancel = polite_announcements(&rt);
+
+    rt.touch(1, TouchPhase::Started, 5.0, 320.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 60.0, 320.0, 0.3);
+    rt.frame(0.3);
+    rt.touch(1, TouchPhase::Ended, 60.0, 320.0, 0.5);
+    rt.frame(0.2);
+    assert_eq!(rt.state.nav.entries(), &[Page::Home, Page::Detail(7)]);
+    assert_ne!(rt.presented_focus_key(), Some("nav-title"), "cancelled swipe must not trigger FocusTop");
+    assert_eq!(polite_announcements(&rt), raw_before_cancel, "cancelled swipe must not re-announce");
+
+    rt.touch(2, TouchPhase::Started, 5.0, 320.0, 1.0);
+    rt.touch(2, TouchPhase::Moved, 210.0, 320.0, 1.4);
+    rt.frame(0.4);
+    rt.touch(2, TouchPhase::Ended, 210.0, 320.0, 1.6);
+    rt.frame(0.2);
+    assert_eq!(rt.state.nav.entries(), &[Page::Home]);
+    assert!(focused_info(&rt).expect("home focused after swipe commit").path.contains("nav-page-home"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Home"));
+}
+
+#[test]
+fn initial_focus_focus_return_hidden_bar_and_on_pop_override() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step { Root, Form, Hidden }
+
+    struct Flow {
+        nav: NavigationStackState<Step>,
+        override_pop_focus: bool,
+    }
+
+    fn flow_view(s: &Flow, cx: &mut Cx<Flow>) -> El {
+        let k = Kit::neutral(true);
+        let override_pop = s.override_pop_focus;
+        NavigationStack::new("flow", &s.nav)
+            .with_cx(cx)
+            .reduced_motion(true)
+            .page(|step| match step {
+                Step::Root => NavigationPage::new(
+                    "root",
+                    "Root",
+                    col().key("root-body")
+                        .child(Button::new("Open").on_press(|s: &mut Flow, tx: &mut rune::Tx| {
+                            NavigationStack::push(&mut s.nav, Step::Form, tx);
+                        }).build(&k).key("open-form"))
+                        .child(Button::new("Alt").on_press(|_: &mut Flow| {}).build(&k).key("root-alt")),
+                ),
+                Step::Form => NavigationPage::new(
+                    "form",
+                    "Form",
+                    col().key("form-body")
+                        .child(Button::new("Submit").on_press(|_: &mut Flow| {}).build(&k).key("form-submit")),
+                )
+                .initial_focus("form-submit")
+                .focus_return("open-form"),
+                Step::Hidden => NavigationPage::new(
+                    "hidden",
+                    "Full Screen",
+                    col().key("hidden-body").child(text("Immersive view")),
+                )
+                .hide_bar(true),
+            })
+            .bind(|s: &mut Flow| &mut s.nav)
+            .on_pop(move |_: &mut Flow, _, tx| {
+                if override_pop { tx.focus("root-alt", true); }
+            })
+            .build(&k)
+    }
+
+    let mut rt = Runtime::new(
+        Flow { nav: NavigationStackState::new(Step::Root), override_pop_focus: false },
+        flow_view,
+        (360.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // Clicking "open-form" pushes Form -> focuses initial_focus("form-submit") and announces "Form".
+    rt.click("open-form");
+    assert_eq!(rt.state.nav.entries(), &[Step::Root, Step::Form]);
+    assert_eq!(rt.presented_focus_key(), Some("form-submit"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Form"));
+
+    // Escape pops Form -> restores focus to focus_return("open-form") even under reduced motion.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nav.entries(), &[Step::Root]);
+    assert_eq!(rt.presented_focus_key(), Some("open-form"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
+
+    // Hidden-bar page focuses the active page container and still announces its title.
+    rt.update(|s, tx| NavigationStack::push(&mut s.nav, Step::Hidden, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("flow-page-hidden"));
+    assert!(!focused_info(&rt).expect("hidden page container focused").inert);
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Full Screen"));
+
+    // NavigationStack::pop helper pops Hidden back to Root and announces "Root".
+    rt.update(|s, tx| {
+        assert_eq!(NavigationStack::pop(&mut s.nav, tx), Some(Step::Hidden));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("flow-title"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
+
+    // Explicit tx.focus inside on_pop is preserved rather than clobbered by FocusTop.
+    rt.state.override_pop_focus = true;
+    rt.update(|s, tx| NavigationStack::push(&mut s.nav, Step::Form, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("form-submit"));
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("root-alt"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
 }
