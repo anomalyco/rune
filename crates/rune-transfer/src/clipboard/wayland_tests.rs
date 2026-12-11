@@ -76,6 +76,14 @@ fn data_control_preserves_primary_offer_while_another_seat_references_it() {
     assert_eq!(table.remove_seat(2), vec!["shared-primary"]);
 }
 
+#[test]
+fn window_device_is_absent_and_not_alive_without_held_clipboard() {
+    assert!(super::DataControlBoard::window_device().is_none());
+    let detached = super::DataControlBoard { worker: None };
+    assert!(detached.is_window_device());
+    assert!(!super::Backend::is_alive(&detached));
+}
+
 mod data_control_keep_alive_tests {
     use std::collections::{HashSet, VecDeque};
     use std::io::{ErrorKind, Write};

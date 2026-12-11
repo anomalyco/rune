@@ -32,6 +32,15 @@ pub(super) trait Backend {
     /// True when the backend fires `ClipboardOffer::on_lost` directly from OS ownership-loss
     /// events (Wayland `cancelled`, X11 `SelectionClear`).
     fn handles_own_lost_notice(&self) -> bool { false }
+    /// Releases locally tracked fallback selection ownership after an external write superseded
+    /// the worker (for example, a focused Wayland `wl_data_device` write on the UI thread).
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    fn note_external_write(&mut self) {}
+    /// Reconciles locally tracked fallback selection ownership against external clipboard changes
+    /// (for example, when another application takes or clears the Wayland selection while an
+    /// `arboard` fallback was previously marked as owner).
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    fn refresh_ownership(&mut self) {}
     #[cfg(not(target_arch = "wasm32"))]
     fn holds_selection(&self) -> bool { false }
     #[cfg(not(target_arch = "wasm32"))]

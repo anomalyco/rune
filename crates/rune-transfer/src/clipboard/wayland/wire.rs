@@ -8,6 +8,7 @@
 
 use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -422,6 +423,7 @@ pub(super) enum Cmd {
     WriteOffer {
         offer: ClipboardOffer,
         secret: bool,
+        cancelled: Arc<AtomicBool>,
         reply: mpsc::Sender<Result<(), String>>,
     },
     AvailableFormats {
@@ -508,8 +510,12 @@ pub(super) fn run_loop(
                 Cmd::WriteOffer {
                     offer,
                     secret,
+                    cancelled,
                     reply,
                 } => {
+                    if cancelled.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
                     let res = state.write_offer(offer, secret, &qh);
                     queue.flush().ok();
                     reply.send(res).ok();

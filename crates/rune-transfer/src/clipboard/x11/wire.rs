@@ -166,6 +166,23 @@ impl X11Board {
         Some(Self { tx, wake, done: done_wait, ownership, thread: Some(thread) })
     }
 
+    /// Performs an on-demand X11 `PRIMARY` selection read for `mime` on the caller's thread
+    /// without starting a persistent X11 worker thread (used when GNOME's `wl_data_device`
+    /// window backend handles `CLIPBOARD` while XWayland still exposes `PRIMARY`).
+    pub(in crate::clipboard) fn read_primary_format_once(mime: &str) -> Option<Vec<u8>> {
+        std::env::var_os("DISPLAY").filter(|v| !v.is_empty())?;
+        let mut state = X11State::connect()?;
+        let bytes = state.read_format_for(SelectionKind::Primary, mime, MAX_FORMAT_BYTES);
+        state.conn.destroy_window(state.window).ok();
+        state.conn.flush().ok();
+        bytes
+    }
+
+    /// Performs an on-demand X11 `PRIMARY` selection plain-text read on the caller's thread.
+    pub(in crate::clipboard) fn read_primary_text_once() -> Option<String> {
+        Self::read_primary_format_once(MIME_TEXT_UTF8).and_then(decode_primary_text)
+    }
+
     fn send(&self, cmd: Cmd) -> bool {
         let ok = self.tx.send(cmd).is_ok();
         if ok {

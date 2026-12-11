@@ -2,6 +2,9 @@
 //! all Linux/BSD builds, both default and `wayland_only`), or, on compositors without them
 //! (GNOME), over the `wl_data_device` a window holds (`platform::wayland::drop`).
 
+#[cfg(any(x11, test))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -26,7 +29,12 @@ use wire::{Cmd, READ_TIMEOUT, connect_data_control, run_loop};
 /// compositors without data-control (GNOME); the host UI thread answers on its display queue.
 pub enum WaylandClipboardCmd {
     /// Owns the selection with these formats, served on request.
-    Write { offer: ClipboardOffer, secret: bool, reply: mpsc::Sender<Result<(), String>> },
+    Write {
+        offer: ClipboardOffer,
+        secret: bool,
+        cancelled: Arc<AtomicBool>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// The selection's formats.
     Formats { reply: mpsc::Sender<Vec<String>> },
     /// The selection in `mime`, read on a worker thread.
@@ -75,6 +83,48 @@ pub(super) fn pump_clipboard() {
     }
 }
 
+/// Packed external `wl_data_device.selection` state observed when Rune's `wl_data_device` does
+/// not own the selection: bit 0 is `has_offer`, upper 63 bits hold a monotonic generation.
+#[cfg(any(x11, test))]
+static EXTERNAL_SELECTION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(x11, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExternalSelection {
+    pub(super) generation: u64,
+    pub(super) has_offer: bool,
+}
+
+#[cfg(any(x11, test))]
+impl ExternalSelection {
+    fn unpack(packed: u64) -> Self {
+        Self { generation: packed >> 1, has_offer: (packed & 1) != 0 }
+    }
+}
+
+/// Called by `platform::wayland::drop`'s `wl_data_device.selection` handler whenever the
+/// compositor delivers a selection event while Rune's `wl_data_device` does not own the
+/// selection. Advances the external-selection generation and wakes the clipboard worker only if it
+/// is already running (never spawning a thread).
+#[doc(hidden)]
+pub fn notify_external_selection(_has_offer: bool) {
+    #[cfg(any(x11, test))]
+    {
+        EXTERNAL_SELECTION
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_gen = (cur >> 1).wrapping_add(1);
+                Some((next_gen << 1) | u64::from(_has_offer))
+            })
+            .ok();
+        super::native::send_if_running(super::Request::Wake);
+    }
+}
+
+#[cfg(any(x11, test))]
+pub(super) fn external_selection() -> ExternalSelection {
+    ExternalSelection::unpack(EXTERNAL_SELECTION.load(Ordering::Acquire))
+}
+
 /// Live Wayland data-control clipboard backend supporting `ext_data_control_v1` and
 /// `zwlr_data_control_v1` with lazy MIME serving and immediate `cancelled` notices.
 pub(super) struct DataControlBoard {
@@ -97,6 +147,14 @@ impl DataControlBoard {
         has_clipboard().then_some(Self { worker: None })
     }
 
+    /// Whether this board routes through a window's `wl_data_device` rather than a Wayland
+    /// data-control connection (compositors without `ext_data_control_v1` / `zwlr_data_control_v1`,
+    /// such as GNOME).
+    #[cfg(any(x11, test))]
+    pub(super) fn is_window_device(&self) -> bool {
+        self.worker.is_none()
+    }
+
     /// Asks the window's data device and waits for its answer.
     fn ask<T>(cmd: impl FnOnce(mpsc::Sender<T>) -> ClipboardCmd) -> Option<T> {
         let (reply, rx) = mpsc::channel();
@@ -104,6 +162,56 @@ impl DataControlBoard {
             return None;
         }
         rx.recv_timeout(READ_TIMEOUT).ok()
+    }
+
+    /// Sends a queued `wl_data_device` write and cancels it on timeout so a late dequeue on the UI
+    /// thread never replaces the OS clipboard after failure was already reported.
+    pub(super) fn write_window_device(
+        offer: &ClipboardOffer,
+        secret: bool,
+        send: impl FnOnce(ClipboardCmd) -> bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, rx) = mpsc::channel();
+        if !send(ClipboardCmd::Write {
+            offer: offer.clone(),
+            secret,
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }) {
+            offer.fire_lost();
+            return Err("Wayland clipboard write timed out".into());
+        }
+        Self::wait_write_reply(offer, &cancelled, &rx, timeout)
+    }
+
+    fn wait_write_reply(
+        offer: &ClipboardOffer,
+        cancelled: &AtomicBool,
+        rx: &mpsc::Receiver<Result<(), String>>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Atomically claim cancellation: if the consumer already claimed the command,
+                // await its definitive reply instead of reporting a spurious timeout.
+                if cancelled.swap(true, Ordering::AcqRel) {
+                    return rx.recv().unwrap_or_else(|_| {
+                        offer.fire_lost();
+                        Err("Wayland clipboard write channel closed".into())
+                    });
+                }
+                offer.fire_lost();
+                Err("Wayland clipboard write timed out".into())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                offer.fire_lost();
+                Err("Wayland clipboard write channel closed".into())
+            }
+        }
     }
 
     fn open_with<F>(connect: F) -> Option<Self>
@@ -141,7 +249,7 @@ impl DataControlBoard {
             })
             .ok()?;
         if ready_rx.recv_timeout(Duration::from_secs(2)).ok() != Some(true) {
-            let _ = join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
+            join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
             return None;
         }
         Some(Self {
@@ -187,11 +295,11 @@ impl DataControlBoard {
 
 impl Drop for DataControlBoard {
     fn drop(&mut self) {
-        let _ = self.send(Cmd::Shutdown);
+        self.send(Cmd::Shutdown);
         if let Some(worker) = &mut self.worker
             && let Some(thread) = worker.thread.take()
         {
-            let _ = join_bounded(thread, &worker.done, THREAD_JOIN_BOUND);
+            join_bounded(thread, &worker.done, THREAD_JOIN_BOUND);
         }
     }
 }
@@ -208,21 +316,20 @@ impl Backend for DataControlBoard {
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
         if self.worker.is_none() {
-            let owned = offer.clone();
-            return Self::ask(|reply| ClipboardCmd::Write { offer: owned, secret, reply }).unwrap_or_else(|| {
-                offer.fire_lost();
-                Err("Wayland clipboard write timed out".into())
-            });
+            return Self::write_window_device(offer, secret, send_clipboard, READ_TIMEOUT);
         }
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::WriteOffer { offer: offer.clone(), secret, reply }) {
+        if !self.send(Cmd::WriteOffer {
+            offer: offer.clone(),
+            secret,
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }) {
             offer.fire_lost();
             return Err("Wayland clipboard worker stopped".into());
         }
-        rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| {
-            offer.fire_lost();
-            Err("Wayland clipboard write timed out".into())
-        })
+        Self::wait_write_reply(offer, &cancelled, &rx, READ_TIMEOUT)
     }
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
@@ -293,7 +400,10 @@ impl Backend for DataControlBoard {
     }
 
     fn is_alive(&self) -> bool {
-        self.worker.as_ref().is_none_or(|w| !w.done.is_done())
+        match &self.worker {
+            Some(w) => !w.done.is_done(),
+            None => has_clipboard(),
+        }
     }
 }
 
