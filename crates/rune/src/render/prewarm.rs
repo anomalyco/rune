@@ -317,7 +317,7 @@ pub(super) fn live() -> Option<Arc<Gpu>> {
 pub(super) fn start() {
     start_for(crate::CpuFirst::Auto);
 }
-pub(crate) fn start_for(mode: crate::CpuFirst) {
+pub(super) fn start_for(mode: crate::CpuFirst) {
     GLOBAL.start_for(mode);
 }
 pub(super) fn take() -> Option<(Gpu, Renderer)> {

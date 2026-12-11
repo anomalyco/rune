@@ -138,20 +138,20 @@ mod macos {
         // `prewarm_gpu()` call cannot leave an unclaimed GPU in memory.
         let taken = super::super::prewarm::Slot::new();
         assert!(taken.take().is_none());
-        taken.start();
+        taken.start_for(crate::CpuFirst::Auto);
         assert!(taken.take().is_none());
 
         let discarded = super::super::prewarm::Slot::new();
-        discarded.start();
+        discarded.start_for(crate::CpuFirst::Auto);
         discarded.discard();
         assert!(discarded.take().is_none());
-        discarded.start();
+        discarded.start_for(crate::CpuFirst::Auto);
         assert!(discarded.take().is_none());
 
         // `restart` replaces a working thread and leaves an idle or finished slot alone.
         let restarted = super::super::prewarm::Slot::new();
         restarted.restart();
-        restarted.start();
+        restarted.start_for(crate::CpuFirst::Auto);
         restarted.restart();
         assert!(restarted.take().is_some(), "the new thread's GPU");
         restarted.restart();

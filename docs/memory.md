@@ -43,6 +43,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 - **Launch prewarm (`crates/rune/src/window/event_loop.rs`, `crates/rune/src/app/run.rs`):**
   - `opens_at_launch()` skips `prewarm_gpu()` on windowless launches (`discard_prewarm()` handles headless runs).
   - `RunOptions { accessory: true }` suppresses macOS foreground warm-launch; a windowed accessory app still prewarms the GPU.
+  - `run_windows_with_cpu_first` / `try_run_windows_with_cpu_first` thread a macOS `CpuFirst` prewarm hint through `prewarm::start_for` so `CpuFirst::Only` skips Metal `prewarm_gpu()` and `CpuFirst::Off` matches `RUNE_CPU_FIRST=off`.
 - **`PaintKeep` buffers (`crates/rune/src/runtime/paint/keep.rs`):**
   - Gate verification buffers behind `#[cfg(debug_assertions)]`.
   - Call `reserve(len)` (never `capacity()`) in `keep_swap`.
