@@ -786,3 +786,97 @@ fn mount_boost_smoothsteps_and_shrinking_rewrap_ramps_accel_with_j_brake() {
         t.a
     );
 }
+
+#[test]
+fn stage_eps_uses_settle_when_aim_equals_target_without_final_frame_pop() {
+    let fold = Spring::new(0.20, 0.0);
+    // 1. Direct threshold checks: when `aim == target` with `Lift::None`, `rem = 0.5` (< 1.0,
+    //    > SETTLE) must NOT snap early; when `aim < target`, off-screen handoff still uses 1.0 pt.
+    for stage in [Stage::StopAt(395.0), Stage::RideTo(395.0)] {
+        let mut g = GrowTrack::settled(394.5);
+        g.set_kind(false, false, Some((FoldGlide { spring: fold, feather: None }, f32::INFINITY)));
+        g.retarget(395.0);
+        g.stage = stage;
+        g.lift = Lift::None;
+        g.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+        assert!(
+            g.staged() && g.h < 394.9,
+            "{stage:?} with aim == target must wait for SETTLE instead of snapping at rem=0.5 (h={})",
+            g.h,
+        );
+    }
+    let mut offscreen = GrowTrack::settled(299.5);
+    offscreen.set_kind(false, false, Some((FoldGlide { spring: fold, feather: None }, 300.0)));
+    offscreen.retarget(395.0);
+    assert_eq!(offscreen.stage, Stage::StopAt(300.0));
+    offscreen.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    assert!(
+        !offscreen.staged() && (offscreen.h - 395.0).abs() <= 1e-4,
+        "off-screen StopAt(300) < target(395) still hands off at rem < 1.0 (h={})",
+        offscreen.h,
+    );
+
+    // 2. Full 60 Hz fold open (138 -> 395 pt via `ride_up`): the settling tail must decay
+    //    monotonically without a >1 pt final-frame landing pop.
+    let mut g = GrowTrack::settled(138.0);
+    g.set_kind(false, false, Some((FoldGlide { spring: fold, feather: None }, f32::INFINITY)));
+    g.retarget(395.0);
+    g.ride_up(257.0);
+    assert!(g.staged());
+    let mut prev_h = g.h;
+    let mut prev_tail_dh: Option<f32> = None;
+    let mut frames = 0usize;
+    while g.moving() && frames < 120 {
+        for dt in substeps(1.0 / 60.0) {
+            g.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+        let dh = g.h - prev_h;
+        if prev_h > 380.0 {
+            if let Some(prev_dh) = prev_tail_dh {
+                assert!(
+                    dh <= prev_dh + SETTLE,
+                    "frame {frames}: fold landing popped from dh={prev_dh:.3} to dh={dh:.3} (h={:.3})",
+                    g.h,
+                );
+            }
+            prev_tail_dh = Some(dh);
+        }
+        prev_h = g.h;
+        frames += 1;
+    }
+    assert!(prev_tail_dh.is_some(), "must observe settling tail frames above 380 pt");
+    assert!(!g.moving() && !g.staged(), "fold must settle cleanly within 2 s");
+    assert!((g.h - 395.0).abs() <= 1e-4 && g.v == 0.0, "expected settled 395.0, got h={} v={}", g.h, g.v);
+}
+
+#[test]
+fn large_coordinate_staged_fold_converges_without_f32_stall() {
+    let slow = Spring::new(1.0, 0.0);
+    for (stage, lift) in [
+        (Stage::StopAt(65_002.0), Lift::None),
+        (Stage::RideTo(65_002.0), Lift::None),
+        (Stage::RideTo(65_002.0), Lift::Easing { a: 65_002.0, b: -1.0 }),
+    ] {
+        let mut g = GrowTrack::settled(65_000.0);
+        g.set_kind(false, false, Some((FoldGlide { spring: slow, feather: None }, f32::INFINITY)));
+        g.retarget(65_002.0);
+        g.stage = stage;
+        g.lift = lift;
+        let mut frames = 0usize;
+        while g.moving() && frames < 240 {
+            for dt in substeps(1.0 / 60.0) {
+                g.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+            }
+            frames += 1;
+        }
+        assert!(frames > 15, "{stage:?}: must animate smoothly instead of snapping (frames={frames})");
+        assert!(
+            !g.moving() && !g.staged(),
+            "{stage:?} stalled at h={} (rem={}, v={})",
+            g.h,
+            65_002.0 - g.h,
+            g.v,
+        );
+        assert!((g.h - 65_002.0).abs() <= 1e-4 && g.v == 0.0, "expected settled 65_002.0, got h={} v={}", g.h, g.v);
+    }
+}

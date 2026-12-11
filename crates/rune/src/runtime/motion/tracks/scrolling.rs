@@ -302,6 +302,7 @@ impl RuntimeCore {
             if handled_stop {
                 self.step_pinned_with_stop(i, laid, was_direct);
             }
+            let stack_growing = laid.is_some() && self.viewport_growing(i);
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 continue;
             };
@@ -310,7 +311,7 @@ impl RuntimeCore {
                     let before = st.offset;
                     // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
                     st.offset = st
-                        .collapse_tail_end(laid)
+                        .collapse_tail_end(laid, stack_growing)
                         .map_or(st.max, |end| st.max.min(end));
                     note_offset_source(st, before, crate::ScrollSource::Programmatic);
                 }

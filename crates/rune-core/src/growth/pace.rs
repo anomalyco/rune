@@ -1,6 +1,6 @@
 //! Streaming C^2 jerk-limited climb parameters (`pace`), `Pace` state, and `GrowTrack::climb`.
 
-use super::{GrowTrack, StreamEdge, pace};
+use super::{GrowTrack, Spring, StreamEdge, caps, pace};
 
 /// 1st-pole arrival-rate time constant (s); unit DC gain into `raw_rate`.
 pub const TAU_RATE: f32 = 0.50;
@@ -107,6 +107,25 @@ impl GrowTrack {
         }
     }
 
+    /// Window-wider rewrap shrank target below `h`: ramp streaming acceleration toward `0` with
+    /// `J_BRAKE` rather than snapping `a` in one substep, then ease toward the nearer target.
+    pub(super) fn brake_rewrap(&mut self, dt: f32, spring: Spring, h64: f64, target64: f64) {
+        self.rest_age = 0.0;
+        let rem_t = target64 - h64;
+        let (o, _v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
+        let lim = f64::from(caps::MAX * dt);
+        let d = (target64 + f64::from(o) - h64).clamp(-lim, lim);
+        let landed = d <= rem_t;
+        self.set_exact_h(if landed { target64 } else { h64 + d });
+        self.v = if landed { 0.0 } else { (d / f64::from(dt)) as f32 };
+        self.a = if landed {
+            0.0
+        } else {
+            self.a + (-self.a).clamp(-pace::J_BRAKE * dt, pace::J_BRAKE * dt)
+        };
+        self.age += dt;
+    }
+
     /// One substep of the C^2 rate-adaptive cushion controller (`Pace::Climbing`).
     pub(super) fn climb(&mut self, dt: f32, edge: &StreamEdge, superseded: bool) {
         let Pace::Climbing { ended, restart, active, quiet, superseded: sup } = &mut self.pace else { return };
@@ -182,7 +201,7 @@ impl GrowTrack {
         } else {
             self.h
         };
-        let rem = (self.target - self.h).max(0.0);
+        let rem = (f64::from(self.target) - self.exact_h()).max(0.0) as f32;
         let d_stop = (self.target - h_z).max(0.0);
         let v_parab = ((beta * beta + 8.0 * a_stop * d_stop).sqrt() - beta) * 0.5;
         let k_app = if superseded {
@@ -234,13 +253,13 @@ impl GrowTrack {
         } else {
             self.v = v_next;
         }
-        let next_h = self.h + self.v * dt;
-        if next_h >= self.target {
-            self.h = self.target;
+        let next_h = self.exact_h() + f64::from(self.v) * f64::from(dt);
+        if next_h >= f64::from(self.target) {
+            self.set_exact_h(f64::from(self.target));
             self.v = 0.0;
             self.a = 0.0;
         } else {
-            self.h = next_h;
+            self.set_exact_h(next_h);
         }
         self.age += dt;
     }

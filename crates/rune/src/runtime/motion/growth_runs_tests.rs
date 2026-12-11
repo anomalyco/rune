@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
-use crate::el::{El, GrowthSpec, ScrollSpec, col, el};
+use crate::el::{El, GrowthSpec, ScrollSpec, col, el, row};
 use crate::motion_gate::Run;
 use crate::runtime::{Env, Runtime};
 use crate::{Color, Cx, Spring};
@@ -532,4 +532,350 @@ fn runtime_zero_hz_pause_decays_streaming_grow_track_identically_to_stepped_fram
         rate_direct < pre_pause_rate * 0.65,
         "direct rt.frame(0.60) after 0-Hz pause must decay stale rate ({pre_pause_rate} -> {rate_direct})",
     );
+}
+
+/// When a newly mounted zero-height row is held behind an unfinished superseded streaming row
+/// above it, downward height adjustments on rows below the held row (such as a live tail shrinking
+/// its bottom rhythm for the incoming row) also hold until the held row releases, preventing the
+/// stack from contracting early and reversing scroll downward.
+#[test]
+fn tail_shrink_holds_below_row_held_behind_superseded_streaming_row() {
+    #[derive(Default)]
+    struct State {
+        step: u8,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut stack = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("prompt").w_full().h(42.0).fill(Color::WHITE));
+        if s.step >= 1 {
+            stack = stack.child(
+                el()
+                    .key("commentary")
+                    .w_full()
+                    .h(48.0)
+                    .fill(Color::WHITE)
+                    .streaming(s.step == 1),
+            );
+        }
+        if s.step >= 2 {
+            stack = stack.child(
+                el()
+                    .key("tool")
+                    .w_full()
+                    .h(36.0)
+                    .fill(Color::WHITE)
+                    .fold_glide(Spring::new(0.22, 0.0))
+                    .fold_feather(10.0),
+            );
+        }
+        stack = stack.child(
+            el()
+                .key("tail")
+                .w_full()
+                .h(if s.step >= 2 { 39.0 } else { 45.0 })
+                .fill(Color::WHITE)
+                .fold_glide(Spring::new(0.34, 0.0)),
+        );
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+
+    let mut rt = Runtime::new(State { step: 0 }, view, (360.0, 320.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.step = 1;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+
+    rt.update(|s, tx| {
+        s.step = 2;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(0.0);
+    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
+    let tool_id = rt.tree.nodes.iter().find(|n| n.named("tool")).unwrap().id;
+    let tail_id = rt.tree.nodes.iter().find(|n| n.named("tail")).unwrap().id;
+    assert!(rt.motion.grows[&comm_id].h < 36.0, "commentary must still be mid-climb");
+    assert_eq!(rt.motion.grows[&tail_id].h, 45.0, "tail starts at 45 pt before shrink");
+    assert_eq!(rt.motion.grows[&tail_id].target, 39.0, "tail retargeted to 39 pt");
+
+    let mut saw_hold = false;
+    let mut prev_total =
+        rt.motion.grows[&comm_id].h + rt.motion.grows[&tool_id].h + rt.motion.grows[&tail_id].h;
+    for frame in 0..180 {
+        rt.frame(1.0 / 120.0);
+        let ch = rt.motion.grows[&comm_id].h;
+        let th = rt.motion.grows[&tool_id].h;
+        let tail_h = rt.motion.grows[&tail_id].h;
+        let total = ch + th + tail_h;
+        if ch + 1.0 < 48.0 {
+            saw_hold = true;
+            assert!(
+                th <= 1e-4,
+                "frame {frame}: tool row opened (h={th}) while commentary above was still at {ch}/48"
+            );
+            assert!(
+                (tail_h - 45.0).abs() <= 1e-4,
+                "frame {frame}: tail shrank early to {tail_h} while tool above was held at h={th} (commentary={ch}/48)"
+            );
+            assert!(
+                total >= prev_total - 1e-4,
+                "frame {frame}: total height reversed downward during paced hold ({prev_total} -> {total})"
+            );
+        }
+        prev_total = total;
+    }
+    assert!(saw_hold, "must observe frames where tool and tail hold behind paced commentary");
+    assert_eq!(rt.motion.grows[&comm_id].h, 48.0);
+    assert_eq!(rt.motion.grows[&tool_id].h, 36.0);
+    assert_eq!(rt.motion.grows[&tail_id].h, 39.0);
+}
+
+/// When a width-hold-deferred downward retarget on a row below a held zero-height row releases
+/// while the superseded streaming row above is still revealing, the released shrink must also
+/// hold instead of stepping downward in the release frame.
+#[test]
+fn deferred_tail_shrink_holds_below_row_held_behind_superseded_streaming_row() {
+    struct State {
+        step: u8,
+        side_w: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut stack = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("prompt").w_full().h(42.0).fill(Color::WHITE));
+        if s.step >= 1 {
+            stack = stack.child(
+                el()
+                    .key("commentary")
+                    .w_full()
+                    .h(300.0)
+                    .fill(Color::WHITE)
+                    .streaming(s.step == 1),
+            );
+        }
+        if s.step >= 2 {
+            stack = stack.child(
+                el()
+                    .key("tool")
+                    .w_full()
+                    .h(36.0)
+                    .fill(Color::WHITE)
+                    .fold_glide(Spring::new(0.22, 0.0))
+                    .fold_feather(10.0),
+            );
+        }
+        stack = stack.child(
+            el()
+                .key("tail")
+                .w_full()
+                .h(if s.step >= 3 { 39.0 } else { 45.0 })
+                .fill(Color::WHITE)
+                .fold_glide(Spring::new(0.34, 0.0)),
+        );
+        row()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .h_full()
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(stack),
+            )
+            .child(el().key("side").w(s.side_w).h_full())
+    }
+
+    let mut rt = Runtime::new(
+        State { step: 0, side_w: 120.0 },
+        view,
+        (480.0, 320.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.step = 1;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+
+    rt.update(|s, tx| {
+        s.step = 2;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(0.0);
+
+    // Widen the stack and shrink the tail at once so `39.0` lands in `pending_heights`.
+    rt.update(|s, _| {
+        s.step = 3;
+        s.side_w = 0.0;
+    });
+    rt.frame(0.0);
+
+    let rows_id = rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
+    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
+    let tool_id = rt.tree.nodes.iter().find(|n| n.named("tool")).unwrap().id;
+    let tail_id = rt.tree.nodes.iter().find(|n| n.named("tail")).unwrap().id;
+    assert_eq!(
+        rt.motion.stacks[&rows_id].pending_heights.get(&tail_id).copied(),
+        Some(39.0),
+        "tail shrink must start deferred in pending_heights",
+    );
+    assert_eq!(rt.motion.grows[&tail_id].target, 45.0);
+    assert_eq!(rt.motion.grows[&tail_id].h, 45.0);
+
+    let mut saw_released_pending_still_held = false;
+    for frame in 0..360 {
+        rt.frame(1.0 / 120.0);
+        let ch = rt.motion.grows[&comm_id].h;
+        let th = rt.motion.grows[&tool_id].h;
+        let tail_h = rt.motion.grows[&tail_id].h;
+        if ch + 1.0 < 300.0 {
+            if !rt.motion.stacks[&rows_id].pending_heights.contains_key(&tail_id) {
+                saw_released_pending_still_held = true;
+                assert_eq!(rt.motion.grows[&tail_id].target, 39.0);
+            }
+            assert!(
+                th <= 1e-4,
+                "frame {frame}: tool row opened (h={th}) while commentary above was at {ch}/300",
+            );
+            assert!(
+                (tail_h - 45.0).abs() <= 1e-4,
+                "frame {frame}: deferred tail shrink slipped through to {tail_h} while tool above was held (commentary={ch}/300)",
+            );
+        }
+    }
+    assert!(
+        saw_released_pending_still_held,
+        "must observe width_hold release pending tail shrink while commentary is still revealing",
+    );
+    assert_eq!(rt.motion.grows[&comm_id].h, 300.0);
+    assert_eq!(rt.motion.grows[&tool_id].h, 36.0);
+    assert_eq!(rt.motion.grows[&tail_id].h, 39.0);
+}
+
+/// When consecutive newly mounted `fold_glide` rows link into a `GrowthRun` and hold behind an
+/// unfinished superseded streaming row above them, a shrinking tail below the held grouped fold
+/// must also hold until the grouped fold begins opening, preventing an early stack contraction.
+#[test]
+fn tail_shrink_holds_below_grouped_fold_held_behind_superseded_streaming_row() {
+    #[derive(Default)]
+    struct State {
+        step: u8,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut stack = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("prompt").w_full().h(42.0).fill(Color::WHITE));
+        if s.step >= 1 {
+            stack = stack.child(
+                el()
+                    .key("commentary")
+                    .w_full()
+                    .h(48.0)
+                    .fill(Color::WHITE)
+                    .streaming(s.step == 1),
+            );
+        }
+        if s.step >= 2 {
+            for k in 0..2 {
+                stack = stack.child(
+                    el()
+                        .key(format!("hunk-{k}"))
+                        .w_full()
+                        .h(30.0)
+                        .fill(Color::WHITE)
+                        .fold_glide(Spring::new(0.22, 0.0))
+                        .fold_feather(10.0),
+                );
+            }
+        }
+        stack = stack.child(
+            el()
+                .key("tail")
+                .w_full()
+                .h(if s.step >= 2 { 39.0 } else { 45.0 })
+                .fill(Color::WHITE)
+                .fold_glide(Spring::new(0.34, 0.0)),
+        );
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+
+    let mut rt = Runtime::new(State { step: 0 }, view, (360.0, 320.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.step = 1;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+
+    rt.update(|s, tx| {
+        s.step = 2;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(0.0);
+
+    let rows_id = rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
+    assert!(
+        !rt.motion.stacks[&rows_id].runs.is_empty(),
+        "consecutive fold_glide rows must link into a GrowthRun",
+    );
+    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
+    let hunk0_id = rt.tree.nodes.iter().find(|n| n.named("hunk-0")).unwrap().id;
+    let hunk1_id = rt.tree.nodes.iter().find(|n| n.named("hunk-1")).unwrap().id;
+    let tail_id = rt.tree.nodes.iter().find(|n| n.named("tail")).unwrap().id;
+    assert!(rt.motion.grows[&comm_id].h < 36.0, "commentary must still be mid-climb");
+    assert_eq!(rt.motion.grows[&tail_id].h, 45.0, "tail starts at 45 pt before shrink");
+    assert_eq!(rt.motion.grows[&tail_id].target, 39.0, "tail retargeted to 39 pt");
+
+    let mut saw_hold = false;
+    let mut prev_total = rt.motion.grows[&comm_id].h
+        + rt.motion.grows[&hunk0_id].h
+        + rt.motion.grows[&hunk1_id].h
+        + rt.motion.grows[&tail_id].h;
+    for frame in 0..240 {
+        rt.frame(1.0 / 120.0);
+        let ch = rt.motion.grows[&comm_id].h;
+        let h0 = rt.motion.grows[&hunk0_id].h;
+        let h1 = rt.motion.grows[&hunk1_id].h;
+        let tail_h = rt.motion.grows[&tail_id].h;
+        let total = ch + h0 + h1 + tail_h;
+        if ch + 1.0 < 48.0 {
+            saw_hold = true;
+            assert!(
+                h0 <= 1e-4 && h1 <= 1e-4,
+                "frame {frame}: grouped fold opened (h0={h0}, h1={h1}) while commentary above was at {ch}/48",
+            );
+        }
+        if h0 <= 1e-4 {
+            assert!(
+                (tail_h - 45.0).abs() <= 1e-4,
+                "frame {frame}: tail shrank early to {tail_h} while grouped fold above was held (h0={h0}, commentary={ch}/48)",
+            );
+            assert!(
+                total >= prev_total - 1e-4,
+                "frame {frame}: total height reversed downward during grouped-fold hold ({prev_total} -> {total})",
+            );
+        }
+        prev_total = total;
+    }
+    assert!(saw_hold, "must observe frames where grouped fold and tail hold behind paced commentary");
+    assert_eq!(rt.motion.grows[&comm_id].h, 48.0);
+    assert_eq!(rt.motion.grows[&hunk0_id].h, 30.0);
+    assert_eq!(rt.motion.grows[&hunk1_id].h, 30.0);
+    assert_eq!(rt.motion.grows[&tail_id].h, 39.0);
 }

@@ -631,3 +631,135 @@ fn live_tail_poll_mounted_virtual_row_keeps_entrance_transition_and_smoothstep_f
     let settled_op = run.rt.scene.presented(cmd_id).expect("cmd presented").opacity;
     assert!((settled_op - 1.0).abs() < 1e-3, "entrance settles cleanly to full opacity, got {settled_op}");
 }
+
+/// An exiting element with `El::ride_bottom` (whether exiting directly or nested inside an exiting
+/// container) preserves its pre-exit `row_dy` offset so its painted Y stays fixed across exit
+/// start—both when exiting from rest (no spurious push from a shrinking ancestor row) and when
+/// removed mid-ride (no snap back to `row_dy == 0`).
+#[test]
+fn exiting_ride_bottom_elements_do_not_receive_growth_row_offset_push() {
+    struct State {
+        tail_h: f32,
+        live: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let lane = col()
+            .key("tail")
+            .w_full()
+            .h(s.tail_h)
+            .pt(if s.live { 10.0 } else { 6.0 })
+            .child_exit(Transition::opacity())
+            .children(s.live.then(|| {
+                el().key("status")
+                    .w(40.0)
+                    .h(10.0)
+                    .fill(Color::WHITE)
+                    .ride_bottom(f32::MAX)
+            }))
+            .children(s.live.then(|| {
+                col().key("wrapper").w(40.0).h(10.0).child(
+                    el().key("nested-status")
+                        .w(40.0)
+                        .h(10.0)
+                        .fill(Color::WHITE)
+                        .ride_bottom(7.0),
+                )
+            }));
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("earlier").w_full().h(60.0))
+            .child(lane);
+        col().w_full().h_full().child(
+            col()
+                .key("viewport")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(rows),
+        )
+    }
+    let at = |rt: &Runtime<State>, key: &str| {
+        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key))
+    };
+
+    for mid_ride in [false, true] {
+        let mut rt = Runtime::new(
+            State { tail_h: if mid_ride { 59.0 } else { 39.0 }, live: true },
+            view,
+            (300.0, 220.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        if mid_ride {
+            rt.update(|s, tx| {
+                s.tail_h = 39.0;
+                tx.animated();
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let pre_si = at(&rt, "status").expect("status mounted");
+        let pre_ni = at(&rt, "nested-status").expect("nested-status mounted");
+        let pre_status_dy = rt.paint.row_dy_at(pre_si);
+        let pre_nested_dy = rt.paint.row_dy_at(pre_ni);
+        let pre_status_y = rt.paint.drawn[pre_si][1];
+        let pre_nested_y = rt.paint.drawn[pre_ni][1];
+        if mid_ride {
+            assert!(pre_status_dy > 3.0 && pre_nested_dy > 3.0, "must start exit mid-ride: {pre_status_dy}, {pre_nested_dy}");
+        } else {
+            assert!(pre_status_dy.abs() <= 1e-4 && pre_nested_dy.abs() <= 1e-4);
+        }
+
+        rt.update(|s, tx| {
+            s.live = false;
+            s.tail_h = 31.0;
+            tx.animated();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tail_id = rt.tree.nodes[at(&rt, "tail").expect("tail mounted")].id;
+        let tail_h = rt.motion.grows[&tail_id].h;
+        assert!(tail_h > 31.5, "mid_ride={mid_ride}: tail must stay above 31 pt layout, got {tail_h}");
+
+        let (mut saw_exiting, mut saw_nested) = (false, false);
+        for step in 0..8 {
+            if let Some(si) = at(&rt, "status") {
+                assert!(rt.is_exiting(rt.tree.nodes[si].id), "mid_ride={mid_ride} step {step}: status exiting");
+                saw_exiting = true;
+                assert!(
+                    (rt.paint.row_dy_at(si) - pre_status_dy).abs() <= 1e-4,
+                    "mid_ride={mid_ride} step {step}: status row_dy changed {} -> {}",
+                    pre_status_dy,
+                    rt.paint.row_dy_at(si),
+                );
+                assert!(
+                    (rt.paint.drawn[si][1] - pre_status_y).abs() <= 1e-3,
+                    "mid_ride={mid_ride} step {step}: status painted Y jumped {} -> {}",
+                    pre_status_y,
+                    rt.paint.drawn[si][1],
+                );
+            }
+            if let Some(ni) = at(&rt, "nested-status") {
+                assert!(rt.core().subtree_exiting(ni), "mid_ride={mid_ride} step {step}: nested exiting");
+                saw_nested = true;
+                assert!(
+                    (rt.paint.row_dy_at(ni) - pre_nested_dy).abs() <= 1e-4,
+                    "mid_ride={mid_ride} step {step}: nested row_dy changed {} -> {}",
+                    pre_nested_dy,
+                    rt.paint.row_dy_at(ni),
+                );
+                assert!(
+                    (rt.paint.drawn[ni][1] - pre_nested_y).abs() <= 1e-3,
+                    "mid_ride={mid_ride} step {step}: nested painted Y jumped {} -> {}",
+                    pre_nested_y,
+                    rt.paint.drawn[ni][1],
+                );
+            }
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(saw_exiting && saw_nested, "mid_ride={mid_ride}: must observe both exiting status frames");
+    }
+}

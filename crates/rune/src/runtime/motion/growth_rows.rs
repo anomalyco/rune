@@ -87,6 +87,7 @@ impl RuntimeCore {
                         && self.motion.grows.get(id).is_some_and(GrowTrack::has_lift)
                 });
             }
+            self.apply_frozen_ride_dy(n_nodes, false);
             return;
         }
         let mut emptied = Vec::new();
@@ -198,11 +199,21 @@ impl RuntimeCore {
             if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
         }
         // `El::ride_bottom`: an element rides its growth row's presented bottom, never above
-        // `min_top` (unless its layout already puts it there). Rows at their layout move nothing.
+        // `min_top` (unless its layout already puts it there). Live rows at their layout move
+        // nothing; exiting elements preserve the `ride_bottom` offset they held before exit start
+        // so removing them mid-ride neither snaps them back nor pushes them with a shrinking row.
         if any_row_unsettled {
             for i in 0..n_nodes {
                 let Some(min_top) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
+                let id = self.tree.nodes[i].id;
+                if self.subtree_exiting(i) {
+                    if let Some(&frozen) = self.motion.ride_dy.get(&id) {
+                        self.paint.row_dy[i] += frozen;
+                    }
+                    continue;
+                }
                 let mut cur = self.tree.nodes[i].parent();
+                let mut applied = 0.0f32;
                 while let Some(anc) = cur {
                     if self.tree.nodes[anc].scroll.is_some() { break; }
                     if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none() {
@@ -211,13 +222,20 @@ impl RuntimeCore {
                         let shift = (self.paint.row_h[anc] - layout_h).max((min_top - local_y).min(0.0));
                         if shift.abs() > 1e-4 {
                             self.paint.row_dy[i] += shift;
+                            applied = shift;
                         }
                         break;
                     }
                     cur = self.tree.nodes[anc].parent();
                 }
+                if applied != 0.0 {
+                    self.motion.ride_dy.insert(id, applied);
+                } else {
+                    self.motion.ride_dy.remove(&id);
+                }
             }
         }
+        self.apply_frozen_ride_dy(n_nodes, any_row_unsettled);
         // Joined seams read each row's final `row_dy`, `ride_bottom` included.
         self.place_joined_rows();
         if !self.motion.fold_headers.is_empty() {
@@ -227,6 +245,27 @@ impl RuntimeCore {
                     && (lifted.contains(id) || self.motion.grows.get(id).is_some_and(GrowTrack::has_lift))
             });
         }
+    }
+
+    /// Restores frozen `El::ride_bottom` offsets for exiting nodes (even once stacks settle or
+    /// disappear) and drops stale entries for unmounted or settled live nodes.
+    fn apply_frozen_ride_dy(&mut self, n_nodes: usize, keep_live: bool) {
+        if self.motion.ride_dy.is_empty() {
+            return;
+        }
+        let mut ride_dy = std::mem::take(&mut self.motion.ride_dy);
+        ride_dy.retain(|&id, &mut dy| {
+            let Some(&i) = self.tree.node_index.get(&id) else { return false };
+            if self.subtree_exiting(i) {
+                if !keep_live {
+                    self.paint.ensure_growth_rows(n_nodes);
+                    self.paint.row_dy[i] += dy;
+                }
+                return true;
+            }
+            keep_live && self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom).is_some()
+        });
+        self.motion.ride_dy = ride_dy;
     }
 
     /// Something inside row `ri` is leaving. Leaving nodes follow the ones that stay, so they
