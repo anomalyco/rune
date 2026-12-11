@@ -104,7 +104,7 @@ fn try_headless_multi(main: crate::AnyWindowSpec, windows: Vec<crate::AnyWindowS
     let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
     crate::window::displays::reset();
     crate::window::displays::remember(&displays);
-    headless_window(std::iter::once(main).chain(windows).collect(), &displays, args, crate::RunOptions { accessory })
+    headless_window(std::iter::once(main).chain(windows).collect(), &displays, args, crate::RunOptions { accessory }, crate::CpuFirst::Auto)
 }
 
 pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {

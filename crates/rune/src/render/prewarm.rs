@@ -22,7 +22,7 @@ pub(super) struct Prewarmed {
 enum State {
     #[default]
     Idle,
-    Running(JoinHandle<Option<Prewarmed>>),
+    Running(JoinHandle<Option<Prewarmed>>, crate::CpuFirst),
     Done,
 }
 
@@ -41,13 +41,14 @@ impl Slot {
         }
     }
 
-    pub(super) fn start(&self) {
+    pub(super) fn start_for(&self, mode: crate::CpuFirst) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(*state, State::Idle) {
             return;
         }
         let is_global = std::ptr::eq(self, &GLOBAL);
         if super::device::should_skip_macos_prewarm(
+            mode,
             crate::env::var("RUNE_CPU_FIRST").as_deref(),
             crate::gpu::pick::env_policy(),
             crate::platform::macos::has_metal_device,
@@ -115,7 +116,7 @@ impl Slot {
                 })
             });
         *state = match thread {
-            Ok(thread) => State::Running(thread),
+            Ok(thread) => State::Running(thread, mode),
             Err(_) => {
                 if is_global {
                     PREPARED.failed(generation);
@@ -135,7 +136,7 @@ impl Slot {
             &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
             State::Done,
         );
-        let State::Running(thread) = state else {
+        let State::Running(thread, _) = state else {
             return None;
         };
         thread
@@ -148,12 +149,13 @@ impl Slot {
     /// Starts a new thread if one is working; that one drops its result when it finishes.
     pub(super) fn restart(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(*state, State::Running(_)) {
-            return;
-        }
+        let mode = match *state {
+            State::Running(_, mode) => mode,
+            _ => return,
+        };
         *state = State::Idle;
         drop(state);
-        self.start();
+        self.start_for(mode);
     }
 
     /// The thread, if still working, drops its result when it finishes.
@@ -313,7 +315,10 @@ pub(super) fn live() -> Option<Arc<Gpu>> {
 }
 
 pub(super) fn start() {
-    GLOBAL.start();
+    start_for(crate::CpuFirst::Auto);
+}
+pub(super) fn start_for(mode: crate::CpuFirst) {
+    GLOBAL.start_for(mode);
 }
 pub(super) fn take() -> Option<(Gpu, Renderer)> {
     GLOBAL.take()

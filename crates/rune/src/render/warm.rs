@@ -467,6 +467,7 @@ pub(super) fn take() -> Option<(Gpu, Renderer)> {
 
 /// `prewarm_gpu` is macOS's; elsewhere the surface decides the adapter.
 pub(super) fn start() {}
+pub(super) fn start_for(_mode: crate::CpuFirst) {}
 
 /// Non-blocking discard: what's parked goes, and a thread still making one drops it when done.
 #[cfg_attr(test, allow(dead_code))]

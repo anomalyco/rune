@@ -405,8 +405,9 @@ pub use tok::{Family, OpticalSize, TextStyle};
 pub use tooling::{
     AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, FnFrameSink, FrameSink,
     GpuFrameRequest, GpuFrameSink, RELAUNCH_DROPS, capture_color_info, extra_args, frame_sink_fn,
-    is_headless, process_age, run, run_windows, run_windows_with, run_windows_with_args, run_with,
-    set_app_id, try_run_windows_with, try_run_windows_with_args, try_run_windows_with_args_report,
+    is_headless, process_age, run, run_windows, run_windows_with, run_windows_with_args,
+    run_windows_with_cpu_first, run_with, set_app_id, try_run_windows_with,
+    try_run_windows_with_args, try_run_windows_with_args_report, try_run_windows_with_cpu_first,
     try_run_windows_with_report, without_relaunch_drops,
 };
 pub use tracked::{Reads, Tracked, TrackedToken, tracked_reads};
