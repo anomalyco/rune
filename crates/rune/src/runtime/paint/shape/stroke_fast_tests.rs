@@ -202,3 +202,71 @@ fn stroke_cache_respects_entry_and_vertex_caps_and_clears_cleanly() {
     clear_stroke_cache();
     assert_eq!(stroke_cache_stats(), (0, 0));
 }
+
+#[test]
+fn translucent_1024_closed_miter_single_anchor_drag_has_no_double_blending_or_seam() {
+    clear_stroke_cache();
+    let translucent = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.65 };
+    let miter = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+
+    // Reference single-segment translucent stroke of the exact same color and width.
+    let mut painter = CpuPainter::new(1);
+    let mut ref_rt = Runtime::new(
+        Shape::new().stroke_styled([[10.0, 24.0], [70.0, 24.0]], false, 6.0, miter.clone(), translucent),
+        |s, _| el().w_full().h_full().fill(Color::BLACK).child(canvas(s.clone()).size(80.0, 48.0)),
+        (80.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    ref_rt.frame(0.0);
+    let ref_scene = Scene::new(&ref_rt.instances, &ref_rt.text.atlas, &ref_rt.images, (80, 48), ref_rt.clear_color());
+    let mut ref_buf = vec![0u8; 80 * 48 * 4];
+    painter.paint(&ref_scene, &mut Target::new(&mut ref_buf, 80, 48)).expect("CPU paint ref succeeds");
+    let ref_off = ((24 * 80 + 40) * 4) as usize;
+    let ref_r = ref_buf[ref_off + 2];
+    assert!(ref_r > 100 && ref_r < 230, "expected 0.65 translucent ref pixel, got r={ref_r}");
+
+    // 1024-anchor closed miter polyline with 1 anchor dragged outward into a tight spike.
+    let mut pts: Vec<[f32; 2]> = (0..1024)
+        .map(|i| {
+            let ang = std::f32::consts::TAU * (i as f32) / 1024.0;
+            [110.0 + 80.0 * ang.cos(), 110.0 + 80.0 * ang.sin()]
+        })
+        .collect();
+    pts[0][0] += 24.0;
+
+    let shape = Shape::new().stroke_styled(pts, true, 6.0, miter, translucent);
+    let mut rt = Runtime::new(
+        shape,
+        |s, _| el().w_full().h_full().fill(Color::BLACK).child(canvas(s.clone()).size(240.0, 220.0)),
+        (240.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
+    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (240, 220), rt.clear_color());
+    let mut buf = vec![0u8; 240 * 220 * 4];
+    painter.paint(&scene, &mut Target::new(&mut buf, 240, 220)).expect("CPU paint succeeds");
+
+    // No pixel anywhere in the framebuffer may exceed single-layer 0.65 translucency.
+    let max_r = buf.chunks_exact(4).map(|px| px[2]).max().unwrap_or(0);
+    assert!(
+        max_r <= ref_r,
+        "translucent 1024-gon drag double-blended: max_r={max_r} > ref_r={ref_r}"
+    );
+    // Interior samples along both the dragged spike and the clean opposite arc must hit ref_r.
+    for (x, y) in [(196u32, 110u32), (30, 110), (110, 30), (110, 190)] {
+        let off = ((y * 240 + x) * 4) as usize;
+        assert_eq!(
+            buf[off + 2],
+            ref_r,
+            "interior stroke pixel at ({x},{y}) diverged from single-layer translucency: got {}, want {ref_r}",
+            buf[off + 2]
+        );
+    }
+    // Center hole must stay black.
+    let center_off = ((110 * 240 + 110) * 4) as usize;
+    assert_eq!(buf[center_off + 2], 0, "closed loop interior must remain unfilled");
+    clear_stroke_cache();
+}

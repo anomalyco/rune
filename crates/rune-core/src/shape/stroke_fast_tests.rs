@@ -106,8 +106,12 @@ fn large_self_crossing_hairpin_and_coincident_polylines_never_double_cover() {
         })
         .collect();
     let round = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Round);
-    let (fv, ft, fig8_direct) = super::expand_stroke_with_mode(&fig8, true, 4.0, &round);
-    assert!(!fig8_direct, "self-crossing figure-8 must fail closed to planar fallback");
+    let (fv, ft, fig8_mode) = super::expand_stroke_with_stats(&fig8, true, 4.0, &round);
+    assert_eq!(
+        fig8_mode,
+        super::ExpandMode::Planar,
+        "self-crossing figure-8 must fail closed to Planar (excluding both Direct and Hybrid)"
+    );
     assert_all_finite(&fv);
     assert!(!ft.is_empty());
     // Exact center crossing (200, 200) must be covered at most once (zero double-blending).
@@ -115,21 +119,26 @@ fn large_self_crossing_hairpin_and_coincident_polylines_never_double_cover() {
     assert_eq!(hits_at(&fv, &ft, fig8[128]), 1);
     assert_eq!(hits_at(&fv, &ft, fig8[640]), 1);
 
-    // Sharp hairpin zigzag + repeated coincident points.
+    // Tight self-overlapping hairpin zigzag (legs spaced ~4 px apart vs 6 px stroke width)
+    // plus repeated coincident points.
     let mut zigzag = Vec::new();
     for i in 0..32 {
-        let x = i as f32 * 4.0;
+        let x = i as f32 * 2.0;
         let y = if i % 2 == 0 { 0.0 } else { 18.0 };
         zigzag.push([x, y]);
         if i % 5 == 0 {
             zigzag.push([x, y]);
         }
     }
-    let (zv, zt, zigzag_direct) = super::expand_stroke_with_mode(&zigzag, false, 6.0, &round);
-    assert!(!zigzag_direct, "sharp hairpin zigzag must fail closed to planar fallback");
+    let (zv, zt, zigzag_mode) = super::expand_stroke_with_stats(&zigzag, false, 6.0, &round);
+    assert_eq!(
+        zigzag_mode,
+        super::ExpandMode::Planar,
+        "self-overlapping hairpin zigzag must fail closed to Planar"
+    );
     assert_all_finite(&zv);
     assert!(!zt.is_empty());
-    for probe in [[4.0, 9.0], [16.0, 9.0], [40.0, 9.0], [80.0, 9.0]] {
+    for probe in [[4.0, 9.0], [16.0, 9.0], [32.0, 9.0], [56.0, 9.0]] {
         assert!(hits_at(&zv, &zt, probe) <= 1, "hairpin zigzag double-coverage at {probe:?}");
     }
 }
@@ -493,4 +502,264 @@ fn moderate_coordinate_dashed_f32_rounding_never_double_covers() {
         }
     }
     assert!(covered_samples > 0, "dashed stroke must cover interior samples around P+(1.5, 4.5)");
+}
+
+#[test]
+fn closed_1024_miter_near_straight_and_displaced_anchor_avoid_full_planar_without_overlap() {
+    let miter = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+
+    // 1. Non-overlapping 1024-gon (near-straight 0.35° turns) with 1 anchor cleanly displaced:
+    // stays 100% on the pure O(N) direct ribbon path with zero planar/triangulate_compound calls.
+    let mut clean_drag: Vec<[f32; 2]> = (0..1024)
+        .map(|i| {
+            let ang = std::f32::consts::TAU * (i as f32) / 1024.0;
+            [326.0 + 260.0 * ang.cos(), 344.0 + 260.0 * ang.sin()]
+        })
+        .collect();
+    clean_drag[0][0] += 12.0;
+
+    let (dv, dt, mode) = super::expand_stroke_with_stats(&clean_drag, true, 2.0, &miter);
+    assert_eq!(
+        mode,
+        super::ExpandMode::Direct,
+        "non-overlapping displaced 1024-gon with miter joins must stay on pure direct ribbon"
+    );
+    assert_all_finite(&dv);
+    assert!(dt.len() <= 2 * 1024 + 64, "direct 1024-gon triangle count must stay O(N), got {}", dt.len());
+    for &([a, b, c], _) in &dt {
+        let a2 = super::tri_area2_f64(dv[a], dv[b], dv[c]);
+        assert!(a2.is_finite() && a2 > 0.0, "non-positive direct triangle area2={a2}");
+    }
+    for idx in [0usize, 1, 2, 256, 512, 768, 1023] {
+        assert_eq!(
+            hits_at(&dv, &dt, clean_drag[idx]),
+            1,
+            "clean displaced 1024-gon anchor {idx} must be covered exactly once"
+        );
+    }
+    assert_eq!(hits_at(&dv, &dt, [326.0, 344.0]), 0, "interior hole must stay unfilled");
+
+    // 2. Tight single-anchor live drags on a 1024-gon (radial spike narrower than stroke width,
+    // diagonal drag, and tangential drag): >94% of segments stay on the O(N) direct ribbon while
+    // only the tiny local neighborhood around the dragged anchor runs planar.
+    for (label, drag, width) in [
+        ("radial_spike", [20.0f32, 0.0], 2.66f32),
+        ("diagonal_drag", [40.0, 20.0], 2.66),
+        ("tangential_drag", [0.0, 25.0], 2.66),
+        ("inward_drag", [-24.0, 8.0], 2.66),
+    ] {
+        let mut pts: Vec<[f32; 2]> = (0..1024)
+            .map(|i| {
+                let ang = std::f32::consts::TAU * (i as f32) / 1024.0;
+                [326.0 + 200.0 * ang.cos(), 344.0 + 200.0 * ang.sin()]
+            })
+            .collect();
+        pts[0][0] += drag[0];
+        pts[0][1] += drag[1];
+
+        let (hv, ht, hmode) = super::expand_stroke_with_stats(&pts, true, width, &miter);
+        match hmode {
+            super::ExpandMode::Hybrid { direct_segs, patch_segs } => {
+                assert!(
+                    direct_segs >= 950 && patch_segs <= 74,
+                    "{label}: expected localized hybrid patch, got direct={direct_segs}, patch={patch_segs}"
+                );
+            }
+            other => panic!("{label}: expected Hybrid fast path, got {other:?}"),
+        }
+        assert_all_finite(&hv);
+        assert!(!ht.is_empty());
+        for &([a, b, c], _) in &ht {
+            let a2 = super::tri_area2_f64(hv[a], hv[b], hv[c]);
+            assert!(a2.is_finite() && a2 > 0.0, "{label}: non-positive hybrid triangle area2={a2}");
+        }
+        // Zero double-coverage in a dense neighborhood around the dragged anchor and cut seams.
+        let mut covered = 0usize;
+        for iy in -24..=24 {
+            for ix in -24..=24 {
+                let probe = [
+                    f64::from(pts[0][0]) + f64::from(ix) * 0.5,
+                    f64::from(pts[0][1]) + f64::from(iy) * 0.5,
+                ];
+                let hits = ht
+                    .iter()
+                    .filter(|([a, b, c], _)| point_in_tri_f64(probe, hv[*a], hv[*b], hv[*c]))
+                    .count();
+                assert!(hits <= 1, "{label}: double-coverage ({hits} hits) at {probe:?}");
+                if hits == 1 {
+                    covered += 1;
+                }
+            }
+        }
+        assert!(covered > 0, "{label}: dragged anchor neighborhood must be covered");
+        for idx in [64usize, 256, 512, 768] {
+            assert_eq!(
+                hits_at(&hv, &ht, pts[idx]),
+                1,
+                "{label}: clean loop anchor {idx} must be covered exactly once"
+            );
+        }
+        assert_eq!(hits_at(&hv, &ht, [326.0, 344.0]), 0, "{label}: loop center must stay unfilled");
+    }
+
+    // 3. Closed 1024-gon passed as open (`closed = false`) with closing duplicate point:
+    // overlapping start/end caps stay isolated in a tiny local patch.
+    let open_loop: Vec<[f32; 2]> = (0..=1024)
+        .map(|i| {
+            let ang = std::f32::consts::TAU * ((i % 1024) as f32) / 1024.0;
+            [326.0 + 200.0 * ang.cos(), 344.0 + 200.0 * ang.sin()]
+        })
+        .collect();
+    let (ov, ot, omode) = super::expand_stroke_with_stats(&open_loop, false, 2.0, &miter);
+    match omode {
+        super::ExpandMode::Hybrid { direct_segs, patch_segs } => {
+            assert!(
+                direct_segs >= 990 && patch_segs <= 34,
+                "open loop with coincident endpoints should isolate cap overlap: direct={direct_segs}, patch={patch_segs}"
+            );
+        }
+        other => panic!("open loop with coincident endpoints expected Hybrid, got {other:?}"),
+    }
+    assert_all_finite(&ov);
+    assert!(hits_at(&ov, &ot, open_loop[0]) <= 1, "coincident cap seam must not double-cover");
+    assert_eq!(
+        hits_at(&ov, &ot, [open_loop[0][0] - 0.25, open_loop[0][1]]),
+        1,
+        "overlapping inner side of coincident cap seam must be covered exactly once"
+    );
+    assert_eq!(hits_at(&ov, &ot, open_loop[512]), 1);
+
+    // 4. Dragging 1 anchor all the way across the opposite side genuinely self-intersects the far
+    // loop edge and must fail closed to full planar arrangement with zero double-coverage.
+    let mut crossed: Vec<[f32; 2]> = (0..1024)
+        .map(|i| {
+            let ang = std::f32::consts::TAU * (i as f32) / 1024.0;
+            [326.0 + 200.0 * ang.cos(), 344.0 + 200.0 * ang.sin()]
+        })
+        .collect();
+    crossed[0][0] -= 480.0;
+    let (xv, xt, xmode) = super::expand_stroke_with_stats(&crossed, true, 2.66, &miter);
+    assert_eq!(
+        xmode,
+        super::ExpandMode::Planar,
+        "globally self-crossing dragged anchor must fail closed to Planar"
+    );
+    assert_all_finite(&xv);
+    assert!(!xt.is_empty());
+    // Sample along the far-side crossing (around x = 126, y = 344): zero double-coverage.
+    for iy in -8..=8 {
+        for ix in -8..=8 {
+            let probe = [126.0 + f64::from(ix) * 0.5, 344.0 + f64::from(iy) * 0.5];
+            let hits = xt
+                .iter()
+                .filter(|([a, b, c], _)| point_in_tri_f64(probe, xv[*a], xv[*b], xv[*c]))
+                .count();
+            assert!(hits <= 1, "globally self-crossing drag double-covered ({hits} hits) at {probe:?}");
+        }
+    }
+}
+
+#[test]
+fn grazing_angle_65536_span_crossing_fails_closed_to_planar_without_double_cover() {
+    // Direct predicate check: two 65536-span segments crossing at y = 0 with +/- 2^-26 endpoints
+    // have |sin(angle)| < 1e-12 yet endpoints > 1e-9 away; orient2d must still flag the crossing.
+    let eps_y = 2.0f64.powi(-26);
+    assert!(super::simple::segments_touch_or_cross(
+        [0.0, 0.0],
+        [65_536.0, 0.0],
+        [0.0, -eps_y],
+        [65_536.0, eps_y],
+    ));
+    // Separated parallel horizontal and diagonal 65536-span segments stay provably disjoint.
+    assert!(!super::simple::segments_touch_or_cross(
+        [0.0, 0.0],
+        [65_536.0, 0.0],
+        [0.0, 2.0],
+        [65_536.0, 2.0],
+    ));
+    assert!(!super::simple::segments_touch_or_cross(
+        [0.0, 0.0],
+        [65_536.0, 65_536.0],
+        [1.0, -1.0],
+        [65_537.0, 65_535.0],
+    ));
+
+    // End-to-end 65536-span stroke whose upper/lower ribbon boundary edges cross at a grazing
+    // angle (y = 0 vs y in [-2^-26, +2^-25]): must fail closed to Planar with zero double-cover.
+    let pts = [
+        [0.0f32, -0.25],
+        [65_536.0, -0.25],
+        [65_536.0, 4.0],
+        [65_520.0, 4.0],
+        [65_520.0, 0.25f32.next_up()],
+        [0.0, 0.25f32.next_down()],
+    ];
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Bevel);
+    let (verts, tris, mode) = super::expand_stroke_with_stats(&pts, false, 0.5, &style);
+    assert_eq!(
+        mode,
+        super::ExpandMode::Planar,
+        "grazing-angle 65536-span boundary crossing must fail closed to Planar"
+    );
+    assert_all_finite(&verts);
+    assert!(!tris.is_empty());
+    for &([a, b, c], _) in &tris {
+        let a2 = super::tri_area2_f64(verts[a], verts[b], verts[c]);
+        assert!(a2.is_finite() && a2 > 0.0, "non-positive triangle area2={a2}");
+    }
+    let mut covered = 0usize;
+    for x in [1_000.0f64, 10_000.0, 21_840.0, 32_768.0, 50_000.0] {
+        for y in [-0.25f64, -0.05, 0.0, 0.05, 0.25] {
+            let hits = tris
+                .iter()
+                .filter(|([a, b, c], _)| point_in_tri_f64([x, y], verts[*a], verts[*b], verts[*c]))
+                .count();
+            assert!(hits <= 1, "grazing crossing double-covered ({hits} hits) at ({x}, {y})");
+            if hits == 1 {
+                covered += 1;
+            }
+        }
+    }
+    assert!(covered > 0, "grazing crossing stroke must cover interior samples");
+}
+
+#[test]
+fn tight_overlapping_spiral_fails_closed_without_double_cover() {
+    // 4-turn Archimedean spiral with 3 px pitch and 5 px stroke width: every turn overlaps its
+    // neighbors and must fail closed to Planar with zero double-coverage anywhere.
+    let pts: Vec<[f32; 2]> = (0..256)
+        .map(|i| {
+            let t = std::f32::consts::TAU * 4.0 * (i as f32) / 255.0;
+            let r = 6.0 + 3.0 * (t / std::f32::consts::TAU);
+            [100.0 + r * t.cos(), 100.0 + r * t.sin()]
+        })
+        .collect();
+    let round = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Round);
+    let (verts, tris, mode) = super::expand_stroke_with_stats(&pts, false, 5.0, &round);
+    assert_eq!(
+        mode,
+        super::ExpandMode::Planar,
+        "tight overlapping spiral must fail closed to Planar"
+    );
+    assert_all_finite(&verts);
+    assert!(!tris.is_empty());
+    for &([a, b, c], _) in &tris {
+        let a2 = super::tri_area2_f64(verts[a], verts[b], verts[c]);
+        assert!(a2.is_finite() && a2 > 0.0, "non-positive spiral triangle area2={a2}");
+    }
+    let mut covered = 0usize;
+    for iy in -22..=22 {
+        for ix in -22..=22 {
+            let probe = [100.0 + f64::from(ix), 100.0 + f64::from(iy)];
+            let hits = tris
+                .iter()
+                .filter(|([a, b, c], _)| point_in_tri_f64(probe, verts[*a], verts[*b], verts[*c]))
+                .count();
+            assert!(hits <= 1, "tight spiral double-covered ({hits} hits) at {probe:?}");
+            if hits == 1 {
+                covered += 1;
+            }
+        }
+    }
+    assert!(covered > 0, "tight spiral must cover interior samples");
 }

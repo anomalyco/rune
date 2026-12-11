@@ -19,9 +19,25 @@ const MAX_RETAINED_PTS: usize = 4_096;
 const MAX_RETAINED_VERTS: usize = 16_384;
 const MAX_RETAINED_TRIS: usize = 24_576;
 
+/// Minimum segment count at which localized hybrid direct-ribbon + local-patch decomposition
+/// beats full-polyline planar fallback.
+pub(super) const MIN_HYBRID_SEGS: usize = 16;
+
+/// Result of attempting pure direct ribbon expansion for one stroke piece.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectOutcome {
+    /// Emitted a globally verified direct ribbon mesh in `scratch.verts` / `scratch.tris`.
+    Done,
+    /// Pure direct ribbon rejected a polyline large enough for localized hybrid patching;
+    /// `scratch.clean/starts/dirs/left_n/right_n/lens` remain populated for `hybrid`.
+    NeedHybrid { failed_seg: Option<usize> },
+    /// Small or non-finite piece; go straight to contour + planar fallback.
+    Fallback,
+}
+
 /// Corner classification between adjacent non-degenerate segments `prev` and `cur`.
 #[derive(Clone, Copy)]
-enum CornerKind {
+pub(super) enum CornerKind {
     /// Collinear continuation (`dot > 0`, negligible turn).
     Collinear,
     /// Turn with `left_inner == true` (left turn: left inner, right outer) or `false` (right turn).
@@ -34,24 +50,24 @@ enum CornerKind {
     },
 }
 
-/// Reused scratch buffers for direct ribbon expansion and boundary verification.
+/// Reused scratch buffers for direct and hybrid ribbon expansion and boundary verification.
 pub(super) struct RibbonScratch {
-    clean: Vec<[f64; 2]>,
-    starts: Vec<[f64; 2]>,
-    dirs: Vec<[f64; 2]>,
-    left_n: Vec<[f64; 2]>,
-    right_n: Vec<[f64; 2]>,
-    lens: Vec<f64>,
+    pub(super) clean: Vec<[f64; 2]>,
+    pub(super) starts: Vec<[f64; 2]>,
+    pub(super) dirs: Vec<[f64; 2]>,
+    pub(super) left_n: Vec<[f64; 2]>,
+    pub(super) right_n: Vec<[f64; 2]>,
+    pub(super) lens: Vec<f64>,
     corners: Vec<CornerKind>,
-    r_start: Vec<usize>,
-    r_end: Vec<usize>,
-    l_start: Vec<usize>,
-    l_end: Vec<usize>,
-    arc_verts: Vec<usize>,
+    pub(super) r_start: Vec<usize>,
+    pub(super) r_end: Vec<usize>,
+    pub(super) l_start: Vec<usize>,
+    pub(super) l_end: Vec<usize>,
+    pub(super) arc_verts: Vec<usize>,
     arc_ranges: Vec<(u32, u32)>,
     bnd_a: Vec<usize>,
     bnd_b: Vec<usize>,
-    simple: SimpleScratch,
+    pub(super) simple: SimpleScratch,
     pub(super) verts: Vec<[f32; 2]>,
     pub(super) tris: Vec<([usize; 3], u32)>,
 }
@@ -153,8 +169,9 @@ pub(super) fn with_stroke_scratch<R>(f: impl FnOnce(&mut StrokeScratch) -> R) ->
 /// Attempts direct O(N)-expected non-overlapping ribbon triangulation for one anchor-centered
 /// `f64` polyline piece, emitting final world-space `f32` vertices (`(local + anchor) as f32`)
 /// before triangle-area and boundary-simplicity verification so post-anchor `f32` rounding can
-/// never flip or overlap a triangle. On `true`, `scratch.verts` and `scratch.tris` hold the
-/// verified world-space mesh; on `false`, the caller falls back to contour + planar arrangement.
+/// never flip or overlap a triangle. On [`DirectOutcome::Done`], `scratch.verts` and
+/// `scratch.tris` hold the verified world-space mesh; on [`DirectOutcome::NeedHybrid`], the
+/// cleaned segment arrays remain populated for localized hybrid patching.
 pub(super) fn try_expand_direct_ribbon(
     points: &[[f64; 2]],
     closed: bool,
@@ -164,7 +181,7 @@ pub(super) fn try_expand_direct_ribbon(
     join: LineJoin,
     miter_limit: f64,
     scratch: &mut RibbonScratch,
-) -> bool {
+) -> DirectOutcome {
     scratch.verts.clear();
     scratch.tris.clear();
     scratch.clean.clear();
@@ -182,10 +199,10 @@ pub(super) fn try_expand_direct_ribbon(
     }
     collapse_collinear_vertices(&mut scratch.clean, closed);
     if scratch.clean.is_empty() {
-        return true;
+        return DirectOutcome::Done;
     }
     if scratch.clean.len() == 1 {
-        return false;
+        return DirectOutcome::Fallback;
     }
 
     let n_pts = scratch.clean.len();
@@ -217,8 +234,15 @@ pub(super) fn try_expand_direct_ribbon(
 
     let m = scratch.dirs.len();
     if m == 0 || (closed && m < 3) {
-        return false;
+        return DirectOutcome::Fallback;
     }
+    let reject = |failed_seg: Option<usize>| {
+        if m >= MIN_HYBRID_SEGS {
+            DirectOutcome::NeedHybrid { failed_seg }
+        } else {
+            DirectOutcome::Fallback
+        }
+    };
 
     // Step 1: Classify interior corners and validate local inner-miter feasibility.
     scratch.corners.clear();
@@ -239,7 +263,7 @@ pub(super) fn try_expand_direct_ribbon(
             join,
             miter_limit,
         ) else {
-            return false;
+            return reject(Some(i));
         };
         scratch.corners[i] = kind;
     }
@@ -262,7 +286,7 @@ pub(super) fn try_expand_direct_ribbon(
         };
         let min_gap = (len * 1e-3).max(GEOM_EPS);
         if u_r1 - u_r0 <= min_gap || u_l1 - u_l0 <= min_gap {
-            return false;
+            return reject(Some(s));
         }
     }
 
@@ -283,10 +307,10 @@ pub(super) fn try_expand_direct_ribbon(
     };
     if !closed {
         let (p0, pm, last) = (scratch.clean[0], scratch.clean[n_pts - 1], m - 1);
-        let Some(rs0) = push_vert(&mut scratch.verts, offset_pt(p0, ext_n(scratch.right_n[0], scratch.dirs[0], -1.0), hw), anchor) else { return false; };
-        let Some(ls0) = push_vert(&mut scratch.verts, offset_pt(p0, ext_n(scratch.left_n[0], scratch.dirs[0], -1.0), hw), anchor) else { return false; };
-        let Some(re1) = push_vert(&mut scratch.verts, offset_pt(pm, ext_n(scratch.right_n[last], scratch.dirs[last], 1.0), hw), anchor) else { return false; };
-        let Some(le1) = push_vert(&mut scratch.verts, offset_pt(pm, ext_n(scratch.left_n[last], scratch.dirs[last], 1.0), hw), anchor) else { return false; };
+        let Some(rs0) = push_vert(&mut scratch.verts, offset_pt(p0, ext_n(scratch.right_n[0], scratch.dirs[0], -1.0), hw), anchor) else { return DirectOutcome::Fallback; };
+        let Some(ls0) = push_vert(&mut scratch.verts, offset_pt(p0, ext_n(scratch.left_n[0], scratch.dirs[0], -1.0), hw), anchor) else { return DirectOutcome::Fallback; };
+        let Some(re1) = push_vert(&mut scratch.verts, offset_pt(pm, ext_n(scratch.right_n[last], scratch.dirs[last], 1.0), hw), anchor) else { return DirectOutcome::Fallback; };
+        let Some(le1) = push_vert(&mut scratch.verts, offset_pt(pm, ext_n(scratch.left_n[last], scratch.dirs[last], 1.0), hw), anchor) else { return DirectOutcome::Fallback; };
         scratch.r_start[0] = rs0;
         scratch.l_start[0] = ls0;
         scratch.r_end[last] = re1;
@@ -298,15 +322,15 @@ pub(super) fn try_expand_direct_ribbon(
         let p = scratch.starts[i];
         match scratch.corners[i] {
             CornerKind::Collinear => {
-                let Some(rv) = push_vert(&mut scratch.verts, offset_pt(p, scratch.right_n[i], hw), anchor) else { return false; };
-                let Some(lv) = push_vert(&mut scratch.verts, offset_pt(p, scratch.left_n[i], hw), anchor) else { return false; };
+                let Some(rv) = push_vert(&mut scratch.verts, offset_pt(p, scratch.right_n[i], hw), anchor) else { return DirectOutcome::Fallback; };
+                let Some(lv) = push_vert(&mut scratch.verts, offset_pt(p, scratch.left_n[i], hw), anchor) else { return DirectOutcome::Fallback; };
                 (scratch.r_end[prev], scratch.r_start[i]) = (rv, rv);
                 (scratch.l_end[prev], scratch.l_start[i]) = (lv, lv);
             }
             CornerKind::Turn { left_inner, inner, outer_miter, sweep, .. } => {
-                let Some(iv) = push_vert(&mut scratch.verts, inner, anchor) else { return false; };
+                let Some(iv) = push_vert(&mut scratch.verts, inner, anchor) else { return DirectOutcome::Fallback; };
                 let (o_prev, o_cur) = if let Some(mpt) = outer_miter {
-                    let Some(ov) = push_vert(&mut scratch.verts, mpt, anchor) else { return false; };
+                    let Some(ov) = push_vert(&mut scratch.verts, mpt, anchor) else { return DirectOutcome::Fallback; };
                     (ov, ov)
                 } else {
                     let (n_a, n_b) = if left_inner {
@@ -315,7 +339,7 @@ pub(super) fn try_expand_direct_ribbon(
                         (scratch.left_n[prev], scratch.left_n[i])
                     };
                     let Some((va, vb)) = push_outer_pair(&mut scratch.verts, p, n_a, n_b, hw, join, sweep, anchor) else {
-                        return false;
+                        return DirectOutcome::Fallback;
                     };
                     (va, vb)
                 };
@@ -343,7 +367,7 @@ pub(super) fn try_expand_direct_ribbon(
         if !push_tri_checked(&scratch.verts, &mut scratch.tris, l0, r0, r1, m1)
             || !push_tri_checked(&scratch.verts, &mut scratch.tris, r1, l1, l0, m2)
         {
-            return false;
+            return reject(Some(s));
         }
     }
 
@@ -363,7 +387,7 @@ pub(super) fn try_expand_direct_ribbon(
                 scratch.starts[i], u_start, sweep, hw, join, m_in, first_v, last_v, anchor,
                 &mut scratch.verts, &mut scratch.tris, &mut scratch.arc_verts,
             ) else {
-                return false;
+                return reject(Some(i));
             };
             scratch.arc_ranges[i] = range;
         }
@@ -389,7 +413,7 @@ pub(super) fn try_expand_direct_ribbon(
             scratch.clean[n_pts - 1], scratch.right_n[last], hw, scratch.r_end[last], scratch.l_end[last],
             anchor, &mut scratch.verts, &mut scratch.tris, &mut scratch.bnd_a,
         ) {
-            return false;
+            return reject(Some(last));
         }
         scratch.bnd_a.push(scratch.l_end[last]);
         for s in (0..m).rev() {
@@ -406,7 +430,7 @@ pub(super) fn try_expand_direct_ribbon(
             scratch.clean[0], scratch.left_n[0], hw, scratch.l_start[0], scratch.r_start[0],
             anchor, &mut scratch.verts, &mut scratch.tris, &mut scratch.bnd_a,
         ) {
-            return false;
+            return reject(Some(0));
         }
     } else {
         for s in 0..m {
@@ -436,10 +460,14 @@ pub(super) fn try_expand_direct_ribbon(
     // Step 7: Topological simplicity proof on the final emitted world-space `f32` vertices —
     // zero boundary intersections/touches plus positive winding guarantees every point in the
     // plane is covered by at most one triangle.
-    boundary_is_simple(&scratch.verts, &scratch.bnd_a, &scratch.bnd_b, &mut scratch.simple)
+    if boundary_is_simple(&scratch.verts, &scratch.bnd_a, &scratch.bnd_b, &mut scratch.simple) {
+        DirectOutcome::Done
+    } else {
+        reject(None)
+    }
 }
 
-fn classify_corner(
+pub(super) fn classify_corner(
     p: [f64; 2],
     d0: [f64; 2],
     d1: [f64; 2],
@@ -492,7 +520,7 @@ fn classify_corner(
 }
 
 #[inline]
-fn corner_start_u(kind: CornerKind) -> (f64, f64) {
+pub(super) fn corner_start_u(kind: CornerKind) -> (f64, f64) {
     match kind {
         CornerKind::Collinear => (0.0, 0.0),
         CornerKind::Turn { left_inner: true, t_in, outer_miter, .. } => {
@@ -505,7 +533,7 @@ fn corner_start_u(kind: CornerKind) -> (f64, f64) {
 }
 
 #[inline]
-fn corner_end_u(kind: CornerKind, len: f64) -> (f64, f64) {
+pub(super) fn corner_end_u(kind: CornerKind, len: f64) -> (f64, f64) {
     match kind {
         CornerKind::Collinear => (len, len),
         CornerKind::Turn { left_inner: true, t_in, outer_miter, .. } => {
@@ -518,13 +546,13 @@ fn corner_end_u(kind: CornerKind, len: f64) -> (f64, f64) {
 }
 
 #[inline]
-fn to_world_f32(p: [f64; 2], anchor: [f64; 2]) -> Option<[f32; 2]> {
+pub(super) fn to_world_f32(p: [f64; 2], anchor: [f64; 2]) -> Option<[f32; 2]> {
     let (wx, wy) = (p[0] + anchor[0], p[1] + anchor[1]);
     let (fx, fy) = (wx as f32, wy as f32);
     (wx.is_finite() && wy.is_finite() && fx.is_finite() && fy.is_finite()).then_some([fx, fy])
 }
 
-fn push_outer_pair(
+pub(super) fn push_outer_pair(
     verts: &mut Vec<[f32; 2]>,
     p: [f64; 2],
     n_prev: [f64; 2],
@@ -548,7 +576,7 @@ fn push_outer_pair(
 }
 
 #[inline]
-fn push_vert(verts: &mut Vec<[f32; 2]>, p: [f64; 2], anchor: [f64; 2]) -> Option<usize> {
+pub(super) fn push_vert(verts: &mut Vec<[f32; 2]>, p: [f64; 2], anchor: [f64; 2]) -> Option<usize> {
     let v = to_world_f32(p, anchor)?;
     let idx = verts.len();
     verts.push(v);
@@ -556,7 +584,7 @@ fn push_vert(verts: &mut Vec<[f32; 2]>, p: [f64; 2], anchor: [f64; 2]) -> Option
 }
 
 #[inline]
-fn push_tri_checked(
+pub(super) fn push_tri_checked(
     verts: &[[f32; 2]],
     tris: &mut Vec<([usize; 3], u32)>,
     a: usize,
@@ -574,7 +602,7 @@ fn push_tri_checked(
     true
 }
 
-fn emit_join_arc(
+pub(super) fn emit_join_arc(
     center: [f64; 2],
     u_start: [f64; 2],
     sweep: f64,
@@ -617,7 +645,7 @@ fn emit_join_arc(
     Some((arc_start, arc_len))
 }
 
-fn emit_cap_arc(
+pub(super) fn emit_cap_arc(
     center: [f64; 2],
     u_start: [f64; 2],
     hw: f64,
