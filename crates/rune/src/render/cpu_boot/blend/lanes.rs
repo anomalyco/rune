@@ -1,0 +1,451 @@
+//! 4- and 8-pixel SIMD row blend dispatch (`x86_64` SSE2/AVX2 and `aarch64` NEON) and bit-exact
+//! scalar oracle.
+//!
+//! Every kernel computes the GPU-matching `Bgra8Unorm` premultiplied source-over blend in 8-bit
+//! steps (`q(s + d * (1 - a / 255))`), preserving scalar tails, sparse skips, and exact rounding
+//! (no fused multiply-add). For integer `s, d, a in 0..=255`, `q(s + d * (1 - a / 255))` equals
+//! `s.saturating_add((((d * (255 - a) + 128) + ((d * (255 - a) + 128) >> 8)) >> 8) as u8)` across
+//! all 16,777,216 combinations, and `1.0 - a * (1.0 / 255.0)` produces the exact same rounded byte
+//! as `1.0 - a / 255.0`.
+
+use crate::render::variant::LCD_MEAN_EPSILON;
+
+use super::super::raster::LCD_MEAN_ENTRIES;
+use super::{Src, q, steps};
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
+pub(super) const INV_255: f32 = 1.0 / 255.0;
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
+#[inline(always)]
+pub(super) fn gather_mask<const N: usize>(m: &[u8; N], lut: &[f32; 256]) -> ([f32; N], u64) {
+    let mut cov = [0.0f32; N];
+    let mut drawn = 0u64;
+    for j in 0..N {
+        if m[j] != 0 {
+            drawn += 1;
+            cov[j] = lut[m[j] as usize];
+        }
+    }
+    (cov, drawn)
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+))]
+#[inline(always)]
+pub(super) fn gather_lcd<const N: usize>(
+    m: &[u8],
+    channel: &[f32; 256],
+    lcd_mean: &[f32; LCD_MEAN_ENTRIES],
+) -> ([f32; N], [f32; N], [f32; N], [f32; N], u64, bool) {
+    let (mut kr, mut kg, mut kb, mut ma) = ([0.0f32; N], [0.0f32; N], [0.0f32; N], [0.0f32; N]);
+    let mut drawn = 0u64;
+    let mut active = false;
+    for j in 0..N {
+        let (r, g, b) = (m[j * 3], m[j * 3 + 1], m[j * 3 + 2]);
+        let sum = r as usize + g as usize + b as usize;
+        if sum == 0 {
+            continue;
+        }
+        drawn += 1;
+        let mean = lcd_mean[sum];
+        if mean < LCD_MEAN_EPSILON {
+            continue;
+        }
+        active = true;
+        kr[j] = channel[r as usize];
+        kg[j] = channel[g as usize];
+        kb[j] = channel[b as usize];
+        ma[j] = mean;
+    }
+    (kr, kg, kb, ma, drawn, active)
+}
+
+/// Bit-exact scalar reference implementations used as tails, fallbacks on non-SIMD targets, and
+/// the pixel-for-pixel oracle verified by `lanes_tests`.
+pub(super) mod scalar {
+    use super::{LCD_MEAN_ENTRIES, LCD_MEAN_EPSILON, Src, q, steps};
+
+    #[inline]
+    pub(in super::super) fn over_px(p: &mut [u8], s: &Src) {
+        for (px, src) in p.iter_mut().zip(s.bgra) {
+            *px = q(src + *px as f32 * s.keep);
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn over_rgba_px(p: &mut [u8], c: [f32; 4]) {
+        over_px(p, &Src::new(c));
+    }
+
+    #[inline]
+    pub(in super::super) fn over_lcd_px(p: &mut [u8], c: [f32; 4], k: [f32; 3]) {
+        let s = [steps(c[2]), steps(c[1]), steps(c[0]), steps(c[3])];
+        let keep = [
+            1.0 - steps(k[2]) / 255.0,
+            1.0 - steps(k[1]) / 255.0,
+            1.0 - steps(k[0]) / 255.0,
+            1.0 - s[3] / 255.0,
+        ];
+        for ch in 0..4 {
+            p[ch] = q(s[ch] + p[ch] as f32 * keep[ch]);
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn over_bgra8_px(p: &mut [u8], s: [u8; 4]) {
+        if u32::from_ne_bytes(s) == 0 {
+            return;
+        }
+        if s[3] == 255 {
+            p[..4].copy_from_slice(&s);
+            return;
+        }
+        let keep = 1.0 - s[3] as f32 / 255.0;
+        for ch in 0..4 {
+            p[ch] = q(s[ch] as f32 + p[ch] as f32 * keep);
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn over_row(row: &mut [u8], s: &Src) {
+        for p in row.as_chunks_mut::<4>().0 {
+            over_px(p, s);
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            over_bgra8_px(d, *s);
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
+        let k = opacity / 255.0;
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            if u32::from_ne_bytes(*s) == 0 {
+                continue;
+            }
+            over_rgba_px(d, [s[2] as f32 * k, s[1] as f32 * k, s[0] as f32 * k, s[3] as f32 * k]);
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
+        for (p, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            over_rgba_px(p, [s[0] * opacity, s[1] * opacity, s[2] * opacity, s[3] * opacity]);
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn over_mask_row(dst: &mut [u8], mask: &[u8], fill: [f32; 4], lut: &[f32; 256]) -> u64 {
+        let mut drawn = 0u64;
+        for (p, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
+            if v == 0 {
+                continue;
+            }
+            drawn += 1;
+            let cov = lut[v as usize];
+            let c = [fill[0] * cov, fill[1] * cov, fill[2] * cov, fill[3] * cov];
+            if c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 {
+                continue;
+            }
+            over_rgba_px(p, c);
+        }
+        drawn
+    }
+
+    #[inline]
+    pub(in super::super) fn over_lcd_row(
+        dst: &mut [u8],
+        mask_rgb: &[u8],
+        fill: [f32; 4],
+        channel: &[f32; 256],
+        lcd_mean: &[f32; LCD_MEAN_ENTRIES],
+    ) -> u64 {
+        let mut drawn = 0u64;
+        for (p, c3) in dst.as_chunks_mut::<4>().0.iter_mut().zip(mask_rgb.as_chunks::<3>().0) {
+            if *c3 == [0; 3] {
+                continue;
+            }
+            drawn += 1;
+            let mean = lcd_mean[c3[0] as usize + c3[1] as usize + c3[2] as usize];
+            if mean < LCD_MEAN_EPSILON {
+                continue;
+            }
+            let kc = [channel[c3[0] as usize], channel[c3[1] as usize], channel[c3[2] as usize]];
+            over_lcd_px(
+                p,
+                [fill[0] * kc[0], fill[1] * kc[1], fill[2] * kc[2], fill[3] * mean],
+                [fill[3] * kc[0], fill[3] * kc[1], fill[3] * kc[2]],
+            );
+        }
+        drawn
+    }
+}
+
+/// Blends constant premultiplied source `s` over every 4-byte BGRA pixel in `row`.
+#[inline]
+pub(super) fn over_row(row: &mut [u8], s: &Src) {
+    let n = row.len() / 4;
+    #[cfg(target_arch = "x86_64")]
+    let done = {
+        let mut done = 0usize;
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            let octets = n / 8;
+            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and `octets * 32 <= row.len()`.
+            #[allow(unsafe_code)]
+            unsafe { super::x86::over_row_avx2(&mut row[..octets * 32], s.bgra_u8()); }
+            done = octets * 8;
+        }
+        let quads = (n - done) / 4;
+        if quads > 0 {
+            super::x86::over_row_sse2(&mut row[done * 4..(done + quads * 4) * 4], s.bgra_u8());
+            done += quads * 4;
+        }
+        done
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    let done = {
+        let quads = n / 4;
+        if quads > 0 {
+            super::neon::over_row_neon(&mut row[..quads * 16], s.bgra_u8());
+        }
+        quads * 4
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    )))]
+    let done = 0usize;
+    if done < n {
+        scalar::over_row(&mut row[done * 4..n * 4], s);
+    }
+}
+
+/// Blends tightly packed premultiplied BGRA8 texels `src` over `dst` at full opacity.
+#[inline]
+pub(super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
+    let n = (dst.len() / 4).min(src.len() / 4);
+    #[cfg(target_arch = "x86_64")]
+    let done = {
+        let mut done = 0usize;
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            let octets = n / 8;
+            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and `octets * 32` is in bounds for both slices.
+            #[allow(unsafe_code)]
+            unsafe { super::x86::over_bgra8_row_avx2(&mut dst[..octets * 32], &src[..octets * 32]); }
+            done = octets * 8;
+        }
+        let quads = (n - done) / 4;
+        if quads > 0 {
+            let (a, b) = (done * 4, (done + quads * 4) * 4);
+            super::x86::over_bgra8_row_sse2(&mut dst[a..b], &src[a..b]);
+            done += quads * 4;
+        }
+        done
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    let done = {
+        let quads = n / 4;
+        if quads > 0 {
+            super::neon::over_bgra8_row_neon(&mut dst[..quads * 16], &src[..quads * 16]);
+        }
+        quads * 4
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    )))]
+    let done = 0usize;
+    if done < n {
+        scalar::over_bgra8_row(&mut dst[done * 4..n * 4], &src[done * 4..n * 4]);
+    }
+}
+
+/// Blends tightly packed premultiplied BGRA8 texels `src` scaled by `opacity` over `dst`.
+#[inline]
+pub(super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
+    let n = (dst.len() / 4).min(src.len() / 4);
+    #[cfg(target_arch = "x86_64")]
+    let done = {
+        let mut done = 0usize;
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            let octets = n / 8;
+            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and `octets * 32` is in bounds for both slices.
+            #[allow(unsafe_code)]
+            unsafe { super::x86::over_bgra8_row_by_avx2(&mut dst[..octets * 32], &src[..octets * 32], opacity); }
+            done = octets * 8;
+        }
+        let quads = (n - done) / 4;
+        if quads > 0 {
+            let (a, b) = (done * 4, (done + quads * 4) * 4);
+            super::x86::over_bgra8_row_by_sse2(&mut dst[a..b], &src[a..b], opacity);
+            done += quads * 4;
+        }
+        done
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    let done = {
+        let quads = n / 4;
+        if quads > 0 {
+            super::neon::over_bgra8_row_by_neon(&mut dst[..quads * 16], &src[..quads * 16], opacity);
+        }
+        quads * 4
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    )))]
+    let done = 0usize;
+    if done < n {
+        scalar::over_bgra8_row_by(&mut dst[done * 4..n * 4], &src[done * 4..n * 4], opacity);
+    }
+}
+
+/// Composites premultiplied RGBA `f32` layer texels `src` scaled by `opacity` over BGRA8 `row`.
+#[inline]
+pub(super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
+    let n = (row.len() / 4).min(src.len());
+    #[cfg(target_arch = "x86_64")]
+    let done = {
+        let mut done = 0usize;
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            let octets = n / 8;
+            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and both slices cover `octets * 8` pixels.
+            #[allow(unsafe_code)]
+            unsafe { super::x86::composite_row_by_avx2(&mut row[..octets * 32], &src[..octets * 8], opacity); }
+            done = octets * 8;
+        }
+        let quads = (n - done) / 4;
+        if quads > 0 {
+            super::x86::composite_row_by_sse2(&mut row[done * 4..(done + quads * 4) * 4], &src[done..done + quads * 4], opacity);
+            done += quads * 4;
+        }
+        done
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    let done = {
+        let quads = n / 4;
+        if quads > 0 {
+            super::neon::composite_row_by_neon(&mut row[..quads * 16], &src[..quads * 4], opacity);
+        }
+        quads * 4
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    )))]
+    let done = 0usize;
+    if done < n {
+        scalar::composite_row_by(&mut row[done * 4..n * 4], &src[done..n], opacity);
+    }
+}
+
+/// Blends an unclipped grayscale glyph mask span over BGRA8 `dst`, returning the count of
+/// non-zero mask pixels touched.
+#[inline]
+pub(super) fn over_mask_row(dst: &mut [u8], mask: &[u8], fill: [f32; 4], lut: &[f32; 256]) -> u64 {
+    let n = (dst.len() / 4).min(mask.len());
+    let mut drawn = 0u64;
+    #[cfg(target_arch = "x86_64")]
+    let done = {
+        let mut done = 0usize;
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            let octets = n / 8;
+            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and both slices cover `octets * 8` pixels.
+            #[allow(unsafe_code)]
+            unsafe { drawn += super::x86::over_mask_row_avx2(&mut dst[..octets * 32], &mask[..octets * 8], fill, lut); }
+            done = octets * 8;
+        }
+        let quads = (n - done) / 4;
+        if quads > 0 {
+            drawn += super::x86::over_mask_row_sse2(&mut dst[done * 4..(done + quads * 4) * 4], &mask[done..done + quads * 4], fill, lut);
+            done += quads * 4;
+        }
+        done
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    let done = {
+        let quads = n / 4;
+        if quads > 0 {
+            drawn += super::neon::over_mask_row_neon(&mut dst[..quads * 16], &mask[..quads * 4], fill, lut);
+        }
+        quads * 4
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    )))]
+    let done = 0usize;
+    if done < n {
+        drawn += scalar::over_mask_row(&mut dst[done * 4..n * 4], &mask[done..n], fill, lut);
+    }
+    drawn
+}
+
+/// Blends an unclipped LCD subpixel glyph mask span (`3` bytes per pixel) over BGRA8 `dst` using
+/// the gamma channel LUT and exact 766-entry mean LUT, returning the count of non-zero triplets.
+#[inline]
+pub(super) fn over_lcd_row(
+    dst: &mut [u8],
+    mask_rgb: &[u8],
+    fill: [f32; 4],
+    channel: &[f32; 256],
+    lcd_mean: &[f32; LCD_MEAN_ENTRIES],
+) -> u64 {
+    let n = (dst.len() / 4).min(mask_rgb.len() / 3);
+    let mut drawn = 0u64;
+    #[cfg(target_arch = "x86_64")]
+    let done = {
+        let mut done = 0usize;
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            let octets = n / 8;
+            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and both slices cover `octets * 8` pixels.
+            #[allow(unsafe_code)]
+            unsafe {
+                drawn += super::x86::over_lcd_row_avx2(&mut dst[..octets * 32], &mask_rgb[..octets * 24], fill, channel, lcd_mean);
+            }
+            done = octets * 8;
+        }
+        let quads = (n - done) / 4;
+        if quads > 0 {
+            drawn += super::x86::over_lcd_row_sse2(
+                &mut dst[done * 4..(done + quads * 4) * 4],
+                &mask_rgb[done * 3..(done + quads * 4) * 3],
+                fill,
+                channel,
+                lcd_mean,
+            );
+            done += quads * 4;
+        }
+        done
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    let done = {
+        let quads = n / 4;
+        if quads > 0 {
+            drawn += super::neon::over_lcd_row_neon(&mut dst[..quads * 16], &mask_rgb[..quads * 12], fill, channel, lcd_mean);
+        }
+        quads * 4
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    )))]
+    let done = 0usize;
+    if done < n {
+        drawn += scalar::over_lcd_row(&mut dst[done * 4..n * 4], &mask_rgb[done * 3..n * 3], fill, channel, lcd_mean);
+    }
+    drawn
+}
