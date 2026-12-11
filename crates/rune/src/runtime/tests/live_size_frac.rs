@@ -548,6 +548,7 @@ fn element_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<crate::ElementIn
 fn exiting_live_w_frac_and_h_frac_preserve_fraction_and_ignore_post_exit_writes() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", std::mem::size_of::<Tx>());
 
