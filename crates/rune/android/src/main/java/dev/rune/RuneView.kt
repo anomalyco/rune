@@ -35,6 +35,7 @@ import android.view.SurfaceView
 import android.view.ViewConfiguration
 import android.view.ViewStructure
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -46,6 +47,8 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import java.io.IOException
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.function.Consumer
 import org.json.JSONObject
@@ -121,6 +124,22 @@ open class RuneView @JvmOverloads constructor(
     private var crossWindowBlurListener: Consumer<Boolean>? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
     private var contrastChangeListener: Any? = null
+    private val activeImeAnimations: MutableSet<Any> =
+        Collections.newSetFromMap(IdentityHashMap())
+    private var imeAnimationPrepared = false
+    private val reconcilePreparedImeRunnable = Runnable {
+        if (detached || !imeAnimationPrepared) return@Runnable
+        imeAnimationPrepared = false
+        nativeImeAnimationCancelPrepare()
+        if (activeImeAnimations.isEmpty()) {
+            requestApplyInsets()
+        }
+    }
+    private val armReconcilePreparedImeRunnable = Runnable {
+        if (!detached && imeAnimationPrepared) {
+            post(reconcilePreparedImeRunnable)
+        }
+    }
     private val tmpRect = Rect()
     private val tmpLocation = IntArray(2)
 
@@ -228,6 +247,7 @@ open class RuneView @JvmOverloads constructor(
         setOnApplyWindowInsetsListener { _, insets ->
             dispatchInsets(insets)
         }
+        installWindowInsetsAnimationCallback()
         syncSystemAccessibility()
         val initialLocales = localeTags()
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
@@ -264,6 +284,7 @@ open class RuneView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        cancelActiveImeAnimations()
         unregisterComponentCallbacks()
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
@@ -1001,6 +1022,98 @@ open class RuneView @JvmOverloads constructor(
             appCtx.unregisterComponentCallbacks(cb)
         } catch (_: Throwable) {
             // Ignore teardown races.
+        }
+    }
+
+    private fun clearPreparedImeAnimation() {
+        imeAnimationPrepared = false
+        removeCallbacks(armReconcilePreparedImeRunnable)
+        removeCallbacks(reconcilePreparedImeRunnable)
+    }
+
+    private fun installWindowInsetsAnimationCallback() {
+        if (Build.VERSION.SDK_INT < 30) return
+        setWindowInsetsAnimationCallback(
+            object : WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onPrepare(animation: WindowInsetsAnimation) {
+                    if (detached) return
+                    if ((animation.typeMask and WindowInsets.Type.ime()) != 0) {
+                        imeAnimationPrepared = true
+                        removeCallbacks(armReconcilePreparedImeRunnable)
+                        removeCallbacks(reconcilePreparedImeRunnable)
+                        nativeImeAnimationPrepare()
+                        postOnAnimation(armReconcilePreparedImeRunnable)
+                    }
+                }
+
+                override fun onStart(
+                    animation: WindowInsetsAnimation,
+                    bounds: WindowInsetsAnimation.Bounds,
+                ): WindowInsetsAnimation.Bounds {
+                    if (!detached && (animation.typeMask and WindowInsets.Type.ime()) != 0) {
+                        clearPreparedImeAnimation()
+                        if (activeImeAnimations.add(animation)) {
+                            nativeImeAnimationStart()
+                        }
+                    }
+                    return bounds
+                }
+
+                override fun onProgress(
+                    insets: WindowInsets,
+                    runningAnimations: List<WindowInsetsAnimation>,
+                ): WindowInsets {
+                    if (detached) return insets
+                    var imeRunning = false
+                    for (anim in runningAnimations) {
+                        if ((anim.typeMask and WindowInsets.Type.ime()) != 0) {
+                            imeRunning = true
+                            break
+                        }
+                    }
+                    if (!imeRunning) return insets
+                    val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom.coerceAtLeast(0)
+                    nativeImeAnimationProgress(imeBottom, density())
+                    return insets
+                }
+
+                override fun onEnd(animation: WindowInsetsAnimation) {
+                    if (activeImeAnimations.remove(animation)) {
+                        if (detached) return
+                        nativeImeAnimationEnd(-1, density())
+                        if (activeImeAnimations.isEmpty() && !imeAnimationPrepared) {
+                            requestApplyInsets()
+                        }
+                        return
+                    }
+                    if (!detached &&
+                        imeAnimationPrepared &&
+                        (animation.typeMask and WindowInsets.Type.ime()) != 0
+                    ) {
+                        clearPreparedImeAnimation()
+                        nativeImeAnimationCancelPrepare()
+                        if (activeImeAnimations.isEmpty()) {
+                            requestApplyInsets()
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun cancelActiveImeAnimations() {
+        val hadPrepared = imeAnimationPrepared
+        clearPreparedImeAnimation()
+        val count = activeImeAnimations.size
+        activeImeAnimations.clear()
+        if (detached) return
+        if (hadPrepared) {
+            nativeImeAnimationCancelPrepare()
+        }
+        if (count == 0) return
+        val scale = density()
+        repeat(count) {
+            nativeImeAnimationEnd(-1, scale)
         }
     }
 
@@ -1888,6 +2001,11 @@ open class RuneView @JvmOverloads constructor(
         onUserPresence = null
         holder.removeCallback(this)
         setOnApplyWindowInsetsListener(null)
+        clearPreparedImeAnimation()
+        activeImeAnimations.clear()
+        if (Build.VERSION.SDK_INT >= 30) {
+            setWindowInsetsAnimationCallback(null)
+        }
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
@@ -1950,6 +2068,11 @@ open class RuneView @JvmOverloads constructor(
         imeBottom: Int,
         density: Float,
     )
+    private external fun nativeImeAnimationPrepare()
+    private external fun nativeImeAnimationCancelPrepare()
+    private external fun nativeImeAnimationStart()
+    private external fun nativeImeAnimationProgress(imeBottom: Int, density: Float)
+    private external fun nativeImeAnimationEnd(settledImeBottom: Int, density: Float)
     private external fun nativeDisplayFeatures(packed: IntArray, density: Float)
     private external fun nativeDarkMode(dark: Boolean)
     private external fun nativeSystemAppearance(
