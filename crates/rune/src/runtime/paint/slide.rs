@@ -412,7 +412,7 @@ impl paint_state::PaintState {
         let exact_x64 = scene.exact_x_f64(n.id);
         let exact_r = scene.exact_rect(n.id);
         let presented_scale_ok = scene.presented(n.id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() <= 1e-5);
-        let screen_units_ok = !n.vis.resolve_screen_units(pcold.screen_units).screen_text;
+        let screen_units_ok = !n.vis.resolve_screen_units(pcold.screen_units).screen_text && !n.vis.screen_box();
         let can_update_drawn = exact_x64.is_some()
             && exact_r.is_some()
             && n.static_scale == 1.0

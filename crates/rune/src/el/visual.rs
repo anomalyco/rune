@@ -258,6 +258,13 @@ impl Visual {
         }
     }
 
+    /// Whether this element cancels inherited ancestor user scale while preserving its own scale
+    /// ([`El::screen_box`](crate::El::screen_box)).
+    #[inline]
+    pub(crate) fn screen_box(&self) -> bool {
+        self.cold.rare_get().is_some_and(|r| r.screen_box)
+    }
+
     #[inline]
     pub(crate) fn has_shape(&self) -> bool {
         self.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some())

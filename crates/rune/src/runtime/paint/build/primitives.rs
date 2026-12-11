@@ -32,6 +32,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) h: f32,
     pub(super) sc: f32,
     pub(super) scale_ratio: f32,
+    pub(super) baked_stroke_scale: f32,
     pub(super) o: f32,
     pub(super) base_own: f32,
     pub(super) hairline_alpha: f32,
@@ -80,7 +81,7 @@ impl RuntimeCore {
     pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
         let NodePaint {
             i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
-            radii, w, h, sc, scale_ratio, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
+            radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer,
             loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
@@ -95,7 +96,15 @@ impl RuntimeCore {
         let srgb = self.paint.srgb_blend;
         // Subtree blur runs once after rasterization, never on each primitive as well.
         let (blur, k_px, target_s) = (0.0, sc * s, s * scale_ratio);
-        let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio { (scale_ratio, 1.0) } else if scale_ratio == 1.0 { (sc, sc) } else { (sc, sc / scale_ratio) };
+        let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio {
+            (scale_ratio, 1.0)
+        } else if scale_ratio == 1.0 {
+            let ss = sc * baked_stroke_scale;
+            (ss, ss)
+        } else {
+            let ss = sc * baked_stroke_scale;
+            (ss, ss / scale_ratio)
+        };
         // `El::focus_within_flat`: focus inside drops its own shadows and hover paint.
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let hov_v = if !focus_flat && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C)) {

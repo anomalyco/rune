@@ -38,7 +38,7 @@ impl RuntimeCore {
                     [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
                         rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
                 } else { rect_pt };
-                let rect_pt = if (self.tree.has_hover_scale || self.tree.has_group_scale) && n.above.is_none() {
+                let rect_pt = if (self.tree.has_hover_scale || self.tree.has_group_scale) && n.above.is_none() && !n.vis.screen_box() {
                     let turn_k = self.paint.inh_scratch.get(i).map_or(0, |h| h.turn);
                     self.unscale_hover_rect_from(n.parent(), rect_pt, turn_k)
                 } else { rect_pt };
@@ -146,7 +146,7 @@ impl RuntimeCore {
                     ];
                 }
             }
-            if pn.above.is_some() {
+            if pn.above.is_some() || pn.vis.screen_box() {
                 break;
             }
             cur = pn.parent();

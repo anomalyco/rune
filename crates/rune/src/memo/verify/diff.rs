@@ -196,7 +196,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, backdrop_color_matrix, hover_motion, hover_motion_default, hover_within, press_motion,
         group_color, group_fill, group_border, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
         origin, rotate_motion, rotate_y_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, exit_delay, motion_intent, instant_motion, flight_crop, flight_in_place,
-        hold_landing, row_face, press_color, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, paint_order, screen_units,
+        hold_landing, row_face, press_color, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, paint_order, screen_units, screen_box,
     } = b;
     ({
         #[cfg(feature = "media")]
@@ -259,7 +259,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && a.offset == *offset && f32_eq(a.paint_alpha, *paint_alpha) && f32_eq(a.layer_opacity, *layer_opacity) && f32_eq(a.blur, *blur)
         && f32_eq(a.rotate, *rotate) && f32_eq(a.rotate_y, *rotate_y) && f32_eq(a.perspective, *perspective) && f32_eq(a.slant, *slant)
         && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur)
-        && a.mark == *mark && a.paint_order == *paint_order && a.screen_units == *screen_units
+        && a.mark == *mark && a.paint_order == *paint_order && a.screen_units == *screen_units && a.screen_box == *screen_box
 }
 
 fn is_secure_el(a: &El, b: &El) -> bool {

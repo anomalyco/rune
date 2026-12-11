@@ -726,3 +726,7 @@ impl state::PaintState {
 #[cfg(test)]
 #[path = "screen_scale_tests.rs"]
 mod screen_scale_tests;
+
+#[cfg(test)]
+#[path = "screen_box_tests.rs"]
+mod screen_box_tests;

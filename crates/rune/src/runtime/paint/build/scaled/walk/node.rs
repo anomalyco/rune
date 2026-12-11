@@ -11,7 +11,7 @@ impl RuntimeCore {
         next: Option<usize>,
     ) -> Result<(), String> {
         let IsolatedNode {
-            index: i, subtree_key, p, mut pinh, mut pinh_clips, pcold, parent_cold, parent_clip_id, kids_fade,
+            index: i, subtree_key, p, mut pinh, mut pinh_clips, mut pcold, parent_cold, parent_clip_id, kids_fade,
             snap_disabled, is_flight, flight_dest,
         } = node;
         let s = pass.scale;
@@ -85,7 +85,7 @@ impl RuntimeCore {
         let own_sc_rest = p.transform.scale.x
             * press_k
             * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |pose| pose.scale);
-        let (screen_units, own_sc, sc, scale_motion) =
+        let (screen_units, screen_fit, own_sc, sc, scale_motion) =
             mode.resolve_node_scale(n, pcold.screen_units, is_flight, &pinh, own_sc_rest * static_k);
         if press_off != [0.0; 2] {
             pinh.dx += press_off[0];
@@ -100,7 +100,9 @@ impl RuntimeCore {
             pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pinh.scale,
             pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pinh.scale,
         ];
-        let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 {
+        let (anchor, anchor_to) = if screen_fit == pose::ScreenFit::Box {
+            pose::rebase_screen_box(&mut pinh, &mut pcold, centre, centre_to, sc, mode.ratio().unwrap_or(1.0))
+        } else if (own_sc - 1.0).abs() > 1e-5 {
             (centre, centre_to)
         } else {
             (pcold.anchor, pcold.anchor_to)
@@ -147,7 +149,7 @@ impl RuntimeCore {
         let own_rotate_y = presented_rotate_y(&self.scene, n);
         let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
         let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
-        let ratio_aligned = mode.ratio().is_some_and(|rt| (own_sc - 1.0).abs() <= 1e-5 && (sc - rt).abs() <= 1e-5 && anchor == anchor_to);
+        let ratio_aligned = mode.ratio().is_some_and(|rt| ((own_sc - 1.0).abs() <= 1e-5 || screen_fit == pose::ScreenFit::Box) && (sc - rt).abs() <= 1e-5 && anchor == anchor_to);
         let mut r = if can_snap && (unscaled || ratio_aligned) {
             r_exact.map(f32::round)
         } else {
@@ -265,7 +267,7 @@ impl RuntimeCore {
             self.paint_node_box(primitives::NodePaint {
                 i, s, now: pass.now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact, raw_edges,
                 shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size),
-                radii, w, h, sc, scale_ratio: mode.ratio().unwrap_or(1.0),
+                radii, w, h, sc, scale_ratio: mode.ratio().unwrap_or(1.0), baked_stroke_scale: 1.0,
                 o: o * hairline_alpha,
                 base_own: 1.0, hairline_alpha, effective_opacity, base_opacity,
                 draw: p.draw,
@@ -401,7 +403,7 @@ impl RuntimeCore {
             (
                 if has_cover { ScaleMotion::Moving } else { scale_motion },
                 pinh.held_moving() || has_cover,
-                pinh.scale_tracked() && !has_cover,
+                pinh.scale_tracked() && !has_cover && screen_fit == pose::ScreenFit::Scaled,
             )
         } else {
             (ScaleMotion::Still, false, false)

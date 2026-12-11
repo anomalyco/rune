@@ -249,7 +249,7 @@ fn node_blocks_gpu_presence_scale(m: &Node) -> bool {
         || m.vis.backdrop_blur != 0.0
         || m.vis.effect.is_some()
         || m.vis.cold.get().is_some_and(|c| {
-            c.shader.is_some() || c.screen_units.resolve(crate::el::ScreenScale::NONE).any()
+            c.shader.is_some() || c.screen_units.resolve(crate::el::ScreenScale::NONE).any() || c.screen_box
         })
 }
 

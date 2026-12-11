@@ -670,44 +670,78 @@ pub(super) fn own_scale_lands_at_one(
     (rest_k - 1.0).abs() <= 1e-5
 }
 
-/// When `screen_units.screen_text` applies to a text element under a positive non-flight scale,
-/// replaces `own_sc` with `1.0 / pinh_scale` so the element's own painted box, fill, border,
-/// insets, glyphs, truncation, culling, and hit rect stay at 1x around its scaled `origin`
-/// (`centre_to`), using `ScaleMotion::Still` so text never steps through live buckets or pops on
-/// settle.
+/// How a node's effective scale relates to inherited ancestor user scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScreenFit { Scaled, Text, Box }
+
+/// Resolves per-node screen-unit scaling for [`El::screen_box`] and inherited `screen_text`.
 #[inline]
-pub(super) fn resolve_screen_text_scale(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_screen_scale(
     n: &Node,
     screen_units: crate::el::ScreenScale,
     is_flight: bool,
     pinh_scale: f32,
     own_sc: f32,
     scale_motion: ScaleMotion,
-) -> (bool, f32, f32, ScaleMotion) {
-    resolve_screen_text_scale_at(n, screen_units, is_flight, pinh_scale, own_sc, scale_motion, 1.0)
+    own_scale_motion: ScaleMotion,
+) -> (ScreenFit, f32, f32, ScaleMotion) {
+    resolve_screen_scale_at(n, screen_units, is_flight, pinh_scale, own_sc, scale_motion, own_scale_motion, 1.0)
 }
 
-/// Variant of [`resolve_screen_text_scale`] for scaled paint passes whose inherited scale includes
-/// a target DPI factor `target_ratio = target_scale / env.scale`. Cancels only user zoom
-/// (`pinh_scale / target_ratio`) so screen-unit text stays at `target_ratio` (1x points at
-/// `target_scale`).
+/// Variant of [`resolve_screen_scale`] for scaled paint passes whose inherited scale includes
+/// `target_ratio = target_scale / env.scale`. Cancels only user zoom (`pinh_scale / target_ratio`).
 #[inline]
-pub(super) fn resolve_screen_text_scale_at(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_screen_scale_at(
     n: &Node,
     screen_units: crate::el::ScreenScale,
     is_flight: bool,
     pinh_scale: f32,
     own_sc: f32,
     scale_motion: ScaleMotion,
+    own_scale_motion: ScaleMotion,
     target_ratio: f32,
-) -> (bool, f32, f32, ScaleMotion) {
+) -> (ScreenFit, f32, f32, ScaleMotion) {
     let sc = pinh_scale * own_sc;
     let eps = 1e-6 * target_ratio;
-    if screen_units.screen_text && n.text().is_some() && !is_flight && target_ratio > 0.0 && sc > eps && pinh_scale > eps {
-        (true, target_ratio / pinh_scale, target_ratio, ScaleMotion::Still)
+    if is_flight || target_ratio <= 0.0 || sc <= eps || pinh_scale <= eps {
+        (ScreenFit::Scaled, own_sc, sc, scale_motion)
+    } else if n.vis.screen_box() {
+        (ScreenFit::Box, own_sc * target_ratio / pinh_scale, own_sc * target_ratio, own_scale_motion)
+    } else if screen_units.screen_text && n.text().is_some() {
+        (ScreenFit::Text, target_ratio / pinh_scale, target_ratio, ScaleMotion::Still)
     } else {
-        (false, own_sc, sc, scale_motion)
+        (ScreenFit::Scaled, own_sc, sc, scale_motion)
     }
+}
+
+/// Rebases a [`ScreenFit::Box`] node's cancelled ancestor scale into a pure translation so it and
+/// its subtree snap and paint in screen units without inheriting an ancestor's settling snap layer.
+#[inline]
+pub(super) fn rebase_screen_box(
+    pinh: &mut Inh,
+    pcold: &mut InhCold,
+    centre: [f32; 2],
+    centre_to: [f32; 2],
+    sc: f32,
+    target_ratio: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let shift = [centre_to[0] - centre[0], centre_to[1] - centre[1]];
+    if shift != [0.0; 2] {
+        pinh.dx += shift[0];
+        pinh.dy += shift[1];
+        pcold.snap_parent = None;
+    }
+    pinh.scale = target_ratio;
+    pinh.set_held_moving(false);
+    pcold.snap_layer = 0;
+    pcold.has_exact_anchor = false;
+    let anchor = if (sc - 1.0).abs() > 1e-5 { centre_to } else { [0.0; 2] };
+    (pcold.anchor, pcold.anchor_to) = (anchor, anchor);
+    pcold.still = (target_ratio, anchor, anchor);
+    pcold.held = (target_ratio, anchor, anchor);
+    (anchor, anchor)
 }
 
 /// Whether a looping node's resting box is visible under its clip and viewport (`loop_vis`).

@@ -339,6 +339,7 @@ impl paint_state::PaintState {
                 || m.static_scale != 1.0 || m.scale_track()
                 || crate::runtime::paint::build::pose::size_frac(scene, m)[0].is_some()
                 || m.vis.resolve_screen_units(pcold.screen_units).screen_text
+                || m.vis.screen_box()
                 || (!m.hidden() && scene.exact_x_f64(m.id).is_none())
                 || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
                 || (j == i && p.opacity != 1.0)

@@ -64,6 +64,7 @@ pub(crate) struct PreparedDragPreview {
     tables: types::NodeTables,
     node_index: NodeIndex,
     scene: Scene,
+    baked_stroke_scales: Vec<f32>,
     size: [f32; 2],
     scale: f32,
     use_grab_offset: bool,
@@ -94,12 +95,31 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 }
 
 /// Clones only the visual, layout, and text state of `old` for a standalone preview subtree.
-fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::NodeTables, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
+///
+/// Snapshot rects already come from `self.paint.drawn` (post-scale), so baked-in positive uniform
+/// scales (`NodeCold::static_scale` and uniform positive `VisualRare::affine`) are reset to `1.0`
+/// so `paint_preview_nodes` preserves the exact drawn size without double-scaling. Corner and clip
+/// radii are scaled by `baked_scale` to match what live paint drew before the scale was stripped;
+/// border/outline/stroke widths stay unscaled on `vis` and receive their scale via
+/// `NodePaint::baked_stroke_scale` so `pixel_snap::line_width` snaps before scaling, matching live
+/// paint.
+fn clone_visual_node(
+    old: &Node,
+    inset: [f32; 4],
+    preview_tables: &mut types::NodeTables,
+    id: NodeId,
+    parent: Option<usize>,
+    (local, target): (MRect, [f32; 4]),
+    baked_scale: f32,
+) -> Node {
     let mut cold = old.cold.clone();
     if let Some(ex) = cold.extra_mut()
         && let Some(c) = ex.cold.get_mut_if_some()
     {
         c.focus = Default::default();
+        if c.static_scale > 0.0 {
+            c.static_scale = 1.0;
+        }
         c.time_scale = 1.0;
         c.scroll = None;
         if let Some(r) = c.rare.get_mut_if_some() {
@@ -129,10 +149,34 @@ fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::No
     node_flags.set_flow(old.flow());
     node_flags.set(types::NodeFlags::SELECTION_OFF, true);
     node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
+    let mut vis = old.vis.clone();
+    if vis.uniform_scale_xy() != 1.0
+        && let Some(r) = vis.cold.rare_get_mut_if_some()
+    {
+        r.affine = None;
+    }
+    if baked_scale > 0.0 && (baked_scale - 1.0).abs() > 1e-5 {
+        let radii = vis.radii();
+        if radii != [0.0; 4] {
+            vis.set_radii(radii.map(|v| v * baked_scale));
+        }
+        if let Some(c) = vis.cold.get_mut_if_some() {
+            if let Some(cr) = &mut c.clip_radius {
+                *cr *= baked_scale;
+            }
+            if let Some(r) = c.rare.get_mut_if_some()
+                && let Some(corners) = &mut r.clip_corners
+            {
+                for v in corners {
+                    *v *= baked_scale;
+                }
+            }
+        }
+    }
     let mut node = Node {
         id, path: old.path.clone(), key: old.key.clone(),
         handlers: Default::default(), cold,
-        vis: old.vis.clone(),
+        vis,
         target, local, taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
         vis_flags: old.vis_flags,
@@ -145,20 +189,25 @@ fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::No
 }
 
 /// Populates a settled `Scene` for `nodes`, optionally copying live presented values from
-/// `live_scene` (when snapshotting a live source subtree).
+/// `live_scene` (when snapshotting a live source subtree, along with per-node baked scales).
 fn populate_preview_scene(
     nodes: &[Node],
     root_opacity_override: Option<f32>,
-    live_scene: Option<(&Scene, &[NodeId])>,
+    live_scene: Option<(&Scene, &[NodeId], &[f32])>,
 ) -> Scene {
     let mut scene = Scene::new();
     scene.set_reduced_motion(true);
     for (i, n) in nodes.iter().enumerate() {
-        let live_id = live_scene.and_then(|(_, ids)| ids.get(i).copied());
-        let src_scene = live_scene.map(|(s, _)| s);
+        let live_id = live_scene.and_then(|(_, ids, _)| ids.get(i).copied());
+        let src_scene = live_scene.map(|(s, _, _)| s);
+        let baked_scale = live_scene.and_then(|(_, _, scales)| scales.get(i).copied()).unwrap_or(1.0);
         let live_presented = src_scene.zip(live_id).and_then(|(s, id)| s.presented(id));
         let opacity = if i == 0 && let Some(ov) = root_opacity_override { ov } else { live_presented.map_or(n.vis.opacity, |p| p.opacity) };
-        let radii = live_presented.map_or_else(|| n.vis.radii(), |p| p.radius.0);
+        let radii = match live_presented {
+            Some(p) if baked_scale > 0.0 && (baked_scale - 1.0).abs() > 1e-5 => p.radius.0.map(|v| v * baked_scale),
+            Some(p) => p.radius.0,
+            None => n.vis.radii(),
+        };
         let mut spec = NodeSpec::new(n.local).opacity(opacity).radius(Corners(radii)).transition(Transition::none());
         if let Some(p) = n.parent() { spec = spec.parent(nodes[p].id); }
         scene.insert(n.id, spec, Mount::Initial);
@@ -298,7 +347,7 @@ impl RuntimeCore {
 
         let size = nodes.first().map_or([0.0, 0.0], |r| [(r.target[2] - r.target[0]).max(0.0), (r.target[3] - r.target[1]).max(0.0)]);
         let scene = populate_preview_scene(&nodes, None, None);
-        PreparedDragPreview { nodes, tables, node_index, scene, size, scale, use_grab_offset, opacity: opacity.clamp(0.0, 1.0) }
+        PreparedDragPreview { nodes, tables, node_index, scene, baked_stroke_scales: Vec::new(), size, scale, use_grab_offset, opacity: opacity.clamp(0.0, 1.0) }
     }
 
     /// Builds a compact system-styled pill `PreparedDragPreview` for `El::drag_preview_label`.
@@ -337,6 +386,8 @@ impl RuntimeCore {
         let mut old_to_new: HashMap<usize, usize> = HashMap::default();
         let mut nodes: Vec<Node> = Vec::with_capacity(live_order.len());
         let mut old_ids = Vec::with_capacity(live_order.len());
+        let mut baked_scales = Vec::with_capacity(live_order.len());
+        let mut baked_stroke_scales = Vec::new();
         let mut node_index = NodeIndex::default();
         node_index.rebuild(live_order.len());
 
@@ -344,10 +395,26 @@ impl RuntimeCore {
         for (new_idx, &old_idx) in live_order.iter().enumerate() {
             let old = &self.tree.nodes[old_idx];
             let new_parent = if new_idx == 0 { None } else { old.parent().and_then(|p| old_to_new.get(&p).copied()) };
-            let rect = self.source_drag_rect(old_idx).unwrap_or([
+            let drawn = self.paint.drawn.get(old_idx).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0);
+            let rect = drawn.unwrap_or_else(|| [
                 old.target[0], old.target[1],
                 (old.target[2] - old.target[0]).max(0.0), (old.target[3] - old.target[1]).max(0.0),
             ]);
+            let baked_scale = drawn
+                .map(|_| self.paint.drawn_scale_at(old_idx))
+                .filter(|&sc| sc.is_finite() && sc > 0.0)
+                .unwrap_or(1.0);
+            let non_scaling_strokes = self.paint.inh_scratch.get(old_idx).map_or_else(
+                || old.vis.resolve_screen_units(crate::el::ScreenScale::NONE).non_scaling_strokes,
+                |inh| self.paint.inh_cold_of(inh).screen_units.non_scaling_strokes,
+            );
+            let baked_stroke_scale = if non_scaling_strokes { 1.0 } else { baked_scale };
+            if (baked_stroke_scale - 1.0).abs() > 1e-5 {
+                if baked_stroke_scales.is_empty() {
+                    baked_stroke_scales.resize(live_order.len(), 1.0);
+                }
+                baked_stroke_scales[new_idx] = baked_stroke_scale;
+            }
             let (rx, ry) = (rect[0] - root_rect[0], rect[1] - root_rect[1]);
             let target = [rx, ry, rx + rect[2], ry + rect[3]];
             let (px, py) = new_parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
@@ -356,13 +423,14 @@ impl RuntimeCore {
             old_to_new.insert(old_idx, new_idx);
             node_index.insert(id, new_idx);
             old_ids.push(old.id);
+            baked_scales.push(baked_scale);
             let old_inset = self.tree.tables.node_inset(old);
-            nodes.push(clone_visual_node(old, old_inset, &mut tables, id, new_parent, local, target));
+            nodes.push(clone_visual_node(old, old_inset, &mut tables, id, new_parent, (local, target), baked_scale));
         }
 
-        let scene = populate_preview_scene(&nodes, Some(1.0), Some((&self.scene, &old_ids)));
+        let scene = populate_preview_scene(&nodes, Some(1.0), Some((&self.scene, &old_ids, &baked_scales)));
         Some(PreparedDragPreview {
-            nodes, tables, node_index, scene,
+            nodes, tables, node_index, scene, baked_stroke_scales,
             size: [root_rect[2], root_rect[3]],
             scale: self.env.scale,
             use_grab_offset: true,
@@ -500,7 +568,7 @@ impl RuntimeCore {
         };
         let drawn_occluders = RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
             let mut carry = rt.carry_paint(true);
-            carry.paint_preview_nodes(origin, s);
+            carry.paint_preview_nodes(origin, s, &prepared.baked_stroke_scales);
             carry.collect_preview_occluders(prepared.opacity)
         });
 
@@ -519,7 +587,7 @@ impl RuntimeCore {
         self.pointer.app_drag.preview.set_drawn_occluders(drawn_occluders);
     }
 
-    fn paint_preview_nodes(&mut self, origin: [f32; 2], s: f32) {
+    fn paint_preview_nodes(&mut self, origin: [f32; 2], s: f32, baked_stroke_scales: &[f32]) {
         let _blend = crate::theme::scope(self.paint.srgb_blend);
         let snap_px = |v: f32| grid(v, s) * s;
         #[cfg(feature = "media")]
@@ -550,7 +618,7 @@ impl RuntimeCore {
                 continue;
             }
             let mut pinh_clips = if is_root { (NO_CLIP, NO_CLIP) } else { self.paint.inh_clips_of(&pinh) };
-            let pcold = *self.paint.inh_cold_of(&pinh);
+            let mut pcold = *self.paint.inh_cold_of(&pinh);
             let n = &self.tree.nodes[i];
             let own = p.opacity;
             let effective_opacity = (own * pinh.opacity).clamp(0.0, 1.0);
@@ -568,8 +636,8 @@ impl RuntimeCore {
                 (pinh_clips.1, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
 
             let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
-            let (_, own_sc, sc, _) = pose::resolve_screen_text_scale(
-                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy(), ScaleMotion::Still,
+            let (screen_fit, own_sc, sc, _) = pose::resolve_screen_scale(
+                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy(), ScaleMotion::Still, ScaleMotion::Still,
             );
             let pivot = match n.vis.origin {
                 Some([ox, oy]) => [p.rect.x + ox * p.rect.w, p.rect.y + oy * p.rect.h],
@@ -580,7 +648,9 @@ impl RuntimeCore {
                 pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pinh.scale,
                 pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pinh.scale,
             ];
-            let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
+            let (anchor, anchor_to) = if screen_fit == pose::ScreenFit::Box {
+                pose::rebase_screen_box(&mut pinh, &mut pcold, centre, centre_to, sc, 1.0)
+            } else if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             let blur = pcold.blur + p.blur * sc;
             let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
             let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
@@ -660,6 +730,7 @@ impl RuntimeCore {
                 self.paint_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact, raw_edges,
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
+                    baked_stroke_scale: baked_stroke_scales.get(i).copied().unwrap_or(1.0),
                     o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,
                     draw: p.draw, m, clip, hit_clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
                     loop_value: None, blur_hole, effect_emitted, cover: None,
