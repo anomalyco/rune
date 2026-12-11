@@ -83,7 +83,18 @@ fn builtin_knows_its_languages_and_leaves_the_rest_plain() {
         assert!(known(name), "{name}");
         assert!(!uncached(Some(name), code).is_empty(), "{name}");
     }
-    for lang in [None, Some("brainfuck"), Some(""), Some("text")] {
+    for lang in ["blood", "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "auto"] {
+        assert!(known(lang), "{lang}");
+        assert!(!uncached(Some(lang), "pub fn greet(x: u32) -> bool { true }").is_empty(), "{lang}");
+    }
+    for lang in [
+        None, Some(""), Some("   "), Some("text"), Some("txt"), Some("plain"), Some("log"),
+        Some("csv"), Some("math"), Some("MATH"), Some("console"), Some("terminal"), Some("adoc"),
+        Some("asciidoc"), Some("org"), Some("rst"),
+    ] {
+        if let Some(tag) = lang {
+            assert!(!known(tag), "{tag:?}");
+        }
         assert!(uncached(lang, "let x = 1").is_empty(), "{lang:?}");
     }
 }
@@ -111,7 +122,9 @@ fn default_token_colours_are_distinct_in_both_themes() {
 
 #[cfg(feature = "syntax")]
 fn reference_builtin(lang: Option<&str>, code: &str) -> Vec<Highlight> {
-    let Some(lang) = lang.and_then(Lang::from_name) else { return Vec::new() };
+    let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
+        return Vec::new();
+    };
     let code = &code[..coloured_len(code)];
     let mut h = rune_highlights::Highlighter::new();
     let tokens = h.highlight(lang, code);
@@ -147,6 +160,10 @@ const STREAM_SAMPLES: &[(&str, &str)] = &[
     ("c", "#define M(a) \\\n    ((a) + 1)\n/* open\n * ∑ */ int main(void) { return M(2); }\n"),
     ("html", "<p class=\"a\">hé</p>\n<script>\nconst x = `a\n${1}`; /* c\n */\n</script>\n<style>\np { color: red; }\n</style>\n"),
     ("markdown", "# Title ✨\n\nSome *em* and `code`.\n\n```rust\nlet a = \"b\nc\";\n```\n\n> quote\n"),
+    (
+        "blood",
+        "/// Blood doc\n/* outer /* nested 🎉 */ end */\n@derive(Clone)\npub fn run<'a>(s: &'a str) -> Option<u32> {\n    handle { perform Io.log(\"hi\\n\"); Some(0xFF) }\n}\n",
+    ),
 ];
 
 #[cfg(feature = "syntax")]
@@ -906,12 +923,68 @@ fn shared_spans_reuses_cache_rc_str_without_double_counting_source_bytes() {
         CACHE.with_borrow_mut(Budget::rest);
         assert!(weak_rev.upgrade().is_none());
 
-        // Builtin highlighter skips caching unknown/plain languages in SHARED_SPAN_CACHE.
-        for lang in [None, Some("plain"), Some("not-a-language")] {
+        // Builtin highlighter skips caching plain/non-code tags in SHARED_SPAN_CACHE.
+        for lang in [None, Some(""), Some("plain"), Some("text"), Some("log"), Some("csv")] {
             assert!(Highlighter::builtin().shared_spans(lang, &src, &dark, 0).is_empty());
         }
         assert_eq!(SHARED_SPAN_CACHE.with_borrow(|c| c.keys().count()), 0);
     })
     .join()
     .unwrap();
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn cached_stream_continues_handles_append_mid_edit_shrink_and_line_endings() {
+    let lang = Lang::from_name("rust").unwrap();
+    let head = "// head_segment ".repeat(6);
+    let mid = "// middle_segment ".repeat(6);
+    let tail = "// tail_segment ".repeat(6);
+    let base = format!("{head}\n{mid}\n{tail}\n");
+    assert!(base.len() > 192, "exercise head, middle-only hash, and tail sentinels");
+
+    let mut cs = CachedStream::from_code(lang, &base);
+    let appended = format!("{base}let tail = 42;");
+    assert!(cs.continues(&appended), "extending settled prefix must continue");
+    cs.update(&appended);
+    let grown = format!("{base}let tail = 42;\nlet next = 99;");
+    assert!(cs.continues(&grown));
+    cs.update(&grown);
+    assert_eq!(cs.highlights, reference_builtin(Some("rust"), &grown));
+
+    // Mutating head, middle (outside both 64-byte sentinels), or tail bytes must reject.
+    let mut head_edit = grown.clone().into_bytes();
+    head_edit[4] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&head_edit).unwrap()));
+
+    let mut mid_edit = grown.clone().into_bytes();
+    mid_edit[head.len() + 20] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&mid_edit).unwrap()));
+
+    let mut tail_edit = grown.clone().into_bytes();
+    tail_edit[base.len() - 4] ^= 1;
+    assert!(!cs.continues(std::str::from_utf8(&tail_edit).unwrap()));
+
+    // Changing a settled line ending (`\n` -> `\r\n`), shrinking, or crossing UTF-8 boundaries rejects.
+    let lf_to_crlf = grown.replacen('\n', "\r\n", 1);
+    assert!(lf_to_crlf.len() >= base.len());
+    assert!(!cs.continues(&lf_to_crlf));
+    assert!(!cs.continues(&base[..32]));
+    assert!(!cs.continues(""));
+    let settled_len = base.len() + "let tail = 42;\n".len();
+    let utf8_cross = if settled_len % 2 == 0 {
+        format!("a{}", "é".repeat(settled_len))
+    } else {
+        "é".repeat(settled_len)
+    };
+    assert!(!utf8_cross.is_char_boundary(settled_len));
+    assert!(!cs.continues(&utf8_cross));
+
+    // CRLF-settled streams continue on CRLF appends and reject LF conversion even when long enough.
+    let crlf = format!("{head}\r\n{mid}\r\n");
+    let mut cs_crlf = CachedStream::from_code(lang, &crlf);
+    assert!(cs_crlf.continues(&format!("{crlf}let x = 1;")));
+    let crlf_to_lf = format!("{}let x = 1;", crlf.replace("\r\n", "\n"));
+    assert!(crlf_to_lf.len() >= crlf.len());
+    assert!(!cs_crlf.continues(&crlf_to_lf));
 }

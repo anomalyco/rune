@@ -10,6 +10,13 @@ pub(crate) const MAX_CAPTURE_DIM: u32 = 16_384;
 /// Maximum raw RGBA byte budget (256 MiB, e.g. 8K) of a single isolated subtree capture.
 pub(crate) const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Formats the missing-key error out of line: only a bad capture key pays for it.
+#[cold]
+#[inline(never)]
+fn no_mounted_element(key: &str) -> String {
+    format!("no mounted element with key {key:?}")
+}
+
 /// Marks every node in `nodes` belonging to the subtree rooted at `root_idx` (including `root_idx`
 /// itself) in O(N) time, regardless of whether exiting children sit after their parent.
 fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
@@ -145,7 +152,7 @@ impl IsolatedWalkOutput {
     pub(super) fn translate_to_origin(
         &mut self,
         instances: &mut [Instance],
-        surfaces: &mut [crate::native_surface::SurfaceDraw],
+        surfaces: &mut [crate::render::PaintSurfaceDraw],
     ) {
         if self.origin_px == [0.0, 0.0] {
             return;
@@ -154,6 +161,7 @@ impl IsolatedWalkOutput {
         for inst in instances.iter_mut() {
             inst.translate(dx, dy);
         }
+        #[cfg(feature = "media")]
         for surf in surfaces {
             surf.rect[0] += dx;
             surf.rect[1] += dy;
@@ -163,6 +171,8 @@ impl IsolatedWalkOutput {
                 }
             }
         }
+        #[cfg(not(feature = "media"))]
+        let _ = surfaces;
         macro_rules! shift_draws {
             ($draws:expr) => {
                 for d in &mut $draws {
@@ -186,11 +196,11 @@ impl RuntimeCore {
         key: &str,
     ) -> Result<(usize, Vec<usize>, Inh, InhCold), String> {
         let Some(root_idx) = self.live_named(None, key) else {
-            return Err(format!("no mounted element with key {key:?}"));
+            return Err(no_mounted_element(key));
         };
         let order = collect_subtree_order(&self.tree.nodes, &self.paint.layer_paint_order, root_idx);
         if order.is_empty() {
-            return Err(format!("no mounted element with key {key:?}"));
+            return Err(no_mounted_element(key));
         }
         let (root_pinh, root_pcold) = isolated_root_inh(self, root_idx);
         Ok((root_idx, order, root_pinh, root_pcold))

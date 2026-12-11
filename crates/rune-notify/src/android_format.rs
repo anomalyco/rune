@@ -6,10 +6,17 @@
 //! runtime permission rules, payload roundtrips, and FIFO deduplication are deterministically
 //! verified without an Android device or emulator.
 
-use std::collections::VecDeque;
-use std::fmt::Write as _;
+use super::Permission;
 
-use super::{ACTION, Click, Permission};
+mod payload;
+mod tap;
+
+#[cfg(test)]
+pub(crate) use self::payload::decode_payload;
+pub(crate) use self::payload::encode_payload;
+#[cfg(test)]
+pub(crate) use self::tap::tap_dedup_key;
+pub(crate) use self::tap::{IntentTapInput, TapInbox, extract_tap};
 
 /// Android 6.0 (Marshmallow): `PendingIntent.FLAG_IMMUTABLE` introduced.
 pub(crate) const API_PENDING_INTENT_IMMUTABLE: i32 = 23;
@@ -406,217 +413,7 @@ pub(crate) fn is_interrupted_permission_result(
     permissions.is_empty() || grant_results.is_empty()
 }
 
-/// Encodes `(id, info)` into a versioned, lossless length-prefixed UTF-8 payload string suitable
-/// for an Android `Intent` string extra:
-/// `rn1:<id_len>:<id><entry_count>:<k0_len>:<k0><v0_len>:<v0>...`
-///
-/// Returns `None` if `info` exceeds [`MAX_INFO_ENTRIES`] or the serialized byte length would
-/// exceed [`MAX_PAYLOAD_BYTES`].
-pub(crate) fn encode_payload(id: &str, info: &[(String, String)]) -> Option<String> {
-    if info.len() > MAX_INFO_ENTRIES {
-        return None;
-    }
-    let mut out = String::with_capacity(
-        PAYLOAD_VERSION_PREFIX.len()
-            .saturating_add(id.len())
-            .saturating_add(32),
-    );
-    out.push_str(PAYLOAD_VERSION_PREFIX);
-    push_len_prefixed(&mut out, id)?;
-    push_count(&mut out, info.len())?;
-    for (k, v) in info {
-        push_len_prefixed(&mut out, k)?;
-        push_len_prefixed(&mut out, v)?;
-    }
-    Some(out)
-}
-
-/// Decimal digit count of `n`, so a length prefix is bounds-checked before it is written in
-/// place (no temporary `String` per prefix).
-const fn decimal_len(n: usize) -> usize {
-    match n.checked_ilog10() {
-        Some(d) => d as usize + 1,
-        None => 1,
-    }
-}
-
-fn push_count(out: &mut String, n: usize) -> Option<()> {
-    if out.len().checked_add(decimal_len(n))?.checked_add(1)? > MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    write!(out, "{n}:").ok()
-}
-
-fn push_len_prefixed(out: &mut String, s: &str) -> Option<()> {
-    let total = out
-        .len()
-        .checked_add(decimal_len(s.len()))?
-        .checked_add(1)?
-        .checked_add(s.len())?;
-    if total > MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    write!(out, "{}:", s.len()).ok()?;
-    out.push_str(s);
-    Some(())
-}
-
-/// Decodes a payload produced by [`encode_payload`], strictly validating version prefix, size and
-/// entry-count limits, ASCII decimal lengths, UTF-8 boundaries, and zero trailing bytes.
-pub(crate) fn decode_payload(raw: &str) -> Option<Click> {
-    if raw.len() > MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    let mut rest = raw.strip_prefix(PAYLOAD_VERSION_PREFIX)?;
-    let (id, after_id) = take_len_prefixed(rest)?;
-    rest = after_id;
-    let (count, after_count) = take_decimal_prefix(rest)?;
-    if count > MAX_INFO_ENTRIES {
-        return None;
-    }
-    rest = after_count;
-    let mut info = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (key, after_key) = take_len_prefixed(rest)?;
-        let (value, after_val) = take_len_prefixed(after_key)?;
-        info.push((key.to_owned(), value.to_owned()));
-        rest = after_val;
-    }
-    if !rest.is_empty() {
-        return None;
-    }
-    Some(Click { id: id.to_owned(), info })
-}
-
-fn take_decimal_prefix(s: &str) -> Option<(usize, &str)> {
-    let colon = s.find(':')?;
-    let digits = &s[..colon];
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let value = digits.parse::<usize>().ok()?;
-    Some((value, &s[colon + 1..]))
-}
-
-fn take_len_prefixed(s: &str) -> Option<(&str, &str)> {
-    let (len, rest) = take_decimal_prefix(s)?;
-    if len > rest.len() || !rest.is_char_boundary(len) {
-        return None;
-    }
-    Some((&rest[..len], &rest[len..]))
-}
-
-/// Raw fields extracted from an Android `Intent` for notification tap activation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IntentTapInput<'a> {
-    /// `true` during `Activity.onCreate` when `savedInstanceState != null` (rotation/recreation).
-    pub recreated: bool,
-    /// Raw `Intent.getFlags()` bitmask.
-    pub flags: u32,
-    /// `EXTRA_NOTIFICATION_PAYLOAD` string extra, if present.
-    pub payload: Option<&'a str>,
-    /// `EXTRA_NOTIFICATION_ID` string extra fallback for custom hosts omitting the full payload.
-    pub fallback_id: Option<&'a str>,
-    /// Optional `EXTRA_NOTIFICATION_ACTION` button ID.
-    pub action: Option<&'a str>,
-    /// Optional `EXTRA_NOTIFICATION_NONCE` per-post deduplication token.
-    pub nonce: Option<&'a str>,
-}
-
-/// Builds a canonical deduplication key when a non-empty tap nonce is present.
-pub(crate) fn tap_dedup_key(id: &str, action: Option<&str>, nonce: Option<&str>) -> Option<String> {
-    let nonce = nonce.filter(|n| !n.is_empty())?;
-    Some(format!("{id}\0{}\0{nonce}", action.unwrap_or("")))
-}
-
-/// Validates and converts Android `Intent` tap fields into a `(Click, Option<dedup_key>)`.
-///
-/// Rejects recreated activities (`savedInstanceState != null`) and Recents relaunches
-/// (`FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`) so stale notification taps are never replayed.
-pub(crate) fn extract_tap(input: IntentTapInput<'_>) -> Option<(Click, Option<String>)> {
-    if input.recreated || (input.flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0 {
-        return None;
-    }
-    let mut click = match input.payload {
-        Some(raw) => decode_payload(raw)?,
-        None => {
-            let id = input.fallback_id.filter(|s| !s.is_empty())?;
-            Click { id: id.to_owned(), info: Vec::new() }
-        }
-    };
-    if let Some(action) = input.action.filter(|a| !a.is_empty())
-        && click.action().is_none()
-    {
-        click.info.push((ACTION.to_owned(), action.to_owned()));
-    }
-    let dedup = tap_dedup_key(&click.id, click.action(), input.nonce);
-    Some((click, dedup))
-}
-
 /// Whether `ActivityManager.RunningAppProcessInfo.importance` indicates a foreground process.
 pub(crate) const fn is_process_foreground(importance: i32) -> bool {
     importance == IMPORTANCE_FOREGROUND
-}
-
-/// Bounded FIFO inbox for Android notification taps arriving before [`super::on_click`] is
-/// installed (including cold-launch taps), paired with a bounded deduplication window.
-#[derive(Debug)]
-pub(crate) struct TapInbox {
-    max_pending: usize,
-    max_seen: usize,
-    pending: VecDeque<Click>,
-    seen_keys: VecDeque<String>,
-}
-
-impl TapInbox {
-    pub(crate) fn new(max_pending: usize) -> Self {
-        Self {
-            max_pending,
-            max_seen: max_pending.saturating_mul(2),
-            pending: VecDeque::new(),
-            seen_keys: VecDeque::new(),
-        }
-    }
-
-    /// Records `key` in the deduplication window. Returns `false` if already seen recently.
-    pub(crate) fn record_seen(&mut self, key: String) -> bool {
-        if self.max_seen == 0 {
-            return true;
-        }
-        if self.seen_keys.iter().any(|existing| existing == &key) {
-            return false;
-        }
-        if self.seen_keys.len() >= self.max_seen {
-            self.seen_keys.pop_front();
-        }
-        self.seen_keys.push_back(key);
-        true
-    }
-
-    /// Buffers `click` for delivery once `on_click` is installed, evicting the oldest entry if full.
-    pub(crate) fn push_unchecked(&mut self, click: Click) {
-        if self.max_pending == 0 {
-            return;
-        }
-        if self.pending.len() >= self.max_pending {
-            self.pending.pop_front();
-        }
-        self.pending.push_back(click);
-    }
-
-    /// Drains all buffered clicks in FIFO arrival order.
-    pub(crate) fn drain(&mut self) -> Vec<Click> {
-        self.pending.drain(..).collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.pending.len()
-    }
-}
-
-impl Default for TapInbox {
-    fn default() -> Self {
-        Self::new(PENDING_CLICKS_MAX)
-    }
 }

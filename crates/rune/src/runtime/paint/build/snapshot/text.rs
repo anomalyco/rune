@@ -6,6 +6,7 @@
 //! shaped `parley::Layout<Ink>` runs and visual clusters, or from provider-measured
 //! [`crate::text::CustomTextLayout`] lines and clusters.
 
+mod atoms;
 mod custom;
 mod deco;
 mod field;
@@ -133,27 +134,33 @@ fn clamp_utf8_range(s: &str, start: usize, end: usize) -> std::ops::Range<usize>
     a..b
 }
 
+fn build_whole_display(spec: &TextSpec, content: &str, elided: Option<Elision>) -> Arc<str> {
+    if let Some(e) = elided {
+        let ellipsis = if e.ellipsis_len == 0 {
+            ""
+        } else if e.ascii_ellipsis {
+            Elision::ASCII_ELLIPSIS
+        } else if spec.elide() == crate::el::Elide::Middle
+            && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
+        {
+            mt.ellipsis_str()
+        } else {
+            Elision::ELLIPSIS
+        };
+        let head = content.floor_char_boundary(e.head.min(content.len()));
+        let tail = content.ceil_char_boundary(e.tail.min(content.len())).max(head);
+        let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
+        out.push_str(&content[..head]);
+        out.push_str(ellipsis);
+        out.push_str(&content[tail..]);
+        return Arc::from(out);
+    }
+    Arc::from(content)
+}
+
 fn build_piece_display(spec: &TextSpec, content: &str, elided: Option<Elision>, piece: &crate::text::Piece<'_>) -> Arc<str> {
     if piece.is_whole() {
-        if let Some(e) = elided {
-            let ellipsis = if e.ellipsis_len == 0 {
-                ""
-            } else if spec.elide() == crate::el::Elide::Middle
-                && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
-            {
-                mt.ellipsis_str()
-            } else {
-                Elision::ELLIPSIS
-            };
-            let head = content.floor_char_boundary(e.head.min(content.len()));
-            let tail = content.ceil_char_boundary(e.tail.min(content.len())).max(head);
-            let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
-            out.push_str(&content[..head]);
-            out.push_str(ellipsis);
-            out.push_str(&content[tail..]);
-            return Arc::from(out);
-        }
-        return Arc::from(content);
+        return build_whole_display(spec, content, elided);
     }
     let start = content.floor_char_boundary(piece.start.min(content.len()));
     let end = content.ceil_char_boundary(piece.end.min(content.len())).max(start);
@@ -226,6 +233,8 @@ pub(super) fn emit_layout_runs(
                     || s.underline.is_some())
         })
         .collect();
+    let has_color_spans = spans.iter().any(|s| s.start < s.end && s.color.is_some());
+    let mut run_atoms = atoms::RunAtoms::new();
     for li in vis_lines {
         let Some(line) = layout.get(li) else { continue };
         let metrics = line.metrics();
@@ -234,13 +243,23 @@ pub(super) fn emit_layout_runs(
         if line_bot < clip[1] || line_top > clip[3] {
             continue;
         }
+        run_atoms.reset_line();
         for item in line.items() {
             let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-            let run = gr.run();
+            let run = *gr.run();
             if crate::text::is_hidden_size(run.font_size()) {
                 continue;
             }
             let ink_idx = (gr.style().brush.0 & INK_INDEX_MASK) as usize;
+            let gr_style_index = gr.style_index();
+            let baseline_y = (origin_px[1] + gr.baseline() * tk) * inv_s;
+            let run_x_px = origin_px[0] + gr.offset() * tk;
+            let run_adv_px = gr.advance() * tk;
+            let gr_glyph_count = gr.glyphs().count();
+            let (atom_slice, all_clusters) = run_atoms.slice_for(run, gr_style_index, gr_glyph_count);
+            if run_x_px + run_adv_px < clip[0] || run_x_px > clip[2] {
+                continue;
+            }
             let span = ink_idx.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
             let style = run_style_for_span(base_style, span, run.font_size() * inv_s);
             let resolved_family = if span.is_some_and(|sp| sp.mono) {
@@ -252,12 +271,6 @@ pub(super) fn emit_layout_runs(
             let span_underline = span.is_some_and(|sp| sp.underline.is_some_and(|c| c.a > 0.0));
             let rtl = run.is_rtl();
             let line_index = base_line + li;
-            let baseline_y = (origin_px[1] + gr.baseline() * tk) * inv_s;
-            let run_x_px = origin_px[0] + gr.offset() * tk;
-            let run_adv_px = gr.advance() * tk;
-            if run_x_px + run_adv_px < clip[0] || run_x_px > clip[2] {
-                continue;
-            }
 
             // Collect visual clusters and split into sub-runs when dynamic ink, line decorations,
             // or link URLs change mid-run (selection ink, highlight foreground, links, decorations,
@@ -314,28 +327,29 @@ pub(super) fn emit_layout_runs(
                 *cur_end = 0;
             };
 
-            for cl in run.visual_clusters() {
-                let adv_px = cl.advance() * tk;
-                let shaped_r = cl.text_range();
-                if cl.is_hard_line_break() {
-                    pen_px += adv_px;
+            for atom in atom_slice {
+                let atom_clusters = atom.clusters(all_clusters);
+                if atom_clusters.iter().all(parley::Cluster::is_hard_line_break) {
+                    pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 }
-                let cbyte = piece.map_or(shaped_r.start, |p| p.content(shaped_r.start));
-                let disp_r = if is_whole {
-                    clamp_utf8_range(display, shaped_r.start, shaped_r.end)
+                let atom_byte = atom.first_byte();
+                let cbyte = piece.map_or(atom_byte, |p| p.content(atom_byte));
+                let span_c = if has_color_spans {
+                    let b = atom_byte as u32;
+                    spans
+                        .iter()
+                        .rev()
+                        .find_map(|s| (s.start <= b && b < s.end).then_some(s.color).flatten())
                 } else {
-                    let p = piece.unwrap();
-                    let a = p.content(shaped_r.start).saturating_sub(piece_start);
-                    let b = p.content(shaped_r.end).saturating_sub(piece_start);
-                    clamp_utf8_range(display, a, b)
+                    None
                 };
-                let resolved = color_at_byte(cbyte, span_color.or(Some(base_color)))
+                let resolved = color_at_byte(cbyte, span_c.or(span_color).or(Some(base_color)))
                     .map(|c| scale_color_alpha(c, o));
                 let Some(cl_color) = resolved else {
                     // Hidden by streaming reveal (`alpha <= 0.0`).
                     flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
-                    pen_px += adv_px;
+                    pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 };
                 let cl_deco = deco_at_byte(cbyte, span_underline);
@@ -348,15 +362,31 @@ pub(super) fn emit_layout_runs(
                     cur_link = cl_link;
                     cur_x_px = run_x_px + pen_px;
                 }
-                let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
-                cur_start = cur_start.min(disp_r.start);
-                cur_end = cur_end.max(disp_r.end);
-                clusters.push(PaintCluster {
-                    bytes: disp_r,
-                    x: rel_x_pt,
-                    advance: adv_px * inv_s,
-                });
-                pen_px += adv_px;
+                for cl in atom_clusters {
+                    let adv_px = cl.advance() * tk;
+                    if cl.is_hard_line_break() {
+                        pen_px += adv_px;
+                        continue;
+                    }
+                    let shaped_r = cl.text_range();
+                    let disp_r = if is_whole {
+                        clamp_utf8_range(display, shaped_r.start, shaped_r.end)
+                    } else {
+                        let p = piece.unwrap();
+                        let a = p.content(shaped_r.start).saturating_sub(piece_start);
+                        let b = p.content(shaped_r.end).saturating_sub(piece_start);
+                        clamp_utf8_range(display, a, b)
+                    };
+                    let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
+                    cur_start = cur_start.min(disp_r.start);
+                    cur_end = cur_end.max(disp_r.end);
+                    clusters.push(PaintCluster {
+                        bytes: disp_r,
+                        x: rel_x_pt,
+                        advance: adv_px * inv_s,
+                    });
+                    pen_px += adv_px;
+                }
             }
             flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
         }
@@ -450,7 +480,7 @@ impl RuntimeCore {
                     s,
                     (x1 - x0) / tk.max(1e-4),
                 );
-                Some((raw_scroll, flow.full_width() * tk > x1 - x0))
+                Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None
             }
@@ -679,7 +709,7 @@ impl RuntimeCore {
                     let flow = laid.view();
                     if let crate::text::TextFlow::Custom(custom) = flow {
                         let custom_origin = [rest_origin[0] + glide[0], rest_origin[1] + glide[1]];
-                        let display: Arc<str> = Arc::from(spec.display_str(n.input.as_deref()));
+                        let display = build_whole_display(spec, spec.display_str(n.input.as_deref()), elided);
                         custom::emit_custom_runs(
                             rec,
                             custom,

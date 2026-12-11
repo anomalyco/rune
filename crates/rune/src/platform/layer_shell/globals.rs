@@ -110,7 +110,15 @@ impl SharedGlobals {
             if let Some(namespace) = namespace
                 && let Some(reason) = shared.conn.backend().last_error().and_then(|e| format_wayland_error(&e))
             {
-                eprintln!("rune: Wayland layer surface '{namespace}' failed: the display connection failed: {reason}");
+                let msg = format!("Wayland layer surface '{namespace}' failed: the display connection failed: {reason}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::OverlayUnavailable,
+                    Some(namespace),
+                    &msg,
+                );
             }
             return None;
         }
@@ -129,7 +137,15 @@ impl SharedGlobals {
                 if let Some(namespace) = namespace
                     && let Some(reason) = conn.backend().last_error().and_then(|e| format_wayland_error(&e))
                 {
-                    eprintln!("rune: Wayland layer surface '{namespace}' failed: the display connection failed: {reason}");
+                    let msg = format!("Wayland layer surface '{namespace}' failed: the display connection failed: {reason}");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::OverlayUnavailable,
+                        Some(namespace),
+                        &msg,
+                    );
                 }
                 return None;
             }

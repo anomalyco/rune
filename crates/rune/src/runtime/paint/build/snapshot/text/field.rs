@@ -116,10 +116,7 @@ impl RuntimeCore {
             };
             let custom_pl = if is_custom {
                 self.tree.nodes[i].text().and_then(|spec| {
-                    let mut pl_input = spec.as_text_input_for(&pl_text, s, false);
-                    pl_input.style = pl_style;
-                    pl_input.shape_key = None;
-                    pl_input.redacted = false;
+                    let pl_input = spec.as_text_input_unkeyed(&pl_text, pl_style);
                     let tw = if pl_wraps {
                         let w_pt = ((x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4)) * inv_s;
                         crate::text::TextWidth::AtMost(w_pt)
@@ -261,14 +258,15 @@ impl RuntimeCore {
             {
                 let comp_c = scale_color_alpha(color, o);
                 let pa = e.display_preedit_start();
+                let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
                 for clause in e.preedit_clauses() {
                     let thick = if clause.is_target() { 2.0 } else { 1.0 };
                     for (bb, _, line_idx) in flow.range_boxes_with_lines(pa + clause.range().start, pa + clause.range().end, false) {
                         let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
-                        let inset = if lx1 - lx0 > 4.0 * s { s } else { 0.0 };
+                        let inset = if !is_custom && lx1 - lx0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
                         let rect = [lx0 + inset, origin[1] + bb.y1 as f32 * tk - h, (lx1 - lx0 - 2.0 * inset).max(0.0), h];
-                        if rect[2] > 0.0 && comp_c.a > 0.0005 {
+                        if rect[2] > 0.0 && comp_c.a > 0.0005 && selection::visibility::rect_in_clip(rect, clip) {
                             rec.push(PaintCommand::Fill {
                                 element_index: Some(i),
                                 key: key.clone(),

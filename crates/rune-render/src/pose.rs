@@ -13,117 +13,24 @@
 //! [`Renderer::write_buffer`] before the render pass and clipping the retained range with a
 //! fixed integer device-space hardware scissor.
 
+
 #![forbid(unsafe_code)]
 
-use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 mod binds;
 mod chrome;
+mod encode;
+mod types;
 
-use rune_present::{LayerContentKey, POSE_MAX_CHROME_QUADS, PosePlan, PoseSubmit, RetainedLayerId};
+use rune_present::{LayerContentKey, PosePlan, PoseSubmit, RetainedLayerId};
 use rune_text::Atlas;
 
-use super::draw::{RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask};
+pub use types::{ArmedGpuLayout, ArmedPoseDraw, PoseArmInput, PoseGpuState, StagedPoseOp};
+
 use super::residency::OwnerResidency;
 use super::upload::image_fast;
-use super::{
-    BatchBind, ElementShaderDraw, Instance, LayerMaskDraw, LayerMotionBlurDraw, Renderer, pass,
-    variant,
-};
-
-/// Immutable GPU layout metadata describing the currently armed `[prefix, retained, suffix]`
-/// stream resident inside `Renderer::instances`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArmedGpuLayout {
-    pub layer_id: RetainedLayerId,
-    pub content_key: LayerContentKey,
-    pub prefix_end: u32,
-    pub retained_start: u32,
-    pub retained_end: u32,
-    pub total_instances: u32,
-    pub viewport: (u32, u32),
-    pub format: wgpu::TextureFormat,
-    pub srgb_blend: bool,
-    pub atlas_epoch: u64,
-    pub binding_epoch: u64,
-    pub base_stream_rev: u64,
-}
-
-/// One-shot pose operation staged by `prepare_window_render` and consumed once by `draw_ui` /
-/// `Frame::draw_ui`.
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub enum StagedPoseOp {
-    /// Bypass `prepare_ui` / rebatching and draw from the already-armed GPU buffer with a 16 B
-    /// projection uniform write + hardware scissor.
-    PoseOnly(PosePlan),
-    /// Upload `[prefix, raw_retained_instances, suffix]` once on this commit frame, arm
-    /// [`PoseGpuState`], and draw through the pose projection + hardware scissor.
-    ArmAndDraw {
-        plan: PosePlan,
-        base_stream_rev: u64,
-    },
-}
-
-/// Borrowed frame inputs for arming and drawing one retained pose layer on [`Renderer`] without
-/// copying the instance stream.
-pub struct PoseArmInput<'a> {
-    pub atlas: &'a mut Atlas,
-    pub prefix: &'a [Instance],
-    pub retained: &'a [Instance],
-    pub suffix: &'a [Instance],
-    pub fade_stops: [f32; 2],
-    pub element_shaders: &'a [ElementShaderDraw],
-    pub layer_masks: &'a [LayerMaskDraw],
-    pub layer_motion_blurs: &'a [LayerMotionBlurDraw],
-    pub viewport: (u32, u32),
-    pub plan: PosePlan,
-    pub base_stream_rev: u64,
-}
-
-/// GPU atlas and binding epochs of the newly armed pose layout returned after
-/// [`Renderer::arm_and_draw_pose`] succeeds so the caller commits the presenter arm strictly after
-/// drawing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArmedPoseDraw {
-    pub atlas_epoch: u64,
-    pub binding_epoch: u64,
-}
-
-/// Lazily allocated GPU resources for one armed retained pose layer on [`Renderer`].
-pub struct PoseGpuState {
-    pub projection_buf: wgpu::Buffer,
-    pub base_bind: wgpu::BindGroup,
-    pub image_binds: Vec<Option<wgpu::BindGroup>>,
-    pub glyph_binds: Vec<Option<wgpu::BindGroup>>,
-    pub armed: Option<ArmedGpuLayout>,
-    pub staged: Option<StagedPoseOp>,
-    pub chrome_resident: [Option<(u32, Instance)>; POSE_MAX_CHROME_QUADS],
-    pub last_submit: Option<PoseSubmit>,
-    pub pose_16b_writes: u64,
-    pub pose_chrome_quad_writes: u64,
-    pub pose_chrome_bytes: u64,
-    pub pose_draws: u64,
-}
-
-impl PoseGpuState {
-    #[inline]
-    pub fn buffer_bytes(&self) -> u64 {
-        self.projection_buf.size()
-    }
-
-    #[inline]
-    pub fn is_armed(&self) -> bool {
-        self.armed.is_some()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PoseBindMode {
-    Normal,
-    RetainedPose,
-}
+use super::{Instance, Renderer};
 
 impl Renderer {
     /// Returns `(atlas_epoch, binding_epoch)` validated before admitting a `PoseOnly` GPU draw.
@@ -233,7 +140,7 @@ impl Renderer {
             && self.layers.plan_is_empty()
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
-            && self.surfaces.as_ref().is_none_or(|s| s.draws_nothing())
+            && !self.has_active_surfaces()
             && chrome::validate_live_chrome_quads(plan, &self.kinds)
     }
 
@@ -263,7 +170,7 @@ impl Renderer {
             && self.layers.plan_is_empty()
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
-            && self.surfaces.as_ref().is_none_or(|s| s.draws_nothing())
+            && !self.has_active_surfaces()
     }
 
     /// Uploads `[prefix, raw_retained_instances, suffix]` once into `self.instances`, batches once,
@@ -338,7 +245,7 @@ impl Renderer {
         if !self.layers.plan_is_empty()
             || !self.effects.is_empty()
             || self.has_backdrop_blur()
-            || self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing())
+            || self.has_active_surfaces()
         {
             self.disarm_pose();
             return false;
@@ -365,347 +272,6 @@ impl Renderer {
             base_stream_rev: 0,
         });
         true
-    }
-
-    /// Executes one 16-byte GPU pose-only window frame with zero instance uploads, zero rebatching,
-    /// and zero offscreen layer passes:
-    /// 1. Records the 16-byte `plan.projection` uniform write via [`Renderer::write_buffer`] into
-    ///    `encoder` before opening the render pass.
-    /// 2. Draws prefix `0..plan.prefix_end` with fallback identity globals.
-    /// 3. Sets fixed integer device-space scissor `plan.scissor_px` and draws retained
-    ///    `plan.retained_start..plan.retained_end` with the dedicated pose projection bind groups.
-    /// 4. Restores scissor and identity globals cleanly and draws suffix
-    ///    `plan.retained_end..plan.total_instances`.
-    #[inline]
-    pub fn draw_pose_only(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        clear: [f32; 4],
-        plan: PosePlan,
-    ) -> bool {
-        self.draw_pose_only_with_stats(device, queue, encoder, view, clear, plan)
-            .is_some()
-    }
-
-    /// Executes one GPU pose-only window frame and returns separate 16-byte content projection vs
-    /// bounded 128-byte chrome write statistics ([`PoseSubmit`]).
-    pub fn draw_pose_only_with_stats(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        clear: [f32; 4],
-        plan: PosePlan,
-    ) -> Option<PoseSubmit> {
-        if let Some(pose) = self.pose.as_deref_mut() {
-            pose.last_submit = None;
-        }
-        if !self.can_execute_pose_plan(&plan) {
-            return None;
-        }
-        let proj_buf = match self.pose.as_deref() {
-            Some(pose) => pose.projection_buf.clone(),
-            None => return None,
-        };
-        let proj_bytes: [u8; 16] = bytemuck::cast(plan.projection);
-        // Record the 16-byte pose projection uniform write plus any changed bounded chrome slots
-        // directly into this frame's encoder ahead of the render pass (0 child-instance uploads).
-        self.write_buffer(device, queue, encoder, &proj_buf, 0, &proj_bytes);
-        let chrome_quads_written = self.apply_pose_chrome_writes(device, queue, encoder, &plan);
-        self.flush_uploads(encoder);
-
-        let clear_color = wgpu::Color {
-            r: clear[0] as f64,
-            g: clear[1] as f64,
-            b: clear[2] as f64,
-            a: clear[3] as f64,
-        };
-        let target_size = self.target_frame(None).1;
-        let load = wgpu::LoadOp::Clear(clear_color);
-        let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("frame-pose-only"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass::apply_subrect_viewport(&mut pass, view, target_size);
-            let [vw, vh] = target_size;
-            if vw > 0 && vh > 0 {
-                // 1. Stable prefix [0..prefix_end) with identity globals and full viewport scissor.
-                if !prefix.is_empty() {
-                    self.draw_pose_span(&mut pass, self.format, prefix, PoseBindMode::Normal);
-                }
-                // 2. Retained range [retained_start..retained_end) with 16 B pose projection and
-                //    fixed device-space hardware scissor.
-                let [sx, sy, sw, sh] = plan.scissor_px;
-                let x0 = sx.min(vw);
-                let y0 = sy.min(vh);
-                let x1 = sx.saturating_add(sw).min(vw);
-                let y1 = sy.saturating_add(sh).min(vh);
-                if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
-                    pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                    self.draw_pose_span(
-                        &mut pass,
-                        self.format,
-                        plan.retained_start..plan.retained_end,
-                        PoseBindMode::RetainedPose,
-                    );
-                    // Restore scissor cleanly before suffix.
-                    pass.set_scissor_rect(0, 0, vw, vh);
-                }
-                // 3. Stable suffix [retained_end..total_instances) with restored identity globals.
-                if plan.retained_end < plan.total_instances {
-                    self.draw_pose_span(
-                        &mut pass,
-                        self.format,
-                        plan.retained_end..plan.total_instances,
-                        PoseBindMode::Normal,
-                    );
-                }
-            }
-        }
-        let submit = PoseSubmit::with_chrome_quads(true, chrome_quads_written);
-        if let Some(pose) = self.pose.as_deref_mut() {
-            pose.pose_16b_writes = pose.pose_16b_writes.saturating_add(1);
-            pose.pose_chrome_quad_writes = pose
-                .pose_chrome_quad_writes
-                .saturating_add(chrome_quads_written as u64);
-            pose.pose_chrome_bytes = pose
-                .pose_chrome_bytes
-                .saturating_add(submit.chrome_bytes_written);
-            pose.pose_draws = pose.pose_draws.saturating_add(1);
-            pose.last_submit = Some(submit);
-        }
-        Some(submit)
-    }
-
-    /// Executes a staged [`StagedPoseOp::PoseOnly`] draw, disarming the GPU pose layout if GPU
-    /// state drifted between prepare and draw so the caller falls back to the full-frame pass.
-    #[inline]
-    pub fn try_draw_staged_pose_only(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        clear: [f32; 4],
-        plan: PosePlan,
-    ) -> bool {
-        self.try_draw_staged_pose_only_with_stats(device, queue, encoder, view, clear, plan)
-            .is_some()
-    }
-
-    /// Like [`Self::try_draw_staged_pose_only`], returning the frame's [`PoseSubmit`] stats.
-    #[inline]
-    pub fn try_draw_staged_pose_only_with_stats(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        clear: [f32; 4],
-        plan: PosePlan,
-    ) -> Option<PoseSubmit> {
-        if let Some(submit) =
-            self.draw_pose_only_with_stats(device, queue, encoder, view, clear, plan)
-        {
-            self.layers.tick_retained_age();
-            return Some(submit);
-        }
-        // Defensive fallback if GPU state drifted between prepare and draw.
-        self.disarm_pose();
-        None
-    }
-
-    /// Uploads borrowed `[prefix, retained, suffix]` slices once, arms [`PoseGpuState`] at
-    /// `input.base_stream_rev`, and draws the initial pose frame into `view`.
-    ///
-    /// Returns `Some(ArmedPoseDraw)` with the post-upload `(atlas_epoch, binding_epoch)` only when
-    /// both arming and drawing succeed; otherwise disarms any partial GPU pose state and returns
-    /// `None` for full-frame fallback.
-    pub fn arm_and_draw_pose(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        clear: [f32; 4],
-        input: PoseArmInput<'_>,
-    ) -> Option<ArmedPoseDraw> {
-        self.set_fade_stops(input.fade_stops);
-        self.set_element_shaders(input.element_shaders);
-        self.set_layer_masks(input.layer_masks);
-        self.set_layer_motion_blurs(input.layer_motion_blurs);
-        self.set_backdrop_filters(&[]);
-        if self.arm_pose_ui(
-            device,
-            queue,
-            input.atlas,
-            input.prefix,
-            input.retained,
-            input.suffix,
-            input.viewport,
-            input.plan,
-        ) {
-            if let Some(armed) = self.pose.as_deref_mut().and_then(|p| p.armed.as_mut()) {
-                armed.base_stream_rev = input.base_stream_rev;
-            }
-            if self.draw_pose_only(device, queue, encoder, view, clear, input.plan) {
-                let (atlas_epoch, binding_epoch) = self.pose_epochs();
-                return Some(ArmedPoseDraw {
-                    atlas_epoch,
-                    binding_epoch,
-                });
-            }
-        }
-        self.disarm_pose();
-        None
-    }
-
-    fn draw_pose_span(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
-        range: Range<u32>,
-        mode: PoseBindMode,
-    ) {
-        if range.is_empty() {
-            return;
-        }
-        let frame_pipeline = self.draw_pipeline(format, None);
-        let lcd_pipeline = match &self.lcd {
-            variant::Lcd::Built(lcd) => Some(lcd),
-            _ => None,
-        };
-        let is_lcd_pass = lcd_pipeline.is_some_and(|lcd| std::ptr::eq(frame_pipeline, lcd));
-        let pinned_enabled = can_use_pinned(
-            std::ptr::eq(frame_pipeline, &self.pipeline),
-            is_lcd_pass,
-            true,
-            format == self.format,
-        );
-        let pinned = self.pinned.as_deref().and_then(|p| {
-            let ready = pinned_mask(p);
-            (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
-        });
-        let pinned_slice = pinned.map(|(p, _)| p);
-        let pinned_ready = pinned.map(|(_, ready)| ready);
-        let pose_state = self.pose.as_deref();
-
-        let mut bound: Option<&wgpu::RenderPipeline> = None;
-        let mut bound_group: Option<BatchBind> = None;
-        let mut vertex_bound = false;
-        let start = self
-            .image_batches
-            .partition_point(|(batch, _)| batch.end <= range.start);
-        for (batch, bind_kind) in self.image_batches[start..]
-            .iter()
-            .take_while(|(batch, _)| batch.start < range.end)
-        {
-            let span = batch.start.max(range.start)..batch.end.min(range.end);
-            if span.is_empty() {
-                continue;
-            }
-            if !vertex_bound {
-                pass.set_vertex_buffer(0, self.instances.slice(..));
-                vertex_bound = true;
-            }
-            if bound_group != Some(*bind_kind) {
-                let bind = match (mode, *bind_kind) {
-                    (PoseBindMode::Normal, BatchBind::Image(page)) => self
-                        .images
-                        .get(page)
-                        .and_then(Option::as_ref)
-                        .map_or(&self.bind_group, |(_, b)| b),
-                    (PoseBindMode::Normal, BatchBind::Glyph(page)) => self
-                        .atlas_pages
-                        .get(page)
-                        .map_or(&self.bind_group, |(_, b)| b),
-                    (PoseBindMode::RetainedPose, BatchBind::Image(page)) => {
-                        pose_state.map_or(&self.bind_group, |ps| {
-                            ps.image_binds
-                                .get(page)
-                                .and_then(Option::as_ref)
-                                .unwrap_or(&ps.base_bind)
-                        })
-                    }
-                    (PoseBindMode::RetainedPose, BatchBind::Glyph(page)) => {
-                        pose_state.map_or(&self.bind_group, |ps| {
-                            ps.glyph_binds
-                                .get(page)
-                                .and_then(Option::as_ref)
-                                .unwrap_or(&ps.base_bind)
-                        })
-                    }
-                };
-                pass.set_bind_group(0, bind, &[]);
-                bound_group = Some(*bind_kind);
-            }
-            let _ = emit_span_draws(
-                &self.kinds,
-                span,
-                pinned_ready,
-                is_lcd_pass,
-                false,
-                |run, slot| {
-                    let pipeline = match (pinned_slice, slot) {
-                        (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
-                        (None, _) => frame_pipeline,
-                        (Some(p), RunPipeline::PinnedRect) => p
-                            .get(variant::PINNED_SLOT_RECT)
-                            .and_then(Option::as_ref)
-                            .unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedShadow) => p
-                            .get(variant::PINNED_SLOT_SHADOW)
-                            .and_then(Option::as_ref)
-                            .unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedGlyph) => p
-                            .get(variant::PINNED_SLOT_GLYPH)
-                            .and_then(Option::as_ref)
-                            .unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedGlyphAtlas) => p
-                            .get(variant::PINNED_SLOT_GLYPH_ATLAS)
-                            .and_then(Option::as_ref)
-                            .unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedImage) => p
-                            .get(variant::PINNED_SLOT_IMAGE)
-                            .and_then(Option::as_ref)
-                            .unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedImageFast) => p
-                            .get(variant::PINNED_SLOT_IMAGE_FAST)
-                            .and_then(Option::as_ref)
-                            .unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedTriangle) => p
-                            .get(variant::PINNED_SLOT_TRIANGLE)
-                            .and_then(Option::as_ref)
-                            .unwrap_or(&self.pipeline),
-                        (Some(_), RunPipeline::General) => &self.pipeline,
-                        (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
-                    };
-                    if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
-                        pass.set_pipeline(pipeline);
-                        bound = Some(pipeline);
-                    }
-                    pass.draw(0..4, run);
-                },
-            );
-        }
     }
 
     /// Cumulative number of offscreen layer render passes encoded by this renderer.

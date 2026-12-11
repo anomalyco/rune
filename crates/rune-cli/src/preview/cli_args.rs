@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use crate::CliError;
-use crate::args::{Command, parse_bool_flag, split_flag, value_or_next};
+use crate::args::{Command, parse_bool_flag, split_flag, usage_fmt, value_or_next};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreviewArgs {
@@ -154,7 +154,9 @@ pub fn parse_preview(args: &[String]) -> Result<Command, CliError> {
             "--seed" => {
                 let v = value_or_next(args, i, flag, inline)?;
                 opts.seed = v.parse::<u64>().map_err(|_| {
-                    CliError::usage(format!("invalid --seed '{v}': expected unsigned integer"))
+                    usage_fmt(format_args!(
+                        "invalid --seed '{v}': expected unsigned integer"
+                    ))
                 })?;
             }
             "--clock" => opts.clock = text(args, i, flag, inline)?,
@@ -183,7 +185,7 @@ pub fn parse_preview(args: &[String]) -> Result<Command, CliError> {
             "--force" => opts.force = true,
             "--json" => opts.json = true,
             other => {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "unknown argument for `rune preview`: {other}"
                 )));
             }
@@ -236,11 +238,11 @@ fn path(
 
 fn positive(flag: &str, v: &str) -> Result<u32, CliError> {
     match v.parse::<u32>() {
-        Ok(0) => Err(CliError::usage(format!(
+        Ok(0) => Err(usage_fmt(format_args!(
             "invalid {flag} '0': expected positive integer"
         ))),
         Ok(n) => Ok(n),
-        Err(_) => Err(CliError::usage(format!(
+        Err(_) => Err(usage_fmt(format_args!(
             "invalid {flag} '{v}': expected positive integer"
         ))),
     }
@@ -251,7 +253,7 @@ fn checked(flag: &str, v: &str, expect: &str, ok: bool) -> Result<Option<String>
     if ok {
         Ok(Some(v.to_string()))
     } else {
-        Err(CliError::usage(format!(
+        Err(usage_fmt(format_args!(
             "invalid {flag} '{v}': expected {expect}"
         )))
     }

@@ -77,6 +77,12 @@ pub(crate) fn filter_supported_modifiers(raw: &[RawModifierCandidate]) -> Vec<Mo
     out
 }
 
+#[cold]
+#[inline(never)]
+fn dmabuf_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Checks whether `device_features` enables everything required to import `spec`.
 pub(crate) fn check_format_features(
     spec: &DmabufFormatSpec,
@@ -87,10 +93,10 @@ pub(crate) fn check_format_features(
     }
     let required = spec.required_features();
     if !device_features.contains(required) {
-        return Err(format!(
+        return Err(dmabuf_err(format_args!(
             "dmabuf format {} requires wgpu features {required:?} on this device",
             spec.name
-        ));
+        )));
     }
     Ok(())
 }
@@ -151,57 +157,57 @@ pub(crate) fn validate_buffer_planes(
     fourcc: u32,
 ) -> Result<ValidatedBuffer, String> {
     let spec = lookup_format(fourcc)
-        .ok_or_else(|| format!("unsupported dmabuf format {}", format_fourcc(fourcc)))?;
+        .ok_or_else(|| dmabuf_err(format_args!("unsupported dmabuf format {}", format_fourcc(fourcc))))?;
     let [width, height] = size;
     if width == 0 || height == 0 || width > MAX_DMABUF_DIM || height > MAX_DMABUF_DIM {
-        return Err(format!("dmabuf size must be 1..{MAX_DMABUF_DIM}"));
+        return Err(dmabuf_err(format_args!("dmabuf size must be 1..{MAX_DMABUF_DIM}")));
     }
     if spec.is_subsampled_420() && (!width.is_multiple_of(2) || !height.is_multiple_of(2)) {
-        return Err(format!("dmabuf format {} requires even dimensions, got {width}x{height}", spec.name));
+        return Err(dmabuf_err(format_args!("dmabuf format {} requires even dimensions, got {width}x{height}", spec.name)));
     }
     if planes.is_empty() || planes.len() > MAX_DMABUF_PLANES {
-        return Err(format!("dmabuf plane count {} must be 1..={MAX_DMABUF_PLANES}", planes.len()));
+        return Err(dmabuf_err(format_args!("dmabuf plane count {} must be 1..={MAX_DMABUF_PLANES}", planes.len())));
     }
     let modifier = planes[0].modifier;
     if !is_explicit_modifier(modifier) {
-        return Err(format!(
+        return Err(dmabuf_err(format_args!(
             "dmabuf modifier {modifier:#x} (DRM_FORMAT_MOD_INVALID) is implicit and forbidden under VK_EXT_image_drm_format_modifier; pass an explicit modifier from import_formats()"
-        ));
+        )));
     }
     for (i, plane) in planes.iter().enumerate().skip(1) {
         if plane.modifier != modifier {
-            return Err(format!(
+            return Err(dmabuf_err(format_args!(
                 "dmabuf plane {i} modifier {:#x} doesn't match plane 0 modifier {modifier:#x}",
                 plane.modifier
-            ));
+            )));
         }
     }
     if modifier == DRM_FORMAT_MOD_LINEAR && planes.len() != usize::from(spec.logical_planes) {
-        return Err(format!(
+        return Err(dmabuf_err(format_args!(
             "linear dmabuf format {} requires {} plane(s), got {}",
             spec.name,
             spec.logical_planes,
             planes.len()
-        ));
+        )));
     }
     for (i, plane) in planes.iter().enumerate() {
         if plane.fd_len <= 0 {
-            return Err(format!("dmabuf plane {i} has invalid length {} bytes", plane.fd_len));
+            return Err(dmabuf_err(format_args!("dmabuf plane {i} has invalid length {} bytes", plane.fd_len)));
         }
         let fd_len = plane.fd_len as u64;
         if modifier == DRM_FORMAT_MOD_LINEAR {
             let (min_row, rows) = spec
                 .linear_plane_requirements(size, i)
-                .ok_or_else(|| format!("dmabuf plane {i} out of range for linear {}", spec.name))?;
+                .ok_or_else(|| dmabuf_err(format_args!("dmabuf plane {i} out of range for linear {}", spec.name)))?;
             if u64::from(plane.stride) < min_row {
-                return Err(format!(
+                return Err(dmabuf_err(format_args!(
                     "dmabuf plane {i} rows of {} bytes can't hold {min_row} bytes for {width}x{height} {}",
                     plane.stride, spec.name
-                ));
+                )));
             }
             let needed = checked_plane_span(u64::from(plane.offset), u64::from(plane.stride), rows)?;
             if fd_len < needed {
-                return Err(format!("dmabuf plane {i} of {fd_len} bytes can't hold {needed}"));
+                return Err(dmabuf_err(format_args!("dmabuf plane {i} of {fd_len} bytes can't hold {needed}")));
             }
         } else {
             // Non-linear explicit modifiers (tiled, CCS/DCC auxiliary, clear-color, AFBC) may
@@ -210,10 +216,10 @@ pub(crate) fn validate_buffer_planes(
             // checked against the fd length at Vulkan import time.
             checked_plane_span(u64::from(plane.offset), u64::from(plane.stride), 1).map(|_| ())?;
             if u64::from(plane.offset) >= fd_len {
-                return Err(format!(
+                return Err(dmabuf_err(format_args!(
                     "dmabuf plane {i} offset {} exceeds file length {fd_len}",
                     plane.offset
-                ));
+                )));
             }
         }
     }
@@ -307,25 +313,25 @@ pub(crate) fn plan_import(
 ) -> Result<ImportPlan, String> {
     check_format_features(spec, device_features)?;
     if !is_explicit_modifier(modifier) {
-        return Err(format!(
+        return Err(dmabuf_err(format_args!(
             "dmabuf modifier {modifier:#x} (DRM_FORMAT_MOD_INVALID) is implicit and forbidden under VK_EXT_image_drm_format_modifier"
-        ));
+        )));
     }
     let props = supported_modifiers
         .iter()
         .find(|p| p.modifier == modifier)
         .ok_or_else(|| {
-            format!(
+            dmabuf_err(format_args!(
                 "dmabuf modifier {modifier:#x} isn't supported for {} ({}) on this GPU device",
                 spec.name,
                 format_fourcc(spec.fourcc)
-            )
+            ))
         })?;
     if plane_count != props.plane_count as usize {
-        return Err(format!(
+        return Err(dmabuf_err(format_args!(
             "dmabuf format {} with modifier {modifier:#x} expects {} plane(s), got {plane_count}",
             spec.name, props.plane_count
-        ));
+        )));
     }
     if spec.can_direct_sample()
         && let Some(binding) = select_binding(
@@ -349,15 +355,15 @@ pub(crate) fn plan_import(
         return Ok(ImportPlan { binding, mode: ImportMode::Copy });
     }
     if plane_count == 1 {
-        Err(format!(
+        Err(dmabuf_err(format_args!(
             "dmabuf format {} with modifier {modifier:#x} isn't importable as a single plane",
             spec.name
-        ))
+        )))
     } else {
-        Err(format!(
+        Err(dmabuf_err(format_args!(
             "dmabuf format {} with modifier {modifier:#x} requires a shared backing fd (device doesn't support VK_IMAGE_CREATE_DISJOINT_BIT for this modifier)",
             spec.name
-        ))
+        )))
     }
 }
 

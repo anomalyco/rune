@@ -492,9 +492,9 @@ fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, f
             let headless = match scope {
                 RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
                 RunScope::Process => {
-                    #[cfg(not(test))]
+                    #[cfg(all(not(test), feature = "media"))]
                     crate::audio::set_headless_audio(true);
-                    #[cfg(test)]
+                    #[cfg(all(test, feature = "media"))]
                     crate::audio::set_headless_audio_for_thread(Some(true));
                     None
                 }

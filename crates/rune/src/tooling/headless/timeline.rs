@@ -25,6 +25,22 @@ impl fmt::Display for MarkList<'_> {
     }
 }
 
+/// `no mark` rejection, formatted out of line: only a failed lookup pays for it.
+#[cold]
+#[inline(never)]
+fn no_mark_err(name: &str, script: &[Ev]) -> String {
+    format!("no mark {name:?} in the script (marks: {})", MarkList(script))
+}
+
+#[cold]
+#[inline(never)]
+fn bad_mark_err(spec: &str, script: &[Ev]) -> String {
+    format!(
+        "invalid mark time {spec:?}: expected an exact mark name or NAME+SECONDS/NAME-SECONDS (marks: {})",
+        MarkList(script)
+    )
+}
+
 /// Which frames a headless run renders and dumps.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Timeline {
@@ -51,13 +67,13 @@ impl Timeline {
                 if let Ok(offset) = spec[i..].parse::<f64>() && offset.is_finite() {
                     let name = &spec[..i];
                     return mark(name).map(|t| (t + offset).max(0.0))
-                        .ok_or_else(|| format!("no mark {name:?} in the script (marks: {})", MarkList(script)));
+                        .ok_or_else(|| no_mark_err(name, script));
                 }
             }
             if spec.contains(['+', '-']) {
-                Err(format!("invalid mark time {spec:?}: expected an exact mark name or NAME+SECONDS/NAME-SECONDS (marks: {})", MarkList(script)))
+                Err(bad_mark_err(spec, script))
             } else {
-                Err(format!("no mark {spec:?} in the script (marks: {})", MarkList(script)))
+                Err(no_mark_err(spec, script))
             }
         };
         let fps = if args.fps > 0.0 { args.fps } else { 1.0 };

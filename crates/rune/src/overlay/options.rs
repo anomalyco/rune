@@ -381,6 +381,8 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
     pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
     pub(crate) wayland_surface: WaylandSurface,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) prewarm_shaders: Option<Vec<crate::ShaderSpec>>,
     pub(crate) scenes: &'static [(&'static str, fn(&mut T))],
 }
 

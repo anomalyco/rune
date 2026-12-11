@@ -67,7 +67,8 @@ pub(super) struct OpacityTrackSlot {
     pub(super) kind: SlotKind,
     descendants: Vec<(usize, f32, f32, bool)>,
     invalidated_keep: bool,
-    has_rewind_target: bool,
+    pub(super) has_rewind_target: bool,
+    rewind_exact: bool,
 }
 
 pub(super) struct OpacityPlan {
@@ -233,6 +234,22 @@ impl OpacityTrackSlot {
         let next = self.pinh_opacity * ratio;
         if next.is_finite() { self.hit_scale = next; }
     }
+
+    pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+        if !self.has_rewind_target {
+            return;
+        }
+        let n = &nodes[self.node];
+        if n.key.is_some() || n.trace_name.is_some() {
+            out.push(self.node);
+        }
+        for &(child, _, _, _) in &self.descendants {
+            let m = &nodes[child];
+            if m.key.is_some() || m.trace_name.is_some() {
+                out.push(child);
+            }
+        }
+    }
 }
 
 impl paint_state::PaintState {
@@ -296,13 +313,18 @@ impl paint_state::PaintState {
         let root_inh = self.inh_scratch[ot.node];
         let hit_scale = if root_inh.hit_opacity == root_inh.opacity { ot.pinh_opacity } else { root_inh.hit_opacity / ot.painted_v };
         if !hit_scale.is_finite() { return; }
+        let rewind_exact = !has_rewind_target
+            || (ot.pinh_opacity == 1.0
+                && descendants.iter().all(|&(j, op_scale, _, _)| {
+                    !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
+                }));
         self.keep.cycles.track_slots.push(OpacityTrackSlot {
             node: ot.node, node_id: ot.node_id, end: ot.end, source: ot.source,
             layer_opacity: ot.layer_opacity, pinh_paint_opacity: ot.pinh_paint_opacity,
             pinh_opacity: ot.pinh_opacity, hairline_alpha: 1.0, fold_scale: 1.0,
             from_folded_layer, must_stay_isolated: ot.layer_opacity >= 1.0,
             o_side_lock: None, leaf_alpha: None, hit_scale, scales_paint_opacity: false,
-            kind, descendants, invalidated_keep: false, has_rewind_target,
+            kind, descendants, invalidated_keep: false, has_rewind_target, rewind_exact,
         });
     }
 }
@@ -399,7 +421,7 @@ impl RuntimeCore {
                     && q.fill.map(f32::to_bits) == info.fill_base.map(|c| (c * info.o).to_bits())
             };
         let kind = if plain_rect {
-            SlotKind::Rect { at: info.primitive_start, ink: info.fill_base, rect: self.instances[info.primitive_start].rect }
+            SlotKind::Rect { at: info.primitive_start, ink: info.fill_base, ink_opaque: info.fill_base, rect: self.instances[info.primitive_start].rect }
         } else {
             let mut items = Vec::with_capacity(inst_end.saturating_sub(info.primitive_start));
             for idx in info.primitive_start..inst_end {
@@ -420,12 +442,13 @@ impl RuntimeCore {
         let pinh_opacity = if info.base_own > 0.0 { info.base_opacity / info.base_own } else { return };
         if !pinh_opacity.is_finite() { return; }
         let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
+        let rewind_exact = !has_rewind_target || pinh_opacity == 1.0;
         self.paint.keep.cycles.track_slots.push(OpacityTrackSlot {
             node: info.node, node_id: n.id, end, source, layer_opacity: 1.0,
             pinh_paint_opacity: info.pinh_paint_opacity, pinh_opacity, hairline_alpha: info.hairline_alpha,
             fold_scale: 1.0, from_folded_layer: false, must_stay_isolated: false,
             o_side_lock, leaf_alpha, hit_scale: pinh_opacity, scales_paint_opacity: true,
-            kind, descendants: Vec::new(), invalidated_keep: false, has_rewind_target,
+            kind, descendants: Vec::new(), invalidated_keep: false, has_rewind_target, rewind_exact,
         });
     }
 
@@ -538,12 +561,11 @@ impl RuntimeCore {
             }
         }
         if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
-            && let Some(rewind) = self.motion.rewind()
-            && !rewind.is_paused()
+            && self.motion.rewind().is_some_and(|r| !r.is_paused())
         {
             let slots = &self.paint.keep.cycles.track_slots;
             for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
-                if slots[idx].has_rewind_target {
+                if slots[idx].has_rewind_target && !slots[idx].rewind_exact {
                     return Err("rewind: keyed opacity");
                 }
             }

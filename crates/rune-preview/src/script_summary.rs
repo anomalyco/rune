@@ -14,13 +14,13 @@ use super::manifest::{ActionStep, MAX_ACTIONS, MAX_MANIFEST_BYTES, MAX_TEXT_FIEL
 /// `{"type": "key", "name": "..."}`.
 pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
     if raw.len() > MAX_MANIFEST_BYTES {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "script JSON size {} exceeds maximum {MAX_MANIFEST_BYTES}",
             raw.len()
-        ));
+        )));
     }
-    let parsed: Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid action script JSON: {e}"))?;
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|e| invalid(format_args!("invalid action script JSON: {e}")))?;
     let items = match &parsed {
         Value::Array(arr) => arr,
         Value::Object(map) => map
@@ -32,27 +32,27 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
         }
     };
     if items.len() > MAX_ACTIONS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "script contains {} events, exceeding maximum {MAX_ACTIONS}",
             items.len()
-        ));
+        )));
     }
 
     let mut steps = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let obj = item
             .as_object()
-            .ok_or_else(|| format!("script event [{index}] must be a JSON object"))?;
+            .ok_or_else(|| invalid(format_args!("script event [{index}] must be a JSON object")))?;
         let t_secs = match obj.get("t") {
             None | Some(Value::Null) => 0.0,
             Some(v) => v
                 .as_f64()
-                .ok_or_else(|| format!("script event [{index}] \"t\" must be a number"))?,
+                .ok_or_else(|| invalid(format_args!("script event [{index}] \"t\" must be a number")))?,
         };
         if !(t_secs.is_finite() && (0.0..=86_400.0).contains(&t_secs)) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "script event [{index}] \"t\" must be in 0..=86400 seconds; got {t_secs}"
-            ));
+            )));
         }
         let target = ["target", "key", "focus_key", "path", "selector", "window"]
             .into_iter()
@@ -162,4 +162,11 @@ fn bound_slow(mut cleaned: String) -> String {
         cleaned.truncate(end);
     }
     cleaned
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

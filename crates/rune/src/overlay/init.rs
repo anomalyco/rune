@@ -114,6 +114,7 @@ impl OverlayCore {
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_shaders: Vec::new(),
             terminal_loss: crate::render::loss_latch::TerminalLoss::new(
                 crate::GpuLossPolicy::Recover,
                 None,

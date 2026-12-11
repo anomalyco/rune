@@ -347,6 +347,47 @@ impl CaretBlink {
         matches!(self.state, BlinkState::Pulsing { .. })
     }
 
+    /// Active smooth pulse parameters `(target, started, period)` when currently `Pulsing`.
+    #[inline]
+    pub(in crate::runtime) fn pulsing_state(&self) -> Option<(CaretFingerprint, f64, f64)> {
+        match self.state {
+            BlinkState::Pulsing { target, started, period, .. } => Some((target, started, period)),
+            _ => None,
+        }
+    }
+
+    /// Purely computes the next smooth pulse opacity at `now` for `(target, period)` if the
+    /// machine is still in `Pulsing` and has not reached `IDLE_TIMEOUT_SECS`; returns `None` when
+    /// an ordinary frame is needed (state mismatch, backwards clock, or idle-timeout transition to
+    /// `Resting`).
+    #[inline]
+    pub(in crate::runtime) fn peek_pulse_alpha(
+        &self,
+        target: CaretFingerprint,
+        expected_started: f64,
+        period: f64,
+        now: f64,
+    ) -> Option<f32> {
+        if !now.is_finite() || !period.is_finite() || period <= 0.0 {
+            return None;
+        }
+        let BlinkState::Pulsing { target: prev, started, period: prev_period, .. } = self.state else {
+            return None;
+        };
+        if prev != target
+            || (started - expected_started).abs() > EPS
+            || (prev_period - period).abs() > EPS
+            || now + EPS < started
+        {
+            return None;
+        }
+        let elapsed = (now - started).max(0.0);
+        if elapsed + EPS >= IDLE_TIMEOUT_SECS {
+            return None;
+        }
+        Some(pulse_alpha(elapsed, period))
+    }
+
     /// Whether `node` is the currently tracked blinking/pulsing caret target (so `CacheLayer`
     /// keeps it live).
     #[inline]

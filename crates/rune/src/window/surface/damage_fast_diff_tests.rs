@@ -339,3 +339,43 @@ fn fast_block_trim_and_skip_prefix_match_reference_across_alignments_and_lengths
         "overlapping repeated instances"
     );
 }
+
+#[test]
+fn plan_with_images_inline_matches_vec_plan_across_unchanged_partial_and_many() {
+    let size = (1280u32, 720u32);
+    let clear = [0.1, 0.1, 0.1, 1.0];
+    let atlas = GlyphAtlas::default();
+    let base: Vec<Instance> = (0..512)
+        .map(|i| mk_rect((i % 32) as f32 * 36.0 + 4.0, (i / 32) as f32 * 40.0 + 4.0, 12.0, 12.0, i as f32))
+        .collect();
+
+    let mut dmg_inline = Damage::default();
+    let mut dmg_vec = Damage::default();
+    assert_eq!(
+        dmg_inline.plan_with_images_and_whole_prefix_inline(None, &base, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0).plan.into_plan(),
+        dmg_vec.plan_with_images_and_whole_prefix(None, &base, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0).plan,
+    );
+
+    // Unchanged frame emits single [0, 0, 1, 1] inline rect matching Plan::Part.
+    let same_inline = dmg_inline.plan_with_images_and_whole_prefix_inline(Some(&base), &base, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0);
+    let same_vec = dmg_vec.plan_with_images_and_whole_prefix(Some(&base), &base, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0);
+    assert_eq!(same_inline.plan.into_plan(), same_vec.plan);
+    assert_eq!(same_inline.first_dirty_image, same_vec.first_dirty_image);
+
+    // Two disjoint edits stay inline partial with exact parity.
+    let mut moved = base.clone();
+    moved[3] = mk_rect(112.0, 4.0, 12.0, 12.0, 9001.0);
+    moved[400] = mk_rect(580.0, 484.0, 12.0, 12.0, 9002.0);
+    let part_inline = dmg_inline.plan_with_images_and_whole_prefix_inline(Some(&base), &moved, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0);
+    let part_vec = dmg_vec.plan_with_images_and_whole_prefix(Some(&base), &moved, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0);
+    assert_eq!(part_inline.plan.into_plan(), part_vec.plan);
+
+    // >256 changed rects exercises cluster_many_inline with exact parity.
+    let mut many = base.clone();
+    for (i, slot) in many[..300].iter_mut().enumerate() {
+        *slot = mk_rect((i % 32) as f32 * 36.0 + 4.0, (i / 32) as f32 * 40.0 + 4.0, 12.0, 12.0, 5000.0 + i as f32);
+    }
+    let many_inline = dmg_inline.plan_with_images_and_whole_prefix_inline(Some(&moved), &many, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0);
+    let many_vec = dmg_vec.plan_with_images_and_whole_prefix(Some(&moved), &many, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0);
+    assert_eq!(many_inline.plan.into_plan(), many_vec.plan);
+}

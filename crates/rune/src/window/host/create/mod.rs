@@ -41,7 +41,11 @@ mod a11y;
 mod first_frame;
 mod gpu;
 mod plan;
+mod recovery;
 mod surface;
+
+#[cfg(test)]
+mod reattach_tests;
 
 #[cfg(test)]
 pub(in crate::window) use gpu::{DcompHandoverPlan, dcomp_handover_plan};
@@ -50,8 +54,15 @@ pub(in crate::window) use plan::{macos_defers_initial_show, x11_defers_initial_s
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
+#[cfg(target_os = "windows")]
+pub(in crate::window) use recovery::{HandoverStatus, handle_rebind_commit_failure};
+pub(in crate::window) use recovery::{
+    RecoveryGate, TerminalSurfaceRetry, charge_terminal_surface_retry, recovery_gate,
+};
 #[allow(unused_imports)] // named in `Host::reattach` and handover paths
-pub(in crate::window) use surface::{ReattachError, evict_stale_gpu_pool, install_gpu};
+pub(in crate::window) use surface::{
+    ReattachError, apply_reattach_failure_render_tier, evict_stale_gpu_pool, install_gpu,
+};
 pub(in crate::window::host) use surface::set_window_alpha;
 
 impl Host {
@@ -223,7 +234,15 @@ impl Host {
         let mut drop_target = crate::platform::macos::drop::install(&window);
         if self.options.click_through {
             if let Err(error) = window.set_cursor_hittest(false) {
-                eprintln!("click-through unavailable for {}: {error}", self.native_handle.key());
+                let key = self.native_handle.key();
+                eprintln!("click-through unavailable for {key}: {error}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(key),
+                    format!("click-through unavailable: {error}"),
+                );
             }
             #[cfg(target_os = "windows")]
             crate::platform::win32::apply_window_styles(&window, &self.windows_window);
@@ -369,7 +388,15 @@ impl Host {
         let (config, (), renderer) = configured;
         let actual_transparent = self.options.transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
         if self.options.transparent && !actual_transparent {
-            eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
+            let key = self.native_handle.key();
+            eprintln!("transparency unavailable for {key}; using an opaque window");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                Some(key),
+                "transparency unavailable; using an opaque window",
+            );
         }
         self.app.rt_mut().set_transparent(actual_transparent);
         let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
@@ -500,7 +527,9 @@ impl Host {
                 None => handover::SurfaceMode::Gpu,
             };
             let last_maximized = window.is_maximized();
+            #[cfg(feature = "media")]
             let mut video_layers = crate::window::win32::video_layer::VideoLayers::default();
+            #[cfg(feature = "media")]
             video_layers.hold_premultiplied(handover::hold_premultiplied(
                 self.options.transparent,
                 gpu.adapter.get_info().vendor,
@@ -518,7 +547,18 @@ impl Host {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
-            Native { cloak, frame, slot, mode, a11y_start, last_maximized, video_layers, native_views, ..Default::default() }
+            Native {
+                cloak,
+                frame,
+                slot,
+                mode,
+                a11y_start,
+                last_maximized,
+                #[cfg(feature = "media")]
+                video_layers,
+                native_views,
+                ..Default::default()
+            }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let native = Native {
@@ -542,6 +582,7 @@ impl Host {
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let native = Native::default();
+        let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
         let initial_mode = if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu) {
             crate::gpu::fallback::GpuMode::Software
         } else {
@@ -573,6 +614,7 @@ impl Host {
         });
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        self.app.rt_mut().set_render_tier(gpu_tier);
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);

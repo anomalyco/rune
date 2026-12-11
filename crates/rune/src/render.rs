@@ -89,7 +89,7 @@ mod image_p3_tests;
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 #[path = "render/native_surface_tests.rs"]
 mod native_surface;
 #[cfg(test)]
@@ -131,6 +131,8 @@ pub(crate) use surface_setup::format_window_setup_error;
 pub(crate) use surface_setup::with_wine_hwnd_hint;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warm_machine::ShutdownOutcome;
+#[cfg(target_os = "linux")]
+pub(crate) use warm_machine::WarmOutcome;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::{live_surface_gpu, park_gpu, surface_gpu};
 pub use warmup::{prewarm_gpu_with, shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with};
@@ -158,6 +160,7 @@ pub use rune_render::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render::PINNED_KINDS;
 pub use rune_render::PrewarmEffects;
+pub use rune_render::RenderTier;
 pub use rune_render::RendererKind;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(unused_imports))]
@@ -169,7 +172,8 @@ pub(crate) use rune_render::corner_extent;
 pub(crate) use rune_render::damage_restore_via_copy;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
-#[cfg(any(target_os = "windows", test))]
+pub(crate) use rune_render::PaintSurfaceDraw;
+#[cfg(all(feature = "media", any(target_os = "windows", test)))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub(crate) use rune_render::isolated_surfaces;
 #[cfg(not(target_arch = "wasm32"))]
@@ -236,6 +240,20 @@ pub mod metal {
     pub use crate::gpu::metal::{
         Obj, Owner, raw_device, signal_event_on_finish, texture_from_raw, wait_for_event,
     };
+}
+
+/// Classifies an attached GPU adapter into [`RenderTier::HardwareGpu`] or
+/// [`RenderTier::SoftwareGpu`] using its actual adapter identity (never OS heuristics or
+/// remote-session transport).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn render_tier_for_adapter(info: &wgpu::AdapterInfo) -> RenderTier {
+    #[cfg(not(target_arch = "wasm32"))]
+    let software = crate::gpu::pick::is_software_info(info);
+    #[cfg(target_arch = "wasm32")]
+    let software = crate::gpu::fallback::is_software_adapter(info)
+        || crate::gpu::present_policy::is_dx12_warp(info);
+    RenderTier::for_gpu(software)
 }
 
 /// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, or browser

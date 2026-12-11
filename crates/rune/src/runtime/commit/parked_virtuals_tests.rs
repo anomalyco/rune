@@ -880,7 +880,7 @@ fn virtuals_and_scene_gauges_track_active_parked_and_rest_bytes() {
         if s.tab == 0 {
             col().key("root").size(400.0, 300.0).child(
                 col().key("scroll").size(400.0, 300.0).scroll(ScrollSpec { stick_bottom: false }).child(
-                    col().key("rows").w_full().virtual_rows(
+                    col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
                         s.rows,
                         24.0,
                         |_: &App, i| Cow::Owned(format!("row-key-payload-{i:05}")),

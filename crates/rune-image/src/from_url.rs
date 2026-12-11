@@ -192,6 +192,18 @@ pub(super) async fn land_in_slices(
     if !keep_going() {
         return None;
     }
+    if !limits.mips() {
+        let (mip0, _) = match super::mips::build_mip0(w, h, &bytes) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(named(e))),
+        };
+        return Some(Ok(Decoded {
+            mips: crate::MipChain::from_mip0_only(mip0),
+            motion: None,
+            intrinsic,
+            gamut: crate::ColorGamut::Srgb,
+        }));
+    }
     let mut steps = match super::mips::MipSteps::new(w, h, &bytes) {
         Ok(steps) => steps,
         Err(e) => return Some(Err(named(e))),
@@ -268,6 +280,19 @@ pub(super) async fn fetch_and_land_in_slices(
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, state, keep_going).await
+}
+
+/// Fetches `url` and decodes it under `limits` (`ImageCache::file_with_limits` on web).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) async fn fetch_and_land_with_limits_in_slices(
+    url: &str,
+    px: u32,
+    limits: ImageLimits,
+    state: &std::sync::Weak<crate::State>,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    let allow_anim = animated::web::allow_browser_animation(None, limits);
+    fetch_and_land_in_slices_with_limits(url, px, None, limits, allow_anim, state, keep_going).await
 }
 
 /// Fetches `url` and decodes it scaled to `max_px` under `limits` (`ImageCache::file_scaled` /
@@ -482,10 +507,17 @@ async fn decode_animated_in_browser(
             Ok(v) => v,
             Err(e) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
         };
-        let mips = match mip_chain_in_slices(fw, fh, &rgba, keep_going).await {
-            Some(Ok(decoded)) => decoded.mips,
-            Some(Err(e)) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
-            None => return AnimatedBrowserOutcome::Cancelled,
+        let mips = if limits.mips() {
+            match mip_chain_in_slices(fw, fh, &rgba, keep_going).await {
+                Some(Ok(decoded)) => decoded.mips,
+                Some(Err(e)) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
+                None => return AnimatedBrowserOutcome::Cancelled,
+            }
+        } else {
+            match crate::mips::build_mip0(fw, fh, &rgba) {
+                Ok((mip0, _)) => crate::MipChain::from_mip0_only(mip0),
+                Err(e) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
+            }
         };
         drop(rgba);
         if builder.push_frame(duration_us, mips) != BrowserFrameStep::Continue {

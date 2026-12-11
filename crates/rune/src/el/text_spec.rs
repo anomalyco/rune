@@ -292,6 +292,22 @@ impl TextSpec {
 
     /// Borrowed read-only layout inputs over an already-resolved `content` slice.
     pub(crate) fn as_text_input_for<'a>(&'a self, content: &'a str, scale: f32, input: bool) -> crate::text::TextInput<'a> {
+        self.as_text_input_with_key(content, self.shape_key_for(content, scale), input)
+    }
+
+    /// Borrowed read-only layout inputs for auxiliary text (such as a field's placeholder) whose
+    /// bytes differ from this spec's shape-keyed content. Leaves `shape_key` unset without
+    /// consulting [`Self::shape_key_for`], drops content-indexed spans, clears `redacted`, and
+    /// applies `style`.
+    pub(crate) fn as_text_input_unkeyed<'a>(&'a self, content: &'a str, style: TextStyle) -> crate::text::TextInput<'a> {
+        let mut out = self.as_text_input_with_key(content, None, false);
+        out.spans = &[];
+        out.style = style;
+        out.redacted = false;
+        out
+    }
+
+    fn as_text_input_with_key<'a>(&'a self, content: &'a str, shape_key: Option<u64>, input: bool) -> crate::text::TextInput<'a> {
         crate::text::TextInput {
             content,
             spans: if self.spans.proof().is_paint_only_and_disjoint() { &[] } else { &self.spans },
@@ -310,7 +326,7 @@ impl TextSpec {
             hanging_indent: self.cold.hanging_indent,
             line_layouts: &self.cold.line_layouts,
             style: self.style,
-            shape_key: self.shape_key_for(content, scale),
+            shape_key,
             wrap_anywhere: self.wrap_anywhere(),
             pretty: self.pretty(),
             total_fit: self.total_fit(),

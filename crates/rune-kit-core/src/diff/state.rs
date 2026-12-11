@@ -8,16 +8,18 @@ use std::rc::Rc;
 use super::copy::CopySide;
 use super::edit::Editing;
 use super::{DiffMode, FileDiff, LineRef, Side};
-use crate::line_selection::{Column, LineEvent, LinePoint, LineSelection, Lines};
+use crate::line_selection::{LinePoint, LineSelection, Lines};
 use crate::syntax::Highlighter;
 
 mod chunks;
 mod cursor;
+mod display;
 mod edit;
 mod layout;
 mod measure;
 mod nav;
 mod prepared;
+mod selection;
 
 pub use cursor::DiffAction;
 pub use prepared::{DiffHighlightProvider, DiffRowKind, DiffRowMeta, PreparedDiff, ProvidedHighlights};
@@ -36,7 +38,7 @@ pub(crate) use layout::CompactDiffKey;
 use layout::DiffKeyKind;
 use layout::gaps_with_len;
 pub(crate) use measure::mono_advance;
-use prepared::{AttachedText, FileMetrics, GapEvent, GapFold, GapReveal, is_file_monotonic};
+use prepared::{AttachedText, FileMetrics, GapFold, is_file_monotonic};
 
 /// Selected lines of one file, from where the selection started to where it ends (either
 /// way round), as a click, shift-click or drag down the line numbers makes them.
@@ -346,24 +348,6 @@ impl DiffState {
     pub fn files_ptr(&self) -> usize {
         Rc::as_ptr(&self.files).addr()
     }
-    pub fn rev(&self) -> u64 {
-        self.rev
-    }
-    pub fn keys_rev(&self) -> u64 {
-        self.keys_rev
-    }
-    pub fn row_count(&self) -> usize {
-        self.rows.len()
-    }
-    pub fn visible_rows(&self) -> std::ops::Range<usize> {
-        self.visible_rows.clone()
-    }
-    pub fn sticky_file(&self) -> Option<usize> {
-        self.sticky()
-    }
-    pub fn sole_side(&self, file: usize) -> Option<Side> {
-        self.sole_sides.get(file).copied().flatten().or_else(|| self.files.get(file)?.sole_side())
-    }
 
     /// Removes and returns owned files (O(1) unwrap when uniquely owned, clones only when shared).
     pub fn take_files(&mut self) -> Vec<FileDiff> {
@@ -376,187 +360,6 @@ impl DiffState {
     /// (ready for off-UI drop with zero clones), or `None` when empty or shared.
     pub fn into_files(self) -> Option<Vec<FileDiff>> {
         Rc::try_unwrap(self.files).ok().filter(|v| !v.is_empty())
-    }
-
-    /// Restricts built rows to `file` (`None`: every file stacked).
-    pub fn show_only(&mut self, file: Option<usize>) {
-        let file = file.filter(|&f| f < self.files.len());
-        if self.only != file {
-            self.only = file;
-            self.set_selection(None);
-            self.cursor = None;
-            self.visible = file.unwrap_or(0);
-            self.reported = None;
-            self.visible_rows = 0..0;
-            self.rebuild();
-        }
-    }
-
-    pub fn only(&self) -> Option<usize> {
-        self.only
-    }
-
-    pub fn row_meta(&self, index: usize) -> Option<DiffRowMeta> {
-        let &r = self.rows.get(index)?;
-        let kind = match r {
-            Row::File(_) => DiffRowKind::FileHeader,
-            Row::Note(_) => DiffRowKind::FileNote,
-            Row::Gap { gap, .. } => DiffRowKind::Gap(gap as usize),
-            Row::Ctx { .. } | Row::Line { .. } | Row::Pair { .. } | Row::EditTail { .. } => DiffRowKind::Line,
-        };
-        Some(DiffRowMeta {
-            index,
-            file: r.file(),
-            kind,
-            old_line: self.row_line(r, Side::Old),
-            new_line: self.row_line(r, Side::New),
-        })
-    }
-
-    /// The index of the file at `path` (its new path, or old for a deleted file).
-    pub fn file_index(&self, path: &str) -> Option<usize> {
-        self.files.iter().position(|f| f.path() == path || f.old_path.as_deref() == Some(path))
-    }
-
-    /// The raw (unexpanded) text of `file`'s line `at` (`1`-based), from its stored whole text,
-    /// its hunks, or an unchanged range.
-    pub fn line_text(&self, file: usize, at: LineRef) -> Option<&str> {
-        self.side_line(file, at.side, at.line)
-    }
-
-    pub fn mode(&self) -> DiffMode {
-        self.mode
-    }
-
-    /// Switch between unified and split. Rows keep their keys where they can (unchanged and
-    /// removed lines), so a switch made in a handler that calls `Tx::motion` springs them to
-    /// their new places.
-    pub fn set_mode(&mut self, mode: DiffMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            self.rebuild();
-        }
-    }
-
-    /// In split mode, the one side `file` shows across the whole width, as a single column:
-    /// an added file's new side or a deleted file's old side ([`FileDiff::sole_side`]).
-    /// `None` in unified mode and for a file with both sides.
-    pub fn single_column(&self, file: usize) -> Option<Side> {
-        if self.mode != DiffMode::Split {
-            return None;
-        }
-        let side = self.sole_side(file)?;
-        if side == Side::Old && self.editing() == Some(file) {
-            return None;
-        }
-        Some(side)
-    }
-
-    pub fn wrap(&self) -> bool {
-        self.wrap
-    }
-    pub(crate) fn wraps(&self) -> bool {
-        self.wrap
-    }
-
-    pub fn set_wrap(&mut self, wrap: bool) {
-        if self.wrap != wrap {
-            self.wrap = wrap;
-            self.rev += 1;
-        }
-    }
-
-    /// Highlight code with `h` instead of the built-in highlighter.
-    pub fn set_highlighter(&mut self, h: Highlighter) {
-        self.highlighter = h;
-        self.chunks.borrow_mut().clear();
-        self.rev += 1;
-    }
-
-    /// Installs a non-blocking syntax highlight provider (disabling synchronous chunk lexing).
-    pub fn set_highlight_provider(&mut self, provider: Rc<dyn DiffHighlightProvider>) {
-        self.highlight_provider = Some(provider);
-        self.chunks.borrow_mut().clear();
-        self.rev = self.rev.wrapping_add(1);
-    }
-
-    pub fn clear_highlight_provider(&mut self) {
-        if self.highlight_provider.take().is_some() {
-            self.rev = self.rev.wrapping_add(1);
-        }
-    }
-
-    /// Bumps the view revision so rows re-query settled highlights without rebuilding rows.
-    pub fn invalidate_highlights(&mut self) {
-        self.rev = self.rev.wrapping_add(1);
-    }
-
-    pub fn collapsed(&self, file: usize) -> bool {
-        self.ui.get(file).is_some_and(|u| u.collapsed)
-    }
-
-    pub fn set_collapsed(&mut self, file: usize, collapsed: bool) {
-        if let Some(u) = self.ui.get_mut(file).filter(|u| u.collapsed != collapsed) {
-            u.collapsed = collapsed;
-            self.rebuild();
-        }
-    }
-
-    /// Whether `file` has whole text available (source-backed or attached) to expand context gaps.
-    pub fn can_expand(&self, file: usize) -> bool {
-        self.files.get(file).is_some_and(|f| f.expandable()) || self.attached_texts.contains_key(&file)
-    }
-
-    /// Lines of `file`'s unchanged range before hunk `gap` still hidden, when known.
-    pub fn hidden(&self, file: usize, gap: usize) -> Option<u32> {
-        let g = self.gaps.get(file)?.get(gap)?;
-        self.ui[file].folds[gap].hidden(g.len)
-    }
-
-    /// Whether `gap` of `file` is waiting on deferred whole-file text fetch.
-    pub fn gap_pending(&self, file: usize, gap: usize) -> bool {
-        self.ui.get(file).and_then(|u| u.folds.get(gap)).is_some_and(|f| matches!(f, GapFold::Pending { .. }))
-    }
-
-    /// Reveal more of `file`'s unchanged range before hunk `gap` (`hunks.len()`: after the
-    /// last). Does nothing without the file's whole text.
-    pub fn expand(&mut self, file: usize, gap: usize, how: Expand) {
-        if self.can_expand(file) {
-            let _ = self.step_gap(file, gap, GapEvent::Reveal(GapReveal::Step(how)));
-        }
-    }
-
-    /// Reveals `gap` by `how`, or marks it pending and returns `true` when deferred text fetch is needed.
-    pub fn request_expand(&mut self, file: usize, gap: usize, how: Expand) -> bool {
-        self.step_gap(file, gap, GapEvent::Reveal(GapReveal::Step(how)))
-    }
-
-    /// Reveals `EXPAND_STEP` lines from both ends of `gap`, or marks it pending and returns `true` for deferred fetch.
-    pub fn request_expand_around(&mut self, file: usize, gap: usize) -> bool {
-        self.step_gap(file, gap, GapEvent::Reveal(GapReveal::Around))
-    }
-
-    /// Expands or collapses every context gap across all files that have text available.
-    pub fn set_gaps_expanded(&mut self, expanded: bool) {
-        let ev = if expanded { GapEvent::ExpandAll } else { GapEvent::CollapseAll };
-        if (0..self.files.len()).fold(false, |any, f| any | self.step_file_gaps(f, ev)) {
-            self.rebuild();
-        }
-    }
-
-    fn step_gap(&mut self, file: usize, gap: usize, event: GapEvent) -> bool {
-        let Some(&g) = self.gaps.get(file).and_then(|gs| gs.get(gap)) else { return false };
-        let prev = self.ui[file].folds[gap];
-        if prev.hidden(g.len) == Some(0) && matches!(event, GapEvent::Reveal(_)) {
-            return false;
-        }
-        let last = gap + 1 == self.gaps[file].len();
-        let (next, needs_fetch) = prev.step(event, g.len, self.can_expand(file), gap == 0, last);
-        if next != prev {
-            self.ui[file].folds[gap] = next;
-            self.rebuild();
-        }
-        needs_fetch
     }
 
     pub fn annotations(&self) -> &[Annotation] {
@@ -590,132 +393,6 @@ impl DiffState {
         for (i, a) in self.annotations.iter().enumerate() {
             self.by_line.entry((a.file as u32, a.at.side, a.at.line)).or_default().push(i as u32);
         }
-    }
-
-    pub fn selection(&self) -> Option<LineRange> {
-        self.lines.selected().map(LineRange::from)
-    }
-
-    /// Select `sel`, ending any press on the line numbers.
-    pub fn set_selection(&mut self, sel: Option<LineRange>) {
-        let _ = self.lines.step(LineEvent::Set(sel.map(LineRange::lines)), |_| None);
-    }
-
-    /// The selected lines' text on the side the selection started on, one per line, without
-    /// numbers or markers: what copying the selection gives.
-    pub fn selected_text(&self) -> Option<String> {
-        let sel = self.selection()?;
-        let side = sel.start.side;
-        let (a, b) = self.selected_rows(&sel)?;
-        let mut out = Vec::new();
-        for r in a..=b {
-            if let Some(&row) = self.rows.get(r as usize)
-                && let Some(n) = self.row_line(row, side)
-            {
-                out.push(self.side_line(sel.file, side, n).unwrap_or_default().to_owned());
-            }
-        }
-        Some(out.join("\n"))
-    }
-
-    /// The selection's first and last rows.
-    fn selected_rows(&self, sel: &LineRange) -> Option<(u32, u32)> {
-        let a = self.row_of_line(sel.file, sel.start.side, sel.start.line)? as u32;
-        let b = self.row_of_line(sel.file, sel.end.side, sel.end.line)? as u32;
-        Some((a.min(b), a.max(b)))
-    }
-
-    /// Whether line `at` is in `sel`.
-    pub(crate) fn contains(&self, sel: &LineRange, at: LineRef) -> bool {
-        let Some((a, b)) = self.selected_rows(sel) else { return false };
-        self.row_of_line(sel.file, at.side, at.line).is_some_and(|r| (a..=b).contains(&(r as u32)))
-    }
-
-    /// Whether row `r`'s line on `side` is selected.
-    pub(crate) fn row_selected(&self, r: usize, side: Option<Side>) -> bool {
-        let Some(sel) = self.selection() else { return false };
-        let Some((a, b)) = self.selected_rows(&sel) else { return false };
-        if self.rows[r].file() != sel.file || !(a as usize..=b as usize).contains(&r) {
-            return false;
-        }
-        side.is_none_or(|s| s == sel.start.side || s == sel.end.side)
-    }
-
-    /// A press on line `at`'s number: a new selection, or with `shift` one extended to it.
-    /// Pressing the one selected line clears it on release, unless the press drags.
-    pub(crate) fn press_line(&mut self, file: usize, at: LineRef, shift: bool) {
-        self.cursor_before_drag = self.cursor;
-        let point = DiffLine { file, at };
-        let event = LineEvent::Press { at: point, column: Column::Numbers, shift };
-        let mut lines = std::mem::take(&mut self.lines);
-        let _ = lines.step(event, |p| self.row_of_line(p.file, p.at.side, p.at.line).map(|r| r as u32));
-        self.lines = lines;
-        if self.cursor_valid(point) {
-            self.cursor = Some(point);
-            self.cursor_side = at.side;
-        }
-    }
-    /// The pointer, dragging from a line number, reached line `at`.
-    pub(crate) fn drag_to(&mut self, file: usize, at: LineRef) {
-        let point = DiffLine { file, at };
-        let _ = self.lines.step(LineEvent::Move { at: point }, |_| None);
-        if self.lines.tracking() && self.cursor_valid(point) {
-            self.cursor = Some(point);
-            self.cursor_side = at.side;
-        }
-    }
-
-    /// The press on the line numbers ended: the selection it leaves.
-    pub(crate) fn release_line(&mut self) -> Option<LineRange> {
-        self.cursor_before_drag = None;
-        let _ = self.lines.step(LineEvent::Release, |_| None);
-        self.selection()
-    }
-
-    pub(crate) fn cancel_line(&mut self) {
-        self.cursor = self.cursor_before_drag.take();
-        if let Some(c) = self.cursor {
-            self.cursor_side = c.at.side;
-        }
-        let _ = self.lines.step(LineEvent::Cancel, |_| None);
-    }
-    pub(crate) fn unselecting(&self) -> Option<LineRange> {
-        if let LineSelection::Unselecting { line } = self.lines { Some(LineRange::from(line)) } else { None }
-    }
-    pub(crate) fn tap_code_line(&mut self, file: usize, at: LineRef) {
-        let p = DiffLine { file, at };
-        let _ = self.lines.step(LineEvent::Press { at: p, column: Column::Text, shift: false }, |_| None);
-        let _ = self.lines.step(LineEvent::Release, |_| None);
-        if self.cursor_valid(p) {
-            (self.cursor, self.cursor_side) = (Some(p), at.side);
-        }
-    }
-
-    pub(crate) fn copy_side(&self) -> Side {
-        self.copy.side()
-    }
-
-    /// The pointer entered or left a line's text on `side`: text selection then copies that
-    /// side. A held press keeps the cell it started in entered, so dragging across to the
-    /// other side doesn't switch.
-    /// Notes the pointer entering or leaving a line's code; returns whether that changed the
-    /// side a selection copies, the only part the view reads.
-    pub(crate) fn hover_text(&mut self, side: Side, cell: &str, inside: bool) -> bool {
-        self.copy.step(side, cell, inside)
-    }
-
-    /// The digits `file`'s line numbers take.
-    pub(crate) fn digits(&self, file: usize) -> u32 {
-        self.digits.get(file).copied().unwrap_or(3)
-    }
-    pub(crate) fn resolved_mono_advance(&self) -> f32 {
-        let a = self.mono_adv.get();
-        if a > 0.0 { a } else { mono_advance(rune::TextStyle::new(13.0 * self.text_scale.get(), 400.0).mono()) }
-    }
-
-    /// Live horizontal offset `[-scroll_x, 0]` shared by unwrapped split code cells.
-    pub(crate) fn split_scroll_x(&self) -> &rune::Live<[f32; 2]> {
-        &self.split_scroll_x
     }
 }
 

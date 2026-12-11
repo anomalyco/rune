@@ -242,13 +242,12 @@ impl HeadlessDiff {
                         let Some(row) = st.visible_rows().get(i) else {
                             return el();
                         };
-                        let key = row.element_key(&prefix_b);
                         let mut node = match &render_row {
                             Some(r) => r(s, i, row),
                             None => el(),
                         };
                         if node.key_ref().is_none() {
-                            node = node.key(key);
+                            node = node.key(row.element_key(&prefix_b));
                         }
                         node
                     },

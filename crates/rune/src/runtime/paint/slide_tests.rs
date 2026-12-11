@@ -790,3 +790,171 @@ fn arm_loop_rebuilds_loop_units_so_overlapping_cycle_does_not_erase_moved_marque
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn counter_slide_short_label_sweeps_via_loop_step_with_parity_and_long_text_stays_culled() {
+    struct SheenSt {
+        label: String,
+        text_w: f32,
+    }
+    fn sheen_view(s: &SheenSt, _: &mut Cx<SheenSt>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        // Narrow 60 pt sheen sweeps +120 pt across the stationary text (`60 * 2.0 == 120 pt`);
+        // counter child of width `text_w` slides `-120 / text_w` so net content motion is 0.
+        let band = LoopSpec::slide(1.0, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+        let counter =
+            LoopSpec::slide(1.0, [0.0, 0.0], [-120.0 / s.text_w, 0.0]).easing(Easing::LINEAR);
+        el().size(320.0, 48.0).child(
+            el().absolute(20.0, 12.0)
+                .size(60.0, 24.0)
+                .clip_fade(14.0, 0.0, 14.0, 0.0)
+                .looping(band)
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(s.text_w, 24.0)
+                        .looping(counter)
+                        .child(
+                            text(s.label.clone())
+                                .font(font)
+                                .color(Color::WHITE)
+                                .w(s.text_w)
+                                .nowrap(),
+                        ),
+                ),
+        )
+    }
+
+    // 1. Short label (<= 128 glyphs): full sheen sweep succeeds on every `loop_step` across both
+    //    initial TextQuads miss and cached hits with bit-exact `RUNE_LOOP_CHECK` parity.
+    let short_label = "Thinking through the next step in the plan...".to_owned();
+    for scale in [1.0f32, 1.5] {
+        let make = || {
+            let mut rt = Runtime::new(
+                SheenSt {
+                    label: short_label.clone(),
+                    text_w: 240.0,
+                },
+                sheen_view,
+                (320.0, 48.0),
+                Env::new(true, scale),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.frame(0.0);
+            rt
+        };
+        let (mut fast, mut checked) = (make(), make());
+        fast.wall_start = Some(crate::time::now());
+        let paints0 = fast.core().paint_count();
+        let initial_glyphs = fast
+            .instances
+            .iter()
+            .filter(|q| q.params[1] == KIND_GLYPH)
+            .count();
+        assert!(
+            initial_glyphs >= 30,
+            "scale={scale}: short counter-slide label must emit all visible outer-clipped glyphs (got {initial_glyphs})"
+        );
+        for q in fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH) {
+            assert!(
+                q.clip[2] - q.clip[0] <= 60.0 * scale + 1.0,
+                "scale={scale}: emitted glyph must still carry the narrow moving sheen clip: {:?}",
+                q.clip
+            );
+        }
+
+        let dt = 0.045;
+        for step in 1..=20 {
+            let patched = fast.core_mut().loop_step(dt).unwrap_or_else(|why| {
+                panic!("scale={scale} step={step}: short counter-slide must not refuse loop_step: {why}")
+            });
+            assert!(!patched.is_empty());
+
+            // Bit-exact `RUNE_LOOP_CHECK` parity at the exact same instant (exercises TextQuads
+            // hit path on step >= 1 as `checked.frame(dt)` runs ordinary paint every step).
+            assert_eq!(
+                checked.core_mut().loop_step_checked(dt),
+                Err("checked against an ordinary frame"),
+                "scale={scale} step={step}: loop_step_checked must accept short counter-slide"
+            );
+            checked.frame(dt);
+            assert_eq!(
+                checked.core_mut().loop_checked(),
+                Some((0, 0.0)),
+                "scale={scale} step={step}: short counter-slide loop_step must match ordinary paint bit-for-bit"
+            );
+        }
+        assert_eq!(
+            fast.core().paint_count(),
+            paints0,
+            "scale={scale}: full sheen sweep must not trigger ordinary paints"
+        );
+    }
+
+    // 2. Long text (> 128 glyphs): stays safely culled against the narrow moving sheen clip.
+    let long_label = "abcdefghij".repeat(20);
+    let mut long_rt = Runtime::new(
+        SheenSt {
+            label: long_label,
+            text_w: 1600.0,
+        },
+        sheen_view,
+        (320.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    long_rt.set_system_reduced_motion(false);
+    long_rt.frame(0.0);
+    let long_glyphs = long_rt
+        .instances
+        .iter()
+        .filter(|q| q.params[1] == KIND_GLYPH)
+        .count();
+    assert!(
+        long_glyphs > 0 && long_glyphs < 100,
+        "long (> 128 glyph) counter-slide text must remain culled against the narrow sheen (got {long_glyphs})"
+    );
+    long_rt.wall_start = Some(crate::time::now());
+    assert_eq!(
+        long_rt.core_mut().loop_step(0.1),
+        Err("a slide shows or hides something"),
+        "long (> 128 glyph) counter-slide text must still refuse when glyphs cross the sheen edge"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn counter_slide_rejects_truncated_and_elided_text_without_unclipping() {
+    fn trunc_sheen_view(use_fade: &bool, _: &mut Cx<bool>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        let band = LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]).easing(Easing::LINEAR);
+        let counter = LoopSpec::slide(1.0, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR);
+        let mut lbl = text("A long label that must stay truncated inside its box")
+            .font(font)
+            .color(Color::WHITE)
+            .w(80.0);
+        lbl = if *use_fade { lbl.truncate_fade() } else { lbl.truncate() };
+        el().size(320.0, 48.0).child(
+            el().absolute(20.0, 12.0)
+                .size(60.0, 24.0)
+                .clip_fade(10.0, 0.0, 10.0, 0.0)
+                .looping(band)
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(120.0, 24.0)
+                        .looping(counter)
+                        .child(lbl),
+                ),
+        )
+    }
+
+    for use_fade in [false, true] {
+        let mut rt = Runtime::new(use_fade, trunc_sheen_view, (320.0, 48.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.core_mut().loop_step_checked(0.05),
+            Err("a slide over input"),
+            "use_fade={use_fade}: truncated/elided text inside counter-slide must be rejected by slide_fits"
+        );
+    }
+}

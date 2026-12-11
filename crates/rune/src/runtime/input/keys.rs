@@ -136,10 +136,27 @@ impl RuntimeCore {
             return Handled;
         }
         if self.element_key_preview(app, ev, one, layer_scope) { self.cancel_pending_keymap(); return Handled; }
-        if !composing && !app.playground_typing() && let Some(outcome) = self.route_keymap_key(app, ev, repeat, one, layer_scope) {
+        let mut tried_actions = keymap::TriedKeymapHandlers::new();
+        if !composing
+            && !app.playground_typing()
+            && let Some(outcome) =
+                self.route_keymap_key(app, ev, repeat, one, layer_scope, &mut tried_actions)
+        {
             return outcome;
         }
-        self.route_key_after_keymap_with_commands(app, ev, repeat, commands, one, layer_scope, shown, app_first)
+        let allow_fallback = !composing && !app.playground_typing();
+        self.route_key_after_keymap_with_commands(
+            app,
+            ev,
+            repeat,
+            commands,
+            one,
+            layer_scope,
+            shown,
+            app_first,
+            allow_fallback,
+            &mut tried_actions,
+        )
     }
 
     /// Remainder of `route_key_inner` after the opt-in [`crate::Keymap`] engine, also called when
@@ -155,8 +172,38 @@ impl RuntimeCore {
         shown: bool,
         app_first: bool,
     ) -> input::KeyOutcome {
+        let mut tried = keymap::TriedKeymapHandlers::new();
+        self.route_key_after_keymap_with_fallback(
+            app, ev, repeat, one, layer_scope, shown, app_first, false, &mut tried,
+        )
+    }
+
+    /// Like [`Self::route_key_after_keymap`], controlling whether opt-in
+    /// [`crate::ActionScope::WindowFallback`] bindings may run if focus-local handlers decline.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn route_key_after_keymap_with_fallback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        one: &mut Tx,
+        layer_scope: Option<usize>,
+        shown: bool,
+        app_first: bool,
+        allow_window_fallback: bool,
+        tried_actions: &mut keymap::TriedKeymapHandlers,
+    ) -> input::KeyOutcome {
         self.route_key_after_keymap_with_commands(
-            app, ev, repeat, &crate::edit::KeyCommands::default(), one, layer_scope, shown, app_first,
+            app,
+            ev,
+            repeat,
+            &crate::edit::KeyCommands::default(),
+            one,
+            layer_scope,
+            shown,
+            app_first,
+            allow_window_fallback,
+            tried_actions,
         )
     }
 
@@ -171,8 +218,10 @@ impl RuntimeCore {
         layer_scope: Option<usize>,
         shown: bool,
         app_first: bool,
+        allow_window_fallback: bool,
+        tried_actions: &mut keymap::TriedKeymapHandlers,
     ) -> input::KeyOutcome {
-        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+        use input::KeyOutcome::Handled;
         let physical_key = one.physical_key;
         if self.element_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = None;
@@ -292,6 +341,28 @@ impl RuntimeCore {
         if let Some(layer) = layer_scope && !layer_tried && self.run_key_layer(app, layer, ev, one) {
             return Handled;
         }
+        if allow_window_fallback
+            && let Some(outcome) =
+                self.route_keymap_window_fallback(app, ev, repeat, one, layer_scope, tried_actions)
+        {
+            return outcome;
+        }
+        self.route_key_after_window_fallback(app, ev, repeat, one, app_first)
+    }
+
+    /// Post-fallback tail of `route_key_after_keymap_with_commands`, also used when replaying a
+    /// buffered [`crate::ActionScope::WindowFallback`] prefix stroke that already passed through
+    /// focus-local handlers before buffering.
+    pub(in crate::runtime) fn route_key_after_window_fallback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        one: &mut Tx,
+        app_first: bool,
+    ) -> input::KeyOutcome {
+        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+        let key_platform = self.kbd.key_platform;
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return Handled;
@@ -436,16 +507,22 @@ impl RuntimeCore {
     /// another view paged there routes the key itself with `Tx::scroll_page`.
     pub(in crate::runtime) fn page_scroll(&mut self, app: &dyn AppDriver, ev: &KeyEvent) -> bool {
         use crate::Key::*;
-        if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl { return false; }
+        if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.logo { return false; }
+        // A step's key (`Play::press`) pages only the stage, never the playground around it.
+        let staged = app.playground().is_some_and(|p| p.pressing());
         // A focused field in a virtual row that scrolled out has no node: page its list.
         let focused = self.kbd.focus.path().and_then(|path| {
             std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(head, _)| head))
                 .find_map(|p| self.tree.find_path(p, |_| true))
         });
-        if let Some(f) = focused && self.kbd.focus.is(&self.tree.nodes[f].path) && self.pageable(f) && self.scroller_key(f, ev) { return true; }
+        if let Some(f) = focused
+            && self.kbd.focus.is(&self.tree.nodes[f].path)
+            && (!staged || self.under(f, crate::playground::is_stage))
+            && self.scroller_key(f, ev)
+        {
+            return true;
+        }
         if !matches!(ev.key, PageUp | PageDown | Home | End) { return false; }
-        // A step's key (`Play::press`) pages only the stage, never the playground around it.
-        let staged = app.playground().is_some_and(|p| p.pressing());
         let pageable = |i: usize| self.pageable(i) && (!staged || self.under(i, crate::playground::is_stage));
         let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.nodes[i].parent()).find(|&i| pageable(i));
         let i = focused.and_then(around)
@@ -453,24 +530,46 @@ impl RuntimeCore {
             .or_else(|| (0..self.tree.nodes.len()).find(|&i| pageable(i)));
         let Some(i) = i else { return false };
         let directional = matches!(ev.key, PageUp | PageDown);
-        if !self.page_to_dyn_mode(i, crate::ScrollSource::Direct, directional, &mut |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
+        if !self.page_to_axis_dyn_mode(i, false, crate::ScrollSource::Direct, directional, &mut |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
         log_event!(self, "page {:?}", ev.key);
         true
     }
 
-    /// Up and Down by a line of 40 points, and Space (Shift+Space back) by a page, on a scroll
-    /// view that has focus itself, as a browser scrolls a focused scroller (`tabindex` on an
-    /// `overflow: auto` region) when nothing in it took the key.
+    /// Up and Down by a line of 40 points and Space (Shift+Space back) by a page on a focused
+    /// vertical scroll view, Left and Right by a line of 40 points (following `Flow` direction)
+    /// on a focused horizontal (`scroll_x` / `scroll_xy`) scroll view, and Page Up/Down/Home/End
+    /// on x when a focused scroll view overflows only horizontally.
     fn scroller_key(&mut self, i: usize, ev: &KeyEvent) -> bool {
         use crate::Key::*;
         const LINE: f64 = 40.0;
+        let can_y = self.pageable_axis(i, false);
+        let can_x = self.pageable_axis(i, true);
+        if !can_y && !can_x { return false; }
         let space = ev.key == Text(" ".into());
-        if ev.mods.shift && !space { return false; }
-        let moved = match ev.key {
-            Up => self.page_to(i, |offset, _, _| offset - LINE),
-            Down => self.page_to(i, |offset, _, _| offset + LINE),
-            _ if space && ev.mods.shift => self.page_to(i, |offset, _, page| offset - page),
-            _ if space => self.page_to(i, |offset, _, page| offset + page),
+        let page_x = !can_y && can_x && matches!(ev.key, PageUp | PageDown | Home | End);
+        if ev.mods.shift && !space && !page_x { return false; }
+        let moved = match &ev.key {
+            Up if can_y => self.page_to(i, |offset, _, _| offset - LINE),
+            Down if can_y => self.page_to(i, |offset, _, _| offset + LINE),
+            _ if can_y && space && ev.mods.shift => self.page_to(i, |offset, _, page| offset - page),
+            _ if can_y && space => self.page_to(i, |offset, _, page| offset + page),
+            Left | Right if can_x => {
+                let id = self.tree.nodes[i].id;
+                let phys = if ev.key == Left { LINE } else { -LINE };
+                let Some(delta) = self.scroll.scrolls.get(&id).map(|st| st.x.toward(phys)) else {
+                    return false;
+                };
+                self.page_to_x(i, true, |offset, _, _| offset + delta)
+            }
+            PageUp | PageDown | Home | End if page_x => {
+                let directional = matches!(ev.key, PageUp | PageDown);
+                self.page_to_x(i, directional, |offset, max, page| match ev.key {
+                    PageUp => offset - page,
+                    PageDown => offset + page,
+                    Home => 0.0,
+                    _ => max,
+                })
+            }
             _ => return false,
         };
         if moved { log_event!(self, "scroll {:?}", ev.key); }
@@ -482,10 +581,27 @@ impl RuntimeCore {
         self.tree.nodes[i].handlers.on_press.is_none() && self.pageable(i)
     }
 
-    /// Whether node `i` is a live scroll view whose content overflows it.
+    /// Whether focused scroll viewport `i` uses arrow `key` to scroll itself rather than
+    /// yielding it to enclosing directional focus navigation.
+    pub(in crate::runtime) fn scroller_owns_arrow(&self, i: usize, key: &crate::Key) -> bool {
+        match key {
+            crate::Key::Up | crate::Key::Down => self.pageable_axis(i, false),
+            crate::Key::Left | crate::Key::Right => self.pageable_axis(i, true),
+            _ => false,
+        }
+    }
+
+    /// Whether node `i` is a live scroll view whose content overflows it vertically.
     pub(in crate::runtime) fn pageable(&self, i: usize) -> bool {
-        self.tree.nodes[i].scroll.is_some() && !self.subtree_exiting(i) && self.allowed(i)
-            && self.scroll.scrolls.get(&self.tree.nodes[i].id).is_some_and(|st| st.max > 0.5)
+        self.pageable_axis(i, false)
+    }
+
+    /// Whether node `i` is a live scroll view whose content overflows it on `horizontal` (or vertical).
+    pub(in crate::runtime) fn pageable_axis(&self, i: usize, horizontal: bool) -> bool {
+        self.is_scroll_viewport(i, horizontal)
+            && self.scroll.scrolls.get(&self.tree.nodes[i].id).is_some_and(|st| {
+                (if horizontal { st.x.max } else { st.max }) > 0.5
+            })
     }
 
     /// Moves scroll view `i` to `to(offset, max, page)`, clamped, a page being 90% of its
@@ -499,13 +615,32 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn page_to_with(&mut self, i: usize, source: crate::ScrollSource, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
         let mut to = Some(to);
-        self.page_to_dyn_mode(i, source, true, &mut |offset, max, page| to.take().expect("page_to runs once")(offset, max, page))
+        self.page_to_axis_dyn_mode(i, false, source, true, &mut |offset, max, page| to.take().expect("page_to runs once")(offset, max, page))
     }
 
-    fn page_to_dyn_mode(&mut self, i: usize, source: crate::ScrollSource, directional: bool, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
+    #[inline]
+    fn page_to_x(&mut self, i: usize, directional: bool, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
+        let mut to = Some(to);
+        self.page_to_axis_dyn_mode(i, true, crate::ScrollSource::Direct, directional, &mut |offset, max, page| to.take().expect("page_to_x runs once")(offset, max, page))
+    }
+
+    fn page_to_axis_dyn_mode(&mut self, i: usize, horizontal: bool, source: crate::ScrollSource, directional: bool, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
         self.release_hover_hold();
         self.drop_scroll_holds();
-        let (id, page, stick) = (self.tree.nodes[i].id, f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
+        let id = self.tree.nodes[i].id;
+        self.interrupt_scroll_coast(Some((id, horizontal)));
+        if horizontal {
+            let page = f64::from(self.tree.nodes[i].local.w * 0.9);
+            let Some((before, max, raw)) = self.scroll.scrolls.get(&id).map(|st| (st.x.offset, st.x.max, to(st.x.offset, st.x.max, page).clamp(0.0, st.x.max))) else { return false };
+            let snapped = self.snap_step_target(i, true, before, raw, max, (raw - before).signum(), directional && raw != before);
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
+            st.x.offset = snapped;
+            st.x.motion = XMotion::Rest;
+            st.moved();
+            if (st.x.offset - before).abs() > 1e-6 { st.note_source(source); }
+            return true;
+        }
+        let (page, stick) = (f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
         self.cancel_glide_reveal_for(id);
         let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| { st.fold_slack(); (st.offset, st.max, to(st.offset, st.max, page).clamp(0.0, st.max)) }) else { return false };
         let snapped = self.snap_step_target(i, false, before, raw, max, (raw - before).signum(), directional && raw != before);

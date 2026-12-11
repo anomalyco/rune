@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -11,7 +12,13 @@ use wgpu::custom::DispatchBindGroup;
 use crate::lazy_init::Event;
 use super::encode::Rec;
 use super::layout::GroupRaw;
+use super::resource::BufferRaw;
+use super::store::Store;
 use super::submit::Keep;
+
+#[cfg(test)]
+#[path = "binding_tests.rs"]
+mod binding_tests;
 
 pub(super) const GROUPS: usize = 8;
 
@@ -85,11 +92,192 @@ impl SmallU32 {
     }
 }
 
-/// Bind group slot retaining its dynamic offsets storage inline across rebinds.
+/// Inline hardware slot cache capacities per shader stage (`0` marks an unbound/unknown slot).
+pub(super) const CACHED_BUFFERS: usize = 16;
+pub(super) const CACHED_TEXTURES: usize = 8;
+pub(super) const CACHED_SAMPLERS: usize = 4;
+
+/// Per-stage inline hardware binding cache for a render or compute command encoder.
+///
+/// Entries store the raw Objective-C object address (and byte offset for buffers), with `0`
+/// marking an unbound or invalidated slot. Because every bound `MTLBuffer`, `MTLTexture`, and
+/// `MTLSamplerState` stays retained in the pass's [`Keep`] list until GPU completion, no cached
+/// address can be freed and reused by a different object during the pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StageSlots {
+    buffers: [(usize, usize); CACHED_BUFFERS],
+    textures: [usize; CACHED_TEXTURES],
+    samplers: [usize; CACHED_SAMPLERS],
+}
+
+impl Default for StageSlots {
+    fn default() -> Self {
+        Self {
+            buffers: [(0, 0); CACHED_BUFFERS],
+            textures: [0; CACHED_TEXTURES],
+            samplers: [0; CACHED_SAMPLERS],
+        }
+    }
+}
+
+impl StageSlots {
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns `true` when `slot` does not already hold `(addr, offset)`, updating the cache
+    /// when `slot < CACHED_BUFFERS`.
+    #[inline]
+    pub(super) fn bind_buffer(&mut self, slot: usize, addr: usize, offset: usize) -> bool {
+        if let Some(entry) = self.buffers.get_mut(slot) {
+            if *entry == (addr, offset) {
+                return false;
+            }
+            *entry = (addr, offset);
+        }
+        true
+    }
+
+    /// Marks `slot` unknown after an uncached buffer write (`set*Bytes`, argument buffers,
+    /// acceleration structures, or direct vertex buffer binds).
+    #[inline]
+    pub(super) fn invalidate_buffer(&mut self, slot: usize) {
+        if let Some(entry) = self.buffers.get_mut(slot) {
+            *entry = (0, 0);
+        }
+    }
+
+    /// Returns `true` when `slot` does not already hold `addr`, updating the cache when
+    /// `slot < CACHED_TEXTURES`.
+    #[inline]
+    pub(super) fn bind_texture(&mut self, slot: usize, addr: usize) -> bool {
+        if let Some(entry) = self.textures.get_mut(slot) {
+            if *entry == addr {
+                return false;
+            }
+            *entry = addr;
+        }
+        true
+    }
+
+    /// Returns `true` when `slot` does not already hold `addr`, updating the cache when
+    /// `slot < CACHED_SAMPLERS`.
+    #[inline]
+    pub(super) fn bind_sampler(&mut self, slot: usize, addr: usize) -> bool {
+        if let Some(entry) = self.samplers.get_mut(slot) {
+            if *entry == addr {
+                return false;
+            }
+            *entry = addr;
+        }
+        true
+    }
+}
+
+/// Width of the per-pass `Store -> Arc<BufferRaw>` resolution ring (must be a power of two).
+const STORE_CACHE_SLOTS: usize = 8;
+
+/// Per-pass `Store -> Arc<BufferRaw>` lookup cache invalidated whenever `SWAPS` advances or the
+/// pass resets. Avoids re-locking `Store::slots` when alternating between bind groups that share
+/// common buffers (such as globals or outlines) within a single pass.
+///
+/// Pointer-keyed entries (`Arc::as_ptr(store).addr()`) are ABA-safe for the pass's lifetime
+/// because every bound group is retained in the pass's [`Keep`] list (`Keep` -> `Arc<GroupRaw>`
+/// -> `Arc<Store>`), preventing any cached `Store` allocation from being freed and reused at the
+/// same address before the pass ends.
+#[derive(Debug, Default)]
+pub(super) struct StoreCache {
+    entries: [(usize, Option<Arc<BufferRaw>>); STORE_CACHE_SLOTS],
+    next: u8,
+}
+
+impl StoreCache {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        for entry in &mut self.entries {
+            *entry = (0, None);
+        }
+        self.next = 0;
+    }
+
+    /// Resolves `store`'s current storage, returning a cached `Arc<BufferRaw>` when present and
+    /// otherwise locking `store` once and recording the result in the ring.
+    #[inline]
+    pub(super) fn resolve(&mut self, store: &Arc<Store>) -> Option<Arc<BufferRaw>> {
+        const { assert!(STORE_CACHE_SLOTS.is_power_of_two()) };
+        let addr = Arc::as_ptr(store).addr();
+        for (cached_addr, cached_buf) in &self.entries {
+            if *cached_addr == addr {
+                return cached_buf.as_ref().map(Arc::clone);
+            }
+        }
+        let raw = store.current()?;
+        let idx = usize::from(self.next);
+        self.entries[idx] = (addr, Some(Arc::clone(&raw)));
+        self.next = ((idx + 1) & (STORE_CACHE_SLOTS - 1)) as u8;
+        Some(raw)
+    }
+}
+
+/// Bind group slot retaining its dynamic offsets and resolved buffer storage across rebinds
+/// until the bound group changes or `SWAPS` advances.
 #[derive(Debug, Default)]
 pub(super) struct BoundGroup {
     pub(super) group: Option<Arc<GroupRaw>>,
     pub(super) offsets: SmallU32,
+    /// Resolved `Arc<BufferRaw>` entries for `group`'s buffers in stage order, valid while
+    /// `buffers_cached` is `true` and `SWAPS` has not advanced.
+    buffers: Vec<Arc<BufferRaw>>,
+    buffers_cached: bool,
+}
+
+impl BoundGroup {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.group = None;
+        self.offsets.clear();
+        self.invalidate_buffers();
+    }
+
+    #[inline]
+    pub(super) fn invalidate_buffers(&mut self) {
+        self.buffers.clear();
+        self.buffers_cached = false;
+    }
+
+    /// Populates `self.buffers` for `stages` (e.g. `0..2` for render passes, `2..3` for compute
+    /// passes) if not already cached. Returns `false` if no group is bound or any buffer
+    /// allocation failed.
+    pub(super) fn ensure_buffers(
+        &mut self,
+        stages: Range<usize>,
+        store_cache: &mut StoreCache,
+    ) -> bool {
+        if self.buffers_cached {
+            return true;
+        }
+        let Some(group) = self.group.as_ref() else {
+            return false;
+        };
+        self.buffers.clear();
+        for binds in &group.stages[stages] {
+            for b in &binds.buffers {
+                let Some(raw) = store_cache.resolve(&b.store) else {
+                    self.buffers.clear();
+                    return false;
+                };
+                self.buffers.push(raw);
+            }
+        }
+        self.buffers_cached = true;
+        true
+    }
+
+    #[inline]
+    pub(super) fn resolved_buffers(&self) -> &[Arc<BufferRaw>] {
+        &self.buffers
+    }
 }
 
 pub(super) fn recycle_pass_keep(rec: &Mutex<Rec>, keep: &mut Keep) {
@@ -137,13 +325,14 @@ pub(super) fn bind_group_raw(
         return;
     }
     let Some(group) = group else {
-        groups[index].group = None;
-        groups[index].offsets.clear();
+        groups[index].clear();
         return;
     };
-    if groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
-        && groups[index].offsets.as_slice() == offsets
-    {
+    let same_group = groups[index]
+        .group
+        .as_ref()
+        .is_some_and(|bound| Arc::ptr_eq(bound, group));
+    if same_group && groups[index].offsets.as_slice() == offsets {
         return;
     }
     for (tex, range) in &group.lazy_views {
@@ -155,11 +344,17 @@ pub(super) fn bind_group_raw(
             }
         }
     }
-    keep.push(Arc::clone(group) as Arc<dyn std::any::Any + Send + Sync>);
+    if same_group {
+        groups[index].offsets.set_slice(offsets);
+        *dirty |= 1 << index;
+        return;
+    }
+    keep.retain(group);
     for uses in &group.texture_uses {
         keep.use_texture(uses);
     }
     groups[index].group = Some(Arc::clone(group));
+    groups[index].invalidate_buffers();
     groups[index].offsets.set_slice(offsets);
     *dirty |= 1 << index;
 }

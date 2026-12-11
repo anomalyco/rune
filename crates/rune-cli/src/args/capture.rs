@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use super::{
     CaptureCommand, CaptureDiffArgs, CaptureInspectArgs, CaptureSaveArgs, Command, split_flag,
-    value_or_next,
+    usage_fmt, value_or_next,
 };
 use crate::CliError;
 
@@ -22,13 +22,13 @@ pub(super) fn parse_capture(args: &[String]) -> Result<Command, CliError> {
                     "-h" | "--help" => return Ok(Command::Help(Some("capture".to_string()))),
                     "--json" => json = true,
                     other if other.starts_with('-') => {
-                        return Err(CliError::usage(format!(
+                        return Err(usage_fmt(format_args!(
                             "unknown flag for `rune capture inspect`: {other}"
                         )));
                     }
                     pos => {
                         if path.is_some() {
-                            return Err(CliError::usage(format!(
+                            return Err(usage_fmt(format_args!(
                                 "unexpected extra argument for `rune capture inspect`: {pos}"
                             )));
                         }
@@ -52,7 +52,7 @@ pub(super) fn parse_capture(args: &[String]) -> Result<Command, CliError> {
                     "-h" | "--help" => return Ok(Command::Help(Some("capture".to_string()))),
                     "--json" => json = true,
                     flag if flag.starts_with('-') => {
-                        return Err(CliError::usage(format!(
+                        return Err(usage_fmt(format_args!(
                             "unknown flag for `rune capture diff`: {flag}"
                         )));
                     }
@@ -62,7 +62,7 @@ pub(super) fn parse_capture(args: &[String]) -> Result<Command, CliError> {
                         } else if other.is_none() {
                             other = Some(PathBuf::from(pos));
                         } else {
-                            return Err(CliError::usage(format!(
+                            return Err(usage_fmt(format_args!(
                                 "unexpected extra argument for `rune capture diff`: {pos}"
                             )));
                         }
@@ -107,7 +107,7 @@ pub(super) fn parse_capture(args: &[String]) -> Result<Command, CliError> {
                     "--max-bytes" => {
                         let v = value_or_next(tail, &mut i, "--max-bytes", inline)?;
                         max_bytes = Some(v.parse::<usize>().map_err(|_| {
-                            CliError::usage(format!("invalid --max-bytes '{v}': expected integer"))
+                            usage_fmt(format_args!("invalid --max-bytes '{v}': expected integer"))
                         })?);
                     }
                     "--build-id" => {
@@ -116,7 +116,7 @@ pub(super) fn parse_capture(args: &[String]) -> Result<Command, CliError> {
                     }
                     "--json" => json = true,
                     other => {
-                        return Err(CliError::usage(format!(
+                        return Err(usage_fmt(format_args!(
                             "unknown argument for `rune capture save`: {other}"
                         )));
                     }
@@ -138,7 +138,7 @@ pub(super) fn parse_capture(args: &[String]) -> Result<Command, CliError> {
             })))
         }
         "view" => crate::capture::view::parse_view(&args[1..]),
-        other => Err(CliError::usage(format!(
+        other => Err(usage_fmt(format_args!(
             "unknown `rune capture` subcommand '{other}'; expected: inspect, diff, save, view"
         ))),
     }

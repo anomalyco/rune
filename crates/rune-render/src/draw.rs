@@ -429,6 +429,7 @@ impl Renderer {
 
     pub fn submit(&self, queue: &wgpu::Queue, mut encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
         self.before_submit(&mut encoder);
+        #[cfg(feature = "media")]
         let index = if let Some(s) = &self.surfaces {
             s.submit(queue, encoder)
         } else if let Some(importer) = &self.surface_importer {
@@ -436,6 +437,8 @@ impl Renderer {
         } else {
             queue.submit([encoder.finish()])
         };
+        #[cfg(not(feature = "media"))]
+        let index = queue.submit([encoder.finish()]);
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
         index
     }
@@ -444,14 +447,20 @@ impl Renderer {
     /// surface waits on the frame's submission, so another thread may make it.
     #[cfg(any(target_os = "macos", target_os = "android"))]
     pub fn submits_plainly(&self) -> bool {
-        self.surfaces.as_ref().is_none_or(|s| s.draws_nothing())
-            && self.surface_importer.as_ref().is_none_or(|i| !i.has_pending_submit())
+        #[cfg(feature = "media")]
+        {
+            self.surfaces.as_ref().is_none_or(|s| s.draws_nothing())
+                && self.surface_importer.as_ref().is_none_or(|i| !i.has_pending_submit())
+        }
+        #[cfg(not(feature = "media"))]
+        { true }
     }
 
     /// Advances native-surface importer frame generation and records first-frame submission when
     /// a plain worker-thread submission bypasses [`Self::submit`].
     #[cfg(any(target_os = "macos", target_os = "android"))]
     pub fn note_plain_submit(&self) {
+        #[cfg(feature = "media")]
         if let Some(s) = &self.surfaces {
             s.note_frame_submitted();
         } else if let Some(importer) = &self.surface_importer {
@@ -476,6 +485,7 @@ impl Renderer {
     }
 
     fn draw_load(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>) {
+        #[cfg(feature = "media")]
         let timestamps = timestamps.or_else(|| self.surfaces.as_ref().and_then(|s| s.timestamp_writes()));
         self.encode_layers_timed(encoder, timestamps.as_ref(), &mut |_, _| {});
         let timestamps = timestamps.map(|mut t| {

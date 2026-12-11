@@ -399,6 +399,8 @@ fn incomplete_or_empty_text_quads_entries_never_serve_translated_hits() {
         bounds: [sample.rect[0], sample.rect[1], sample.rect[0] + sample.rect[2], sample.rect[1] + sample.rect[3]],
         margin: 40.0,
         lead: [0.0, 0.0],
+        min_half_dist: [0.0, 0.0],
+        dyadic_pens: [true, true],
         ltr_unindented: true,
     };
 
@@ -444,6 +446,8 @@ fn text_quads_heap_gauge_tracks_insert_remove_rest_clear_and_drop() {
         bounds: [20.0, 30.0, 28.0, 42.0],
         margin: 40.0,
         lead: [0.0, 0.0],
+        min_half_dist: [0.0, 0.0],
+        dyadic_pens: [true, true],
         ltr_unindented: true,
     };
     let layout_id = LayoutId::default();
@@ -496,6 +500,8 @@ fn text_quads_rest_evicts_offscreen_and_stale_pieces_and_enforces_idle_cap() {
         bounds: [20.0, 30.0, 28.0, 42.0],
         margin: 40.0,
         lead: [0.0, 0.0],
+        min_half_dist: [0.0, 0.0],
+        dyadic_pens: [true, true],
         ltr_unindented: true,
     };
     let clip = [0.0, 0.0, 200.0, 200.0];
@@ -592,6 +598,8 @@ fn meta_for(key: u64, origin: [f32; 2], instances: &[Instance]) -> QuadMeta {
         bounds,
         margin: 40.0,
         lead: [0.0, 0.0],
+        min_half_dist: [0.0, 0.0],
+        dyadic_pens: [true, true],
         ltr_unindented: true,
     }
 }

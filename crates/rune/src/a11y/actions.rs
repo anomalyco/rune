@@ -50,7 +50,9 @@ pub(crate) enum A11yAct {
     ScrollIntoView,
     /// Pages (or, with `false`, lines) down and right.
     Scroll { x: i32, y: i32, pages: bool },
-    ScrollTo(f64, f64),
+    /// Set scroll offset on one or both axes (`set_x`/`set_y` select which axes update so a
+    /// single-axis request leaves the sibling axis at its live runtime offset).
+    ScrollTo { x: f64, y: f64, set_x: bool, set_y: bool },
     /// Delegate an unhandled element action to the nearest ancestor `El::on_a11y_action`.
     Delegate(Box<DelegateAct>),
     /// Run a custom accessibility action registered via `El::a11y_action`.
@@ -78,7 +80,11 @@ impl std::fmt::Debug for A11yAct {
                 .finish(),
             Self::ScrollIntoView => f.write_str("ScrollIntoView"),
             Self::Scroll { x, y, pages } => f.debug_struct("Scroll").field("x", x).field("y", y).field("pages", pages).finish(),
-            Self::ScrollTo(x, y) => f.debug_tuple("ScrollTo").field(x).field(y).finish(),
+            Self::ScrollTo { x, y, set_x, set_y } => f
+                .debug_struct("ScrollTo")
+                .field("x", &set_x.then_some(*x))
+                .field("y", &set_y.then_some(*y))
+                .finish(),
             Self::Delegate(del) => f.debug_struct("Delegate").field("target_key", &del.target_key).field("action", &del.action).finish(),
             Self::CustomAction(id) => f.debug_tuple("CustomAction").field(id).finish(),
         }
@@ -416,7 +422,16 @@ pub(crate) fn action_fenced(
         }
         (Ak::SetScrollOffset, None) if scrolls => match request.data {
             Some(ActionData::SetScrollOffset(p)) if p.x.is_finite() && p.y.is_finite() => {
-                host.queue_a11y(path.to_string(), A11yAct::ScrollTo(clamp_scroll_offset(p.x), clamp_scroll_offset(p.y)), queued_fence)
+                host.queue_a11y(
+                    path.to_string(),
+                    A11yAct::ScrollTo {
+                        x: clamp_scroll_offset(p.x),
+                        y: clamp_scroll_offset(p.y),
+                        set_x: true,
+                        set_y: true,
+                    },
+                    queued_fence,
+                )
             }
             _ => return Err(SemanticActionRejection::Unsupported),
         },
@@ -429,6 +444,69 @@ pub(crate) fn action_fenced(
         }
         _ => return Err(SemanticActionRejection::Unsupported),
     }
+    Ok(())
+}
+
+/// Queues a per-axis scroll-offset update (`None` leaves that axis untouched at its live runtime
+/// offset, matching Windows UIA `IScrollProvider::SetScrollPercent` with `-1.0`), checking the
+/// same staleness fence and node eligibility as [`action_fenced`].
+#[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
+pub(crate) fn set_scroll_offset_fenced(
+    host: &mut SemanticHost<'_>,
+    target_tree: accesskit::TreeId,
+    target_node: AkId,
+    x: Option<f64>,
+    y: Option<f64>,
+    fence: SemanticActionFence,
+) -> Result<(), SemanticActionRejection> {
+    let view = host.view();
+    check_action_fence(view, target_node, fence)?;
+    if target_node == ROOT {
+        return Err(SemanticActionRejection::NodeUnmounted { target: target_node });
+    }
+    let (id, sub) = split_id(target_node);
+    if sub != 0 || target_tree != accesskit::TreeId::ROOT {
+        return Err(SemanticActionRejection::Unsupported);
+    }
+    let Some(i) = view.index_of_id(id) else {
+        return Err(SemanticActionRejection::NodeUnmounted { target: target_node });
+    };
+    if !view.allowed(i) || view.subtree_exiting(i) {
+        return Err(SemanticActionRejection::NodeUnmounted { target: target_node });
+    }
+    let n = &view.nodes()[i];
+    if n.a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some()) {
+        return Err(SemanticActionRejection::Unsupported);
+    }
+    if view.node_disabled(i) || n.scroll.is_none() {
+        return Err(SemanticActionRejection::Unsupported);
+    }
+    if (x.is_none() && y.is_none()) || !x.is_none_or(f64::is_finite) || !y.is_none_or(f64::is_finite) {
+        return Err(SemanticActionRejection::Unsupported);
+    }
+    let scroll_axes = view.scroll_state(n.id).map(|st| (st.max, st.x.max));
+    if x.is_some() && y.is_none() && (!n.scroll_axes.x() || !scroll_axes.is_some_and(|(_, xmax)| xmax > 0.0)) {
+        return Err(SemanticActionRejection::Unsupported);
+    }
+    if y.is_some() && x.is_none() && (!n.scroll_axes.y() || !scroll_axes.is_some_and(|(ymax, _)| ymax > 0.0)) {
+        return Err(SemanticActionRejection::Unsupported);
+    }
+    let path = n.path.clone();
+    let queued_fence = QueuedActionFence {
+        target: target_node,
+        node_id: id,
+        fence,
+    };
+    host.queue_a11y(
+        path.to_string(),
+        A11yAct::ScrollTo {
+            x: x.map_or(0.0, clamp_scroll_offset),
+            y: y.map_or(0.0, clamp_scroll_offset),
+            set_x: x.is_some(),
+            set_y: y.is_some(),
+        },
+        queued_fence,
+    );
     Ok(())
 }
 
@@ -561,24 +639,53 @@ pub(crate) fn run(
             true
         }
         A11yAct::Scroll { x, y, pages } => {
+            if x == 0 && y == 0 { return false; }
             let view = host.view();
             let Some(i) = view.node_index(&path) else { return false };
-            let Some(st) = view.scroll_state(view.nodes()[i].id) else { return false };
-            if pages && x == 0 {
-                tx.scroll_page(path, y);
+            let n = &view.nodes()[i];
+            let axes = n.scroll_axes;
+            let Some(st) = view.scroll_state(n.id) else { return false };
+            let (dx, dy) = if pages { (f64::from(n.local.w) * 0.9, f64::from(n.local.h) * 0.9) } else { (LINE, LINE) };
+            let delta_x = if x != 0 {
+                if !axes.x() { return false; }
+                let d = st.x.toward(-dx * f64::from(x));
+                if !d.is_finite() { return false; }
+                Some(d)
             } else {
-                let r = view.drawn()[i];
-                let (dx, dy) = if pages { (f64::from(r[2]) * 0.9, f64::from(r[3]) * 0.9) } else { (LINE, LINE) };
-                let raw_x = if x == 0 { st.x.offset } else { st.x.offset + st.x.toward(-dx * f64::from(x)) };
-                let raw_y = if y == 0 { st.offset } else { st.offset + dy * f64::from(y) };
-                if !raw_x.is_finite() || !raw_y.is_finite() { return false; }
-                tx.scroll_to_instant_f64(path, clamp_scroll_offset(raw_x), clamp_scroll_offset(raw_y));
-            }
+                None
+            };
+            let delta_y = if y != 0 {
+                if !axes.y() { return false; }
+                let d = dy * f64::from(y);
+                if !d.is_finite() { return false; }
+                Some(d)
+            } else {
+                None
+            };
+            if delta_x.is_none() && delta_y.is_none() { return false; }
+            tx.scroll_by_f64(path, delta_x, delta_y);
             true
         }
-        A11yAct::ScrollTo(x, y) => {
-            if !x.is_finite() || !y.is_finite() { return false; }
-            tx.scroll_to_instant_f64(path, clamp_scroll_offset(x), clamp_scroll_offset(y));
+        A11yAct::ScrollTo { x, y, set_x, set_y } => {
+            if (!set_x && !set_y) || (set_x && !x.is_finite()) || (set_y && !y.is_finite()) {
+                return false;
+            }
+            match (set_x, set_y) {
+                (true, true) => tx.scroll_to_instant_f64(path, clamp_scroll_offset(x), clamp_scroll_offset(y)),
+                (true, false) => {
+                    if !host.view().node_index(&path).is_some_and(|i| host.view().nodes()[i].scroll_axes.x()) {
+                        return false;
+                    }
+                    tx.scroll_to_x_f64(path, clamp_scroll_offset(x));
+                }
+                (false, true) => {
+                    if !host.view().node_index(&path).is_some_and(|i| host.view().nodes()[i].scroll_axes.y()) {
+                        return false;
+                    }
+                    tx.scroll_to_y_f64(path, clamp_scroll_offset(y));
+                }
+                (false, false) => return false,
+            }
             true
         }
         A11yAct::Delegate(del) => {
@@ -654,3 +761,7 @@ fn edit(
 #[cfg(test)]
 #[path = "scroll_actions_tests.rs"]
 mod scroll_tests;
+
+#[cfg(test)]
+#[path = "scroll_actions_snap_tests.rs"]
+mod scroll_snap_tests;

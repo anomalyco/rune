@@ -198,7 +198,7 @@ impl RuntimeCore {
             && self.pointer.hover_cache.borrow().basis.is_some();
 
         #[cfg_attr(not(any(target_os = "windows", test)), allow(unused_variables))]
-        let (hit_changed, drag_changed) = {
+        let (hit_changed, drag_changed, carry_hits_ptr) = {
             let prev = self.paint.keep.prev_hit_geom();
             let base_changed = !was_built
                 || prev_meta.scale_bits != cur_meta.scale_bits
@@ -211,11 +211,12 @@ impl RuntimeCore {
                 || self.paint.inh_scratch.len() != n
                 || prev.inh.len() != n;
             if base_changed {
-                (true, true)
+                (true, true, None)
             } else if (!hover_cached || text_rows_changed) && !cfg!(any(target_os = "windows", test)) {
-                (true, false)
+                (true, false, None)
             } else {
                 let hits_same = hits_equal(&self.hit.hits, prev.hits);
+                let carry_ptr = (hits_same && !any_turned).then(|| prev.hits.as_ptr().cast());
                 let hit_has_turn = any_turned && hits_same && self.hit.hits.iter().any(|&(id, _)| {
                     let Some(&i) = self.tree.node_index.get(&id) else { return true };
                     self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0
@@ -229,9 +230,20 @@ impl RuntimeCore {
                 let drag_changed = self.drag_hits_changed(&prev, hits_same, any_turned, hit_has_turn);
                 #[cfg(not(any(target_os = "windows", test)))]
                 let drag_changed = false;
-                (hit_changed, drag_changed)
+                (hit_changed, drag_changed, carry_ptr)
             }
         };
+        if let Some(prev_ptr) = carry_hits_ptr {
+            self.hit.carry_unchanged_hits_grid(prev_ptr, self.viewport, cur_meta.scale_bits, self.tree.nodes_gen());
+        } else if self.hit.has_present_hits_stamp() {
+            let prev_ptr = {
+                let prev = self.paint.keep.prev_hit_geom();
+                hits_ids_equal(&self.hit.hits, prev.hits).then(|| prev.hits.as_ptr().cast())
+            };
+            if let Some(prev_ptr) = prev_ptr {
+                self.hit.carry_unchanged_present_hits(prev_ptr);
+            }
+        }
         if hit_changed {
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
         }
@@ -294,6 +306,11 @@ fn same_f32_4(a: [f32; 4], b: [f32; 4]) -> bool {
 fn hits_equal(a: &[(NodeId, [f32; 4])], b: &[(NodeId, [f32; 4])]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(&(ida, ra), &(idb, rb))| ida == idb && same_f32_4(ra, rb))
+}
+
+#[inline]
+fn hits_ids_equal(a: &[(NodeId, [f32; 4])], b: &[(NodeId, [f32; 4])]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&(ida, _), &(idb, _))| ida == idb)
 }
 
 #[cfg(any(target_os = "windows", test))]

@@ -27,6 +27,7 @@ use crate::render::cpu_boot::NeedsGpu;
 #[cfg(target_os = "windows")]
 use crate::render::{Gpu, Renderer, SurfaceSetupError, format_window_setup_error, with_wine_hwnd_hint};
 use crate::window::CpuFirst;
+pub(crate) use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
 use crate::time::Instant;
 #[cfg(target_os = "windows")]
 pub(in crate::window::win32) use crate::window::warm_frame::{warm_frame, warm_instances};
@@ -52,7 +53,9 @@ mod thread;
 pub(in crate::window) use surface::{GpuJob, PrepareOutcome, Prepared, Readback, SurfaceMode};
 #[cfg(target_os = "windows")]
 pub(crate) use thread::warm_gpu_cache;
-pub(crate) use surface::{hold_premultiplied, vrr_alpha_mode};
+#[cfg(any(feature = "media", test))]
+pub(crate) use surface::hold_premultiplied;
+pub(crate) use surface::vrr_alpha_mode;
 #[cfg(test)]
 pub(crate) use surface::vrr_guard;
 
@@ -79,18 +82,13 @@ pub(crate) enum IdleHandover {
     Start { defer_software: bool },
 }
 
-/// Pure decision on how to respond when `CpuPainter` refuses a frame with `NeedsGpu`.
+/// Combined decision for a Windows CPU-first `NeedsGpu` frame, including whether an unprobed
+/// `Waiting` window just confirmed software-only DXGI adapters and should transition to
+/// `GpuJob::SoftwareDeferred`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NeedsGpuFrameAction {
-    /// First frame (`!first_frame.ready()`): keep the window cloaked until the GPU draws it.
-    WaitForGpu,
-    /// Mid-session degradable feature while still on the CPU (`SurfaceMode::Cpu`): paint live
-    /// without the GPU-only modifier while the GPU builds off the UI thread.
-    PaintDegraded,
-    /// Mid-session non-degradable feature (`SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`),
-    /// or any `NeedsGpu` feature while `SurfaceMode::HandingOver` is already drawing this frame
-    /// on the GPU: keep the previous CPU frame on screen until the GPU commits.
-    KeepPreviousFrame,
+pub(crate) struct Win32NeedsGpuDecision {
+    pub(crate) policy: NeedsGpuPolicy,
+    pub(crate) defer_software_now: bool,
 }
 
 /// Outcome of the CPU painter's most recent `prepare_render` attempt.
@@ -199,23 +197,30 @@ pub(crate) const fn should_count_drift(shown_copied: bool, last_frame: CpuLastFr
     shown_copied && matches!(last_frame, CpuLastFrame::Exact)
 }
 
-/// How `prepare_render` handles a `NeedsGpu` error from `CpuPainter`.
-///
-/// While handing over (`handing_over == true`), the GPU already exists and draws this same frame
-/// into its uncommitted DirectComposition visual before committing within a frame or two. Keeping
-/// the previous CPU frame avoids flashing degraded pixels (such as blank compositor effect slots)
-/// during the handover window.
-pub(crate) const fn needs_gpu_frame_action(
+/// Pure Windows `NeedsGpu` decision sharing [`CpuFirst::needs_gpu_policy`] and running the
+/// zero-device DXGI hardware pre-check when a cosmetic modifier arrives while `GpuJob::Waiting`
+/// under `CpuFirst::Auto` + `Policy::Automatic`.
+pub(crate) fn win32_needs_gpu_decision(
+    mode: CpuFirst,
+    policy: Policy,
+    gpu_state: CpuGpuState,
     first_frame_ready: bool,
-    handing_over: bool,
     reason: NeedsGpu,
-) -> NeedsGpuFrameAction {
-    if !first_frame_ready {
-        NeedsGpuFrameAction::WaitForGpu
-    } else if reason.is_degradable() && !handing_over {
-        NeedsGpuFrameAction::PaintDegraded
+    probe_hardware_dxgi: impl FnOnce() -> Option<bool>,
+) -> Win32NeedsGpuDecision {
+    let defer_software_now = reason.is_cosmetic_modifier()
+        && matches!(gpu_state, CpuGpuState::Waiting)
+        && mode == CpuFirst::Auto
+        && policy == Policy::Automatic
+        && probe_hardware_dxgi() == Some(false);
+    let effective_state = if defer_software_now {
+        CpuGpuState::SoftwareDeferred
     } else {
-        NeedsGpuFrameAction::KeepPreviousFrame
+        gpu_state
+    };
+    Win32NeedsGpuDecision {
+        policy: mode.needs_gpu_policy(policy, effective_state, first_frame_ready, reason),
+        defer_software_now,
     }
 }
 

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod convert;
 mod dirty;
+mod update;
 
 pub use convert::*;
 pub(crate) use dirty::{DirtyHistory, clip_rects, copy_subrects, extract_subrect, rect_contains};
@@ -28,6 +29,10 @@ pub(crate) enum FrameData {
     Rgba(Arc<Vec<u8>>, ColorGamut),
     SharedRgba(Arc<[u8]>, ColorGamut),
     Mips(Arc<crate::Decoded>),
+    GpuOnly {
+        handle: Arc<crate::GpuOnlyImage>,
+        decoded: Option<Arc<crate::Decoded>>,
+    },
 }
 
 impl FrameData {
@@ -36,6 +41,7 @@ impl FrameData {
             FrameData::Empty => ColorGamut::Srgb,
             FrameData::Rgba(_, gamut) | FrameData::SharedRgba(_, gamut) => *gamut,
             FrameData::Mips(decoded) => decoded.gamut,
+            FrameData::GpuOnly { handle, .. } => handle.meta.gamut,
         }
     }
 
@@ -53,6 +59,14 @@ impl FrameData {
                     None => return None,
                 };
                 let mip = mips.get(level)?;
+                (mip.width == w && mip.height == h && mip.pixels.len() == need).then_some(mip.pixels.as_ref())
+            }
+            FrameData::GpuOnly { decoded, .. } => {
+                if frame != 0 {
+                    return None;
+                }
+                let decoded = decoded.as_ref()?;
+                let mip = decoded.mips.get(level)?;
                 (mip.width == w && mip.height == h && mip.pixels.len() == need).then_some(mip.pixels.as_ref())
             }
         }
@@ -99,28 +113,8 @@ pub(crate) struct WeakPixels {
     source: std::sync::Weak<rune_core::live::Source>,
 }
 
-impl WeakPixels {
-    pub(crate) fn is_current(&self, ticket: u64) -> bool {
-        self.inner.upgrade().is_some_and(|inner| inner.ticket.load(Ordering::Acquire) == ticket)
-    }
-
-    pub(crate) fn store_mips_if_current(&self, ticket: u64, mips: Arc<crate::Decoded>) -> bool {
-        let (Some(inner), Some(source)) = (self.inner.upgrade(), self.source.upgrade()) else {
-            return false;
-        };
-        store_mips_if_current_inner(&inner, &source, ticket, mips)
-    }
-}
-
 fn rgba_byte_len(width: u32, height: u32) -> Option<usize> {
     (width as usize).checked_mul(height as usize)?.checked_mul(4)
-}
-
-fn reclaim_rgba(replaced: FrameData) -> Vec<u8> {
-    match replaced {
-        FrameData::Rgba(arc, _) => Arc::into_inner(arc).unwrap_or_default(),
-        FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) => Vec::new(),
-    }
 }
 
 fn straight_srgb_cow(rgba: &[u8], gamut: ColorGamut) -> std::borrow::Cow<'_, [u8]> {
@@ -137,30 +131,6 @@ fn straight_srgb_cow(rgba: &[u8], gamut: ColorGamut) -> std::borrow::Cow<'_, [u8
             std::borrow::Cow::Owned(out)
         }
     }
-}
-
-fn store_mips_if_current_inner(
-    inner: &FrameInner,
-    source: &rune_core::live::Source,
-    ticket: u64,
-    mips: Arc<crate::Decoded>,
-) -> bool {
-    let (width, height) = (mips.mips[0].width, mips.mips[0].height);
-    let replaced = {
-        let mut frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.ticket.load(Ordering::Acquire) != ticket {
-            drop(frame);
-            return false;
-        }
-        frame.width = width;
-        frame.height = height;
-        frame.bump_full(&inner.generation);
-        std::mem::replace(&mut frame.data, FrameData::Mips(mips))
-    };
-    drop(replaced);
-    source.notify();
-    inner.derived.notify();
-    true
 }
 
 /// A replaceable RGBA image, shared between the producer and the view. Clone it freely.
@@ -273,7 +243,7 @@ impl Pixels {
             let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             match &frame.data {
                 FrameData::Mips(decoded) => Some(Arc::clone(decoded)),
-                FrameData::Empty | FrameData::Rgba(..) | FrameData::SharedRgba(..) => None,
+                FrameData::Empty | FrameData::Rgba(..) | FrameData::SharedRgba(..) | FrameData::GpuOnly { .. } => None,
             }
         };
         if let Some(decoded) = decoded
@@ -310,223 +280,6 @@ impl Pixels {
         self.srcset.as_deref()
     }
 
-    /// Replaces the image: `rgba` is `width * height` straight-alpha sRGB pixels, rows top
-    /// first. Call it from any thread: it wakes only the windows and overlays showing the
-    /// image, and their next frame uploads it. Sets between two frames coalesce into one wake
-    /// and one upload of the latest image; a hidden or covered window catches up when it shows
-    /// again. This is the streaming path: no decoding or mip generation, and a same-size
-    /// frame reuses its atlas slot.
-    ///
-    /// To recycle the previous frame's buffer instead of dropping it, use [`Pixels::replace`].
-    /// To build downscaling mipmaps off the main thread into this handle, use
-    /// [`crate::ImageCache::rgba_into`].
-    pub fn set(&self, width: u32, height: u32, rgba: Vec<u8>) {
-        self.set_gamut(width, height, rgba, ColorGamut::Srgb);
-    }
-
-    /// Like [`Pixels::set`], tagging the straight-alpha RGBA8 frame with `gamut` (all variants
-    /// share the sRGB transfer curve). Passing an empty buffer clears the handle and resets
-    /// [`Pixels::gamut`] to [`ColorGamut::Srgb`].
-    pub fn set_gamut(&self, width: u32, height: u32, rgba: Vec<u8>, gamut: ColorGamut) {
-        drop(self.replace_gamut(width, height, rgba, gamut));
-    }
-
-    /// Replaces the image with a shared straight-alpha sRGB RGBA8 buffer (`width * height * 4`
-    /// bytes, rows top first) without copying the bytes or allocating another backing buffer.
-    ///
-    /// Call from any thread: like [`Pixels::set`], it wakes windows and overlays showing this
-    /// handle, coalesces rapid updates, and uploads directly from the shared buffer in GPU-backed
-    /// atlases. A buffer whose length is not `width * height * 4` is dropped without publishing
-    /// a frame or displacing the previous one; passing an empty buffer clears the handle.
-    pub fn set_shared(&self, width: u32, height: u32, rgba: Arc<[u8]>) {
-        self.set_shared_gamut(width, height, rgba, ColorGamut::Srgb);
-    }
-
-    /// Like [`Pixels::set_shared`], tagging the shared straight-alpha RGBA8 frame with `gamut`
-    /// (all variants share the sRGB transfer curve). Passing an empty buffer clears the handle
-    /// and resets [`Pixels::gamut`] to [`ColorGamut::Srgb`].
-    pub fn set_shared_gamut(&self, width: u32, height: u32, rgba: Arc<[u8]>, gamut: ColorGamut) {
-        if Some(rgba.len()) != rgba_byte_len(width, height) {
-            return;
-        }
-        let data = if rgba.is_empty() { FrameData::Empty } else { FrameData::SharedRgba(rgba, gamut) };
-        let replaced = {
-            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            self.advance_ticket();
-            frame.width = width;
-            frame.height = height;
-            frame.bump_full(&self.inner.generation);
-            std::mem::replace(&mut frame.data, data)
-        };
-        drop(replaced);
-        self.source.notify();
-    }
-
-    /// Replaces the image like [`Pixels::set`] and returns the buffer the previous frame held,
-    /// so a streaming producer can refill and reuse it without allocating a new buffer every
-    /// frame.
-    ///
-    /// Returns an empty `Vec` on the first frame, when replacing decoded mipmaps or a shared
-    /// buffer, or while an in-flight render copy or [`Pixels::with_rgba`] borrow still holds
-    /// the previous buffer (that buffer is freed once the reader finishes). No spare buffer is
-    /// retained inside `Pixels` when idle.
-    ///
-    /// A buffer whose length is not `width * height * 4` is dropped without publishing a
-    /// frame, so a malformed frame from a codec never panics the caller and never displaces a
-    /// good one.
-    ///
-    /// # Example
-    /// ```
-    /// use rune_image::Pixels;
-    ///
-    /// let pixels = Pixels::new();
-    /// let mut spare = pixels.replace(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
-    /// assert!(spare.is_empty());
-    /// spare.resize(8, 0);
-    /// let recycled = pixels.replace(2, 1, spare);
-    /// assert_eq!(recycled.len(), 8);
-    /// ```
-    pub fn replace(&self, width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
-        self.replace_gamut(width, height, rgba, ColorGamut::Srgb)
-    }
-
-    /// Like [`Pixels::replace`], tagging the straight-alpha RGBA8 frame with `gamut` (all
-    /// variants share the sRGB transfer curve). Updates the stored gamut in place when recycling
-    /// an unshared buffer, and resets [`Pixels::gamut`] to [`ColorGamut::Srgb`] when cleared.
-    pub fn replace_gamut(&self, width: u32, height: u32, rgba: Vec<u8>, gamut: ColorGamut) -> Vec<u8> {
-        if Some(rgba.len()) != rgba_byte_len(width, height) {
-            return Vec::new();
-        }
-        if rgba.is_empty() {
-            let replaced = {
-                let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                self.advance_ticket();
-                frame.width = width;
-                frame.height = height;
-                frame.bump_full(&self.inner.generation);
-                std::mem::replace(&mut frame.data, FrameData::Empty)
-            };
-            let old = reclaim_rgba(replaced);
-            self.source.notify();
-            return old;
-        }
-        // Fast path: when no reader holds a clone of the current Arc, swap the Vec in place so
-        // steady-state streaming allocates nothing per update.
-        let (rgba, old_vec) = {
-            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            if let FrameData::Rgba(arc, stored_gamut) = &mut frame.data
-                && let Some(slot) = Arc::get_mut(arc)
-            {
-                self.advance_ticket();
-                let old = std::mem::replace(slot, rgba);
-                *stored_gamut = gamut;
-                frame.width = width;
-                frame.height = height;
-                frame.bump_full(&self.inner.generation);
-                (None, Some(old))
-            } else {
-                (Some(rgba), None)
-            }
-        };
-        if let Some(old) = old_vec {
-            self.source.notify();
-            return old;
-        }
-        // Slow path: first frame, replacing mips, or an in-flight copy/borrow holds the old Arc.
-        // Allocate the new Arc outside the lock, then swap it in and reclaim or drop the replaced
-        // holder outside the lock.
-        let data = FrameData::Rgba(Arc::new(rgba.unwrap()), gamut);
-        let replaced = {
-            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            self.advance_ticket();
-            frame.width = width;
-            frame.height = height;
-            frame.bump_full(&self.inner.generation);
-            std::mem::replace(&mut frame.data, data)
-        };
-        let old = reclaim_rgba(replaced);
-        self.source.notify();
-        old
-    }
-
-    /// Copies only the listed `rects` (`[x, y, width, height]` in texels) from a full
-    /// straight-alpha sRGB RGBA8 framebuffer `src` (`width * height * 4` bytes, rows top first)
-    /// and uploads only those dirty regions on the next frame.
-    ///
-    /// Falls back to a full frame replace on the initial frame, on resize, when replacing decoded
-    /// mipmaps, or when clearing to an empty size (`width == 0 || height == 0`). Rectangles
-    /// extending past `(width, height)` are clipped to the frame bounds; empty or out-of-bounds
-    /// rectangles are ignored. On a same-size RGBA frame, if no clipped rectangle is non-empty,
-    /// nothing is copied and no window is woken.
-    ///
-    /// As with [`Pixels::set`], a `src` slice whose length is not `width * height * 4` is dropped
-    /// without publishing a frame or displacing the previous one.
-    pub fn update_rects(&self, width: u32, height: u32, src: &[u8], rects: &[[u32; 4]]) {
-        let Some(need) = rgba_byte_len(width, height) else {
-            return;
-        };
-        if src.len() != need {
-            return;
-        }
-        if need == 0 {
-            self.set(width, height, Vec::new());
-            return;
-        }
-        let clipped = clip_rects(width, height, rects);
-        loop {
-            let cow_snapshot = {
-                let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                let same_size = frame.width == width && frame.height == height;
-                if !same_size || matches!(frame.data, FrameData::Empty | FrameData::Mips(_)) {
-                    drop(frame);
-                    self.set(width, height, src.to_vec());
-                    return;
-                }
-                if clipped.is_empty() {
-                    return;
-                }
-                if let FrameData::Rgba(arc, _) = &mut frame.data
-                    && let Some(dst) = Arc::get_mut(arc)
-                {
-                    copy_subrects(dst, src, width, &clipped);
-                    self.advance_ticket();
-                    frame.generation += 1;
-                    let generation = frame.generation;
-                    frame.dirty.record(generation, &clipped, width, height);
-                    self.inner.generation.store(generation, Ordering::Release);
-                    drop(frame);
-                    self.source.notify();
-                    return;
-                }
-                (frame.generation, frame.data.clone())
-            };
-            // Copy-on-write path when a reader holds the current Arc or previous data was SharedRgba:
-            // clone and patch outside the lock, then swap in if the generation has not moved.
-            let (mut next_buf, gamut) = match &cow_snapshot.1 {
-                FrameData::Rgba(rgba, gamut) => ((**rgba).clone(), *gamut),
-                FrameData::SharedRgba(rgba, gamut) => (rgba.to_vec(), *gamut),
-                FrameData::Empty | FrameData::Mips(_) => continue,
-            };
-            copy_subrects(&mut next_buf, src, width, &clipped);
-            let next_data = FrameData::Rgba(Arc::new(next_buf), gamut);
-            let replaced = {
-                let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                if frame.generation != cow_snapshot.0 {
-                    continue;
-                }
-                self.advance_ticket();
-                frame.generation += 1;
-                let generation = frame.generation;
-                frame.dirty.record(generation, &clipped, width, height);
-                self.inner.generation.store(generation, Ordering::Release);
-                std::mem::replace(&mut frame.data, next_data)
-            };
-            drop(replaced);
-            self.source.notify();
-            return;
-        }
-    }
-
     /// Runs `f` with the current raw straight-alpha RGBA frame: `(width, height, bytes)`, rows
     /// top first, in [`Pixels::gamut`] primaries without copying the pixel buffer. Returns `None`
     /// when empty or when the handle holds decoded mipmaps (from [`crate::ImageCache`]).
@@ -553,13 +306,13 @@ impl Pixels {
             let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             match &frame.data {
                 FrameData::Rgba(..) | FrameData::SharedRgba(..) => (frame.width, frame.height, frame.data.clone()),
-                FrameData::Empty | FrameData::Mips(_) => return None,
+                FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } => return None,
             }
         };
         match &data {
             FrameData::Rgba(rgba, _) => Some(f(width, height, rgba)),
             FrameData::SharedRgba(rgba, _) => Some(f(width, height, rgba)),
-            FrameData::Empty | FrameData::Mips(_) => None,
+            FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } => None,
         }
     }
 
@@ -590,6 +343,7 @@ impl Pixels {
             FrameData::Rgba(rgba, gamut) => (width > 0 && height > 0).then(|| (width, height, straight_srgb_cow(&rgba, gamut).into_owned())),
             FrameData::SharedRgba(rgba, gamut) => (width > 0 && height > 0).then(|| (width, height, straight_srgb_cow(&rgba, gamut).into_owned())),
             FrameData::Mips(decoded) => crate::readback::decoded_to_rgba(&decoded),
+            FrameData::GpuOnly { decoded, .. } => decoded.as_deref().and_then(crate::readback::decoded_to_rgba),
         }
     }
 
@@ -611,46 +365,7 @@ impl Pixels {
                 f(crate::CopyPixels::Straight { width, height, bytes: straight_srgb_cow(&rgba, gamut) })
             }),
             FrameData::Mips(decoded) => crate::readback::with_decoded_copy_pixels(&decoded, f),
-        }
-    }
-
-    pub(crate) fn advance_ticket(&self) -> u64 {
-        self.inner.ticket.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    pub(crate) fn downgrade(&self) -> WeakPixels {
-        WeakPixels {
-            inner: Arc::downgrade(&self.inner),
-            source: Arc::downgrade(&self.source),
-        }
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn store_mips_if_current(&self, ticket: u64, mips: Arc<crate::Decoded>) -> bool {
-        store_mips_if_current_inner(&self.inner, &self.source, ticket, mips)
-    }
-
-    /// Stores `mips` without notifying subscribers, so [`crate::Image::finish`] can publish
-    /// `decoded` before waking windows (`Image::wait` and `is_ready` see the pixels, and woken
-    /// windows see `is_ready` and `size`).
-    pub(crate) fn store_mips(&self, mips: Arc<crate::Decoded>) {
-        if let Some(motion) = &mips.motion {
-            motion.attach_source(&self.source);
-        }
-        let (width, height) = (mips.mips[0].width, mips.mips[0].height);
-        let replaced = {
-            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            self.advance_ticket();
-            frame.width = width;
-            frame.height = height;
-            frame.bump_full(&self.inner.generation);
-            std::mem::replace(&mut frame.data, FrameData::Mips(Arc::clone(&mips)))
-        };
-        drop(replaced);
-        // Attach derived sources after publishing `frame.data` so a concurrent
-        // `with_animation_control` either sees `Mips` or is observed here.
-        if let Some(motion) = &mips.motion {
-            self.inner.derived.attach_to_motion(motion);
+            FrameData::GpuOnly { decoded, .. } => decoded.as_deref().and_then(|d| crate::readback::with_decoded_copy_pixels(d, f)),
         }
     }
 
@@ -680,7 +395,7 @@ impl Pixels {
         match data {
             FrameData::Rgba(rgba, _) => (*rgba).clone(),
             FrameData::SharedRgba(rgba, _) => rgba.to_vec(),
-            FrameData::Empty | FrameData::Mips(_) => Vec::new(),
+            FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } => Vec::new(),
         }
     }
 
@@ -695,7 +410,7 @@ impl Pixels {
     fn rgba_weak(&self) -> Option<std::sync::Weak<Vec<u8>>> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba, _) => Some(Arc::downgrade(rgba)),
-            FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) => None,
+            FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::GpuOnly { .. } => None,
         }
     }
 
@@ -705,7 +420,7 @@ impl Pixels {
     fn rgba_arc_ptr(&self) -> Option<*const Vec<u8>> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba, _) => Some(Arc::as_ptr(rgba)),
-            FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) => None,
+            FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::GpuOnly { .. } => None,
         }
     }
 }

@@ -452,7 +452,7 @@ impl RuntimeCore {
         self.commit.panic.set_flag(PanicRecovery::FLAG_CAUGHT_IN_FRAME, true);
         self.kbd.clear_held();
         self.stop_drag_edge_scroll();
-        self.pointer.clear_for_stage();
+        self.clear_pointer_for_stage();
         let effects = step(&mut self.commit.panic.state, RecoveryEvent::Panicked { phase, message, now });
         let mut notify = false;
         for effect in effects {

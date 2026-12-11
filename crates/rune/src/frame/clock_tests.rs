@@ -364,7 +364,7 @@ fn animated_image_playback_tracks_wall_clock_with_and_without_high_rate_hover() 
         let x = inst.uv[0] as u32;
         let y = inst.uv[1] as u32;
         let off = ((y * page.width + x) * 4) as usize;
-        [page.data[off], page.data[off + 1], page.data[off + 2], page.data[off + 3]]
+        [page.data()[off], page.data()[off + 1], page.data()[off + 2], page.data()[off + 3]]
     };
     let make_rt = |start: Instant| {
         let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));

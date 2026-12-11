@@ -101,8 +101,8 @@ pub fn escape_style_text(css: &str) -> String {
 /// Rejects SVG stills that are invalid UTF-8 or contain DTDs/entities, active elements, `on*=`
 /// event handlers, or dangerous URL schemes (`javascript:`, `vbscript:`, `data:`).
 pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
-    let text =
-        std::str::from_utf8(bytes).map_err(|e| format!("SVG still must be valid UTF-8: {e}"))?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| invalid(format_args!("SVG still must be valid UTF-8: {e}")))?;
     if text.contains('\0') {
         return Err("SVG still must not contain NUL bytes".to_owned());
     }
@@ -152,9 +152,9 @@ pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
         let tag = &raw_bytes[name_start..name_end];
         if is_disallowed_tag(tag) {
             let tag_name = String::from_utf8_lossy(tag);
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "SVG still contains disallowed element <{tag_name}>"
-            ));
+            )));
         }
         let Some(tag_end) = find_tag_delim(raw_bytes, name_end, closing) else {
             return Err("SVG still contains a malformed or unclosed tag".to_owned());
@@ -163,7 +163,7 @@ pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
             return Err("SVG still contains nested `<` inside a tag".to_owned());
         }
         if !closing && let Some(reason) = find_unsafe_attr(&text[name_end..tag_end]) {
-            return Err(format!("SVG still rejected: {reason}"));
+            return Err(invalid(format_args!("SVG still rejected: {reason}")));
         }
         i = tag_end + 1;
     }
@@ -489,4 +489,11 @@ fn push_idempotent_attr_val(out: &mut String, val: &str) {
             other => out.push(other),
         }
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

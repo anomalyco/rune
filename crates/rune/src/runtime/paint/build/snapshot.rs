@@ -9,11 +9,15 @@ mod node;
 mod text;
 
 #[cfg(test)]
+mod crop_and_run_tests;
+#[cfg(test)]
 mod custom_text_tests;
 #[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]
 mod provenance_tests;
+#[cfg(test)]
+mod rtl_ime_trailing_tests;
 #[cfg(test)]
 mod tests;
 
@@ -243,6 +247,9 @@ pub enum PaintCommand {
         rect: [f32; 4],
         size_px: [u32; 2],
         rgba8: Arc<[u8]>,
+        /// Normalized source crop window `[u0, v0, u1, v1]` in `0.0..=1.0` matching
+        /// `SurfaceFit` / `SurfacePlace` framing (`[0.0, 0.0, 1.0, 1.0]` for uncropped images).
+        crop: [f32; 4],
         tint: Option<Color>,
     },
 }

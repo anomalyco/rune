@@ -21,18 +21,22 @@ pub(in crate::runtime) struct EndOfFrameRequests {
 }
 
 impl EndOfFrameRequests {
+    #[inline]
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
+        let Some(cold) = tx.cold.as_deref_mut() else { return Self::default() };
         Self {
-            open_urls: tx.take_cold(|cold| &mut cold.open_urls),
-            open_paths: tx.take_cold(|cold| &mut cold.open_paths),
-            haptics: tx.take_cold(|cold| &mut cold.haptics),
+            open_urls: std::mem::take(&mut cold.open_urls),
+            open_paths: std::mem::take(&mut cold.open_paths),
+            haptics: std::mem::take(&mut cold.haptics),
         }
     }
 
+    #[inline]
     pub(in crate::runtime) fn extend_from(&mut self, tx: &mut Tx) {
-        self.open_urls.extend(tx.take_cold(|cold| &mut cold.open_urls));
-        self.open_paths.extend(tx.take_cold(|cold| &mut cold.open_paths));
-        self.haptics.extend(tx.take_cold(|cold| &mut cold.haptics));
+        let Some(cold) = tx.cold.as_deref_mut() else { return };
+        self.open_urls.extend(std::mem::take(&mut cold.open_urls));
+        self.open_paths.extend(std::mem::take(&mut cold.open_paths));
+        self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
 
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
@@ -190,7 +194,7 @@ impl RuntimeCore {
             for q in std::mem::take(&mut self.frame.queue) {
                 if matches!(
                     q.action,
-                    Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
+                    Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
                         | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
@@ -281,9 +285,12 @@ impl RuntimeCore {
             dt = (target_t - self.t).max(0.0) / f64::from(self.time_scale);
         }
         if self.wall_start.is_none() {
-            crate::video::headless_frame(self.clock);
-            // Fake recorders publish this frame's level to bound meters, drawn this frame.
-            crate::recorder::headless_frame(self.clock);
+            #[cfg(feature = "media")]
+            {
+                crate::video::headless_frame(self.clock);
+                // Fake recorders publish this frame's level to bound meters, drawn this frame.
+                crate::recorder::headless_frame(self.clock);
+            }
             live_woke |= self.take_live_wake();
         }
         if let Some((deadline, animation_time)) = self.motion.loop_wake()
@@ -390,7 +397,7 @@ impl RuntimeCore {
         for action in self.selection_changes(app) {
             #[cfg(debug_assertions)]
             let checks = self.frame.live_checks();
-            let res = self.run_action(app, action, None, &mut tx);
+            let res = self.run_action(app, action, None, None, &mut tx);
             #[cfg(debug_assertions)]
             let non_live = res.ran && checks == self.frame.live_checks();
             #[cfg(not(debug_assertions))]
@@ -424,10 +431,10 @@ impl RuntimeCore {
         if !self.host.popup_fallback.is_active() && self.release_pointer_for_popup() {
             let mut popup_handler_ran = false;
             for queued in std::mem::take(&mut self.frame.queue) {
-                if !matches!(queued.action, Action::HoverChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
+                if !matches!(queued.action, Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
-                let res = self.run_action(app, queued.action, queued.press_activation, &mut tx);
+                let res = self.run_action(app, queued.action, queued.press_activation, queued.mods_snapshot, &mut tx);
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]
@@ -580,7 +587,7 @@ impl RuntimeCore {
             self.edit.selectable.unfroze_dirty = false;
             self.apply_select_request(app, request, from_change);
             if self.take_unfroze_dirty() {
-                self.commit_for(app, &Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() }, CommitWhy::DIRTY);
+                self.commit_for(app, &Tx { preserve_scroll_slack: true, ..Tx::default() }, CommitWhy::DIRTY);
             }
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.
@@ -709,7 +716,7 @@ impl RuntimeCore {
             let _input = crate::input::time::scope(q.at);
             #[cfg(debug_assertions)]
             let checks = self.frame.live_checks();
-            let res = self.run_action(app, q.action, q.press_activation, tx);
+            let res = self.run_action(app, q.action, q.press_activation, q.mods_snapshot, tx);
             #[cfg(debug_assertions)]
             let non_live = res.ran && checks == self.frame.live_checks();
             #[cfg(not(debug_assertions))]

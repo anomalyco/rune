@@ -7,7 +7,7 @@ mod flags;
 use std::path::PathBuf;
 
 use crate::CliError;
-use crate::args::{Command, parse_bool_flag, split_flag, value_or_next};
+use crate::args::{Command, parse_bool_flag, split_flag, usage_fmt, value_or_next};
 
 use super::args::{
     InspectActionArgs, InspectActionTarget, InspectCallArgs, InspectCaptureSaveArgs,
@@ -52,7 +52,7 @@ pub fn parse_inspect(args: &[String]) -> Result<Command, CliError> {
                 pre_compact = true;
             }
             other if other.starts_with('-') => {
-                return Err(CliError::usage(format!("unknown flag for `rune inspect`: {other}")));
+                return Err(usage_fmt(format_args!("unknown flag for `rune inspect`: {other}")));
             }
             _ => break,
         }
@@ -82,7 +82,7 @@ pub fn parse_inspect(args: &[String]) -> Result<Command, CliError> {
         "wait" => parse_wait(tail, pre_socket, pre_compact),
         "clock" => parse_clock(tail, pre_socket, pre_compact),
         "call" => parse_call(tail, pre_socket, pre_compact),
-        other => Err(CliError::usage(format!(
+        other => Err(usage_fmt(format_args!(
             "unknown `rune inspect` subcommand '{other}'; expected: mcp, hello, windows, tree, tree-diff, action, input, snap, capture-save, wait, clock, call"
         ))),
     }
@@ -180,7 +180,7 @@ fn parse_action(tail: &[String], socket: Option<PathBuf>, compact: bool) -> Resu
             other if other.starts_with('-') => return Err(unknown_arg("action", other)),
             pos => {
                 if action.is_some() {
-                    return Err(CliError::usage(format!(
+                    return Err(usage_fmt(format_args!(
                         "unexpected extra argument for `rune inspect action`: {pos}"
                     )));
                 }
@@ -205,13 +205,13 @@ fn parse_action(tail: &[String], socket: Option<PathBuf>, compact: bool) -> Resu
         }
     };
     let action = action.ok_or_else(|| {
-        CliError::usage(format!(
+        usage_fmt(format_args!(
             "`rune inspect action` requires an action name ({})",
             VALID_SEMANTIC_ACTIONS.join(", ")
         ))
     })?;
     if !VALID_SEMANTIC_ACTIONS.contains(&action.as_str()) {
-        return Err(CliError::usage(format!(
+        return Err(usage_fmt(format_args!(
             "unknown action '{action}'; expected one of: {}",
             VALID_SEMANTIC_ACTIONS.join(", ")
         )));

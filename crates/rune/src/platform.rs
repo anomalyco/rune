@@ -100,6 +100,9 @@ pub(crate) mod win32_layered;
 #[path = "platform/win32/maximize_no_activate_tests.rs"]
 mod win32_maximize_no_activate_tests;
 #[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/paint_wake.rs"]
+pub(crate) mod win32_paint_wake;
+#[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/popup"]
 pub(crate) mod win32_popup {
     pub(crate) mod geometry;

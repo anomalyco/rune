@@ -419,7 +419,7 @@ fn drag_press_mods_survives_same_batch_modifier_release_and_mid_drag_changes() {
     assert_eq!(
         rt.state.seen,
         [
-            (Phase::Down, shift, Mods::default()),
+            (Phase::Down, shift, shift),
             (Phase::Move, shift, ctrl_alt),
             (Phase::Up, shift, Mods::default()),
         ]
@@ -435,7 +435,7 @@ fn drag_press_mods_survives_same_batch_modifier_release_and_mid_drag_changes() {
     assert_eq!(
         rt.state.seen,
         [
-            (Phase::Down, all, Mods::default()),
+            (Phase::Down, all, all),
             (Phase::Up, all, Mods::default()),
         ]
     );
@@ -481,11 +481,12 @@ fn drag_press_mods_survives_same_batch_physical_observation() {
     assert_eq!(
         rt.state.seen,
         [
-            (Phase::Down, shift, Mods::default()),
-            (Phase::Move, shift, Mods::default()),
-            (Phase::Up, shift, Mods::default()),
+            (Phase::Down, shift, shift),
+            (Phase::Move, shift, shift),
+            (Phase::Up, shift, shift),
         ]
     );
+    assert_eq!(rt.kbd.held_mods, Mods::default());
 }
 
 #[test]

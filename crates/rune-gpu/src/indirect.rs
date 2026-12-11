@@ -51,6 +51,12 @@ impl IndirectDrawKind {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn indirect_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 fn validate_range(
     call_name: &str,
     struct_name: &str,
@@ -60,28 +66,28 @@ fn validate_range(
     buffer_size: wgpu::BufferAddress,
 ) -> Result<usize, String> {
     if !usage.contains(wgpu::BufferUsages::INDIRECT) {
-        return Err(format!("{call_name} buffer is missing BufferUsages::INDIRECT"));
+        return Err(indirect_err(format_args!("{call_name} buffer is missing BufferUsages::INDIRECT")));
     }
     if !offset.is_multiple_of(INDIRECT_OFFSET_ALIGNMENT) {
-        return Err(format!(
+        return Err(indirect_err(format_args!(
             "{call_name} offset {offset} must be a multiple of {INDIRECT_OFFSET_ALIGNMENT} bytes"
-        ));
+        )));
     }
     let end = offset.checked_add(total_bytes).ok_or_else(|| {
-        format!("{call_name} offset {offset} overflows {total_bytes}-byte {struct_name}")
+        indirect_err(format_args!("{call_name} offset {offset} overflows {total_bytes}-byte {struct_name}"))
     })?;
     if end > buffer_size {
-        return Err(format!(
+        return Err(indirect_err(format_args!(
             "{call_name} range {offset}..{end} exceeds buffer size {buffer_size}"
-        ));
+        )));
     }
     if usize::try_from(end).is_err() {
-        return Err(format!(
+        return Err(indirect_err(format_args!(
             "{call_name} range {offset}..{end} exceeds platform pointer width"
-        ));
+        )));
     }
     usize::try_from(offset).map_err(|_| {
-        format!("{call_name} offset {offset} exceeds platform pointer width")
+        indirect_err(format_args!("{call_name} offset {offset} exceeds platform pointer width"))
     })
 }
 
@@ -120,7 +126,7 @@ pub(crate) fn validate_draw(
 ) -> Result<usize, String> {
     let stride = kind.stride();
     let total = stride.checked_mul(u64::from(count)).ok_or_else(|| {
-        format!("{call_name} count {count} overflows {stride}-byte {}", kind.struct_name())
+        indirect_err(format_args!("{call_name} count {count} overflows {stride}-byte {}", kind.struct_name()))
     })?;
     validate_range(call_name, kind.struct_name(), usage, offset, total, buffer_size)
 }

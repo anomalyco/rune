@@ -5,6 +5,7 @@ mod commands;
 mod flags;
 mod help;
 
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::CliError;
@@ -13,6 +14,18 @@ use capture::parse_capture;
 use commands::{parse_check, parse_dev, parse_doctor, parse_new, parse_pins, parse_replay};
 pub(crate) use flags::{parse_bool_flag, split_flag, value_or_next};
 pub use help::help_text;
+
+#[cold]
+#[inline(never)]
+pub(crate) fn usage_fmt(args: fmt::Arguments<'_>) -> CliError {
+    CliError::usage(fmt::format(args))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn error_fmt(args: fmt::Arguments<'_>) -> CliError {
+    CliError::new(fmt::format(args))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevMode {
@@ -27,7 +40,7 @@ impl DevMode {
             "auto" => Ok(Self::Auto),
             "hot" => Ok(Self::Hot),
             "restart" => Ok(Self::Restart),
-            other => Err(CliError::usage(format!(
+            other => Err(usage_fmt(format_args!(
                 "invalid --mode '{other}'; expected one of: auto, hot, restart"
             ))),
         }
@@ -200,7 +213,7 @@ pub fn parse(argv: &[String]) -> Result<Command, CliError> {
         "capture" => parse_capture(&slice[1..]),
         "replay" => parse_replay(&slice[1..]),
         "inspect" => crate::inspect::parse_inspect(&slice[1..]),
-        other => Err(CliError::usage(format!(
+        other => Err(usage_fmt(format_args!(
             "unknown command '{other}'. Run `rune --help` to see available commands."
         ))),
     }

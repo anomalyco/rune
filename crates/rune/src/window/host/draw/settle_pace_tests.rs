@@ -1,0 +1,556 @@
+use std::time::Duration;
+
+use super::machine::{
+    PresentTiming, SettlePaceAction, UNPACED_PROBE_INTERVAL, UNPACED_STREAK, UnpacedMode,
+    UnpacedPresent,
+};
+use crate::PresentedOutcome;
+use crate::time::Instant;
+use crate::window::host::after_presented::has_wayland_presented_feedback;
+use crate::window::surface::TIMER_FRAME;
+use crate::window::surface::poll_pace::VSyncGrid;
+
+fn grid_60hz(anchor: Instant) -> VSyncGrid {
+    VSyncGrid {
+        timebase: anchor,
+        interval: TIMER_FRAME,
+    }
+}
+
+fn grid_240hz(anchor: Instant) -> VSyncGrid {
+    VSyncGrid {
+        timebase: anchor,
+        interval: Duration::from_nanos(1_000_000_000 / 240),
+    }
+}
+
+fn enter_unpaced_60hz(t0: Instant) -> (UnpacedPresent, Instant) {
+    let mut pace = UnpacedPresent::default();
+    let mut now = t0;
+    for step in 0..=UNPACED_STREAK {
+        pace.on_frame_begin(step == 0);
+        let _action = pace.on_present_non_idle(PresentTiming {
+            frame_start: now,
+            post_acquire: now,
+            submitted: now + Duration::from_micros(200),
+            grid: grid_60hz(now),
+            external_wake: step == 0,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        });
+        now += Duration::from_micros(200);
+    }
+    assert!(matches!(pace.mode(), UnpacedMode::Unpaced { .. }));
+    (pace, now)
+}
+
+#[test]
+fn unpaced_present_bounds_feedbackless_60hz_and_schedules_zero_idle_redraws() {
+    let t0 = crate::time::now();
+    for work in [Duration::from_micros(500), Duration::from_millis(8)] {
+        let mut pace = UnpacedPresent::default();
+        let grid = grid_60hz(t0);
+        let mut now = t0;
+        let end_1s = t0 + Duration::from_secs(1);
+        let end_2s = t0 + Duration::from_secs(2);
+
+        // Initial external wake starts the animation at t0.
+        pace.on_frame_begin(true);
+        let mut scheduled_first_sec = 0u32;
+        let mut scheduled_second_sec = 0u32;
+        let mut next_action = pace.on_present_non_idle(PresentTiming {
+            frame_start: now,
+            post_acquire: now,
+            submitted: now + work,
+            grid,
+            external_wake: true,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        });
+        now += work;
+
+        loop {
+            match next_action {
+                SettlePaceAction::ImmediateRedraw => {}
+                SettlePaceAction::DeferUntil(at) => {
+                    assert_eq!(pace.deadline(), Some(at));
+                    assert!(at > now, "deferred deadline must be strictly in the future");
+                    if at > end_2s {
+                        break;
+                    }
+                    now = at;
+                    assert!(pace.take_due(now), "deadline must fire at due instant");
+                    assert_eq!(pace.deadline(), None);
+                }
+            }
+            if now > end_2s {
+                break;
+            }
+            if now <= end_1s {
+                scheduled_first_sec += 1;
+            } else {
+                scheduled_second_sec += 1;
+            }
+            pace.on_frame_begin(false);
+            let frame_start = now;
+            let submitted = frame_start + work;
+            next_action = pace.on_present_non_idle(PresentTiming {
+                frame_start,
+                post_acquire: frame_start,
+                submitted,
+                grid: grid_60hz(frame_start),
+                external_wake: false,
+                vsync_enabled: true,
+                compositor_wait_armed: false,
+            });
+            now = submitted;
+        }
+
+        assert!(
+            matches!(pace.mode(), UnpacedMode::Unpaced { .. }),
+            "feedbackless loop must engage Unpaced mode (work={work:?})"
+        );
+        assert!(
+            scheduled_first_sec <= 61,
+            "first second must schedule <= 61 frames at 60 Hz (work={work:?}), got {scheduled_first_sec}"
+        );
+        assert!(
+            (59..=61).contains(&scheduled_second_sec),
+            "steady second must schedule 59..=61 frames at 60 Hz (work={work:?}), got {scheduled_second_sec}"
+        );
+
+        // Settling idle clears any pending deadline and schedules 0 self-redraws.
+        pace.on_idle();
+        assert_eq!(pace.deadline(), None, "idle window must arm zero self-redraw deadlines");
+        assert!(!pace.take_due(end_2s + Duration::from_secs(10)));
+    }
+}
+
+#[test]
+fn unpaced_present_bounds_feedbackless_60hz_with_3ms_acquire_dispatch_delay() {
+    let t0 = crate::time::now();
+    let cases = [
+        (
+            Duration::from_micros(1_500),
+            Duration::from_micros(1_500),
+            Duration::from_micros(500),
+        ),
+        (Duration::ZERO, Duration::from_millis(3), Duration::from_millis(2)),
+        (Duration::from_millis(3), Duration::ZERO, Duration::from_millis(4)),
+    ];
+
+    for (dispatch_delay, acquire_delay, work) in cases {
+        let mut pace = UnpacedPresent::default();
+        let grid = grid_60hz(t0);
+        let mut now = t0;
+        let end_1s = t0 + Duration::from_secs(1);
+        let end_2s = t0 + Duration::from_secs(2);
+
+        pace.on_frame_begin(true);
+        let mut scheduled_first_sec = 0u32;
+        let mut scheduled_second_sec = 0u32;
+        let first_post_acquire = now + acquire_delay;
+        let first_submitted = first_post_acquire + work;
+        let mut next_action = pace.on_present_non_idle(PresentTiming {
+            frame_start: now,
+            post_acquire: first_post_acquire,
+            submitted: first_submitted,
+            grid,
+            external_wake: true,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        });
+        now = first_submitted;
+
+        loop {
+            match next_action {
+                SettlePaceAction::ImmediateRedraw => {
+                    now += dispatch_delay;
+                }
+                SettlePaceAction::DeferUntil(at) => {
+                    assert_eq!(pace.deadline(), Some(at));
+                    assert!(at > now, "deferred deadline must be strictly in the future");
+                    if at > end_2s {
+                        break;
+                    }
+                    now = at;
+                    assert!(pace.take_due(now), "deadline must fire at due instant");
+                    assert_eq!(pace.deadline(), None);
+                    now += dispatch_delay;
+                }
+            }
+            if now > end_2s {
+                break;
+            }
+            if now <= end_1s {
+                scheduled_first_sec += 1;
+            } else {
+                scheduled_second_sec += 1;
+            }
+            pace.on_frame_begin(false);
+            let frame_start = now;
+            let post_acquire = frame_start + acquire_delay;
+            let submitted = post_acquire + work;
+            next_action = pace.on_present_non_idle(PresentTiming {
+                frame_start,
+                post_acquire,
+                submitted,
+                grid: grid_60hz(frame_start),
+                external_wake: false,
+                vsync_enabled: true,
+                compositor_wait_armed: false,
+            });
+            now = submitted;
+        }
+
+        assert!(
+            matches!(pace.mode(), UnpacedMode::Unpaced { .. }),
+            "3 ms dispatch/acquire delay must still engage Unpaced mode (dispatch={dispatch_delay:?}, acquire={acquire_delay:?}, work={work:?})"
+        );
+        assert!(
+            scheduled_first_sec <= 61,
+            "first second must schedule <= 61 frames with 3 ms delay (dispatch={dispatch_delay:?}, acquire={acquire_delay:?}, work={work:?}), got {scheduled_first_sec}"
+        );
+        assert!(
+            (59..=61).contains(&scheduled_second_sec),
+            "steady second must schedule 59..=61 frames with 3 ms delay (dispatch={dispatch_delay:?}, acquire={acquire_delay:?}, work={work:?}), got {scheduled_second_sec}"
+        );
+
+        pace.on_idle();
+        assert_eq!(pace.deadline(), None, "idle window must arm zero self-redraw deadlines");
+    }
+}
+
+#[test]
+fn unpaced_present_allows_immediate_input_wake_and_ignores_external_bursts() {
+    let t0 = crate::time::now();
+    let grid = grid_60hz(t0);
+    let mut pace = UnpacedPresent::default();
+
+    // Rapid external input bursts (1 ms apart) must never trip Unpaced mode.
+    for i in 0..8u32 {
+        let start = t0 + Duration::from_millis(u64::from(i));
+        pace.on_frame_begin(true);
+        let action = pace.on_present_non_idle(PresentTiming {
+            frame_start: start,
+            post_acquire: start,
+            submitted: start + Duration::from_micros(300),
+            grid,
+            external_wake: true,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        });
+        assert_eq!(action, SettlePaceAction::ImmediateRedraw);
+        assert_eq!(pace.mode(), UnpacedMode::Authoritative);
+        assert_eq!(pace.deadline(), None);
+    }
+
+    // Drive feedbackless self-redraws into Unpaced mode.
+    let (mut pace, now) = enter_unpaced_60hz(t0 + Duration::from_millis(20));
+    let pending = pace.deadline().expect("deferred deadline armed");
+
+    // Input arrives 4 ms later (well before `pending`): wakes immediately and cancels old deadline.
+    let input_at = now + Duration::from_millis(4);
+    assert!(input_at < pending);
+    pace.on_frame_begin(true);
+    assert_eq!(pace.deadline(), None, "immediate input wake must cancel stale deferred deadline");
+    let after_input = pace.on_present_non_idle(PresentTiming {
+        frame_start: input_at,
+        post_acquire: input_at,
+        submitted: input_at + Duration::from_micros(300),
+        grid: grid_60hz(input_at),
+        external_wake: true,
+        vsync_enabled: true,
+        compositor_wait_armed: false,
+    });
+    assert_eq!(
+        after_input,
+        SettlePaceAction::DeferUntil(pending),
+        "after an early input frame, self-redraws stay locked to the next grid tick"
+    );
+}
+
+#[test]
+fn unpaced_present_exits_immediately_on_compositor_callback_before_probe() {
+    let t0 = crate::time::now();
+
+    // 1. Authoritative Wayland/compositor callback arrives on frame 1 of Unpaced (long before
+    //    the 120-frame fallback probe): exits immediately and reports the cancelled deadline so
+    //    the host wakes right away without stalling.
+    let (mut wayland_cb, now) = enter_unpaced_60hz(t0);
+    assert_eq!(wayland_cb.mode(), UnpacedMode::Unpaced { paced_frames: 0 });
+    assert!(wayland_cb.deadline().is_some());
+    assert!(
+        wayland_cb.on_compositor_feedback(),
+        "cancelling a deferred self-redraw deadline must request an immediate handoff redraw"
+    );
+    assert_eq!(wayland_cb.mode(), UnpacedMode::Authoritative);
+    assert_eq!(wayland_cb.deadline(), None);
+
+    // Follow-up frame stays in Authoritative mode and requests immediately (zero double-pacing).
+    let handoff_start = now + Duration::from_millis(1);
+    wayland_cb.on_frame_begin(false);
+    let act = wayland_cb.on_present_non_idle(PresentTiming {
+        frame_start: handoff_start,
+        post_acquire: handoff_start,
+        submitted: handoff_start + Duration::from_micros(500),
+        grid: grid_60hz(handoff_start),
+        external_wake: false,
+        vsync_enabled: true,
+        compositor_wait_armed: false,
+    });
+    assert_eq!(act, SettlePaceAction::ImmediateRedraw);
+    assert_eq!(wayland_cb.mode(), UnpacedMode::Authoritative);
+    assert_eq!(wayland_cb.deadline(), None);
+
+    // 2. Late compositor callback arriving while idle exits Unpaced cleanly without requesting a
+    //    spurious redraw (zero idle redraws).
+    let (mut idle_cb, _) = enter_unpaced_60hz(t0);
+    idle_cb.on_idle();
+    assert_eq!(idle_cb.deadline(), None);
+    assert!(
+        !idle_cb.on_compositor_feedback(),
+        "late compositor callback while idle must never wake an idle window"
+    );
+    assert_eq!(idle_cb.mode(), UnpacedMode::Authoritative);
+    assert_eq!(idle_cb.deadline(), None);
+
+    // 3. Direct DXGI Slot wait exits Unpaced on frame 1 with zero pending deadline.
+    let (mut dxgi_wait, now) = enter_unpaced_60hz(t0);
+    dxgi_wait.on_compositor_wait(now);
+    assert_eq!(dxgi_wait.mode(), UnpacedMode::Authoritative);
+    assert_eq!(dxgi_wait.deadline(), None);
+}
+
+#[test]
+fn wayland_presented_none_feedback_exits_unpaced_immediately() {
+    let t0 = crate::time::now();
+    let (mut pace, _) = enter_unpaced_60hz(t0);
+    let pending = pace.deadline().expect("deferred deadline armed");
+
+    // Empty and Discarded-only Wayland feedback batches must not trigger compositor handoff.
+    assert!(!has_wayland_presented_feedback(&[]));
+    let discarded = [(1, PresentedOutcome::Discarded)];
+    let woke_on_discard =
+        has_wayland_presented_feedback(&discarded) && pace.on_compositor_feedback();
+    assert!(!woke_on_discard);
+    assert_eq!(pace.mode(), UnpacedMode::Unpaced { paced_frames: 0 });
+    assert_eq!(pace.deadline(), Some(pending));
+
+    // A valid Wayland `Presented(None)` event (timestamp conversion unavailable) still proves
+    // authoritative compositor feedback and exits Unpaced immediately without waiting for probe.
+    let presented_none = [(2, PresentedOutcome::Presented(None))];
+    let woke_on_presented_none =
+        has_wayland_presented_feedback(&presented_none) && pace.on_compositor_feedback();
+    assert!(
+        woke_on_presented_none,
+        "Presented(None) compositor feedback must cancel deferred deadline and request redraw"
+    );
+    assert_eq!(pace.mode(), UnpacedMode::Authoritative);
+    assert_eq!(pace.deadline(), None);
+
+    // Mixed batch (`Discarded` + `Presented(None)`) and timestamped `Presented(Some(_))` also
+    // report compositor feedback.
+    assert!(has_wayland_presented_feedback(&[
+        (3, PresentedOutcome::Discarded),
+        (4, PresentedOutcome::Presented(None)),
+    ]));
+    assert!(has_wayland_presented_feedback(&[(
+        5,
+        PresentedOutcome::Presented(Some(t0)),
+    )]));
+
+    // Late `Presented(None)` arriving while idle exits Unpaced without requesting a redraw.
+    let (mut idle_pace, _) = enter_unpaced_60hz(t0);
+    idle_pace.on_idle();
+    let woke_while_idle =
+        has_wayland_presented_feedback(&[(6, PresentedOutcome::Presented(None))])
+            && idle_pace.on_compositor_feedback();
+    assert!(
+        !woke_while_idle,
+        "late Presented(None) while idle must never wake an idle window"
+    );
+    assert_eq!(idle_pace.mode(), UnpacedMode::Authoritative);
+    assert_eq!(idle_pace.deadline(), None);
+}
+
+#[test]
+fn unpaced_present_hands_control_back_without_double_pacing_when_compositor_resumes() {
+    let t0 = crate::time::now();
+
+    // 1. Explicit Win32 DXGI Slot wait hands back immediately with zero pending deadline.
+    let (mut dxgi, now) = enter_unpaced_60hz(t0);
+    let act = dxgi.on_present_non_idle(PresentTiming {
+        frame_start: now,
+        post_acquire: now,
+        submitted: now + Duration::from_micros(200),
+        grid: grid_60hz(now),
+        external_wake: false,
+        vsync_enabled: true,
+        compositor_wait_armed: true,
+    });
+    assert_eq!(act, SettlePaceAction::ImmediateRedraw);
+    assert_eq!(dxgi.mode(), UnpacedMode::Authoritative);
+    assert_eq!(dxgi.deadline(), None);
+
+    // 2. Wayland wl_surface.frame callback resumes holding RedrawRequested after deadline fires.
+    let (mut wayland, _) = enter_unpaced_60hz(t0);
+    let due = wayland.deadline().expect("deferred");
+    assert!(wayland.take_due(due));
+    wayland.on_frame_begin(false);
+    let held_start = due + Duration::from_millis(12);
+    let act = wayland.on_present_non_idle(PresentTiming {
+        frame_start: held_start,
+        post_acquire: held_start,
+        submitted: held_start + Duration::from_millis(1),
+        grid: grid_60hz(held_start),
+        external_wake: false,
+        vsync_enabled: true,
+        compositor_wait_armed: false,
+    });
+    assert_eq!(act, SettlePaceAction::ImmediateRedraw);
+    assert_eq!(wayland.mode(), UnpacedMode::Authoritative);
+    assert_eq!(wayland.deadline(), None);
+
+    // 3. Fallback periodic probe catches in-phase restored compositor pacing when no explicit
+    //    compositor callback arrived.
+    let (mut probe, _) = enter_unpaced_60hz(t0);
+    let mut due = probe.deadline().expect("deferred");
+    let mut probe_triggered = false;
+    for _ in 0..=UNPACED_PROBE_INTERVAL {
+        assert!(probe.take_due(due));
+        probe.on_frame_begin(false);
+        let act = probe.on_present_non_idle(PresentTiming {
+            frame_start: due,
+            post_acquire: due,
+            submitted: due + Duration::from_micros(300),
+            grid: grid_60hz(due),
+            external_wake: false,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        });
+        match act {
+            SettlePaceAction::DeferUntil(next) => due = next,
+            SettlePaceAction::ImmediateRedraw => {
+                assert_eq!(probe.mode(), UnpacedMode::Probing);
+                probe_triggered = true;
+                break;
+            }
+        }
+    }
+    assert!(probe_triggered, "must periodically probe for restored compositor feedback");
+    probe.on_frame_begin(false);
+    let real_vsync = due + TIMER_FRAME;
+    let handoff = probe.on_present_non_idle(PresentTiming {
+        frame_start: real_vsync,
+        post_acquire: real_vsync,
+        submitted: real_vsync + Duration::from_micros(500),
+        grid: grid_60hz(real_vsync),
+        external_wake: false,
+        vsync_enabled: true,
+        compositor_wait_armed: false,
+    });
+    assert_eq!(handoff, SettlePaceAction::ImmediateRedraw);
+    assert_eq!(probe.mode(), UnpacedMode::Authoritative);
+    assert_eq!(probe.deadline(), None);
+
+    // 4. Display/surface change immediately resets Unpaced back to Authoritative.
+    let (mut moved, _) = enter_unpaced_60hz(t0);
+    moved.on_display_changed();
+    assert_eq!(moved.mode(), UnpacedMode::Authoritative);
+    assert_eq!(moved.deadline(), None);
+}
+
+#[test]
+fn hardware_fifo_high_refresh_and_no_vsync_never_false_trigger_unpaced() {
+    let t0 = crate::time::now();
+
+    // 1. Hardware 3-image FIFO swap chain: frame 0 external, self #1 fills free image in 1 ms,
+    //    self #2 blocks on VBlank for 14 ms -> stays Authoritative with zero software deadlines.
+    let mut fifo = UnpacedPresent::default();
+    fifo.on_frame_begin(true);
+    assert_eq!(
+        fifo.on_present_non_idle(PresentTiming {
+            frame_start: t0,
+            post_acquire: t0,
+            submitted: t0 + Duration::from_millis(1),
+            grid: grid_60hz(t0),
+            external_wake: true,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        }),
+        SettlePaceAction::ImmediateRedraw
+    );
+    let t1 = t0 + Duration::from_millis(1);
+    fifo.on_frame_begin(false);
+    assert_eq!(
+        fifo.on_present_non_idle(PresentTiming {
+            frame_start: t1,
+            post_acquire: t1,
+            submitted: t1 + Duration::from_millis(1),
+            grid: grid_60hz(t1),
+            external_wake: false,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        }),
+        SettlePaceAction::ImmediateRedraw
+    );
+    let t2 = t1 + Duration::from_millis(1);
+    fifo.on_frame_begin(false);
+    assert_eq!(
+        fifo.on_present_non_idle(PresentTiming {
+            frame_start: t2,
+            post_acquire: t2 + Duration::from_millis(14),
+            submitted: t2 + Duration::from_millis(15),
+            grid: grid_60hz(t2),
+            external_wake: false,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        }),
+        SettlePaceAction::ImmediateRedraw
+    );
+    assert_eq!(fifo.mode(), UnpacedMode::Authoritative);
+    assert_eq!(fifo.deadline(), None);
+
+    // 2. Real 240 Hz display on its validated 240 Hz refresh grid: compositor waits ~3.2 ms per
+    //    frame (>= period / 2 and inter-present matches 4.167 ms), so it stays Authoritative.
+    let mut hz240 = UnpacedPresent::default();
+    let mut now = t0;
+    for i in 0..20u32 {
+        let external = i == 0;
+        hz240.on_frame_begin(external);
+        let start = if external { now } else { now + Duration::from_micros(3_200) };
+        let submitted = start + Duration::from_micros(967);
+        let act = hz240.on_present_non_idle(PresentTiming {
+            frame_start: start,
+            post_acquire: start,
+            submitted,
+            grid: grid_240hz(start),
+            external_wake: external,
+            vsync_enabled: true,
+            compositor_wait_armed: false,
+        });
+        assert_eq!(act, SettlePaceAction::ImmediateRedraw);
+        now = submitted;
+    }
+    assert_eq!(hz240.mode(), UnpacedMode::Authoritative);
+
+    // 3. Explicit App::vsync(false) is never throttled.
+    let mut no_vsync = UnpacedPresent::default();
+    let mut now = t0;
+    for i in 0..10u32 {
+        no_vsync.on_frame_begin(i == 0);
+        let act = no_vsync.on_present_non_idle(PresentTiming {
+            frame_start: now,
+            post_acquire: now,
+            submitted: now + Duration::from_micros(200),
+            grid: grid_60hz(now),
+            external_wake: i == 0,
+            vsync_enabled: false,
+            compositor_wait_armed: false,
+        });
+        assert_eq!(act, SettlePaceAction::ImmediateRedraw);
+        assert_eq!(no_vsync.deadline(), None);
+        now += Duration::from_micros(200);
+    }
+}

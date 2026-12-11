@@ -52,13 +52,13 @@ pub(super) fn layout(
             }
             let Some(binding) = var.binding else { continue };
             if binding.group >= 8 {
-                return Err(format!("bind group {} exceeds maximum (8)", binding.group));
+                return Err(derive_err(format_args!("bind group {} exceeds maximum (8)", binding.group)));
             }
             let (ty, count) = binding_type(module, var, device_features)?;
             match groups.entry(binding.group).or_default().entry(binding.binding) {
                 std::collections::btree_map::Entry::Occupied(mut existing) => {
                     if existing.get().ty != ty || existing.get().count != count {
-                        return Err(format!(
+                        return Err(derive_err(format_args!(
                             "@group({}) @binding({}) has conflicting types/counts ({:?}, {:?}) and ({:?}, {:?})",
                             binding.group,
                             binding.binding,
@@ -66,7 +66,7 @@ pub(super) fn layout(
                             existing.get().count,
                             ty,
                             count,
-                        ));
+                        )));
                     }
                     existing.get_mut().visibility |= visibility;
                 }
@@ -111,14 +111,21 @@ pub(super) fn layout(
     PipelineLayout::try_from_groups(&refs, immediates).map(|p| p.raw)
 }
 
+/// Formats a layout derivation failure out of line: only a rejected pipeline pays for it.
+#[cold]
+#[inline(never)]
+fn derive_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// The index of `point`'s entry point: the named one, or the module's only one of its kind.
 fn entry(module: &naga::Module, point: &Use<'_>) -> Result<usize, String> {
     let mut of_kind = module.entry_points.iter().enumerate().filter(|(_, e)| e.stage == point.kind);
     match point.entry {
-        Some(name) => of_kind.find(|(_, e)| e.name == name).map(|(i, _)| i).ok_or_else(|| format!("no entry point {name}")),
+        Some(name) => of_kind.find(|(_, e)| e.name == name).map(|(i, _)| i).ok_or_else(|| derive_err(format_args!("no entry point {name}"))),
         None => match (of_kind.next(), of_kind.next()) {
             (Some((i, _)), None) => Ok(i),
-            _ => Err(format!("no single {:?} entry point", point.kind)),
+            _ => Err(derive_err(format_args!("no single {:?} entry point", point.kind))),
         },
     }
 }

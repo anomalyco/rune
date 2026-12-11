@@ -1,6 +1,8 @@
 //! `ImageCache`: content-addressed image handles that share one decode, and the requests that
 //! queue one.
 
+mod load;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
@@ -10,10 +12,11 @@ use std::sync::mpsc;
 use crate::decode::{INLINE_RGBA_PIXELS, Job, JobTarget, decode_later};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
-use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 use crate::image::{Image, Input};
 use crate::pixels::Pixels;
-use crate::{DecodeFailure, ImageError, ImageId, ImageLimits, State, MAX_SIDE};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use crate::Decoded;
+use crate::{DecodeFailure, ImageError, ImageId, ImageLimits, ReloadSpec, State, MAX_SIDE};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::from_url;
 
@@ -148,321 +151,6 @@ impl ImageCache {
         Self { entries: Mutex::new(CacheEntries::new()), waker }
     }
 
-    /// PNG (APNG animates), JPEG, GIF and WebP (both animate), BMP, ICO, AVIF (with the `avif`
-    /// feature; stills only), JPEG XL (with the `jxl` feature; bare codestream or ISO-BMFF
-    /// container, first frame for animations), modern ICNS containing a PNG representation, or SVG (plain or
-    /// gzipped SVGZ, recognised by its content). Embedded RGB ICC colour profiles (PNG/APNG
-    /// `iCCP`, JPEG `APP2`, WebP `ICCP`, GIF `ICCRGBG1`, and AVIF `colr` `prof`/`rICC`) are
-    /// converted to sRGB with relative colorimetric intent (preserving alpha and clipping
-    /// out-of-gamut colours) before mip generation; untagged, sRGB-equivalent, non-RGB, oversized,
-    /// or unreadable profiles leave pixels unchanged. An SVG rasterizes at twice its own size; use
-    /// [`ImageCache::svg`] to rasterize it at the size it draws at. Legacy ICNS codecs return an
-    /// explicit error; callers can provide platform-decoded RGBA instead. An animation decodes
-    /// every frame on the worker, and plays only while an element draws it in a shown window.
-    /// On web the browser decodes everything but PNG, SVG and ICNS (and PNG/ICNS too when the
-    /// `png` feature is disabled), matching the raster formats Chrome decodes (including animated
-    /// AVIF and JPEG XL). Animated GIF, animated WebP and browser-decoded APNG decode every frame
-    /// through WebCodecs `ImageDecoder` where available (Chrome, Edge and Firefox), feeding the
-    /// same timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent
-    /// (such as Safari), they fall back to their first frame through `createImageBitmap`, as do
-    /// animated AVIF and animated JPEG XL.
-    #[inline]
-    pub fn load(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
-        self.load_arc(bytes.into())
-    }
-
-    /// Non-generic body of [`ImageCache::load`].
-    fn load_arc(&self, bytes: Arc<[u8]>) -> Image {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-encoded\0");
-        hash.update(&bytes);
-        let id = *hash.finalize().as_bytes();
-        self.request(id, Input::Encoded(bytes))
-    }
-
-    /// Like [`ImageCache::load`], but enforces caller-supplied per-load [`ImageLimits`] (clamped
-    /// to Rune's global ceiling) during preflight, inside the native AVIF `rav1d` decoder
-    /// (`frame_size_limit`), and before raster buffer allocation.
-    ///
-    /// Use this for preview surfaces, thumbnails, or untrusted feeds that should reject oversized
-    /// inputs before allocating large frame buffers. Default limits share cache entries with
-    /// [`ImageCache::load`]; tighter limits use distinct cache keys so a rejected preview load
-    /// never poisons a full-budget load of the same bytes.
-    #[inline]
-    pub fn load_with_limits(&self, bytes: impl Into<Arc<[u8]>>, limits: ImageLimits) -> Image {
-        self.load_limited_arc(bytes.into(), limits)
-    }
-
-    /// Non-generic body of [`ImageCache::load_with_limits`].
-    fn load_limited_arc(&self, bytes: Arc<[u8]>, limits: ImageLimits) -> Image {
-        if limits.is_default() {
-            return self.load_arc(bytes);
-        }
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-encoded-limited\0");
-        hash_limits(&mut hash, limits);
-        hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, Box::new(limits)))
-    }
-
-    /// Like [`ImageCache::load`], but deduplicates by a caller-supplied 32-byte `key` instead of
-    /// hashing `bytes` on the calling thread.
-    ///
-    /// Use this when an asset browser, disk cache, or thumbnail slab already holds a stable
-    /// content-addressed key (such as a precomputed BLAKE3/SHA-256 digest or versioned slab entry
-    /// ID). The cache hashes `key` under a dedicated domain prefix so caller keys never collide
-    /// with [`ImageCache::load`] or other cache methods, and checks for a live entry before
-    /// calling `bytes.into()`: a cache hit returns in O(1) without hashing, allocating, or copying
-    /// `bytes`. On a miss, `bytes` are converted once and decoded off the calling thread
-    /// identically to [`ImageCache::load`] (on both native and `wasm32`).
-    ///
-    /// Callers must ensure distinct payloads use distinct keys, or drop all existing [`Image`]
-    /// handles for `key` before reloading updated bytes under the same key.
-    ///
-    /// # Example
-    /// ```
-    /// # #[cfg(feature = "svg")]
-    /// # {
-    /// use std::sync::Arc;
-    /// use rune_image::ImageCache;
-    ///
-    /// let cache = ImageCache::new(Arc::new(|| {}));
-    /// let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#000"/></svg>"##;
-    /// let key = [7u8; 32];
-    /// let first = cache.load_keyed(key, &svg[..]);
-    /// let hit = cache.load_keyed(key, &svg[..]);
-    /// assert_eq!(first.id(), hit.id());
-    /// assert_eq!(first.wait(), Ok([16, 16]));
-    /// # }
-    /// ```
-    pub fn load_keyed(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-keyed\0");
-        hash.update(&key);
-        let id = *hash.finalize().as_bytes();
-        self.request_lazy(id, || Input::Encoded(bytes.into()))
-    }
-
-    /// Like [`ImageCache::load_keyed`], but enforces caller-supplied per-load [`ImageLimits`]
-    /// (clamped to Rune's global ceiling) during preflight, inside native decoders, and before
-    /// raster buffer allocation, matching [`ImageCache::load_with_limits`].
-    ///
-    /// Default limits share cache entries with [`ImageCache::load_keyed`]; tighter or customized
-    /// limits derive a distinct cache key so a rejected preview load never poisons a full-budget
-    /// load for the same `key`. Like [`ImageCache::load_keyed`], a cache hit returns in O(1)
-    /// without converting `bytes` into `Arc<[u8]>`.
-    pub fn load_keyed_with_limits(
-        &self,
-        key: ImageId,
-        bytes: impl Into<Arc<[u8]>>,
-        limits: ImageLimits,
-    ) -> Image {
-        if limits.is_default() {
-            return self.load_keyed(key, bytes);
-        }
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-keyed-limited\0");
-        hash_limits(&mut hash, limits);
-        hash.update(&key);
-        let id = *hash.finalize().as_bytes();
-        self.request_lazy(id, || Input::EncodedLimited(bytes.into(), Box::new(limits)))
-    }
-
-    /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
-    /// `scale` device pixels per point (pass the window's `Env::scale`), keeping the aspect ratio
-    /// and decoding only the first frame of animations, before building mipmaps.
-    ///
-    /// Rasters whose longest side is already at or below the target device pixel size are never
-    /// upscaled. SVGs and SVGZs rasterize directly to the target pixel size (up to 4096 px) while
-    /// preserving their document dimensions on [`Image::intrinsic_size`]. Handles are
-    /// content-addressed by `(bytes, max_px)` where `max_px = (size_pt * scale).ceil().clamp(1, 8192)`
-    /// (non-finite inputs clamp to 1 px).
-    ///
-    /// Use this for thumbnails, avatars, tray icons, and notification images drawn smaller than
-    /// their source files so the cache and atlas store only the pixels needed and animated images
-    /// stay still without waking idle frames.
-    ///
-    /// # Example
-    /// ```
-    /// # #[cfg(feature = "svg")]
-    /// # {
-    /// use std::sync::Arc;
-    /// use rune_image::ImageCache;
-    ///
-    /// let cache = ImageCache::new(Arc::new(|| {}));
-    /// let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#000"/></svg>"##;
-    /// let thumb = cache.load_scaled(&svg[..], 32.0, 2.0);
-    /// assert_eq!(thumb.wait(), Ok([64, 32]));
-    /// assert_eq!(thumb.intrinsic_size(), Some([16.0, 8.0]));
-    /// # }
-    /// ```
-    #[inline]
-    pub fn load_scaled(&self, bytes: impl Into<Arc<[u8]>>, size_pt: f32, scale: f32) -> Image {
-        self.load_scaled_arc(bytes.into(), size_pt, scale)
-    }
-
-    /// Non-generic body of [`ImageCache::load_scaled`].
-    fn load_scaled_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
-        let max_px = scaled_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-encoded-scaled\0");
-        hash.update(&max_px.to_le_bytes());
-        hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedScaled(bytes, max_px))
-    }
-
-    /// Like [`ImageCache::load_scaled`], but enforces caller-supplied per-load [`ImageLimits`]
-    /// before decoding the source image and downsampling to `size_pt` at `scale`.
-    pub fn load_scaled_with_limits(
-        &self,
-        bytes: impl Into<Arc<[u8]>>,
-        size_pt: f32,
-        scale: f32,
-        limits: ImageLimits,
-    ) -> Image {
-        let bytes = bytes.into();
-        if limits.is_default() {
-            return self.load_scaled_arc(bytes, size_pt, scale);
-        }
-        self.load_scaled_limited(bytes, size_pt, scale, limits)
-    }
-
-    /// Non-generic body of [`ImageCache::load_scaled_with_limits`] for non-default `limits`.
-    fn load_scaled_limited(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
-        let max_px = scaled_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-encoded-scaled-limited\0");
-        hash.update(&max_px.to_le_bytes());
-        hash_limits(&mut hash, limits);
-        hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedScaledLimited(bytes, max_px, Box::new(limits)))
-    }
-
-    /// SVG or SVGZ bytes rasterized to fit `size_pt` points square at `scale` device pixels per
-    /// point (pass the window's `Env::scale`), keeping the drawing's aspect ratio.
-    /// Rasterize at the largest size the image draws at: smaller draws use its mips, so 16 pt at
-    /// 2× stays crisp. Handles are shared by content, size and scale.
-    #[inline]
-    pub fn svg(&self, bytes: impl Into<Arc<[u8]>>, size_pt: f32, scale: f32) -> Image {
-        self.svg_arc(bytes.into(), size_pt, scale)
-    }
-
-    /// Non-generic body of [`ImageCache::svg`].
-    fn svg_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
-        let px = icon_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-svg\0");
-        hash.update(&px.to_le_bytes());
-        hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
-    }
-
-    /// Bytes with a MIME type, as from a data URL or a `Content-Type` header: `image/svg+xml`
-    /// rasterizes like [`ImageCache::svg`], anything else decodes like [`ImageCache::load`].
-    pub fn load_mime(&self, bytes: impl Into<Arc<[u8]>>, mime: &str, size_pt: f32, scale: f32) -> Image {
-        let essence = mime.split(';').next().unwrap_or("").trim();
-        let bytes = bytes.into();
-        if essence.eq_ignore_ascii_case("image/svg+xml") { self.svg_arc(bytes, size_pt, scale) } else { self.load_arc(bytes) }
-    }
-
-    /// An image file, read and decoded on the worker. `.svg` and `.svgz` files (or SVG content)
-    /// rasterize like [`ImageCache::svg`]; other formats decode like [`ImageCache::load`], ignoring
-    /// the size. Handles are shared by path, size and scale, so an edited file needs a new handle
-    /// once the old ones drop. On web the path is a URL relative to the page, fetched as
-    /// [`ImageCache::url`] does, so `cache.file("assets/logo.webp", ..)` works in both builds.
-    #[inline]
-    pub fn file(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
-        self.file_at(path.as_ref(), size_pt, scale)
-    }
-
-    /// Non-generic body of [`ImageCache::file`].
-    fn file_at(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
-        let path = path.to_path_buf();
-        let px = icon_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-file\0");
-        hash.update(path.as_os_str().as_encoded_bytes());
-        hash.update(&[0]);
-        hash.update(&px.to_le_bytes());
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let input = Input::Url(path.to_string_lossy().into_owned(), px);
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let input = Input::File(path, px);
-        self.request(*hash.finalize().as_bytes(), input)
-    }
-
-    /// Like [`ImageCache::file`], but also downsamples raster files to fit `size_pt` points square
-    /// at `scale` device pixels per point (pass the window's `Env::scale`), keeping the aspect
-    /// ratio and decoding only the first frame of animations, before building mipmaps.
-    ///
-    /// Rasters whose longest side is already at or below the target device pixel size are never
-    /// upscaled. `.svg` and `.svgz` files (or SVG content) rasterize directly to the target pixel
-    /// size (up to 4096 px) while preserving [`Image::intrinsic_size`]. Handles are shared by path
-    /// and target pixel size `max_px = (size_pt * scale).ceil().clamp(1, 8192)`, so an edited file
-    /// needs a new handle once the old ones drop. On web the path is fetched relative to the page
-    /// like [`ImageCache::url`] and scaled to fit.
-    ///
-    /// Use [`ImageCache::file_scaled_with_limits`] to opt in to source dimensions over 8192 px a
-    /// side (via [`ImageLimits::with_max_source_side`] / [`ImageLimits::with_max_source_pixels`]).
-    #[inline]
-    pub fn file_scaled(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
-        self.file_scaled_at(path.as_ref(), size_pt, scale)
-    }
-
-    /// Non-generic body of [`ImageCache::file_scaled`].
-    fn file_scaled_at(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
-        let path = path.to_path_buf();
-        let max_px = scaled_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-file-scaled\0");
-        hash.update(path.as_os_str().as_encoded_bytes());
-        hash.update(&[0]);
-        hash.update(&max_px.to_le_bytes());
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, ImageLimits::new())));
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let input = Input::FileScaled(Box::new((path, max_px, ImageLimits::new())));
-        self.request(*hash.finalize().as_bytes(), input)
-    }
-
-    /// Like [`ImageCache::file_scaled`], but enforces caller-supplied per-load [`ImageLimits`]
-    /// before decoding the source file and downsampling to `size_pt` at `scale`.
-    ///
-    /// Pass [`ImageLimits::with_max_source_side`], [`ImageLimits::with_max_source_pixels`], or
-    /// [`ImageLimits::with_max_source_alloc`] to decode large trusted rasters (panoramas, 50–200 MP
-    /// photos, scans) directly into a bounded display-sized texture. Default limits share cache
-    /// entries with [`ImageCache::file_scaled`]; custom limits use distinct cache keys so a
-    /// rejected load never poisons a load with raised source limits.
-    pub fn file_scaled_with_limits(
-        &self,
-        path: impl AsRef<std::path::Path>,
-        size_pt: f32,
-        scale: f32,
-        limits: ImageLimits,
-    ) -> Image {
-        if limits.is_default() {
-            return self.file_scaled_at(path.as_ref(), size_pt, scale);
-        }
-        self.file_scaled_limited(path.as_ref(), size_pt, scale, limits)
-    }
-
-    /// Non-generic body of [`ImageCache::file_scaled_with_limits`] for non-default `limits`.
-    fn file_scaled_limited(&self, path: &std::path::Path, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
-        let path = path.to_path_buf();
-        let max_px = scaled_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-file-scaled-limited\0");
-        hash.update(path.as_os_str().as_encoded_bytes());
-        hash.update(&[0]);
-        hash.update(&max_px.to_le_bytes());
-        hash_limits(&mut hash, limits);
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, limits)));
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let input = Input::FileScaled(Box::new((path, max_px, limits)));
-        self.request(*hash.finalize().as_bytes(), input)
-    }
-
     /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
     #[inline]
     pub fn rgba(&self, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Image {
@@ -559,10 +247,22 @@ impl ImageCache {
         {
             let input = Input::Rgba(width, height, bytes);
             if u64::from(width) * u64::from(height) <= INLINE_RGBA_PIXELS {
-                if let Some(Ok(decoded)) = input.decode_caught(&|| true)
-                    && target.store_mips_if_current(ticket, Arc::new(decoded))
-                {
-                    (self.waker)();
+                match input.decode_caught(&|| true) {
+                    Some(Ok(decoded)) => {
+                        if target.store_mips_if_current(ticket, Arc::new(decoded)) {
+                            (self.waker)();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Image,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                            None,
+                            format!("inline pixel update failed and was dropped: {}", err.error),
+                        );
+                    }
+                    None => {}
                 }
                 return Ok(());
             }
@@ -579,11 +279,22 @@ impl ImageCache {
             let weak = target.downgrade();
             let wake = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let Some(Ok(decoded)) = from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await else {
-                    return;
-                };
-                if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
-                    wake();
+                match from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await {
+                    Some(Ok(decoded)) => {
+                        if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
+                            wake();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Image,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                            None,
+                            format!("web pixel update failed and was dropped: {err}"),
+                        );
+                    }
+                    None => {}
                 }
             });
         }
@@ -658,14 +369,20 @@ impl ImageCache {
         let url: Option<Arc<str>> = match &input {
             Input::Url(url, _) => Some(url.as_str().into()),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Input::UrlLimited(limited) => Some(limited.0.as_str().into()),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Input::UrlScaled(scaled) => Some(scaled.0.as_str().into()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::File(path, _) => Some(path.to_string_lossy().into()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Input::FileLimited(limited) => Some(limited.0.to_string_lossy().into()),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileScaled(scaled) => Some(scaled.0.to_string_lossy().into()),
             _ => None,
         };
-        let image = Image::new(Arc::new(State::new(id, Pixels::from_url(url, srcset))));
+        let reload = crate::gpu_only::ReloadInput::from_input(&input)
+            .map(|input| ReloadSpec { input, waker: self.waker.clone() });
+        let image = Image::new(Arc::new(State::new_with_reload(id, Pixels::from_url(url, srcset), reload)));
         entries.insert(id, Arc::downgrade(image.state()));
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -683,57 +400,63 @@ impl ImageCache {
             wasm_bindgen_futures::spawn_local(async move {
                 let alive = || wanted(&weak);
                 if !alive() { return; }
-                let decoded = match input {
-                    Input::Url(url, px) => match from_url::fetch_and_land_in_slices(&url, px, &weak, &alive).await {
-                        Some(res) => res.map_err(DecodeFailure::from),
-                        None => return,
-                    },
-                    Input::UrlScaled(scaled) => {
-                        let (url, max_px, limits) = *scaled;
-                        match from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &weak, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    Input::Encoded(bytes) if browser_decodes(&bytes) => {
-                        match decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
-                        let limits = *limits;
-                        let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
-                        match decode_encoded_in_browser(&bytes, limits, None, allow_anim, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
-                        match decode_encoded_in_browser(&bytes, ImageLimits::new(), Some(max_px), false, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
-                        let limits = *limits;
-                        let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
-                        match decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    input => match input.decode(&alive) {
-                        Some(res) => res,
-                        None => return,
-                    },
-                };
+                let Some(decoded) = decode_input_web(input, &weak, &alive).await else { return };
                 let Some(state) = weak.upgrade() else { return };
                 Image::new(state).finish(decoded);
                 wake();
             });
         }
         image
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) async fn decode_input_web(
+    input: Input,
+    weak: &Weak<State>,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, DecodeFailure>> {
+    match input {
+        Input::Url(url, px) => from_url::fetch_and_land_in_slices(&url, px, weak, alive)
+            .await
+            .map(|res| res.map_err(DecodeFailure::from)),
+        Input::UrlLimited(limited) => {
+            let (url, px, limits) = *limited;
+            from_url::fetch_and_land_with_limits_in_slices(&url, px, limits, weak, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::UrlScaled(scaled) => {
+            let (url, max_px, limits) = *scaled;
+            from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, weak, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::Encoded(bytes) if browser_decodes(&bytes) => {
+            decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
+            let limits = *limits;
+            let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
+            decode_encoded_in_browser(&bytes, limits, None, allow_anim, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
+            decode_encoded_in_browser(&bytes, ImageLimits::new(), Some(max_px), false, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
+            let limits = *limits;
+            let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
+            decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        input => input.decode(alive),
     }
 }
 

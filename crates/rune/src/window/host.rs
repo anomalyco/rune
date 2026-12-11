@@ -107,7 +107,7 @@ pub(crate) struct Host {
     /// `WindowHandle::set_aspect_ratio`), retained across native window recreation.
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::window) aspect_ratio: Option<(f32, f32)>,
-    /// Optional macOS swap-chain frame latency (`App::frame_latency`).
+    /// Optional swap-chain frame latency (`App::frame_latency`, honoured on macOS and desktop Unix/Linux).
     pub(in crate::window) frame_latency: Option<u32>,
     /// Opt-in wide-color extended-range sRGB surface (`App::wide_color`).
     pub(in crate::window) wide_color: bool,
@@ -166,6 +166,7 @@ pub(crate) struct Host {
     /// Per-window one-shot device-loss wake guard under `GpuLossPolicy::Recover` (drops before `gpu`).
     pub(in crate::window) recover_wake: gpu_loss::RecoverLossWake,
     pub(in crate::window) prewarm_effects: crate::PrewarmEffects,
+    pub(in crate::window) prewarm_shaders: Vec<crate::ShaderSpec>,
     pub(in crate::window) open_at_start: bool,
     /// `App::float_on_open`: each window maps at a fixed size, then takes its own limits.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]

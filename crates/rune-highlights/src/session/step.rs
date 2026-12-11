@@ -27,6 +27,9 @@ impl HighlightSession {
     ///   via the live engine's sub-line budget so a single multi-megabyte line cannot stall a tick.
     pub fn step(&mut self, viewport_lines: Range<usize>, budget: StepBudget) -> StepResult {
         let rev = self.revision;
+        if let Engine::Auto(doc) = &mut self.engine {
+            return doc.step(rev, viewport_lines, budget);
+        }
         let Engine::Live { wasm, line_count, byte_len, pending, compact_floor } = &mut self.engine else {
             return StepResult {
                 revision: rev,
@@ -159,6 +162,9 @@ impl HighlightSession {
     /// Synchronously finishes all pending lines before `end_line`.
     pub fn flush_through(&mut self, end_line: usize) -> StepResult {
         let rev = self.revision;
+        if let Engine::Auto(doc) = &mut self.engine {
+            return doc.flush_through(rev, end_line);
+        }
         let Engine::Live { wasm, line_count, byte_len, pending, compact_floor } = &mut self.engine else {
             return StepResult {
                 revision: rev,

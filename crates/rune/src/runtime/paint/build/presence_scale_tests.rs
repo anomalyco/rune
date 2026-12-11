@@ -1,9 +1,11 @@
 //! Unit tests for GPU presence-scale affine hoisting, turned+opacity layer folding guards,
 //! hardware bilinear scoping, and retained-exit descendant exclusion.
 use crate::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
+#[cfg(feature = "media")]
+use crate::{NativeSurface, SurfaceFit};
 use crate::{
-    Color, Cx, El, Env, NativeSurface, NativeView, RendererKind, Runtime, Spring, SpringPair,
-    SurfaceFit, TextStyle, Transition, col, el, text,
+    Color, Cx, El, Env, NativeView, RendererKind, Runtime, Spring, SpringPair,
+    TextStyle, Transition, col, el, text,
 };
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -305,29 +307,32 @@ fn presence_scale_excludes_screen_text_native_view_native_surface_and_scopes_hw_
     );
 
     // 3. Descendant with `NativeSurface` must NOT hoist onto GPU affine layer.
-    let surf = NativeSurface::new();
-    let mut rt_surf = Runtime::new(
-        (false, surf),
-        |(open, surf): &(bool, NativeSurface), _: &mut Cx<(bool, NativeSurface)>| {
-            let mut root = col().key("root").size(240.0, 180.0);
-            if *open {
-                root = root.child(
-                    col().key("panel").size(200.0, 120.0).fill(RED).transition(make_transition())
-                        .child(el().key("video").size(80.0, 40.0).native_surface(surf, SurfaceFit::Fill)),
-                );
-            }
-            root
-        },
-        (240.0, 180.0),
-        Env::new(true, 1.0),
-    );
-    rt_surf.frame(0.0);
-    rt_surf.update(|s, _| s.0 = true);
-    rt_surf.frame(2.0 / 60.0);
-    assert!(
-        rt_surf.instances.iter().all(|q| !q.is_affine_layer()),
-        "subtree with NativeSurface descendant must not hoist presence scale onto GPU affine layer",
-    );
+    #[cfg(feature = "media")]
+    {
+        let surf = NativeSurface::new();
+        let mut rt_surf = Runtime::new(
+            (false, surf),
+            |(open, surf): &(bool, NativeSurface), _: &mut Cx<(bool, NativeSurface)>| {
+                let mut root = col().key("root").size(240.0, 180.0);
+                if *open {
+                    root = root.child(
+                        col().key("panel").size(200.0, 120.0).fill(RED).transition(make_transition())
+                            .child(el().key("video").size(80.0, 40.0).native_surface(surf, SurfaceFit::Fill)),
+                    );
+                }
+                root
+            },
+            (240.0, 180.0),
+            Env::new(true, 1.0),
+        );
+        rt_surf.frame(0.0);
+        rt_surf.update(|s, _| s.0 = true);
+        rt_surf.frame(2.0 / 60.0);
+        assert!(
+            rt_surf.instances.iter().all(|q| !q.is_affine_layer()),
+            "subtree with NativeSurface descendant must not hoist presence scale onto GPU affine layer",
+        );
+    }
 
     // 4. Hardware bilinear flag (`fill[0] == 1.0`) is set ONLY on presence-scale turns, never on
     //    legacy `scale_xy` / `skew_xy` / `transform_matrix` affine layers.

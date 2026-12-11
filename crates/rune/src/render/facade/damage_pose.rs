@@ -116,6 +116,7 @@ impl Renderer {
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
             instances: &[Instance], viewport: (u32, u32)
         );
+        #[cfg(feature = "media")]
         core_mut pub(crate) fn build_surfaces(
             &mut self, device: &wgpu::Device, draws: &[crate::native_surface::SurfaceDraw],
             done: impl FnOnce() + Send + 'static
@@ -125,14 +126,16 @@ impl Renderer {
         core pub(crate) fn async_pipelines_pending(&self) -> bool;
         #[cfg(target_os = "windows")]
         core_mut pub(crate) fn set_punched_surfaces(&mut self, keys: Vec<usize>);
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         core_mut pub(crate) fn surface_punch_ready(&mut self) -> bool;
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         core pub(crate) fn surface_drew_isolated(&self, key: usize) -> Option<bool>;
+        #[cfg(feature = "media")]
         core_mut pub fn prepare_surfaces(
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
             draws: &[crate::native_surface::SurfaceDraw], viewport: (u32, u32)
         );
+        #[cfg(feature = "media")]
         core_mut pub fn surface_texture(
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface: &crate::NativeSurface
         ) -> Result<Option<crate::native_surface::ImportedSurface>, String>;
@@ -190,6 +193,8 @@ impl Renderer {
         );
         core pub fn prewarm_shaders(&self) -> &[crate::ShaderSpec];
         core_mut pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &crate::ShaderSpec);
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn warm_element_shaders(&mut self, device: &wgpu::Device);
         core_mut pub(crate) fn set_sync_element_shaders(&mut self, sync: bool);
         #[doc(hidden)]
         #[cfg(not(target_arch = "wasm32"))]

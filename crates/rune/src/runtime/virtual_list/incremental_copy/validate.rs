@@ -1,0 +1,92 @@
+use std::hash::{Hash, Hasher};
+
+use super::{EndRef, EndpointId, RuntimeCore, SelectionCopyInvalidated, SelectionCopyJob, VirtualSpanState};
+
+type ValidEnds = (EndRef, EndRef, EndRef, usize, EndRef, usize);
+
+pub(super) fn hash_keys(keys: &[crate::el::virtual_list::RowKey]) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    keys.hash(&mut h);
+    h.finish()
+}
+
+impl RuntimeCore {
+    pub(super) fn endpoint_id(&self, end: EndRef, byte: usize) -> EndpointId {
+        if let Some(ve) = self.virtual_end_of(end, byte) {
+            EndpointId::Virtual { list_path: ve.list_path.into_boxed_str(), row_key: ve.row_key.into_boxed_str(), rel_path: ve.rel_path.into_boxed_str(), byte }
+        } else {
+            EndpointId::Mounted { path: self.end_path(end).into(), byte }
+        }
+    }
+
+    pub(super) fn validate_virtual_span_keys(
+        &self,
+        st: &mut VirtualSpanState,
+        expected_doc_rev: Option<u64>,
+    ) -> Result<(), SelectionCopyInvalidated> {
+        let Some(v) = self.commit.virtuals.get(st.list_path.as_ref()) else {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        };
+        if self.commit.commits == st.last_validated_commit {
+            return (st.cached_r0 + st.total_rows <= v.keys.len())
+                .then_some(())
+                .ok_or(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
+        let (Some(r0), Some(r1)) = (v.index_of(&st.first_row_key), v.index_of(&st.last_row_key)) else {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        };
+        let first_in_list = st.has(VirtualSpanState::FLAG_FIRST_IN_LIST);
+        let last_in_list = st.has(VirtualSpanState::FLAG_LAST_IN_LIST);
+        if r0 > r1
+            || r1 - r0 + 1 != st.total_rows
+            || (!first_in_list && r0 != 0)
+            || (!last_in_list && r1 + 1 != v.keys.len())
+            || hash_keys(&v.keys[r0..=r1]) != st.keys_hash
+        {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
+        let Some(list_node) = self.selection_live(&st.list_path) else {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        };
+        if self.selection_live(&st.group_path).is_none() {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
+        if first_in_list
+            && last_in_list
+            && self.tree.virtual_document_copy_provider(list_node).map(|(_, p)| p.revision) != expected_doc_rev
+        {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
+        st.cached_r0 = r0;
+        st.last_validated_commit = self.commit.commits;
+        Ok(())
+    }
+
+    pub(super) fn validate_job_endpoints(&self, job: &SelectionCopyJob) -> Result<ValidEnds, SelectionCopyInvalidated> {
+        let Some(h) = self.selection_holder_end() else { return Err(SelectionCopyInvalidated::SelectionCleared); };
+        let Some(f) = self.focus_holder_end(h) else { return Err(SelectionCopyInvalidated::SelectionCleared); };
+        let Some(sel) = self.edit.selectable.phase.selection() else {
+            return Err(SelectionCopyInvalidated::SelectionCleared);
+        };
+        let (first_end, first_byte, last_end, last_byte) = if h == f {
+            let (a, b) = (sel.anchor.min(sel.focus), sel.anchor.max(sel.focus));
+            if a >= b || b > self.end_content(h).len() {
+                return Err(SelectionCopyInvalidated::SelectionCleared);
+            }
+            (h, a, h, b)
+        } else if self.tree_order(h) < self.tree_order(f) {
+            (h, sel.anchor.min(self.end_content(h).len()), f, sel.focus.min(self.end_content(f).len()))
+        } else {
+            (f, sel.focus.min(self.end_content(f).len()), h, sel.anchor.min(self.end_content(h).len()))
+        };
+        if self.endpoint_id(first_end, first_byte) != job.first_id
+            || self.endpoint_id(last_end, last_byte) != job.last_id
+        {
+            return Err(SelectionCopyInvalidated::EndpointsMoved);
+        }
+        if self.virtual_document_copy_revision_for(first_end, last_end) != job.doc_copy_revision() {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
+        Ok((h, f, first_end, first_byte, last_end, last_byte))
+    }
+}

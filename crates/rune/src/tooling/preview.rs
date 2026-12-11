@@ -140,7 +140,7 @@ pub fn capture_app<S: 'static>(
     theme: PreviewTheme,
 ) -> Result<CapturedSide, String> {
     if !(scale.is_finite() && scale > 0.0 && scale <= 16.0) {
-        return Err(format!("scale must be finite and in (0, 16]; got {scale}"));
+        return Err(invalid(format_args!("scale must be finite and in (0, 16]; got {scale}")));
     }
     let mut normalized = if widths.is_empty() {
         vec![app.spec.size.0.round().max(1.0) as u32]
@@ -150,10 +150,10 @@ pub fn capture_app<S: 'static>(
     normalized.sort_unstable();
     normalized.dedup();
     if normalized.is_empty() || normalized.len() > MAX_VIEWPORTS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "widths count {} must be in 1..={MAX_VIEWPORTS}",
             normalized.len()
-        ));
+        )));
     }
     if normalized.contains(&0) {
         return Err("viewport widths must be greater than 0".to_owned());
@@ -293,6 +293,13 @@ pub fn export_story_bundle<S: 'static>(
     let bundle = build_story_bundle(options, head, baseline, interactive)?;
     write_bundle(out_dir, &bundle)?;
     Ok(bundle)
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

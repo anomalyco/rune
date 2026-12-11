@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, cut, interior};
+use super::image_stamps::ImageStamps;
 use super::shade::{Clip, has_sides, is_slanted};
 use crate::render::instance::shader_consts;
 use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
@@ -22,6 +23,62 @@ use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 pub(super) struct Prev {
     pub instances: Vec<Instance>,
     pub bins: Bins,
+    /// Sorted `(instance_index, texel_hash)` pairs for `Kind::Image` instances in `instances`,
+    /// hashed from the atlas texels sampled on that frame.
+    pub image_hashes: Vec<(u32, u64)>,
+}
+
+impl Prev {
+    /// Collects sorted `(instance_index, texel_hash)` pairs for every `Kind::Image` instance in
+    /// `scene` whose atlas page covers its UV rectangle, reusing cached crop digests from
+    /// `stamps` when available.
+    pub(super) fn collect_image_hashes(
+        scene: &Scene<'_>,
+        stamps: &ImageStamps,
+        out: &mut Vec<(u32, u64)>,
+    ) {
+        out.clear();
+        for (idx, inst) in scene.instances.iter().enumerate() {
+            if inst.kind() == Some(Kind::Image)
+                && let Some(hash) = stamps.crop_digest(scene, inst)
+            {
+                out.push((idx as u32, hash));
+            }
+        }
+    }
+
+    /// Updates or removes the cached texel hash for `Kind::Image` instance `idx` after an
+    /// in-place `recoloured` repaint so a subsequent scroll compares against the latest pixels.
+    pub(super) fn update_image_hash(
+        &mut self,
+        idx: u32,
+        scene: &Scene<'_>,
+        stamps: &ImageStamps,
+    ) {
+        let pos = self.image_hashes.binary_search_by_key(&idx, |&(i, _)| i);
+        match (stamps.crop_digest(scene, &scene.instances[idx as usize]), pos) {
+            (Some(hash), Ok(at)) => self.image_hashes[at].1 = hash,
+            (Some(hash), Err(at)) => self.image_hashes.insert(at, (idx, hash)),
+            (None, Ok(at)) => {
+                self.image_hashes.remove(at);
+            }
+            (None, Err(_)) => {}
+        }
+    }
+
+    fn image_hash(&self, idx: u32) -> Option<u64> {
+        lookup_image_hash(&self.image_hashes, idx)
+    }
+}
+
+fn lookup_image_hash(hashes: &[(u32, u64)], idx: u32) -> Option<u64> {
+    hashes.binary_search_by_key(&idx, |&(i, _)| i).ok().map(|at| hashes[at].1)
+}
+
+/// Whether scrolled `Kind::Image` instance `n` samples the exact same texels that previous-frame
+/// instance `m` drew.
+fn image_same(prev: &Prev, new_images: &[(u32, u64)], n: u32, m: u32) -> bool {
+    matches!((prev.image_hash(m), lookup_image_hash(new_images, n)), (Some(old), Some(new)) if old == new)
 }
 
 /// Rows `rect` of the new frame come from `dy` rows up of the old buffer (down when negative);
@@ -30,6 +87,114 @@ pub(super) struct Shift {
     pub rect: [u32; 4],
     pub dy: i32,
     pub clean: Vec<bool>,
+}
+
+/// One validated self-copy on a retained surface: copy `width × height` pixels from `(src_x, src_y)`
+/// to `(dst_x, dst_y)`. Both source and destination rectangles lie strictly within target bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollBlit {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ScrollBlit {
+    /// Source rectangle `[x0, y0, x1, y1)` strictly inside the target surface.
+    pub(crate) const fn src_rect(self) -> [u32; 4] {
+        [self.src_x, self.src_y, self.src_x + self.width, self.src_y + self.height]
+    }
+
+    /// Destination rectangle `[x0, y0, x1, y1)` strictly inside the target surface.
+    pub(crate) const fn dst_rect(self) -> [u32; 4] {
+        [self.dst_x, self.dst_y, self.dst_x + self.width, self.dst_y + self.height]
+    }
+
+    /// Whether this self-copy is non-empty, moves vertically (`src_y != dst_y`), and keeps both
+    /// source and destination rectangles strictly inside `size`.
+    pub(crate) const fn is_valid_for(self, size: (u32, u32)) -> bool {
+        match (
+            self.src_x.checked_add(self.width),
+            self.src_y.checked_add(self.height),
+            self.dst_x.checked_add(self.width),
+            self.dst_y.checked_add(self.height),
+        ) {
+            (Some(src_x1), Some(src_y1), Some(dst_x1), Some(dst_y1)) => {
+                self.width > 0
+                    && self.height > 0
+                    && self.src_x == self.dst_x
+                    && self.src_y != self.dst_y
+                    && src_x1 <= size.0
+                    && src_y1 <= size.1
+                    && dst_x1 <= size.0
+                    && dst_y1 <= size.1
+            }
+            _ => false,
+        }
+    }
+}
+
+/// How a host with a retained surface updates it from a painted frame: an optional validated
+/// in-surface scroll self-blit, the dirty-only `uploads` strips to copy from the CPU buffer
+/// afterwards, and the conservative full changed footprint (`present_rects`) for non-scroll
+/// presenters, captures, and after-present damage tracking.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UploadPlan<'a> {
+    pub blit: Option<ScrollBlit>,
+    pub uploads: &'a [[u32; 4]],
+    pub present_rects: &'a [[u32; 4]],
+}
+
+/// Validates `scrolled` against a `size` surface and turns it into source/destination copy bounds.
+pub(super) fn blit_for(scrolled: Option<([u32; 4], i32)>, size: (u32, u32)) -> Option<ScrollBlit> {
+    let ([x0, y0, x1, y1], dy) = scrolled?;
+    if dy == 0 || x1 <= x0 || y1 <= y0 || x1 > size.0 || y1 > size.1 {
+        return None;
+    }
+    let src_y0 = i64::from(y0) - i64::from(dy);
+    let src_y1 = i64::from(y1) - i64::from(dy);
+    if src_y0 < 0 || src_y1 > i64::from(size.1) {
+        return None;
+    }
+    let blit = ScrollBlit {
+        src_x: x0,
+        src_y: src_y0 as u32,
+        dst_x: x0,
+        dst_y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+    blit.is_valid_for(size).then_some(blit)
+}
+
+/// Whether every rectangle in `rects` is well-formed and clamped strictly inside `size`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
+pub(super) fn rects_within_bounds(rects: &[[u32; 4]], size: (u32, u32)) -> bool {
+    rects.iter().all(|&[x0, y0, x1, y1]| x0 <= x1 && x1 <= size.0 && y0 <= y1 && y1 <= size.1)
+}
+
+/// Whether any backdrop blur's sampled region (including its 1 px bilinear border) overlaps the
+/// source or destination rectangle of `blit`.
+pub(super) fn blur_overlaps_blit(blurs: &[(u32, super::backdrop::Record)], blit: ScrollBlit) -> bool {
+    let src = blit.src_rect();
+    let dst = blit.dst_rect();
+    blurs.iter().any(|(_, rec)| {
+        let bx0 = (rec.region[0].floor().max(0.0) as u32).saturating_sub(1);
+        let by0 = (rec.region[1].floor().max(0.0) as u32).saturating_sub(1);
+        let bx1 = (rec.region[2].ceil().max(0.0) as u32).saturating_add(1);
+        let by1 = (rec.region[3].ceil().max(0.0) as u32).saturating_add(1);
+        let overlaps = |r: [u32; 4]| bx0 < r[2] && bx1 > r[0] && by0 < r[3] && by1 > r[1];
+        overlaps(src) || overlaps(dst)
+    })
 }
 
 fn words(i: &Instance) -> &[u32; INSTANCE_WORDS] { bytemuck::cast_ref(i) }
@@ -59,7 +224,7 @@ fn movable(kind: Option<Kind>) -> bool {
 
 /// The shift that explains this frame, if one does: the whole-pixel `dy` most of the moved
 /// instances agree on, inside the clip they share.
-pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, exec: &dyn super::raster::Exec) -> Option<Shift> {
+pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageStamps, exec: &dyn super::raster::Exec) -> Option<Shift> {
     let old = &prev.instances;
     let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect));
     // The old voters by key, sorted: those with one key are a run.
@@ -102,6 +267,13 @@ pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, exec: &dyn super
     // A backdrop blur's pixels never move: its record is in place in the old tiles that held it,
     // so no tile drawn from them counts as moved.
     if prev.bins.cols != bins.cols { return None; }
+    // Precompute current-frame texel hashes once per `Kind::Image` instance when any page stamp
+    // changed or is untracked, so `same` verifies pixel content in O(log K) per tile without
+    // re-hashing an image across every tile it spans.
+    let mut new_images = Vec::new();
+    if !prev.image_hashes.is_empty() && !stamps.pages_unchanged(scene) {
+        Prev::collect_image_hashes(scene, stamps, &mut new_images);
+    }
     // Any tile may have moved whole: instance for instance is the test, not the rect. Tile rows
     // go to threads.
     let clean: Vec<AtomicBool> = (0..bins.tile_count()).map(|_| AtomicBool::new(false)).collect();
@@ -112,14 +284,24 @@ pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, exec: &dyn super
         for tx in 0..bins.cols {
             let t = (ty * bins.cols + tx) as usize;
             let r = [tx * TILE_W, ty * TILE_H, ((tx + 1) * TILE_W).min(scene.size.0), ((ty + 1) * TILE_H).min(scene.size.1)];
-            if !bins.quiet[t] && tile_moved(prev, scene, bins, t, r, dy) { clean[t].store(true, Ordering::Relaxed); }
+            if !bins.quiet[t] && tile_moved(prev, scene, bins, stamps, &new_images, t, r, dy) { clean[t].store(true, Ordering::Relaxed); }
         }
     });
     Some(Shift { rect, dy, clean: clean.into_iter().map(AtomicBool::into_inner).collect() })
 }
 
 /// Whether tile `t` (pixels `r`) draws what the old frame drew `dy` rows back.
-fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4], dy: i32) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn tile_moved(
+    prev: &Prev,
+    scene: &Scene<'_>,
+    bins: &Bins,
+    stamps: &ImageStamps,
+    new_images: &[(u32, u64)],
+    t: usize,
+    r: [u32; 4],
+    dy: i32,
+) -> bool {
     let back = [r[0] as i32, r[1] as i32 - dy, r[2] as i32, r[3] as i32 - dy];
     if back[1] < 0 || back[3] > scene.size.1 as i32 { return false; }
     let ob = &prev.bins;
@@ -148,7 +330,7 @@ fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4]
     let matches = |n: u32, m: u32| {
         let new_r = cut(bins.bounds[n as usize], tile);
         let old_r = cut(prev.bins.bounds[m as usize], back);
-        new_r == [old_r[0], old_r[1] + dy, old_r[2], old_r[3] + dy] && same(scene, bins, prev, n, m, dy, both)
+        new_r == [old_r[0], old_r[1] + dy, old_r[2], old_r[3] + dy] && same(scene, bins, prev, stamps, new_images, n, m, dy, both)
     };
     let mut news = bins.tile(t).iter().copied();
     // When tile `t` starts with an opaque box covering all of `r`, `Bins` culled everything
@@ -165,7 +347,18 @@ fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4]
 
 /// Whether new instance `n` draws over the tile what old instance `m` drew `dy` rows back:
 /// moved with the content, or one colour over `both` (the tile and its old place together).
-fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, n: u32, m: u32, dy: i32, both: [f32; 4]) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn same(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    prev: &Prev,
+    stamps: &ImageStamps,
+    new_images: &[(u32, u64)],
+    n: u32,
+    m: u32,
+    dy: i32,
+    both: [f32; 4],
+) -> bool {
     let (a, b) = (&scene.instances[n as usize], &prev.instances[m as usize]);
     let (wa, wb) = (words(a), words(b));
     let kind = a.kind();
@@ -180,6 +373,15 @@ fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, n: u32, m: u32, dy: i32, bo
         return if marker { layer_same(bins, prev, n, m, 0) && layer_covers(scene, bins, n, both) } else { flat_over(a, both) || rows_alike(a, both) };
     }
     if !moved_by(a, b, dy) { return false; }
+    // An animated or mutated image rewrites texels in place at unchanged atlas UVs, so never treat
+    // a scrolled `Kind::Image` as unchanged unless its page stamp is unchanged or its sampled
+    // atlas texels match the prior frame.
+    if kind == Some(Kind::Image)
+        && stamps.page_changed(scene, a)
+        && !image_same(prev, new_images, n, m)
+    {
+        return false;
+    }
     // Its clip moved with it, or stayed put and cuts every row over both places alike.
     let clip_moved = a.clip[1] == b.clip[1] + dy as f32 && a.clip[3] == b.clip[3] + dy as f32;
     let clip_kept = a.clip[1] == b.clip[1] && a.clip[3] == b.clip[3] && clip_rows_alike(&Clip::of(a), both);

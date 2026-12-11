@@ -198,6 +198,7 @@ impl Renderer {
         Ok(WarmRenderer {
             effect_warm: Default::default(),
             first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "media")]
             surfaces_building: None,
             pipeline,
             format,
@@ -297,10 +298,7 @@ impl Renderer {
                 metallib::uber_wgsl()
             }
         };
-        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("uber"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        }));
+        let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
         let built = make_pipeline(&shader);
         (shader, built)
     }
@@ -400,6 +398,7 @@ impl Renderer {
                 blur.ensure_composite(device, format);
             }
         }
+        #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
     }
 
@@ -522,6 +521,7 @@ impl Renderer {
             None => self.start_pinned(device),
         }
         self.srgb_blend = default_srgb_blend(format);
+        #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
         }

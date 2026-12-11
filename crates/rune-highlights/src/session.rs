@@ -16,6 +16,7 @@
 //! through it in bounded slices so downstream lines preserve exact multiline delimiter state,
 //! while the oversized line itself reports [`LineStatus::Plain`] with empty runs.
 
+mod auto_doc;
 mod compact;
 mod edit;
 mod query;
@@ -28,6 +29,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{Lang, Wasm};
 
+use auto_doc::AutoDoc;
 use compact::CompactDoc;
 use edit::PlainDoc;
 
@@ -88,6 +90,8 @@ enum CompactFloor {
 enum Engine {
     /// [`Lang::PLAIN`] keeps lightweight line spans with zero lexer memory overhead.
     Plain(PlainDoc),
+    /// [`Lang::AUTO`] universal incremental lexical fallback engine (zero Wasm linear memory).
+    Auto(AutoDoc),
     /// Active translated `@pierre/highlights` live tokenizer instance.
     Live {
         wasm: Box<Wasm>,
@@ -189,7 +193,7 @@ impl HighlightSession {
                 self.revision = self.revision.saturating_add(1);
                 self.engine = next;
             }
-            Engine::Plain(_) | Engine::Live { .. } => {
+            Engine::Plain(_) | Engine::Auto(_) | Engine::Live { .. } => {
                 let current = self.text();
                 self.revision = self.revision.saturating_add(1);
                 self.engine = init_engine(lang, &current);
@@ -278,7 +282,7 @@ impl HighlightSession {
     pub fn compact(&mut self) -> bool {
         let before_cap = match &self.engine {
             Engine::Live { wasm, .. } => wasm.mem.capacity(),
-            Engine::Plain(_) | Engine::Compact(_) | Engine::Evicted | Engine::Faulted => {
+            Engine::Plain(_) | Engine::Auto(_) | Engine::Compact(_) | Engine::Evicted | Engine::Faulted => {
                 return false;
             }
         };
@@ -311,6 +315,7 @@ impl HighlightSession {
     pub fn phase(&self) -> SessionPhase {
         match &self.engine {
             Engine::Plain(_) | Engine::Compact(_) => SessionPhase::Ready,
+            Engine::Auto(doc) => doc.phase(),
             Engine::Live { pending: None, .. } => SessionPhase::Ready,
             Engine::Live { pending: Some(c), .. } => {
                 SessionPhase::Pending { next_line: c.next_line, mid_line: c.mid_line }
@@ -321,11 +326,16 @@ impl HighlightSession {
     }
 
     pub fn is_pending(&self) -> bool {
-        matches!(self.engine, Engine::Live { pending: Some(_), .. })
+        match &self.engine {
+            Engine::Auto(doc) => doc.is_pending(),
+            Engine::Live { pending: Some(_), .. } => true,
+            _ => false,
+        }
     }
 
     pub fn next_pending_line(&self) -> Option<usize> {
-        match self.engine {
+        match &self.engine {
+            Engine::Auto(doc) => doc.next_pending_line(),
             Engine::Live { pending: Some(c), .. } => Some(c.next_line),
             _ => None,
         }
@@ -344,6 +354,7 @@ impl HighlightSession {
     pub fn line_count(&self) -> usize {
         match &self.engine {
             Engine::Plain(doc) => doc.lines.len(),
+            Engine::Auto(doc) => doc.line_count(),
             Engine::Live { line_count, .. } => *line_count,
             Engine::Compact(doc) => doc.line_count(),
             Engine::Evicted | Engine::Faulted => 0,
@@ -354,6 +365,7 @@ impl HighlightSession {
     pub fn byte_len(&self) -> usize {
         match &self.engine {
             Engine::Plain(doc) => doc.text.len(),
+            Engine::Auto(doc) => doc.byte_len(),
             Engine::Live { byte_len, .. } => *byte_len,
             Engine::Compact(doc) => doc.byte_len(),
             Engine::Evicted | Engine::Faulted => 0,
@@ -364,6 +376,7 @@ impl HighlightSession {
     pub fn memory_bytes(&self) -> usize {
         match &self.engine {
             Engine::Plain(doc) => doc.memory_bytes(),
+            Engine::Auto(doc) => doc.memory_bytes(),
             Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.mem.capacity(),
             Engine::Compact(doc) => doc.memory_bytes(),
             Engine::Evicted | Engine::Faulted => 0,
@@ -376,7 +389,8 @@ impl HighlightSession {
         let lc = self.line_count();
         let vp_start = viewport_lines.start.min(lc);
         let vp_end = viewport_lines.end.min(lc).max(vp_start);
-        match self.engine {
+        match &self.engine {
+            Engine::Auto(doc) => doc.is_viewport_ready(vp_end),
             Engine::Live { pending: Some(c), .. } => c.next_line >= vp_end,
             Engine::Plain(_) | Engine::Compact(_) | Engine::Live { pending: None, .. } => true,
             Engine::Evicted | Engine::Faulted => false,
@@ -465,6 +479,9 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
     }
     if src.len() > i32::MAX as usize {
         return Engine::Faulted;
+    }
+    if lang == Lang::AUTO {
+        return Engine::Auto(AutoDoc::new(src));
     }
     let mut wasm = Box::new(Wasm::new());
     let initialized = catch_unwind(AssertUnwindSafe(|| {

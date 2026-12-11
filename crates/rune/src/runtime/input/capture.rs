@@ -161,6 +161,25 @@ pub(in crate::runtime) struct HoveredLink {
     pub(in crate::runtime) handler: crate::el::LinkHoverFn,
 }
 
+/// Active [`crate::El::on_pressing_change`] observer for the current held press.
+#[derive(Clone)]
+pub(in crate::runtime) struct PressingObserver {
+    pub(in crate::runtime) id: u64,
+    pub(in crate::runtime) path: String,
+    pub(in crate::runtime) handler: crate::el::WindowFocusFn,
+    pub(in crate::runtime) activation: Option<crate::PressActivation>,
+    pub(in crate::runtime) delivered: bool,
+}
+
+/// Ended [`crate::El::on_pressing_change`] observer awaiting its paired `false` transition.
+#[derive(Clone)]
+pub(in crate::runtime) struct PressingGone {
+    pub(in crate::runtime) id: u64,
+    pub(in crate::runtime) path: String,
+    pub(in crate::runtime) handler: crate::el::WindowFocusFn,
+    pub(in crate::runtime) delivered: bool,
+}
+
 /// Pointer position, button capture, hover/tooltip tracking, touch, autoscroll, file drops and OS
 /// drag-out sessions owned by [`crate::runtime::RuntimeCore`]. Ordered hot-first under
 /// `#[repr(C)]` so pointer position, press capture and hover state sit together at offset 0.
@@ -194,6 +213,12 @@ pub(in crate::runtime) struct PointerState {
     pub(in crate::runtime) link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
     link_hover_gone: Vec<(String, crate::el::LinkHoverFn)>,
+    /// Monotonic identifier pairing each `PressingChange(_, true, id)` with its `false` transition.
+    next_pressing_id: u64,
+    /// Active `El::on_pressing_change` observer for the current held press.
+    pub(in crate::runtime) pressing_observer: Option<Box<PressingObserver>>,
+    /// `on_pressing_change` handlers whose `false` transition was queued when ownership ended.
+    pressing_gone: Vec<PressingGone>,
     /// `on_drag` handlers of cancelled drags, kept so the queued cancelled `Up` still reaches them.
     drag_gone: Vec<(String, crate::el::DragFn)>,
     /// The presses counted into `Drag::clicks`.
@@ -246,6 +271,7 @@ impl PointerState {
         shrink_vec(&mut self.hover_within, 16);
         shrink_vec(&mut self.hover_gone, 8);
         shrink_vec(&mut self.link_hover_gone, 8);
+        shrink_vec(&mut self.pressing_gone, 8);
         shrink_vec(&mut self.other_buttons_down, 8);
         self.hover_hold.rest();
     }
@@ -272,6 +298,9 @@ impl PointerState {
             hover_gone: Vec::new(),
             link_hover: None,
             link_hover_gone: Vec::new(),
+            next_pressing_id: 0,
+            pressing_observer: None,
+            pressing_gone: Vec::new(),
             drag_gone: Vec::new(),
             hover_delays: Default::default(),
             hover_paused: false,
@@ -506,6 +535,59 @@ impl PointerState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn next_pressing_id(&mut self) -> u64 {
+        self.next_pressing_id = self.next_pressing_id.wrapping_add(1);
+        self.next_pressing_id
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn push_pressing_gone(&mut self, gone: PressingGone) {
+        self.pressing_gone.push(gone);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_pressing_gone(&mut self, id: u64) -> Option<PressingGone> {
+        self.pressing_gone.iter().position(|g| g.id == id).map(|i| self.pressing_gone.remove(i))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_all_pressing_gone(&mut self) -> Vec<PressingGone> {
+        std::mem::take(&mut self.pressing_gone)
+    }
+
+    /// Current path for queued `PressingChange` `id` (following any `rebind_press_path` shift).
+    #[inline]
+    pub(in crate::runtime) fn pressing_path_for(&self, id: u64) -> Option<&str> {
+        if let Some(obs) = self.pressing_observer.as_deref() && obs.id == id {
+            return Some(obs.path.as_str());
+        }
+        self.pressing_gone.iter().find(|g| g.id == id).map(|g| g.path.as_str())
+    }
+
+    /// Marks `id` as having delivered `true` to its `on_pressing_change` handler.
+    #[inline]
+    pub(in crate::runtime) fn mark_pressing_delivered(&mut self, id: u64) {
+        if let Some(obs) = self.pressing_observer.as_deref_mut() && obs.id == id {
+            obs.delivered = true;
+            return;
+        }
+        if let Some(g) = self.pressing_gone.iter_mut().find(|g| g.id == id) {
+            g.delivered = true;
+        }
+    }
+
+    /// Drops observer state for `id` when its queued `true` transition could not be delivered.
+    #[inline]
+    pub(in crate::runtime) fn discard_pressing_id(&mut self, id: u64) {
+        if self.pressing_observer.as_deref().is_some_and(|o| o.id == id) {
+            self.pressing_observer = None;
+        }
+        if let Some(i) = self.pressing_gone.iter().position(|g| g.id == id) {
+            self.pressing_gone.remove(i);
+        }
+    }
+
+    #[inline]
     pub(super) fn push_drag_gone(&mut self, path: String, f: crate::el::DragFn) {
         self.drag_gone.push((path, f));
     }
@@ -527,22 +609,30 @@ impl PointerState {
     }
 
     /// Follows a held press or active `on_long_press_drag` whose path shifted across an unkeyed
-    /// ancestor's sibling change.
-    pub(in crate::runtime) fn rebind_press_path(&mut self, next: &str) {
+    /// ancestor's sibling change. Returns the active `on_pressing_change` observer id when its
+    /// path also shifted so queued `PressingChange` actions can rebind.
+    pub(in crate::runtime) fn rebind_press_path(&mut self, next: &str) -> Option<u64> {
         if let Some(held) = self.press.held_mut() {
             let old = std::mem::replace(&mut held.path, next.to_owned());
+            let rebound_obs = if let Some(obs) = self.pressing_observer.as_deref_mut() && obs.path == old {
+                obs.path = next.to_owned();
+                Some(obs.id)
+            } else {
+                None
+            };
             self.press_repeat.rebind(&old, next);
             self.app_drag.rebind_path(&old, next);
             self.long_press.rebind_path(&old, next);
             self.gesture_arena.rebind_path(&old, next);
             self.hover_dirty = true;
-            return;
+            return rebound_obs;
         }
         if let Some(old) = self.long_press.active_drag_path().map(str::to_owned) {
             self.long_press.rebind_path(&old, next);
             self.gesture_arena.rebind_path(&old, next);
             self.hover_dirty = true;
         }
+        None
     }
 
     #[inline]
@@ -565,6 +655,8 @@ impl PointerState {
     /// swaps views.
     pub(in crate::runtime) fn clear_for_stage(&mut self) {
         self.press = Press::default();
+        self.pressing_observer = None;
+        self.pressing_gone.clear();
         self.end_press_repeat();
         self.secondary = Secondary::Up;
         self.clear_buttons_down();

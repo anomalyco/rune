@@ -22,9 +22,9 @@ pub(super) struct PreparedWindowFrame {
     pub(super) encoder: wgpu::CommandEncoder,
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) size: (u32, u32),
-    pub(super) part: Option<Vec<[i32; 4]>>,
+    pub(super) part: Option<damage::RectList<[i32; 4]>>,
     pub(super) whole_why: Option<&'static str>,
-    pub(super) present_rect: Option<Vec<[i32; 4]>>,
+    pub(super) present_rect: Option<damage::RectList<[i32; 4]>>,
     pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
     pub(super) encoded_present_frame_id: Option<crate::present::FrameId>,
     pub(super) pose_only: bool,
@@ -273,11 +273,11 @@ pub(super) fn prepare_window_render(
     let dirty_images = host.app.rt().images.dirty_images();
     {
         let rt = host.app.rt_mut();
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         let (fixed_alpha, mut layers_again) = (host.options.transparent, false);
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, rt| {
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "media"))]
             {
                 let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
@@ -286,12 +286,12 @@ pub(super) fn prepare_window_render(
                 renderer.set_punched_surfaces(layers.punched);
                 layers_again = layers.again;
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(all(target_os = "windows", feature = "media")))]
             let _ = (renderer, rt);
         });
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         { info.animating |= layers_again; }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "media")))]
         let _ = info;
         // The paint the instances come from, and on a loop-only frame the only ones it changed.
         renderer.next_instances_with_prefix(rt.paint_count(), looped.cloned(), rt.upload_prefix_proof(looped.is_some()), &rt.instances);
@@ -334,7 +334,7 @@ pub(super) fn prepare_window_render(
             Err(why) => { profile.set_loop_why(why); false }
         });
         let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok && dirty_images.is_none()).and_then(|p| {
-            match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
+            match renderer.core.arm_loop_inline(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
                 Ok(rects) => Some(rects),
                 Err(why) => { profile.set_loop_why(why); None }
             }
@@ -343,10 +343,10 @@ pub(super) fn prepare_window_render(
             (Some(present), None)
         } else {
             let skip_prefix = renderer.damage_skip_prefix(rt.upload_prefix_proof(looped.is_some()), &rt.instances);
-            let planned = l.damage.plan_with_images(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix);
+            let planned = l.damage.plan_with_images_inline(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix);
             match planned.plan {
-                damage::Plan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
-                damage::Plan::Part { draw, present } => {
+                damage::InlinePlan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
+                damage::InlinePlan::Part { draw, present } => {
                     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color(), size, l.config.format, copy_dst);
                     renderer.note_armed_dirty_image(&rt.instances, planned.first_dirty_image);
                     (Some(present), None)
@@ -558,8 +558,10 @@ pub(super) fn submit_and_present_window(
         // SAFETY: only names the rectangles the next present changed.
         && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() } {
         let mut buf = [windows::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 }; crate::render::MAX_RECTS];
-        if rects.len() <= buf.len() { for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects) { *d = windows::Win32::Foundation::RECT { left, top, right, bottom }; } hal.set_present_rects(&buf[..rects.len()]); }
-        else { hal.set_present_rects(&rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect::<Vec<_>>()); }
+        for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
+            *d = windows::Win32::Foundation::RECT { left, top, right, bottom };
+        }
+        hal.set_present_rects(&buf[..rects.len()]);
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     if host.wayland
@@ -637,6 +639,8 @@ pub(super) fn submit_and_present_window(
         *drawable = l.native.dxgi_present.record_present(surface, crate::time::now(), hz);
     }
     let mut idle_wait = FrameIdleWait::default();
+    #[cfg(target_os = "windows")]
+    let mut terminal_commit_error = None;
     // A swap chain made again on a handed-over window's visual takes over now (`cpu_frame`).
     #[cfg(target_os = "windows")]
     if matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
@@ -646,8 +650,13 @@ pub(super) fn submit_and_present_window(
         )
         && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
     {
-        if let Err(error) = handover.commit() { eprintln!("rune: the window's new swap chain couldn't take over: {error}"); }
-        l.native.mode = handover::SurfaceMode::Handed { handover };
+        if let Err(error) = handover.commit() {
+            let msg = format!("the window's new swap chain couldn't take over: {error}");
+            terminal_commit_error = super::create::handle_rebind_commit_failure(l, handover, host.terminal_loss.is_terminal(), error);
+            rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback, Some(host.native_handle.key()), &msg);
+        } else {
+            l.native.mode = handover::SurfaceMode::Handed { handover };
+        }
     }
     // Synchronized drag resize exit (`RUNE_RESIZE_SYNC=1`): once this normal flip-model frame
     // finishes on the GPU, re-attach DirectComposition and free drag resources.
@@ -681,7 +690,7 @@ pub(super) fn submit_and_present_window(
     }
     // The window shows once the GPU has finished a frame matching its current size.
     #[cfg(target_os = "windows")]
-    if l.native.cloak.held() && {
+    if l.surface_ok && l.native.cloak.held() && {
         let inner = l.window.inner_size();
         crate::platform::win32::Cloak::size_matches(
             (l.config.width, l.config.height),
@@ -697,7 +706,7 @@ pub(super) fn submit_and_present_window(
     }
     // The frame reached the screen only if the device stayed alive through submit, present, and
     // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
-    let present_ok = finalize_present_retries(gpu.is_lost(), &mut l.surface_retries);
+    let present_ok = finalize_present_retries(gpu.is_lost() || !l.surface_ok, &mut l.surface_retries);
     if present_ok {
         if pose_only && let Some(fid) = encoded_present_frame_id {
             host.note_retained_pose_submit_succeeded(fid);
@@ -709,9 +718,14 @@ pub(super) fn submit_and_present_window(
         }
         *encoded_present_frame_id_out = None;
     }
+    #[cfg(target_os = "windows")]
+    if let Some(reason) = terminal_commit_error {
+        host.fail_terminal_rebind_commit(reason);
+        return crate::time::now();
+    }
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else { return crate::time::now(); };
     if present_ok {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         l.note_gpu_frame_presented();
         #[cfg(target_os = "macos")]
@@ -728,7 +742,7 @@ pub(super) fn submit_and_present_window(
         host,
         info.animating,
         looped,
-        present_rect,
+        present_rect.map(|r| r.to_vec()),
     );
     #[cfg(not(feature = "frame-profile"))]
     let _ = (looped, info);

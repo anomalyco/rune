@@ -8,9 +8,28 @@
 //!   trailing empty bands pop, shrinking `used_rows` so bottom rows can be reclaimed at rest or
 //!   under memory pressure without moving any live slot.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rune_core::machine::Effects;
 
 use crate::pixels::{IMAGE_ATLAS_SIZE, IMAGE_PAGE_START_ROWS};
+
+/// Process-wide allocator for unique non-zero [`ImagePage`] identities (`0` means wrapped/untracked).
+static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_page_id() -> u64 {
+    let mut cur = NEXT_PAGE_ID.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur.wrapping_add(1);
+        match NEXT_PAGE_ID.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return cur,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Explicit hysteresis state machine governing active shelf-page shrinking during `trim_unused`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,6 +117,32 @@ impl Shelves {
         self.used_rows
     }
 
+    /// Sum of heights of active (`live > 0`) bands on this shelf page.
+    pub(crate) fn live_rows(&self) -> u32 {
+        self.bands.iter().filter(|b| b.live > 0).map(|b| b.h).sum()
+    }
+
+    /// Removes empty bands (`live == 0`) and slides active bands up contiguously from `y = 0`,
+    /// returning `(old_y, new_y, h)` in ascending `old_y` order for every moved band.
+    pub(crate) fn compact_bands(&mut self) -> Vec<(u32, u32, u32)> {
+        let mut shifts = Vec::new();
+        let mut next_y = 0u32;
+        self.bands.retain_mut(|band| {
+            if band.live == 0 {
+                return false;
+            }
+            let old_y = band.y;
+            if old_y != next_y {
+                shifts.push((old_y, next_y, band.h));
+                band.y = next_y;
+            }
+            next_y += band.h;
+            true
+        });
+        self.used_rows = next_y;
+        shifts
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.used_rows == 0
     }
@@ -147,7 +192,7 @@ impl Shelves {
         }
     }
 
-    fn alloc_shelf(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+    pub(crate) fn alloc_shelf(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         if w == 0 || h == 0 || w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE {
             return None;
         }
@@ -366,12 +411,26 @@ impl PendingWrite {
     }
 }
 
+/// A `with_gpu_only(true)` decode copied into [`ImagePage::data`] for a specific slot while in
+/// `Backing::Cpu`, tracked until that slot's rows are uploaded and `release_cpu_pages()` runs.
+pub(crate) struct DeferredGpuOnlyRelease {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) uploaded: bool,
+    pub(crate) handle: std::sync::Arc<crate::GpuOnlyImage>,
+    pub(crate) decoded: std::sync::Weak<crate::Decoded>,
+}
+
 /// One stable shelf page, or an exact-size standalone page for a large image.
 pub struct ImagePage {
     pub width: u32,
     pub height: u32,
     /// Optional CPU-side RGBA8 shadow buffer (empty in GPU-backed mode once uploaded).
-    pub data: Vec<u8>,
+    /// Private so callers cannot mutate texels without advancing `content_gen`; use
+    /// [`Self::data`] for read-only access or [`Self::data_mut`] for mutable access.
+    data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
     pub(crate) shelves: Shelves,
@@ -384,6 +443,13 @@ pub struct ImagePage {
     /// Whether this shelf page grew in height since the last GPU upload while previously uploaded
     /// rows remain intact on the old GPU texture (allowing GPU-to-GPU row copy on non-Apple).
     pub(crate) resized: bool,
+    /// Whether this page's current live slots have been uploaded to a GPU texture.
+    pub(crate) gpu_uploaded: bool,
+    /// `with_gpu_only(true)` decoded buffers copied into `self.data` while in `Backing::Cpu`
+    /// (e.g. CPU-to-GPU handover), tracked per written slot as weak references so
+    /// `release_cpu_pages()` releases only buffers this atlas actually wrote and uploaded and
+    /// never drops freshly reloaded pixels waiting for another atlas on a neighboring slot.
+    pub(crate) deferred_gpu_only_releases: Vec<DeferredGpuOnlyRelease>,
     /// Dirty slot writes queued since the last GPU upload in GPU-backed mode.
     pub(crate) pending: Vec<PendingWrite>,
     /// Bounded list of `(dirty_rect, owning_slot)` atlas-texel rectangles written since the last
@@ -400,6 +466,11 @@ pub struct ImagePage {
     pub(crate) shrink_state: ShelfShrinkState,
     /// `ImageAtlas` slots on this page, kept exact by `Slots` on every insert and removal.
     pub(crate) live_slots: usize,
+    /// Unique monotonic identity of this page allocation (`0` when wrapped/untracked).
+    page_id: u64,
+    /// Monotonic content epoch bumped on every write, refresh, resize, shrink, reset, or eviction
+    /// of this page (never cleared by GPU upload; `0` when wrapped/untracked).
+    content_gen: u64,
 }
 
 impl ImagePage {
@@ -413,10 +484,57 @@ impl ImagePage {
         (pw as usize).saturating_mul(ph as usize).saturating_mul(4)
     }
 
-    /// Whether this page currently holds a live allocation (distinct from `data.is_empty()`, which
+    /// Read-only view of the CPU-side RGBA8 shadow buffer (empty in GPU-backed mode once uploaded).
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Mutable access to the CPU-side RGBA8 shadow buffer.
+    /// Automatically advances [`Self::content_gen`] so CPU observers cannot keep stale digests
+    /// after in-place texel edits.
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut Vec<u8> {
+        self.bump_content_gen();
+        &mut self.data
+    }
+
+    /// Allocated capacity in bytes of the CPU-side RGBA8 shadow buffer.
+    #[inline]
+    pub fn data_capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Whether this page currently holds a live allocation (distinct from `data().is_empty()`, which
     /// is also true in GPU-backed mode once the CPU shadow buffer is released).
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Unique monotonic identity of this page allocation (`0` when wrapped/untracked).
+    #[inline]
+    pub fn page_id(&self) -> u64 {
+        self.page_id
+    }
+
+    /// Monotonic content epoch bumped on every write, refresh, resize, shrink, reset, or eviction
+    /// of this page (never cleared by GPU upload; `0` when wrapped/untracked).
+    #[inline]
+    pub fn content_gen(&self) -> u64 {
+        self.content_gen
+    }
+
+    /// Advances `content_gen` monotonically; if `u64` ever wraps to `0`, latches `page_id = 0` so
+    /// CPU observers conservatively forget cached digests and rehash exact texels.
+    #[inline]
+    pub fn bump_content_gen(&mut self) {
+        if self.content_gen == 0 {
+            return;
+        }
+        self.content_gen = self.content_gen.wrapping_add(1);
+        if self.content_gen == 0 {
+            self.page_id = 0;
+        }
     }
 
     /// Logical RGBA8 footprint of this page's texture in bytes, or 0 when inactive.
@@ -442,12 +560,17 @@ impl ImagePage {
             .dirty_rects
             .capacity()
             .saturating_mul(std::mem::size_of::<([u32; 4], [u32; 4])>());
+        let deferred_releases = self
+            .deferred_gpu_only_releases
+            .capacity()
+            .saturating_mul(std::mem::size_of::<DeferredGpuOnlyRelease>());
         self.data
             .capacity()
             .saturating_add(self.shelves.heap_bytes())
             .saturating_add(pending_vec)
             .saturating_add(pending_patches)
             .saturating_add(dirty_rects)
+            .saturating_add(deferred_releases)
     }
 
     /// Logical RGBA8 bytes currently occupied by live shelf rows (`<= pixel_bytes()`).
@@ -481,6 +604,7 @@ impl ImagePage {
     /// rectangles upload directly from `Pixels`.
     pub(crate) fn new(w: u32, h: u32, retain_cpu: bool) -> Self {
         let (width, height) = Self::initial_size(w, h);
+        let page_id = next_page_id();
         Self {
             width,
             height,
@@ -490,6 +614,8 @@ impl ImagePage {
             active: true,
             full_upload: true,
             resized: false,
+            gpu_uploaded: false,
+            deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
             dirty_rects: Vec::new(),
             dirty_overflow: false,
@@ -497,11 +623,14 @@ impl ImagePage {
             touched: false,
             shrink_state: ShelfShrinkState::Active,
             live_slots: 0,
+            page_id,
+            content_gen: u64::from(page_id != 0),
         }
     }
 
     pub(crate) fn drop_cpu_data(&mut self) {
         self.data = Vec::new();
+        self.bump_content_gen();
     }
 
     pub(crate) fn mark_dirty_rows(&mut self, y0: u32, y1: u32) {
@@ -552,6 +681,7 @@ impl ImagePage {
         }
         self.record_dirty_rect([slot_x + rx, slot_y + ry, rw, rh], slot);
         self.mark_dirty_rows(slot_y + ry, slot_y + ry + rh);
+        self.bump_content_gen();
     }
 
     pub(crate) fn queue_pending(&mut self, write: PendingWrite) {
@@ -573,12 +703,57 @@ impl ImagePage {
             });
         }
         self.pending.push(write);
+        self.bump_content_gen();
+    }
+
+    pub(crate) fn record_cpu_gpu_only_write(
+        &mut self,
+        slot: [u32; 4],
+        handle: &std::sync::Arc<crate::GpuOnlyImage>,
+        decoded: &std::sync::Arc<crate::Decoded>,
+    ) {
+        let [x, y, w, h] = slot;
+        self.deferred_gpu_only_releases.retain(|e| {
+            e.decoded.strong_count() > 0 && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
+        });
+        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
+            x,
+            y,
+            w,
+            h,
+            uploaded: false,
+            handle: std::sync::Arc::clone(handle),
+            decoded: std::sync::Arc::downgrade(decoded),
+        });
+    }
+
+    pub(crate) fn mark_deferred_gpu_only_uploaded(&mut self, y0: u32, y1: u32) {
+        self.deferred_gpu_only_releases.retain_mut(|e| {
+            if e.decoded.strong_count() == 0 {
+                return false;
+            }
+            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 {
+                e.uploaded = true;
+            }
+            true
+        });
+    }
+
+    pub(crate) fn reset_deferred_gpu_only_uploaded(&mut self) {
+        let height = self.height;
+        self.deferred_gpu_only_releases.retain_mut(|e| {
+            e.uploaded = false;
+            e.decoded.strong_count() > 0 && e.y.saturating_add(e.h) <= height
+        });
     }
 
     pub(crate) fn free_rect(&mut self, x: u32, y: u32, w: u32) {
         if self.active {
             self.shelves.free(self.is_shelf(), x, y, w);
             self.pending.retain(|p| !p.same_slot(x, y, w));
+            self.deferred_gpu_only_releases
+                .retain(|e| e.uploaded || !(e.x == x && e.y == y && e.w == w));
+            self.bump_content_gen();
         }
     }
 
@@ -591,7 +766,10 @@ impl ImagePage {
     pub(crate) fn reset_shelves(&mut self) {
         self.shelves.reset();
         self.pending.clear();
+        self.gpu_uploaded = false;
+        self.deferred_gpu_only_releases.clear();
         let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+        self.bump_content_gen();
     }
 
     pub(crate) fn empty(&mut self) {
@@ -601,15 +779,103 @@ impl ImagePage {
         self.dirty = None;
         self.full_upload = false;
         self.resized = false;
+        self.gpu_uploaded = false;
+        self.deferred_gpu_only_releases = Vec::new();
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
         self.dirty_overflow = false;
         let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         self.data = Vec::new();
+        self.bump_content_gen();
+    }
+
+    pub(crate) fn rounded_rows(rows: u32) -> u32 {
+        rows.next_power_of_two().clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE)
     }
 
     pub(crate) fn target_rows(&self) -> u32 {
-        self.shelves.used_rows().next_power_of_two().clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE)
+        Self::rounded_rows(self.shelves.used_rows())
+    }
+
+    /// Shifts CPU pixel rows in place for vertically compacted bands `(old_y, new_y, h)` (sorted
+    /// by ascending `old_y` with `new_y < old_y`).
+    pub(crate) fn shift_cpu_bands(&mut self, shifts: &[(u32, u32, u32)]) {
+        if self.data.is_empty() || shifts.is_empty() {
+            return;
+        }
+        let row_bytes = self.width as usize * 4;
+        for &(old_y, new_y, h) in shifts {
+            let src_start = old_y as usize * row_bytes;
+            let src_end = (old_y + h) as usize * row_bytes;
+            let dst_start = new_y as usize * row_bytes;
+            if src_end <= self.data.len() && dst_start < src_start {
+                self.data.copy_within(src_start..src_end, dst_start);
+            }
+        }
+    }
+
+    /// Rebuilds `self.data` at `target_h` rows by copying each live slot from `old` to `new`.
+    pub(crate) fn repack_cpu_slots(&mut self, target_h: u32, placements: &[([u32; 4], [u32; 4])]) {
+        if self.data.is_empty() {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        let mut out = vec![0u8; stride.saturating_mul(target_h as usize)];
+        for &([ox, oy, w, h], [nx, ny, _, _]) in placements {
+            let copy_bytes = w as usize * 4;
+            for line in 0..h as usize {
+                let src = (oy as usize + line) * stride + ox as usize * 4;
+                let dst = (ny as usize + line) * stride + nx as usize * 4;
+                if src + copy_bytes <= self.data.len() && dst + copy_bytes <= out.len() {
+                    out[dst..dst + copy_bytes].copy_from_slice(&self.data[src..src + copy_bytes]);
+                }
+            }
+        }
+        self.data = out;
+    }
+
+    /// Remaps queued GPU writes and deferred `gpu_only` release records after vertical band compaction.
+    pub(crate) fn shift_pending_bands(&mut self, shifts: &[(u32, u32, u32)]) {
+        if shifts.is_empty() {
+            return;
+        }
+        for p in &mut self.pending {
+            if let Ok(idx) = shifts.binary_search_by_key(&p.slot_y, |&(old_y, _, _)| old_y) {
+                let (old_y, new_y, _) = shifts[idx];
+                p.y = p.y.saturating_sub(old_y).saturating_add(new_y);
+                p.slot_y = new_y;
+            }
+        }
+        for e in &mut self.deferred_gpu_only_releases {
+            if let Ok(idx) = shifts.binary_search_by_key(&e.y, |&(old_y, _, _)| old_y) {
+                e.y = shifts[idx].1;
+            }
+        }
+    }
+
+    /// Remaps queued GPU writes and deferred `gpu_only` release records after full shelf repacking.
+    pub(crate) fn remap_pending(&mut self, placements: &[([u32; 4], [u32; 4])]) {
+        if placements.is_empty() {
+            return;
+        }
+        for p in &mut self.pending {
+            if let Some(&([ox, oy, _, _], [nx, ny, _, _])) = placements.iter().find(|&&([ox, oy, ow, oh], _)| {
+                p.slot_x == ox && p.slot_y == oy && p.slot_w == ow && p.slot_h == oh
+            }) {
+                p.x = p.x.saturating_sub(ox).saturating_add(nx);
+                p.y = p.y.saturating_sub(oy).saturating_add(ny);
+                p.slot_x = nx;
+                p.slot_y = ny;
+            }
+        }
+        for e in &mut self.deferred_gpu_only_releases {
+            if let Some(&(_, [nx, ny, _, _])) = placements.iter().find(|&&([ox, oy, ow, oh], _)| {
+                e.x == ox && e.y == oy && e.w == ow && e.h == oh
+            }) {
+                e.x = nx;
+                e.y = ny;
+            }
+        }
     }
 
     pub(crate) fn shrink_to_fit_rows(&mut self) {
@@ -623,10 +889,13 @@ impl ImagePage {
             }
             self.full_upload = true;
             self.resized = false;
+            self.gpu_uploaded = false;
+            self.reset_deferred_gpu_only_uploaded();
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
             let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
+            self.bump_content_gen();
         }
     }
 
@@ -670,13 +939,49 @@ impl ImagePage {
                 self.data.resize(self.width as usize * self.height as usize * 4, 0);
             }
             self.resized = true;
+            self.gpu_uploaded = false;
+            self.reset_deferred_gpu_only_uploaded();
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
             let _ = self.shrink_state.step(ShelfShrinkEvent::Dense);
+            self.bump_content_gen();
         } else if self.shelves.used_rows() > self.height / 2 {
             let _ = self.shrink_state.step(ShelfShrinkEvent::Dense);
         }
         Some(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImagePage;
+
+    #[test]
+    fn content_gen_monotonic_and_wrap_latches_untracked() {
+        let mut page = ImagePage::new(16, 16, true);
+        let id = page.page_id();
+        assert_ne!(id, 0);
+        assert_eq!(page.content_gen(), 1);
+        page.bump_content_gen();
+        assert_eq!(page.content_gen(), 2);
+        page.content_gen = u64::MAX;
+        page.bump_content_gen();
+        assert_eq!(page.content_gen(), 0);
+        assert_eq!(page.page_id(), 0);
+        page.bump_content_gen();
+        assert_eq!(page.content_gen(), 0);
+        assert_eq!(page.page_id(), 0);
+    }
+
+    #[test]
+    fn data_mut_auto_bumps_content_gen_and_read_does_not() {
+        let mut page = ImagePage::new(8, 8, true);
+        let gen0 = page.content_gen();
+        assert!(!page.data().is_empty());
+        assert_eq!(page.content_gen(), gen0);
+        page.data_mut()[0] = 42;
+        assert_eq!(page.content_gen(), gen0 + 1);
+        assert_eq!(page.data()[0], 42);
     }
 }

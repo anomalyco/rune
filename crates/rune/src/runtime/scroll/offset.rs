@@ -22,6 +22,8 @@ pub(crate) struct ScrollRequest {
     pub key: String,
     pub x: Option<f64>,
     pub y: Option<f64>,
+    /// When true, `x`/`y` are signed deltas applied from each axis's current target.
+    pub relative: bool,
     /// The spring it glides on, or None to jump.
     pub glide: Option<Spring>,
     pub anchor: ScrollKeyAnchor,
@@ -43,6 +45,7 @@ impl ScrollRequest {
             key: key.into(),
             x,
             y,
+            relative: false,
             glide: None,
             anchor: ScrollKeyAnchor::None,
             source: crate::ScrollSource::Programmatic,
@@ -76,11 +79,23 @@ impl ScrollRequest {
         self
     }
 
+    /// A relative instant scroll by `(dx, dy)` points from each axis's current target.
+    pub(crate) fn by(key: impl Into<String>, dx: Option<f64>, dy: Option<f64>) -> Self {
+        Self { relative: true, ..Self::to(key, dx, dy) }
+    }
+
     /// A request placing an element at `at` points below the viewport's top rather than moving
     /// to an offset (`Tx::scroll_key_to`, `Tx::scroll_key_center_at`).
     pub(crate) fn anchored(key: impl Into<String>, at: f64, anchor: ScrollKeyAnchor) -> Self {
         Self { anchor, ..Self::to(key, None, Some(at)) }
     }
+}
+
+#[inline]
+fn clamp_axis_offset(v: f64, max: f64) -> f64 {
+    let hi = if max.is_finite() && max > 0.0 { max } else { 0.0 };
+    let clamped = v.min(hi);
+    if clamped <= 0.0 { 0.0 } else { clamped }
 }
 
 impl RuntimeCore {
@@ -165,9 +180,40 @@ impl RuntimeCore {
                 self.interrupt_scroll_coast(Some((id, false)));
             }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
-            let Some((max_x, max_y)) = self.scroll.scrolls.get(&id).map(|st| (st.x.max, st.max)) else { continue };
-            let snap_x = r.x.filter(|_| axes.x()).map(|x| self.snap_offset_target(i, true, x.max(0.0), max_x));
-            let snap_y = r.y.filter(|_| axes.y()).map(|y| self.snap_offset_target(i, false, y.max(0.0), max_y));
+            let Some((base_x, max_x, base_y, max_y)) = self.scroll.scrolls.get_mut(&id).map(|st| {
+                if r.relative && r.y.is_some_and(f64::is_finite) && axes.y() { st.fold_slack(); }
+                let bx = match st.x.motion {
+                    XMotion::Glide { aim, .. } => clamp_axis_offset(aim, st.x.max),
+                    _ => jumps.iter().rev().find(|&&(jid, h, ..)| jid == id && h)
+                        .map_or_else(|| st.x.target(), |&(_, _, to, ..)| clamp_axis_offset(to, st.x.max)),
+                };
+                let by = match st.mode {
+                    ScrollMode::Glide { to, .. } => clamp_axis_offset(to.offset().unwrap_or(st.max), st.max),
+                    _ => jumps.iter().rev().find(|&&(jid, h, ..)| jid == id && !h)
+                        .map_or_else(|| st.target_y(), |&(_, _, to, ..)| clamp_axis_offset(to, st.max)),
+                };
+                (bx, st.x.max, by, st.max)
+            }) else { continue };
+            let snap_x = r.x.filter(|_| axes.x()).and_then(|x| {
+                if r.relative {
+                    let next = base_x + x;
+                    if !next.is_finite() { return None; }
+                    let raw = clamp_axis_offset(next, max_x);
+                    Some(self.snap_step_target(i, true, base_x, raw, max_x, (raw - base_x).signum(), raw != base_x))
+                } else {
+                    Some(self.snap_offset_target(i, true, x.max(0.0), max_x))
+                }
+            });
+            let snap_y = r.y.filter(|_| axes.y()).and_then(|y| {
+                if r.relative {
+                    let next = base_y + y;
+                    if !next.is_finite() { return None; }
+                    let raw = clamp_axis_offset(next, max_y);
+                    Some(self.snap_step_target(i, false, base_y, raw, max_y, (raw - base_y).signum(), raw != base_y))
+                } else {
+                    Some(self.snap_offset_target(i, false, y.max(0.0), max_y))
+                }
+            });
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let glide = r.glide.filter(|_| animate);
             if glide.is_some() { st.spring = glide; }
@@ -245,7 +291,7 @@ impl RuntimeCore {
         if any_hand {
             self.scroll_input_begins();
             for id in hand_moved {
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
         }
     }
@@ -438,6 +484,17 @@ impl ScrollState {
 
     /// It follows its content's bottom.
     pub(in crate::runtime) fn pinned(&self) -> bool { self.mode.pinned() }
+
+    /// Current vertical target offset: in-flight glide/wheel target (or `max` when pinned), else `offset`.
+    pub(in crate::runtime) fn target_y(&self) -> f64 {
+        let hi = if self.max.is_finite() && self.max > 0.0 { self.max } else { 0.0 };
+        match self.mode {
+            ScrollMode::Glide { to, .. } => to.offset().unwrap_or(hi).clamp(0.0, hi),
+            ScrollMode::Wheel { curve, .. } => curve.target().clamp(0.0, hi),
+            ScrollMode::Pinned(_) => hi,
+            ScrollMode::Rest(_) | ScrollMode::Momentum { .. } => self.offset,
+        }
+    }
 
     /// The running glide's speed (points a second), while one runs.
     pub(in crate::runtime) fn glide(&self) -> Option<f32> { self.mode.glide() }

@@ -45,6 +45,7 @@ impl HostWaker {
         standard_menus: bool,
         extract_startup_token: bool,
     ) -> (Self, WindowHandle, usize, Rc<RefCell<Weak<Gpu>>>, bool) {
+        #[cfg(feature = "media")]
         crate::video::enable_playback();
         cx.overlays.append(overlays);
         let native_handle = handle.unwrap_or_else(|| WindowHandle::new(key));
@@ -118,6 +119,7 @@ pub(super) struct HostInit {
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
     pub(super) prewarm_effects: crate::PrewarmEffects,
+    pub(super) prewarm_shaders: Vec<crate::ShaderSpec>,
     pub(super) open_at_start: bool,
     pub(super) fit_height: bool,
     pub(super) float_on_open: bool,
@@ -235,6 +237,7 @@ impl Host {
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
         let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let shared_state = app.shared_state.take();
         let overlay_defaults = crate::overlay::OverlayDefaults::from_spec(
             &app.spec,
@@ -249,7 +252,8 @@ impl Host {
             app.runtime.emoji_family.clone(),
             prewarm_effects,
             gpu_loss_latch.clone(),
-        );
+        )
+        .with_prewarm_shaders(prewarm_shaders.clone());
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let (spec, mut rt, shared, dev_state) = {
             let _startup_stages = observability.scope_stages(None);
@@ -353,6 +357,7 @@ impl Host {
             gpu_loss_policy,
             gpu_loss_latch,
             prewarm_effects,
+            prewarm_shaders,
             open_at_start: open,
             fit_height,
             float_on_open,
@@ -425,6 +430,7 @@ impl Host {
             gpu_loss_policy,
             gpu_loss_latch,
             prewarm_effects,
+            prewarm_shaders,
             open_at_start,
             fit_height,
             float_on_open,
@@ -619,6 +625,7 @@ impl Host {
             terminal_loss,
             recover_wake,
             prewarm_effects,
+            prewarm_shaders,
             open_at_start,
             float_on_open,
             app_id,

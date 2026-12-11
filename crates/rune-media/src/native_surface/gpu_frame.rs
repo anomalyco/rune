@@ -7,6 +7,9 @@
 //! [`NativeSurface::push_gpu_frame_oriented`]). Existing platform-specific `push*` methods remain
 //! available for backwards compatibility.
 
+mod handle;
+mod import;
+
 use super::*;
 
 /// Compile-time capabilities and synchronization contract for [`GpuFrame`] on a target OS.
@@ -143,65 +146,6 @@ pub enum GpuFrameHandle {
     HardwareBuffer(android::HardwareBuffer),
 }
 
-impl std::fmt::Debug for GpuFrameHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        {
-            let _ = f;
-            match *self {}
-        }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        match self {
-            #[cfg(target_os = "macos")]
-            Self::PixelBuffer(_) => f.write_str("PixelBuffer(..)"),
-            #[cfg(target_os = "linux")]
-            Self::Dmabuf(dmabuf) => f.debug_tuple("Dmabuf").field(dmabuf).finish(),
-            #[cfg(target_os = "windows")]
-            Self::SharedTexture(shared) => f.debug_tuple("SharedTexture").field(shared).finish(),
-            #[cfg(target_os = "android")]
-            Self::HardwareBuffer(ahb) => f.debug_tuple("HardwareBuffer").field(ahb).finish(),
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl From<macos::PixelBuffer> for GpuFrameHandle {
-    fn from(buffer: macos::PixelBuffer) -> Self {
-        Self::PixelBuffer(buffer)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<linux::Dmabuf> for GpuFrameHandle {
-    fn from(dmabuf: linux::Dmabuf) -> Self {
-        Self::Dmabuf(dmabuf)
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl From<windows::SharedTexture> for GpuFrameHandle {
-    fn from(texture: windows::SharedTexture) -> Self {
-        Self::SharedTexture(texture)
-    }
-}
-
-#[cfg(target_os = "android")]
-impl From<android::HardwareBuffer> for GpuFrameHandle {
-    fn from(buffer: android::HardwareBuffer) -> Self {
-        Self::HardwareBuffer(buffer)
-    }
-}
-
 /// One completed frame from an external GPU producer (an `IOSurface` / `CVPixelBuffer` on macOS,
 /// a Vulkan `dmabuf` on Linux, or a named D3D11/D3D12 shared texture on Windows), delivered to
 /// [`NativeSurface::push_gpu_frame`] or [`NativeSurface::push_gpu_frame_oriented`] through one
@@ -238,40 +182,6 @@ impl std::fmt::Debug for GpuFrame {
             .field("hdr_peak_nits", &self.hdr_peak_nits)
             .field("has_release", &self.release.is_some())
             .finish()
-    }
-}
-
-impl From<GpuFrameHandle> for GpuFrame {
-    fn from(handle: GpuFrameHandle) -> Self {
-        Self::new(handle)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl From<macos::PixelBuffer> for GpuFrame {
-    fn from(buffer: macos::PixelBuffer) -> Self {
-        Self::from_pixel_buffer(buffer)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<linux::Dmabuf> for GpuFrame {
-    fn from(dmabuf: linux::Dmabuf) -> Self {
-        Self::from_dmabuf(dmabuf)
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl From<windows::SharedTexture> for GpuFrame {
-    fn from(texture: windows::SharedTexture) -> Self {
-        Self::from_shared_texture(texture)
-    }
-}
-
-#[cfg(target_os = "android")]
-impl From<android::HardwareBuffer> for GpuFrame {
-    fn from(buffer: android::HardwareBuffer) -> Self {
-        Self::from_hardware_buffer(buffer)
     }
 }
 
@@ -467,240 +377,9 @@ impl GpuFrame {
         self.fence.as_ref()
     }
 
-    /// True if a producer acquire fence is attached either via [`Self::with_producer_fence`] or
-    /// directly on the wrapped platform handle.
-    pub fn has_producer_fence(&self) -> bool {
-        if self.fence.is_some() {
-            return true;
-        }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        match self.handle {}
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        match &self.handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => buffer.has_producer_fence(),
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(dmabuf) => dmabuf.has_producer_fence(),
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(texture) => texture.has_producer_fence(),
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(buffer) => buffer.has_producer_fence(),
-        }
-    }
-
     pub fn on_release(mut self, f: impl FnOnce() + Send + 'static) -> Self {
         release::replace(&mut self.release, f);
         self
-    }
-
-    /// Buffer dimensions `[width, height]` in pixels before applying [`Self::orient`]. Returns
-    /// `None` on macOS if the underlying `CVPixelBuffer` fails format or dimension inspection
-    /// (which [`NativeSurface::push_gpu_frame`] will also reject).
-    pub fn size(&self) -> Option<[u32; 2]> {
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        match self.handle {}
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        match &self.handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => buffer.info().ok().map(|(size, _, _)| size),
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(dmabuf) => Some(dmabuf.size()),
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(texture) => Some(texture.size()),
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(buffer) => Some(buffer.size()),
-        }
-    }
-
-    /// Upright dimensions `[width, height]` in pixels after applying [`Self::orient`].
-    pub fn upright_size(&self) -> Option<[u32; 2]> {
-        self.size().map(|size| self.orient.upright(size))
-    }
-
-    /// Borrows the wrapped platform-native handle.
-    pub const fn handle(&self) -> &GpuFrameHandle {
-        &self.handle
-    }
-
-    /// Consumes this frame and returns the wrapped platform-native handle, transferring any
-    /// attached [`Self::with_producer_fence`] and [`Self::on_release`] callback onto the handle so
-    /// the callback does not fire prematurely. Metadata overrides (`orient`, `color`,
-    /// `hdr_peak_nits`) are discarded.
-    pub fn into_handle(self) -> GpuFrameHandle {
-        attach_sync(self.handle, self.fence, self.release)
-    }
-
-    pub(crate) fn into_frame(
-        self,
-        frame_id: u64,
-        orient: Orient,
-    ) -> Result<Frame, crate::frame::FrameError> {
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        {
-            let _ = (frame_id, orient);
-            match self.handle {}
-        }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        {
-        let GpuFrame { handle, fence, orient: _, color, hdr_peak_nits, release } = self;
-        let handle = attach_sync(handle, fence, release);
-        if !orient.is_valid() {
-            return Err(crate::frame::FrameError::InvalidOrient(orient));
-        }
-        match handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => {
-                let (size, format, detected_color) =
-                    buffer.info().map_err(crate::frame::FrameError::HandleInspectionFailed)?;
-                let color = color.unwrap_or(detected_color);
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
-                Ok(Frame::from_source(frame_id, Source::PixelBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
-            }
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(mut dmabuf) => {
-                let size = dmabuf.size();
-                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
-                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
-                }
-                if let Some(color) = color {
-                    dmabuf = dmabuf.with_color(color);
-                }
-                let (format, color) = (dmabuf.format(), dmabuf.color());
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || dmabuf.hdr_peak_nits());
-                Ok(Frame::from_source(frame_id, Source::Dmabuf(dmabuf), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
-            }
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(texture) => {
-                let size = texture.size();
-                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
-                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
-                }
-                let format = texture.format();
-                if format.biplanar_bpc().is_some() && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2)) {
-                    return Err(crate::frame::FrameError::OddBiplanarDimensions { format, size });
-                }
-                let color = color.unwrap_or_else(|| texture.color());
-                let hdr_peak_nits = resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || {
-                    texture.hdr_peak_nits()
-                });
-                Ok(Frame::from_source(frame_id, Source::Shared(texture), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
-            }
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(mut buffer) => {
-                let size = buffer.size();
-                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
-                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
-                }
-                if let Some(color) = color {
-                    buffer = buffer.with_color(color);
-                }
-                let (format, color) = (buffer.format(), buffer.color());
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
-                Ok(Frame::from_source(frame_id, Source::HardwareBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
-            }
-        }
-        }
-    }
-}
-
-fn attach_sync(
-    handle: GpuFrameHandle,
-    fence: Option<ProducerFence>,
-    release: Option<Arc<release::ReleaseGuard>>,
-) -> GpuFrameHandle {
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "android"
-    )))]
-    {
-        drop(fence);
-        drop(release);
-        match handle {}
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "android"
-    ))]
-    {
-        let handle = match fence {
-            None => handle,
-            Some(fence) => match handle {
-                #[cfg(target_os = "macos")]
-                GpuFrameHandle::PixelBuffer(b) => {
-                    GpuFrameHandle::PixelBuffer(b.with_producer_fence(fence))
-                }
-                #[cfg(target_os = "linux")]
-                GpuFrameHandle::Dmabuf(d) => GpuFrameHandle::Dmabuf(d.with_producer_fence(fence)),
-                #[cfg(target_os = "windows")]
-                GpuFrameHandle::SharedTexture(t) => {
-                    GpuFrameHandle::SharedTexture(t.with_producer_fence(fence))
-                }
-                #[cfg(target_os = "android")]
-                GpuFrameHandle::HardwareBuffer(b) => {
-                    GpuFrameHandle::HardwareBuffer(b.with_producer_fence(fence))
-                }
-            },
-        };
-        let Some(guard) = release else {
-            return handle;
-        };
-        match handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => {
-                GpuFrameHandle::PixelBuffer(buffer.on_release(move || drop(guard)))
-            }
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(dmabuf) => {
-                GpuFrameHandle::Dmabuf(dmabuf.on_read(move |_result| drop(guard)))
-            }
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(mut texture) => {
-                texture.set_release_guard(guard);
-                GpuFrameHandle::SharedTexture(texture)
-            }
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(buffer) => {
-                buffer.set_release_guard(guard);
-                GpuFrameHandle::HardwareBuffer(buffer)
-            }
-        }
     }
 }
 
@@ -735,29 +414,5 @@ impl NativeSurface {
     /// imports and releases frames on the active target OS.
     pub const fn gpu_frame_contract() -> GpuFrameContract {
         GpuFrameContract::current()
-    }
-
-    /// Shows a completed frame from an external GPU producer ([`GpuFrame`]), using its configured
-    /// [`GpuFrame::orient`], color metadata, HDR peak luminance, and release callback.
-    ///
-    /// Existing platform-specific methods (`push` / `push_oriented` on macOS, `push_dmabuf` /
-    /// `push_dmabuf_oriented` on Linux, `push_shared` / `push_shared_oriented` on Windows) remain
-    /// available and share the same validation and import paths.
-    pub fn push_gpu_frame(&self, frame: GpuFrame, frame_id: u64) -> Result<(), String> {
-        let orient = frame.orient;
-        self.push_gpu_frame_oriented(frame, frame_id, orient)
-    }
-
-    /// Like [`Self::push_gpu_frame`], overriding the frame's orientation with `orient`.
-    /// Placement uses `orient.upright(size)`; see [`Orient`].
-    pub fn push_gpu_frame_oriented(
-        &self,
-        frame: GpuFrame,
-        frame_id: u64,
-        orient: Orient,
-    ) -> Result<(), String> {
-        let frame = frame.into_frame(frame_id, orient).map_err(String::from)?;
-        self.replace(frame);
-        Ok(())
     }
 }

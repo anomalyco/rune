@@ -7,8 +7,11 @@
 mod exec;
 mod fp16;
 mod glyph;
+mod image;
 mod layers;
+mod scratch;
 mod segments;
+mod shadow_spans;
 mod shapes;
 mod surface;
 mod turn;
@@ -17,13 +20,20 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glyph::Pow;
+use scratch::Scratch;
 use segments::{Occluder, Segment, centres, row_segments};
 use surface::Surface;
 
 pub(super) use exec::{Exec, Spawn};
 pub(super) use fp16::{f16, f16x4};
+pub(super) use glyph::LCD_MEAN_ENTRIES;
+#[cfg(test)]
+pub(super) use glyph::lcd_mean_exact;
+pub(super) use scratch::ScratchPool;
+#[cfg(test)]
+pub(super) use scratch::ScratchPoolStats;
 
-use super::bin::{Bins, Solid, TILE_H, TILE_W, interior, intersect};
+use super::bin::{Bins, Solid, TILE_H, TILE_W, interior};
 use super::backdrop;
 use super::blend::q;
 use super::cache::LayerCache;
@@ -59,50 +69,76 @@ pub(super) fn run_with_cache(
     // Each record's blur, or None when no tile painted this frame shows it.
     let mut blurred: Vec<Option<backdrop::Blurred>> = Vec::with_capacity(bins.blurs.len());
     // A backdrop blur splits the frame: what's under it is painted everywhere first.
-    let cuts: Vec<u32> = bins.blurs.iter().map(|(n, _)| *n).chain([u32::MAX]).collect();
     let mut from = 0;
-    for (phase, &until) in cuts.iter().enumerate() {
+    let scratch_pool = exec.scratch_pool();
+    for phase in 0..=bins.blurs.len() {
+        let until = bins.blurs.get(phase).map_or(u32::MAX, |(n, _)| *n);
         let next = AtomicUsize::new(0);
         let done = &blurred;
         let sums = Mutex::new(Report::default());
-        let worker = || {
+        let worker = |slot: usize| {
             let mut stats = Report::default();
-            let mut pow = Pow::default();
-            let mut layers: Vec<Scratch> = Vec::new();
-            let mut occ: Vec<Occluder> = Vec::new();
-            let mut painter = Painter { scene, bins, surface, stats: &mut stats, pow: &mut pow, layers: &mut layers, depth: 0, tile: [0; 4],
-                occ: &mut occ, occ_row_mask: Vec::new(), occ_cursor: 0, active_occ: Vec::new(),
-                n: 0, breaks: Vec::new(), segs: Vec::new(), blurred: done, turned: &turned, cached };
-            // A big sparse frame goes out a page-wide run of tiles at a time (16 tiles: 1,024
-            // pixels of each row, about a page), so threads fault in pages of their own rather
-            // than all queuing on the same ones (a fresh buffer: 12,969 to 9,992 µs); a small or
-            // instance-dense frame goes one tile at a time so skewed canvases stay balanced.
-            let chunk = if tiles.len() > 512 && bins.len() <= tiles.len().saturating_mul(64) { 16 } else { 1 };
-            loop {
-                let at = next.fetch_add(chunk, Ordering::Relaxed);
-                if at >= tiles.len() { break; }
-                for &t in &tiles[at..(at + chunk).min(tiles.len())] {
-                let t = t as usize;
-                let began = crate::time::now();
-                painter.tile = painter.tile_rect(t as u32 % bins.cols, t as u32 / bins.cols);
-                if phase == 0 && !bins.covered[t] {
-                    painter.surface.fill(painter.tile, clear);
-                    painter.stats.cleared += 1;
+            {
+                let mut guard = match scratch_pool {
+                    Some(bank) => bank.checkout(slot),
+                    None => ScratchPool::checkout_detached(),
+                };
+                let scratch = &mut *guard;
+                let mut painter = Painter {
+                    scene,
+                    bins,
+                    surface,
+                    stats: &mut stats,
+                    pow: &mut scratch.pow,
+                    layers: &mut scratch.layers,
+                    depth: 0,
+                    tile: [0; 4],
+                    occ: &mut scratch.occ,
+                    occ_row_mask: std::mem::take(&mut scratch.occ_row_mask),
+                    occ_cursor: 0,
+                    active_occ: std::mem::take(&mut scratch.active_occ),
+                    n: 0,
+                    breaks: std::mem::take(&mut scratch.breaks),
+                    segs: std::mem::take(&mut scratch.segs),
+                    blurred: done,
+                    turned: &turned,
+                    cached,
+                };
+                // A big sparse frame goes out a page-wide run of tiles at a time (16 tiles: 1,024
+                // pixels of each row, about a page), so threads fault in pages of their own rather
+                // than all queuing on the same ones (a fresh buffer: 12,969 to 9,992 µs); a small or
+                // instance-dense frame goes one tile at a time so skewed canvases stay balanced.
+                let chunk = if tiles.len() > 512 && bins.len() <= tiles.len().saturating_mul(64) { 16 } else { 1 };
+                loop {
+                    let at = next.fetch_add(chunk, Ordering::Relaxed);
+                    if at >= tiles.len() { break; }
+                    for &t in &tiles[at..(at + chunk).min(tiles.len())] {
+                        let t = t as usize;
+                        let began = crate::time::now();
+                        painter.tile = painter.tile_rect(t as u32 % bins.cols, t as u32 / bins.cols);
+                        if phase == 0 && !bins.covered[t] {
+                            painter.surface.fill(painter.tile, clear);
+                            painter.stats.cleared += 1;
+                        }
+                        let list = bins.tile(t);
+                        let (a, b) = (list.partition_point(|&n| n < from), list.partition_point(|&n| n < until));
+                        painter.occluders(&list[a..b]);
+                        for &n in &list[a..b] {
+                            let b = bins.bounds[n as usize];
+                            let tile = painter.tile;
+                            let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
+                            if r[2] > r[0] && r[3] > r[1] { painter.draw(n, r); }
+                        }
+                        painter.depth = 0;
+                        painter.stats.slowest_tile_ns = painter.stats.slowest_tile_ns.max(super::ns(began.elapsed()));
+                    }
                 }
-                let list = bins.tile(t);
-                let (a, b) = (list.partition_point(|&n| n < from), list.partition_point(|&n| n < until));
-                painter.occluders(&list[a..b]);
-                for &n in &list[a..b] {
-                    let b = bins.bounds[n as usize];
-                    let tile = painter.tile;
-                    let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
-                    if r[2] > r[0] && r[3] > r[1] { painter.draw(n, r); }
-                }
-                painter.depth = 0;
-                painter.stats.slowest_tile_ns = painter.stats.slowest_tile_ns.max(super::ns(began.elapsed()));
-                }
+                let Painter { occ_row_mask, active_occ, breaks, segs, .. } = painter;
+                scratch.occ_row_mask = occ_row_mask;
+                scratch.active_occ = active_occ;
+                scratch.breaks = breaks;
+                scratch.segs = segs;
             }
-            drop(painter);
             let mut s = sums.lock().unwrap_or_else(|e| e.into_inner());
             s.span_px += stats.span_px;
             s.shaded_px += stats.shaded_px;
@@ -110,7 +146,7 @@ pub(super) fn run_with_cache(
             s.cleared += stats.cleared;
             s.slowest_tile_ns = s.slowest_tile_ns.max(stats.slowest_tile_ns);
         };
-        exec.run(&worker);
+        exec.run_indexed(&worker);
         let s = sums.into_inner().unwrap_or_else(|e| e.into_inner());
         report.span_px += s.span_px;
         report.shaded_px += s.shaded_px;
@@ -135,15 +171,6 @@ pub(super) fn run_with_cache(
         from = until;
     }
     report
-}
-
-/// A layer's target over one tile: premultiplied RGBA as `Rgba16Float` holds it, cleared to
-/// zero, and how it blends what's drawn into it.
-struct Scratch {
-    px: Vec<[f32; 4]>,
-    additive: bool,
-    /// The plan it draws (`Bins::layers`).
-    plan: usize,
 }
 
 struct Painter<'p, 's> {
@@ -281,9 +308,26 @@ impl Painter<'_, '_> {
                 let clip = Clip::of_stops(i, self.scene.fade_stops);
                 self.triangle(i, r, &clip);
             }
-            Some(kind @ (Kind::Inset | Kind::Dashed)) => {
+            Some(Kind::Inset) => {
                 let clip = Clip::of_stops(i, self.scene.fade_stops);
-                self.shaded(i, kind, r, &clip, None);
+                if i.params[2] >= shader_consts::INSET_SHARP_SIGMA
+                    && i.params[2].is_finite()
+                    && i.params[0].is_finite()
+                    && i.uv[0].is_finite()
+                    && i.uv[1].is_finite()
+                {
+                    self.inset_blurred(i, r, &clip);
+                } else {
+                    self.shaded(i, Kind::Inset, r, &clip, None);
+                }
+            }
+            Some(Kind::Dashed) => {
+                let clip = Clip::of_stops(i, self.scene.fade_stops);
+                if i.uv[3] > 0.5 {
+                    self.shaded(i, Kind::Dashed, r, &clip, None);
+                } else {
+                    self.dashed(i, r, &clip);
+                }
             }
             Some(Kind::BackdropBlur) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.backdrop(i, r, &clip); }
             Some(Kind::Effect) => {
@@ -302,6 +346,7 @@ impl Painter<'_, '_> {
         let gradient_row = kind == Kind::Gradient && i.params[0] <= 0.0;
         let segs = self.segments(r, solid, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            if seg.vis.is_empty() { continue; }
             let py = y as f32 + 0.5;
             let (whole, (ia, ib)) = (seg.whole, seg.solid);
             let c = if gradient_row {
@@ -326,46 +371,46 @@ impl Painter<'_, '_> {
         self.segs = segs;
     }
 
-    /// A `KIND_SHADOW`, its y samples taken once a row and each column's sum once for every row
-    /// that samples the same (all but the rows near its corners), so a pixel costs a blend.
-    fn shadow(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
-        let mut key = None;
-        let mut sums = [f32::NAN; TILE_W as usize];
-        let cx = i.rect[0] + i.rect[2] * 0.5;
+    /// A `KIND_DASHED` border (`!(i.uv[3] > 0.5)`): skips the hollow interior strictly inside
+    /// `soft + bw` where `ring == 0.0`, avoiding `sd_rounded` and `ring_arc` there. Text
+    /// decorations (`i.uv[3] > 0.5`) never take this path.
+    fn dashed(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
+        let bw = i.params[0];
+        let soft = i.params[2].max(shader_consts::SOFT_MIN);
+        let edges = [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]];
+        if bw == 0.0 && soft.is_finite() && edges.iter().all(|v| v.is_finite()) && i.radii.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let hole = (bw > 0.0
+            && bw.is_finite()
+            && soft.is_finite()
+            && i.rect[2] > 0.0
+            && i.rect[3] > 0.0
+            && edges.iter().all(|v| v.is_finite())
+            && i.radii.iter().all(|v| v.is_finite()))
+        .then(|| Solid {
+            edges,
+            radii: shadow_spans::safe_solid_radii(i.radii, edges),
+            inset: soft + bw + shadow_spans::ulp_pad(edges),
+        });
         let segs = self.segments(r, None, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            if seg.vis.is_empty() {
+                continue;
+            }
             let py = y as f32 + 0.5;
-            let (whole, vis) = (seg.whole, &seg.vis);
-            let row = shade::shadow_row(i, py);
-            if key != Some(row.key()) {
-                key = Some(row.key());
-                sums = [f32::NAN; TILE_W as usize];
-            }
-            // Where the row's colour is one value, it's a span; a pixel short of each end, so
-            // rounding in `px - cx` can't put an end pixel on the wrong side.
-            let (fa, fb, flat) = match row.flat().filter(|_| i.uv[2] <= 0.0) {
-                Some((reach, cov)) => {
-                    let (a, b) = centres(intersect((cx - reach, cx + reach), whole), r[0], r[2]);
-                    (a + 1, b.saturating_sub(1).max(a + 1), i.fill.map(|v| v * cov))
-                }
-                None => (r[2], r[2], [0.0; 4]),
+            let whole = seg.whole;
+            let (ha, hb) = match &hole {
+                Some(h) => centres(h.span(py), r[0], r[2]),
+                None => (r[2], r[2]),
             };
-            for (va, vb) in vis.iter() {
-                if fb > fa { self.put_span(fa.max(va), fb.min(vb), y, flat); }
-            }
-            for x in vis.iter().flat_map(|(a, b)| a..b).filter(|&x| x < fa || x >= fb) {
-                let px = x as f32 + 0.5;
-                let dx = px - cx;
-                let cov = if row.inside(dx) { shade::SHADOW_INSIDE } else {
-                    let s = &mut sums[(x - self.tile[0]) as usize];
-                    if s.is_nan() { *s = row.sum(dx); }
-                    *s
-                };
-                let c = shade::shadow_cov(i, &row, px, cov);
-                if c == [0.0; 4] { continue; }
-                let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
-                self.stats.shaded_px += 1;
-                if a > 0.0 { self.put(x, y, c.map(|v| v * a)); }
+            for (va, vb) in seg.vis.iter() {
+                for x in va..ha.clamp(va, vb) {
+                    self.pixel(i, Kind::Dashed, clip, whole, x, y);
+                }
+                for x in hb.clamp(va, vb)..vb {
+                    self.pixel(i, Kind::Dashed, clip, whole, x, y);
+                }
             }
         }
         self.segs = segs;
@@ -397,24 +442,6 @@ impl Painter<'_, '_> {
         }
     }
 
-    /// A `KIND_IMAGE` from its image page.
-    fn image(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
-        let Some(page) = self.scene.images.get(i.params[0] as usize) else { return };
-        let segs = self.segments(r, None, clip);
-        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
-            let py = y as f32 + 0.5;
-            let (whole, vis) = (seg.whole, &seg.vis);
-            for x in vis.iter().flat_map(|(a, b)| a..b) {
-                let p = [x as f32 + 0.5, py];
-                let c = shade::image(i, page, p);
-                if c == [0.0; 4] { continue; }
-                let a = if p[0] >= whole.0 && p[0] <= whole.1 { 1.0 } else { clip.alpha(p) };
-                self.stats.shaded_px += 1;
-                self.put(x, y, c.map(|v| v * a));
-            }
-        }
-        self.segs = segs;
-    }
 }
 
 /// `hole_alpha`: a layer composite's round hole (`El::cutout_circle`).

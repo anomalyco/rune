@@ -77,7 +77,7 @@ where
     FnFrameSink(f)
 }
 
-/// Returns the [`ColorInfo`](crate::native_surface::ColorInfo) describing pixel values rendered by
+/// Returns the [`ColorInfo`](crate::image::ColorInfo) describing pixel values rendered by
 /// Rune into `format` under the given `srgb_blend` mode.
 ///
 /// - `*Srgb` targets (`Rgba8UnormSrgb`, `Bgra8UnormSrgb`) always hold sRGB-encoded values because
@@ -91,7 +91,7 @@ where
 pub const fn capture_color_info(
     format: wgpu::TextureFormat,
     srgb_blend: bool,
-) -> crate::native_surface::ColorInfo {
+) -> crate::image::ColorInfo {
     let transfer = if matches!(
         format,
         wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
@@ -103,14 +103,14 @@ pub const fn capture_color_info(
                 | wgpu::TextureFormat::Rgb10a2Unorm
         ))
     {
-        crate::native_surface::Transfer::Srgb
+        crate::image::Transfer::Srgb
     } else {
-        crate::native_surface::Transfer::Linear
+        crate::image::Transfer::Linear
     };
-    crate::native_surface::ColorInfo {
-        matrix: crate::native_surface::Matrix::Bt709,
+    crate::image::ColorInfo {
+        matrix: crate::image::Matrix::Bt709,
         transfer,
-        gamut: crate::native_surface::ColorGamut::Srgb,
+        gamut: crate::image::ColorGamut::Srgb,
     }
 }
 
@@ -125,7 +125,7 @@ pub const fn capture_color_info(
 /// and run a final GPU encode pass converting primaries to ITU-R BT.2020 and applying the
 /// requested HDR transfer curve into the sink's `Rgb10a2Unorm` or `Rgba16Float` texture, tagging
 /// [`GpuFrameRequest::color`] and [`CapturedGpuFrame::color`] with matching BT.2020
-/// [`ColorInfo`](crate::native_surface::ColorInfo).
+/// [`ColorInfo`](crate::image::ColorInfo).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum CaptureEncode {
     /// No extra encode pass; render directly into the sink texture in Rune's native sRGB /
@@ -156,7 +156,7 @@ impl CaptureEncode {
     #[inline]
     pub const fn pq(peak_nits: f32) -> Self {
         Self::Pq {
-            sdr_white_nits: crate::native_surface::SDR_REFERENCE_WHITE_NITS,
+            sdr_white_nits: crate::image::SDR_REFERENCE_WHITE_NITS,
             peak_nits,
         }
     }
@@ -180,25 +180,25 @@ impl CaptureEncode {
         !matches!(self, Self::Native)
     }
 
-    /// Returns the [`ColorInfo`](crate::native_surface::ColorInfo) describing pixels written to
+    /// Returns the [`ColorInfo`](crate::image::ColorInfo) describing pixels written to
     /// `format` under this encoding and `srgb_blend` mode.
     #[inline]
     pub const fn color_info(
         self,
         format: wgpu::TextureFormat,
         srgb_blend: bool,
-    ) -> crate::native_surface::ColorInfo {
+    ) -> crate::image::ColorInfo {
         match self {
             Self::Native => capture_color_info(format, srgb_blend),
-            Self::Pq { .. } => crate::native_surface::ColorInfo {
-                matrix: crate::native_surface::Matrix::Bt2020,
-                transfer: crate::native_surface::Transfer::Pq,
-                gamut: crate::native_surface::ColorGamut::Bt2020,
+            Self::Pq { .. } => crate::image::ColorInfo {
+                matrix: crate::image::Matrix::Bt2020,
+                transfer: crate::image::Transfer::Pq,
+                gamut: crate::image::ColorGamut::Bt2020,
             },
-            Self::Hlg => crate::native_surface::ColorInfo {
-                matrix: crate::native_surface::Matrix::Bt2020,
-                transfer: crate::native_surface::Transfer::Hlg,
-                gamut: crate::native_surface::ColorGamut::Bt2020,
+            Self::Hlg => crate::image::ColorInfo {
+                matrix: crate::image::Matrix::Bt2020,
+                transfer: crate::image::Transfer::Hlg,
+                gamut: crate::image::ColorGamut::Bt2020,
             },
         }
     }
@@ -225,7 +225,7 @@ pub struct GpuFrameRequest {
     /// For `Rgba16Float`, values are linear extended sRGB (`Transfer::Linear`, `ColorGamut::Srgb`)
     /// with `1.0` equal to SDR white so wide-gamut Display P3 and HDR colors survive unclamped.
     /// For `Rgb10a2Unorm`, Rune blends in linear light (`Transfer::Linear`).
-    pub color: crate::native_surface::ColorInfo,
+    pub color: crate::image::ColorInfo,
     /// Minimum [`wgpu::TextureUsages`] required on the [`wgpu::Texture`] returned by
     /// [`GpuFrameSink::acquire`].
     ///
@@ -267,7 +267,7 @@ pub struct CapturedGpuFrame {
     /// Texture format that was rendered into.
     pub format: wgpu::TextureFormat,
     /// Color representation (`matrix`, `transfer`, `gamut`) of the rendered pixels.
-    pub color: crate::native_surface::ColorInfo,
+    pub color: crate::image::ColorInfo,
     /// The caller-supplied texture lent from [`GpuFrameSink::acquire`], whose GPU rendering has
     /// now completed.
     pub texture: wgpu::Texture,
@@ -337,7 +337,7 @@ pub trait GpuFrameSink: Send + 'static {
     /// - [`format`](Self::format) may be `None` (defaults to `Rgb10a2Unorm`),
     ///   `Some(wgpu::TextureFormat::Rgb10a2Unorm)`, or `Some(wgpu::TextureFormat::Rgba16Float)`.
     /// - [`GpuFrameRequest::color`] and [`CapturedGpuFrame::color`] carry matching BT.2020
-    ///   [`ColorInfo`](crate::native_surface::ColorInfo).
+    ///   [`ColorInfo`](crate::image::ColorInfo).
     fn encode(&self) -> CaptureEncode {
         CaptureEncode::Native
     }

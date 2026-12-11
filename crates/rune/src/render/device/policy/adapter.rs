@@ -25,14 +25,6 @@ impl Gpu {
         linux_display_gen() == 0 && crate::gpu::backend::linux_lazy_gl_enabled()
     }
 
-    /// Whether a pre-display warmed software Vulkan device (`lavapipe`) should be deferred until
-    /// `EventLoop::run_app` registers the display handle so hardware GL/GLES is not preempted.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn defer_linux_software_warmup(gpu: &Gpu) -> bool {
-        Self::linux_pre_display_gl_deferred()
-            && crate::gpu::fallback::is_software_adapter(&gpu.adapter.get_info())
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn is_cached_vulkan_instance(instance: &wgpu::Instance) -> bool {
         is_cached_vulkan_instance(instance)
@@ -45,42 +37,60 @@ impl Gpu {
             && allow_linux_lazy_gl_for_display(presented, linux_display_gen())
     }
 
-    /// Runs `pick_quiet` on `instance`, lazily probing a cached `Backends::GL` instance on Linux
-    /// only when no usable hardware Vulkan adapter is found (never loading `libEGL` on healthy
-    /// Vulkan machines, and skipping GL during pre-display warm-up when `display_gen == 0`).
+    /// Runs hardware-aware `pick_quiet` on `instance`, lazily probing a cached `Backends::GL`
+    /// instance on Linux only when no usable hardware Vulkan adapter is found (never loading
+    /// `libEGL` on healthy Vulkan machines, and skipping GL during pre-display warm-up when
+    /// `display_gen == 0`). When `hardware_only` is true (with `Policy::Automatic`), rejects
+    /// software-only results with `PickError::NoHardwareAdapter` before `request_device`.
     /// Caller must hold `GPU_INIT`.
     pub(in crate::render::device) fn pick_quiet_with_linux_gl_locked(
         instance: &mut wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         presented: bool,
-    ) -> Result<crate::gpu::pick::Pick, String> {
-        let primary = crate::gpu::pick::pick_quiet(instance, surface, presented);
+        hardware_only: bool,
+    ) -> Result<crate::gpu::pick::Pick, crate::gpu::pick::PickError> {
         #[cfg(target_os = "linux")]
         {
+            let primary = crate::gpu::pick::pick_quiet(instance, surface, presented);
             let allow_gl = surface.is_none() && Self::allow_linux_gl_for_pick(instance, presented);
             let mut gl_inst = None;
             let choice = crate::gpu::fallback::pick_with_lazy_gl(
                 primary,
                 allow_gl,
                 |p| p.policy() == crate::gpu::fallback::Policy::Pinned,
-                |p| crate::gpu::fallback::is_software_adapter(&p.adapter.get_info()),
+                |p| crate::gpu::pick::is_software_info(&p.adapter.get_info()),
                 || {
                     let gl = Self::wgpu_instance_on(wgpu::Backends::GL, false);
                     let picked = crate::gpu::pick::pick_quiet(&gl, None, presented)?;
                     gl_inst = Some(gl);
                     Ok(picked)
                 },
-            )?;
-            return Ok(match choice {
-                crate::gpu::fallback::LazyGlChoice::Primary(pick) => pick,
-                crate::gpu::fallback::LazyGlChoice::Gl(pick) => {
-                    *instance = gl_inst.expect("lazy GL pick must record its instance");
-                    pick
+            )
+            .map_err(crate::gpu::pick::PickError::Unavailable)?;
+            let (pick, chosen_gl) = match choice {
+                crate::gpu::fallback::LazyGlChoice::Primary(pick) => (pick, None),
+                crate::gpu::fallback::LazyGlChoice::Gl(pick) => (pick, gl_inst),
+            };
+            if hardware_only && pick.policy() == crate::gpu::fallback::Policy::Automatic {
+                let info = pick.adapter.get_info();
+                if crate::gpu::pick::is_software_info(&info) {
+                    let label = if info.name.is_empty() {
+                        format!("{:?}", info.device_type)
+                    } else {
+                        info.name
+                    };
+                    return Err(crate::gpu::pick::PickError::NoHardwareAdapter(format!(
+                        "only software GPU adapter available ({label})"
+                    )));
                 }
-            });
+            }
+            if let Some(gl) = chosen_gl {
+                *instance = gl;
+            }
+            Ok(pick)
         }
         #[cfg(not(target_os = "linux"))]
-        primary
+        crate::gpu::pick::pick_quiet_with_requirement(instance, surface, presented, hardware_only)
     }
 
     /// Lazily switches `instance` to `Backends::GL` after all Vulkan adapters failed device

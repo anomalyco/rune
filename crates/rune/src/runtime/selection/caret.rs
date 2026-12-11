@@ -282,6 +282,11 @@ impl TextInputState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn shift(&self) -> bool {
+        self.selectable.shift
+    }
+
+    #[inline]
     pub(in crate::runtime) fn bump_touch_selection_rev(&mut self) {
         self.touch_selection_rev = self.touch_selection_rev.wrapping_add(1);
     }

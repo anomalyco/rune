@@ -101,11 +101,22 @@ impl RuntimeCore {
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
             | Action::A11y(p, _) => self.path_local_only(p),
+            Action::PressingChange(p, _, id) => {
+                self.path_local_only(self.pointer.pressing_path_for(*id).unwrap_or(p))
+            }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
             _ => false,
         }
     }
+}
+
+/// Held modifiers and extended modifier/lock state captured for a queued action before a
+/// later modifier transition in the same frame batch overwrites live state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct ModifiersSnapshot {
+    pub(in crate::runtime) mods: crate::Mods,
+    pub(in crate::runtime) key_modifier_state: crate::KeyModifierState,
 }
 
 /// A queued action and when the input that queued it arrived (`Tx::input_time`): the arrival
@@ -117,6 +128,7 @@ pub(in crate::runtime) struct Queued {
     pub(in crate::runtime) input: bool,
     pub(in crate::runtime) press_activation: Option<crate::PressActivation>,
     pub(in crate::runtime) a11y_fence: Option<crate::a11y::semantic::QueuedActionFence>,
+    pub(in crate::runtime) mods_snapshot: Option<ModifiersSnapshot>,
 }
 
 impl Queued {
@@ -130,6 +142,7 @@ impl Queued {
             input,
             press_activation: None,
             a11y_fence: None,
+            mods_snapshot: None,
         }
     }
 }
@@ -183,6 +196,7 @@ impl Action {
             | Action::PointerLockMotion(..)
             | Action::Hover(_)
             | Action::HoverChange(..)
+            | Action::PressingChange(..)
             | Action::Press(..)
             | Action::DoublePress(..)
             | Action::MiddlePress(..)
@@ -247,6 +261,7 @@ impl ActionQueue {
             input,
             press_activation,
             a11y_fence: None,
+            mods_snapshot: None,
         });
     }
     /// Queues an accessibility action tagged with its execution-time staleness fence.
@@ -263,7 +278,20 @@ impl ActionQueue {
             input,
             press_activation: None,
             a11y_fence: Some(fence),
+            mods_snapshot: None,
         });
+    }
+    /// Captures `(mods, key_modifier_state)` on every queued action that has not yet been
+    /// stamped, preserving arrival-time modifier state ahead of a subsequent transition.
+    pub(in crate::runtime) fn snapshot_modifiers(
+        &mut self,
+        mods: crate::Mods,
+        key_modifier_state: crate::KeyModifierState,
+    ) {
+        let snap = ModifiersSnapshot { mods, key_modifier_state };
+        for q in &mut self.items {
+            q.mods_snapshot.get_or_insert(snap);
+        }
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
     pub(in crate::runtime) fn observe_since(&mut self, start: usize) {
@@ -299,11 +327,14 @@ impl ActionQueue {
     pub(in crate::runtime) fn into_deque(self) -> std::collections::VecDeque<Queued> {
         std::collections::VecDeque::from(self.items)
     }
-    pub(in crate::runtime) fn iter(&self) -> impl Iterator<Item = &Action> {
+    pub(in crate::runtime) fn iter(&self) -> impl DoubleEndedIterator<Item = &Action> + ExactSizeIterator {
         self.items.iter().map(|q| &q.action)
     }
     pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> {
         self.items.last_mut().map(|q| &mut q.action)
+    }
+    pub(in crate::runtime) fn last_queued_mut(&mut self) -> Option<&mut Queued> {
+        self.items.last_mut()
     }
     /// Whether any of them is the user's input, as the commit's `INPUT` cause counts it: a host
     /// (or headless `Runtime`) may dispatch input without an arrival timestamp.
@@ -325,14 +356,26 @@ impl ActionQueue {
         self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());
     }
     pub(in crate::runtime) fn remove(&mut self, index: usize) -> Action {
+        self.remove_queued(index).action
+    }
+    pub(in crate::runtime) fn remove_queued(&mut self, index: usize) -> Queued {
         if index < self.paste_resolved_len {
             self.paste_resolved_len -= 1;
         }
-        self.items.remove(index).action
+        self.items.remove(index)
     }
     pub(in crate::runtime) fn split_off(&mut self, at: usize) -> Vec<Queued> {
         self.paste_resolved_len = self.paste_resolved_len.min(at);
         self.items.split_off(at)
+    }
+
+    /// Updates pending `Action::PressingChange` entries whose held press shifted paths during a commit.
+    pub(in crate::runtime) fn rebind_pressing_change(&mut self, id: u64, next: &str) {
+        for q in &mut self.items {
+            if let Action::PressingChange(path, _, qid) = &mut q.action && *qid == id {
+                *path = next.to_owned();
+            }
+        }
     }
 
     /// Records a same-frame middle-button release on the latest pending `Gesture::Button` so
@@ -402,6 +445,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::PointerLockMotion(..) => "pointer_lock",
         Action::Hover(_) => "on_hover",
         Action::HoverChange(..) => "on_hover_change",
+        Action::PressingChange(..) => "on_pressing_change",
         Action::SelectionChange(..) => "on_selection_change",
         Action::Press(..) => "on_press",
         Action::DoublePress(..) => "on_double_press",
@@ -454,6 +498,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::ScreenLayout(path, _)
         | Action::Hover(path)
         | Action::HoverChange(path, _)
+        | Action::PressingChange(path, ..)
         | Action::SelectionChange(path, _)
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
@@ -530,6 +575,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::PointerLockMotion(..)
         | Action::Hover(_)
         | Action::HoverChange(..)
+        | Action::PressingChange(..)
         | Action::SelectionChange(..)
         | Action::Press(..)
         | Action::DoublePress(..)
@@ -607,6 +653,7 @@ pub(in crate::runtime) fn order_drag_ends(
         input: true,
         press_activation: None,
         a11y_fence: None,
+        mods_snapshot: None,
     });
     let mut out = Vec::with_capacity(queue.len() + ended.len());
     for queued in queue {

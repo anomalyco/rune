@@ -80,7 +80,7 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn keys_lost(&mut self) {
-        self.core_mut().keys_lost();
+        self.with_scoped_driver(|core, app| core.keys_lost(app));
     }
 
     #[inline(always)]

@@ -214,8 +214,14 @@ impl WebWindows {
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
                     }
                     Err(err) => {
-                        web_sys::console::warn_1(
-                            &format!("rune: failed to build renderer for in-canvas window: {err}").into(),
+                        let msg = format!("failed to build renderer for in-canvas window: {err}");
+                        web_sys::console::warn_1(&format!("rune: {msg}").into());
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                            rt.window_key(),
+                            &msg,
                         );
                         return;
                     }

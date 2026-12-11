@@ -312,7 +312,6 @@ impl MarkdownSlots {
 
     fn render_block(&self, block: &MarkdownBlock, index: usize) -> El {
         let hl = self.highlights_for(block.source());
-        let block_key = format!("{}-b-{index}", self.key);
         let mut node = match block {
             MarkdownBlock::Heading { level, inlines, id, .. } => {
                 let inner = match &self.heading_slot {
@@ -412,8 +411,8 @@ impl MarkdownSlots {
             MarkdownBlock::ThematicBreak { .. } => el().role("separator"),
         };
 
-        if node.key_ref().is_none() && !self.key.is_empty() {
-            node = node.key(block_key);
+        if !self.key.is_empty() && node.key_ref().is_none() {
+            node = node.key(format!("{}-b-{index}", self.key));
         }
         node
     }

@@ -250,15 +250,11 @@ fn explicit_default_kit(base: &Kit) -> Kit {
     let mut k = base.clone();
     k.metrics.segmented = Some(SegmentedMetrics { height: 28.0, padding_x: 12.0, radius: 6.0, inset: 0.0, gap: 0.0 });
     k.metrics.disclosure_header_height = Some(32.0);
-    k.metrics.progress = Some(ProgressMetrics { height: 8.0, border_width: 1.0, fill_radius: 999.0 });
+    k.metrics.progress = Some(ProgressMetrics { height: 8.0, border_width: 1.0, track_radius: 999.0, fill_radius: 999.0 });
     k.metrics.divider_thickness = Some(1.0);
     k.metrics.keybind = Some(KeybindMetrics {
-        height: 14.0,
-        padding_x: 4.0,
-        radius: 2.0,
-        border_width: 0.0,
-        border_color: base.c.border_base,
-        label: TextStyle { line_height: 11.0, ..base.ty.small_medium },
+        height: 14.0, padding_x: 4.0, radius: 2.0, border_width: 0.0, border_color: base.c.border_base,
+        label: TextStyle { line_height: 11.0, ..base.ty.small_medium }, fill: None, text_color: None,
     });
     k.metrics.text_area_min_height = Some(80.0);
     k.metrics.standard_switch = Some(StandardSwitchMetrics { track_width: 28.0, track_height: 16.0, thumb: 14.0, inset: 1.0 });
@@ -321,16 +317,12 @@ fn default_metrics_match_explicit_kit_defaults_bit_for_bit() {
         ("opencode-dark", rune_theme_opencode::kit(true).clone()),
     ] {
         assert_eq!(SegmentedMetrics::kit(&base), SegmentedMetrics { height: 28.0, padding_x: 12.0, radius: 6.0, inset: 0.0, gap: 0.0 });
-        assert_eq!(ProgressMetrics::kit(&base), ProgressMetrics { height: 8.0, border_width: 1.0, fill_radius: 999.0 });
+        assert_eq!(ProgressMetrics::kit(&base), ProgressMetrics { height: 8.0, border_width: 1.0, track_radius: 999.0, fill_radius: 999.0 });
         assert_eq!(
             KeybindMetrics::kit(&base),
             KeybindMetrics {
-                height: 14.0,
-                padding_x: 4.0,
-                radius: 2.0,
-                border_width: 0.0,
-                border_color: base.c.border_base,
-                label: TextStyle { line_height: 11.0, ..base.ty.small_medium },
+                height: 14.0, padding_x: 4.0, radius: 2.0, border_width: 0.0, border_color: base.c.border_base,
+                label: TextStyle { line_height: 11.0, ..base.ty.small_medium }, fill: None, text_color: None,
             }
         );
         assert_eq!(StandardSwitchMetrics::kit(&base), StandardSwitchMetrics { track_width: 28.0, track_height: 16.0, thumb: 14.0, inset: 1.0 });
@@ -851,7 +843,7 @@ fn negative_and_non_finite_metrics_clamp_to_zero_without_panicking() {
         let mut k = Kit::neutral(true);
         k.metrics.segmented = Some(SegmentedMetrics { height: v, padding_x: v, radius: v, inset: v, gap: v });
         k.metrics.disclosure_header_height = Some(v);
-        k.metrics.progress = Some(ProgressMetrics { height: v, border_width: v, fill_radius: v });
+        k.metrics.progress = Some(ProgressMetrics { height: v, border_width: v, track_radius: v, fill_radius: v });
         k.metrics.divider_thickness = Some(v);
         k.metrics.keybind = Some(KeybindMetrics { height: v, padding_x: v, radius: v, border_width: v, ..KeybindMetrics::kit(&k) });
         k.metrics.text_area_min_height = Some(v);
@@ -898,7 +890,7 @@ fn custom_metrics_stay_idle_at_rest_and_keep_accessibility() {
         k.radius.md = 8.0;
         k.metrics.segmented = Some(SegmentedMetrics { height: 34.0, padding_x: 14.0, ..SegmentedMetrics::kit(&k) });
         k.metrics.disclosure_header_height = Some(38.0);
-        k.metrics.progress = Some(ProgressMetrics { height: 10.0, border_width: 0.0, fill_radius: 0.0 });
+        k.metrics.progress = Some(ProgressMetrics { height: 10.0, border_width: 0.0, track_radius: 999.0, fill_radius: 0.0 });
         k.metrics.divider_thickness = Some(2.0);
         k.metrics.keybind = Some(KeybindMetrics { height: 18.0, ..KeybindMetrics::kit(&k) });
         k.metrics.text_area_min_height = Some(96.0);

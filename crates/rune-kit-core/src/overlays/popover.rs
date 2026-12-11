@@ -172,6 +172,14 @@ pub(crate) fn resolve_popup_fill(k: &Kit, base_fill: Color, override_fill: Optio
     })
 }
 
+/// Resolves the border width and colour shared by [`Popover`](crate::Popover) surfaces and
+/// [`raised_with`] from [`PopoverMetrics`](crate::PopoverMetrics).
+pub(crate) fn resolve_popup_border(k: &Kit) -> (f32, Color) {
+    let pm = k.popover_metrics();
+    let color = pm.border_color.unwrap_or_else(|| k.alpha(k.c.std_border, 0.5));
+    (pm.border_width, color)
+}
+
 pub(crate) fn raised_with(k: &Kit, el: El, radius: f32, surface: PopupSurface) -> El {
     let e = k.apply_popup_surface(
         el.radius(radius),
@@ -179,7 +187,9 @@ pub(crate) fn raised_with(k: &Kit, el: El, radius: f32, surface: PopupSurface) -
         surface.backdrop_blur,
         surface.surface_fill,
     );
-    k.elevate(e.border(1.0, k.alpha(k.c.std_border, 0.5)), &k.elevation.md)
+    let (bw, bc) = resolve_popup_border(k);
+    let e = if bw > 0.0 && bc.a > 0.0 { e.border(bw, bc) } else { e };
+    k.elevate(e, &k.elevation.md)
 }
 
 /// A list's rows in a scroll viewport that shrinks with the fitted surface from [`anchored`],

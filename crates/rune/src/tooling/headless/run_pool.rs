@@ -282,28 +282,28 @@ pub(super) fn run_headless_pool(
                 Kind::Prefer(p) => pool.apply_prefs(LivePrefs::from_prefer(*p)),
                 Kind::TextScale(s) => pool.apply_prefs(LivePrefs::from_text_scale(*s)),
                 Kind::Shortcut(shortcut) => fire_in_pool(&pool, |w| w.shortcuts_core.fire(shortcut))
-                    .map_err(|e| StartError::Headless(format!("script shortcut: {e}")))?,
+                    .map_err(|e| script_failed("shortcut", e))?,
                 Kind::Menu(item) => fire_in_pool(&pool, |w| w.menus.fire(item))
-                    .map_err(|e| StartError::Headless(format!("script menu: {e}")))?,
+                    .map_err(|e| script_failed("menu", e))?,
                 Kind::PopupMenu(picked) => {
                     let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().popup_menu().is_some()).unwrap_or(target_idx);
                     pool.windows[i].app.resolve_popup(picked.as_deref())
-                        .map_err(|e| StartError::Headless(format!("script pop-up menu: {e}")))?;
+                        .map_err(|e| script_failed("pop-up menu", e))?;
                 }
                 Kind::FileDialog(path) => {
                     let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().file_dialog().is_some()).unwrap_or(target_idx);
                     pool.windows[i].app.rt_mut().resolve_file_dialog(path.clone())
-                        .map_err(|e| StartError::Headless(format!("script file dialog: {e}")))?;
+                        .map_err(|e| script_failed("file dialog", e))?;
                 }
                 Kind::FileDialogFiles(paths) => {
                     let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().file_dialog().is_some()).unwrap_or(target_idx);
                     pool.windows[i].app.rt_mut().resolve_file_dialog_files(Some(paths.clone()))
-                        .map_err(|e| StartError::Headless(format!("script file dialog: {e}")))?;
+                        .map_err(|e| script_failed("file dialog", e))?;
                 }
                 Kind::UserPresence(res) => {
                     let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().user_presence().is_some()).unwrap_or(target_idx);
                     pool.windows[i].app.rt_mut().resolve_user_presence(res.clone())
-                        .map_err(|e| StartError::Headless(format!("script user presence: {e}")))?;
+                        .map_err(|e| script_failed("user presence", e))?;
                 }
                 &Kind::Resize(dw, dh) => {
                     let w = &mut pool.windows[target_idx];
@@ -479,4 +479,10 @@ pub(super) fn run_headless_pool(
     }
 
     report_run_summary(&mut state, &mut pool, fps, frames, last_rendered, wall).map_err(StartError::CheckFailed)
+}
+
+#[cold]
+#[inline(never)]
+fn script_failed(what: &str, e: impl std::fmt::Display) -> StartError {
+    StartError::Headless(format!("script {what}: {e}"))
 }

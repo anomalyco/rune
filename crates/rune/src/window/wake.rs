@@ -106,6 +106,11 @@ pub(crate) enum WakeEvent {
     /// `El::system_material` native vs fallback state.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     MaterialPolicyChanged,
+    /// Windows: `WM_WTSSESSION_CHANGE` signalled a console/RDP attach or desktop unlock;
+    /// revalidate live GPU/DirectComposition surfaces without unconditionally recreating healthy
+    /// devices.
+    #[cfg(target_os = "windows")]
+    SessionRevalidate,
     /// Desktop dev restart handoff: run `App::dev_state` save hooks on the UI thread and write
     /// the snapshot off-thread, acknowledging on the optional channel once flushed.
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]

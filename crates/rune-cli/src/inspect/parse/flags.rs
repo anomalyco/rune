@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use crate::CliError;
-use crate::args::{Command, parse_bool_flag, split_flag, value_or_next};
+use crate::args::{Command, parse_bool_flag, split_flag, usage_fmt, value_or_next};
 use crate::inspect_mcp::MAX_WAIT_TIMEOUT_S;
 
 use super::super::args::InspectJsonSource;
@@ -40,7 +40,7 @@ impl CommonFlags {
     pub(super) fn require_socket(&self, sub: &str) -> Result<PathBuf, CliError> {
         self.socket
             .clone()
-            .ok_or_else(|| CliError::usage(format!("`rune inspect {sub}` requires --socket <path>")))
+            .ok_or_else(|| usage_fmt(format_args!("`rune inspect {sub}` requires --socket <path>")))
     }
 
     fn try_consume(
@@ -94,13 +94,13 @@ pub(super) fn help_inspect() -> Command {
 
 pub(super) fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), CliError> {
     if inline.is_some() {
-        return Err(CliError::usage(format!("{flag} does not take a value")));
+        return Err(usage_fmt(format_args!("{flag} does not take a value")));
     }
     Ok(())
 }
 
 pub(super) fn unknown_arg(sub: &str, arg: &str) -> CliError {
-    CliError::usage(format!("unknown argument for `rune inspect {sub}`: {arg}"))
+    usage_fmt(format_args!("unknown argument for `rune inspect {sub}`: {arg}"))
 }
 
 pub(super) fn next_non_empty(
@@ -123,10 +123,10 @@ pub(super) fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, CliError> {
 
 pub(super) fn parse_range_f64(flag: &str, raw: &str, max: f64) -> Result<f64, CliError> {
     let val = raw.parse::<f64>().map_err(|_| {
-        CliError::usage(format!("invalid {flag} '{raw}': expected number in 0..={max}"))
+        usage_fmt(format_args!("invalid {flag} '{raw}': expected number in 0..={max}"))
     })?;
     if !(val.is_finite() && (0.0..=max).contains(&val)) {
-        return Err(CliError::usage(format!(
+        return Err(usage_fmt(format_args!(
             "invalid {flag} '{raw}': expected finite number in 0..={max}"
         )));
     }
@@ -150,7 +150,7 @@ fn parse_await_frame_flag(args: &[String], i: &mut usize, inline: Option<&str>) 
 #[cold]
 #[inline(never)]
 pub(super) fn invalid_value(flag: &str, raw: &str, why: &str) -> CliError {
-    CliError::usage(format!("invalid {flag} '{raw}': {why}"))
+    usage_fmt(format_args!("invalid {flag} '{raw}': {why}"))
 }
 
 pub(super) fn parse_rect_flag(raw: &str) -> Result<[f32; 4], CliError> {
@@ -161,7 +161,7 @@ pub(super) fn parse_rect_flag(raw: &str) -> Result<[f32; 4], CliError> {
     let mut out = [0.0f32; 4];
     for (dst, part) in out.iter_mut().zip([x, y, w, h].map(str::trim)) {
         let n = part.parse::<f32>().map_err(|_| {
-            CliError::usage(format!("invalid --rect '{raw}': '{part}' is not a valid finite number"))
+            usage_fmt(format_args!("invalid --rect '{raw}': '{part}' is not a valid finite number"))
         })?;
         if !n.is_finite() {
             return Err(invalid_value("--rect", raw, "values must be finite numbers"));
@@ -191,7 +191,7 @@ pub(super) fn set_json_source(
     sub: &str,
 ) -> Result<(), CliError> {
     if slot.is_some() {
-        return Err(CliError::usage(format!(
+        return Err(usage_fmt(format_args!(
             "`rune inspect {sub}` accepts only one JSON payload source (inline JSON, --file, or --stdin)"
         )));
     }
@@ -201,7 +201,7 @@ pub(super) fn set_json_source(
 
 pub(super) fn set_positional_path(slot: &mut Option<PathBuf>, pos: &str, sub: &str) -> Result<(), CliError> {
     if slot.is_some() {
-        return Err(CliError::usage(format!(
+        return Err(usage_fmt(format_args!(
             "unexpected extra argument for `rune inspect {sub}`: {pos}"
         )));
     }

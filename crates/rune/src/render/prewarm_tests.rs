@@ -7,6 +7,32 @@ fn prewarm_gpu_on_chooses_before_it_starts() {
     assert_eq!(*log.borrow(), ["choose Metal", "start"]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_prewarm_guard_skips_when_cpu_only_or_no_metal_device() {
+    use crate::gpu::fallback::Policy;
+
+    let mut probes = 0usize;
+    // RUNE_CPU_FIRST=only skips without probing Metal.
+    assert!(super::device::should_skip_macos_prewarm(Some("only"), Policy::Automatic, || { probes += 1; true }));
+    assert!(super::device::should_skip_macos_prewarm(Some("only"), Policy::Pinned, || { probes += 1; true }));
+    assert_eq!(probes, 0);
+
+    // RUNE_CPU_FIRST=off never skips and does not probe Metal.
+    assert!(!super::device::should_skip_macos_prewarm(Some("off"), Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(Some("0"), Policy::Automatic, || { probes += 1; false }));
+    assert_eq!(probes, 0);
+
+    // Auto + Pinned never skips and does not probe Metal.
+    assert!(!super::device::should_skip_macos_prewarm(None, Policy::Pinned, || { probes += 1; false }));
+    assert_eq!(probes, 0);
+
+    // Auto + Automatic skips when no Metal device exists and runs when Metal exists.
+    assert!(super::device::should_skip_macos_prewarm(None, Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(Some("auto"), Policy::Automatic, || { probes += 1; true }));
+    assert_eq!(probes, 2);
+}
+
 static PREWARM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serializes tests that touch the process-global GPU prewarm / warm-up slot and resets it to an

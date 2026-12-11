@@ -12,7 +12,7 @@
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
-use wayland_backend::client::{Backend, ObjectId};
+use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_registry::WlRegistry;
@@ -133,8 +133,8 @@ impl Slots {
                 slot.busy = true;
                 continue;
             }
-            slot.stale = match (std::mem::replace(&mut slot.stale, Stale::All), put) {
-                (Stale::Rects(mut missed), Put::Rects(rects)) if missed.len() + rects.len() <= MISSED => {
+            slot.stale = match (std::mem::replace(&mut slot.stale, Stale::All), put.present_rects()) {
+                (Stale::Rects(mut missed), Some(rects)) if missed.len() + rects.len() <= MISSED => {
                     missed.extend_from_slice(rects);
                     Stale::Rects(missed)
                 }
@@ -182,6 +182,36 @@ pub(super) fn pool_layout(size: (u32, u32)) -> Option<PoolLayout> {
     let len = stride.checked_mul(height as usize)?.checked_mul(SLOTS)?;
     let pool_size = i32::try_from(len).ok()?;
     Some(PoolLayout { size: (width, height), stride, len, pool_size })
+}
+
+/// Returns `true` when `err` indicates a fatal Wayland socket or protocol failure (anything other
+/// than transient `WouldBlock` / `Interrupted` socket backpressure).
+fn is_fatal_wayland_error(err: &WaylandError) -> bool {
+    match err {
+        WaylandError::Io(io) => !matches!(
+            io.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
+        WaylandError::Protocol(_) => true,
+    }
+}
+
+/// Finalizes slot tracking after `wl_surface.commit()` and `conn.flush()`. Returns `false` when
+/// flushing or the display backend hit a fatal error so failed presents neither mark the buffer
+/// slot busy nor emit `RestEvent::Drew`.
+pub(super) fn finish_present(
+    slots: &mut Slots,
+    at: usize,
+    put: Put<'_>,
+    flush_err: Option<&WaylandError>,
+    last_err: Option<&WaylandError>,
+) -> bool {
+    if flush_err.is_some_and(is_fatal_wayland_error) || last_err.is_some_and(is_fatal_wayland_error) {
+        slots.painted(at);
+        return false;
+    }
+    slots.committed(at, put);
+    true
 }
 
 impl Frames {
@@ -282,16 +312,18 @@ impl Frames {
         Some(Canvas { bytes, stride: pool.stride, kept })
     }
 
+    pub(super) fn stride(&self) -> usize { self.pool.as_ref().map_or(0, |p| p.stride) }
+
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
         let Some(pool) = self.pool.as_mut() else { return false };
         let Some(at) = pool.painting.take() else { return false };
-        if matches!(put, Put::Rects([])) {
+        if put.is_empty() {
             pool.slots.painted(at);
             return false;
         }
         self.surface.attach(Some(&pool.buffers[at]), 0, 0);
         let whole = [0, 0, pool.size.0, pool.size.1];
-        let rects = match put { Put::Rects(rects) => rects, Put::All => std::slice::from_ref(&whole) };
+        let rects = put.present_rects().unwrap_or(std::slice::from_ref(&whole));
         for r in rects {
             let (x, y, w, h) = (r[0] as i32, r[1] as i32, r[2].saturating_sub(r[0]) as i32, r[3].saturating_sub(r[1]) as i32);
             // In buffer pixels where the surface can say so (version 4); before, in surface
@@ -299,9 +331,9 @@ impl Frames {
             if self.surface.version() >= 4 { self.surface.damage_buffer(x, y, w, h); } else { self.surface.damage(0, 0, i32::MAX, i32::MAX); }
         }
         self.surface.commit();
-        self.conn.flush().ok();
-        pool.slots.committed(at, put);
-        true
+        let flush_err = self.conn.flush().err();
+        let last_err = self.conn.backend().last_error();
+        finish_present(&mut pool.slots, at, put, flush_err.as_ref(), last_err.as_ref())
     }
 
     pub(super) fn commit(&self) {

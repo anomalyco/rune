@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::CliError;
-use crate::args::InspectMcpArgs;
+use crate::args::{InspectMcpArgs, error_fmt};
 
 pub use catalog::{map_mcp_tool_to_method, mcp_tool_catalog};
 
@@ -51,10 +51,10 @@ pub fn validate_unix_socket_path_bytes(bytes: &[u8], max_len: usize) -> Result<(
         return Err("Unix inspect socket path must not contain NUL bytes".into());
     }
     if bytes.len() > max_len {
-        return Err(format!(
+        return Err(message_fmt(format_args!(
             "Unix inspect socket path is {} bytes, exceeding SUN_PATH_MAX limit of {max_len} bytes (use a shorter path such as /tmp/rune.sock)",
             bytes.len()
-        ));
+        )));
     }
     Ok(())
 }
@@ -118,9 +118,9 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     canonical.push_str(rest);
     let utf16_len = canonical.encode_utf16().count();
     if utf16_len > MAX_WINDOWS_PIPE_UNITS {
-        return Err(format!(
+        return Err(message_fmt(format_args!(
             "Windows pipe path is {utf16_len} UTF-16 units, exceeding limit of {MAX_WINDOWS_PIPE_UNITS}"
-        ));
+        )));
     }
     Ok(canonical)
 }
@@ -130,6 +130,13 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
 #[inline(never)]
 fn pipe_err(what: &str, raw: &str) -> String {
     format!("{what} (got {raw:?})")
+}
+
+/// A formatted validation message, built off the success path.
+#[cold]
+#[inline(never)]
+fn message_fmt(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }
 
 /// Groups a multi-step `events` array into ordered timestamp buckets when `awaitFrame` is enabled
@@ -254,6 +261,19 @@ fn mcp_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// [`mcp_error`] for a formatted message, kept out of line so the request path stays small.
+#[cold]
+#[inline(never)]
+fn mcp_error_fmt(id: Value, code: i64, message: std::fmt::Arguments<'_>) -> Value {
+    mcp_error(id, code, &message.to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn line_too_long(limit: usize) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("line exceeds {limit}-byte limit"))
+}
+
 fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
@@ -267,10 +287,7 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
         let newline = chunk.iter().position(|&b| b == b'\n');
         let take = newline.unwrap_or(chunk.len());
         if buf.len().saturating_add(take) > limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("line exceeds {limit}-byte limit"),
-            ));
+            return Err(line_too_long(limit));
         }
         buf.extend_from_slice(&chunk[..take]);
         reader.consume(take + usize::from(newline.is_some()));
@@ -315,19 +332,19 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         crate::inspect::unix_socket::validate_unix_socket_path_input(socket.as_os_str().as_bytes())
             .map_err(CliError::usage)?;
         let mut stream = crate::inspect::unix_socket::connect_unix_stream(socket).map_err(|e| {
-            CliError::new(format!("failed to connect to {}: {e}", socket.display()))
+            error_fmt(format_args!("failed to connect to {}: {e}", socket.display()))
         })?;
         stream.set_read_timeout(Some(rpc_read_timeout(request))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         {
             let mut writer = BufWriter::new(&mut stream);
             write_json_line(&mut writer, request).map_err(|e| {
-                CliError::new(format!("failed to write to {}: {e}", socket.display()))
+                error_fmt(format_args!("failed to write to {}: {e}", socket.display()))
             })?;
         }
         let mut reader = BufReader::new(stream);
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
-            .map_err(|e| CliError::new(format!("failed to read reply: {e}")))?
+            .map_err(|e| error_fmt(format_args!("failed to read reply: {e}")))?
             .ok_or_else(|| CliError::new("inspector socket closed before replying"))?;
         serde_json::from_str(&line).map_err(invalid_rpc_reply)
     }
@@ -365,7 +382,7 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) => {
-                    return Err(CliError::new(format!(
+                    return Err(error_fmt(format_args!(
                         "failed to open pipe {normalized}: {e}"
                     )));
                 }
@@ -374,11 +391,11 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         {
             let mut writer = BufWriter::new(&mut pipe);
             write_json_line(&mut writer, request)
-                .map_err(|e| CliError::new(format!("failed to write to pipe {normalized}: {e}")))?;
+                .map_err(|e| error_fmt(format_args!("failed to write to pipe {normalized}: {e}")))?;
         }
         let mut reader = BufReader::new(pipe);
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
-            .map_err(|e| CliError::new(format!("failed to read pipe reply: {e}")))?
+            .map_err(|e| error_fmt(format_args!("failed to read pipe reply: {e}")))?
             .ok_or_else(|| CliError::new("inspector pipe closed before replying"))?;
         serde_json::from_str(&line).map_err(invalid_rpc_reply)
     }
@@ -429,7 +446,7 @@ pub fn handle_mcp_request(
                 return Some(mcp_error(id_val, -32602, message));
             };
             let Some(rpc_method) = map_mcp_tool_to_method(name) else {
-                return Some(mcp_error(id_val, -32602, &format!("unknown tool {name:?}")));
+                return Some(mcp_error_fmt(id_val, -32602, format_args!("unknown tool {name:?}")));
             };
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
@@ -462,8 +479,7 @@ pub fn handle_mcp_request(
             Some(mcp_result(id_val, result))
         }
         other => {
-            let message = format!("unsupported MCP method {other:?}");
-            Some(mcp_error(id_val, -32601, &message))
+            Some(mcp_error_fmt(id_val, -32601, format_args!("unsupported MCP method {other:?}")))
         }
     }
 }
@@ -478,7 +494,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
     let mut compat_checked = false;
     let hello_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "hello", "params": {} });
     while let Some(line) = read_line_bounded(&mut reader, MAX_MCP_LINE_BYTES)
-        .map_err(|e| CliError::new(format!("MCP stdin read error: {e}")))?
+        .map_err(|e| error_fmt(format_args!("MCP stdin read error: {e}")))?
     {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -487,7 +503,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                let resp = mcp_error(Value::Null, -32700, &format!("parse error: {err}"));
+                let resp = mcp_error_fmt(Value::Null, -32700, format_args!("parse error: {err}"));
                 write_json_line(&mut writer, &resp).map_err(mcp_stdout_err)?;
                 continue;
             }

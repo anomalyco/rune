@@ -34,7 +34,10 @@ fn reach_covers_softness_bleed_and_turned_glyphs_and_never_shrinks() {
 fn a_shifted_copy_moves_every_point_and_only_inner_clips() {
     use crate::render::{KIND_GLYPH, KIND_IMAGE, KIND_RECT, KIND_SEGMENT};
     let plan = |flags: u16| ShiftPlan {
-        mode: ShiftMode::Visible, ddx: 0.0, ddy: -24.0, ddx_px: 0.0, ddy_px: -24.0, shift_x: 0.0, shift_y: -24.0,
+        mode: ShiftMode::Visible, ddx: 0.0, ddy: -24.0, ddy64: -24.0, ddx_px: 0.0, ddy_px: -24.0, shift_x: 0.0, shift_y: -24.0,
+        old_dy: 0.0, new_dy: -24.0, old_rigid_y: 0.0, new_rigid_y: -24.0,
+        old_scroll_dy_err: 0.0, new_scroll_dy_err: 0.0, old_scroll_rigid_err: 0.0, new_scroll_rigid_err: 0.0,
+        has_scroll_err: false, recompute_drawn_y: false,
         old_outer_clip: [0.0, 0.0, 400.0, 600.0], old_outer_paint_clip: [0.0, 0.0, 400.0, 600.0],
         outer_clip: [0.0, 0.0, 400.0, 600.0], outer_paint_clip: [0.0, 0.0, 400.0, 600.0], clip_changed: false, outer_group_rect: [0.0; 4],
         group_rect_moved: false, outer_fade_origin: crate::render::NO_CLIP, outer_paint_fade_origin: crate::render::NO_CLIP, fade_origin_changed: false,

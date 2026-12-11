@@ -7,8 +7,11 @@ impl RuntimeCore {
         crate::tooling::perf_warn::warm();
         let mut scene = Scene::new();
         scene.set_pixel_scale(env.scale);
-        crate::recorder::headless_reset();
-        crate::video::headless_reset();
+        #[cfg(feature = "media")]
+        {
+            crate::recorder::headless_reset();
+            crate::video::headless_reset();
+        }
         let host = window_requests::HostState::new(viewport, &env);
         RuntimeCore {
             env,

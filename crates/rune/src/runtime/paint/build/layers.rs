@@ -27,7 +27,7 @@ pub(super) struct LayerScope {
 pub(super) struct LayerSink<'a> {
     pub(super) nodes: &'a [Node],
     pub(super) instances: &'a mut Vec<Instance>,
-    pub(super) surfaces: &'a mut [crate::native_surface::SurfaceDraw],
+    pub(super) surfaces: &'a mut [crate::render::PaintSurfaceDraw],
     pub(super) marks: &'a mut Vec<u32>,
     pub(super) track_marks: bool,
     pub(super) text: &'a mut TextSystem,
@@ -551,7 +551,8 @@ impl RuntimeCore {
                     time,
                     params,
                     param_count,
-                );
+                )
+                .with_pending(shader.pending_mode());
                 marker.params[3] = crate::render::LAYER_SHADER_PARAM;
                 marker.uv = crate::render::pack_u64_f32(draw.state_hash);
                 self.paint.element_shaders.push(draw);
@@ -661,7 +662,7 @@ impl RuntimeCore {
         let primitive_start = self.instances.len();
         let surface_start = self.surfaces.len();
         // Include native surface geometry, which lives beside the primitive stream.
-        if !skip_paint && self.tree.nodes[i].vis.surface.is_some() {
+        if !skip_paint && self.tree.nodes[i].vis.has_surface() {
             for &(_, at, _) in layers.iter() {
                 let b = &mut self.instances[at].rect;
                 let hi = [(b[0] + b[2]).max(r[2].min(clip[2])), (b[1] + b[3]).max(r[3].min(clip[3]))];

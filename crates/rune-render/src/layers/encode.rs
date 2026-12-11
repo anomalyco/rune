@@ -7,6 +7,35 @@ use super::*;
 mod tracker;
 pub use tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
 
+/// Returns the sorted indices of top-level `plan` entries whose `[begin, end]` scopes lie inside
+/// `range`, advancing `cursor` past each matched scope's `end + 1` via binary search.
+///
+/// Mirrors [`Renderer::draw_layer_range`]'s `partition_point` + early-break traversal for pure
+/// unit-test parity verification against linear scans.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn plan_indices_in_range(plan: &[Layer], range: Range<u32>) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut cursor = range.start;
+    let mut index = plan.partition_point(|l| l.begin < cursor);
+    while index < plan.len() {
+        let l = plan[index];
+        if l.begin >= range.end {
+            break;
+        }
+        if l.begin < cursor {
+            index += plan[index..].partition_point(|n| n.begin < cursor);
+            continue;
+        }
+        out.push(index);
+        cursor = l.end + 1;
+        if cursor >= range.end {
+            break;
+        }
+        index += 1;
+    }
+    out
+}
+
 impl Layers {
     /// Summarizes how the `Kind::Layer` starting at instance index `begin` writes into its
     /// enclosing pass, for `backdrop_blur` batch dependency planning.
@@ -237,9 +266,20 @@ impl Renderer {
     }
 
     pub fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
+        let plan = &self.layers.plan;
         let mut cursor = range.start;
-        for (index, l) in self.layers.plan.iter().enumerate() {
-            if l.begin < cursor || l.begin >= range.end { continue; }
+        let mut index = plan.partition_point(|l| l.begin < cursor);
+        #[cfg(feature = "media")]
+        let plan_start = index;
+        while index < plan.len() {
+            let l = plan[index];
+            if l.begin >= range.end {
+                break;
+            }
+            if l.begin < cursor {
+                index += plan[index..].partition_point(|n| n.begin < cursor);
+                continue;
+            }
             assert!(l.end < range.end, "draw_range must not split a layer scope");
             self.draw_plain(pass, format, cursor..l.begin, target, true, hook);
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
@@ -334,8 +374,16 @@ impl Renderer {
                 }
             }
             cursor = l.end + 1;
+            if cursor >= range.end {
+                break;
+            }
+            index += 1;
         }
-        let include_end = range.end == self.count || self.layers.plan.iter().any(|l| l.end == range.end);
+        #[cfg(feature = "media")]
+        let include_end = range.end == self.count
+            || (self.surfaces.is_some() && plan[..plan_start].iter().any(|l| l.end == range.end));
+        #[cfg(not(feature = "media"))]
+        let include_end = range.end == self.count;
         self.draw_plain(pass, format, cursor..range.end, target, include_end, hook);
     }
 
@@ -430,20 +478,28 @@ impl Renderer {
     }
 
     fn draw_plain(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, include_end: bool, hook: &mut EffectBackdropHook<'_>) {
-        let mut cursor = range.start;
-        if let Some(s) = &self.surfaces {
-            for index in 0..s.len() {
-                let before = s.before_instance(index);
-                if before < range.start || before > range.end || (before == range.end && !include_end) { continue; }
-                self.draw_with_effects(pass, format, cursor..before, target, hook);
-                // Only the window's own pass can punch a video's place out for its layer.
-                match target {
-                    None => s.draw_main(pass, index, format, self.layer_blend(target)),
-                    Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+        #[cfg(feature = "media")]
+        {
+            let mut cursor = range.start;
+            if let Some(s) = &self.surfaces {
+                for index in 0..s.len() {
+                    let before = s.before_instance(index);
+                    if before < range.start || before > range.end || (before == range.end && !include_end) { continue; }
+                    self.draw_with_effects(pass, format, cursor..before, target, hook);
+                    // Only the window's own pass can punch a video's place out for its layer.
+                    match target {
+                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
+                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+                    }
+                    cursor = before;
                 }
-                cursor = before;
             }
+            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
         }
-        self.draw_with_effects(pass, format, cursor..range.end, target, hook);
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = include_end;
+            self.draw_with_effects(pass, format, range, target, hook);
+        }
     }
 }

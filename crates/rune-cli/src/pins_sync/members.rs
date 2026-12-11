@@ -11,6 +11,7 @@ use serde_json::Value as JsonValue;
 use toml_edit::{DocumentMut, Item};
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::glob;
 
 /// Folders a wildcard member never descends into.
@@ -56,7 +57,7 @@ fn cargo_metadata_members(cargo: &OsStr, ws_manifest: &Path) -> Result<Vec<PathB
         let reason = stderr
             .lines()
             .find(|line| line.starts_with("error"))
-            .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
+            .or_else(|| stderr.lines().rfind(|line| !line.trim().is_empty()))
             .unwrap_or("no output")
             .trim();
         return Err(format!("cargo metadata failed ({reason})"));
@@ -161,12 +162,12 @@ fn string_array(item: Option<&Item>, what: &str) -> Result<Vec<String>, CliError
     };
     let array = item
         .as_array()
-        .ok_or_else(|| CliError::new(format!("{what} must be an array of strings")))?;
+        .ok_or_else(|| error_fmt(format_args!("{what} must be an array of strings")))?;
     let mut values = Vec::with_capacity(array.len());
     for value in array {
         let text = value
             .as_str()
-            .ok_or_else(|| CliError::new(format!("{what} must contain only strings")))?;
+            .ok_or_else(|| error_fmt(format_args!("{what} must contain only strings")))?;
         values.push(text.to_string());
     }
     Ok(values)

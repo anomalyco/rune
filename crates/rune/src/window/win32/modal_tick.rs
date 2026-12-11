@@ -79,7 +79,12 @@ impl Host {
             .into_iter()
             .chain(w.frame_cap_deadline(crate::time::now()))
             .chain(w.backoff.deadline())
-            .chain(w.native.video_layers.opaque_deadline())
+            .chain({
+                #[cfg(feature = "media")]
+                { w.native.video_layers.opaque_deadline() }
+                #[cfg(not(feature = "media"))]
+                { None }
+            })
             .min();
         compute_modal_demand(ModalDemandInputs {
             drawable,

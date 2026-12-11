@@ -253,11 +253,19 @@ fn custom_text_emits_runs_at_hidpi_with_alignment_max_lines_and_zero_diagnostics
     assert!(approx(centered[0].baseline_origin[0], 40.0, 1e-3), "x={}", centered[0].baseline_origin[0]);
     assert!(approx(centered[0].baseline_origin[1], 20.0 + 16.0, 1e-3));
 
-    // max_lines(2) emits only the first two lines even when box height is taller.
+    // max_lines(2) elides overflow with an ellipsis and emits only two lines.
     let clamped = runs_for(snap, "clamped");
     assert_eq!(clamped.len(), 2);
     assert_eq!(&clamped[0].display[clamped[0].bytes.clone()], "line1");
-    assert_eq!(&clamped[1].display[clamped[1].bytes.clone()], "line2");
+    assert_eq!(&clamped[1].display[clamped[1].bytes.clone()], "line2…");
+    let clamped_node = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("clamped"))
+        .expect("clamped node");
+    assert!(clamped_node.elided.is_some());
 }
 
 #[test]
@@ -537,6 +545,14 @@ fn custom_text_splits_runs_for_selected_ink_and_highlight_fg_and_handles_truncat
                     .size(40.0, 24.0)
                     .truncate(),
             )
+            .child(
+                text("abcdefghij")
+                    .key("trunc_narrow")
+                    .font(style)
+                    .color(BASE)
+                    .size(5.0, 24.0)
+                    .truncate(),
+            )
     }
 
     let (m, _) = GridMeasurer::new(10.0, 20.0);
@@ -576,14 +592,32 @@ fn custom_text_splits_runs_for_selected_ink_and_highlight_fg_and_handles_truncat
     assert!(approx_color(hl_runs[1].color, HL_FG, 1e-4));
     assert!(snap.commands.iter().any(|c| matches!(c, PaintCommand::Fill { key: Some(k), role: "highlight", .. } if k.as_ref() == "hl_text")));
 
-    // Truncated custom text (100pt text in 40pt box) emits PushClip around the text run.
+    // Truncated custom text (100pt text in 40pt box) elides to "abc…" to fit the 40pt box.
+    let trunc_runs = runs_for(snap, "trunc");
+    assert_eq!(trunc_runs.len(), 1);
+    assert_eq!(&trunc_runs[0].display[trunc_runs[0].bytes.clone()], "abc…");
+    assert!(
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("trunc"))
+            .expect("trunc node")
+            .elided
+            .is_some()
+    );
+
+    // Narrower-than-ellipsis truncated custom text (5pt box) keeps "a…" and emits PushClip.
+    let narrow_runs = runs_for(snap, "trunc_narrow");
+    assert_eq!(narrow_runs.len(), 1);
+    assert_eq!(&narrow_runs[0].display[narrow_runs[0].bytes.clone()], "a…");
     let trunc_pos = snap
         .commands
         .iter()
-        .position(|c| matches!(c, PaintCommand::Text(r) if r.key.as_deref() == Some("trunc")))
-        .expect("trunc run");
+        .position(|c| matches!(c, PaintCommand::Text(r) if r.key.as_deref() == Some("trunc_narrow")))
+        .expect("trunc_narrow run");
     let has_trunc_clip = snap.commands[..trunc_pos].iter().rev().any(|c| {
-        matches!(c, PaintCommand::PushClip(rb) if approx(rb.rect[2], 40.0, 1.0))
+        matches!(c, PaintCommand::PushClip(rb) if approx(rb.rect[2], 5.0, 1.0))
     });
     assert!(has_trunc_clip, "overflowing truncated custom text must emit PushClip");
 }
@@ -611,4 +645,153 @@ fn custom_text_minimal_measurer_without_clusters_still_emits_text_run() {
     assert_eq!(runs[0].clusters[0].bytes, 0..5);
     assert!(approx(runs[0].clusters[0].x, 0.0, 1e-3));
     assert!(approx(runs[0].clusters[0].advance, 50.0, 1e-3));
+}
+
+#[test]
+fn custom_text_field_placeholder_empty_and_non_empty_frame_snapshot() {
+    const INK: Color = Color { r: 0.9, g: 0.9, b: 0.95, a: 1.0 };
+    const PL_COLOR: Color = Color { r: 0.5, g: 0.55, b: 0.6, a: 1.0 };
+
+    struct State {
+        field: TextEdit,
+        hint: &'static str,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let base_style = TextStyle::new(14.0, 400.0).lh(16.0);
+        let pl_style = TextStyle::new(13.0, 400.0).lh(16.0);
+        col().size(200.0, 60.0).child(
+            text_input(&s.field, base_style)
+                .key("field")
+                .color(INK)
+                .size(160.0, 24.0)
+                .placeholder(s.hint, PL_COLOR)
+                .placeholder_font(pl_style)
+                .on_edit(|st: &mut State| &mut st.field),
+        )
+    }
+
+    let (m, seen) = GridMeasurer::new(10.0, 16.0);
+    let mut rt = Runtime::with_text(
+        State { field: TextEdit::new(""), hint: "Hint" },
+        view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+        text_system_with(m),
+    );
+
+    // 1. Empty field with non-empty placeholder: spec holds a cached shape key for "", and
+    //    snapshot_text_field lays out the placeholder under the custom measurer without panic.
+    let empty_out = rt.frame_snapshot(0.0);
+    let empty_snap = &empty_out.snapshot;
+    assert_balanced(empty_snap);
+    assert!(empty_snap.diagnostics.is_empty(), "unexpected diagnostics: {:?}", empty_snap.diagnostics);
+    assert_eq!(rt.core().text.shaped, 0, "custom placeholder must invoke zero Parley shaping");
+    assert_eq!(rt.core().text.atlas.rasterized(), 0);
+    let pl_runs = runs_for(empty_snap, "field");
+    assert_eq!(pl_runs.len(), 1, "expected one placeholder run, got {pl_runs:?}");
+    assert!(pl_runs[0].placeholder);
+    assert!(!pl_runs[0].redacted);
+    assert_eq!(pl_runs[0].display.as_ref(), "Hint");
+    assert_eq!(pl_runs[0].bytes, 0..4);
+    assert_eq!(pl_runs[0].style, TextStyle::new(13.0, 400.0).lh(16.0));
+    assert!(approx_color(pl_runs[0].color, PL_COLOR, 1e-4));
+    assert!(seen.borrow().iter().any(|(d, _, _, _, _)| d == "Hint"));
+
+    // 2. Non-empty field: emits the entered text run with base style/color and no placeholder run.
+    rt.update(|s, _| {
+        s.field = TextEdit::new("Hello");
+    });
+    let filled_out = rt.frame_snapshot(1.0 / 60.0);
+    let filled_snap = &filled_out.snapshot;
+    assert_balanced(filled_snap);
+    assert!(filled_snap.diagnostics.is_empty(), "unexpected diagnostics: {:?}", filled_snap.diagnostics);
+    assert_eq!(rt.core().text.shaped, 0, "custom entered text must invoke zero Parley shaping");
+    let text_runs = runs_for(filled_snap, "field");
+    assert_eq!(text_runs.len(), 1, "expected one entered text run, got {text_runs:?}");
+    assert!(!text_runs[0].placeholder);
+    assert!(!text_runs[0].redacted);
+    assert_eq!(text_runs[0].display.as_ref(), "Hello");
+    assert_eq!(text_runs[0].bytes, 0..5);
+    assert_eq!(text_runs[0].style, TextStyle::new(14.0, 400.0).lh(16.0));
+    assert!(approx_color(text_runs[0].color, INK, 1e-4));
+
+    // 3. Clearing back to empty with a new placeholder re-emits the placeholder cleanly at 2x scale.
+    rt.update(|s, _| {
+        s.field = TextEdit::new("");
+        s.hint = "Type again";
+    });
+    rt.set_viewport((200.0, 60.0), 2.0);
+    let cleared_out = rt.frame_snapshot(2.0 / 60.0);
+    let cleared_snap = &cleared_out.snapshot;
+    assert_balanced(cleared_snap);
+    assert!(cleared_snap.diagnostics.is_empty(), "unexpected diagnostics: {:?}", cleared_snap.diagnostics);
+    assert_eq!(rt.core().text.shaped, 0, "cleared custom placeholder must invoke zero Parley shaping");
+    let cleared_runs = runs_for(cleared_snap, "field");
+    assert_eq!(cleared_runs.len(), 1, "expected one cleared placeholder run, got {cleared_runs:?}");
+    assert!(cleared_runs[0].placeholder);
+    assert_eq!(cleared_runs[0].display.as_ref(), "Type again");
+    assert_eq!(cleared_runs[0].bytes, 0..10);
+    assert!(approx_color(cleared_runs[0].color, PL_COLOR, 1e-4));
+}
+
+#[test]
+fn exact_fit_single_line_input_scrolled_for_caret_emits_inner_clip() {
+    struct State {
+        exact: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(120.0, 40.0).child(
+            text_input(&s.exact, style)
+                .key("exact")
+                .single_line()
+                .color(Color::WHITE)
+                .size(60.0, 24.0)
+                .px(10.0)
+                .on_edit(|st: &mut State| &mut st.exact),
+        )
+    }
+
+    // 4 chars * 10pt = 40pt == inner width (60pt - 2 * 10pt padding).
+    let (m, _) = GridMeasurer::new(10.0, 20.0);
+    let mut exact = TextEdit::new("abcd");
+    exact.focused = true;
+    exact.anchor = 0;
+    exact.focus = 0;
+
+    let mut rt = Runtime::with_text(State { exact }, view, (120.0, 40.0), Env::new(true, 1.0), text_system_with(m));
+    rt.window_focus(true);
+
+    let at_start = rt.frame_snapshot(0.0).snapshot;
+    assert_balanced(&at_start);
+    let start_runs = runs_for(&at_start, "exact");
+    assert_eq!(start_runs.len(), 1);
+    assert!(approx(start_runs[0].baseline_origin[0], 10.0, 1e-3));
+
+    rt.update(|s, _| {
+        s.exact.anchor = 4;
+        s.exact.focus = 4;
+    });
+    let at_end = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    assert_balanced(&at_end);
+    assert!(at_end.diagnostics.is_empty(), "unexpected diagnostics: {:?}", at_end.diagnostics);
+    let end_runs = runs_for(&at_end, "exact");
+    assert_eq!(end_runs.len(), 1);
+    assert!(end_runs[0].baseline_origin[0] < 10.0, "expected left scroll for trailing caret, got x={}", end_runs[0].baseline_origin[0]);
+    let pos = at_end
+        .commands
+        .iter()
+        .position(|c| matches!(c, PaintCommand::Text(r) if r.key.as_deref() == Some("exact")))
+        .expect("exact run");
+    let has_inner_clip = at_end.commands[..pos].iter().rev().any(|c| {
+        matches!(c, PaintCommand::PushClip(rb) if approx(rb.rect[0], 10.0, 0.5) && approx(rb.rect[2], 40.0, 0.5))
+    });
+    assert!(has_inner_clip, "exact-fit scrolled input must emit inner horizontal PushClip: {:?}", &at_end.commands[..pos]);
+
+    rt.frame(2.0 / 60.0);
+    let has_live_inner_clip = rt.core().instances.iter().any(|inst| {
+        approx(inst.clip[0], 10.0, 0.5) && approx(inst.clip[2], 50.0, 0.5)
+    });
+    assert!(has_live_inner_clip, "live GPU paint must apply the same inner horizontal clip [10, 50]");
 }

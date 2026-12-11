@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "pdf-preview", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -70,20 +70,27 @@ windows-system-material = [
     "windows/Win32_System_WinRT_Composition",
     "windows/Win32_System_WinRT_Graphics_Direct2D",
 ]
+# Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
+# thumbnails (`probe_media`, `Thumbnails`), and zero-copy native surfaces (`NativeSurface`,
+# `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media`. On by default;
+# disable with `default-features = false` when an app never shows a `NativeSurface` or plays/records
+# media so `rune-media` and its native surface/video pipeline are not linked. `SurfaceFit`,
+# `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
+media = ["dep:rune-media", "rune-render/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
 # windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
-audio-decode = ["rune-media/audio-decode"]
+audio-decode = ["media", "rune-media?/audio-decode"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
-macos-media = ["rune-media/macos-media"]
+macos-media = ["media", "rune-media?/macos-media"]
 # Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
 # can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
 # default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
 # a clear message until enabled.
-ogg-audio = ["macos-media", "rune-media/ogg-audio"]
+ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
 # Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor` in
 # `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
 # native targets so minimal windows omit `brotli-decompressor` (and its 122 KB static dictionary);
@@ -93,7 +100,7 @@ woff2 = ["rune-text/woff2"]
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
-web-video = ["rune-media/web-video"]
+web-video = ["media", "rune-media?/web-video"]
 # Web (`wasm32`): decode PNG, APNG and ICNS bytes and convert embedded ICC profiles in Rust
 # (`image/png`, `png`, `moxcms`). Off (for example with `default-features = false`), `wasm32`
 # decodes PNG and ICNS through the browser's `createImageBitmap` (with native ICC conversion),
@@ -163,7 +170,7 @@ x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
 # iOS apps keep wgpu unless they choose `GpuBackend::Metal`. It plugs in through wgpu's `custom`
 # backend, which Rune turns on for Apple targets alone. No effect on other platforms: its crates
 # are Apple-only dependencies.
-metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend", "rune-render/metal-backend"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
@@ -193,7 +200,7 @@ rune-core = { workspace = true }
 rune-edit = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
-rune-media = { workspace = true }
+rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true }
@@ -284,7 +291,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "allow-unsafe-code", "dl-libxcb"] }
+x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "shm", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon-dl = "0.4.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -402,11 +409,15 @@ required-features = ["frame-profile"]
 
 [[example]]
 name = "scroll_commits"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "media"]
 
 [[example]]
 name = "streaming_commit_bench"
 required-features = ["frame-profile"]
+
+[[example]]
+name = "regen_dxbc"
+required-features = ["media"]
 
 [[test]]
 name = "integration"

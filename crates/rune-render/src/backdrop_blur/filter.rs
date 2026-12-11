@@ -264,7 +264,7 @@ pub struct FilterPipelines {
 pub struct BackdropFilterGpu {
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub shader: Option<wgpu::ShaderModule>,
+    pub shader: Option<crate::dxbc::TrackedShader>,
     pub composites: Vec<(wgpu::TextureFormat, FilterPipelines)>,
     pub uniforms: wgpu::Buffer,
     pub capacity: usize,
@@ -335,20 +335,17 @@ impl BackdropFilterGpu {
         if self.composites.iter().any(|(f, _)| *f == format) {
             return;
         }
-        let shader = self.shader.get_or_insert_with(|| {
+        let shader: &crate::dxbc::TrackedShader = self.shader.get_or_insert_with(|| {
             let wgsl = filter_composite_wgsl();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("backdrop blur filter composite"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blur filter composite"), &wgsl)
         });
+        let pipeline_layout = &self.pipeline_layout;
         let make_one = |label: &'static str, blend: wgpu::BlendState| {
             crate::pipelines::fullscreen::fullscreen_pipeline(
                 device,
-                crate::pipelines::fullscreen::FullscreenPipeline::new(
+                crate::pipelines::fullscreen::FullscreenPipeline::tracked(
                     label,
-                    &self.pipeline_layout,
-                    shader,
+                    pipeline_layout,
                     shader,
                     format,
                 )
@@ -356,13 +353,11 @@ impl BackdropFilterGpu {
                 .blend(blend),
             )
         };
-        self.composites.push((
-            format,
-            FilterPipelines {
-                source_over: make_one("backdrop blur filter composite", crate::blend_state(Blend::SourceOver)),
-                add: make_one("backdrop blur filter composite add", super::pipelines::ADD_BLEND),
-            },
-        ));
+        let pipelines = FilterPipelines {
+            source_over: make_one("backdrop blur filter composite", crate::blend_state(Blend::SourceOver)),
+            add: make_one("backdrop blur filter composite add", super::pipelines::ADD_BLEND),
+        };
+        self.composites.push((format, pipelines));
     }
 
     pub fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize) -> usize {

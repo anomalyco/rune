@@ -11,8 +11,10 @@ use taffy::style::{
     FlexDirection as TaffyFlexDirection, FlexWrap as TaffyFlexWrap, FlexboxContainerStyle,
 };
 
+#[cfg(feature = "media")]
+use super::super::HashMap;
 use super::super::{
-    Color, HashMap, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
+    Color, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
     group_paint_lit, over, paint, paint_tracks, premul, step_up, types,
 };
 
@@ -438,24 +440,54 @@ impl types::TreeState {
             let v = &n.vis;
             !parents[i] && n.text().is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none() && n.native_view.is_none()
                 && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
-                && v.shadows.is_empty() && v.surface.is_none() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
+                && v.shadows.is_empty() && !v.has_surface() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
                 && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
                 && v.hover().a == 0.0 && v.press().a == 0.0
         }).map(|(_, n)| n.path.as_str()).collect()
     }
 
     /// Video elements' playback state by element path, for `--tree`.
+    #[cfg(feature = "media")]
     pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
         self.nodes.iter()
             .filter_map(|n| Some((n.path.to_string(), n.vis.surface.as_ref()?.0.video()?.snapshot())))
             .collect()
     }
 
-    /// Whether an element path contains secure text, hidden or revealed. Accessibility
-    /// adapters should use this alongside [`Runtime::elements`] to report protected content.
-    /// Unknown paths (including synthetic flight/link paths) return false.
+    /// Whether node `i` in `nodes` is secure itself or lies inside a secure ancestor (or a
+    /// portal owned by one), matching accessibility subtree suppression.
+    pub(crate) fn node_is_secure_in(nodes: &[Node], i: usize) -> bool {
+        let limit = nodes.len();
+        let mut steps = 0usize;
+        std::iter::successors(Some(i), |&j| {
+            steps += 1;
+            (steps < limit)
+                .then(|| nodes.get(j).and_then(Node::parent))
+                .flatten()
+        })
+        .any(|j| nodes.get(j).is_some_and(|n| n.in_secure() || n.is_secure()))
+    }
+
+    /// Whether node `i` is secure itself or lies inside a secure ancestor (or a portal owned
+    /// by one), matching accessibility subtree suppression.
+    #[inline]
+    pub(crate) fn node_is_secure(&self, i: usize) -> bool {
+        Self::node_is_secure_in(&self.nodes, i)
+    }
+
+    /// Whether an element path is secure itself or lies inside a secure ancestor, hidden or
+    /// revealed. Accessibility adapters and inspector queries use this alongside
+    /// [`Runtime::elements`] to protect sensitive content. Unknown paths (including synthetic
+    /// flight paths) return false.
     pub(crate) fn element_is_secure(&self, path: &str) -> bool {
-        self.find_path(path, |_| true).is_some_and(|i| self.nodes[i].is_secure())
+        let idx = self.find_path(path, |_| true).or_else(|| {
+            let base = path
+                .rsplit_once("#link-")
+                .or_else(|| path.rsplit_once("#mark-"))
+                .map(|(head, _)| head)?;
+            self.find_path(base, |_| true)
+        });
+        idx.is_some_and(|i| self.node_is_secure(i))
     }
 
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value

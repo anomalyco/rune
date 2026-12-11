@@ -8,13 +8,11 @@ use std::rc::Rc;
 use rune::{Align, Color, El, LineCap, Shape, Side, Transition, Tx, col, el, row, text};
 
 use super::overlay::{anchor_origin, anchor_trigger, content_key, scrim_key, trigger_key};
-use super::popover::{PopupSurface, raised_with, resolve_popup_fill};
+use super::popover::{PopupSurface, raised_with, resolve_popup_border, resolve_popup_fill};
 use crate::{Acts, ControlSize, IconButton, IconButtonVariant, Kit, Placement};
 
 /// Default pointer arrow height in points when [`Popover::arrow`] is enabled (base width `2 * size`).
 const DEFAULT_ARROW_SIZE: f32 = 6.0;
-/// Border thickness in points matching [`super::popover::raised_with`].
-const SURFACE_BORDER_WIDTH: f32 = 1.0;
 
 /// Builds dismissal wiring for an open popover given `(scrim_key, popover_escape, non_blocking)`.
 /// Returns `(dismiss, outside_observer)` where `outside_observer` is mounted inside the surface
@@ -371,7 +369,7 @@ impl Popover {
 
         if let Some(size) = active_arrow {
             let fill = resolve_popup_fill(k, k.c.surface_raised, self.surface.surface_fill);
-            let border = k.alpha(k.c.std_border, 0.5);
+            let (border_width, border) = resolve_popup_border(k);
             if let Some(arrow_el) = build_arrow_el(
                 &anchor_key,
                 &panel_key,
@@ -380,6 +378,7 @@ impl Popover {
                 size,
                 k.radius.md,
                 fill,
+                border_width,
                 border,
             ) {
                 content = content.child(arrow_el);
@@ -515,14 +514,13 @@ pub(crate) fn arrow_span(
 
 /// Builds the arrow [`Shape`] translated by `offset` along the cross axis (0 when the arrow
 /// element is tightly sized to `2 * hb`).
-fn arrow_shape(side: Side, hb: f32, pad_in: f32, offset: f32, fill: Color, border: Color) -> Shape {
+fn arrow_shape(side: Side, hb: f32, pad_in: f32, offset: f32, fill: Color, bw: f32, border: Color) -> Shape {
     let opaque_fill = fill.a >= 1.0 - f32::EPSILON;
     let has_fill = fill.a > 0.0;
-    let has_border = border.a > 0.0;
-    let bw = SURFACE_BORDER_WIDTH;
+    let has_border = bw > 0.0 && border.a > 0.0;
     let half_bw = bw * 0.5;
     let tip_inset = if has_border { half_bw.min(hb * 0.5) } else { 0.0 };
-    let cover_seam = opaque_fill && 2.0 * hb > bw;
+    let cover_seam = opaque_fill && has_border && 2.0 * hb > bw;
 
     let mut shape = Shape::new();
     match side {
@@ -643,20 +641,22 @@ fn build_arrow_el(
     size: f32,
     radius: f32,
     fill: Color,
+    border_width: f32,
     border: Color,
 ) -> Option<El> {
-    if fill.a <= 0.0 && border.a <= 0.0 {
+    let has_border = border_width > 0.0 && border.a > 0.0;
+    if fill.a <= 0.0 && !has_border {
         return None;
     }
     let horizontal = matches!(side, Side::Top | Side::Bottom);
     let anchor_span = read_cross_span(anchor_key, horizontal);
     let panel_span = read_cross_span(panel_key, horizontal);
-    let pad_in = if fill.a >= 1.0 - f32::EPSILON { SURFACE_BORDER_WIDTH } else { 0.0 };
+    let pad_in = if fill.a >= 1.0 - f32::EPSILON && has_border { border_width } else { 0.0 };
 
     if let Some([panel_pos, edge_len]) = panel_span {
         let anchor_center_local = anchor_span.map(|[ap, al]| (ap + al * 0.5) - panel_pos);
         let (center, hb) = arrow_span(edge_len, radius, size, align, anchor_center_local)?;
-        let shape = arrow_shape(side, hb, pad_in, 0.0, fill, border);
+        let shape = arrow_shape(side, hb, pad_in, 0.0, fill, border_width, border);
         let base = el().key("arrow").unmirrored().a11y_hidden().shape(shape);
         let positioned = match side {
             Side::Bottom => base.pin(Some(center - hb), Some(-hb), None, None).size(2.0 * hb, hb + pad_in),
@@ -674,7 +674,7 @@ fn build_arrow_el(
         let Some((center, hb)) = arrow_span(edge_len, radius, size, align, None) else {
             return Shape::new();
         };
-        arrow_shape(side, hb, pad_in, center - hb, fill, border)
+        arrow_shape(side, hb, pad_in, center - hb, fill, border_width, border)
     });
     Some(match side {
         Side::Bottom => strip.pin(Some(0.0), Some(-size), Some(0.0), None).h(size + pad_in),

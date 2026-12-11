@@ -165,3 +165,113 @@ fn a_stream_grows_its_parse_like_a_whole_one() {
         assert_eq!((&sources[..], &tasks[..], &starts[..], &maps[..]), (&want_sources[..], &want_tasks[..], &want_starts[..], &want_maps[..]), "{src:?}");
     }
 }
+
+/// `probe_doc_tail` and single-pass `parse_streaming_with_refs` must match the legacy two-pass
+/// `parse_doc_tail`-first streaming parse bit-for-bit across all inline markers, tables, ref
+/// defs, bidi code spans, code fences, and HTML dialects.
+#[test]
+fn probe_doc_tail_and_single_pass_streaming_match_reference_parse() {
+    use super::super::parser::{PARSED_BYTES, Tail, parse_doc_tail, parse_doc_with_refs, probe_doc_tail};
+
+    fn reference_streaming(src: &str, dialect: Dialect) -> (super::super::parser::ParsedDoc, bool, Option<usize>) {
+        let (raw, tail, raw_has_ref_def) = parse_doc_tail(src, dialect);
+        let raw_cols = columns(&raw);
+        let end = held_table(src, tail, raw_cols > 0).unwrap_or(src.len());
+        let (patch, patch_start) = match tail {
+            Tail::Inline(start, scope) if start < end => {
+                let p = close_tail(&src[start..end], start, scope);
+                let at = p.is_some().then_some(start);
+                (p, at)
+            }
+            _ => (None, None),
+        };
+        let Some(Patch { cut, closers, markers, code }) = patch else {
+            return if end == src.len() {
+                (raw, raw_has_ref_def, None)
+            } else {
+                let (doc, has_ref, _) = parse_doc_with_refs(&src[..end], dialect);
+                (doc, raw_has_ref_def || has_ref, None)
+            };
+        };
+        if !closers.is_empty() {
+            let kept = src[..cut].trim_end();
+            let view = [kept, closers.as_str()].concat();
+            let (mut doc, has_ref, _) = parse_doc_with_refs(&view, dialect);
+            let added = kept.len()..view.len();
+            if !markers.iter().chain([&added]).any(|r| doc.5.iter().any(|m| shows(m, r))) {
+                if code {
+                    drop_closing_pad(&mut doc);
+                }
+                return (doc, raw_has_ref_def || has_ref, patch_start);
+            }
+        }
+        let (doc, has_ref, _) = parse_doc_with_refs(&src[..cut], dialect);
+        if columns(&doc) >= raw_cols {
+            return (doc, raw_has_ref_def || has_ref, patch_start);
+        }
+        let with_pipe = [&src[..cut], "|"].concat();
+        let (doc, pipe_has_ref, _) = parse_doc_with_refs(&with_pipe, dialect);
+        if columns(&doc) >= raw_cols {
+            (doc, raw_has_ref_def || pipe_has_ref, patch_start)
+        } else {
+            (raw, raw_has_ref_def, patch_start)
+        }
+    }
+
+    let docs = [
+        "Plain prose without any special markers at all.",
+        "Open **bold**, _italic_, ~~strike~~, `inline code`, and `` a`b ``.",
+        "Link [the **docs**](https://example.com/a_b \"Title\") and ![alt](img.png).",
+        "[ref]: https://example.com\n\nSee [ref] and **open bold",
+        "| Col A | Col B |\n|---|---|\n| `code` | **bold** |",
+        "| a | *\n",
+        "| File | Change",
+        "| a \\| b | **c",
+        "مرحبا `abc` و **نص عربي** و `مرحبا` هنا",
+        "```rust\nlet x = a * b;\n// | not a table\n```",
+        "<div>html</div>\n\nTrailing **open",
+        "- item one\n- [x] done\n- item **two",
+        "> quote with [partial link](https://ex",
+    ];
+
+    for dialect in [Dialect::default(), Dialect { html_as_text: true, ..Dialect::default() }] {
+        for doc in docs {
+            for src in prefixes(doc) {
+                let (raw, raw_tail, raw_ref) = parse_doc_tail(src, dialect);
+                let (p_tail, p_ref, p_cols, p_doc) = probe_doc_tail(src, dialect);
+                assert_eq!((p_tail, p_ref, p_cols), (raw_tail, raw_ref, columns(&raw)), "probe_doc_tail mismatch for {src:?}");
+                if let Some(doc) = p_doc {
+                    assert_eq!(doc, raw, "probe_doc_tail fallback doc mismatch for {src:?}");
+                }
+                let got = parse_streaming_with_refs(src, dialect);
+                let want = reference_streaming(src, dialect);
+                assert_eq!(got, want, "single-pass streaming mismatch for {src:?} ({dialect:?})");
+            }
+        }
+    }
+
+    // Deep-nesting fallback (>250 quotes) returns `Some(doc)` from `probe_doc_tail` and reuses it
+    // directly on unpatched input without building a second AST.
+    let deep_plain = format!("{}deep *closed* text", "> ".repeat(260));
+    let b0 = PARSED_BYTES.with(Cell::get);
+    let deep_got = parse_streaming_with_refs(&deep_plain, Dialect::default());
+    let deep_delta = PARSED_BYTES.with(Cell::get) - b0;
+    assert_eq!(deep_delta, deep_plain.len(), "fallback_probe_doc_tail doc must be reused without reparsing");
+    assert_eq!(deep_got, reference_streaming(&deep_plain, Dialect::default()));
+
+    // Patched streaming input parses the AST once (view only), not twice (raw + view).
+    let sample = "Hello **world";
+    let b0 = PARSED_BYTES.with(Cell::get);
+    let _ = parse_streaming_with_refs(sample, Dialect::default());
+    let delta = PARSED_BYTES.with(Cell::get) - b0;
+    assert_eq!(delta, "Hello **world**".len(), "patched streaming must build ParsedDoc AST once");
+
+    // Thread-local scratch stays capped at STREAM_SCRATCH_CAP even after a >64 KiB streaming view.
+    let huge = format!("{} **open", "a".repeat(STREAM_SCRATCH_CAP + 1024));
+    let (doc, _, patch_start) = parse_streaming_with_refs(&huge, Dialect::default());
+    assert!(patch_start.is_some());
+    assert!(!doc.0.is_empty());
+    STREAM_SCRATCH.with(|cell| {
+        assert!(cell.borrow().capacity() <= STREAM_SCRATCH_CAP);
+    });
+}

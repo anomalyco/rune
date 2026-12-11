@@ -72,7 +72,7 @@ pub(crate) use quit::relaunch;
 pub(crate) use rune_core::cold;
 pub(crate) use rune_gpu as gpu;
 pub(crate) use rune_image::pixels;
-pub(crate) use rune_media::{audio, recorder, video};
+#[cfg(feature = "media")] pub(crate) use rune_media::{audio, recorder, video};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use runtime::downcast_scene_windows;
 pub(crate) use runtime::{
@@ -91,13 +91,6 @@ pub use app::{
 pub use app_drag::{
     ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,
     PayloadDragOutcome, PayloadHover, PayloadHoverPhase,
-};
-pub use audio::{
-    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
-    AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
-    AudioInputStream, AudioLoopBounds, AudioOutput, AudioOutputError, AudioOutputSpec,
-    AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback, AudioRenderInfo,
-    AudioTrim, SampleFormat, list_audio_input_devices,
 };
 pub use clipboard::{
     ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
@@ -137,7 +130,7 @@ pub use el::{
     PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
     ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
-    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderSpec, ShaderUniforms,
+    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec, ShaderUniforms,
     Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler,
     SwipeEdge, TextGeometryLine, TextHelp, TextShadow, TextStr, TextStroke, TouchHandler, Tx,
     TxHandler, ValueHandler, VirtualItems, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
@@ -179,10 +172,11 @@ pub use gradient::Gradient;
 pub use growth::{GROWTH, StreamEdge, edge};
 pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
 pub use image::{
-    AnimationControl, ColorGamut, FrameRgba, Image, ImageCache, ImageError, ImageFilter, ImageId,
-    ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
-    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterInfo, RgbaError,
-    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, probe_raster, sanitize_svg,
+    AnimationControl, ColorGamut, ColorInfo, FrameRgba, Image, ImageCache, ImageError, ImageFilter,
+    ImageId, ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId,
+    LottieStatus, LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterInfo,
+    RgbaError, SanitizedSvg, SurfaceFit, SurfacePlace, SvgDiagnostic, SvgDiagnosticKind, SvgLimits,
+    admit_icon_svg, probe_raster, sanitize_svg,
 };
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
@@ -190,10 +184,10 @@ pub use input::canvas_input::{
 pub use input::chord::{Chord, ChordError, ChordKey, ChordMod, KeyPlatform, Keybind};
 pub use input::key_table::{dom_code, dom_key, key_from_dom, physical_key_from_dom};
 pub use input::keymap::{
-    Action, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine, ChordState,
-    DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind, KeyContext,
-    KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope, StrokeMatch,
-    StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
+    Action, ActionScope, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine,
+    ChordState, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind,
+    KeyContext, KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope,
+    StrokeMatch, StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
 };
 pub use input::physical_input::{KeyFallback, PhysicalInput};
 pub use input::pointer_input::{
@@ -218,7 +212,6 @@ pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
 };
 pub use native_menu::{AboutPanel, MenuError, MenuItem};
-pub use native_surface::{ColorInfo, NativeSurface, SurfaceFit, SurfacePlace};
 pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::OpenUrlError;
@@ -302,13 +295,10 @@ pub use quit::{
     QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, orderly_exit, quit_reason, quitting,
     session_ending,
 };
-pub use recorder::{
-    FakeMicrophone, Level, MicPermission, RecordFormat, Recorder, RecorderState, Recording,
-};
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{
     ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
-    GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RendererKind,
+    GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RenderTier, RendererKind,
     prewarm_gpu, prewarm_gpu_on, prewarm_gpu_with, set_gpu_experimental_features, set_gpu_limits,
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache, shutdown_gpu, warm_gpu,
     warm_gpu_cache, warm_gpu_with,
@@ -329,7 +319,17 @@ pub use rune_core::{
 };
 pub use rune_edit as edit;
 pub use rune_image as image;
-pub use rune_media::native_surface;
+#[cfg(feature = "media")]
+pub use rune_media::{
+    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
+    AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
+    AudioInputStream, AudioLoopBounds, AudioOutput, AudioOutputError, AudioOutputSpec,
+    AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback, AudioRenderInfo,
+    AudioTrim, ByteStream, FakeMicrophone, Level, MediaInfo, MediaRequest, MediaSource,
+    MediaStream, MicPermission, NativeSurface, Player, PlayerState, RecordFormat, Recorder,
+    RecorderState, Recording, SampleFormat, Thumbnail, ThumbnailPrecision, ThumbnailRequest,
+    Thumbnails, Video, list_audio_input_devices, native_surface, probe_media,
+};
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
     Easing, Edge, Effect, LayoutAnim, LoopKind, LoopSpec, ManualClock, MotionEvent, NodeId,
@@ -412,10 +412,6 @@ pub use tooling::{
 pub use tracked::{Reads, Tracked, TrackedToken, tracked_reads};
 pub use tray::{Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
 pub use user_presence::{UserPresenceError, UserPresenceOptions, UserPresenceResult};
-pub use video::{
-    ByteStream, MediaInfo, MediaRequest, MediaSource, MediaStream, Player, PlayerState, Thumbnail,
-    ThumbnailPrecision, ThumbnailRequest, Thumbnails, Video, probe_media,
-};
 pub use web_image::{WebImageClip, WebImageDraw};
 /// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same
 /// `wgpu` version and features Rune built with.

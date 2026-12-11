@@ -32,9 +32,11 @@ impl Frames {
         Some(Canvas { bytes: &mut self.buffer, stride: size.0 as usize * 4, kept: self.painted })
     }
 
+    pub(super) fn stride(&self) -> usize { self.size.0 as usize * 4 }
+
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
-        if matches!(put, Put::Rects([])) { return false; }
+        if put.is_empty() { return false; }
         self.sent.fetch_add(1, Ordering::Relaxed);
         true
     }

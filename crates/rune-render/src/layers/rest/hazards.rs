@@ -141,9 +141,14 @@ impl Layers {
     /// Snapshots active non-in-place layers (`El::shader`, turned, `free`, or blurred) after
     /// `prepare_layers` settles dispositions so GPU partial damage can allow disjoint dirty rects
     /// while falling back on any overlap, move, parameter edit, or child content change.
-    pub fn record_hazards(&mut self, instances: &[Instance]) {
+    pub fn record_hazards(&mut self, instances: &[Instance], shader_waiting_isolation: bool) {
         use crate::damaged::{LayerContentSig, LayerHazard, f32_bits, f32x4_bits, hash_instances, padded_edges_to_i32};
         self.hazards.clear();
+        if shader_waiting_isolation
+            || self.element_shaders.as_ref().is_some_and(element_shader::Cache::checking)
+        {
+            self.hazards.has_shader = true;
+        }
         for (i, l) in self.plan.iter().enumerate() {
             let disp = match self.planner.dispositions.get(i).copied() {
                 Some(d @ (Disposition::Render { .. } | Disposition::Cached { .. })) => d,

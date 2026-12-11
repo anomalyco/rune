@@ -198,11 +198,14 @@ impl CpuCanvas {
                                         }
                                         None => non_degradable.name().to_owned(),
                                     };
-                                    web_sys::console::warn_1(
-                                        &format!(
-                                            "rune: web CPU canvas cannot paint ({detail}); holding previous frame for GPU"
-                                        )
-                                        .into(),
+                                    let msg = format!("web CPU canvas cannot paint ({detail}); holding previous frame for GPU");
+                                    web_sys::console::warn_1(&format!("rune: {msg}").into());
+                                    rune_core::diagnostic::emit(
+                                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                                        rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                        rt.window_key(),
+                                        &msg,
                                     );
                                 }
                                 crate::window::cpu_first::record_needs_gpu_marks(
@@ -221,11 +224,14 @@ impl CpuCanvas {
                                 Some(path) => format!("{}, element {path:?}", why.name()),
                                 None => why.name().to_owned(),
                             };
-                            web_sys::console::warn_1(
-                                &format!(
-                                    "rune: web CPU canvas cannot paint ({detail}); holding previous frame for GPU"
-                                )
-                                .into(),
+                            let msg = format!("web CPU canvas cannot paint ({detail}); holding previous frame for GPU");
+                            web_sys::console::warn_1(&format!("rune: {msg}").into());
+                            rune_core::diagnostic::emit(
+                                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                rune_core::diagnostic::DiagnosticSeverity::Error,
+                                rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                rt.window_key(),
+                                &msg,
                             );
                         }
                         crate::window::cpu_first::record_needs_gpu_marks(why, element.as_deref());
@@ -261,7 +267,7 @@ impl CpuCanvas {
                             f64::from(b.height),
                         )
                         .is_ok() => plan.uploads,
-            _ => &painted.rects,
+            _ => plan.present_rects,
         };
         let measure = stats_wanted();
         let mut px = 0u64;
@@ -286,7 +292,7 @@ impl CpuCanvas {
                 px += u64::from(upload.rw) * u64::from(upload.rh);
             }
         }
-        rt.record_presented_damage_u32(rects);
+        rt.record_presented_damage_u32(plan.present_rects);
         let end = crate::time::Instant::now();
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let cost = Cost {

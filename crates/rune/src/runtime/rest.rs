@@ -346,7 +346,13 @@ impl RuntimeCore {
         self.commit.rest();
         self.touch_visible_glyph_cache();
         self.text.rest();
-        self.images.rest();
+        let moved = self.images.rest_with_moves();
+        if !moved.is_empty() {
+            self.remap_compacted_image_uvs(&moved);
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rewind) = self.motion.rewind() {
             rewind.rest();
@@ -358,6 +364,24 @@ impl RuntimeCore {
             run_thread_rest_hooks();
         } else {
             run_thread_trim_hooks();
+        }
+    }
+
+    /// Updates already-built `KIND_IMAGE` instance UVs in place — across both `self.instances` and
+    /// any saved retained-layer presenter streams — when [`ImageAtlas::rest_with_moves`] compacts
+    /// shelf pages to a smaller height, so wake/expose redraws and retained-layer recompositions
+    /// before the next `build()` sample the relocated atlas texels cleanly.
+    fn remap_compacted_image_uvs(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
+        remap_image_uvs_slice(&mut self.instances, moved);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.remap_saved_instances(
+                |instances| {
+                    instances
+                        .iter()
+                        .any(|inst| relocated_image_uv_delta(inst, moved).is_some())
+                },
+                |instances| remap_image_uvs_slice(instances, moved),
+            );
         }
     }
 
@@ -424,6 +448,14 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn has_pending_gpu_resource_reads(&self) -> bool {
         self.host.companion.has_pending_gpu_resource_reads()
+    }
+
+    /// Drains any custom [`ShaderSpec`](crate::ShaderSpec)s queued via [`Tx::prewarm_shader`] or
+    /// [`Tx::prewarm_shaders`].
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
+        self.host.companion.take_prewarm_shaders()
     }
 
     /// On headless/non-hosted runtimes, fulfills queued [`Tx::read_gpu_resources`] callbacks in
@@ -505,6 +537,54 @@ impl RuntimeCore {
         }
         any
     }
+}
+
+fn relocated_image_uv_delta(
+    inst: &Instance,
+    moved: &[crate::pixels::RelocatedSlot],
+) -> Option<[f32; 2]> {
+    if inst.params[1] != KIND_IMAGE {
+        return None;
+    }
+    let page_f = inst.params[0];
+    if !page_f.is_finite() || page_f < 0.0 || page_f.fract() != 0.0 {
+        return None;
+    }
+    let page = page_f as usize;
+    let [u0, v0, uw, vh] = inst.uv;
+    if !u0.is_finite() || !v0.is_finite() || uw <= 0.0 || vh <= 0.0 {
+        return None;
+    }
+    for mv in moved {
+        if mv.page != page {
+            continue;
+        }
+        let [ox, oy, ow, oh] = mv.old;
+        let [nx, ny, _, _] = mv.new;
+        if u0 >= ox as f32
+            && u0 < (ox + ow) as f32
+            && v0 >= oy as f32
+            && v0 < (oy + oh) as f32
+        {
+            return Some([nx as f32 - ox as f32, ny as f32 - oy as f32]);
+        }
+    }
+    None
+}
+
+fn remap_image_uvs_slice(
+    instances: &mut [Instance],
+    moved: &[crate::pixels::RelocatedSlot],
+) -> bool {
+    let mut changed = false;
+    for inst in instances {
+        if let Some([dx, dy]) = relocated_image_uv_delta(inst, moved) {
+            inst.uv[0] += dx;
+            inst.uv[1] += dy;
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

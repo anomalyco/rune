@@ -34,6 +34,9 @@ pub(in crate::runtime) struct HitState {
     disabled_cursor_cache: std::cell::RefCell<DisabledCursorCache>,
     /// Monotonic sequence bumped whenever frame hit tables are cleared, swapped, or rested.
     grid_seq: u64,
+    /// `grid_seq` right before `clear_frame_hits` cleared `hits`, so an unchanged paint carries
+    /// its cached `hits` spatial grid and `present_hits` set across twin-buffer swaps.
+    prev_hits_seq: u64,
     /// Lazily built screen-space grids for `hits`, `wheel_hits`, `help_hits`, and `drop_hits`.
     /// Stays `None` (0 bytes allocated) whenever every list stays below `GRID_THRESHOLD`.
     grids: std::cell::RefCell<Option<Box<grid::HitGrids>>>,
@@ -53,12 +56,19 @@ impl HitState {
             overlay_hits: Vec::new(),
             disabled_cursor_cache: std::cell::RefCell::new(DisabledCursorCache::default()),
             grid_seq: 0,
+            prev_hits_seq: 0,
             grids: std::cell::RefCell::new(None),
         }
     }
 
     #[inline]
     pub(in crate::runtime) fn grid_seq(&self) -> u64 { self.grid_seq }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn hits_grid_rebuilds(&self) -> usize {
+        self.grids.borrow().as_deref().map_or(0, |g| g.hits.rebuilds)
+    }
 
     #[inline]
     pub(in crate::runtime) fn invalidate_grids(&mut self) {
@@ -67,9 +77,57 @@ impl HitState {
 
     #[inline]
     pub(in crate::runtime) fn clear_frame_hits(&mut self) {
+        self.prev_hits_seq = self.grid_seq;
         self.hits.clear();
         self.wheel_hits.clear();
         self.invalidate_grids();
+    }
+
+    /// Re-stamps cached `hits` spatial grid and `present_hits` ID set when the newly painted
+    /// `hits` slice is bit-identical to the previous frame (`!any_turned`, same scale and tree).
+    #[inline]
+    pub(in crate::runtime) fn carry_unchanged_hits_grid(
+        &mut self,
+        prev_ptr: *const (),
+        viewport: (f32, f32),
+        scale_bits: u32,
+        nodes_gen: u64,
+    ) {
+        let Some(grids) = self.grids.get_mut().as_deref_mut() else { return };
+        let prev_seq = self.prev_hits_seq;
+        let cur_seq = self.grid_seq;
+        let len = self.hits.len();
+        let cur_ptr = self.hits.as_ptr().cast();
+        let vp = [viewport.0.to_bits(), viewport.1.to_bits()];
+        if grids.hits.stamp == Some(grid::GridStamp {
+            seq: prev_seq, len, ptr: prev_ptr, viewport: vp, scale_bits, turn_len: 0, nodes_gen,
+        }) {
+            grids.hits.stamp = Some(grid::GridStamp {
+                seq: cur_seq, len, ptr: cur_ptr, viewport: vp, scale_bits, turn_len: 0, nodes_gen,
+            });
+        }
+        if grids.present_hits.stamp == Some((prev_seq, len, prev_ptr)) {
+            grids.present_hits.stamp = Some((cur_seq, len, cur_ptr));
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_present_hits_stamp(&mut self) -> bool {
+        self.grids.get_mut().as_deref().is_some_and(|g| g.present_hits.stamp.is_some())
+    }
+
+    /// Re-stamps cached `present_hits` ID set across twin-buffer swaps when the newly painted
+    /// `hits` slice contains the exact same node IDs, even across a commit (`!was_built`).
+    #[inline]
+    pub(in crate::runtime) fn carry_unchanged_present_hits(&mut self, prev_ptr: *const ()) {
+        let Some(grids) = self.grids.get_mut().as_deref_mut() else { return };
+        let prev_seq = self.prev_hits_seq;
+        let cur_seq = self.grid_seq;
+        let len = self.hits.len();
+        let cur_ptr = self.hits.as_ptr().cast();
+        if grids.present_hits.stamp == Some((prev_seq, len, prev_ptr)) {
+            grids.present_hits.stamp = Some((cur_seq, len, cur_ptr));
+        }
     }
 
     pub(in crate::runtime) fn clear_grids(&mut self) {
@@ -214,3 +272,6 @@ mod index_tests;
 
 #[cfg(test)]
 mod presented_cursor_tests;
+
+#[cfg(test)]
+mod register_tests;

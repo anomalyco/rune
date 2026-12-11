@@ -2,6 +2,7 @@
 //! offscreen frame preparation, and borrowed GPU subtree readback (`SubtreeCapture`).
 
 use rune_image::pixels::{ImageAtlas, Pixels};
+#[cfg(feature = "media")]
 use rune_media::native_surface::SurfaceDraw;
 use rune_text::{Atlas, FontSmoothing};
 
@@ -68,7 +69,7 @@ pub fn effect_slots_in(instances: &[Instance]) -> impl Iterator<Item = EffectSlo
 pub struct ScaledPaintParts {
     pub instances: Vec<Instance>,
     pub marks: Vec<u32>,
-    pub surfaces: Vec<SurfaceDraw>,
+    pub surfaces: Vec<crate::PaintSurfaceDraw>,
     pub size: (u32, u32),
     pub scale: f32,
     pub srgb_blend: bool,
@@ -105,6 +106,7 @@ pub struct ScaledPaint {
     pub marks: Vec<u32>,
     /// Native video / external surface draws recorded in painter order, with device-pixel rects
     /// at [`Self::scale`].
+    #[cfg(feature = "media")]
     pub surfaces: Vec<SurfaceDraw>,
     /// Target size in device pixels (`(width, height)`), at least `(1, 1)`.
     pub size: (u32, u32),
@@ -140,6 +142,7 @@ impl ScaledPaint {
         Self {
             instances: parts.instances,
             marks: parts.marks,
+            #[cfg(feature = "media")]
             surfaces: parts.surfaces,
             size: parts.size,
             scale: parts.scale,
@@ -207,6 +210,7 @@ impl Renderer {
         scaled: &ScaledPaint,
     ) {
         self.upload_images(device, queue, images);
+        #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
             self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
         }
@@ -262,6 +266,7 @@ impl Renderer {
         self.set_backdrop_filters(&scaled.backdrop_filters);
         self.forget_instances();
         self.upload_images(device, queue, images);
+        #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
             self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
         }

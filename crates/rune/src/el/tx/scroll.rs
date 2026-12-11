@@ -214,6 +214,11 @@ impl Tx {
     pub fn scroll_to_y_f64(&mut self, key: impl Into<String>, y: f64) {
         self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, None, Some(y)));
     }
+    /// Instant relative scroll in wide `f64` points on one or both axes (`None` leaves that axis
+    /// untouched), accumulating from each axis's current target.
+    pub(crate) fn scroll_by_f64(&mut self, key: impl Into<String>, dx: Option<f64>, dy: Option<f64>) {
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::by(key, dx, dy));
+    }
     /// Glide the scroll viewport keyed `key` (or the nearest one containing it) to show its
     /// content from (`x`, `y`) points in, on the spring [`Tx::scroll_to_bottom`] uses, as a
     /// "focus" or "back to the start" button does. Each offset is clamped to the content,

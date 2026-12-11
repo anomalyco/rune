@@ -147,32 +147,104 @@ pub(crate) fn is_emoji(g: &str) -> bool {
         || g.chars().next().is_some_and(|c| CodePointSetData::new::<EmojiPresentation>().contains(c))
 }
 
-/// Routed byte ranges of `text`, merging neighbours on the same route.
-pub(crate) fn routes(text: &str) -> Vec<(Range<usize>, Route)> {
-    let mut out = Vec::new();
-    if text.is_ascii() {
-        return out;
+/// Returns the byte index of the first non-ASCII byte (`>= 0x80`) in `bytes[from..]`,
+/// or `bytes.len()` if the remainder is pure ASCII.
+#[inline]
+fn find_non_ascii(bytes: &[u8], from: usize) -> usize {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut pos = from;
+    let chunks = bytes[from..].chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let masked = word & HIGH_BITS;
+        if masked != 0 {
+            return pos + (masked.trailing_zeros() as usize / 8);
+        }
+        pos += 8;
+    }
+    for (i, &b) in rem.iter().enumerate() {
+        if b >= 0x80 {
+            return pos + i;
+        }
+    }
+    bytes.len()
+}
+
+/// Populates `out` with routed byte ranges of `text`, merging neighbours on the same route.
+///
+/// No ASCII-only grapheme can match `Route::Emoji`, `Route::Keyboard`, or `Route::Math`. Any run
+/// of two or more ASCII bytes resets UAX #29 lookbehind state (`Prepend`, `RI`, `ZWJ`, `InCB`) and
+/// contains a grapheme boundary between its first two bytes unless they are `\r\n` (GB3); even when
+/// a chunk cut splits `\r\n`, routes remain bit-exact because both halves are unrouted ASCII and
+/// GB4/GB5 (`÷ CR`, `LF ÷`) unconditionally break on the outer edges. Skipping ASCII runs via
+/// 8-byte word loads restricts `grapheme_indices(true)` to slices spanning non-ASCII runs plus one
+/// leading/trailing ASCII byte of context (preserving keycaps such as `1\u{FE0F}\u{20E3}`,
+/// `FE0E`/`FE0F` variation selectors, and `Prepend + ASCII + Extend`).
+pub(crate) fn routes_into(text: &str, out: &mut Vec<(Range<usize>, Route)>) {
+    out.clear();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut non_ascii = find_non_ascii(bytes, 0);
+    if non_ascii == len {
+        return;
     }
     let mut push = |range: Range<usize>, route| match out.last_mut() {
         Some((last, r)) if *r == route && last.end == range.start => last.end = range.end,
         _ => out.push((range, route)),
     };
-    // Whole graphemes, so a ZWJ sequence with `FE0F` or a keyboard glyph with `FE0E` keeps one font.
-    for (i, g) in text.grapheme_indices(true) {
-        if is_emoji(g) {
-            push(i..i + g.len(), Route::Emoji);
-            continue;
-        }
-        if g.chars().any(is_keyboard_symbol) {
-            push(i..i + g.len(), Route::Keyboard);
-            continue;
-        }
-        for (j, ch) in g.char_indices() {
-            if is_math_alphanumeric(ch) {
-                push(i + j..i + j + ch.len_utf8(), Route::Math);
+    while non_ascii < len {
+        let chunk_start = non_ascii.saturating_sub(1);
+        let mut cursor = non_ascii;
+        let chunk_end = loop {
+            while cursor < len && bytes[cursor] >= 0x80 {
+                cursor += 1;
+            }
+            if cursor == len {
+                non_ascii = len;
+                break len;
+            }
+            if cursor + 1 < len && bytes[cursor + 1] < 0x80 {
+                let end = cursor + 1;
+                non_ascii = find_non_ascii(bytes, cursor + 2);
+                break end;
+            }
+            if cursor + 1 == len {
+                non_ascii = len;
+                break len;
+            }
+            cursor += 1;
+        };
+        // Whole graphemes, so a ZWJ sequence with `FE0F` or a keyboard glyph with `FE0E` keeps one font.
+        for (i, g) in text[chunk_start..chunk_end].grapheme_indices(true) {
+            if g.is_ascii() {
+                continue;
+            }
+            let start = chunk_start + i;
+            if is_emoji(g) {
+                push(start..start + g.len(), Route::Emoji);
+                continue;
+            }
+            if g.chars().any(is_keyboard_symbol) {
+                push(start..start + g.len(), Route::Keyboard);
+                continue;
+            }
+            for (j, ch) in g.char_indices() {
+                if is_math_alphanumeric(ch) {
+                    push(start + j..start + j + ch.len_utf8(), Route::Math);
+                }
             }
         }
     }
+}
+
+/// Routed byte ranges of `text`, merging neighbours on the same route.
+#[cfg(test)]
+pub(crate) fn routes(text: &str) -> Vec<(Range<usize>, Route)> {
+    let mut out = Vec::new();
+    routes_into(text, &mut out);
     out
 }
 
@@ -211,3 +283,6 @@ pub(crate) fn strip_keyboard_routes(routes: &mut Vec<(Range<usize>, Route)>, exc
     }
 }
 
+#[cfg(test)]
+#[path = "fallback_tests.rs"]
+mod tests;

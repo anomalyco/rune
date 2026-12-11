@@ -3,6 +3,14 @@
 
 use super::*;
 
+#[path = "keep_scan/invalidation.rs"]
+mod invalidation;
+#[path = "keep_scan/records.rs"]
+mod records;
+
+pub(super) use invalidation::{mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
+pub(super) use records::unmark_after;
+
 /// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
 #[derive(Clone, Copy, Default)]
 pub(in crate::runtime::paint) enum NodeImage {
@@ -10,167 +18,6 @@ pub(in crate::runtime::paint) enum NodeImage {
     None,
     Held(crate::pixels::Held),
     Unkeepable,
-}
-
-/// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
-pub(super) fn sync_focus_stamp(
-    k: &mut PaintKeep,
-    cur_focus: Option<&str>,
-    cur_flags: (bool, bool, bool),
-    cur_default_ring: Option<NodeId>,
-) {
-    match (&mut k.prev_focus, cur_focus) {
-        (Some(prev), Some(cur)) => {
-            if prev.as_str() != cur {
-                prev.clear();
-                prev.push_str(cur);
-            }
-        }
-        (slot, Some(cur)) => *slot = Some(cur.to_owned()),
-        (slot, None) => *slot = None,
-    }
-    k.prev_focus_flags = cur_flags;
-    k.prev_default_ring = cur_default_ring;
-}
-
-/// Marks only nodes whose painted output can change when focus moves or its visibility flags flip,
-/// avoiding a window-wide `PaintKeep::key` invalidation.
-pub(super) fn mark_focus_dirty(
-    tree: &crate::runtime::types::TreeState,
-    k: &mut PaintKeep,
-    cur_focus: Option<&str>,
-    cur_flags: (bool, bool, bool),
-    cur_default_ring: Option<NodeId>,
-) {
-    let path_changed = k.prev_focus.as_deref() != cur_focus;
-    let flags_changed = k.prev_focus_flags != cur_flags;
-    let ring_changed = k.prev_default_ring != cur_default_ring;
-    if !path_changed && !flags_changed && !ring_changed {
-        return;
-    }
-    let n = tree.nodes.len();
-    let mark_path = |path: &str, moved_at: &mut [bool]| {
-        if let Some(f) = tree.index_of_path(path) {
-            let mut cur = Some(f);
-            while let Some(a) = cur {
-                moved_at[a] = true;
-                cur = tree.nodes[a].parent();
-            }
-            // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
-            // descendants with `focus_fill`, `focus_border`, or `focus_ring` also depend on `f`.
-            for j in f + 1..n {
-                if tree.nodes[j].parent().is_none_or(|p| p < f) {
-                    break;
-                }
-                if tree.nodes[j].focus.get().is_some_and(|fc| {
-                    fc.fill.is_some() || fc.border.is_some() || fc.ring.is_some()
-                }) {
-                    moved_at[j] = true;
-                }
-            }
-            return;
-        }
-        // `path` is no longer live (unmounted or scrolled out): mark the deepest surviving prefix
-        // ancestor and its chain so `focus_within` and `group_focused` repaint.
-        let mut prefix = path;
-        while let Some(slash) = prefix.rfind('/') {
-            prefix = &prefix[..slash];
-            if let Some(a) = tree.index_of_path(prefix) {
-                let mut cur = Some(a);
-                while let Some(p) = cur {
-                    moved_at[p] = true;
-                    cur = tree.nodes[p].parent();
-                }
-                break;
-            }
-        }
-    };
-    if path_changed || flags_changed {
-        if let Some(prev) = k.prev_focus.as_deref() {
-            mark_path(prev, &mut k.moved_at);
-        }
-        if let Some(cur) = cur_focus
-            && k.prev_focus.as_deref() != Some(cur)
-        {
-            mark_path(cur, &mut k.moved_at);
-        }
-    }
-    if ring_changed {
-        for id in [k.prev_default_ring, cur_default_ring].into_iter().flatten() {
-            if let Some(&i) = tree.node_index.get(&id)
-                && i < n
-            {
-                k.moved_at[i] = true;
-            }
-        }
-    }
-    let (old_kb, new_kb) = (k.prev_focus_flags.0, cur_flags.0);
-    if path_changed || old_kb != new_kb {
-        let old_focus = k.prev_focus.as_deref();
-        let old_seg = old_focus.and_then(|p| p.rsplit('/').next());
-        let new_seg = cur_focus.and_then(|p| p.rsplit('/').next());
-        let check_group = old_kb || new_kb;
-        for (i, node) in tree.nodes.iter().enumerate() {
-            if k.moved_at[i] {
-                continue;
-            }
-            if let Some(fc) = node.focus.get()
-                && fc.ring.is_some()
-                && let Some(key) = fc.ring_for.as_deref()
-            {
-                let was = (fc.ring_always || old_kb) && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
-                let now = (fc.ring_always || new_kb) && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
-                if was != now {
-                    k.moved_at[i] = true;
-                    continue;
-                }
-            }
-            if check_group && let Some(vc) = node.vis.cold.get()
-                && vc.group_focus.is_some()
-                && vc.group_motion.is_none()
-                && (node.group_fade() || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some() || vc.group_radius.is_some())
-                && crate::runtime::motion::props::group_focused(old_kb, old_focus, node)
-                    != crate::runtime::motion::props::group_focused(new_kb, cur_focus, node)
-            {
-                k.moved_at[i] = true;
-            }
-        }
-    }
-    sync_focus_stamp(k, cur_focus, cur_flags, cur_default_ring);
-}
-
-/// Marks only nodes whose link hover/press/focus paint is active on the current or previous
-/// frame so idle link-bearing text nodes keep cleanly without poisoning their ancestors.
-pub(super) fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 2]) {
-    let n = tree.nodes.len();
-    for id in k.prev_link_nodes.into_iter().chain(cur_links).flatten() {
-        if let Some(&i) = tree.node_index.get(&id) && i < n { k.moved_at[i] = true; }
-    }
-    k.prev_link_nodes = cur_links;
-}
-
-/// Marks every raised or lifted-anchor subtree and its ancestor chain in `k.lifted_excl` so
-/// Pass-0 siblings with no lifted descendants record and copy cleanly.
-pub(super) fn prepare_lifted(rt: &mut RuntimeCore, tree_order: bool) {
-    let nodes = &rt.tree.nodes;
-    let n = nodes.len();
-    let lifted_anchors = &rt.paint.lifted_anchors;
-    let is_lifted_root = |i: usize| {
-        nodes[i].vis_flags.raise() || (tree_order && lifted_anchors.binary_search(&i).is_ok())
-    };
-    let k = &mut rt.paint.keep;
-    k.lifted_excl.clear();
-    k.lifted_excl.resize(n, false);
-    for i in 0..n {
-        if is_lifted_root(i) || nodes[i].parent().is_some_and(|p| k.lifted_excl[p]) {
-            k.lifted_excl[i] = true;
-        }
-    }
-    for i in (0..n).rev() {
-        if k.lifted_excl[i] && let Some(p) = nodes[i].parent() {
-            k.lifted_excl[p] = true;
-        }
-    }
 }
 
 /// Inherited state keys for node `i`, folding the enclosing scroll viewport's sticky band when the
@@ -186,7 +33,7 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
     h.write_u64(inh_base);
     bits(&mut h, &band);
     let base = h.finish();
-    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip, c.fade_origin, c.paint_fade_origin), base)
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, p.clip, p.paint_clip, c.fade_origin, c.paint_fade_origin), base)
 }
 
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
@@ -269,7 +116,7 @@ pub(super) fn cached_inh_keys(
     } else {
         raw_base
     };
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], pcold.group_rect, p.clip, p.paint_clip, pcold.fade_origin, pcold.paint_fade_origin);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.group_rect, p.clip, p.paint_clip, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
     debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, i, p, pcold, is_default));
     (full, inh_base)
@@ -286,12 +133,14 @@ pub(super) struct ScanCtx {
     has_keeps: bool,
     has_exits: bool,
     has_lifted: bool,
+    any_dynamic: bool,
+    plain_own: Option<u64>,
     collapsed_caret: Option<usize>,
 }
 
 impl ScanCtx {
     #[inline]
-    pub(super) fn new(rt: &RuntimeCore) -> Self {
+    pub(super) fn new(rt: &RuntimeCore, has_ranged: bool) -> Self {
         let collapsed_caret = rt
             .edit
             .selectable
@@ -300,17 +149,34 @@ impl ScanCtx {
             .filter(|sel| sel.far.is_none() && sel.anchor == sel.focus)
             .and_then(|_| rt.caret_browse_focus_in(&rt.tree.nodes))
             .map(|(fi, _, _)| fi);
+        let has_dissolve = rt.tree.has_dissolve;
+        let has_modal = rt.active_modal().is_some();
+        let has_versioned_shape = rt.tree.has_versioned_shapes();
+        let has_reveals = !rt.motion.reveals_is_empty();
+        let has_loops = !rt.motion.loops_is_empty();
+        let has_static_scales = !rt.paint.static_scales.is_empty();
+        let has_retreating_shadows = !rt.motion.retreating_shadows.is_empty();
+        let has_keeps = rt.scroll.requests.has_keeps();
+        let has_exits = !rt.scene.exiting().is_empty();
+        let has_row_mask = !rt.paint.row_mask.is_empty();
+        let plain_own = (!has_dissolve && !has_modal && !rt.tree.has_cache && !has_versioned_shape
+            && rt.paint.row_dy.is_empty() && rt.paint.row_h.is_empty() && !has_row_mask)
+            .then(|| {
+                let mut h = rune_motion::Fx::default();
+                bits(&mut h, &[0.0, -1.0, -1.0]);
+                h.write_u8(1 << 1);
+                h.finish()
+            });
+        let any_dynamic = has_ranged || has_row_mask || collapsed_caret.is_some()
+            || has_reveals || has_loops || has_static_scales || has_retreating_shadows
+            || has_keeps || has_exits;
         Self {
-            has_dissolve: rt.tree.has_dissolve,
-            has_modal: rt.active_modal().is_some(),
-            has_versioned_shape: rt.tree.has_versioned_shapes(),
+            has_dissolve, has_modal, has_versioned_shape,
             passive_shape_mode: rt.paint.passive_shape_mode,
-            has_reveals: !rt.motion.reveals_is_empty(), has_loops: !rt.motion.loops_is_empty(),
-            has_static_scales: !rt.paint.static_scales.is_empty(), has_retreating_shadows: !rt.motion.retreating_shadows.is_empty(),
-            has_keeps: rt.scroll.requests.has_keeps(),
-            has_exits: !rt.scene.exiting().is_empty(),
+            has_reveals, has_loops, has_static_scales, has_retreating_shadows,
+            has_keeps, has_exits,
             has_lifted: rt.paint.keep.has_lifted,
-            collapsed_caret,
+            any_dynamic, plain_own, collapsed_caret,
         }
     }
 }
@@ -392,15 +258,18 @@ fn own_key_with(
 
 #[inline]
 pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
-    let own = own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i);
+    let own = match ctx.plain_own {
+        Some(default_own) if !rt.tree.nodes[i].virtual_list() => default_own,
+        _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
+    };
     let k = &rt.paint.keep;
-    let fit = k.fits[i] && (!ctx.has_lifted || !k.lifted_excl[i]) && dynamic_ok_with(rt, ctx, i, &k.ranged);
+    let fit = k.fits[i] && (!ctx.has_lifted || !k.lifted_excl[i]) && (!ctx.any_dynamic || dynamic_ok_with(rt, ctx, i, &k.ranged));
     (own, fit)
 }
 
 #[inline]
 fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, ranged: &[bool]) -> bool {
-    if ranged[i] || rt.paint.row_mask_at(i) >= 0.0 || ctx.collapsed_caret == Some(i) {
+    if ranged.get(i).copied().unwrap_or(false) || rt.paint.row_mask_at(i) >= 0.0 || ctx.collapsed_caret == Some(i) {
         return false;
     }
     if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales || ctx.has_retreating_shadows {
@@ -433,27 +302,6 @@ pub(super) fn own_and_keep(rt: &RuntimeCore, i: usize) -> (u64, bool) {
     #[cfg(test)]
     assert_eq!(found, (own_key(rt, i), k.fits[i] && dynamic_ok(rt, i, &k.ranged)), "paint keep: node {i} changed between keep_begin and its open");
     found
-}
-
-/// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
-/// marker out: what its subtree recorded after the marker moves down one. Only nodes recorded
-/// after `owner` this paint can have, all below `hi`.
-///
-/// Any descendant whose recorded range contains that folded primitive now points at an instance
-/// mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of `owner`
-/// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
-pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8) {
-    let hi = k.hi.max(owner + 1);
-    for rec in &mut k.recs[owner + 1..hi] {
-        if rec.capture_slot != owner_slot { continue; }
-        for v in rec.inst.iter_mut() { if *v as usize > start { *v -= 1; } }
-        if rec.inst[0] as usize <= start && start < rec.inst[1] as usize { rec.keep = false; }
-    }
-    RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot);
-    #[cfg(test)]
-    { k.unmarked += 1; }
-    #[cfg(test)]
-    assert!(k.recs[hi..].iter().all(|r| r.inst.iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
 /// The per-node rows, dissolve flags and modal membership paint reads besides the node.
@@ -490,7 +338,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
     n.input.is_none()
         && !n.ime_cursor()
         && n.live.is_empty()
-        && n.vis.surface.is_none()
+        && !n.vis.has_surface()
         && !n.vis_flags.cache()
         && !n.vis_flags.raise()
         && n.static_scale == 1.0
@@ -504,7 +352,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
 /// What the runtime holds for a node besides it: selection and marks (`ranged`, per node),
 /// reveals, loops, scales settling, sticky holds, exiting subtrees and folds.
 pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
-    if ranged[i]
+    if ranged.get(i).copied().unwrap_or(false)
         || (rt.paint.keep.has_lifted && rt.paint.keep.lifted_excl[i])
         || rt.paint.row_mask_at(i) >= 0.0
         || rt.caret_browse_collapsed_on(i).is_some()
@@ -518,100 +366,6 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
         && !rt.motion.has_retreating_shadows(id)
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
-}
-
-impl PaintKeep {
-    #[inline]
-    pub(in crate::runtime::paint) fn is_recording(&self) -> bool {
-        self.recording
-    }
-
-    #[inline]
-    pub(in crate::runtime::paint) fn recs_len(&self) -> usize {
-        self.recs.len()
-    }
-
-    #[inline]
-    pub(in crate::runtime::paint) fn recording_header(&self, i: usize) -> Option<(u32, u64)> {
-        self.recording.then(|| self.recs.get(i).map(|r| (r.inst[0], r.inh))).flatten()
-    }
-
-    #[inline]
-    pub(in crate::runtime::paint) fn leaf_splice_info(&self, i: usize) -> Option<(NodeId, u32, [u32; 2], u64, bool)> {
-        let r = self.recs.get(i)?;
-        Some((r.id, r.end, r.inst, r.inh, r.keep))
-    }
-
-    /// Maps an emitted `instance_index` back to the deepest recorded node whose subtree span
-    /// contains it, or `None` when `PaintKeep` did not record this frame (for example when a node
-    /// was lifted out of tree order) or the index is out of range.
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
-        allow(dead_code)
-    )]
-    pub(crate) fn node_for_instance(&self, nodes: &[Node], instance_index: usize) -> Option<usize> {
-        if !self.recording || self.recs.len() != nodes.len() {
-            return None;
-        }
-        let target = u32::try_from(instance_index).ok()?;
-        let mut best: Option<(usize, u32)> = None;
-        for (i, (rec, node)) in self.recs.iter().zip(nodes.iter()).enumerate() {
-            if rec.id != node.id || rec.capture_slot != 0 { continue; }
-            let [start, end] = rec.inst;
-            if start <= target && target < end {
-                let span = end - start;
-                if best.is_none_or(|(best_i, best_span)| span < best_span || (span == best_span && i > best_i)) {
-                    best = Some((i, span));
-                }
-            }
-        }
-        best.map(|(i, _)| i)
-    }
-}
-
-impl RuntimeCore {
-    /// Updates `PaintKeep` recorded instance ranges, leaf `own` key, and conservative `ShiftRec`
-    /// bounds after splicing `new_insts` into leaf node `i` (with net length change `delta`).
-    pub(in crate::runtime::paint) fn apply_keep_leaf_splice(
-        &mut self,
-        i: usize,
-        delta: isize,
-        new_insts: &[Instance],
-        spliced_rev: u64,
-    ) {
-        let new_own = own_key_with(self, self.tree.has_dissolve, self.active_modal().is_some(), self.tree.has_versioned_shapes(), self.paint.passive_shape_mode, Some(spliced_rev), i);
-        let k = &mut self.paint.keep;
-        if delta != 0 {
-            for (r_idx, rec) in k.recs.iter_mut().enumerate() {
-                if rec.capture_slot != 0 { continue; }
-                if r_idx < i {
-                    if rec.end as usize > i {
-                        rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
-                    }
-                } else if r_idx == i {
-                    rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
-                } else {
-                    rec.inst[0] = (rec.inst[0] as isize + delta) as u32;
-                    rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
-                }
-            }
-        }
-        k.recs[i].own = new_own;
-        if !new_insts.is_empty() {
-            let mut extra = k.shift[i].bounds;
-            for q in new_insts {
-                extra = shift::union_bounds(extra, shift::reach(q));
-            }
-            if extra != k.shift[i].bounds {
-                k.shift[i].bounds = extra;
-                let mut cur = self.tree.nodes[i].parent();
-                while let Some(p) = cur {
-                    k.shift[p].bounds = shift::union_bounds(k.shift[p].bounds, extra);
-                    cur = self.tree.nodes[p].parent();
-                }
-            }
-        }
-    }
 }
 
 /// Releases excess scratch and cache capacity on `PaintState` when a window or overlay rests.
@@ -674,89 +428,6 @@ impl state::PaintState {
     #[cfg(test)]
     pub(in crate::runtime) fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw) {
         self.element_shaders.push(draw);
-    }
-}
-
-impl RuntimeCore {
-    /// Returns the decoded keyed element path (for example `"logout/head"`) responsible for a
-    /// `CpuPainter` `NeedsGpu` refusal on the current painted frame, or `None` when the cause is
-    /// scene-wide, the element and its ancestors have no key, or `PaintKeep` did not record spans.
-    ///
-    /// Called only on the cold `NeedsGpu` refusal path so normal frames allocate nothing.
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
-    pub(crate) fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> {
-        let node_idx = if let Some(idx) = instance_index {
-            self.paint.keep.node_for_instance(&self.tree.nodes, idx)?
-        } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
-            self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.surface.is_some() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
-        } else { return None; };
-        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
-        (!label.is_empty()).then_some(label)
-    }
-}
-
-#[cfg(debug_assertions)]
-impl RuntimeCore {
-    /// Debug builds: subtree `r` painted what its copy from the last paint would have.
-    pub(super) fn keep_check(&mut self, r: usize) {
-        if self.keep_atlas_stamp() != self.paint.keep.atlas_stamp { return; }
-        let o = self.paint.keep.verify[r] as usize;
-        if let Some(plan) = self.paint.keep.verify_shift[r] {
-            shift::check_shifted(self, r, o, plan);
-            return;
-        }
-        let k = &self.paint.keep;
-        let (now, was) = (k.recs[r], k.prev[o]);
-        let prev = super::super::retained::keep::prev_paint_slices(&self.paint, was);
-        let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        let mut differ = Vec::new();
-        if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst[0], &self.instances[range(now.inst)], prev.instances) { differ.push("instances"); }
-        self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
-        let len = k.end[r] as usize - r;
-        if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
-        if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_cold)) { differ.push("inherited state"); }
-        if self.tree.has_sticky && self.scroll.sticky_frame[r..r + len] != k.sticky_frame[o..o + len] { differ.push("sticky frames"); }
-        if self.hit.overlay_hits[range(now.overlay(&k.rec_extras))] != *prev.overlay { differ.push("overlay hits"); }
-        self.check_kept_common_tails(r, now, was, &mut differ, false, true);
-    }
-
-    /// Debug builds: compares rebased hit/wheel/help/drop slices in place (zero allocation).
-    pub(super) fn check_kept_hits(&self, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, rect_eq: impl Fn([f32; 4], [f32; 4]) -> bool) {
-        let k = &self.paint.keep;
-        let prev = super::super::retained::keep::prev_paint_slices(&self.paint, was);
-        let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        let (now_hits, was_hits) = (now.hits(&k.rec_extras), was.hits(&k.prev_rec_extras));
-        let pair_diff = |a: &[(NodeId, [f32; 4])], b: &[(NodeId, [f32; 4])]| a.len() != b.len() || a.iter().zip(b).any(|(&(i1, r1), &(i2, r2))| i1 != i2 || !rect_eq(r1, r2));
-        if pair_diff(&self.hit.hits[range(now_hits)], prev.hits) { differ.push("hits"); }
-        if pair_diff(&self.hit.wheel_hits[range(now.wheel(&k.rec_extras))], prev.wheel) { differ.push("wheel hits"); }
-        let (ah, bh) = (&self.hit.help_hits[range(now.help(&k.rec_extras))], prev.help);
-        if ah.len() != bh.len() || ah.iter().zip(bh).any(|(&(i1, r1, s1, l1), &(i2, r2, s2, l2))| i1 != i2 || !rect_eq(r1, r2) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize || l1 != l2) { differ.push("help hits"); }
-        let (ad, bd) = (&self.hit.drop_hits[range(now.drop_hits(&k.rec_extras))], prev.drop);
-        if ad.len() != bd.len() || ad.iter().zip(bd).any(|(&(i1, r1, s1), &(i2, r2, s2))| i1 != i2 || !rect_eq(r1, r2) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize) { differ.push("drop hits"); }
-    }
-
-    /// Debug builds: compares marks, glyph count, atlas pages, and held images shared by
-    /// `keep_check` and `shift::check_shifted`, then records any mismatch.
-    pub(super) fn check_kept_common_tails(&mut self, r: usize, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, shifted: bool, allow_image_race: bool) {
-        let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        if self.track_marks && self.marks.get(range(now.inst)) != super::super::retained::keep::prev_paint_slices(&self.paint, was).marks { differ.push("marks"); }
-        let k = &self.paint.keep;
-        if now.glyphs != was.glyphs { differ.push("glyph count"); }
-        if k.pages[range(now.pages(&k.rec_extras))] != k.prev_pages[range(was.pages(&k.prev_rec_extras))] { differ.push("atlas pages"); }
-        let was_images = was.images(&k.prev_rec_extras);
-        if k.images[range(now.images(&k.rec_extras))] != k.prev_images[range(was_images)] { differ.push("held images"); }
-        if !differ.is_empty() && !(allow_image_race && self.held_images_raced(was_images, differ)) {
-            let path = self.tree.nodes[r].path.as_str();
-            self.paint.keep.record_mismatch(shifted, path, differ);
-        }
-    }
-
-    /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.
-    fn held_images_raced(&self, was_images: [u32; 2], differ: &[&str]) -> bool {
-        let imgs = was_images[0] as usize..was_images[1] as usize;
-        !imgs.is_empty() && differ.contains(&"held images")
-            && differ.iter().all(|&d| matches!(d, "held images" | "instances" | "marks"))
-            && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h))
     }
 }
 

@@ -566,6 +566,7 @@ impl<S: 'static> Frame<'_, S> {
     ///     }
     /// }
     /// ```
+    #[cfg(feature = "media")]
     pub fn surface_texture(&mut self, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
         let imported = self.ui.surface_texture(self.device, self.queue, surface)?;
         if let Some(s) = &imported { let _ = s.encode_wait(self.encoder); }
@@ -650,6 +651,7 @@ impl<S: 'static> Frame<'_, S> {
         hook: &mut EffectBackdropHook<'_>,
     ) {
         let paint = self.rt.paint_buffers_mut();
+        #[cfg(feature = "media")]
         let had_live_surfaces = !paint.surfaces.is_empty();
         self.ui.draw_scaled_target_range_with(
             self.device,
@@ -664,6 +666,7 @@ impl<S: 'static> Frame<'_, S> {
             range,
             hook,
         );
+        #[cfg(feature = "media")]
         if had_live_surfaces || !scaled.surfaces.is_empty() {
             self.ui.prepare_surfaces(self.device, self.queue, paint.surfaces, self.size);
         }

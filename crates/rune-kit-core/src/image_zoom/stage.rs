@@ -300,6 +300,9 @@ struct StageCore {
     grows: bool,
     icons: Option<[&'static Icon; 3]>,
     labels: Option<[String; 4]>,
+    backdrop_fill: Option<rune::Color>,
+    bar_fill: Option<rune::Color>,
+    bar_border: Option<(f32, rune::Color)>,
 }
 
 impl StageCore {
@@ -310,29 +313,34 @@ impl StageCore {
             grows: false,
             icons: None,
             labels: None,
+            backdrop_fill: None,
+            bar_fill: None,
+            bar_border: None,
         }
     }
 
     fn build(self, zoom: &StageZoom, k: &Kit, size: [f32; 2], bind: &dyn StageBind) -> El {
+        let izm = k.image_zoom_metrics();
         let [nw, nh] = self.natural.map(|v| v.max(1.0));
         let fit = (if self.grows { f32::INFINITY } else { 1.0 })
             .min((size[0] - 48.0).max(1.0) / nw)
             .min((size[1] - 48.0).max(1.0) / nh);
         let [x, y, w, h] = zoom.measure(Geom { fit, size, natural: [nw, nh] });
-        let controls = self.controls(zoom, k, bind);
+        let controls = self.controls(zoom, k, izm, bind);
         let cursor = match (zoom.zoomed(), zoom.gesture) {
             (true, StageGesture::Panning { .. }) => Cursor::Grabbing,
             (true, _) => Cursor::Grab,
             _ => Cursor::Default,
         };
+        let backdrop_fill = self.backdrop_fill.or(izm.stage_backdrop_fill).unwrap_or(k.c.layer_01);
         let image = bind.image(self.image.absolute(x, y).size(w, h).live_offset(&zoom.live_pan).cursor(cursor));
-        bind.stage(el().key("artifact-stage").w_full().grow(1.0).min_h(0.0).fill(k.c.layer_01).clip_soft(0.0))
+        bind.stage(el().key("artifact-stage").w_full().grow(1.0).min_h(0.0).fill(backdrop_fill).clip_soft(0.0))
             .child(image)
             .child(controls)
     }
 
     /// `PreviewControls`: zoom in, zoom out and fit, in a raised box at the bottom right.
-    fn controls(&self, zoom: &StageZoom, k: &Kit, bind: &dyn StageBind) -> El {
+    fn controls(&self, zoom: &StageZoom, k: &Kit, izm: crate::ImageZoomMetrics, bind: &dyn StageBind) -> El {
         let [zin, zout, fit, group] = self.labels.clone().unwrap_or_else(|| [
             rune::labels::label(rune::Label::ZoomIn),
             rune::labels::label(rune::Label::ZoomOut),
@@ -352,8 +360,15 @@ impl StageCore {
             )
             .build(k)
         };
-        let mut bar = row().key("preview-controls").role("group").label(group).padding(4.0).center_y().radius(8.0)
-            .fill(k.c.bg_base).border(0.5, k.c.border_base);
+        let bar_fill = self.bar_fill.or(izm.stage_bar_fill).unwrap_or(k.c.bg_base);
+        let (bw, bc) = self.bar_border.unwrap_or_else(|| {
+            (izm.stage_bar_border_width, izm.stage_bar_border_color.unwrap_or(k.c.border_base))
+        });
+        let mut bar = row().key("preview-controls").role("group").label(group).padding(4.0).center_y()
+            .radius(izm.bar_radius).fill(bar_fill);
+        if bw > 0.0 && bc.a > 0.0 {
+            bar = bar.border(bw, bc);
+        }
         bar = crate::shadows(k, bar, &k.elevation.raised);
         bar.pin(None, None, Some(12.0), Some(12.0))
             .child(button(glyphs[0], zin, zoom.zoom >= zoom.max_zoom(), |z, tx| z.zoom_by(1.25, tx)))
@@ -396,6 +411,24 @@ impl<S: 'static> Stage<S> {
     /// The controls' tooltips and names, and the group's name.
     pub fn labels(mut self, zoom_in: impl Into<String>, zoom_out: impl Into<String>, fit: impl Into<String>, group: impl Into<String>) -> Self {
         self.core.labels = Some([zoom_in.into(), zoom_out.into(), fit.into(), group.into()]);
+        self
+    }
+
+    /// Overrides the stage canvas backdrop fill (`Kit::metrics.image_zoom` or `k.c.layer_01` by default).
+    pub fn backdrop_fill(mut self, color: rune::Color) -> Self {
+        self.core.backdrop_fill = Some(color);
+        self
+    }
+
+    /// Overrides the floating controls bar fill (`Kit::metrics.image_zoom` or `k.c.bg_base` by default).
+    pub fn bar_fill(mut self, color: rune::Color) -> Self {
+        self.core.bar_fill = Some(color);
+        self
+    }
+
+    /// Overrides the floating controls bar border width and colour (`0.0` omits the border).
+    pub fn bar_border(mut self, width: f32, color: rune::Color) -> Self {
+        self.core.bar_border = Some((crate::tokens::metrics::non_neg(width), color));
         self
     }
 

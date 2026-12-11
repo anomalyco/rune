@@ -5,6 +5,22 @@ use crate::PresentedOutcome;
 use crate::frame::after_presented::WaitKind;
 use crate::window::DriverBridge;
 
+/// Returns `true` when Wayland `wp_presentation_feedback` outcomes contain any
+/// [`PresentedOutcome::Presented`] completion — including `Presented(None)` when timestamp
+/// conversion cannot map the compositor clock to `Instant` — signalling authoritative compositor
+/// feedback so `Unpaced` mode exits immediately. `Discarded`-only batches return `false`.
+#[cfg(any(
+    test,
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+pub(in crate::window) fn has_wayland_presented_feedback(
+    outcomes: &[(u64, PresentedOutcome)],
+) -> bool {
+    outcomes
+        .iter()
+        .any(|&(_, o)| matches!(o, PresentedOutcome::Presented(_)))
+}
+
 impl Host {
     /// Records `ids` claimed by a just-presented visible window frame, waking the loop when
     /// using the next-turn-after-present fallback.
@@ -253,8 +269,19 @@ impl Host {
         let mut outcomes = Vec::new();
         wp.poll_outcomes(&mut outcomes);
         if !outcomes.is_empty() {
+            let had_presented = has_wayland_presented_feedback(&outcomes);
             self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
             self.apply_wayland_after_presented(&outcomes, allow_retry);
+            if had_presented
+                && let Some(w) = self.win.as_ref()
+                && w.note_settle_pace_compositor_feedback()
+                && !self.idle
+                && self.life.uncovered()
+                && !w.minimized()
+                && !w.backing_off(crate::time::now())
+            {
+                w.request_redraw();
+            }
         }
     }
 }

@@ -20,6 +20,59 @@ pub(crate) const F32_BITS_PER_SAMPLE: u16 = 32;
 /// Expected byte width for a single `f32` sample.
 pub(crate) const F32_BYTES_PER_SAMPLE: usize = size_of::<f32>();
 
+/// `AUDCLNT_E_DEVICE_INVALIDATED` (`audioclient.h`).
+pub(crate) const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
+/// `AUDCLNT_E_ENDPOINT_CREATE_FAILED` (`audioclient.h`).
+pub(crate) const AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000F_u32 as i32;
+/// `AUDCLNT_E_SERVICE_NOT_RUNNING` (`audioclient.h`).
+pub(crate) const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
+/// `AUDCLNT_E_RESOURCES_INVALIDATED` (`audioclient.h`).
+pub(crate) const AUDCLNT_E_RESOURCES_INVALIDATED: i32 = 0x8889_0026_u32 as i32;
+/// `E_NOTFOUND` / `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)` (`winerror.h`): no default endpoint.
+pub(crate) const E_NOTFOUND: i32 = 0x8007_0490_u32 as i32;
+
+/// Classification of a Windows WASAPI / MMDevice `HRESULT` for stream invalidation and recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WasapiErrorKind {
+    /// Active audio endpoint was removed, switched, or had its resources invalidated.
+    DeviceInvalidated,
+    /// Windows Audio service is stopped or restarting (`AUDCLNT_E_SERVICE_NOT_RUNNING`).
+    ServiceNotRunning,
+    /// Endpoint could not be created (`AUDCLNT_E_ENDPOINT_CREATE_FAILED`).
+    EndpointCreateFailed,
+    /// No default audio endpoint is currently available (`E_NOTFOUND`).
+    EndpointNotFound,
+    /// Other non-invalidation error.
+    Other,
+}
+
+impl WasapiErrorKind {
+    /// Returns `true` when the active WASAPI stream must be stopped, released, and rebound once a
+    /// healthy endpoint is available.
+    pub(crate) const fn requires_rebind(self) -> bool {
+        !matches!(self, Self::Other)
+    }
+}
+
+/// Classifies a raw Win32/WASAPI `HRESULT` (`code.0`) into its recovery category.
+pub(crate) const fn classify_wasapi_hresult(code: i32) -> WasapiErrorKind {
+    match code {
+        AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED => {
+            WasapiErrorKind::DeviceInvalidated
+        }
+        AUDCLNT_E_SERVICE_NOT_RUNNING => WasapiErrorKind::ServiceNotRunning,
+        AUDCLNT_E_ENDPOINT_CREATE_FAILED => WasapiErrorKind::EndpointCreateFailed,
+        E_NOTFOUND => WasapiErrorKind::EndpointNotFound,
+        _ => WasapiErrorKind::Other,
+    }
+}
+
+/// Returns `true` when raw `HRESULT` `code` indicates WASAPI endpoint invalidation, service loss,
+/// or a missing default endpoint requiring stream teardown and rebind.
+pub(crate) const fn is_wasapi_rebind_hresult(code: i32) -> bool {
+    classify_wasapi_hresult(code).requires_rebind()
+}
+
 /// Validated `WAVEFORMATEX` subset describing an interleaved PCM stream buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WasapiSampleFormat {

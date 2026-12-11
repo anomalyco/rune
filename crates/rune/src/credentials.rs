@@ -314,6 +314,7 @@ static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessRuntimeGuard {
     prev_runtime: Option<bool>,
+    #[cfg(feature = "media")]
     prev_audio: Option<bool>,
 }
 
@@ -321,14 +322,20 @@ pub(crate) struct HeadlessRuntimeGuard {
 impl HeadlessRuntimeGuard {
     pub(crate) fn enter() -> Self {
         let prev_runtime = SCOPED_HEADLESS_RUNTIME.with(|slot| slot.replace(Some(true)));
+        #[cfg(feature = "media")]
         let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
         ACTIVE_SCOPED_HEADLESS.fetch_add(1, Ordering::Relaxed);
-        Self { prev_runtime, prev_audio }
+        Self {
+            prev_runtime,
+            #[cfg(feature = "media")]
+            prev_audio,
+        }
     }
 }
 
 impl Drop for HeadlessRuntimeGuard {
     fn drop(&mut self) {
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(self.prev_audio);
         SCOPED_HEADLESS_RUNTIME.with(|slot| slot.set(self.prev_runtime));
         ACTIVE_SCOPED_HEADLESS.fetch_sub(1, Ordering::Relaxed);
@@ -346,11 +353,13 @@ pub(crate) fn note_headless_runtime() {
     #[cfg(not(test))]
     {
         HEADLESS_RUNTIME.store(true, Ordering::Relaxed);
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio(true);
     }
     #[cfg(test)]
     {
         HEADLESS_RUNTIME.with(|h| h.set(true));
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(Some(true));
     }
 }

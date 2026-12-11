@@ -96,7 +96,7 @@ pub(super) fn validate_headers(headers: &[(String, String)]) -> Result<(), Strin
             return Err("invalid HTTP request header name".into());
         }
         if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-            return Err(format!("invalid HTTP request header value for '{trimmed}'"));
+            return Err(invalid(format_args!("invalid HTTP request header value for '{trimmed}'")));
         }
     }
     Ok(())
@@ -166,7 +166,7 @@ pub(super) fn validate_url(url: &str) -> Result<String, String> {
             Err("unsupported file URL host (only local file:/// URLs are allowed)".into())
         }
     } else {
-        Err(format!("unsupported media URL scheme '{}'", scheme.to_ascii_lowercase()))
+        Err(invalid(format_args!("unsupported media URL scheme '{}'", scheme.to_ascii_lowercase())))
     }
 }
 
@@ -207,7 +207,7 @@ pub(super) fn path_to_file_uri(path: &Path) -> Result<String, String> {
         path.to_path_buf()
     } else {
         std::env::current_dir()
-            .map_err(|e| format!("could not resolve current directory: {e}"))?
+            .map_err(|e| invalid(format_args!("could not resolve current directory: {e}")))?
             .join(path)
     };
     let meta = std::fs::metadata(&abs).map_err(|e| {
@@ -218,7 +218,7 @@ pub(super) fn path_to_file_uri(path: &Path) -> Result<String, String> {
         }
     })?;
     if !meta.is_file() {
-        return Err(format!("not a file: {}", path.display()));
+        return Err(invalid(format_args!("not a file: {}", path.display())));
     }
     let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
     let Some(s) = canonical.to_str() else {
@@ -456,4 +456,11 @@ pub(super) fn next_due(c: &Control, now: Instant) -> Option<Instant> {
         }
         _ => None,
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

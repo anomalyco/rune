@@ -32,6 +32,7 @@
 
 #![forbid(unsafe_code)]
 
+mod auto;
 mod env;
 mod langs;
 mod rt;
@@ -65,13 +66,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use rt::PAGE;
 
-/// A language Highlights lexes, or [`Lang::PLAIN`].
+/// A language Highlights lexes, [`Lang::AUTO`], or [`Lang::PLAIN`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Lang(u8);
+
+const AUTO_ID: u8 = u8::MAX;
 
 impl Lang {
     /// Text without a lexer: no tokens.
     pub const PLAIN: Lang = Lang(0);
+    /// Universal lexical fallback for unrecognized programming languages.
+    pub const AUTO: Lang = Lang(AUTO_ID);
 
     /// The language `name` names, ignoring ASCII case: Highlights' names and aliases (`ts`,
     /// `typescript`, `c++`, `dockerfile`, `text`), as its `isSupportedLanguage` accepts them.
@@ -80,9 +85,33 @@ impl Lang {
         langs::ALIASES.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok().map(|i| Lang(langs::ALIASES[i].1))
     }
 
-    /// The language's main name (`typescript`, `cpp`, `plain`).
+    /// Resolves a code language tag or alias, ignoring ASCII case and surrounding ASCII
+    /// whitespace: returns Highlights' dedicated lexer when [`Self::from_name`] matches one,
+    /// [`Self::PLAIN`] for empty or explicitly plain/non-code tags (`plain`, `text`, `txt`,
+    /// `plaintext`, `log`, `csv`, `tsv`, `raw`, `none`, `output`, `ansi`, ...), and
+    /// [`Self::AUTO`] for any other non-empty language tag (`blood`, `mojo`, `odin`, `lean`,
+    /// `prisma`, `cue`, `nu`, `v`, `kdl`, `ron`, `wit`, `capnp`, ...).
+    pub fn from_name_or_auto(name: &str) -> Lang {
+        let name = name.trim_ascii();
+        if name.is_empty() {
+            return Self::PLAIN;
+        }
+        if let Some(lang) = Self::from_name(name) {
+            return lang;
+        }
+        if auto::is_plain_tag(name) {
+            return Self::PLAIN;
+        }
+        Self::AUTO
+    }
+
+    /// The language's main name (`typescript`, `cpp`, `auto`, `plain`).
     pub fn name(self) -> &'static str {
-        langs::NAMES[self.0 as usize]
+        if self == Self::AUTO {
+            "auto"
+        } else {
+            langs::NAMES[self.0 as usize]
+        }
     }
 
     /// Every language with a lexer, in Highlights' order.
@@ -168,6 +197,9 @@ impl Highlighter {
     pub fn highlight(&mut self, lang: Lang, src: &str) -> Vec<(Range<usize>, Token)> {
         if lang == Lang::PLAIN || src.is_empty() {
             return Vec::new();
+        }
+        if lang == Lang::AUTO {
+            return auto::highlight(src);
         }
         let wasm = self.wasm.get_or_insert_with(Wasm::new);
         let mut out = Vec::new();

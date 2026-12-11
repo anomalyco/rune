@@ -250,11 +250,24 @@ impl WindowFrame<'_> {
             |h| h.host.app.rt_mut(),
             crate::el::PassiveShapeMode::Hold,
             |h| {
-                // Skip loop_step when a passive shape is dirty so clock_advance updates scene loop
-                // poses before on_quiet_will_draw repaints in Live mode (avoids 1-frame stale pose).
-                let use_loop = h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly
-                    && !h.host.app.rt().has_dirty_versioned_shape();
-                let step = if use_loop { loop_step(&mut h.host.clock, h.host.app.rt_mut(), at) } else { Err("") };
+                // When a versioned shape is dirty on a LoopOnly tick, try `loop_step` in `Live`
+                // mode so same-length passive/active shapes splice atomically in place; any
+                // decline restores `Hold` cleanly and falls through to `clock_advance`.
+                let use_loop = h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly;
+                let step = if use_loop {
+                    if h.host.app.rt().has_dirty_versioned_shape() {
+                        crate::runtime::RuntimeCore::with_passive_shape_mode_in(
+                            h,
+                            |h| h.host.app.rt_mut(),
+                            crate::el::PassiveShapeMode::Live,
+                            |h| loop_step(&mut h.host.clock, h.host.app.rt_mut(), at),
+                        )
+                    } else {
+                        loop_step(&mut h.host.clock, h.host.app.rt_mut(), at)
+                    }
+                } else {
+                    Err("")
+                };
                 match step {
                     Ok((patched, dt)) => {
                         h.state.ran_loop_step = true;
@@ -294,7 +307,7 @@ impl WindowFrame<'_> {
         if l.has_pending_surface_resize() {
             return false;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if l.native.video_layers.needs_frame() {
             return false;
         }
@@ -381,23 +394,7 @@ impl WindowFrame<'_> {
             UnchangedPacing::KeepActive {
                 request_immediate_redraw,
             } => {
-                #[cfg(target_os = "macos")]
-                {
-                    if !crate::platform::display_link::DisplayLink::start_slot(
-                        &mut l.native.pacing,
-                        &l.window,
-                    ) {
-                        l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
-                    }
-                    if request_immediate_redraw {
-                        l.request_redraw();
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = request_immediate_redraw;
-                    l.request_redraw();
-                }
+                self.schedule_quiet_keep_active(now, request_immediate_redraw);
                 true
             }
             UnchangedPacing::CoastToIdle => {

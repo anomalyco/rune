@@ -88,6 +88,7 @@ impl AnyHost for OverlayHost {
             self.core.after_hidden.sync = None;
             let _ = self.core.surface.take_live();
             let _ = self.core.surface.take_parked();
+            crate::overlay::surface::clear_detached_render_tier(self.app.rt_mut());
             self.core.wayland_globals = None;
         }
     }
@@ -480,6 +481,9 @@ impl PendingOverlay for OverlayHost {
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects) {
         OverlayHost::set_prewarm_effects(self, effects);
     }
+    fn inherit_prewarm_shaders(&mut self, specs: &[crate::ShaderSpec]) {
+        OverlayHost::inherit_prewarm_shaders(self, specs);
+    }
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>) {
         OverlayHost::set_gpu_loss_latch(self, latch);
     }
@@ -514,6 +518,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(test)]
     fn in_window_popup_menus(&self) -> bool {
         self.app.rt().in_window_popup_menus()
+    }
+    #[cfg(test)]
+    fn prewarm_shaders(&self) -> &[crate::ShaderSpec] {
+        &self.core.prewarm_shaders
     }
     #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>> {

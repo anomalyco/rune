@@ -25,6 +25,7 @@ impl RuntimeCore {
             paint_state_hash, flying, tree_order, default_ring, mut active_cache,
         } = self.begin_paint_frame(s);
         // One past the subtree the last one copied from the last paint.
+        let has_loops = !self.motion.loops_is_empty();
         let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
         for paint_index in 0..n_nodes {
             if paint_index < skip_to { continue; }
@@ -55,7 +56,7 @@ impl RuntimeCore {
             }
             let n = &self.tree.nodes[i];
             if n.material.is_some() { self.paint.has_materials = true; }
-            if n.vis.surface.is_some() { self.paint.fast.had_any_surface = true; }
+            if n.vis.has_surface() { self.paint.fast.had_any_surface = true; }
             let Some(mut p) = self.scene.presented(n.id) else { continue };
             let presented_y = p.rect.y;
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
@@ -346,7 +347,7 @@ impl RuntimeCore {
             } else { None };
             let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             let base_can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
-            let counter_slide_parent = paint_state::PaintState::slide_counter_parent(&self.tree.nodes, &self.motion, i);
+            let counter_slide_parent = has_loops.then(|| paint_state::PaintState::slide_counter_parent(&self.tree.nodes, &self.motion, i)).flatten();
             let can_snap = base_can_snap && !(counter_slide_parent.is_some()
                 && paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                 && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
@@ -636,14 +637,14 @@ impl RuntimeCore {
             };
             self.paint.seen.set(i, visible);
 
-            if paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i) { slide_outer = Some((i, clip, pinh.clip)); }
+            if has_loops && paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i) { slide_outer = Some((i, clip, pinh.clip)); }
             let (loop_clip, loop_pinh_clip) = match (counter_slide_parent, slide_outer) {
                 (Some(pr), Some((sp, oc, op))) if sp == pr => (oc, op),
                 _ => (clip, pinh.clip),
             };
             // A loop at its brightest under one 8-bit step can't be seen: let it sleep.
             let loop_vis = pose::loop_visible(&self.tree.nodes, &self.scene, i, counter_slide_parent, r, loop_clip, loop_pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn.is_some());
-            if self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !self.reduced_motion && loop_vis {
+            if has_loop && self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !self.reduced_motion && loop_vis {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
             }
 
@@ -715,6 +716,7 @@ impl RuntimeCore {
             if painted && (n.looping.is_some() || loop_value.is_some()) { self.paint.fast.had_painted_loop = true; }
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
+            #[cfg(feature = "media")]
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
             self.paint.node_animated_icon = false;
             self.paint.node_image = paint_keep::NodeImage::None;

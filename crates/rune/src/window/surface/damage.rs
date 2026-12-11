@@ -18,6 +18,7 @@
 
 use crate::pixels::DirtyAtlasRect;
 use crate::render::{Instance, Kind};
+pub(crate) use rune_render::damaged::RectList;
 
 mod diff;
 mod images;
@@ -25,7 +26,7 @@ mod occlude;
 mod trim;
 
 use diff::{
-    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude, checked_bounds,
+    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
     clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(test)]
@@ -108,22 +109,81 @@ pub(super) enum Area {
     Rects(Vec<[u32; 4]>),
 }
 
+/// Stack-backed equivalent of [`Area`] carrying up to `RECTS` rectangles inline (zero heap
+/// allocations).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum InlineArea {
+    #[default]
+    All,
+    Many,
+    Rects(RectList<[u32; 4]>),
+}
+
+impl InlineArea {
+    #[inline]
+    pub(super) fn from_area(area: Area) -> Self {
+        match area {
+            Area::All => Self::All,
+            Area::Many => Self::Many,
+            Area::Rects(r) => RectList::try_from_slice(&r).map_or(Self::All, Self::Rects),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn into_area(self) -> Area {
+        match self {
+            Self::All => Area::All,
+            Self::Many => Area::Many,
+            Self::Rects(r) => Area::Rects(r.to_vec()),
+        }
+    }
+}
+
 /// What a frame draws.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Plan {
     /// Everything, and why.
     All(&'static str),
     /// Redraw `draw` (`[x, y, width, height]` each), present `present` (`[x0, y0, x1, y1]` each).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Part { draw: Vec<[u32; 4]>, present: Vec<[i32; 4]> },
+}
+
+/// Stack-backed equivalent of [`Plan`] (zero heap allocations on partial frames).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum InlinePlan {
+    /// Everything, and why.
+    All(&'static str),
+    /// Redraw `draw` (`[x, y, width, height]` each), present `present` (`[x0, y0, x1, y1]` each).
+    Part { draw: RectList<[u32; 4]>, present: RectList<[i32; 4]> },
+}
+
+impl InlinePlan {
+    #[inline]
+    pub(crate) fn into_plan(self) -> Plan {
+        match self {
+            Self::All(why) => Plan::All(why),
+            Self::Part { draw, present } => Plan::Part { draw: draw.to_vec(), present: present.to_vec() },
+        }
+    }
 }
 
 /// Outcome of [`Damage::plan_with_images`]: the damage [`Plan`] plus the smallest `KIND_IMAGE`
 /// instance index whose atlas texels updated in place, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ImagePlan {
     pub(crate) plan: Plan,
+    pub(crate) first_dirty_image: Option<usize>,
+}
+
+/// Stack-backed equivalent of [`ImagePlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct InlineImagePlan {
+    pub(crate) plan: InlinePlan,
     pub(crate) first_dirty_image: Option<usize>,
 }
 
@@ -223,11 +283,31 @@ impl Damage {
         ).plan
     }
 
+    /// Zero-allocation variant of [`Self::plan_with_images`] returning inline [`InlinePlan`] rects.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn plan_with_images_inline(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        dirty_images: &[DirtyAtlasRect],
+        skip_prefix: usize,
+    ) -> InlineImagePlan {
+        self.plan_with_images_and_whole_prefix_inline(
+            prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames(), dirty_images, skip_prefix,
+        )
+    }
+
     /// Like [`Self::plan`], also incorporating in-place `DirtyAtlasRect` updates so same-slot
     /// `Pixels` updates damage only the affected `KIND_IMAGE` rects (or sub-rects) instead of
     /// redrawing the whole window, and skipping a renderer-certified `[0..skip_prefix)`.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn plan_with_images(
         &mut self,
         prev: Option<&[Instance]>,
@@ -247,7 +327,7 @@ impl Damage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with(
         &mut self,
         prev: Option<&[Instance]>,
@@ -264,7 +344,7 @@ impl Damage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole(
         &mut self,
         prev: Option<&[Instance]>,
@@ -284,6 +364,7 @@ impl Damage {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole_prefix(
         &mut self,
         prev: Option<&[Instance]>,
@@ -298,9 +379,30 @@ impl Damage {
         dirty_images: &[DirtyAtlasRect],
         skip_prefix: usize,
     ) -> ImagePlan {
+        let inline = self.plan_with_images_and_whole_prefix_inline(
+            prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, dirty_images, skip_prefix,
+        );
+        ImagePlan { plan: inline.plan.into_plan(), first_dirty_image: inline.first_dirty_image }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_with_images_and_whole_prefix_inline(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        whole_frames: bool,
+        dirty_images: &[DirtyAtlasRect],
+        skip_prefix: usize,
+    ) -> InlineImagePlan {
         if size.0 == 0 || size.1 == 0 {
             self.shape = None;
-            return ImagePlan { plan: Plan::All("empty"), first_dirty_image: None };
+            return InlineImagePlan { plan: InlinePlan::All("empty"), first_dirty_image: None };
         }
         let fade_bits = fade_stops_bits(fade_stops);
         let shape = Shape { size, clear, swap, atlas_resets: atlas.resets, fade_stops: fade_bits };
@@ -313,29 +415,30 @@ impl Damage {
         let (now, why) = match (
             in_place && !whole_frames,
             crate::render::supports_clear(clear),
+            prev,
             prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap),
             prev_shape.is_some_and(|s| s.fade_stops == fade_bits),
             prev_shape.is_some_and(|s| s.atlas_resets == atlas.resets),
             !glyph_refill,
-            prev,
         ) {
-            (false, _, _, _, _, _, _) => (Area::All, if whole_frames { "whole frames" } else { "not in place" }),
-            (_, false, _, _, _, _, _) => (Area::All, "translucent clear"),
-            (_, _, false, _, _, _, _) => (Area::All, "new size, colour or swap chain"),
-            (_, _, _, false, _, _, _) => (Area::All, "fade stops"),
-            (_, _, _, _, false, _, _) => (Area::All, "glyph atlas reset"),
-            (_, _, _, _, _, false, _) => (Area::All, "glyph atlas fill"),
-            (_, _, _, _, _, _, None) => (Area::All, "no previous frame"),
-            (_, _, _, _, _, _, Some(last)) => {
-                let (now, why, mut seen) = classify_changed_from(last, instances, size, atlas, prev_rasterized, &mut self.scratch, skip_prefix);
+            (false, _, _, _, _, _, _) => (InlineArea::All, if whole_frames { "whole frames" } else { "not in place" }),
+            (_, false, _, _, _, _, _) => (InlineArea::All, "translucent clear"),
+            (_, _, None, _, _, _, _) => (InlineArea::All, "no previous frame"),
+            (_, _, _, false, _, _, _) => (InlineArea::All, "new size, colour or swap chain"),
+            (_, _, _, _, false, _, _) => (InlineArea::All, "fade stops"),
+            (_, _, _, _, _, false, _) => (InlineArea::All, "glyph atlas reset"),
+            (_, _, _, _, _, _, false) => (InlineArea::All, "glyph atlas fill"),
+            (_, _, Some(last), _, _, _, _) => {
+                let (now, why, mut seen) = classify_changed_from_inline(last, instances, size, atlas, prev_rasterized, &mut self.scratch, skip_prefix);
                 let (now, why) = match now {
-                    Area::Rects(existing) if !dirty_images.is_empty() => {
+                    InlineArea::Rects(existing) if !dirty_images.is_empty() => {
                         match images::collect_image_damage(instances, dirty_images, size, &mut self.scratch.clip_stack) {
-                            images::ImageDamage::Whole => { seen = None; (Area::All, "image") }
-                            images::ImageDamage::None => (Area::Rects(existing), why),
+                            images::ImageDamage::Whole => { seen = None; (InlineArea::All, "image") }
+                            images::ImageDamage::None => (InlineArea::Rects(existing), why),
                             images::ImageDamage::Rects { rects, first_idx } => {
                                 first_dirty_image = Some(first_idx);
-                                images::merge_image_rects(existing, rects, size, &mut seen)
+                                let (merged, merged_why) = images::merge_image_rects(existing.to_vec(), rects, size, &mut seen);
+                                (InlineArea::from_area(merged), merged_why)
                             }
                         }
                     }
@@ -348,15 +451,18 @@ impl Damage {
         self.shape = Some(shape);
         self.atlas_rasterized = atlas.rasterized;
         let plan = match now {
-            Area::All | Area::Many => Plan::All(why),
+            InlineArea::All | InlineArea::Many => InlinePlan::All(why),
             // Nothing changed: one pixel keeps the present, which DWM/Wayland composes again as is.
-            Area::Rects(r) if r.is_empty() => Plan::Part { draw: vec![[0, 0, 1, 1]], present: vec![[0, 0, 1, 1]] },
-            Area::Rects(r) => Plan::Part {
-                draw: r.iter().map(|r| [r[0], r[1], r[2] - r[0], r[3] - r[1]]).collect(),
-                present: r.iter().map(|r| r.map(|v| v as i32)).collect(),
+            InlineArea::Rects(r) if r.is_empty() => InlinePlan::Part {
+                draw: RectList::single([0, 0, 1, 1]),
+                present: RectList::single([0, 0, 1, 1]),
+            },
+            InlineArea::Rects(r) => InlinePlan::Part {
+                draw: r.map(|r| [r[0], r[1], r[2] - r[0], r[3] - r[1]]),
+                present: r.map(|r| r.map(|v| v as i32)),
             },
         };
-        ImagePlan { plan, first_dirty_image }
+        InlineImagePlan { plan, first_dirty_image }
     }
 
     /// A new swap chain: the next frame draws whole.
@@ -401,7 +507,7 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
     has_visible_glyph
 }
 
-#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+#[cfg(test)]
 fn classify_changed(
     last: &[Instance],
     instances: &[Instance],
@@ -410,10 +516,11 @@ fn classify_changed(
     prev_rasterized: u64,
     scratch: &mut Scratch,
 ) -> (Area, &'static str, Option<[u32; 4]>) {
-    classify_changed_from(last, instances, size, atlas, prev_rasterized, scratch, 0)
+    let (area, why, seen) = classify_changed_from_inline(last, instances, size, atlas, prev_rasterized, scratch, 0);
+    (area.into_area(), why, seen)
 }
 
-fn classify_changed_from(
+fn classify_changed_from_inline(
     last: &[Instance],
     instances: &[Instance],
     size: (u32, u32),
@@ -421,22 +528,22 @@ fn classify_changed_from(
     prev_rasterized: u64,
     scratch: &mut Scratch,
     skip_prefix: usize,
-) -> (Area, &'static str, Option<[u32; 4]>) {
+) -> (InlineArea, &'static str, Option<[u32; 4]>) {
     let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-    let (now, raw_unchanged) = changed_with_occlude(last, instances, size, scratch, !inplace_atlas_overwrite, skip_prefix);
-    let seen = match &now { Area::Rects(r) => r.iter().copied().reduce(join), Area::All | Area::Many => None };
+    let (now, raw_unchanged) = changed_with_occlude_inline(last, instances, size, scratch, !inplace_atlas_overwrite, skip_prefix);
+    let seen = match now { InlineArea::Rects(r) => r.iter().copied().reduce(join), InlineArea::All | InlineArea::Many => None };
     let (out, why) = match now {
-        Area::Rects(r) if r.is_empty() && raw_unchanged && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
-            (Area::All, "glyph atlas")
+        InlineArea::Rects(r) if r.is_empty() && raw_unchanged && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
+            (InlineArea::All, "glyph atlas")
         }
-        Area::Rects(r) if inplace_atlas_overwrite && !all_glyphs_covered(instances, &r, size) => {
-            (Area::All, "glyph atlas")
+        InlineArea::Rects(r) if inplace_atlas_overwrite && !all_glyphs_covered(instances, &r, size) => {
+            (InlineArea::All, "glyph atlas")
         }
-        Area::Rects(r) if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 => {
-            (Area::All, "most of it changed")
+        InlineArea::Rects(r) if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 => {
+            (InlineArea::All, "most of it changed")
         }
-        Area::All => (Area::All, "reordered"),
-        Area::Many => (Area::All, "many changed"),
+        InlineArea::All => (InlineArea::All, "reordered"),
+        InlineArea::Many => (InlineArea::All, "many changed"),
         other => (other, ""),
     };
     (out, why, seen)
@@ -509,19 +616,19 @@ impl PresentDamage {
         let prev_rasterized = self.atlas_rasterized;
         let glyph_refill = input.atlas.pending_fills && input.atlas.rasterized == prev_rasterized;
         let now = if prev_shape.is_some_and(|s| s == shape) && !glyph_refill {
-            classify_changed(&self.last, instances, input.size, input.atlas, prev_rasterized, &mut self.scratch).0
+            classify_changed_from_inline(&self.last, instances, input.size, input.atlas, prev_rasterized, &mut self.scratch, 0).0
         } else {
-            Area::All
+            InlineArea::All
         };
         self.last.clear();
         self.last.extend_from_slice(instances);
         self.shape = Some(shape);
         self.atlas_rasterized = input.atlas.rasterized;
         match now {
-            Area::All | Area::Many => None,
+            InlineArea::All | InlineArea::Many => None,
             // Nothing changed: one pixel keeps the present narrow instead of an empty whole-frame hint.
-            Area::Rects(r) if r.is_empty() => Some(vec![[0, 0, 1, 1]]),
-            Area::Rects(r) => Some(r.iter().map(|r| r.map(|v| v as i32)).collect()),
+            InlineArea::Rects(r) if r.is_empty() => Some(vec![[0, 0, 1, 1]]),
+            InlineArea::Rects(r) => Some(r.iter().map(|r| r.map(|v| v as i32)).collect()),
         }
     }
 

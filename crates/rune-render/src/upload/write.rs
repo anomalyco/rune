@@ -181,7 +181,7 @@ impl Renderer {
         staging: &Staging,
         instances: &[Instance],
         is_ui: bool,
-        prefix_env: &prefix::PrefixEnv,
+        prefix_env: Option<&prefix::PrefixEnv>,
         allow_compact: bool,
     ) -> WriteInstancesOutcome {
         let id = (instances.as_ptr().addr(), instances.len());
@@ -291,7 +291,25 @@ impl Renderer {
                 }
             };
             self.uploads.patched = true;
-            self.uploads.shadow_stamp = None;
+            let installed_proof = if is_ui {
+                self.uploads
+                    .shadow_stamp
+                    .map(|prev| prefix::UploadPrefixProof {
+                        base_paint: *paint,
+                        base_stream_gen: prev.stream_gen,
+                        base_len: prev_len,
+                        next_stream_gen: prefix::next_patched_stream_gen(),
+                        prefix_len: 0,
+                        prefix_has_layers: false,
+                        scale_bits: prev.scale_bits,
+                        paint_vp_bits: prev.paint_vp_bits,
+                        text_emit_key: prev.text_emit_key,
+                        proof_compared_instances: 0,
+                        strict_verify: false,
+                    })
+            } else {
+                None
+            };
             let (compact_glyphs, compact_style_bytes) = if touches_compact
                 && (!dirty_spans.is_empty() || !self.compact_synced_for(allow_compact))
             {
@@ -353,7 +371,7 @@ impl Renderer {
                 same_layer_structure: was_batched
                     && !diff.layer_structure_changed
                     && has_layer_scopes,
-                installed_proof: None,
+                installed_proof,
                 batch_resume,
             };
         }
@@ -366,15 +384,23 @@ impl Renderer {
             } => Some((held.as_slice(), *held_paint)),
             _ => None,
         };
-        let decision = prefix::validate_prefix_proof(
-            next_prefix.as_ref(),
-            is_ui,
-            shadow_view,
-            self.uploads.shadow_stamp.as_ref(),
-            prefix_env,
-            instances,
-            self.uploads.strict_prefix_check,
-        );
+        let decision = match prefix_env {
+            Some(env) => {
+                let baseline_top_scopes =
+                    shadow_view.and_then(|(held, _)| self.layers.top_scopes_for(held.len()));
+                prefix::validate_prefix_proof(
+                    next_prefix.as_ref(),
+                    is_ui,
+                    shadow_view,
+                    self.uploads.shadow_stamp.as_ref(),
+                    env,
+                    baseline_top_scopes,
+                    instances,
+                    self.uploads.strict_prefix_check,
+                )
+            }
+            None => prefix::PrefixDecision::NoCandidate,
+        };
         let skip_prefix = match decision {
             prefix::PrefixDecision::Admitted { prefix_len, .. } => prefix_len,
             _ => 0,

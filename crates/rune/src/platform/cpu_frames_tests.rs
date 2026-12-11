@@ -1,8 +1,7 @@
 #[cfg(target_os = "linux")]
 use super::wayland::{Fill, Slots};
-#[cfg(target_os = "linux")]
-use super::Put;
-use super::bounds;
+use super::{Put, ScrollPut, bounds};
+use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
 
 const A: [u32; 4] = [0, 0, 64, 32];
 const B: [u32; 4] = [64, 32, 128, 64];
@@ -12,6 +11,31 @@ fn bounds_is_the_rectangle_around_all_cut_to_the_frame() {
     assert_eq!(bounds(&[], (100, 100)), None);
     assert_eq!(bounds(&[A, B], (100, 100)), Some([0, 0, 100, 64]));
     assert_eq!(bounds(&[[120, 0, 160, 10]], (100, 100)), None);
+}
+
+#[test]
+fn put_from_plan_carries_scroll_copy_and_conservative_present_rects_unless_owed() {
+    let blit = ScrollBlit { src_x: 0, src_y: 48, dst_x: 0, dst_y: 32, width: 128, height: 64 };
+    let uploads = [[0, 96, 128, 112]];
+    let present = [[0, 32, 128, 112]];
+    let scroll_plan = UploadPlan { blit: Some(blit), uploads: &uploads, present_rects: &present };
+
+    let put = Put::from_plan(scroll_plan.clone(), false);
+    assert_eq!(put.scroll_copy(), Some((blit, uploads.as_slice())));
+    assert_eq!(put.present_rects(), Some(present.as_slice()));
+    assert!(!put.is_empty());
+
+    let owed = Put::from_plan(scroll_plan, true);
+    assert_eq!(owed.scroll_copy(), None);
+    assert_eq!(owed.present_rects(), None);
+    assert!(!owed.is_empty());
+
+    let plain = Put::from_plan(UploadPlan { blit: None, uploads: &present, present_rects: &present }, false);
+    assert_eq!(plain.scroll_copy(), None);
+    assert_eq!(plain.present_rects(), Some(present.as_slice()));
+
+    let empty = Put::from_plan(UploadPlan { blit: None, uploads: &[], present_rects: &[] }, false);
+    assert!(empty.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -124,6 +148,23 @@ fn buffer_that_missed_too_many_rectangles_takes_the_whole_frame() {
 }
 
 #[test]
+fn wayland_slots_track_conservative_present_rects_for_scroll_put() {
+    let mut slots = Slots::default();
+    let (first, _) = slots.pick().unwrap();
+    slots.committed(first, Put::All);
+    let (second, _) = slots.pick().unwrap();
+    let blit = ScrollBlit { src_x: 0, src_y: 48, dst_x: 0, dst_y: 32, width: 128, height: 64 };
+    let strip = [0, 96, 128, 112];
+    let moved_full = [0, 32, 128, 112];
+    slots.committed(
+        second,
+        Put::Scroll(ScrollPut { blit, uploads: &[strip], present_rects: &[moved_full] }),
+    );
+    slots.released(first);
+    assert_eq!(slots.pick(), Some((first, Fill::Rects { from: second, rects: vec![moved_full] })));
+}
+
+#[test]
 fn wayland_shm_format_selects_argb8888_for_alpha_and_xrgb8888_for_opaque() {
     use wayland_client::protocol::wl_shm::Format;
     assert_eq!(super::super::wayland::shm_format(true), Format::Argb8888);
@@ -152,6 +193,45 @@ fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
     // Oversized 16384x16384 (3 GiB across 3 slots) and u32::MAX overflow are rejected cleanly.
     assert_eq!(pool_layout((16_384, 16_384)), None);
     assert_eq!(pool_layout((u32::MAX, u32::MAX)), None);
+}
+
+#[test]
+fn wayland_present_returns_false_on_fatal_flush_or_backend_error() {
+    use std::io::{Error, ErrorKind};
+    use wayland_backend::client::WaylandError;
+    use wayland_backend::protocol::ProtocolError;
+    use super::super::wayland::finish_present;
+
+    let broken_pipe = WaylandError::Io(Error::new(ErrorKind::BrokenPipe, "compositor gone"));
+    let would_block = WaylandError::Io(Error::new(ErrorKind::WouldBlock, "try again"));
+    let interrupted = WaylandError::Io(Error::new(ErrorKind::Interrupted, "eintr"));
+    let proto = WaylandError::Protocol(ProtocolError {
+        code: 1,
+        object_id: 7,
+        object_interface: "wl_surface".into(),
+        message: "invalid buffer".into(),
+    });
+
+    // Fatal I/O error on flush returns false and keeps the slot non-busy so it isn't leaked.
+    let mut slots = Slots::default();
+    let (at, _) = slots.pick().unwrap();
+    assert!(!finish_present(&mut slots, at, Put::All, Some(&broken_pipe), None));
+    assert_eq!(slots.latest(), Some(0));
+    assert_eq!(slots.pick(), Some((0, Fill::Kept)));
+
+    // Fatal protocol error on backend `last_error` also returns false.
+    let mut slots = Slots::default();
+    let (at, _) = slots.pick().unwrap();
+    assert!(!finish_present(&mut slots, at, Put::Rects(&[A]), None, Some(&proto)));
+    assert_eq!(slots.pick(), Some((0, Fill::Kept)));
+
+    // Transient WouldBlock / Interrupted socket backpressure still counts as committed.
+    let mut slots = Slots::default();
+    let (at, _) = slots.pick().unwrap();
+    assert!(finish_present(&mut slots, at, Put::All, Some(&would_block), None));
+    assert_eq!(slots.pick(), Some((1, Fill::All { from: 0 })));
+    assert!(finish_present(&mut slots, 1, Put::Rects(&[A]), Some(&interrupted), None));
+    assert_eq!(slots.pick(), Some((2, Fill::All { from: 1 })));
 }
 
 #[cfg(x11)]

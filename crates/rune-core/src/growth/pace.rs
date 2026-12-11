@@ -56,7 +56,7 @@ pub(crate) enum Pace {
     /// Climbing on the arrival rate: from a row's first streaming frame until it rests off the
     /// stream. `ended` counts the seconds since the stream stopped feeding it, and `restart`
     /// says this climb is the first word after a pause (see [`pace::RESTART_AFTER`]).
-    Climbing { ended: f32, restart: f32, active: f32, superseded: bool },
+    Climbing { ended: f32, restart: f32, active: f32, quiet: f32, superseded: bool },
 }
 
 impl GrowTrack {
@@ -72,6 +72,9 @@ impl GrowTrack {
             return;
         }
         self.rest_age += dt;
+        if let Pace::Climbing { quiet, .. } = &mut self.pace {
+            *quiet = (*quiet + dt).min(10.0);
+        }
         self.raw_rate *= (-dt / pace::TAU_RATE).exp();
         let unbiased_raw = match self.pace {
             Pace::Climbing { active, .. } => {
@@ -106,10 +109,11 @@ impl GrowTrack {
 
     /// One substep of the C^2 rate-adaptive cushion controller (`Pace::Climbing`).
     pub(super) fn climb(&mut self, dt: f32, edge: &StreamEdge, superseded: bool) {
-        let Pace::Climbing { ended, restart, active, superseded: sup } = &mut self.pace else { return };
+        let Pace::Climbing { ended, restart, active, quiet, superseded: sup } = &mut self.pace else { return };
         // 1. Startup-unbiased 2-pole arrival rate filter (unit DC gain, 0 pt/s step on retarget).
         if self.streaming {
             *active = (*active + dt).min(10.0);
+            *quiet = (*quiet + dt).min(10.0);
         }
         let bias = 1.0 - (-(*active + 0.14) / pace::TAU_RATE).exp();
         self.raw_rate *= (-dt / pace::TAU_RATE).exp();
@@ -161,8 +165,14 @@ impl GrowTrack {
         // caps trailing lag on short 1-line blocks (`< 24 pt`) while preserving `18–24 pt` on 2+ lines.
         let c_base = if edge_trail > 0.0 { edge_trail } else { pace::C_BASE };
         let c_cap = pace::C_CAP.max(c_base * 1.6);
+        // Without an explicit trailing cushion (`edge_trail == 0`), only engage pause/short
+        // reveal pulls once no new height has arrived for > 0.305 s so steady slow streams
+        // keep creeping smoothly between words instead of draining to rest.
+        let paused = ((*quiet - 0.305) / 0.04).clamp(0.0, 1.0);
+        let use_short = if edge_trail > 0.0 { 1.0 } else { paused };
         let short_cap = (self.target - 16.0).max(self.target * 0.25);
-        let c0 = (c_base * (rc / (rc + pace::R_0)) + pace::K_ENV * s_env).min(c_cap).min(short_cap);
+        let raw_c0 = (c_base * (rc / (rc + pace::R_0)) + pace::K_ENV * s_env).min(c_cap);
+        let c0 = raw_c0 + (raw_c0.min(short_cap) - raw_c0) * use_short;
         let c_eff = c0 * (1.0 - lambda);
         let v_ff = rc * (1.0 - lambda);
         // 5. Lookahead zero-overshoot velocity reference with overdamped terminal approach.
@@ -187,11 +197,12 @@ impl GrowTrack {
         } else {
             v_parab
         };
-        let short_pull = 1.0 - ((self.target - 22.0) / 18.0).clamp(0.0, 1.0);
+        let short_pull = (1.0 - ((self.target - 22.0) / 18.0).clamp(0.0, 1.0)) * use_short;
         let k_p_max = if edge_trail > 0.0 { pace::K_P_TRAIL } else { pace::K_P_STREAM };
         let k_floor = 2.0 + (k_p_max - 2.0) * boost.max(short_pull);
-        let idle_pull = 1.0 - (rc / 18.0).clamp(0.0, 1.0);
-        let creep_floor = (1.45 + (k_p_max - 1.45) * boost) + 4.2 * idle_pull * idle_pull + 3.0 * short_pull;
+        let idle_pull = (1.0 - (rc / 18.0).clamp(0.0, 1.0)) * use_short;
+        let short_gain = if edge_trail > 0.0 { 3.0 } else { 14.0 };
+        let creep_floor = (1.45 + (k_p_max - 1.45) * boost) + 4.2 * idle_pull * idle_pull + short_gain * short_pull;
         let k_stream = (rc / 5.0).clamp(k_floor, k_p_max);
         // Both branches meet at `v_c` on `rem == c_eff`: the reference is C^0-continuous and
         // strictly monotone across the cushion edge, so a 1-line block wrapping past `22..40 pt`

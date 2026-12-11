@@ -11,6 +11,8 @@ mod app_icon;
 mod atlas;
 mod avif;
 mod cache;
+#[doc(hidden)]
+pub mod color_info;
 mod decode;
 #[cfg(test)]
 mod decode_tests;
@@ -18,6 +20,9 @@ mod freedesktop;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod freedesktop_tests;
 mod from_url;
+mod gpu_only;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod gpu_only_tests;
 #[cfg(feature = "svg")]
 mod gzip;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
@@ -52,6 +57,10 @@ mod tests;
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
 pub use cache::{ImageCache, RgbaError};
+pub use color_info::{
+    ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
+    pq_eotf, pq_inv_eotf,
+};
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;
@@ -88,6 +97,7 @@ pub(crate) use decode::icon_pixels;
 pub(crate) use decode::read_regular_file;
 #[cfg(test)]
 pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted};
+pub(crate) use gpu_only::{GpuOnlyImage, ReloadSpec};
 pub(crate) use image::Input;
 #[cfg(test)]
 use mips::byte;
@@ -158,18 +168,25 @@ pub(crate) struct MipChain {
     mip1: Option<Mip>,
     _base_lease: procwatch::Lease,
     sub: OnceLock<(Box<[Mip]>, procwatch::Lease)>,
+    single_level: bool,
 }
 
 impl MipChain {
     pub(crate) fn from_mip0(mip0: Mip) -> Self {
         let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
-        Self { mip0, mip1: None, _base_lease: lease, sub: OnceLock::new() }
+        Self { mip0, mip1: None, _base_lease: lease, sub: OnceLock::new(), single_level: false }
+    }
+
+    /// Mip level 0 only (`ImageLimits::with_mips(false)`): `len() == 1`, never generates sub-mips.
+    pub(crate) fn from_mip0_only(mip0: Mip) -> Self {
+        let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
+        Self { mip0, mip1: None, _base_lease: lease, sub: OnceLock::new(), single_level: true }
     }
 
     pub(crate) fn from_mip0_and_mip1(mip0: Mip, mip1: Mip) -> Self {
         let base_bytes = mip0.pixels.len().saturating_add(mip1.pixels.len());
         let lease = IMAGE_CACHES_GAUGE.track(base_bytes);
-        Self { mip0, mip1: Some(mip1), _base_lease: lease, sub: OnceLock::new() }
+        Self { mip0, mip1: Some(mip1), _base_lease: lease, sub: OnceLock::new(), single_level: false }
     }
 
     pub(crate) fn from_eager(mut mips: Vec<Mip>) -> Self {
@@ -181,7 +198,12 @@ impl MipChain {
             let sub_lease = IMAGE_CACHES_GAUGE.track(sub_bytes);
             sub.set((mips.into_boxed_slice(), sub_lease)).ok();
         }
-        Self { mip0, mip1: None, _base_lease: lease, sub }
+        Self { mip0, mip1: None, _base_lease: lease, sub, single_level: false }
+    }
+
+    #[inline]
+    pub(crate) fn is_single_level(&self) -> bool {
+        self.single_level
     }
 
     #[inline]
@@ -191,6 +213,12 @@ impl MipChain {
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        if self.single_level {
+            return 1;
+        }
         mips::mip_count_for(self.mip0.width, self.mip0.height)
     }
 
@@ -251,6 +279,12 @@ impl MipChain {
 
     #[inline]
     pub(crate) fn select_level(&self, drawn: [f32; 2]) -> Option<usize> {
+        if self.is_empty() {
+            return None;
+        }
+        if self.single_level {
+            return Some(0);
+        }
         mips::select_mip_level_for_size(self.mip0.width, self.mip0.height, drawn)
     }
 
@@ -261,6 +295,9 @@ impl MipChain {
         filter: place::ImageFilter,
         limit: u32,
     ) -> (usize, u32, u32) {
+        if self.single_level {
+            return (0, self.mip0.width, self.mip0.height);
+        }
         mips::pick_mip_level_for_size(self.mip0.width, self.mip0.height, drawn, filter, limit)
     }
 }
@@ -304,20 +341,35 @@ impl From<ImageError> for DecodeFailure {
     fn from(error: ImageError) -> Self { Self { error, not_found: false } }
 }
 
+pub(crate) enum DecodedSlot {
+    Retained(Arc<Decoded>),
+    GpuOnly(Arc<GpuOnlyImage>),
+}
+
 struct State {
     id: ImageId,
     pixels: Pixels,
-    decoded: OnceLock<Result<Arc<Decoded>, DecodeFailure>>,
+    decoded: OnceLock<Result<DecodedSlot, DecodeFailure>>,
+    reload: std::sync::Mutex<Option<ReloadSpec>>,
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
 
 impl State {
     pub(crate) fn new(id: ImageId, pixels: Pixels) -> Self {
+        Self::new_with_reload(id, pixels, None)
+    }
+
+    pub(crate) fn new_with_reload(
+        id: ImageId,
+        pixels: Pixels,
+        reload: Option<ReloadSpec>,
+    ) -> Self {
         Self {
             id,
             pixels,
             decoded: OnceLock::new(),
+            reload: std::sync::Mutex::new(reload),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }

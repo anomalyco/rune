@@ -138,6 +138,12 @@ pub struct ElementInfo {
     /// On the focused text field, unless secure: its selection's anchor and focus, UTF-8 bytes
     /// of its text (equal for a caret).
     pub edit_range: Option<[usize; 2]>,
+    /// On the focused text field, unless secure: active IME composition byte range `[start, end]`
+    /// inside the field's display text (`None` when not composing).
+    pub preedit_range: Option<[usize; 2]>,
+    /// Horizontal scroll offset in logical points of a focused single-line text field (`0.0`
+    /// when un-scrolled, blurred, secure, or not a single-line field).
+    pub single_line_scroll: f32,
     /// Dragging it starts an OS drag ([`El::drag_out`]).
     pub drag_out: bool,
     /// Its tooltip and accessibility help ([`El::help`]).
@@ -432,7 +438,7 @@ impl RuntimeCore {
                     in_growing_row |= self.motion.grows.get(&p.id).is_some_and(|g| g.moving());
                     j = pi;
                 }
-                let secure = n.is_secure();
+                let secure = self.tree.node_is_secure(i);
                 let text_size = (!secure).then(|| {
                     let spec = n.text_spec()?;
                     if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
@@ -479,7 +485,7 @@ impl RuntimeCore {
                     key: n.key.as_deref().map(str::to_owned),
                     test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                     role: n.role(),
-                    label: n.label.as_deref().map(str::to_owned),
+                    label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
                     text: match &n.text() {
                         Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
@@ -538,10 +544,16 @@ impl RuntimeCore {
                     scrolled,
                     live_intent,
                     caret: self.caret_rect(&self.tree.nodes, i),
-                    edit_range: n.input.as_ref().filter(|inp| inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
+                        let (p, _) = inp.edit.preedit()?;
+                        let start = inp.edit.display_preedit_start();
+                        Some([start, start + p.len()])
+                    }),
+                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && inp.edit.focused && !inp.edit.is_secure()).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
                     drag_out: n.handlers.drag_out.is_some(),
-                    help: self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned()),
-                    description: n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned),
+                    help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
+                    description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
                     selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
                         let (a, b) = selectable::range_in(&sel_ranges, i)?;
                         t.copy_slice(a as u32, b as u32)
@@ -575,7 +587,7 @@ impl RuntimeCore {
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
-                revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, drag_out: false,
+                revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, preedit_range: None, single_line_scroll: 0.0, drag_out: false,
                 help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, stuck_xy: [0.0; 2], material_fallback: false,
             });
         }
@@ -584,11 +596,24 @@ impl RuntimeCore {
         elements
     }
 
-    pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+    /// Runs queued pick/element/damage/GPU reads and returns whether any callback dirtied commit.
+    #[inline]
+    pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        let Some(cold) = tx.cold() else { return false };
+        if cold.pick_reads.is_empty() && cold.highlight_reads.is_empty() && cold.gpu_resource_reads.is_empty() {
+            return false;
+        }
+        self.run_pick_reads_cold(app, tx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_pick_reads_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
         self.capture_highlight_read_anchors(tx);
         let mut elements: Option<Vec<ElementInfo>> = None;
         let mut frame_damage: Option<FrameDamage> = None;
         let mut ran_shared = false;
+        let mut dirtied = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
             // earlier `Tx::minimize`), while scoping `live_only`/`local_only` (and restoring commit
@@ -634,19 +659,23 @@ impl RuntimeCore {
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
             (tx.live_only, tx.local_only) = (outer.0, outer.1);
-            if !ok { ran_shared = true; break; }
+            if !ok { ran_shared = true; dirtied = true; break; }
             if ran_cb {
                 if cb_live { (tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion) = (outer.2, outer.3, outer.4, outer.5, outer.6); }
-                else { self.commit.dirty = true; }
+                else { self.commit.dirty = true; dirtied = true; }
                 if !stayed_local { ran_shared = true; }
             }
         }
+        let had_gpu = !self.host.companion.gpu_resources_hosted()
+            && tx.cold().is_some_and(|cold| !cold.gpu_resource_reads.is_empty());
         self.run_headless_gpu_resource_reads(app, tx, &mut ran_shared);
+        dirtied |= had_gpu;
         if ran_shared { app.notify_state_changed(); }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
         self.capture_highlight_read_anchors(tx);
         let again = tx.take_cold(|cold| &mut cold.pick_reads);
         if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
+        dirtied
     }
 
     /// The presented rotation, scale and shadows of the element keyed `key`, exiting or not, as

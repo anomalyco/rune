@@ -17,6 +17,12 @@ struct ExportPlan {
     playground_stage: bool,
 }
 
+#[cold]
+#[inline(never)]
+fn export_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 fn prepare_export(spec_size: (f32, f32), args: &Args) -> Result<ExportPlan, String> {
     let out = args.html.clone().expect("--html");
     let base_size = args.stage.or(args.size).unwrap_or(spec_size);
@@ -27,7 +33,7 @@ fn prepare_export(spec_size: (f32, f32), args: &Args) -> Result<ExportPlan, Stri
     let scale = args.scale.unwrap_or(2.0);
     let dark = args.theme.as_deref() != Some("light");
     let template = match &args.html_template {
-        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("--html-template {}: {e}", path.display()))?,
+        Some(path) => std::fs::read_to_string(path).map_err(|e| export_err(format_args!("--html-template {}: {e}", path.display())))?,
         None => DEFAULT_TEMPLATE.to_owned(),
     };
     Ok(ExportPlan { out, widths, height, scale, dark, template, playground_stage: args.playground.is_some() })
@@ -84,7 +90,7 @@ fn export_core(
         taken.push((w, nodes));
     }
     let (body, css, count) = page_with_count(&taken);
-    std::fs::write(&plan.out, fill(&plan.template, &css, &body)).map_err(|e| format!("--html {}: {e}", plan.out.display()))?;
+    std::fs::write(&plan.out, fill(&plan.template, &css, &body)).map_err(|e| export_err(format_args!("--html {}: {e}", plan.out.display())))?;
     eprintln!("rune: wrote {} ({count} elements, widths {:?})", plan.out.display(), plan.widths);
     Ok(())
 }
@@ -108,14 +114,16 @@ pub(crate) fn settle_core(core: &mut crate::runtime::RuntimeCore, app: &mut dyn 
 /// `<!-- rune:body -->`; without those markers, before `</head>` and after `<body…>`.
 pub(crate) fn fill(template: &str, css: &str, body: &str) -> String {
     let style = ["<style data-rune-static>", css, "</style>"].concat();
-    let with_css = if template.contains(CSS_MARK) {
-        template.replacen(CSS_MARK, &style, 1)
+    let with_css = if let Some(at) = template.find(CSS_MARK) {
+        [&template[..at], style.as_str(), &template[at + CSS_MARK.len()..]].concat()
     } else if let Some(at) = template.find("</head>") {
         [&template[..at], style.as_str(), &template[at..]].concat()
     } else {
         [style.as_str(), template].concat()
     };
-    if with_css.contains(BODY_MARK) { return with_css.replacen(BODY_MARK, body, 1); }
+    if let Some(at) = with_css.find(BODY_MARK) {
+        return [&with_css[..at], body, &with_css[at + BODY_MARK.len()..]].concat();
+    }
     let at = with_css.find("<body").and_then(|b| with_css[b..].find('>').map(|e| b + e + 1));
     match at {
         Some(at) => [&with_css[..at], body, &with_css[at..]].concat(),

@@ -521,6 +521,7 @@ pub struct TextSystem {
     system_faces: system_weight::Faces,
     /// Localized and alternate family-name aliases mapping into `font_cx.collection`.
     family_aliases: fonts::aliases::FamilyAliases,
+    /// Cached resolved base family stacks and reusable per-shape scratch buffers (`layout::shape_styles`).
     family_stacks: layout::shape_styles::FamilyStackCache,
     feature_cache: layout::span::FeatureCache,
     /// Installed families looked up by name (`load_installed`), lowercase.

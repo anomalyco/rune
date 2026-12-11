@@ -86,8 +86,33 @@ pub struct PlacedLineWidget {
     pub height: f32,
 }
 
+/// Process-monotonic non-zero identity of a [`ParagraphLayout`], preventing heap-address ABA
+/// across commits without pinning an `Rc` in per-commit scratch buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ParagraphLayoutId(std::num::NonZeroU64);
+
+impl ParagraphLayoutId {
+    /// Allocates the next non-zero process-wide id.
+    pub(super) fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let raw = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nz = std::num::NonZeroU64::new(raw).unwrap_or_else(|| {
+            let retry = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::num::NonZeroU64::new(retry).unwrap_or(std::num::NonZeroU64::MIN)
+        });
+        Self(nz)
+    }
+
+    #[inline]
+    pub(super) const fn get(self) -> std::num::NonZeroU64 {
+        self.0
+    }
+}
+
 /// A by-paragraph field's paragraphs, top to bottom, in device px.
 pub struct ParagraphLayout {
+    /// Process-monotonic non-zero identity stamped on every built, filled, or re-proven layout.
+    pub(super) id: ParagraphLayoutId,
     pub paragraphs: Vec<Paragraph>,
     /// Placed full-width block widgets (`El::line_widget`), empty when none are attached.
     pub line_widgets: Vec<PlacedLineWidget>,
@@ -129,6 +154,14 @@ pub struct ParagraphLayout {
 }
 
 impl ParagraphLayout {
+    /// Process-monotonic non-zero identity of this layout, stamped whenever a layout is built,
+    /// filled (`fill_paragraphs`), or updated (`with_span_proof`).
+    #[inline]
+    #[doc(hidden)]
+    pub const fn id(&self) -> std::num::NonZeroU64 {
+        self.id.get()
+    }
+
     /// Whether some of its paragraphs wait to be shaped.
     pub fn waiting(&self) -> bool {
         self.lazy.is_some()
@@ -183,13 +216,13 @@ impl ParagraphLayout {
     }
 
     pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
-        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, span_proof, keyed } = self;
-        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: keyed.clone() }
+        let Self { id: _, paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, span_proof, keyed } = self;
+        Self { id: ParagraphLayoutId::next(), paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: keyed.clone() }
     }
 
     pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
-        let Self { paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
-        Self { paragraphs: paragraphs.clone(), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: *shaped_epoch, newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
+        let Self { id: _, paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
+        Self { id: ParagraphLayoutId::next(), paragraphs: paragraphs.clone(), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: *shaped_epoch, newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
     }
 
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)

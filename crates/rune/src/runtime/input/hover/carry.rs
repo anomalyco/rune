@@ -1,6 +1,6 @@
 //! Carries pre-commit hover flips across a tree-mutating commit so surviving elements start
 //! their hover visuals on the input frame instead of waiting for `finish_paint_frame`.
-use super::hold::hover_scale_anim;
+use super::hold::{FlipKind, hover_scale_anim, track_active_id};
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -55,20 +55,25 @@ impl RuntimeCore {
             self.pointer.hover_hold.flips = flips;
             return;
         }
-        let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
-        let tracked = self.within_tracked();
-        if tracked {
-            self.within_next(top, &mut within);
-        }
-        let captured = self.hover_captured_path();
-        let hovered = (!self.pointer.left())
-            .then_some(self.pointer.pos)
-            .flatten()
-            .filter(|_| self.pointer.hover_may_hold())
-            .and_then(|(x, y)| self.hover_target(top, x, y))
-            .filter(|&i| self.capture_allows_hovered(i, captured));
-        let held = self.decide_hold(hovered, tracked.then_some(&within), Some(&flips), top);
-        self.pointer.hover_hold.within = within;
+        let held = if self.pointer.is_touch_input() || !self.pointer.hover_may_hold() || !self.layout_moving() {
+            false
+        } else {
+            let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
+            let tracked = self.within_tracked();
+            if tracked {
+                self.within_next(top, &mut within);
+            }
+            let captured = self.hover_captured_path();
+            let hovered = (!self.pointer.left())
+                .then_some(self.pointer.pos)
+                .flatten()
+                .filter(|_| self.pointer.hover_may_hold())
+                .and_then(|(x, y)| self.hover_target(top, x, y))
+                .filter(|&i| self.capture_allows_hovered(i, captured));
+            let h = self.decide_hold(hovered, tracked.then_some(&within), Some(&flips), top);
+            self.pointer.hover_hold.within = within;
+            h
+        };
 
         let mut unseen: Option<Vec<bool>> = None;
         let mut carried = std::mem::take(&mut self.pointer.hover_hold.carried.flips);
@@ -103,6 +108,7 @@ impl RuntimeCore {
 
     /// Applies hover flips carried across a tree-mutating commit by `NodeId` to surviving nodes,
     /// before motion steps and paint samples the frame.
+    #[inline]
     pub(in crate::runtime) fn land_carried_interaction(&mut self) {
         if self.tree.built_matches() {
             if self.pointer.hover_hold.carried.ready {

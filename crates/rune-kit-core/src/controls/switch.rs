@@ -99,7 +99,8 @@ impl Switch {
             (false, false) => self.compact_control(k),
         };
         let control = k.disabled_dim(control, disabled && !self.standard);
-        let control = k.focus_ring_state(control, 2.0, 2.0, self.state == State::Focus);
+        let fr = k.focus_ring_metrics();
+        let control = k.focus_ring_state(control, fr.width, fr.offset, self.state == State::Focus);
         // The switch's label, description and on state say what its text and track show.
         let (lf, lc) = if self.standard {
             (k.ty.text_small.lh(k.text_size(16.0)), c.std_text)

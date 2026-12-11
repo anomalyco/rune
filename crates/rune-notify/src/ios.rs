@@ -17,34 +17,29 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char};
 use std::ptr;
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use block2::{Block, RcBlock};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
-use objc2::{class, msg_send, sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{class, msg_send};
 
-use super::ios_format::{
-    self, ACTIONS_MAX, AUTH_OPTIONS, BadgeStrategy, CATEGORIES_MAX, CategoryRing,
-};
-use super::{Action, Click, Notification, Permission};
+use super::ios_format::{self, ACTIONS_MAX, AUTH_OPTIONS, CATEGORIES_MAX, CategoryRing};
+use super::{Action, Notification, Permission};
+
+mod badge;
+mod delegate;
+
+pub(super) use self::badge::{app_focused, set_badge};
+pub(super) use self::delegate::install_delegate;
 
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {}
-
-unsafe extern "C" {
-    static _dispatch_main_q: u8;
-    fn dispatch_async_f(
-        queue: *const u8,
-        context: *mut c_void,
-        work: extern "C" fn(*mut c_void),
-    );
-}
 
 pub(super) fn bundled() -> bool {
     // SAFETY: `NSBundle.mainBundle`, `bundleIdentifier`, and `bundlePath` are thread-safe
@@ -328,281 +323,4 @@ pub(super) fn remove(ids: &[&str]) {
         let _: () = msg_send![center, removeDeliveredNotificationsWithIdentifiers: array];
         let _: () = msg_send![center, removePendingNotificationRequestsWithIdentifiers: array];
     });
-}
-
-/// Extracts a [`Click`] and optional response deduplication key from a `UNNotificationResponse`.
-/// Returns `None` for dismiss actions or malformed null responses.
-unsafe fn click_and_key(response: *mut AnyObject) -> Option<(Click, Option<String>)> {
-    if response.is_null() {
-        return None;
-    }
-    // SAFETY: caller passes a live `UNNotificationResponse` inside an autorelease pool; every
-    // intermediate pointer is checked for null and `isKindOfClass:` guards `NSString` /
-    // `UNTextInputNotificationResponse` accesses.
-    unsafe {
-        let notification: *mut AnyObject = msg_send![response, notification];
-        if notification.is_null() {
-            return None;
-        }
-        let request: *mut AnyObject = msg_send![notification, request];
-        if request.is_null() {
-            return None;
-        }
-        let id = string(msg_send![request, identifier]).unwrap_or_default();
-        let date_secs: Option<f64> = {
-            let has_date: bool = msg_send![notification, respondsToSelector: sel!(date)];
-            if has_date {
-                let date: *mut AnyObject = msg_send![notification, date];
-                if date.is_null() {
-                    None
-                } else {
-                    let t: f64 = msg_send![date, timeIntervalSinceReferenceDate];
-                    Some(t)
-                }
-            } else {
-                None
-            }
-        };
-        let content: *mut AnyObject = msg_send![request, content];
-        let info: *mut AnyObject =
-            if content.is_null() { ptr::null_mut() } else { msg_send![content, userInfo] };
-        let mut pairs = Vec::new();
-        if !info.is_null() {
-            let keys: *mut AnyObject = msg_send![info, allKeys];
-            if !keys.is_null() {
-                let n: usize = msg_send![keys, count];
-                let str_cls = class!(NSString);
-                for i in 0..n {
-                    let key: *mut AnyObject = msg_send![keys, objectAtIndex: i];
-                    if key.is_null() {
-                        continue;
-                    }
-                    let key_is_str: bool = msg_send![key, isKindOfClass: str_cls];
-                    if !key_is_str {
-                        continue;
-                    }
-                    let value: *mut AnyObject = msg_send![info, objectForKey: key];
-                    if value.is_null() {
-                        continue;
-                    }
-                    let val_is_str: bool = msg_send![value, isKindOfClass: str_cls];
-                    if val_is_str {
-                        pairs.push((
-                            string(key).unwrap_or_default(),
-                            string(value).unwrap_or_default(),
-                        ));
-                    }
-                }
-            }
-        }
-        let action = string(msg_send![response, actionIdentifier]);
-        let user_text = if action.as_deref().is_some_and(ios_format::is_custom_action) {
-            AnyClass::get(c"UNTextInputNotificationResponse").and_then(|text_cls| {
-                let typed: bool = msg_send![response, isKindOfClass: text_cls];
-                if typed { string(msg_send![response, userText]) } else { None }
-            })
-        } else {
-            None
-        };
-        let click = ios_format::build_click(id, pairs, action.as_deref(), user_text)?;
-        let dedup_key = ios_format::response_dedup_key(&click.id, click.action(), date_secs);
-        Some((click, dedup_key))
-    }
-}
-
-extern "C" fn did_receive(
-    _this: *mut AnyObject,
-    _cmd: Sel,
-    _center: *mut AnyObject,
-    response: *mut AnyObject,
-    done: &Block<dyn Fn()>,
-) {
-    // Always invoke `done` even if parsing or the user's handler panics; iOS penalizes or kills
-    // apps that abandon a notification response completion handler.
-    super::caught("a notification callback", (), || {
-        // SAFETY: `UNUserNotificationCenter` passes a live `UNNotificationResponse` (or null in
-        // synthetic calls); `click_and_key` checks null and runs inside this autorelease pool.
-        let parsed = objc2::rc::autoreleasepool(|_| unsafe { click_and_key(response) });
-        if let Some((click, dedup_key)) = parsed {
-            super::deliver_or_buffer(click, dedup_key);
-        }
-    });
-    done.call(());
-}
-
-extern "C" fn will_present(
-    _this: *mut AnyObject,
-    _cmd: Sel,
-    _center: *mut AnyObject,
-    notification: *mut AnyObject,
-    done: &Block<dyn Fn(usize)>,
-) {
-    let (has_sound, has_badge) =
-        super::caught("a notification presentation callback", (false, false), || {
-            // SAFETY: `UNUserNotificationCenter` passes a live `UNNotification` (or null in
-            // synthetic calls); every pointer is checked for null before messaging.
-            unsafe {
-                if notification.is_null() {
-                    return (false, false);
-                }
-                let request: *mut AnyObject = msg_send![notification, request];
-                if request.is_null() {
-                    return (false, false);
-                }
-                let content: *mut AnyObject = msg_send![request, content];
-                if content.is_null() {
-                    return (false, false);
-                }
-                let sound: *mut AnyObject = msg_send![content, sound];
-                let badge: *mut AnyObject = msg_send![content, badge];
-                (!sound.is_null(), !badge.is_null())
-            }
-        });
-    done.call((ios_format::presentation_options(has_sound, has_badge),));
-}
-
-fn delegate_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        const NAME: &CStr = c"RuneIosNotificationDelegate";
-        if let Some(c) = AnyClass::get(NAME) {
-            return c;
-        }
-        let Some(mut b) = ClassBuilder::new(NAME, class!(NSObject)) else {
-            return AnyClass::get(NAME).unwrap_or_else(|| class!(NSObject));
-        };
-        if let Some(p) = AnyProtocol::get(c"UNUserNotificationCenterDelegate") {
-            b.add_protocol(p);
-        }
-        // SAFETY: both `did_receive` and `will_present` match the Objective-C ABI and parameter
-        // types of `UNUserNotificationCenterDelegate`'s optional selectors.
-        unsafe {
-            b.add_method(
-                sel!(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:),
-                did_receive as extern "C" fn(_, _, _, _, _),
-            );
-            b.add_method(
-                sel!(userNotificationCenter:willPresentNotification:withCompletionHandler:),
-                will_present as extern "C" fn(_, _, _, _, _),
-            );
-        }
-        b.register()
-    })
-}
-
-pub(super) fn install_delegate() {
-    static DELEGATE: Once = Once::new();
-    // SAFETY: `install_delegate` is gated on `bundled()`; `new` allocates a retained delegate
-    // kept alive for the process lifetime because `UNUserNotificationCenter` holds its delegate
-    // weakly.
-    DELEGATE.call_once(|| unsafe {
-        let delegate: *mut AnyObject = msg_send![delegate_class(), new];
-        if !delegate.is_null() {
-            let _: () = msg_send![center(), setDelegate: delegate];
-        }
-    });
-}
-
-pub(super) fn set_badge(count: u32) -> bool {
-    if !bundled() {
-        return false;
-    }
-    // SAFETY: gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    objc2::rc::autoreleasepool(|_| unsafe { set_badge_on(center(), count) })
-}
-
-unsafe fn set_badge_on(center: *mut AnyObject, count: u32) -> bool {
-    if center.is_null() {
-        return false;
-    }
-    let ns_count = ios_format::badge_count_to_nsinteger(count);
-    // SAFETY: `center` is a live `UNUserNotificationCenter`, and `NSThread.isMainThread` is
-    // thread-safe.
-    let (supports_un, is_main): (bool, bool) = unsafe {
-        let supports: bool =
-            msg_send![center, respondsToSelector: sel!(setBadgeCount:withCompletionHandler:)];
-        let main: bool = msg_send![class!(NSThread), isMainThread];
-        (supports, main)
-    };
-    match ios_format::select_badge_strategy(supports_un, is_main) {
-        BadgeStrategy::UserNotificationCenter => {
-            // SAFETY: verified `respondsToSelector:` for iOS 16+
-            // `setBadgeCount:withCompletionHandler:`, which accepts a nullable completion block
-            // and is safe to call from any thread.
-            unsafe {
-                let _: () = msg_send![
-                    center,
-                    setBadgeCount: ns_count,
-                    withCompletionHandler: ptr::null::<Block<dyn Fn(*mut AnyObject)>>()
-                ];
-            }
-            true
-        }
-        BadgeStrategy::UiApplicationMainThread => {
-            // SAFETY: verified `NSThread.isMainThread == true`.
-            unsafe { set_ui_application_badge(ns_count) }
-        }
-        BadgeStrategy::UiApplicationDispatchMain => {
-            let ctx = Box::into_raw(Box::new(ns_count)).cast::<c_void>();
-            // SAFETY: `_dispatch_main_q` is libdispatch's static main queue; `ctx` is a heap
-            // allocation reclaimed once by `apply_ui_application_badge`.
-            unsafe {
-                dispatch_async_f(&raw const _dispatch_main_q, ctx, apply_ui_application_badge);
-            }
-            true
-        }
-    }
-}
-
-extern "C" fn apply_ui_application_badge(ctx: *mut c_void) {
-    super::caught("an iOS badge callback", (), || {
-        if ctx.is_null() {
-            return;
-        }
-        // SAFETY: `ctx` was produced by `Box::into_raw(Box::new(ns_count))` in `set_badge_on`, and
-        // libdispatch runs this callback on UIKit's main thread.
-        let ns_count = unsafe { *Box::from_raw(ctx.cast::<isize>()) };
-        // SAFETY: executing on UIKit's main queue.
-        let _applied = unsafe { set_ui_application_badge(ns_count) };
-    });
-}
-
-unsafe fn set_ui_application_badge(ns_count: isize) -> bool {
-    let Some(app_cls) = AnyClass::get(c"UIApplication") else {
-        return false;
-    };
-    // SAFETY: caller guarantees execution on UIKit's main thread; `sharedApplication` returns the
-    // singleton `UIApplication` or null before `UIApplicationMain`.
-    unsafe {
-        let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
-        if app.is_null() {
-            return false;
-        }
-        let _: () = msg_send![app, setApplicationIconBadgeNumber: ns_count];
-        true
-    }
-}
-
-pub(super) fn app_focused() -> bool {
-    if !bundled() {
-        return false;
-    }
-    // SAFETY: `NSThread.isMainThread` is thread-safe; `UIApplication.sharedApplication` and
-    // `applicationState` are only queried on UIKit's main thread.
-    unsafe {
-        let is_main: bool = msg_send![class!(NSThread), isMainThread];
-        if !is_main {
-            return false;
-        }
-        let Some(app_cls) = AnyClass::get(c"UIApplication") else {
-            return false;
-        };
-        let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
-        if app.is_null() {
-            return false;
-        }
-        let state: isize = msg_send![app, applicationState];
-        ios_format::is_app_active(state)
-    }
 }

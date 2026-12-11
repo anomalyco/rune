@@ -13,6 +13,8 @@ use crate::runtime::semantic::SemanticView;
 use crate::runtime::{caret_index, text_origin};
 use crate::text::TextFlow;
 
+#[cfg(test)]
+mod custom_tests;
 mod long_field;
 #[cfg(test)]
 mod long_field_tests;

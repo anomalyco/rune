@@ -93,6 +93,7 @@ impl Renderer {
             .as_mut()
             .map_or_else(Vec::new, |b| std::mem::take(&mut b.surface_positions));
         surface_positions.clear();
+        #[cfg(feature = "media")]
         if let Some(s) = &self.surfaces {
             surface_positions.extend((0..s.len()).map(|i| s.before_instance(i)));
         }

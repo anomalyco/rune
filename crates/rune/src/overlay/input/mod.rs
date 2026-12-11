@@ -179,10 +179,33 @@ impl OverlayCore {
         Some((w, h))
     }
 
+    /// Drains any runtime [`Tx::prewarm_shader`] / [`Tx::prewarm_shaders`] requests, merges them
+    /// into this overlay's retained prewarm list, and kicks off immediate off-thread compilation
+    /// when a live GPU renderer is attached.
+    pub(in crate::overlay) fn apply_prewarm_shaders(&mut self, rt: &RuntimeCore) {
+        let prewarm = rt.take_prewarm_shaders();
+        if prewarm.is_empty() {
+            return;
+        }
+        let changed = rune_render::element_shader::merge_prewarm_specs(
+            &mut self.prewarm_shaders,
+            prewarm.iter().cloned(),
+        );
+        if let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut()) {
+            if changed {
+                renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
+            }
+            for spec in &prewarm {
+                renderer.prewarm_shader(&gpu.device, spec);
+            }
+        }
+    }
+
     /// What a step asked of a window: dropped, except a content-sized overlay takes any
     /// pending content size not already consumed in the same frame by `take_live_fit_resize`.
     /// A hidden overlay records it for its next show; a shown one queues it.
     pub(in crate::overlay) fn take_window_requests(&mut self, rt: &mut RuntimeCore) {
+        self.apply_prewarm_shaders(rt);
         let Some(raw) = drop_window_requests(rt) else {
             return;
         };

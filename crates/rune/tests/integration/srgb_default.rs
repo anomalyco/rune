@@ -2,17 +2,23 @@
 //! default, matching `App` windows within 1 LSB; linear light is available via explicit opt-in
 //! (`OFFSCREEN_FORMAT_LINEAR` + `set_srgb_blend(false)`), and HDR (`Rgba16Float`) targets stay linear.
 
+#[cfg(feature = "media")]
 use rune::color::hex;
+#[cfg(feature = "media")]
 use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, SurfaceRenderer, Transfer};
 use rune::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use rune::text::TextSystem;
-use rune::{App, AppSpec, Color, Cx, El, Env, NativeSurface, Runtime, SurfaceFit, col, el, row};
+#[cfg(feature = "media")]
+use rune::{App, AppSpec, Color, Cx, El, NativeSurface, SurfaceFit, col, row};
+use rune::{Env, Runtime, el};
 
+#[cfg(feature = "media")]
 fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let at = ((y * width + x) * 4) as usize;
     [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
 }
 
+#[cfg(feature = "media")]
 fn near(got: [u8; 4], want: [u8; 4], label: &str) {
     assert!(
         got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1),
@@ -20,6 +26,7 @@ fn near(got: [u8; 4], want: [u8; 4], label: &str) {
     );
 }
 
+#[cfg(feature = "media")]
 fn snap_app<S: 'static>(app: App<S>, name: &str) -> Vec<u8> {
     let dir = std::env::temp_dir().join(format!("rune-srgb-default-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -35,6 +42,7 @@ fn snap_app<S: 'static>(app: App<S>, name: &str) -> Vec<u8> {
     buf
 }
 
+#[cfg(feature = "media")]
 fn low_alpha_and_video_view(video: &NativeSurface, _: &mut Cx<NativeSurface>) -> El {
     let light_bg = hex("#F7F8FA").unwrap();
     let dark_bg = hex("#2B2D30").unwrap();
@@ -57,6 +65,7 @@ fn low_alpha_and_video_view(video: &NativeSurface, _: &mut Cx<NativeSurface>) ->
         )
 }
 
+#[cfg(feature = "media")]
 fn bt709_surface() -> NativeSurface {
     let surface = NativeSurface::new();
     let (w, h) = (16usize, 16usize);
@@ -101,12 +110,16 @@ fn defaults_blend_in_srgb_and_hdr_stays_linear() {
     assert!(!Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb).srgb_blend());
     assert!(!Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float).srgb_blend(), "HDR Rgba16Float stays linear");
 
-    assert!(SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT).srgb_blend());
-    assert!(SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).srgb_blend());
-    assert!(!SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR).srgb_blend());
-    assert!(!SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float).srgb_blend(), "HDR SurfaceRenderer stays linear");
+    #[cfg(feature = "media")]
+    {
+        assert!(SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT).srgb_blend());
+        assert!(SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).srgb_blend());
+        assert!(!SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR).srgb_blend());
+        assert!(!SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float).srgb_blend(), "HDR SurfaceRenderer stays linear");
+    }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn default_offscreen_matches_app_window_within_1_lsb() {
     let Some(gpu) = Gpu::test_headless() else { return };
@@ -134,6 +147,7 @@ fn default_offscreen_matches_app_window_within_1_lsb() {
     near(pixel(&offscreen, w, 80, 16), [70, 70, 70, 255], "BT.709 video luma 54 in default sRGB");
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn explicit_linear_opt_in_matches_app_linear_within_1_lsb() {
     let Some(gpu) = Gpu::test_headless() else { return };

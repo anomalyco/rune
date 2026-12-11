@@ -239,7 +239,7 @@ fn exact_shape(c: &mut Cur) -> Option<(Option<String>, NodeShape)> {
         if c.eat(open) {
             let end = find_close(c.rest(), "[", "]")?;
             let inner = &c.rest()[..end];
-            let close = inner.chars().last().filter(|&ch| ch == '/' || ch == '\\')?;
+            let close = inner.chars().next_back().filter(|&ch| ch == '/' || ch == '\\')?;
             let label = clean_quoted(&inner[..inner.len() - 1]);
             c.i += end + 1;
             let kind = match (open, close) {

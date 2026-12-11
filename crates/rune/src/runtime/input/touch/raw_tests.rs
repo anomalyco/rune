@@ -867,11 +867,7 @@ fn declined_on_touch_preserves_pointer_telemetry_for_press_drag_and_long_press_d
     rt.touch_with_metrics(12, TouchPhase::Moved, 160.0, 50.0, 0.12, Some(m_d1));
     rt.touch_with_metrics(12, TouchPhase::Ended, 175.0, 50.0, 0.14, Some(m_d2));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.drags, vec![
-        (Phase::Down, PointerKind::Touch, 12, Some(m_d0), true),
-        (Phase::Move, PointerKind::Touch, 12, Some(m_d1), true),
-        (Phase::Up, PointerKind::Touch, 12, Some(m_d2), true),
-    ]);
+    assert_eq!(rt.state.drags, vec![(Phase::Down, PointerKind::Touch, 12, Some(m_d0), true), (Phase::Move, PointerKind::Touch, 12, Some(m_d1), true), (Phase::Move, PointerKind::Touch, 12, Some(m_d2), true), (Phase::Up, PointerKind::Touch, 12, Some(m_d2), true)]);
 
     // 3. Declined on_touch -> on_long_press_drag preserves telemetry on Down (hold fire), Move, Up.
     let m_lp0 = PointerMetrics::new().with_pressure(0.55).with_contact_size(13.0, 12.0);
@@ -886,11 +882,7 @@ fn declined_on_touch_preserves_pointer_telemetry_for_press_drag_and_long_press_d
     rt.touch_with_metrics(13, TouchPhase::Moved, 280.0, 60.0, 0.52, Some(m_lp1));
     rt.touch_with_metrics(13, TouchPhase::Ended, 290.0, 65.0, 0.55, Some(m_lp2));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.lp_drags, vec![
-        (Phase::Down, PointerKind::Touch, 13, Some(m_lp0), true),
-        (Phase::Move, PointerKind::Touch, 13, Some(m_lp1), true),
-        (Phase::Up, PointerKind::Touch, 13, Some(m_lp2), true),
-    ]);
+    assert_eq!(rt.state.lp_drags, vec![(Phase::Down, PointerKind::Touch, 13, Some(m_lp0), true), (Phase::Move, PointerKind::Touch, 13, Some(m_lp1), true), (Phase::Move, PointerKind::Touch, 13, Some(m_lp2), true), (Phase::Up, PointerKind::Touch, 13, Some(m_lp2), true)]);
     assert_eq!(rt.state.raw_claimed.len(), 1);
     assert_eq!((rt.state.raw_claimed[0].id, rt.state.raw_claimed[0].metrics()), (14, Some(m_raw)));
 }
@@ -936,11 +928,7 @@ fn fifo_queued_token_zero_touch_preserves_pointer_telemetry() {
     rt.touch_with_metrics(21, TouchPhase::Moved, 70.0, 40.0, 0.02, Some(m1));
     rt.touch_with_metrics(21, TouchPhase::Ended, 80.0, 40.0, 0.03, Some(m2));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.drags, vec![
-        (Phase::Down, PointerKind::Touch, 21, Some(m0), true),
-        (Phase::Move, PointerKind::Touch, 21, Some(m1), true),
-        (Phase::Up, PointerKind::Touch, 21, Some(m2), true),
-    ]);
+    assert_eq!(rt.state.drags, vec![(Phase::Down, PointerKind::Touch, 21, Some(m0), true), (Phase::Move, PointerKind::Touch, 21, Some(m1), true), (Phase::Move, PointerKind::Touch, 21, Some(m2), true), (Phase::Up, PointerKind::Touch, 21, Some(m2), true)]);
     assert_eq!(rt.state.raw.len(), 1);
     assert_eq!((rt.state.raw[0].id, rt.state.raw[0].metrics()), (22, Some(m_raw)));
 

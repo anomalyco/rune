@@ -443,10 +443,7 @@ fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {
             rt.primary_read_result(id, text);
             true
         }
-        Reply::CopyImage { id, result } => {
-            rt.copy_image_result(id, result);
-            true
-        }
+        Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
         Reply::Formats { id, formats } => {
             rt.formats_result(id, formats);
             true

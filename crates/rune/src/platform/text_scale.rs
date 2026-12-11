@@ -15,6 +15,16 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(any(test, target_os = "linux"))]
+mod linux_display;
+#[cfg(target_os = "windows")]
+mod win;
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) use linux_display::LinuxDisplayState;
+
 /// Default text-size scale factor when no OS preference or preset is active.
 pub(crate) const DEFAULT: f32 = 1.0;
 /// Lower bound for a sanitized text-size scale factor (covers Chrome's minimum font size and iOS XS).
@@ -194,122 +204,6 @@ pub(crate) fn resolve_linux_scale(
     if xft_scales_window { DEFAULT } else { clean }
 }
 
-/// Lock-free tracker for the active Linux display backend and whether X11 `Xft/DPI` / `Xft.dpi`
-/// is currently folded into `winit`'s `window.scale_factor()`.
-#[cfg(any(test, target_os = "linux"))]
-pub(crate) struct LinuxDisplayState {
-    display: std::sync::atomic::AtomicU8,
-    xft_dpi: std::sync::atomic::AtomicU8,
-}
-
-#[cfg(any(test, target_os = "linux"))]
-impl LinuxDisplayState {
-    const DISPLAY_UNKNOWN: u8 = 0;
-    const DISPLAY_WAYLAND: u8 = 1;
-    const DISPLAY_X11: u8 = 2;
-
-    const XFT_UNKNOWN: u8 = 0;
-    const XFT_ABSENT: u8 = 1;
-    const XFT_ACTIVE: u8 = 2;
-
-    pub(crate) const fn new() -> Self {
-        Self {
-            display: std::sync::atomic::AtomicU8::new(Self::DISPLAY_UNKNOWN),
-            xft_dpi: std::sync::atomic::AtomicU8::new(Self::XFT_UNKNOWN),
-        }
-    }
-
-    pub(crate) fn display(&self) -> LinuxDisplay {
-        match self.display.load(std::sync::atomic::Ordering::Acquire) {
-            Self::DISPLAY_WAYLAND => LinuxDisplay::Wayland,
-            Self::DISPLAY_X11 => LinuxDisplay::X11,
-            _ => LinuxDisplay::Unknown,
-        }
-    }
-
-    pub(crate) fn set_display(
-        &self,
-        wayland: bool,
-        left_to_app: bool,
-        winit_scale_override: bool,
-        read_xft_dpi: impl FnOnce() -> Option<f64>,
-    ) {
-        use std::sync::atomic::Ordering;
-        if wayland {
-            self.xft_dpi.store(Self::XFT_ABSENT, Ordering::Release);
-            self.display.store(Self::DISPLAY_WAYLAND, Ordering::Release);
-        } else {
-            self.xft_dpi.store(Self::XFT_UNKNOWN, Ordering::Release);
-            self.display.store(Self::DISPLAY_X11, Ordering::Release);
-            if !left_to_app {
-                self.refresh_x11_dpi(winit_scale_override, read_xft_dpi);
-            }
-        }
-    }
-
-    pub(crate) fn refresh_x11_dpi(
-        &self,
-        winit_scale_override: bool,
-        read_xft_dpi: impl FnOnce() -> Option<f64>,
-    ) {
-        use std::sync::atomic::Ordering;
-        if self.display() != LinuxDisplay::X11 || winit_scale_override {
-            self.xft_dpi.store(Self::XFT_ABSENT, Ordering::Release);
-            return;
-        }
-        let active = read_xft_dpi().is_some_and(|dpi| dpi.is_finite() && dpi > 0.0);
-        self.xft_dpi.store(if active { Self::XFT_ACTIVE } else { Self::XFT_ABSENT }, Ordering::Release);
-    }
-
-    pub(crate) fn resolve_current(
-        &self,
-        left_to_app: bool,
-        winit_scale_override: bool,
-        read_xft_dpi: impl FnOnce() -> Option<f64>,
-        read_os_scale: impl FnOnce() -> f32,
-    ) -> f32 {
-        use std::sync::atomic::Ordering;
-        if left_to_app {
-            return DEFAULT;
-        }
-        let disp = self.display();
-        if disp == LinuxDisplay::X11 {
-            if winit_scale_override {
-                self.xft_dpi.store(Self::XFT_ABSENT, Ordering::Release);
-            } else {
-                let active = match self.xft_dpi.load(Ordering::Acquire) {
-                    Self::XFT_ACTIVE => true,
-                    Self::XFT_ABSENT => false,
-                    _ => {
-                        self.refresh_x11_dpi(false, read_xft_dpi);
-                        self.xft_dpi.load(Ordering::Acquire) == Self::XFT_ACTIVE
-                    }
-                };
-                if active {
-                    return resolve_linux_scale(disp, Some(96.0), false, DEFAULT);
-                }
-            }
-        }
-        resolve_linux_scale(disp, None, winit_scale_override, read_os_scale())
-    }
-
-    pub(crate) fn resolve_cached(
-        &self,
-        left_to_app: bool,
-        read_os_scale: impl FnOnce() -> f32,
-    ) -> f32 {
-        use std::sync::atomic::Ordering;
-        if left_to_app {
-            return DEFAULT;
-        }
-        let disp = self.display();
-        if disp == LinuxDisplay::X11 && self.xft_dpi.load(Ordering::Acquire) == Self::XFT_ACTIVE {
-            return resolve_linux_scale(disp, Some(96.0), false, DEFAULT);
-        }
-        resolve_linux_scale(disp, None, false, read_os_scale())
-    }
-}
-
 #[cfg(target_os = "linux")]
 static LINUX_DISPLAY: LinuxDisplayState = LinuxDisplayState::new();
 
@@ -426,94 +320,6 @@ pub(crate) fn attach_windows_ui_settings(settings: &windows::UI::ViewManagement:
     win::attach_ui_settings(settings);
 }
 
-#[cfg(target_os = "windows")]
-mod win {
-    use std::sync::{Arc, Mutex, Weak, atomic::{AtomicU32, Ordering}};
-    use winit::window::Window;
-
-    use super::{DEFAULT, from_f64, from_windows_percent};
-
-    /// Cached scale factor stored as `f32::to_bits()`; `0` means not yet sampled.
-    static CACHED: AtomicU32 = AtomicU32::new(0);
-    static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
-
-    fn store(scale: f32) -> bool {
-        let bits = scale.to_bits();
-        let prev = CACHED.swap(bits, Ordering::AcqRel);
-        prev != 0 && prev != bits
-    }
-
-    fn read_registry() -> Option<f32> {
-        let key = windows_registry::CURRENT_USER.open("Software\\Microsoft\\Accessibility").ok()?;
-        let percent = key.get_u32("TextScaleFactor").ok()?;
-        from_windows_percent(percent)
-    }
-
-    pub(super) fn current() -> f32 {
-        let scale = read_registry().unwrap_or(DEFAULT);
-        CACHED.store(scale.to_bits(), Ordering::Release);
-        scale
-    }
-
-    pub(super) fn cached() -> f32 {
-        let bits = CACHED.load(Ordering::Acquire);
-        if bits == 0 { DEFAULT } else { f32::from_bits(bits) }
-    }
-
-    fn redraw_windows() {
-        let live: Vec<_> = {
-            let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-            windows.retain(|w| w.strong_count() > 0);
-            windows.iter().filter_map(Weak::upgrade).collect()
-        };
-        for window in live {
-            window.request_redraw();
-        }
-    }
-
-    /// Reads `Windows.UI.ViewManagement.UISettings::TextScaleFactor` directly.
-    #[cfg(test)]
-    pub(super) fn read_ui_settings() -> Option<f32> {
-        let settings = crate::platform::win32::winrt::shared_ui_settings()?;
-        settings.TextScaleFactor().ok().and_then(from_f64)
-    }
-
-    pub(super) fn follow(window: &Arc<Window>) {
-        let weak = Arc::downgrade(window);
-        let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        windows.retain(|w| w.strong_count() > 0);
-        if !windows.iter().any(|w| w.ptr_eq(&weak)) {
-            windows.push(weak);
-        }
-        drop(windows);
-        crate::platform::win32::winrt::ensure_ui_settings_watch();
-    }
-
-    pub(super) fn attach_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
-        use windows::Foundation::TypedEventHandler;
-        use windows::UI::ViewManagement::UISettings;
-        use windows::core::IInspectable;
-
-        if let Ok(factor) = settings.TextScaleFactor()
-            && let Some(scale) = from_f64(factor)
-            && store(scale)
-        {
-            redraw_windows();
-        }
-        let handler = TypedEventHandler::<UISettings, IInspectable>::new(|sender, _| {
-            if let Some(s) = sender.as_ref()
-                && let Ok(factor) = s.TextScaleFactor()
-                && let Some(scale) = from_f64(factor)
-                && store(scale)
-            {
-                redraw_windows();
-            }
-            Ok(())
-        });
-        settings.TextScaleFactorChanged(&handler).ok();
-    }
-}
-
 // ── Linux off-UI-thread fallback (when dbus is disabled or portal does not answer) ────────────────
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
@@ -604,130 +410,6 @@ unsafe fn gnome_text_scaling_factor() -> Option<f32> {
                 from_f64(get(settings, key))
             },
         )
-    }
-}
-
-// ── iOS Dynamic Type ──────────────────────────────────────────────────────────────────────────────
-
-#[cfg(target_os = "ios")]
-mod ios {
-    use std::ffi::{CStr, c_char};
-    use std::sync::{Arc, Mutex, Weak, atomic::{AtomicU32, Ordering}};
-
-    use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::{AnyClass, AnyObject}};
-    use objc2_foundation::NSString;
-
-    #[cfg(target_pointer_width = "64")]
-    type CgFloat = f64;
-    #[cfg(not(target_pointer_width = "64"))]
-    type CgFloat = f32;
-    use winit::window::Window;
-
-    use super::{DEFAULT, from_ios_body_points, from_ios_category};
-
-    static CACHED: AtomicU32 = AtomicU32::new(0);
-    static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
-    static WAKERS: Mutex<Vec<crate::Waker>> = Mutex::new(Vec::new());
-
-    fn read_dynamic_type() -> Option<f32> {
-        if MainThreadMarker::new().is_none() { return None; }
-        // Prefer UIFont's live body point size (follows Apple's Dynamic Type curve automatically),
-        // falling back to UIApplication.preferredContentSizeCategory.
-        // SAFETY: main thread checked above; runtime class lookup returns None if UIKit is not
-        // loaded; selectors match UIKit's public Objective-C API.
-        unsafe {
-            if let Some(font_cls) = AnyClass::get(c"UIFont") {
-                let style = NSString::from_str("UICTFontTextStyleBody");
-                let font: *mut AnyObject = msg_send![font_cls, preferredFontForTextStyle: &*style];
-                if !font.is_null() {
-                    let pt: CgFloat = msg_send![font, pointSize];
-                    if let Some(scale) = from_ios_body_points(pt as f64) {
-                        return Some(scale);
-                    }
-                }
-            }
-            if let Some(app_cls) = AnyClass::get(c"UIApplication") {
-                let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
-                if !app.is_null() {
-                    let cat: *mut AnyObject = msg_send![app, preferredContentSizeCategory];
-                    if !cat.is_null() {
-                        let utf8: *const c_char = msg_send![cat, UTF8String];
-                        if !utf8.is_null()
-                            && let Ok(s) = CStr::from_ptr(utf8).to_str()
-                            && let Some(scale) = from_ios_category(s)
-                        {
-                            return Some(scale);
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    pub(super) fn current() -> f32 {
-        let scale = read_dynamic_type().unwrap_or(DEFAULT);
-        CACHED.store(scale.to_bits(), Ordering::Release);
-        scale
-    }
-
-    pub(super) fn cached() -> f32 {
-        let bits = CACHED.load(Ordering::Acquire);
-        if bits == 0 { DEFAULT } else { f32::from_bits(bits) }
-    }
-
-    fn notify_all() {
-        let live_windows: Vec<_> = {
-            let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-            windows.retain(|w| w.strong_count() > 0);
-            windows.iter().filter_map(Weak::upgrade).collect()
-        };
-        for window in live_windows {
-            window.request_redraw();
-        }
-        let wakers: Vec<_> = WAKERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for wake in wakers {
-            wake();
-        }
-    }
-
-    fn ensure_observer() {
-        std::thread_local! {
-            static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
-        if MainThreadMarker::new().is_none() || WATCHING.with(|c| c.replace(true)) { return; }
-        let _ = current();
-        let block = block2::RcBlock::new(|_: *mut AnyObject| {
-            let scale = read_dynamic_type().unwrap_or(DEFAULT);
-            let bits = scale.to_bits();
-            let prev = CACHED.swap(bits, Ordering::AcqRel);
-            if prev != bits {
-                notify_all();
-            }
-        });
-        // SAFETY: main thread checked above; NSNotificationCenter.defaultCenter lives for the
-        // process, and the process-lifetime observer token is intentionally leaked like accent.rs.
-        unsafe {
-            let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else { return };
-            let center: Retained<AnyObject> = msg_send![center_cls, defaultCenter];
-            let name = NSString::from_str("UIContentSizeCategoryDidChangeNotification");
-            let token: Option<Retained<AnyObject>> = msg_send![&*center, addObserverForName: &*name,
-                object: std::ptr::null::<AnyObject>(), queue: std::ptr::null::<AnyObject>(), usingBlock: &*block];
-            std::mem::forget(token);
-        }
-    }
-
-    pub(super) fn follow(window: &Arc<Window>) {
-        let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        windows.retain(|w| w.strong_count() > 0);
-        windows.push(Arc::downgrade(window));
-        drop(windows);
-        ensure_observer();
-    }
-
-    pub(super) fn follow_waker(waker: crate::Waker) {
-        WAKERS.lock().unwrap_or_else(|e| e.into_inner()).push(waker);
-        ensure_observer();
     }
 }
 

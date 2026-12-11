@@ -1,0 +1,224 @@
+//! Text preparation for `flatten_node`: live-text conflicts, secure-text scrubbing, direction
+//! and shaping keys, and the measure key a text leaf is cached under.
+use super::*;
+
+#[inline(never)]
+fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'static str> {
+    if input.is_some() {
+        Some("it is an editable text field")
+    } else if t.redacted {
+        Some("it is marked `.secure()`")
+    } else if t.cold.positioned.is_some() {
+        Some("it is a `positioned_text` element")
+    } else if !t.spans.is_empty() {
+        Some("it has rich `.spans(..)`")
+    } else if t.reveal >= 0.0 {
+        Some("it has streaming `.reveal(..)`")
+    } else if t.cold.advance_in.is_some() {
+        Some("it uses `.advance_in(..)`")
+    } else if !t.cold.links.is_empty() {
+        Some("it has inline `.link(..)` spans")
+    } else if !t.cold.helps.is_empty() {
+        Some("it has `.text_help(..)` ranges")
+    } else if !t.cold.pills.is_empty() {
+        Some("it has inline `.pill(..)` chips")
+    } else if !t.cold.isolates.is_empty() {
+        Some("it has bidi `.isolate(..)` ranges")
+    } else if !t.cold.rings.is_empty() {
+        Some("it has span border rings")
+    } else if !t.cold.strikes.is_empty() {
+        Some("it has `.strike(..)` ranges")
+    } else if !t.cold.double_strikes.is_empty() {
+        Some("it has `.double_strike(..)` ranges")
+    } else if !t.cold.double_underlines.is_empty() {
+        Some("it has `.double_underline(..)` ranges")
+    } else if !t.cold.overlines.is_empty() {
+        Some("it has `.overline(..)` ranges")
+    } else if !t.cold.text_decorations.is_empty() {
+        Some("it has `.text_decoration(..)` ranges")
+    } else if !t.cold.span_boxes.is_empty() {
+        Some("it has `.span_box(..)` ranges")
+    } else if !t.cold.no_wrap_ranges.is_empty() {
+        Some("it has `.no_wrap_range(..)` ranges")
+    } else if !t.cold.case_ranges.is_empty() {
+        Some("it has `.text_case_range(..)` ranges")
+    } else if !t.cold.concealed.is_empty() {
+        Some("it has `.conceal(..)` ranges")
+    } else if !t.cold.replacements.is_empty() {
+        Some("it has `.replace_range(..)` ranges")
+    } else if !t.cold.span_styles.is_empty() {
+        Some("it has `.span_family(..)` or `.span_features(..)` ranges")
+    } else if !t.cold.highlights.is_empty() {
+        Some("it has `.text_highlight(..)` ranges")
+    } else if !t.cold.line_fills.is_empty() {
+        Some("it has `.line_fills(..)`")
+    } else if !t.cold.blocks.is_empty() {
+        Some("it has rich paragraph blocks")
+    } else if !t.cold.soft_breaks.is_empty() {
+        Some("it has soft line breaks")
+    } else if !t.cold.uncopied.is_empty() {
+        Some("it has `.uncopied(..)` ranges")
+    } else if !t.cold.a11y_replacements.is_empty() {
+        Some("it has `.a11y_replace(..)` or `.a11y_exclude(..)` ranges")
+    } else if t.cold.trailing_last_line.is_some() {
+        Some("it has `.trailing_on_last_line(..)`")
+    } else if !t.cold.line_widgets.is_empty() {
+        Some("it has `.line_widget(..)`")
+    } else if !t.cold.line_layouts.is_empty() {
+        Some("it has `.line_layouts(..)`")
+    } else if t.cold.text_columns.is_active() {
+        Some("it has `.text_columns(..)`")
+    } else {
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clear_live_text_conflict_cold(t: &mut crate::cold::SharedBox<TextSpec>, reason: &'static str) {
+    #[cfg(debug_assertions)]
+    crate::tooling::perf_warn::live_text_ignored(t.cold.live_source, reason);
+    #[cfg(not(debug_assertions))]
+    let _ = reason;
+    t.cold.live = None;
+    t.cold.live_reflow = false;
+    #[cfg(debug_assertions)]
+    {
+        t.cold.live_source = None;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn scrub_redacted_text_cold(t: &mut TextSpec, no_input: bool) {
+    // Rich links carry URLs and can expose them through hover, copy and tree children.
+    let keep_revealed_deco = no_input && t.cold.secure_revealed;
+    t.selectable = false;
+    if let Some(cold) = t.cold.get_mut_if_some() {
+        cold.text_indent = 0.0;
+        if cold.rare.get().is_some() {
+            let (strikes, highlights) = if keep_revealed_deco {
+                let rare = &mut *cold.rare;
+                (std::mem::take(&mut rare.strikes), std::mem::take(&mut rare.highlights))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            cold.clear_content_ranges(true);
+            if let Some(rare) = cold.rare.get_mut_if_some() {
+                rare.strikes = strikes;
+                rare.highlights = highlights;
+                rare.trailing_last_line = None;
+                rare.hanging_indent = crate::text::HangingIndent::None;
+                rare.line_layouts.clear();
+                rare.advance_in = None;
+                rare.live = None;
+                rare.live_reflow = false;
+            }
+        }
+    }
+}
+
+pub(super) fn prepare_text(
+    text: &mut Option<crate::cold::SharedBox<TextSpec>>,
+    input: Option<&InputSpec>,
+    scale: f32,
+    flow: Option<crate::el::Flow>,
+) -> (Option<u64>, bool) {
+    if let Some(t) = text
+        && let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow))
+        // A field Ctrl+Shift set reads that way, every line of it — unless byte-order mode locks LTR.
+        && let dir = if dir == crate::el::TextDir::ByteOrder {
+            dir
+        } else {
+            input.and_then(|i| i.edit.forced_dir()).map_or(dir, crate::el::TextDir::Fixed)
+        }
+        && t.dir() != dir
+    {
+        t.set_dir(dir);
+        t.clear_shape();
+    }
+    if let Some(t) = text
+        && t.cold.live.is_some()
+        && let Some(reason) = live_text_conflict(t, input)
+    {
+        clear_live_text_conflict_cold(t, reason);
+    }
+    if let Some(t) = text
+        && t.cold.live_reflow
+        && let Some(live) = t.cold.live.clone()
+    {
+        let cur = live.get();
+        if t.source_text() != &*cur {
+            t.replace_content(crate::el::TextStr::from(&*cur));
+            t.remap_inline_boxes_for_live();
+        }
+    }
+    if let Some(t) = text && t.redacted {
+        scrub_redacted_text_cold(t, input.is_none());
+    }
+    if input.is_some_and(|i| i.edit.is_hidden_multiline()) && let Some(t) = text {
+        // The fixed mask stays one line even in a field narrower than twelve bullets.
+        if t.wrap { t.wrap = false; }
+    } else if input.is_none()
+        && let Some(t) = text
+        && t.redacted
+    {
+        t.set_case(None);
+        if !t.cold.secure_revealed {
+            t.conceal();
+        }
+    }
+    if text.as_deref().and_then(TextSpec::positioned).is_some() {
+        return text_measure_key(text.as_deref(), input, scale);
+    }
+    if input.is_none()
+        && text.as_ref().is_some_and(|t| !t.cold.isolates.is_empty() || !t.cold.pills.is_empty())
+        && let Some(t) = text
+    {
+        t.apply_isolates();
+    }
+    if input.is_none()
+        && text.as_ref().is_some_and(|t| t.redacted || t.has_display_projection() || !t.cold.rings.is_empty())
+        && let Some(t) = text
+    {
+        t.apply_case();
+    }
+    if text.as_ref().is_some_and(|t| t.redacted || t.shape().is_none_or(|s| s.0 != scale.to_bits()))
+        && let Some(t) = text
+    {
+        t.key_shape_with(input, scale);
+    }
+    text_measure_key(text.as_deref(), input, scale)
+}
+
+pub(super) fn text_measure_key(
+    text: Option<&TextSpec>,
+    input: Option<&InputSpec>,
+    scale: f32,
+) -> (Option<u64>, bool) {
+    if let Some(pt) = text.and_then(TextSpec::positioned) {
+        let secure_measure = text.is_some_and(|t| t.redacted);
+        let vb = pt.view_box_size().map_or(0u64, |[w, h]| {
+            u64::from(w.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(h.to_bits()).rotate_left(17)
+        });
+        let key = pt.id().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ vb ^ 0x706f_7369_7469_6f6e;
+        return (Some(if secure_measure { 0 } else { key }), secure_measure);
+    }
+    let measure = text.map(|t| t.shape().map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
+        ^ ((t.max_lines as u64) << 2)
+        ^ (u64::from(input.is_some_and(|i| i.edit.is_revealed()) || t.cold.secure_revealed) << 3)
+        ^ (u64::from(t.wrap_anywhere()) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
+        ^ ((t.elide() as u64) << 7)
+        ^ match t.cold.align_y { Align::Start => 0, Align::Center => 1u64 << 9, Align::End => 2u64 << 9 }
+        ^ if t.cold.text_indent == 0.0 { 0 } else { u64::from(t.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) }
+        ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+        ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
+        ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets)
+        ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts)
+        ^ super::super::text_layout::placeholder_measure_key(input, t, scale).rotate_left(29));
+    // Secure leaves remeasure without retaining a content-derived dictionary oracle.
+    let secure_measure = text.is_some_and(|t| t.redacted);
+    let measure = if secure_measure { Some(0) } else { measure };
+    (measure, secure_measure)
+}

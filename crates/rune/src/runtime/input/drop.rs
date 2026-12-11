@@ -328,7 +328,10 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(in crate::runtime) fn hold_files(&mut self, queue: ActionQueue, stale: bool) -> ActionQueue {
+    pub(in crate::runtime) fn hold_files(&mut self, mut queue: ActionQueue, stale: bool) -> ActionQueue {
+        if stale && queue.iter().any(|a| matches!(a, Action::Files(_))) {
+            queue.snapshot_modifiers(self.kbd.held_mods, self.kbd.key_modifier_state);
+        }
         self.pointer.hold_files(queue, stale)
     }
 

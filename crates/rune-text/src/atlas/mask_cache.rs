@@ -368,6 +368,9 @@ enum Item {
     Bytes(Mask, Vec<u8>),
     /// Filled on the GPU: its fill, by index.
     Fill(Mask, usize),
+    /// Settled GPU-only mask (`Residency::GpuMask`): reconstructed lazily on `"rune-mask-cache"`
+    /// only while the encoded snapshot remains within [`BUDGET`].
+    GpuMask(Mask),
 }
 
 /// Compact metadata captured when `OutlineBacking::Gpu` has dropped CPU texels so the background
@@ -386,9 +389,18 @@ struct Snapshot {
     fills: Vec<QueuedFill>,
     store: Option<outline::OutlineStore>,
     rebuild: Option<OutlineRebuild>,
+    /// Variation coordinates (`(font_id, face_index, coords_key) -> coords`) for `Item::GpuMask`.
+    gpu_coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
+    /// CoreGraphics pipeline snapshot when any `Item::GpuMask` uses `OutlineHint::CoreGraphics`.
+    apple_pipeline: Option<ApplePipeline>,
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     earlier: Option<Arc<MaskCache>>,
 }
+
+const _: () = {
+    const fn assert_send<T: Send + 'static>() {}
+    assert_send::<Snapshot>();
+};
 
 /// A font's identity across launches, cheap enough for a 100 MB emoji file at its first lookup:
 /// its length, its first and last 64 KiB (the table directory, and the tables at the end), and

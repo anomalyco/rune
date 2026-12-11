@@ -240,7 +240,7 @@ mod live {
         let page = &rt.images.pages[inst.params[0] as usize];
         let (x, y) = (inst.uv[0] as usize, inst.uv[1] as usize);
         let at = (y * page.width as usize + x) * 4;
-        Some(page.data[at..at + 4].try_into().unwrap())
+        Some(page.data()[at..at + 4].try_into().unwrap())
     }
 
     #[test]

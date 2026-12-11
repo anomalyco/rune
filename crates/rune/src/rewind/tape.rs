@@ -435,6 +435,78 @@ impl Tape {
         true
     }
 
+    /// Records an incremental O(slots) frame when only a known subset of already-present tagged
+    /// nodes changed their quantized rect or opacity since the previous frame (no appearances,
+    /// disappearances, or writer/viewport changes).
+    ///
+    /// Each item in `deltas` is `(node_id, q, secure)` in ascending node preorder order, matching
+    /// a full `record_rewind` walk. Returns `true` if handled (recorded, or skipped while paused),
+    /// or `false` when the tape requires a full `begin`/`sample_tagged`/`end_for` pass (before
+    /// frame 0, after `resume` or re-attachment, on writer/viewport change, or when any delta node
+    /// is not currently present on the tape).
+    pub(crate) fn record_slot_deltas(
+        &mut self,
+        writer_id: u64,
+        t: f64,
+        viewport: (f32, f32),
+        deltas: &[(u64, Q, bool)],
+    ) -> bool {
+        match self.rec {
+            RecState::Paused => return true,
+            RecState::Synced { writer_id: w, viewport_bits: v }
+                if w == writer_id && v == viewport_bits(viewport) && !self.frames.is_empty() => {}
+            _ => return false,
+        }
+        debug_assert!(
+            (0..deltas.len()).all(|a| (a + 1..deltas.len()).all(|b| deltas[a].0 != deltas[b].0)),
+            "record_slot_deltas expects deduplicated node IDs"
+        );
+        for &(node, _, _) in deltas {
+            let Some(&id) = self.ids.get(&node) else {
+                return false;
+            };
+            if self.seen[id as usize] != self.serial {
+                return false;
+            }
+        }
+        self.viewport = viewport;
+        let start = self.words.len();
+        for &(node, q, secure) in deltas {
+            let id = self.ids[&node];
+            if secure {
+                self.scrub_name(id);
+            }
+            let i = id as usize;
+            let old = self.last[i];
+            let mut mask = 0u32;
+            for (f, (&o, &n)) in old.iter().zip(&q).enumerate() {
+                if o != n {
+                    mask |= 1 << f;
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+            self.words.push_back(id << MASK_BITS | mask);
+            for (f, &value) in q.iter().enumerate() {
+                if mask & (1 << f) != 0 {
+                    self.words.push_back(value as u32);
+                }
+            }
+            self.last[i] = q;
+        }
+        let len = (self.words.len() - start) as u32;
+        self.frames.push_back(Mark { t, len });
+        self.evict(t);
+        if self.names.len() >= self.compact_at {
+            self.compact();
+            self.compact_at = (self.names.len() * 2).max(COMPACT_AT);
+            self.shrink_slack_2x();
+        }
+        self.sync_gauge();
+        true
+    }
+
     fn shrink_slack_2x(&mut self) {
         let ids_cap = self.ids.len().saturating_mul(2).max(32);
         if self.ids.capacity() > ids_cap {

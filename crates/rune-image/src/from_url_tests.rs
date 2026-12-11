@@ -262,17 +262,17 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     let (p0, next0) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.0)).unwrap();
     assert!((next0.unwrap() - 0.1).abs() < 1e-6, "10 ms delay clamps to 100 ms: {next0:?}");
     let page = &atlas.pages[p0.page];
-    let px0 = &page.data[0..4];
+    let px0 = &page.data()[0..4];
     assert_eq!(px0, &[255, 0, 0, 255], "t=0 draws frame 0 (red)");
 
     let (p1, next1) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.1)).unwrap();
     assert!((next1.unwrap() - 0.35).abs() < 1e-6, "frame 1 ends at 0.35 s: {next1:?}");
-    let px1 = &atlas.pages[p1.page].data[0..4];
+    let px1 = &atlas.pages[p1.page].data()[0..4];
     assert_eq!(px1, &[0, 0, 255, 255], "t=0.1 draws frame 1 (blue)");
 
     let (p2, next2) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.35)).unwrap();
     assert!((next2.unwrap() - 0.45).abs() < 1e-6, "infinite loop wraps back to frame 0");
-    assert_eq!(&atlas.pages[p2.page].data[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&atlas.pages[p2.page].data()[0..4], &[255, 0, 0, 255]);
 
     // Finite repetitionCount = 0.0 plays once and stops on frame 1 with next == None.
     let mut once = BrowserAnimationBuilder::new(2, 0.0, ImageLimits::new(), None);
@@ -288,7 +288,7 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     assert!(n0.is_some());
     let (done, n_done) = once_atlas.place_at(&once_pixels, [4.0, 4.0], Some(0.2)).unwrap();
     assert_eq!(n_done, None, "repetitionCount = 0 must stop after 1 play");
-    assert_eq!(&once_atlas.pages[done.page].data[0..4], &[0, 0, 255, 255]);
+    assert_eq!(&once_atlas.pages[done.page].data()[0..4], &[0, 0, 255, 255]);
 }
 
 #[test]

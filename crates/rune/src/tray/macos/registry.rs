@@ -1,0 +1,163 @@
+//! Live status items: the per-thread registry and the `apply_*` steps that sync a `Model` to its
+//! `StatusItemHost`.
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+
+use objc2::{DefinedClass, MainThreadMarker, rc::Retained, runtime::ProtocolObject};
+use objc2_app_kit::NSMenu;
+
+use super::super::{TrayError, primary_click_opens_menu};
+use super::menu::{clear_menu_targets, make_image};
+use super::{ButtonTarget, Model, StatusItemHost, non_empty};
+
+pub(super) struct LiveItem {
+    pub(super) host: Rc<dyn StatusItemHost>,
+    pub(super) target: Retained<ButtonTarget>,
+    pub(super) model: Arc<Mutex<Model>>,
+}
+
+thread_local! {
+    pub(super) static ITEMS: RefCell<HashMap<u64, LiveItem>> = RefCell::new(HashMap::new());
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn live_entry(id: u64) -> Option<(Rc<dyn StatusItemHost>, Arc<Mutex<Model>>)> {
+    ITEMS
+        .try_with(|map| map.borrow().get(&id).map(|live| (live.host.clone(), live.model.clone())))
+        .ok()
+        .flatten()
+}
+
+#[allow(clippy::type_complexity)]
+fn live_entry_with_target(
+    id: u64,
+) -> Option<(Rc<dyn StatusItemHost>, Retained<ButtonTarget>, Arc<Mutex<Model>>)> {
+    ITEMS
+        .try_with(|map| {
+            map.borrow()
+                .get(&id)
+                .map(|live| (live.host.clone(), live.target.clone(), live.model.clone()))
+        })
+        .ok()
+        .flatten()
+}
+
+fn detach_attached_menu(target: &ButtonTarget) {
+    let detached = target.ivars().attached_menu.borrow_mut().take();
+    if let Some((menu, _)) = detached {
+        menu.setDelegate(None);
+        clear_menu_targets(&menu);
+    }
+}
+
+pub(super) fn apply_menu(id: u64, mtm: MainThreadMarker) {
+    let Some((host, target, model)) = live_entry_with_target(id) else { return };
+    let should_attach = {
+        let m = model.lock().unwrap_or_else(|e| e.into_inner());
+        primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty())
+    };
+    let ivars = target.ivars();
+    if should_attach {
+        let mut slot = ivars.attached_menu.borrow_mut();
+        if slot.is_none() {
+            let menu = NSMenu::new(mtm);
+            menu.setAutoenablesItems(false);
+            crate::native_menu::set_layout_direction(&menu);
+            menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+            *slot = Some((menu.clone(), None));
+            drop(slot);
+            host.set_menu(Some(&menu));
+        }
+    } else if ivars.attached_menu.borrow().is_some() {
+        host.set_menu(None);
+        detach_attached_menu(&target);
+    }
+}
+
+pub(super) fn apply_accessibility(id: u64) {
+    let Some((host, model)) = live_entry(id) else { return };
+    let (spec_id, label) = {
+        let m = model.lock().unwrap_or_else(|e| e.into_inner());
+        (m.id.clone(), m.accessibility_label.clone())
+    };
+    host.set_accessibility(non_empty(&spec_id), non_empty(&label));
+}
+
+pub(super) fn apply_tooltip(id: u64) {
+    let Some((host, model)) = live_entry(id) else { return };
+    let tip = model.lock().unwrap_or_else(|e| e.into_inner()).tooltip.clone();
+    host.set_tooltip(non_empty(&tip));
+}
+
+pub(super) fn apply_highlighted(id: u64) {
+    let Some((host, model)) = live_entry(id) else { return };
+    let highlighted = model.lock().unwrap_or_else(|e| e.into_inner()).highlighted;
+    host.set_highlighted(highlighted);
+}
+
+/// Image, title and click tracking can clear the button's highlight, so a highlight the app
+/// still holds is set again after them.
+pub(super) fn reapply_highlight(id: u64) {
+    let Some((host, model)) = live_entry(id) else { return };
+    if model.lock().unwrap_or_else(|e| e.into_inner()).highlighted {
+        host.set_highlighted(true);
+    }
+}
+
+pub(super) fn apply_title(id: u64, mtm: MainThreadMarker) {
+    let Some((host, model)) = live_entry(id) else { return };
+    let title = model.lock().unwrap_or_else(|e| e.into_inner()).title.clone();
+    host.set_title(&title);
+    reapply_highlight(id);
+    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
+}
+
+pub(super) fn apply_icon(id: u64, mtm: MainThreadMarker) -> Result<(), TrayError> {
+    let Some((host, model)) = live_entry(id) else { return Ok(()) };
+    let (icon, thickness, label) = {
+        let m = model.lock().unwrap_or_else(|e| e.into_inner());
+        (m.icon.clone(), m.thickness, m.accessibility_label.clone())
+    };
+    let image = make_image(&icon, thickness, &label)?;
+    host.set_image(&image);
+    reapply_highlight(id);
+    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
+    Ok(())
+}
+
+pub(super) fn refresh_rect(id: u64, mtm: MainThreadMarker) -> Option<[i32; 4]> {
+    let (host, model) = live_entry(id)?;
+    let rect = host.screen_rect(mtm);
+    model.lock().unwrap_or_else(|e| e.into_inner()).rect = rect;
+    rect
+}
+
+pub(super) fn remove_item(id: u64) {
+    let Some(live) = ITEMS.try_with(|map| map.borrow_mut().remove(&id)).ok().flatten() else { return };
+    detach_attached_menu(&live.target);
+    let previous = live.target.ivars().last_menu.borrow_mut().take();
+    if let Some((menu, _)) = previous {
+        clear_menu_targets(&menu);
+    }
+    live.host.remove();
+}
+
+pub(super) fn remove_all_on_main() {
+    let ids: Vec<u64> = ITEMS.try_with(|map| map.borrow().keys().copied().collect()).unwrap_or_default();
+    for id in ids {
+        remove_item(id);
+    }
+}
+
+pub(in crate::tray) fn remove_all() {
+    if MainThreadMarker::new().is_some() {
+        remove_all_on_main();
+    } else {
+        crate::platform::main_queue::on_main(remove_all_on_main);
+    }
+}

@@ -109,7 +109,7 @@ pub use effect_warm::PrewarmEffects;
 pub use frame_profile::report_pinned;
 pub use element_shader::{
     ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderDraw, LAYER_SHADER_PARAM, MAX_SHADER_UNIFORM_BYTES,
-    MAX_SHADER_UNIFORM_FLOATS, ShaderSpec,
+    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec,
 };
 #[doc(hidden)]
 pub use fill::FillDrift;
@@ -131,7 +131,9 @@ pub use instance::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use instance::{LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, translate_homography_3x3};
-#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use instance::PaintSurfaceDraw;
+#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 pub use layers::isolated_surfaces;
 pub use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS};
 pub use layers::motion_blur::{
@@ -158,7 +160,7 @@ pub use pipelines::vulkan_cache::{
     set_android_vulkan_cache_dir, validate_cache_dir as validate_vulkan_cache_dir,
 };
 pub use pipelines::{choose_pipeline_cache, pipeline_cache_enabled};
-pub use renderer_kind::RendererKind;
+pub use renderer_kind::{RenderTier, RendererKind};
 pub use residency::{
     GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage, LedgerSummary,
     MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
@@ -274,8 +276,11 @@ macro_rules! def_renderer {
             $vis pinned_building: variant::PinnedState,
             $vis element_shader_worker: element_shader::CompileWorker,
             $vis first_frame_submitted: AtomicBool,
+            #[cfg(feature = "media")]
             $vis surfaces: Option<rune_media::native_surface::SurfaceRenderer>,
+            #[cfg(feature = "media")]
             $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
+            #[cfg(feature = "media")]
             $vis surfaces_building: Option<rune_media::native_surface::Building>,
             $vis pipeline: wgpu::RenderPipeline,
             $vis format: wgpu::TextureFormat,
@@ -406,6 +411,7 @@ impl Renderer {
     pub fn set_srgb_blend(&mut self, enabled: bool) {
         let old_layer_fmt = self.layer_format();
         self.srgb_blend = enabled;
+        #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(enabled);
         }

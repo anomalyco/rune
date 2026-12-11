@@ -79,17 +79,289 @@ pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = [
     include_bytes!("../shaders/dxbc/layer_blur.fs4.dxbc"),
 ];
 
+/// Callback returned by patched `wgpu-hal` Vulkan to release captured `NagaShader` IR.
+pub(crate) type IrReleaser = Box<dyn FnOnce() -> usize + Send + Sync>;
+
+#[cfg(all(
+    not(target_vendor = "apple"),
+    not(target_arch = "wasm32"),
+    not(target_os = "windows")
+))]
+mod vulkan_ir {
+    use super::IrReleaser;
+
+    // Unused when the vendored `wgpu-hal` inherent method takes the call.
+    #[allow(unused_imports)]
+    use without_patch::CaptureShaderIr as _;
+
+    mod without_patch {
+        use super::IrReleaser;
+
+        #[allow(dead_code)]
+        pub(super) trait CaptureShaderIr {
+            fn capture_shader_ir<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
+                (f(), None)
+            }
+        }
+
+        impl CaptureShaderIr for wgpu::hal::vulkan::Device {}
+    }
+
+    pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
+        wgpu::hal::vulkan::Device::capture_shader_ir(f)
+    }
+}
+
+#[cfg(not(all(
+    not(target_vendor = "apple"),
+    not(target_arch = "wasm32"),
+    not(target_os = "windows")
+)))]
+mod vulkan_ir {
+    use super::IrReleaser;
+
+    pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
+        (f(), None)
+    }
+}
+
+/// RAII owner for Vulkan `ShaderModule::Intermediate` Naga IR captured while compiling WGSL.
+///
+/// Cloned shader handles share one `Arc<ShaderIrGuard>` so the IR stays live while any Rune
+/// handle may still compile pipelines from that module, and frees immediately when the final Rune
+/// handle drops — even while `wgpu-core`'s `RenderPipeline::_shader_modules` retains the module.
+pub(crate) struct ShaderIrGuard {
+    release: Option<IrReleaser>,
+}
+
+impl ShaderIrGuard {
+    pub(crate) fn new(release: Option<IrReleaser>) -> Option<std::sync::Arc<Self>> {
+        release.map(|r| std::sync::Arc::new(Self { release: Some(r) }))
+    }
+}
+
+impl Drop for ShaderIrGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+/// Captures Vulkan `ShaderModule::Intermediate` Naga IR created during `f` (test helper).
+#[cfg(all(test, any(target_os = "android", target_os = "linux")))]
+pub(crate) fn capture_vulkan_ir<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
+    vulkan_ir::capture(f)
+}
+
+mod private {
+    pub trait Sealed {}
+}
+
+/// Sealed marker trait for return types of [`release_vulkan_ir_after`] that cannot carry a raw
+/// `wgpu::ShaderModule` (whose Vulkan Naga IR is freed as soon as `f` returns).
+pub(crate) trait SealedIrFreeOutput: private::Sealed {}
+
+impl private::Sealed for wgpu::RenderPipeline {}
+impl SealedIrFreeOutput for wgpu::RenderPipeline {}
+
+impl private::Sealed for wgpu::ComputePipeline {}
+impl SealedIrFreeOutput for wgpu::ComputePipeline {}
+
+impl<T: SealedIrFreeOutput> private::Sealed for Option<T> {}
+impl<T: SealedIrFreeOutput> SealedIrFreeOutput for Option<T> {}
+
+impl<T: SealedIrFreeOutput, E: SealedIrFreeOutput> private::Sealed for Result<T, E> {}
+impl<T: SealedIrFreeOutput, E: SealedIrFreeOutput> SealedIrFreeOutput for Result<T, E> {}
+
+impl<T: SealedIrFreeOutput, const N: usize> private::Sealed for [T; N] {}
+impl<T: SealedIrFreeOutput, const N: usize> SealedIrFreeOutput for [T; N] {}
+
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput> private::Sealed for (A, B) {}
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput> SealedIrFreeOutput for (A, B) {}
+
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> private::Sealed
+    for (A, B, C)
+{
+}
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> SealedIrFreeOutput
+    for (A, B, C)
+{
+}
+
+/// Runs a one-shot WGSL shader + pipeline build and immediately releases any captured Vulkan
+/// `NagaShader` IR once `f` returns. The [`SealedIrFreeOutput`] bound prevents returning a raw
+/// `wgpu::ShaderModule` at compile time so the local module must be dropped inside `f`.
+pub(crate) fn release_vulkan_ir_after<R: SealedIrFreeOutput>(f: impl FnOnce() -> R) -> R {
+    let (out, releaser) = vulkan_ir::capture(f);
+    if let Some(release) = releaser {
+        release();
+    }
+    out
+}
+
+/// Shader-free render pipeline descriptor for [`TrackedShader::create_render_pipeline`],
+/// [`Shaders::create_render_pipeline`], and [`create_render_pipeline_pair`].
+///
+/// Taking concrete descriptor data instead of passing `&wgpu::ShaderModule` to a caller closure
+/// guarantees no caller can clone or smuggle a detached `wgpu::ShaderModule` without its
+/// `Arc<ShaderIrGuard>`.
+pub(crate) struct RenderPipelineSpec<'a> {
+    pub label: Option<&'a str>,
+    pub layout: Option<&'a wgpu::PipelineLayout>,
+    pub vertex_entry: Option<&'a str>,
+    pub vertex_buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    pub primitive: wgpu::PrimitiveState,
+    pub fragment_entry: Option<&'a str>,
+    pub fragment_constants: &'a [(&'a str, f64)],
+    pub targets: &'a [Option<wgpu::ColorTargetState>],
+    pub cache: Option<&'a wgpu::PipelineCache>,
+}
+
+/// Builds a render pipeline from a tracked vertex/fragment shader pair without exposing either
+/// underlying `wgpu::ShaderModule` outside this module.
+pub(crate) fn create_render_pipeline_pair(
+    device: &wgpu::Device,
+    vertex: &TrackedShader,
+    fragment: &TrackedShader,
+    spec: &RenderPipelineSpec<'_>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: spec.label,
+        layout: spec.layout,
+        vertex: wgpu::VertexState {
+            module: &vertex.module,
+            entry_point: spec.vertex_entry,
+            compilation_options: Default::default(),
+            buffers: spec.vertex_buffers,
+        },
+        primitive: spec.primitive,
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment.module,
+            entry_point: spec.fragment_entry,
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: spec.fragment_constants,
+                ..Default::default()
+            },
+            targets: spec.targets,
+        }),
+        multiview_mask: None,
+        cache: spec.cache,
+    })
+}
+
+/// Single `wgpu::ShaderModule` paired with an optional Vulkan Naga IR release guard.
+///
+/// Cloning keeps the shared `Arc<ShaderIrGuard>` alive so no surviving handle can outlive its
+/// Vulkan Naga IR and fail a later pipeline build. The inner `wgpu::ShaderModule` stays private
+/// (no `Deref`, raw getter, or borrowing closure) so callers can only build pipelines directly
+/// and never detach or clone a bare `wgpu::ShaderModule`.
+#[derive(Clone)]
+pub struct TrackedShader {
+    module: wgpu::ShaderModule,
+    ir_guard: Option<std::sync::Arc<ShaderIrGuard>>,
+}
+
+impl TrackedShader {
+    /// Wraps an already-built `wgpu::ShaderModule` (such as precompiled bytecode or test shaders)
+    /// without a Vulkan Naga IR guard.
+    pub fn untracked(module: wgpu::ShaderModule) -> Self {
+        Self { module, ir_guard: None }
+    }
+
+    /// Creates a WGSL `wgpu::ShaderModule` and binds any captured Vulkan Naga IR to the lifetime
+    /// of this [`TrackedShader`] and its clones.
+    pub fn from_wgsl(device: &wgpu::Device, label: Option<&str>, wgsl: &str) -> Self {
+        let (module, releaser) = vulkan_ir::capture(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label,
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            })
+        });
+        Self { module, ir_guard: ShaderIrGuard::new(releaser) }
+    }
+
+    /// Builds a render pipeline using this shader for both vertex and fragment stages without
+    /// exposing the underlying `wgpu::ShaderModule`.
+    pub(crate) fn create_render_pipeline(
+        &self,
+        device: &wgpu::Device,
+        spec: &RenderPipelineSpec<'_>,
+    ) -> wgpu::RenderPipeline {
+        create_render_pipeline_pair(device, self, self, spec)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn with_test_guard(
+        module: wgpu::ShaderModule,
+        ir_guard: Option<std::sync::Arc<ShaderIrGuard>>,
+    ) -> Self {
+        Self { module, ir_guard }
+    }
+
+    #[cfg(all(test, any(target_os = "android", target_os = "linux")))]
+    pub(crate) fn has_ir_guard(&self) -> bool {
+        self.ir_guard.is_some()
+    }
+}
+
+impl PartialEq for TrackedShader {
+    fn eq(&self, other: &Self) -> bool {
+        self.module == other.module
+    }
+}
+
+impl Eq for TrackedShader {}
+
+impl std::fmt::Debug for TrackedShader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackedShader")
+            .field("module", &self.module)
+            .field("tracked", &self.ir_guard.is_some())
+            .finish()
+    }
+}
+
 /// The uber shader's modules: one WGSL (or metallib) module for both stages, or one
 /// precompiled module per stage.
-#[derive(Clone)]
+///
+/// Both stages are [`TrackedShader`] handles carrying the shared `Arc<ShaderIrGuard>`, so cloning
+/// `vertex` or `fragment` preserves the Vulkan Naga IR lifetime and never exposes a detached raw
+/// `wgpu::ShaderModule`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shaders {
-    pub vertex: wgpu::ShaderModule,
-    pub fragment: wgpu::ShaderModule,
+    pub vertex: TrackedShader,
+    pub fragment: TrackedShader,
 }
 
 impl Shaders {
     pub fn one(module: wgpu::ShaderModule) -> Self {
-        Self { vertex: module.clone(), fragment: module }
+        let tracked = TrackedShader::untracked(module);
+        Self { vertex: tracked.clone(), fragment: tracked }
+    }
+
+    /// Creates a single WGSL `wgpu::ShaderModule` for both stages and binds any captured Vulkan
+    /// Naga IR to the lifetime of both [`TrackedShader`] fields and all their clones.
+    pub fn from_wgsl(device: &wgpu::Device, label: Option<&str>, wgsl: &str) -> Self {
+        let tracked = TrackedShader::from_wgsl(device, label, wgsl);
+        Self { vertex: tracked.clone(), fragment: tracked }
+    }
+
+    /// Builds a render pipeline using `self.vertex` and `self.fragment` without exposing
+    /// detached raw `wgpu::ShaderModule` handles.
+    pub(crate) fn create_render_pipeline(
+        &self,
+        device: &wgpu::Device,
+        spec: &RenderPipelineSpec<'_>,
+    ) -> wgpu::RenderPipeline {
+        create_render_pipeline_pair(device, &self.vertex, &self.fragment, spec)
+    }
+
+    #[cfg(all(test, any(target_os = "android", target_os = "linux")))]
+    pub(crate) fn has_ir_guard(&self) -> bool {
+        self.vertex.has_ir_guard() && self.fragment.has_ir_guard()
     }
 }
 
@@ -206,15 +478,35 @@ pub const PINNED_FRESH: [bool; super::variant::DXBC_PINNED.len()] = {
     fresh
 };
 
+#[cfg(target_os = "windows")]
+fn emit_precompiled_fallback(message: &str) {
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+        None,
+        message,
+    );
+}
+
 /// [`PINNED_FRESH`] for the fragment at `at`; says once for each stale kind (build.rs warns too).
 #[cfg(target_os = "windows")]
 fn pinned_fresh(at: usize, kind: u32) -> bool {
     if !PINNED_FRESH[at] {
         static STALE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-        let mut said = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.contains(&kind) {
-            said.push(kind);
-            eprintln!("rune: the precompiled DX12 fragment pinned to kind {kind} (uber.fs-k{kind}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+        let first = {
+            let mut said = STALE.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.contains(&kind) {
+                said.push(kind);
+                true
+            } else {
+                false
+            }
+        };
+        if first {
+            let msg = format!("the precompiled DX12 fragment pinned to kind {kind} (uber.fs-k{kind}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+            eprintln!("rune: {msg}");
+            emit_precompiled_fallback(&msg);
         }
     }
     PINNED_FRESH[at]
@@ -234,7 +526,9 @@ fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
     let lf: std::borrow::Cow<'_, str> = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
     let now = blake3::hash(lf.as_bytes()).to_hex();
     if now.as_str() == recorded { return true; }
-    eprintln!("rune: the precompiled DX12 {what} shader was built from other WGSL (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+    let msg = format!("the precompiled DX12 {what} shader was built from other WGSL (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+    eprintln!("rune: {msg}");
+    emit_precompiled_fallback(&msg);
     false
 }
 
@@ -242,7 +536,10 @@ fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
 fn load<T>(device: &wgpu::Device, (vertex, fragment): (&'static [u8], &'static [u8]), what: &str, fresh: impl FnOnce() -> bool, otherwise: &str,
     make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
     load_modules(device, &[(vertex, "vs"), (fragment, "fs")], what, fresh, otherwise, |modules| {
-        let shaders = Shaders { vertex: modules[0].clone(), fragment: modules[1].clone() };
+        let shaders = Shaders {
+            vertex: TrackedShader::untracked(modules[0].clone()),
+            fragment: TrackedShader::untracked(modules[1].clone()),
+        };
         let pipeline = make_pipeline(&shaders);
         (shaders, pipeline)
     })
@@ -286,7 +583,9 @@ pub fn checked<T>(device: &wgpu::Device, what: &str, otherwise: &str, make: impl
     match refused {
         None => Some(made),
         Some(error) => {
-            eprintln!("rune: the precompiled {what} shader was refused ({error}); {otherwise}");
+            let msg = format!("the precompiled {what} shader was refused ({error}); {otherwise}");
+            eprintln!("rune: {msg}");
+            emit_precompiled_fallback(&msg);
             None
         }
     }
@@ -307,7 +606,10 @@ pub fn backdrop_blur<T>(device: &wgpu::Device, wgsl: &str, make_pipelines: impl 
 pub fn backdrop_composite(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
     let fresh = || ABI_MATCHES && compiled_from(wgsl, BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3, "backdrop blur composite");
     load_modules(device, &[(BACKDROP_COMPOSITE[0], "vs"), (BACKDROP_COMPOSITE[1], "fs")], "backdrop blur composite", fresh, WGSL,
-        |m| Shaders { vertex: m[0].clone(), fragment: m[1].clone() })
+        |m| Shaders {
+            vertex: TrackedShader::untracked(m[0].clone()),
+            fragment: TrackedShader::untracked(m[1].clone()),
+        })
 }
 
 /// The layer blur's vertex stage and its five fragment variants (render/layer_blur.rs `MODES`, the
@@ -329,15 +631,21 @@ fn uber_fresh() -> bool {
 #[cfg(target_os = "windows")]
 pub fn stale() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    let mut diag = None;
     ONCE.call_once(|| {
         let why = if WGSL_MATCHES {
             format!("the uber pipeline layout changed (it hashes {:#018x}; the bytecode's was {UBER_DXBC_ABI_FNV64:#018x})", super::variant::windfoil_abi_hash())
         } else {
             format!("the WGSL changed (blake3 {}; the bytecode's was {UBER_DXBC_WGSL_BLAKE3})", super::uber_wgsl::WINDFOIL_BLAKE3)
         };
-        eprintln!("rune: the precompiled DX12 uber shader doesn't match this build: {why}. FXC compiles the WGSL instead, \
+        let msg = format!("the precompiled DX12 uber shader doesn't match this build: {why}. FXC compiles the WGSL instead, \
             which takes seconds on every launch; rebuild the bytecode with `cargo run -p rune --example regen_dxbc` on Windows");
+        eprintln!("rune: {msg}");
+        diag = Some(msg);
     });
+    if let Some(msg) = diag {
+        emit_precompiled_fallback(&msg);
+    }
 }
 
 #[cfg(target_os = "windows")]

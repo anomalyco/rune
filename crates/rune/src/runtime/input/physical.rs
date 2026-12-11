@@ -132,8 +132,18 @@ impl RuntimeCore {
     }
 
     #[inline]
+    fn snapshot_queued_modifiers(&mut self) {
+        if !self.frame.queue.is_empty() {
+            self.frame.queue.snapshot_modifiers(self.kbd.held_mods, self.kbd.key_modifier_state);
+        }
+    }
+
+    #[inline]
     pub(crate) fn set_key_modifier_state(&mut self, state: crate::KeyModifierState) {
-        self.kbd.key_modifier_state = state;
+        if self.kbd.key_modifier_state != state {
+            self.snapshot_queued_modifiers();
+            self.kbd.key_modifier_state = state;
+        }
     }
 
     #[inline]
@@ -146,18 +156,44 @@ impl RuntimeCore {
             && (self.escape_drag() || self.release_pointer_lock())
     }
     /// Shift held now decides whether the next press extends a text selection, ahead of the
-    /// queue the press itself skips. A key press hides a tooltip.
+    /// queue the press itself skips. A key press hides a tooltip. Earlier queued actions keep
+    /// their arrival-time `(held_mods, key_modifier_state)` snapshot before live state mutates.
     fn observe_mods(&mut self, event: &PhysicalInput) {
         match event {
-            PhysicalInput::Modifiers(m) => { self.edit.set_shift(m.shift); self.kbd.held_mods = *m; }
+            PhysicalInput::Modifiers(m) => {
+                self.edit.set_shift(m.shift);
+                if self.kbd.held_mods != *m {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *m;
+                }
+            }
             PhysicalInput::FocusLost => {
                 self.edit.set_shift(false);
-                self.kbd.held_mods = Default::default();
-                self.kbd.key_modifier_state = self.kbd.key_modifier_state.with_alt_graph(false).with_hyper(false).with_xkb_meta(false);
+                let next_mods = crate::Mods::default();
+                let next_state = self.kbd.key_modifier_state
+                    .with_alt_graph(false)
+                    .with_hyper(false)
+                    .with_xkb_meta(false);
+                if self.kbd.held_mods != next_mods || self.kbd.key_modifier_state != next_state {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = next_mods;
+                    self.kbd.key_modifier_state = next_state;
+                }
                 self.dismiss_help();
             }
-            PhysicalInput::Key { pressed: true, mods, .. } => { self.kbd.held_mods = *mods; self.dismiss_help(); }
-            PhysicalInput::Key { mods, .. } => self.kbd.held_mods = *mods,
+            PhysicalInput::Key { pressed: true, mods, .. } => {
+                if self.kbd.held_mods != *mods {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *mods;
+                }
+                self.dismiss_help();
+            }
+            PhysicalInput::Key { mods, .. } => {
+                if self.kbd.held_mods != *mods {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *mods;
+                }
+            }
         }
     }
     /// Queue a key press with its physical code and logical key, as a native host sends them
@@ -211,7 +247,7 @@ impl RuntimeCore {
         if key.is_none() && commands.is_empty() && matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::Key { pressed: false, .. }) {
             return self.physical_observation_with_modifier(app, event, logical_modifier);
         }
-        if !matches!(event, PhysicalInput::Key { pressed: false, .. }) { self.dismiss_help(); }
+        self.observe_mods(&event);
         let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
         self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
         true
@@ -471,3 +507,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "physical_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "modifier_batch_tests.rs"]
+mod modifier_batch_tests;

@@ -26,6 +26,7 @@ macro_rules! measurement {
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
             renderer_kind: $core.host.renderer_kind,
+            render_tier: $core.host.render_tier,
             caption: $core.host.titlebar.caption,
             caption_dark: $core.caption_dark(),
             server_resize_edges: $core.host.titlebar.server_resize_edges,
@@ -534,7 +535,11 @@ impl RuntimeCore {
                 pruned = true;
                 if !self.take_unfroze_dirty() { break; }
             }
-            let follow_tx = Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() };
+            let follow_tx = if focus_follow_up {
+                Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() }
+            } else {
+                Tx { preserve_scroll_slack: true, ..Tx::default() }
+            };
             self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
             let next_measured = self.measure_commit(app, &follow_tx);

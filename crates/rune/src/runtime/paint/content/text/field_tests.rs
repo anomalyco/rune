@@ -60,6 +60,7 @@ fn leaf_for(i: usize, origin: [f32; 2], shown: [f32; 2]) -> TextLeaf {
         shown,
         shown_x: [0.0, 320.0],
         text_fades: false,
+        loop_vis: true,
         input_caret: None,
         caret: None,
         selected_ink: None,

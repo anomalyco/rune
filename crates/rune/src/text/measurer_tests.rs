@@ -401,3 +401,388 @@ fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
     rt_c.frame(1.0 / 60.0);
     assert_eq!(rt_c.state.app_drawn.focus, 1);
 }
+
+#[test]
+fn custom_text_inline_links_hit_test_hover_and_open_url() {
+    #[derive(Default)]
+    struct S {
+        clicked: Vec<String>,
+        hovered: Vec<Option<String>>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 80.0).child(
+            text("go home")
+                .key("lnk")
+                .font(TextStyle::new(14.0, 400.0))
+                .size(120.0, 20.0)
+                .link(crate::Link::new(0..2, "https://example.com"))
+                .on_link(|s: &mut S, url, tx| {
+                    s.clicked.push(url.to_owned());
+                    assert!(tx.open_url(url).is_ok());
+                })
+                .on_link_hover(|s: &mut S, url, _, _| {
+                    s.hovered.push(url.map(str::to_owned));
+                }),
+        )
+    }
+
+    let (m, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m));
+    let mut rt = Runtime::with_text(S::default(), view, (200.0, 80.0), Env::new(true, 1.0), ts);
+    rt.frame(1.0 / 60.0);
+
+    let idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("lnk"))
+        .expect("lnk node");
+    assert!(matches!(rt.tree.nodes[idx].text_layout(), Some(TextLayout::Custom(_))));
+    assert_eq!(rt.core().text.shaped, 0);
+
+    let r = node_rect(&rt, "lnk");
+    // Hover cell 0 ("g", inside 0..2 link) -> pointer cursor and on_link_hover fire.
+    rt.pointer_move(r[0] + 5.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), crate::Cursor::Pointer);
+    assert_eq!(rt.state.hovered.last().and_then(|u| u.as_deref()), Some("https://example.com"));
+
+    // Click cell 0 -> fires on_link and take_url_requests().
+    rt.pointer_down(r[0] + 5.0, r[1] + 10.0);
+    rt.pointer_up(r[0] + 5.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicked, vec!["https://example.com"]);
+    assert_eq!(rt.take_url_requests(), vec!["https://example.com"]);
+
+    // Moving onto non-link "home" (cell 4) clears hover and clicking does not trigger on_link.
+    rt.pointer_move(r[0] + 45.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), crate::Cursor::Default);
+    assert_eq!(rt.state.hovered.last().and_then(|u| u.as_deref()), None);
+    rt.pointer_down(r[0] + 45.0, r[1] + 10.0);
+    rt.pointer_up(r[0] + 45.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicked.len(), 1);
+}
+
+#[test]
+fn custom_text_newline_only_selection_emits_visible_selection_fill() {
+    struct S {
+        field: TextEdit,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(160.0, 80.0).child(
+            text_input(&s.field, TextStyle::new(14.0, 400.0))
+                .key("nl_field")
+                .size(120.0, 60.0)
+                .on_edit(|st: &mut S| &mut st.field),
+        )
+    }
+
+    let (m, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m));
+    let mut field = TextEdit::new("a\nb");
+    field.focused = true;
+    field.anchor = 1;
+    field.focus = 2;
+
+    let mut rt = Runtime::with_text(S { field }, view, (160.0, 80.0), Env::new(true, 1.0), ts);
+    rt.window_focus(true);
+    let out = rt.frame_snapshot(0.0);
+    assert_eq!(rt.core().text.shaped, 0);
+
+    let sel_fills: Vec<_> = out
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            crate::PaintCommand::Fill {
+                key: Some(k),
+                role: "selection",
+                shape,
+                text_line_index,
+                ..
+            } if k.as_ref() == "nl_field" => Some((shape.rect, *text_line_index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sel_fills.len(), 1, "expected 1 selection fill for newline-only 1..2, got {sel_fills:?}");
+    assert_eq!(sel_fills[0].1, Some(0));
+    assert!(sel_fills[0].0[2] > 0.0, "expected positive selection fill width, got {:?}", sel_fills[0].0);
+}
+
+#[test]
+fn custom_text_truncate_and_max_lines_elision_emits_ellipsis() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(200.0, 200.0)
+            .child(text("abcdef").key("trunc_end").font(style).size(40.0, 20.0).truncate())
+            .child(text("abcdefgh").key("trunc_mid").font(style).size(50.0, 20.0).truncate_middle())
+            .child(text("abcdef").key("trunc_head").font(style).size(40.0, 20.0).truncate_head())
+            .child(text("ab\ncd").key("clamp_nl").font(style).size(100.0, 40.0).max_lines(1))
+            .child(text("abcdef").key("clamp_wrap").font(style).size(40.0, 40.0).max_lines(1))
+    }
+
+    let (m, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m));
+    let mut rt = Runtime::with_text((), view, (200.0, 200.0), Env::new(true, 1.0), ts);
+    let out = rt.frame_snapshot(0.0);
+    assert_eq!(rt.core().text.shaped, 0);
+
+    let run_text = |key: &str| -> String {
+        out.snapshot
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::PaintCommand::Text(r) if r.key.as_deref() == Some(key) => {
+                    Some(&r.display[r.bytes.clone()])
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    for (key, expected) in [
+        ("trunc_end", "abc…"),
+        ("trunc_mid", "ab…gh"),
+        ("trunc_head", "…def"),
+        ("clamp_nl", "ab…"),
+        ("clamp_wrap", "abc…"),
+    ] {
+        let node = rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key}"));
+        assert!(matches!(node.text_layout(), Some(TextLayout::Custom(_))), "{key} must stay Custom");
+        assert!(node.elided.is_some(), "{key} must record Elision");
+        assert_eq!(run_text(key), expected, "{key} emitted text mismatch");
+    }
+}
+
+#[test]
+fn custom_text_max_lines_preserves_hard_break_before_empty_line_and_falls_back_on_declined_ellipsis() {
+    struct DecliningEllipsisMeasurer {
+        inner: Rc<MockGridMeasurer>,
+        decline_dots: bool,
+    }
+
+    impl TextMeasurer for DecliningEllipsisMeasurer {
+        fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            if req.display.contains('…') || (self.decline_dots && req.display.contains('.')) {
+                return None;
+            }
+            self.inner.layout(req)
+        }
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(200.0, 200.0)
+            .child(text("a\n\nb").key("blank_nl").font(style).size(100.0, 80.0).max_lines(2))
+            .child(text("abcdef").key("trunc_end").font(style).size(50.0, 20.0).truncate())
+            .child(text("ab\ncd").key("clamp_one").font(style).size(100.0, 40.0).max_lines(1))
+    }
+
+    let text_runs = |snap: &crate::FrameSnapshot, key: &str| -> Vec<(usize, String, String)> {
+        snap.commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::PaintCommand::Text(r) if r.key.as_deref() == Some(key) => Some((
+                    r.line_index,
+                    r.display.as_ref().to_owned(),
+                    r.display[r.bytes.clone()].to_owned(),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Default measurer: `"a\n\nb".max_lines(2)` keeps the preceding hard break -> `"a\n…"`, not `"a…"`.
+    let (m_ok, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let ts_ok = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m_ok));
+    let mut rt_ok = Runtime::with_text((), view, (200.0, 200.0), Env::new(true, 1.0), ts_ok);
+    let out_ok = rt_ok.frame_snapshot(0.0);
+    assert_eq!(rt_ok.core().text.shaped, 0);
+    let blank_runs = text_runs(&out_ok.snapshot, "blank_nl");
+    assert_eq!(
+        blank_runs,
+        vec![
+            (0, "a\n…".to_owned(), "a".to_owned()),
+            (1, "a\n…".to_owned(), "…".to_owned()),
+        ]
+    );
+    let blank_node = rt_ok.tree.nodes.iter().find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
+    assert!(matches!(blank_node.text_layout(), Some(TextLayout::Custom(_))));
+    assert_eq!(blank_node.elided.expect("blank_nl elided").head, 2);
+
+    // 2. Measurer declining `"…"` falls back cleanly to ASCII `"..."` without leaving text unelided.
+    let (m_base, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let m_ascii = Rc::new(DecliningEllipsisMeasurer { inner: m_base, decline_dots: false });
+    let ts_ascii = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m_ascii));
+    let mut rt_ascii = Runtime::with_text((), view, (200.0, 200.0), Env::new(true, 1.0), ts_ascii);
+    let out_ascii = rt_ascii.frame_snapshot(0.0);
+    assert_eq!(rt_ascii.core().text.shaped, 0);
+    assert_eq!(
+        text_runs(&out_ascii.snapshot, "blank_nl"),
+        vec![
+            (0, "a\n...".to_owned(), "a".to_owned()),
+            (1, "a\n...".to_owned(), "...".to_owned()),
+        ]
+    );
+    assert_eq!(
+        text_runs(&out_ascii.snapshot, "trunc_end"),
+        vec![(0, "ab...".to_owned(), "ab...".to_owned())]
+    );
+    assert_eq!(
+        text_runs(&out_ascii.snapshot, "clamp_one"),
+        vec![(0, "ab...".to_owned(), "ab...".to_owned())]
+    );
+
+    // 3. Measurer declining both `"…"` and `"."` falls back cleanly to an empty ellipsis `""`.
+    let (m_base2, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let m_empty = Rc::new(DecliningEllipsisMeasurer { inner: m_base2, decline_dots: true });
+    let ts_empty = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m_empty));
+    let mut rt_empty = Runtime::with_text((), view, (200.0, 200.0), Env::new(true, 1.0), ts_empty);
+    let out_empty = rt_empty.frame_snapshot(0.0);
+    assert_eq!(rt_empty.core().text.shaped, 0);
+    assert_eq!(
+        text_runs(&out_empty.snapshot, "trunc_end"),
+        vec![(0, "abcde".to_owned(), "abcde".to_owned())]
+    );
+    assert_eq!(
+        text_runs(&out_empty.snapshot, "clamp_one"),
+        vec![(0, "ab".to_owned(), "ab".to_owned())]
+    );
+    let empty_blank = rt_empty.tree.nodes.iter().find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
+    assert_eq!(empty_blank.elided.expect("blank_nl elided").ellipsis_len, 0);
+    assert_eq!(
+        text_runs(&out_empty.snapshot, "blank_nl"),
+        vec![(0, "a\n".to_owned(), "a".to_owned())]
+    );
+}
+
+#[test]
+fn custom_text_mixed_bidi_link_does_not_activate_on_unlinked_middle_clusters() {
+    struct BidiLinkMeasurer;
+
+    impl TextMeasurer for BidiLinkMeasurer {
+        fn layout(&self, _req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            Some(MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..6,
+                    end: LineEnd::EndOfText,
+                    top: 0.0,
+                    height: 20.0,
+                    baseline: 16.0,
+                    advance: 60.0,
+                    full_advance: 60.0,
+                    clusters: vec![
+                        VisualCluster { bytes: 0..1, x: 0.0..10.0 },
+                        VisualCluster { bytes: 1..2, x: 10.0..20.0 },
+                        VisualCluster { bytes: 4..5, x: 20.0..30.0 },
+                        VisualCluster { bytes: 5..6, x: 30.0..40.0 },
+                        VisualCluster { bytes: 3..4, x: 40.0..50.0 },
+                        VisualCluster { bytes: 2..3, x: 50.0..60.0 },
+                    ],
+                    carets: Vec::new(),
+                }],
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct S {
+        clicked: Vec<String>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 80.0).child(
+            text("abXYcd")
+                .key("bidi_lnk")
+                .font(TextStyle::new(14.0, 400.0))
+                .size(120.0, 20.0)
+                .link(crate::Link::new(0..4, "https://example.com/bidi"))
+                .on_link(|s: &mut S, url, _| {
+                    s.clicked.push(url.to_owned());
+                }),
+        )
+    }
+
+    let ts = TextSystem::with_config(
+        FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(Rc::new(BidiLinkMeasurer)),
+    );
+    let mut rt = Runtime::with_text(S::default(), view, (200.0, 80.0), Env::new(true, 1.0), ts);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().text.shaped, 0);
+
+    let r = node_rect(&rt, "bidi_lnk");
+    // Unlinked middle clusters (bytes 4..6 at x=20..40) must NOT hover or activate link 0..4.
+    rt.pointer_move(r[0] + 25.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), crate::Cursor::Default);
+    rt.pointer_down(r[0] + 25.0, r[1] + 10.0);
+    rt.pointer_up(r[0] + 25.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.clicked.is_empty());
+
+    // Both disjoint visual segments of link 0..4 (x=0..20 and x=40..60) activate the link.
+    for x in [15.0, 55.0] {
+        rt.pointer_move(r[0] + x, r[1] + 10.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), crate::Cursor::Pointer);
+        rt.pointer_down(r[0] + x, r[1] + 10.0);
+        rt.pointer_up(r[0] + x, r[1] + 10.0);
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.clicked, vec!["https://example.com/bidi", "https://example.com/bidi"]);
+}
+
+#[test]
+fn custom_measurer_declines_fixed_rtl_so_nowrap_aligns_right() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(200.0, 80.0)
+            .child(text("123").key("rtl_digits").font(style).w_full().nowrap().dir(crate::Direction::Rtl))
+            .child(text("123").key("ltr_digits").font(style).w_full().nowrap().dir(crate::Direction::Ltr))
+    }
+
+    let measurer = Rc::new(MockGridMeasurer {
+        cell_w: Rc::new(Cell::new(10.0)),
+        line_h: 20.0,
+        decline_rtl: false,
+        seen: Rc::new(RefCell::new(Vec::new())),
+    });
+    let ts_custom = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(measurer));
+    let ts_base = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
+    let mut rt = Runtime::with_text((), view, (200.0, 80.0), Env::new(true, 1.0), ts_custom);
+    let mut base = Runtime::with_text((), view, (200.0, 80.0), Env::new(true, 1.0), ts_base);
+    let snap = rt.frame_snapshot(0.0).snapshot;
+    let base_snap = base.frame_snapshot(0.0).snapshot;
+
+    let node_of = |key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+    assert!(matches!(node_of("rtl_digits").text_layout(), Some(TextLayout::Single(_))));
+    assert!(matches!(node_of("ltr_digits").text_layout(), Some(TextLayout::Custom(_))));
+
+    let origin_x = |s: &crate::FrameSnapshot, key: &str| -> f32 {
+        s.commands
+            .iter()
+            .find_map(|c| match c {
+                crate::PaintCommand::Text(r) if r.key.as_deref() == Some(key) => Some(r.baseline_origin[0]),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text run for {key}"))
+    };
+    let rtl_x = origin_x(&snap, "rtl_digits");
+    let base_rtl_x = origin_x(&base_snap, "rtl_digits");
+    assert!(rtl_x > 100.0, "fixed RTL nowrap text must right-align, got x={rtl_x}");
+    assert!((rtl_x - base_rtl_x).abs() <= 1e-2, "RTL x={rtl_x} should match Parley baseline {base_rtl_x}");
+    assert!(origin_x(&snap, "ltr_digits") < 1.0, "fixed LTR text must stay left-aligned");
+}

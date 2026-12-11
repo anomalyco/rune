@@ -49,7 +49,7 @@ impl Node {
                     v.gradient.is_some()
                         || v.radial.is_some()
                         || v.pixels.is_some()
-                        || v.surface.is_some()
+                        || v.has_surface()
                         || v.shape.is_some()
                         || v.shape_builder.is_some()
                 })

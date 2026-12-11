@@ -824,11 +824,15 @@ fn code_editor_span_cache_shares_rc_str_with_syntax_cache_and_caches_over_max_so
         assert_eq!(highlight::span_cache_stats(), (0, 0, 0, 0));
         assert!(weak_src.upgrade().is_none(), "SharedSource lease must drop once SPAN_CACHE also rests");
 
-        // Builtin highlighter skips caching unknown/plain languages in SPAN_CACHE.
-        for lang in [None, Some("plain"), Some("unknown-lang")] {
+        // Builtin highlighter skips caching plain/non-code tags in SPAN_CACHE, while unknown
+        // code tags resolve through Lang::AUTO.
+        for lang in [None, Some(""), Some("plain"), Some("text"), Some("log")] {
             assert!(highlight::resolve_spans(None, None, lang, &theme, &src).is_empty());
         }
         assert_eq!(highlight::span_cache_stats().0, 0);
+        assert!(!highlight::resolve_spans(None, None, Some("blood"), &theme, &src).is_empty());
+        highlight::rest_span_cache();
+        crate::syntax::rest_syntax_cache();
 
         // Custom HighlightSource::Spans bounds src.len() in SPAN_CACHE and clears cleanly on rest.
         let custom_spans = highlight::HighlightSource::custom_spans(|code| vec![Span::new(0, code.len().min(3))]);

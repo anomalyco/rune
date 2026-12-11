@@ -207,13 +207,6 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn wgsl_shader(device: &wgpu::Device, wgsl: &str) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("uber"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    })
-}
-
 #[cfg(target_os = "macos")]
 pub fn try_classic_uber<T>(
     device: &wgpu::Device,
@@ -248,7 +241,7 @@ pub fn uber_shader_and_pipeline(
     let wgsl = uber_wgsl();
     // Windows ships bytecode for Windfoil alone (render/dxbc.rs): Classic compiles its WGSL there.
     super::shader_check::checked_sync(device, || {
-        let shaders = super::dxbc::Shaders::one(wgsl_shader(device, wgsl));
+        let shaders = super::dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
         let pipeline = make_pipeline(&shaders);
         (shaders, pipeline)
     })
@@ -291,6 +284,17 @@ fn uber_metallib(device: &wgpu::Device) -> &'static [u8] {
 const ABI_MATCHES: bool = uber_abi_hash() == UBER_ABI_FNV64;
 
 #[cfg(target_os = "macos")]
+fn emit_metallib_fallback(message: &str) {
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+        None,
+        message,
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub fn try_uber_metallib<T>(
     device: &wgpu::Device,
@@ -303,10 +307,12 @@ pub fn try_uber_metallib<T>(
         return None;
     }
     if metallib != uber_metallib(device) || !ABI_MATCHES {
+        emit_metallib_fallback("uber.metallib does not match this build's layout; compiling uber shader from WGSL");
         return None;
     }
     // The build hashed the WGSL it joined (render/uber_wgsl.rs), so nothing is hashed here.
     if !super::uber_wgsl::same(super::uber_wgsl::CLASSIC_BLAKE3, expected_wgsl_hash) {
+        emit_metallib_fallback("uber.metallib WGSL hash is stale; compiling uber shader from WGSL");
         return None;
     }
     let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -345,6 +351,7 @@ pub fn try_uber_metallib<T>(
             pollster::block_on(memory_scope.pop()),
             pollster::block_on(validation_scope.pop()),
         );
+        emit_metallib_fallback("uber_native.metallib didn't load; compiling uber shader from WGSL");
         return None;
     }
     // Metal may load the library but reject an entry point or its AIR at pipeline creation.
@@ -353,7 +360,10 @@ pub fn try_uber_metallib<T>(
     let internal_err = pollster::block_on(internal_scope.pop());
     let memory_err = pollster::block_on(memory_scope.pop());
     let validation_err = pollster::block_on(validation_scope.pop());
-    if internal_err.is_some() || memory_err.is_some() || validation_err.is_some() {
+    if let Some(error) = internal_err.or(memory_err).or(validation_err) {
+        emit_metallib_fallback(&format!(
+            "uber.metallib was refused ({error}); compiling uber shader from WGSL"
+        ));
         return None;
     }
     Some((shader, pipeline))

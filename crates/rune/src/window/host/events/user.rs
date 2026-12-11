@@ -192,6 +192,9 @@ impl Host {
                 let Some(outcome) = self.win.as_mut().map(|w| {
                     let outcome = w.native.slot.came_back(ticket);
                     outcome.apply_quiet_timer(&mut w.timer_frame);
+                    if matches!(outcome, crate::window::win32::slot::CameBack::Ready) {
+                        let _ = w.note_settle_pace_compositor_feedback();
+                    }
                     outcome
                 }) else {
                     return;
@@ -227,6 +230,8 @@ impl Host {
             WakeEvent::EdrChanged(_) => {}
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             WakeEvent::MaterialPolicyChanged => {}
+            #[cfg(target_os = "windows")]
+            WakeEvent::SessionRevalidate => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]

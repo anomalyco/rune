@@ -9,6 +9,14 @@ pub(in crate::runtime) fn take_cleared<T>(v: &mut Vec<T>) -> Vec<T> {
     out
 }
 
+/// Identity of a text layout released by `release_kept_layouts` before measuring, so `apply`
+/// can preserve paint epochs for rebuilt text nodes that kept the exact same cached layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum ReleasedLayoutId {
+    Single(crate::text::LayoutId),
+    Paragraphs(std::num::NonZeroU64),
+}
+
 #[derive(Default)]
 pub(crate) struct ApplyScratch {
     pub(in crate::runtime) culled: Vec<bool>,
@@ -44,9 +52,9 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) old_ids: Vec<NodeId>,
     pub(in crate::runtime) moved_spans: Vec<(usize, usize)>,
     pub(in crate::runtime) remap: Vec<Option<usize>>,
-    /// `TextSystem::layout_id` of each old single-layout text released by `release_kept_layouts`,
-    /// indexed by old node index, so `apply` can check whether a rebuilt text kept the same layout.
-    pub(in crate::runtime) released_layouts: Vec<Option<(NodeId, crate::text::LayoutId)>>,
+    /// Cached layout identity of each old text released by `release_kept_layouts`, indexed by old
+    /// node index, so `apply` can check whether a rebuilt text kept the same layout.
+    pub(in crate::runtime) released_layouts: Vec<Option<(NodeId, ReleasedLayoutId)>>,
     /// Whether the currently committed `tree.nodes` contains any revealed secure field or
     /// redacted text, gating `apply`'s conceal-detection scan. Retained across `rest()`.
     pub(in crate::runtime) has_revealed: bool,
@@ -209,7 +217,7 @@ impl ApplyScratch {
             + self.old_ids.capacity() * size_of::<NodeId>()
             + self.moved_spans.capacity() * size_of::<(usize, usize)>()
             + self.remap.capacity() * size_of::<Option<usize>>()
-            + self.released_layouts.capacity() * size_of::<Option<(NodeId, crate::text::LayoutId)>>()
+            + self.released_layouts.capacity() * size_of::<Option<(NodeId, ReleasedLayoutId)>>()
             + self.pruned.capacity() * size_of::<Node>()
             + self.entering_ids.capacity() * size_of::<NodeId>()
             + self.virtual_scroll_owners.capacity()

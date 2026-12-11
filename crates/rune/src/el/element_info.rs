@@ -59,6 +59,8 @@ impl Default for ElementInfo {
             live_intent: 0,
             caret: None,
             edit_range: None,
+            preedit_range: None,
+            single_line_scroll: 0.0,
             drag_out: false,
             help: None,
             description: None,

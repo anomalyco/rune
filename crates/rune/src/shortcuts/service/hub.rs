@@ -1,0 +1,221 @@
+use std::collections::HashMap;
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::{
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
+
+use super::delivery::{Delivery, Handler, queue_synthetic_release};
+use super::machine::Attachment;
+use super::{Control, Stamp};
+#[cfg(test)]
+use crate::shortcuts::ShortcutModifier;
+use crate::shortcuts::{Shortcut, ShortcutDetails, ShortcutError, ShortcutId, ShortcutPhase, Trigger};
+
+type Pending<S> = (Result<Trigger, ShortcutError>, ShortcutDetails, Handler<S>);
+
+#[cfg(not(target_os = "linux"))]
+static NEXT_OWNER: AtomicUsize = AtomicUsize::new(1);
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+pub(crate) struct HubCore {
+    pub(super) control: Arc<Control>,
+    errors: Mutex<Vec<ShortcutError>>,
+    pub(super) title: OnceLock<&'static str>,
+    unmodified: AtomicBool,
+}
+
+impl Default for HubCore {
+    fn default() -> Self {
+        Self {
+            control: Arc::new(Control {
+                #[cfg(not(target_os = "linux"))]
+                key: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+                attachment: Mutex::new(Attachment::Detached),
+                #[cfg(target_os = "linux")]
+                engine: Mutex::default(),
+                hosts: AtomicU64::new(0),
+                generation: AtomicU64::new(0),
+            }),
+            errors: Mutex::default(),
+            title: OnceLock::new(),
+            unmodified: AtomicBool::new(false),
+        }
+    }
+}
+
+pub(crate) struct Hub<S: 'static> {
+    pub(crate) core: Arc<HubCore>,
+    pending: Mutex<Vec<Pending<S>>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) handlers: Arc<Mutex<HashMap<ShortcutId, (Stamp, Handler<S>)>>>,
+    pub(super) active_delivery: Arc<Mutex<Option<Weak<Delivery<S>>>>>,
+}
+
+impl<S: 'static> Default for Hub<S> {
+    fn default() -> Self {
+        Self {
+            core: Arc::default(),
+            pending: Mutex::default(),
+            handlers: Arc::default(),
+            active_delivery: Arc::default(),
+        }
+    }
+}
+
+impl<S> std::ops::Deref for Hub<S> {
+    type Target = HubCore;
+    fn deref(&self) -> &HubCore { &self.core }
+}
+
+impl HubCore {
+    fn prepare_register(&self, trigger: &Trigger) -> Result<(ShortcutId, Stamp), ShortcutError> {
+        match trigger {
+            Trigger::Chord(shortcut) => {
+                if !self.unmodified.load(Ordering::Relaxed) { shortcut.require_modifier()?; }
+            }
+            Trigger::DoublePress(dp) => dp.validate()?,
+        }
+        let id = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map(ShortcutId).map_err(|_| ShortcutError::Backend("shortcut id space exhausted".into()))?;
+        Ok((id, Stamp::default()))
+    }
+
+    fn commit_register(&self, id: ShortcutId, trigger: Trigger, details: ShortcutDetails, stamp: Stamp) -> Result<(), ShortcutError> {
+        self.control.call_stamped(Some(stamp), move |engine| engine.register_trigger(id, trigger, details))
+    }
+
+    fn commit_register_batch(
+        &self,
+        items: Vec<(ShortcutId, Trigger, ShortcutDetails)>,
+        stamps: &[Stamp],
+    ) -> Result<Vec<Result<(), ShortcutError>>, ShortcutError> {
+        self.control.call_stamped_many(stamps, move |engine| Ok(engine.register_batch(items)))
+    }
+
+    fn unregister_engine(&self, id: ShortcutId, remove: Box<dyn FnOnce() + Send>) -> Result<(), ShortcutError> {
+        self.control.call(move |engine| {
+            engine.unregister(id)?;
+            remove();
+            Ok(())
+        })
+    }
+
+    pub(in crate::shortcuts) fn errors(&self) -> Vec<ShortcutError> { std::mem::take(&mut self.errors.lock().unwrap()) }
+
+    fn record_error(&self, error: ShortcutError) {
+        eprintln!("rune: {error}");
+        self.errors.lock().unwrap().push(error);
+    }
+
+    pub(crate) fn named(&self, title: &'static str) { self.title.set(title).ok(); }
+
+    pub(in crate::shortcuts) fn allow_unmodified(&self) { self.unmodified.store(true, Ordering::Relaxed); }
+
+    pub(in crate::shortcuts) fn owner(&self, shortcut: &Shortcut) -> Option<String> {
+        let shortcut = shortcut.clone();
+        self.control.call(move |engine| Ok(engine.owner(&shortcut))).ok().flatten()
+    }
+
+    pub(crate) fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> {
+        self.fire_phase(shortcut, ShortcutPhase::Pressed)
+    }
+
+    pub(crate) fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        let shortcut = shortcut.clone();
+        let (id, sink) = self.control.call(move |engine| {
+            let id = engine.bindings.find(&shortcut).ok_or(ShortcutError::UnknownId)?;
+            Ok((id, engine.sink.clone()))
+        })?;
+        // Pressed/released as a backend would, holding nothing, so the wake runs under no lock.
+        sink(id, phase, None);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        let (id, sink) = self.control.call(move |engine| {
+            let id = engine.bindings.find_double_press(modifier).ok_or(ShortcutError::UnknownId)?;
+            Ok((id, engine.sink.clone()))
+        })?;
+        sink(id, phase, None);
+        Ok(())
+    }
+}
+
+impl<S: 'static> Hub<S> {
+    pub(in crate::shortcuts) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler<S>) {
+        self.pending.lock().unwrap().push((trigger, details, handler));
+    }
+
+    pub(in crate::shortcuts) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler<S>) -> Result<ShortcutId, ShortcutError> {
+        let (id, stamp) = self.core.prepare_register(&trigger)?;
+        self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
+        if let Err(e) = self.core.commit_register(id, trigger, details, stamp) {
+            self.handlers.lock().unwrap().remove(&id);
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    pub(in crate::shortcuts) fn unregister(&self, id: ShortcutId) -> Result<(), ShortcutError> {
+        let handlers = self.handlers.clone();
+        let active_delivery = self.active_delivery.clone();
+        self.core.unregister_engine(id, Box::new(move || {
+            let removed = handlers.lock().unwrap().remove(&id);
+            if let Some((_, handler)) = removed
+                && handler.wants_release()
+                && let Some(delivery) = active_delivery.lock().unwrap().as_ref().and_then(Weak::upgrade)
+                && delivery.held.lock().unwrap().cancel(id) == Some(ShortcutPhase::Released)
+            {
+                queue_synthetic_release(delivery, id, handler);
+            }
+        }))
+    }
+
+    pub(super) fn register_pending(&self) {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        if pending.is_empty() { return; }
+        let mut outcomes: Vec<Option<ShortcutError>> = vec![None; pending.len()];
+        let mut ready_indices = Vec::new();
+        let mut ready_ids = Vec::new();
+        let mut ready_items = Vec::new();
+        let mut ready_stamps = Vec::new();
+        for (idx, (trigger, details, handler)) in pending.into_iter().enumerate() {
+            match trigger.and_then(|t| self.core.prepare_register(&t).map(|(id, stamp)| (id, stamp, t))) {
+                Ok((id, stamp, t)) => {
+                    self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
+                    ready_indices.push(idx);
+                    ready_ids.push(id);
+                    ready_items.push((id, t, details));
+                    ready_stamps.push(stamp);
+                }
+                Err(error) => outcomes[idx] = Some(error),
+            }
+        }
+        if !ready_items.is_empty() {
+            match self.core.commit_register_batch(ready_items, &ready_stamps) {
+                Ok(results) => {
+                    let mut handlers = self.handlers.lock().unwrap();
+                    for ((idx, id), result) in ready_indices.into_iter().zip(ready_ids).zip(results) {
+                        if let Err(error) = result {
+                            handlers.remove(&id);
+                            outcomes[idx] = Some(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let mut handlers = self.handlers.lock().unwrap();
+                    for (idx, id) in ready_indices.into_iter().zip(ready_ids) {
+                        handlers.remove(&id);
+                        outcomes[idx] = Some(error.clone());
+                    }
+                }
+            }
+        }
+        for error in outcomes.into_iter().flatten() {
+            self.core.record_error(error);
+        }
+    }
+}

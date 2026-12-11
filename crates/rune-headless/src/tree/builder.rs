@@ -434,7 +434,6 @@ impl TreeRows {
         let aria = TreeItemAria::from_row(&row)
             .label(lbl)
             .position(pos, set_size);
-        let id = row.id.to_owned();
         let mut item = match (s, &self.render_row) {
             (Some(s), Some(render)) => render(
                 s,
@@ -456,6 +455,7 @@ impl TreeRows {
             let (lens, on_select, on_toggle) =
                 (lens.clone(), self.on_select.clone(), self.on_toggle.clone());
             let focus_tree = self.tree_key.clone();
+            let id = row.id.to_owned();
             item = item.on_press(TxHandler::from_erased(move |mut sa, tx| {
                 let toggled = lens(sa.reborrow()).click_row(&id, toggle, tx.mods());
                 tx.focus(focus_tree.clone(), false);

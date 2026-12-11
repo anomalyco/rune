@@ -244,7 +244,7 @@ fn resolve_perspective_turn(
 #[inline]
 fn node_blocks_gpu_presence_scale(m: &Node) -> bool {
     m.native_view.is_some()
-        || m.vis.surface.is_some()
+        || m.vis.has_surface()
         || m.material.is_some()
         || m.vis.backdrop_blur != 0.0
         || m.vis.effect.is_some()

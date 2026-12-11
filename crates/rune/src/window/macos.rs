@@ -60,11 +60,11 @@ mod live {
     use crate::time::Instant;
     use crate::window::chrome::mac;
     use crate::window::cpu_first::frame_host::{
-        CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh,
-        install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_frames, run_cpu_frame,
+        CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, PreparedFrame,
+        backoff_to_refresh, initial_cpu_render_tier, install_cpu_win, log_needs_gpu,
+        mark_first_paint, paint_cpu_frames, run_cpu_frame,
     };
     use crate::window::host::Host;
-    use crate::window::state::{RestEvent, rest};
     use crate::window::surface::{
         BackoffEvent, HiddenDrawable, LaunchDrawables, Missed, Native, TIMER_FRAME, Win,
         drawable_size, max_surface_dim, native,
@@ -95,6 +95,11 @@ mod live {
                 SurfaceMode::Cpu(cpu) => Some(cpu),
                 SurfaceMode::Gpu => None,
             }
+        }
+
+        /// Mutable access to the active CPU painter for rest/trim reclamation.
+        pub(in crate::window) fn cpu_painter_mut(&mut self) -> Option<&mut CpuPainter> {
+            self.cpu().map(|cpu| &mut cpu.painter)
         }
     }
 
@@ -219,6 +224,7 @@ mod live {
             let init = CpuWinInit {
                 size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 has_alpha, visible, settle_reveal: (self.shown || launcher) && !built, launcher,
+                render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, false),
             };
             install_cpu_win(self, window, a11y, native, init);
             self.sync_window_backdrop(false);
@@ -310,7 +316,7 @@ mod live {
             host.sync_macos_window_background();
         }
 
-        fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
+        fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<PreparedFrame> {
             let has_comp = host.app.has_compositor();
             let Some(l) = host.win.as_mut() else { return RenderPrep::Abort };
             let size = (l.config.width, l.config.height);
@@ -324,13 +330,13 @@ mod live {
             match paint_cpu_frames(
                 frames, painter, rt, &host.frame_capture, opts, CpuFirst::macos_degraded_paint, |_, _, _| {},
             ) {
-                Ok((rects, kept, degraded)) => {
-                    if degraded {
+                Ok((plan, kept, degraded)) => {
+                    if degraded.is_some() {
                         crate::marks::mark_once(&DEGRADED_PAINT, "cpu_first.degraded_paint");
                         mark_first_paint();
                     }
                     if !kept { state.owed = true; }
-                    RenderPrep::Ready(Some(rects))
+                    RenderPrep::Ready(Some(plan))
                 }
                 Err(None) => {
                     l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME));
@@ -346,20 +352,23 @@ mod live {
             }
         }
 
-        fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut Option<Vec<[u32; 4]>>) -> bool {
-            let Some(rects) = prepared.as_deref() else { return false };
+        fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut PreparedFrame) -> bool {
+            let Some(plan) = prepared.as_ref() else { return false };
             let rt = host.app.rt();
             let (mat_draws, mat_scale) = crate::system_material::present_draws(rt);
             let (nv_draws, nv_scale) = crate::native_view::present_draws(rt);
             let Some(l) = host.win.as_mut() else { return false };
+            let size = (l.config.width, l.config.height);
             let win_ref = &l.window;
             let native = &mut l.native;
             let Some(cpu) = native.mode.cpu() else { return false };
-            let put = if state.owed { Put::All } else { Put::Rects(rects) };
+            let upload = plan.upload_plan(size, cpu.frames.stride());
+            let put = Put::from_plan(upload, state.owed);
             let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
             let sent = native.native_views.present_cpu(win_ref, nv_draws, nv_scale, || {
                 native.materials.present(mat_draws, mat_scale, || cpu.frames.present(put))
             });
+            state.presented = sent;
             if sent
                 && state.owed
                 && host.options.transparent
@@ -383,10 +392,7 @@ mod live {
             (info.animating || host.window_motion_moving(), !state.hidden && !host.has_trace_frames())
         }
 
-        fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) {
-            if !state.hidden {
-                let _ = rest::step(&mut host.rest, RestEvent::Drew { now, low: rest::low_memory() });
-            }
+        fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, _now: Instant) {
             let trace_frames = host.has_trace_frames();
             let Some(l) = host.win.as_mut() else { return };
             let pacing = next_cpu_pacing(state.hidden, host.idle, trace_frames);

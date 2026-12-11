@@ -757,6 +757,7 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
     indented_paras[0].set_shaped(false);
     indented_paras[0].set_run(false);
     let indented_waiting = ParagraphLayout {
+        id: types::ParagraphLayoutId::next(),
         paragraphs: indented_paras,
         line_widgets: Vec::new(),
         width: pl0.width,

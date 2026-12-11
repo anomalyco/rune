@@ -1,15 +1,21 @@
 //! One tab of a [`TabStrip`](super::TabStrip): its pill, avatar, title, status mark and close
 //! button, with the press, drag, hover and middle-click handlers on its slot.
 
-use std::rc::Rc;
+use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Transition, col, el, icon, row, text};
 
-use rune::{Anim, Beat, Color, Drag, Easing, El, MotionIntent, Sequence, SpringPair, Transition, Tx, col, el, icon, row, text};
-
-use super::auto_scroll;
-use super::drag::{Lane, Release, TabDragState};
+use super::drag::Lane;
 use super::layout::{Strip, TabBind, TabBindCtx, TabItemCore};
-use super::{TabDensity, TabItemStatus, TabTearMove};
-use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
+use super::{TabDensity, TabItemStatus};
+use crate::{ControlSize, Kit};
+
+mod heading;
+mod press;
+mod slot;
+
+use heading::{title, title_hides_on_hover};
+use slot::{dot_color, status_slot, status_words};
+pub(super) use heading::{intrinsic_width, title_font};
+pub(super) use press::{DragTarget, drag_down, drag_move, drag_up};
 
 /// The pill's corner radius (`rounded-[6px]`).
 const RADIUS: f32 = 6.0;
@@ -25,48 +31,11 @@ fn slot_side(k: &Kit) -> f32 {
 fn lead_chrome(k: &Kit) -> f32 {
     6.0 + k.text_size(16.0) + 6.0 + 6.0
 }
-/// Trailing title margin on a horizontal tab with no close button or status mark.
-const PLAIN_END: f32 = 4.0;
 /// Status dots: 7 points in the slot, 6 on an icon-only tab's avatar corner.
 const DOT: f32 = 7.0;
 const BADGE: f32 = 6.0;
 /// The title fades out over its last 16 points (`tab-nav.css`'s mask).
 const FADE: f32 = 16.0;
-
-/// Whether the tab's title is omitted or hides under the pointer (so automatic tooltips attach
-/// to the tab slot instead of the inner title label).
-fn title_hides_on_hover(at: &Place, has_slot: bool, room: f32, k: &Kit) -> bool {
-    match at.density {
-        TabDensity::IconOnly => true,
-        TabDensity::Compact => {
-            has_slot && (!at.content_width || at.width.is_some_and(|w| w - lead_chrome(k) - room <= 0.0))
-        }
-        TabDensity::Full => false,
-    }
-}
-
-/// The title font: `text-[13px] font-medium` with zero tracking (compact UI type has -0.04).
-pub(super) fn title_font(k: &Kit) -> rune::TextStyle {
-    rune::TextStyle { weight: k.ty.ui_medium.weight, tracking: 0.0, ..k.ty.ui_compact }
-}
-
-/// Trailing title margin for a horizontal content-sized tab: reserves the close/status slot at
-/// rest so hovering a short tab neither covers its label nor shifts neighbours.
-fn horizontal_trailing_margin(has_slot: bool, touch_status: bool, k: &Kit) -> f32 {
-    if !has_slot {
-        PLAIN_END
-    } else {
-        SLOT_END + slot_side(k) * if touch_status { 2.0 } else { 1.0 }
-    }
-}
-
-/// Intrinsic width in points of an unpinned horizontal tab from its shaped label and reserved
-/// trailing slot, before clamping to the strip's min/max bounds.
-pub(super) fn intrinsic_width(title: &str, has_slot: bool, touch_status: bool, font: rune::TextStyle, k: &Kit) -> f32 {
-    let raw = rune::text::measure(title, &[], font, None).0;
-    let label_w = if raw.is_finite() { raw.max(0.0).ceil() } else { 0.0 };
-    lead_chrome(k) + label_w + horizontal_trailing_margin(has_slot, touch_status, k)
-}
 
 /// A prompt arriving in a background tab rings it once: in over 180 ms, out by 900 ms.
 static PULSE: [Beat; 3] = [
@@ -368,75 +337,6 @@ struct TitleLook {
     room: f32,
 }
 
-/// The title: clipped, never ellipsised, fading out before the status and close slot.
-fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook, k: &Kit) -> El {
-    let TitleLook { vertical, emphasized, has_slot, room } = look;
-    let c = &k.c;
-    let font = title_font(k);
-    let ink = if at.active || editor.is_some() { c.text_base } else { c.text_faint };
-    if let Some(field) = editor {
-        return row().key("title").grow(1.0).shrink().min_w(0.0).mr(SLOT_END).child(field);
-    }
-    // A title runs in its own direction (`tab-nav.tsx`'s `dir="auto"`). When placed inside a
-    // fading row (`wrap` or `hovered`) the row itself carries `Direction::Auto` so `label`
-    // inherits it and the row's logical end fade (`clip_fade_linear(0, 0, FADE, 0)`) always
-    // lands at the end of the title's own text, whether the strip runs LTR or RTL.
-    let label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
-    let fade = k.text_size(FADE);
-    let compact = at.density == TabDensity::Compact && has_slot;
-    let open = at.density == TabDensity::Compact && !has_slot;
-    let end = if vertical { 0.0 } else { PLAIN_END };
-    if at.content_width {
-        // Content-width tabs reserve the close/status slot at rest so hovering never covers a
-        // short label or shifts neighbours. Fade only when the label overflows its clamped box.
-        let margin = if has_slot { room } else { PLAIN_END };
-        if title_hides_on_hover(at, has_slot, room, k) {
-            if emphasized {
-                let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
-                return row().key("title").grow(1.0).shrink().min_w(0.0).child(hidden(label.truncate_fade_width(0.0).opacity(0.0)).instant_changes());
-            }
-            let rest = label.dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
-            return row().key("title").grow(1.0).shrink().min_w(0.0).mr(PLAIN_END).child(hidden(rest.group_opacity(1.0, 0.0)));
-        }
-        let fitted = label.dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
-        return row().key("title").grow(1.0).shrink().min_w(0.0).mr(margin).child(fitted);
-    }
-    // A compact tab hides its title while the status or close slot would cover it.
-    if compact && emphasized {
-        // Hidden in place and in the rest colour, so nothing about it animates unseen.
-        let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
-        return row().key("title").grow(1.0).shrink().min_w(0.0).child(hidden(label.truncate_fade_width(0.0).opacity(0.0)).instant_changes());
-    }
-    let wrap = row().key("title").grow(1.0).shrink().min_w(0.0);
-    let clipped = |label: El| label.truncate_fade_width(0.0);
-    if emphasized {
-        // `mr(room)` is mirrored by the tab's flow (staying clear of the slot), while `wrap`'s
-        // own `Direction::Auto` makes `clip_fade_linear` fade at the title's logical end.
-        return wrap.mr(if open { end } else { room }).dir(rune::Direction::Auto).clip_fade_linear(0.0, 0.0, fade, 0.0).child(clipped(label));
-    }
-    // At rest it fades only an overflowing title, 4 points from a horizontal tab's end. A compact
-    // tab's hover hides it; a wider tab's hover shows it faded clear of the slot instead, in the
-    // same place.
-    let rest = label.clone().dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
-    if compact {
-        return wrap.mr(end).child(hidden(rest.group_opacity(1.0, 0.0)));
-    }
-    if open {
-        return wrap.mr(end).child(rest);
-    }
-    let rest = row().key("rest").grow(1.0).shrink().min_w(0.0).mr(end).child(hidden(rest.group_opacity(1.0, 0.0)));
-    let hovered = hidden(
-        row()
-            .key("hovered")
-            .pin(Some(0.0), Some(0.0), Some(SLOT_END + slot_side(k)), Some(0.0))
-            .dir(rune::Direction::Auto)
-            .clip_fade_linear(0.0, 0.0, fade, 0.0)
-            .group_opacity(0.0, 1.0)
-            .child(clipped(label)),
-    );
-    wrap.child(rest).child(hovered)
-}
-
 /// What the status slot needs to know about its tab.
 struct SlotLook {
     status: Option<TabItemStatus>,
@@ -454,154 +354,6 @@ struct SlotLook {
     touch: bool,
 }
 
-/// The status mark and close button, which share one slot: the close button shows in the
-/// mark's place while the pointer is on the tab, at once.
-fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit) -> Option<El> {
-    let SlotLook { status, active, vertical, icon_only, hover_overlay, closable, composite, h, width, touch } = look;
-    let busy = status == Some(TabItemStatus::Busy);
-    // An icon-only tab carries its dots on the avatar; only a busy ring takes the slot.
-    let mark = match status {
-        Some(TabItemStatus::Busy) => Some((st.busy)(k)),
-        Some(s) if !icon_only => Some(el().size(DOT, DOT).radius(DOT / 2.0).fill(dot_color(Some(s), k))),
-        _ => None,
-    };
-    // An icon-only tab that isn't active has no close button, even under the pointer: a press
-    // on it selects it (`tab-nav.css`'s `@container (max-width: 44px)`); a busy one keeps
-    // spinning over its avatar. A middle click still closes it.
-    let close = closable && !(icon_only && !active);
-    if mark.is_none() && !close {
-        return None;
-    }
-    // The slot paints the tab under it so a long title never shows through.
-    // A vertical tab's slot is clear unless the pointer or a status is on it.
-    // Under the pointer it's always painted, in the hover's overlay where the tab has none.
-    let painted = touch || ((status.is_some() || (active && !vertical)) && !(icon_only && !busy));
-    let side = slot_side(k);
-    let top = (h - side) / 2.0;
-    let mut slot = row().key("status").size(side, side).center();
-    let ground = |key: &'static str, fill: Color| hidden(el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(fill).group_opacity(0.0, 1.0));
-    if painted {
-        slot = grounded(slot, composite, 0.0);
-    } else {
-        slot = slot.child(ground("ground-base", composite[0]));
-        if hover_overlay.is_none() {
-            slot = slot.child(ground("ground-rest", composite[1]));
-        }
-    }
-    if let Some(over) = hover_overlay {
-        slot = slot.child(ground("ground-hover", over));
-    }
-    slot = match (icon_only, width) {
-        (true, Some(w)) => slot.absolute((w - side) / 2.0, top),
-        _ => slot.pin(None, Some(top), Some(SLOT_END), None),
-    };
-    // An icon-only tab's slot shows only under the pointer, or while it spins.
-    if icon_only && !busy {
-        slot = hidden(slot.group_opacity(0.0, 1.0));
-    }
-    if let Some(m) = mark {
-        let keep = icon_only && busy && !active;
-        let m = row().key("status-mark").size(side, side).absolute(0.0, 0.0).center().child(m).a11y_hidden();
-        // Without hover the mark stays, beside the close button (`tab-status`'s `inset-inline-end: 20px`).
-        slot = slot.child(if touch { m.absolute(4.0 - side, 0.0) } else if close && !keep { hidden(m.group_opacity(1.0, 0.0)) } else { m });
-    }
-    if close {
-        let lock = width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
-        let button = bind
-            .bind_close_button(
-                IconButton::new(st.close_icon.unwrap_or(k.glyph.close))
-                    .control_size(ControlSize::Small)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .label(tab_word(st.words.close, super::TabWords::default().close, rune::Label::CloseTab)),
-                id.to_owned(),
-                lock,
-            )
-            .build(k);
-        // Pointer only unless the strip makes it a Tab stop: the strip's arrows move between tabs,
-        // and keyboard focus on the tab shows it without a ring of its own.
-        let button = if st.close_tab_stop { button } else { button.focusable(false).no_focus_ring() };
-        // Its glyph enters with it, unseen until the pointer comes, so the wrapper lands it at once.
-        let close = row().key("close").absolute(0.0, 0.0).instant_changes().child(button);
-        slot = slot.child(if touch { close } else { hidden(close.group_opacity(0.0, 1.0)) });
-    }
-    Some(slot)
-}
-
-pub(super) struct DragTarget {
-    pub lane: Lane,
-    pub vertical: bool,
-    pub select_early: bool,
-    pub active: bool,
-    pub scroll: String,
-    pub auto: Rc<auto_scroll::View>,
-}
-
-pub(super) fn drag_down(drag: &mut TabDragState, t: &DragTarget, d: &Drag, has_select: bool, tx: &mut Tx) -> bool {
-    drag.press(&t.lane, [d.x, d.y], auto_scroll::offset(&t.auto, t.vertical));
-    // The button going down switches to the tab, in this frame (`tab-nav.tsx`'s
-    // `onMouseDown`); a press on the selected tab changes nothing that shows.
-    if has_select && t.select_early {
-        if !t.active {
-            return true;
-        }
-        tx.live_only();
-    }
-    false
-}
-
-pub(super) fn drag_move(
-    drag: &mut TabDragState,
-    t: &DragTarget,
-    d: &Drag,
-    id: &str,
-    can_reorder: bool,
-    want_tear_move: bool,
-    tx: &mut Tx,
-) -> Option<TabTearMove> {
-    drag.note_travel([d.dx, d.dy]);
-    // A strip that neither reorders nor lets a tab tear out (`TabStrip::tear_out`) only
-    // selects: its tabs stay put under a drag.
-    if !can_reorder && t.lane.tear.is_none() {
-        tx.live_only();
-        return None;
-    }
-    // Near an end the strip scrolls under the dragged tab, which keeps to the pointer.
-    if drag.reordering() {
-        auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
-    }
-    let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
-    let (dx, dy) = (d.dx, d.dy);
-    let (along, across) = if t.vertical { (dy + scrolled, dx) } else { (dx + scrolled, dy) };
-    let was_torn = drag.torn_out();
-    if drag.follow(&t.lane, along, across, [dx, dy]) {
-        // The tabs it passes spring aside; it follows the pointer exactly.
-        tx.animated();
-    }
-    let torn = drag.torn_out();
-    (want_tear_move && (torn || was_torn)).then(|| TabTearMove {
-        id: id.to_owned(),
-        index: t.lane.index,
-        torn,
-        grab: drag.grab(),
-        window_point: d.window_point(),
-        screen_point: d.screen_point(),
-    })
-}
-
-pub(super) fn drag_up(drag: &mut TabDragState, d: &Drag, select_early: bool, tx: &mut Tx) -> Release {
-    drag.note_travel([d.dx, d.dy]);
-    let on_tab = (0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y);
-    // A press already selected the tab; its click needn't again.
-    let release = drag.release(d.cancelled(), on_tab, select_early && on_tab);
-    // A press that never moved a tab leaves the strip as it drew it.
-    if matches!(release, Release::Click) {
-        tx.live_only();
-    } else {
-        tx.animated();
-    }
-    release
-}
-
 /// An element the tab's hover shows or hides at once (the web's `transition: none`): no fade in
 /// or out with the tab, which would run unseen while it's hidden.
 fn hidden(e: El) -> El {
@@ -612,30 +364,4 @@ fn hidden(e: El) -> El {
 /// under its children, so it matches a translucent pill over the same ground exactly.
 fn grounded(e: El, ground: [Color; 2], radius: f32) -> El {
     e.fill(ground[0]).child(el().key("ground").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(radius).fill(ground[1]))
-}
-
-fn dot_color(status: Option<TabItemStatus>, k: &Kit) -> Color {
-    match status {
-        Some(TabItemStatus::Attention) => k.c.warning.fg,
-        Some(TabItemStatus::Failed) => k.c.danger.fg,
-        _ => k.c.bg_accent,
-    }
-}
-
-fn tab_word(word: &'static str, default: &'static str, label: rune::Label<'_>) -> String {
-    if word == default {
-        rune::labels::label(label)
-    } else {
-        word.to_owned()
-    }
-}
-
-fn status_words(w: super::TabWords, status: TabItemStatus) -> String {
-    let defaults = super::TabWords::default();
-    match status {
-        TabItemStatus::Busy => tab_word(w.busy, defaults.busy, rune::Label::Working),
-        TabItemStatus::Attention => tab_word(w.attention, defaults.attention, rune::Label::NeedsAttention),
-        TabItemStatus::Unread => tab_word(w.unread, defaults.unread, rune::Label::Unread),
-        TabItemStatus::Failed => tab_word(w.failed, defaults.failed, rune::Label::Failed),
-    }
 }

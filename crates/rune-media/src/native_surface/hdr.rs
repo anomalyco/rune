@@ -5,67 +5,19 @@
 //! CPU SDR thumbnails (`video/nv12.rs`), and `SurfaceRenderer`'s GPU shader agree closely.
 
 use super::{ColorGamut, Transfer};
-
-/// ITU-R BT.2408 Table 1 diffuse reference white luminance in `cd/m²` (nits), mapped to linear `1.0`.
-pub const SDR_REFERENCE_WHITE_NITS: f32 = 203.0;
-
-/// SMPTE ST 2084 (PQ) nominal peak luminance in `cd/m²` (nits); `10_000 / 203 ≈ 49.2611` linear EDR.
-pub const PQ_PEAK_NITS: f32 = 10_000.0;
-
-/// Default HDR content peak luminance in `cd/m²` (nits) when neither MaxCLL nor mastering display
-/// peak luminance metadata is present (per ITU-R BT.2408 / Chromium convention).
-pub const DEFAULT_HDR_PEAK_NITS: f32 = 1000.0;
+pub use rune_image::{
+    DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, pq_eotf, pq_inv_eotf,
+};
 
 /// Scale factor mapping BT.2100 1000 `cd/m²` nominal display HLG OOTF (`γ = 1.2`) output so that
 /// a 75% HLG signal equals `1.0` (`1.0 / hlg_inv_oetf(0.75).powf(1.2) ≈ 4.922419`; peak `100%`
 /// HLG is `~999.25 cd/m²` when `1.0 == 203 cd/m²`).
 pub(crate) const HLG_PEAK_SCALE: f32 = 4.922_419;
 
-// Exact rational constants from SMPTE ST 2084-2014 / ITU-R BT.2100 Table 4.
-const PQ_M1: f32 = 2610.0 / 16_384.0;
-const PQ_M2: f32 = (2523.0 / 4096.0) * 128.0;
-const PQ_C1: f32 = 3424.0 / 4096.0;
-const PQ_C2: f32 = (2413.0 / 4096.0) * 32.0;
-const PQ_C3: f32 = (2392.0 / 4096.0) * 32.0;
-
 // ITU-R BT.2100-2 Table 5 HLG constants.
 const HLG_A: f32 = 0.178_832_77;
 const HLG_B: f32 = 0.284_668_92;
 const HLG_C: f32 = 0.559_910_7;
-
-/// SMPTE ST 2084 (PQ) EOTF: non-linear signal `e ∈ [0, 1]` → normalized luminance `[0, 1]` where
-/// `1.0` equals [`PQ_PEAK_NITS`] (`10_000 cd/m²`).
-#[inline]
-pub fn pq_eotf(e: f32) -> f32 {
-    if e <= 0.0 || e.is_nan() {
-        return 0.0;
-    }
-    if e >= 1.0 {
-        return 1.0;
-    }
-    let p = e.powf(1.0 / PQ_M2);
-    let num = (p - PQ_C1).max(0.0);
-    let den = (PQ_C2 - PQ_C3 * p).max(1e-30);
-    if num <= 0.0 {
-        0.0
-    } else {
-        (num / den).powf(1.0 / PQ_M1)
-    }
-}
-
-/// SMPTE ST 2084 (PQ) inverse EOTF: normalized luminance `y ∈ [0, 1]` (`1.0 == 10_000 cd/m²`) →
-/// non-linear PQ signal `[0, 1]`.
-#[inline]
-pub fn pq_inv_eotf(y: f32) -> f32 {
-    if y <= 0.0 || y.is_nan() {
-        return 0.0;
-    }
-    if y >= 1.0 {
-        return 1.0;
-    }
-    let ym = y.powf(PQ_M1);
-    ((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym)).powf(PQ_M2)
-}
 
 /// Decodes a non-linear PQ signal `e ∈ [0, 1]` to display-referred linear EDR (`1.0 == 203 cd/m²`).
 #[inline]

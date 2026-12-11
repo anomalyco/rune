@@ -411,14 +411,25 @@ mod tests {
                 );
                 assert_eq!(sec_a_cold.paint_fade[1], 0.0, "scale {scale} y={scroll_y}: no fade ramp during push-off");
 
-                // Every section-A row sits above hdr-a's bottom edge during push-off, so none may
-                // paint behind the pushed header (all are clipped out at expected_bottom * scale).
-                assert_eq!(
-                    rt.core().instances.iter().filter(|i| is_green(i)).count(),
-                    0,
-                    "scale {scale} y={scroll_y}: section-a row bled behind pushed header bottom {}",
-                    expected_bottom * scale,
-                );
+                // Every section-A row sits above hdr-a's bottom edge during push-off. A boundary
+                // row inside the 2px cull margin may still emit, so assert exact integer-snapped
+                // clipping with zero visible overlap below `expected_bottom * scale`.
+                for g in rt.core().instances.iter().filter(|i| is_green(i)) {
+                    assert_eq!(
+                        g.clip[1],
+                        expected_bottom * scale,
+                        "scale {scale} y={scroll_y}: section-a row clip must match pushed header bottom: rect={:?} clip={:?}",
+                        g.rect,
+                        g.clip,
+                    );
+                    assert!(
+                        g.rect[1] + g.rect[3] <= g.clip[1],
+                        "scale {scale} y={scroll_y}: section-a row bled behind pushed header bottom {}: rect={:?} clip={:?}",
+                        expected_bottom * scale,
+                        g.rect,
+                        g.clip,
+                    );
+                }
 
                 // Both the pushed-off header (in [0, expected_bottom]) and the incoming header
                 // (in [expected_bottom, expected_bottom + 28]) stay unclipped at viewport top 0

@@ -69,7 +69,14 @@ fn emit_snapshot_inline_image(
     if vis && let Some((size_px, rgba8)) = pixels_to_rgba_arc(pixels) {
         let wrap_a = o < 0.9999;
         if wrap_a { rec.push(PaintCommand::PushOpacityGroup(o.clamp(0.0, 1.0))); }
-        rec.push(PaintCommand::Image { element_index, rect: xywh_pt(rect, inv_s), size_px, rgba8, tint: None });
+        rec.push(PaintCommand::Image {
+            element_index,
+            rect: xywh_pt(rect, inv_s),
+            size_px,
+            rgba8,
+            crop: [0.0, 0.0, 1.0, 1.0],
+            tint: None,
+        });
         if wrap_a { rec.push(PaintCommand::Pop); }
     }
 }

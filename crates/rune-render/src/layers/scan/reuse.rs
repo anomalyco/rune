@@ -78,6 +78,7 @@ impl Renderer {
         if self.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
             return None;
         }
+        #[cfg(feature = "media")]
         if let Some(s) = &self.surfaces
             && (0..s.len()).any(|k| {
                 let before = s.before_instance(k);

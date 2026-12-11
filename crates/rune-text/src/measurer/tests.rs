@@ -432,3 +432,272 @@ fn view_time_measure_routes_through_lent_text_system_measurer_and_invalidates() 
     assert!(custom_tl.single().is_none());
     assert!(custom_tl.columns().is_none());
 }
+
+#[test]
+fn custom_range_boxes_hard_break_newline_selection_has_positive_width() {
+    let (gm, _) = GridMeasurer::new(10.0, 20.0);
+    let style = TextStyle::new(14.0, 400.0);
+    let make_layout = |display: &str, scale: f32| {
+        let req = TextMeasureRequest {
+            display,
+            style,
+            width: TextWidth::MaxContent,
+            wrap: PlainWrap::NoWrap,
+            align: PlainAlign::Start,
+            line_height_mode: LineHeightMode::Relative,
+            exact_lines: true,
+            tab_columns: NonZeroU8::new(4).unwrap(),
+            scale,
+        };
+        CustomTextLayout::new(gm.layout(&req).unwrap(), scale)
+    };
+
+    for scale in [1.0f32, 2.0f32] {
+        let layout = make_layout("a\nb", scale);
+        assert_eq!(layout.measured.lines.len(), 2);
+        assert_eq!(layout.measured.lines[0].end, LineEnd::HardBreak);
+
+        // Newline-only selection 1..2 on "a\nb" emits a positive-width box on line 0.
+        let nl_only = layout.range_boxes_with_lines(1, 2);
+        assert_eq!(nl_only.len(), 1, "scale={scale}: expected 1 box for newline-only selection");
+        let (bb, _, line_idx) = nl_only[0];
+        assert_eq!(line_idx, 0);
+        assert_eq!(bb.x0, f64::from(10.0 * scale));
+        assert!(bb.x1 > bb.x0, "scale={scale}: expected positive width, got {bb:?}");
+        assert_eq!(bb.y0, 0.0);
+        assert_eq!(bb.y1, f64::from(20.0 * scale));
+
+        // push_highlight_boxes must not drop the newline-only selection as w <= 0.0.
+        let mut decos = Vec::new();
+        crate::measurer::push_highlight_boxes(
+            &layout,
+            1..2,
+            0.0..100.0,
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            0.0,
+            rune_core::color::Color::WHITE,
+            None,
+            1,
+            &mut decos,
+        );
+        assert_eq!(decos.len(), 1);
+        assert_eq!(decos[0].line_index, 0);
+        assert!(decos[0].deco.rect[2] > 0.0);
+
+        // Selection spanning the HardBreak (0..3) extends line 0 past "a" and covers "b" on line 1.
+        let across = layout.range_boxes_with_lines(0, 3);
+        assert_eq!(across.len(), 2);
+        assert_eq!(across[0].2, 0);
+        assert_eq!(across[0].0.x0, 0.0);
+        assert!(across[0].0.x1 > f64::from(10.0 * scale));
+        assert_eq!(across[1].2, 1);
+        assert_eq!((across[1].0.x0, across[1].0.x1), (0.0, f64::from(10.0 * scale)));
+
+        // Non-crossing selection (0..1) does not include newline advance.
+        let before = layout.range_boxes_with_lines(0, 1);
+        assert_eq!(before.len(), 1);
+        assert_eq!((before[0].0.x0, before[0].0.x1), (0.0, f64::from(10.0 * scale)));
+    }
+
+    // Blank leading HardBreak line "\nb" selecting 0..1 emits a positive-width box at x = 0.
+    let blank_nl = make_layout("\nb", 1.0);
+    let blank_boxes = blank_nl.range_boxes_with_lines(0, 1);
+    assert_eq!(blank_boxes.len(), 1);
+    assert_eq!(blank_boxes[0].2, 0);
+    assert_eq!(blank_boxes[0].0.x0, 0.0);
+    assert!(blank_boxes[0].0.x1 > 0.0);
+}
+
+#[test]
+fn custom_range_boxes_mixed_bidi_keeps_disjoint_visual_runs_separate() {
+    for scale in [1.0f32, 2.0f32] {
+        // Logical bytes 0..4 ("abXY") split visually around unlinked/unselected 4..6 ("cd"):
+        // [0..1 @ 0..10, 1..2 @ 10..20, 4..5 @ 20..30, 5..6 @ 30..40, 3..4 @ 40..50, 2..3 @ 50..60].
+        let layout = CustomTextLayout::new(
+            MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..6,
+                    end: LineEnd::EndOfText,
+                    top: 0.0,
+                    height: 20.0,
+                    baseline: 16.0,
+                    advance: 60.0,
+                    full_advance: 60.0,
+                    clusters: vec![
+                        VisualCluster { bytes: 0..1, x: 0.0..10.0 },
+                        VisualCluster { bytes: 1..2, x: 10.0..20.0 },
+                        VisualCluster { bytes: 4..5, x: 20.0..30.0 },
+                        VisualCluster { bytes: 5..6, x: 30.0..40.0 },
+                        VisualCluster { bytes: 3..4, x: 40.0..50.0 },
+                        VisualCluster { bytes: 2..3, x: 50.0..60.0 },
+                    ],
+                    carets: Vec::new(),
+                }],
+            },
+            scale,
+        );
+
+        let boxes = layout.range_boxes_with_lines(0, 4);
+        assert_eq!(
+            boxes.len(),
+            2,
+            "scale={scale}: disjoint bidi selection must emit 2 boxes, got {boxes:?}"
+        );
+        assert_eq!((boxes[0].0.x0, boxes[0].0.x1, boxes[0].2), (0.0, f64::from(20.0 * scale), 0));
+        assert_eq!(
+            (boxes[1].0.x0, boxes[1].0.x1, boxes[1].2),
+            (f64::from(40.0 * scale), f64::from(60.0 * scale), 0)
+        );
+
+        let mid = layout.range_boxes_with_lines(4, 6);
+        assert_eq!(mid.len(), 1);
+        assert_eq!(
+            (mid[0].0.x0, mid[0].0.x1, mid[0].2),
+            (f64::from(20.0 * scale), f64::from(40.0 * scale), 0)
+        );
+    }
+}
+
+#[test]
+fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
+    for scale in [1.0f32, 2.0f32] {
+        // Right-aligned RTL line "אב\nג": logical bytes 0..2 at x=90..100, 2..4 at x=80..90,
+        // HardBreak at byte 4 with logical end caret at x=80.0.
+        let layout = CustomTextLayout::new(
+            MeasuredText {
+                lines: vec![
+                    MeasuredLine {
+                        bytes: 0..4,
+                        end: LineEnd::HardBreak,
+                        top: 0.0,
+                        height: 20.0,
+                        baseline: 16.0,
+                        advance: 20.0,
+                        full_advance: 20.0,
+                        clusters: vec![
+                            VisualCluster { bytes: 2..4, x: 80.0..90.0 },
+                            VisualCluster { bytes: 0..2, x: 90.0..100.0 },
+                        ],
+                        carets: vec![
+                            CaretStop { byte: 0, side: CaretSide::Downstream, x: 100.0 },
+                            CaretStop { byte: 2, side: CaretSide::Downstream, x: 90.0 },
+                            CaretStop { byte: 4, side: CaretSide::Downstream, x: 80.0 },
+                        ],
+                    },
+                    MeasuredLine {
+                        bytes: 5..7,
+                        end: LineEnd::EndOfText,
+                        top: 20.0,
+                        height: 20.0,
+                        baseline: 36.0,
+                        advance: 10.0,
+                        full_advance: 10.0,
+                        clusters: vec![VisualCluster { bytes: 5..7, x: 90.0..100.0 }],
+                        carets: vec![
+                            CaretStop { byte: 5, side: CaretSide::Downstream, x: 100.0 },
+                            CaretStop { byte: 7, side: CaretSide::Downstream, x: 90.0 },
+                        ],
+                    },
+                ],
+            },
+            scale,
+        );
+
+        let end_caret = layout.caret(4, Affinity::Downstream, 1.0);
+        assert_eq!(end_caret.x0, f64::from(80.0 * scale));
+
+        // Newline-only selection 4..5 extends leftward from the RTL logical end caret at x=80.
+        let nl_only = layout.range_boxes_with_lines(4, 5);
+        assert_eq!(nl_only.len(), 1);
+        let (bb, _, line_idx) = nl_only[0];
+        assert_eq!(line_idx, 0);
+        assert_eq!(bb.x1, end_caret.x0);
+        assert_eq!(bb.x0, f64::from(75.0 * scale));
+
+        // Selecting the full RTL line + HardBreak (0..5) extends left past x=80, not right past x=100.
+        let full_line = layout.range_boxes_with_lines(0, 5);
+        assert_eq!(full_line.len(), 1);
+        assert_eq!(
+            (full_line[0].0.x0, full_line[0].0.x1, full_line[0].2),
+            (f64::from(75.0 * scale), f64::from(100.0 * scale), 0)
+        );
+
+        // Single-cluster RTL line with caret-directed progression also places HardBreak on the left.
+        let single_rtl = CustomTextLayout::new(
+            MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..2,
+                    end: LineEnd::HardBreak,
+                    top: 0.0,
+                    height: 20.0,
+                    baseline: 16.0,
+                    advance: 10.0,
+                    full_advance: 10.0,
+                    clusters: vec![VisualCluster { bytes: 0..2, x: 90.0..100.0 }],
+                    carets: vec![
+                        CaretStop { byte: 0, side: CaretSide::Downstream, x: 100.0 },
+                        CaretStop { byte: 2, side: CaretSide::Downstream, x: 90.0 },
+                    ],
+                }],
+            },
+            scale,
+        );
+        let single_nl = single_rtl.range_boxes_with_lines(2, 3);
+        assert_eq!(single_nl.len(), 1);
+        assert_eq!(
+            (single_nl[0].0.x0, single_nl[0].0.x1, single_nl[0].2),
+            (f64::from(85.0 * scale), f64::from(90.0 * scale), 0)
+        );
+    }
+}
+
+#[test]
+fn try_layout_custom_and_measure_with_decline_fixed_rtl_direction() {
+    let (gm, _) = GridMeasurer::new(10.0, 20.0);
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER])
+            .system_fonts(false)
+            .measurer(Rc::new(gm)),
+    );
+    let mut default_ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
+    let style = TextStyle::new(14.0, 400.0);
+
+    let mut input = crate::TextInput::plain("123", &[], style);
+    input.dir = crate::TextDir::Fixed(crate::Flow::Rtl);
+    assert!(
+        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0)
+            .is_none(),
+        "fixed Direction::Rtl must fall back to Parley"
+    );
+
+    input.dir = crate::TextDir::Plaintext(Some(crate::Flow::Rtl));
+    assert!(
+        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0)
+            .is_none(),
+        "plaintext with RTL fallback and neutral text must fall back to Parley"
+    );
+
+    for dir in [crate::TextDir::Fixed(crate::Flow::Ltr), crate::TextDir::ByteOrder, crate::TextDir::Auto] {
+        input.dir = dir;
+        assert!(
+            matches!(
+                ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0),
+                Some(TextLayout::Custom(_))
+            ),
+            "{dir:?} must remain eligible for TextMeasurer"
+        );
+    }
+
+    let rtl_opts = RichLayoutOptions::new().direction(crate::Direction::Rtl);
+    let ltr_opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+    let rtl_m = lend(&mut ts, || measure_with("123", &[], style, None, rtl_opts));
+    let rtl_default = lend(&mut default_ts, || measure_with("123", &[], style, None, rtl_opts));
+    assert_eq!(rtl_m, rtl_default);
+    let rtl_cw = lend(&mut ts, || crate::content_widths_with("123", &[], style, rtl_opts));
+    let rtl_cw_default = lend(&mut default_ts, || crate::content_widths_with("123", &[], style, rtl_opts));
+    assert_eq!(rtl_cw, rtl_cw_default);
+    assert_eq!(lend(&mut ts, || measure_with("123", &[], style, None, ltr_opts)), (30.0, 20.0));
+}

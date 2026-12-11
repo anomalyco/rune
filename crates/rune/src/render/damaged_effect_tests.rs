@@ -340,7 +340,7 @@ fn arm_damage_culled_includes_intersecting_effect_and_skips_disjoint_effect() {
     assert_eq!(marks3, vec![1]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 #[test]
 fn can_present_whole_as_partial_preserves_present_rects_for_contained_backdrop_effects() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};

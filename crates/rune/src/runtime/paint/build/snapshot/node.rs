@@ -148,7 +148,7 @@ impl RuntimeCore {
 
         let has_grad = n.vis.gradient.is_some();
         let has_radial = n.vis.radial.is_some();
-        let has_surface = n.vis.surface.is_some();
+        let has_surface = n.vis.has_surface();
         let layered = has_grad || has_radial || has_surface;
 
         if layered {
@@ -183,6 +183,7 @@ impl RuntimeCore {
                 };
                 self.paint.snapshot_warn(feat, key_arc.as_deref());
             }
+            #[cfg(feature = "media")]
             if let Some((surface, _)) = &self.tree.nodes[i].vis.surface {
                 if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker()) {
                     let wait = pulled
@@ -201,6 +202,8 @@ impl RuntimeCore {
                 }
                 self.paint.snapshot_warn("native_surface", key_arc.as_deref());
             }
+            #[cfg(not(feature = "media"))]
+            let _ = (now, video_clock, video_signature);
             let ov = overlay.map(|c| c * o);
             if has_area && ov[3] > 0.0005
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
@@ -485,8 +488,8 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let has_wrap = n.vis.pixels_wrap.is_some();
         let pixels_tint = n.vis.pixels_tint;
-        let rect_px = if has_wrap {
-            [r[0], r[1], size[0], size[1]]
+        let (rect_px, crop) = if has_wrap {
+            ([r[0], r[1], size[0], size[1]], [0.0, 0.0, 1.0, 1.0])
         } else {
             let snap_u = if snaps && !has_cover {
                 (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0)
@@ -505,7 +508,7 @@ impl RuntimeCore {
             if crop[2] <= crop[0] || crop[3] <= crop[1] {
                 return;
             }
-            rect
+            (rect, crop)
         };
         if rect_px[2] <= 0.0 || rect_px[3] <= 0.0 {
             return;
@@ -527,6 +530,7 @@ impl RuntimeCore {
             rect: xywh_pt(rect_px, inv_s),
             size_px,
             rgba8,
+            crop,
             tint,
         });
         if wrap_alpha {
@@ -604,6 +608,11 @@ impl RuntimeCore {
             let cx = rect[0] + rect[2] * 0.5;
             rec.push(PaintCommand::PushTransform([-1.0, 0.0, 0.0, 1.0, 2.0 * cx, 0.0]));
         }
+        // `PushTransform(MirrorX)` wraps the icon outside its local rotation: since
+        // `MirrorX * R(-turn) == R(turn) * MirrorX`, negate `rotation` when mirrored so
+        // snapshot consumers match GPU `paint_leaf_icon` (which mirrors first via
+        // `Facing::Mirrored` and rotates second by `turn`).
+        let rotation = if mirror && rotation != 0.0 { -rotation } else { rotation };
         rec.push(PaintCommand::Icon {
             element_index: Some(i),
             rect,

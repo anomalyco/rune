@@ -7,7 +7,7 @@
 use super::cull::{LoopUnitsState, PresentBaseline};
 use super::cull::{CullScratch, Runs, UnitBlock};
 use super::hazards::{BlurHazard, LayerHazard, RetainedHazards};
-use super::retained::{Retained, RetainedEvent, RetainedState};
+use super::retained::{ClearQuadCache, Retained, RetainedEvent, RetainedState};
 use super::{DamageState, Instance, MAX_RECTS, Renderer, Slots, lock};
 
 /// Rust-heap breakdown gauge tracking partial-damage CPU scratch (`CullScratch`, `HazardScratch`,
@@ -132,6 +132,9 @@ impl Default for DamageState {
             slots: Slots::Off,
             #[cfg(not(target_arch = "wasm32"))]
             present_baseline: PresentBaseline::default(),
+            clear_quad_cache: ClearQuadCache::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            filtered_patched: Vec::new(),
             gauge: procwatch::Lease::empty(&DAMAGE_GAUGE),
         }
     }
@@ -172,7 +175,10 @@ impl DamageState {
             }
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let loop_units_bytes = self.loop_units.heap_bytes();
+        let loop_units_bytes = self
+            .loop_units
+            .heap_bytes()
+            .saturating_add(self.filtered_patched.capacity().saturating_mul(std::mem::size_of::<u32>()));
         #[cfg(target_arch = "wasm32")]
         let loop_units_bytes = 0;
         self.scratch
@@ -211,6 +217,11 @@ impl DamageState {
         if self.armed.is_empty() && self.armed.capacity() > MAX_RECTS {
             self.armed.shrink_to(MAX_RECTS);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            shrink_vec_hysteresis(&mut self.filtered_patched, 64);
+            self.loop_units.trim_unused();
+        }
         self.sync_gauge();
     }
 
@@ -227,10 +238,13 @@ impl DamageState {
         self.hazard_scratch.clear_and_shrink();
         (self.layers_reached, self.loop_armed, self.slots, self.use_copy, self.last_restore) =
             (false, false, Slots::Off, false, Default::default());
+        self.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
             (self.loop_units, self.pixel, self.looped, self.present_baseline) =
                 (LoopUnitsState::Unsynced, None, false, PresentBaseline::Stale);
+            self.filtered_patched.clear();
+            self.filtered_patched.shrink_to_fit();
         }
         self.sync_gauge();
         retired
@@ -305,7 +319,8 @@ impl Renderer {
 
     /// Synchronizes `DamageState::loop_units` with `Uploads::baseline` after `write_instances`:
     /// promotes a pending `arm_loop` cache to `Synced` only when `uploaded_patched && d.loop_armed`;
-    /// every non-loop upload transitions to `Unsynced`.
+    /// every non-loop upload invalidates synchronization while retaining uniquely owned capacity in
+    /// `Recycled`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_damage_loop_units_after_prepare(&mut self, uploaded_patched: bool) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());

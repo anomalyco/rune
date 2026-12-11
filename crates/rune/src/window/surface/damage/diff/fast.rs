@@ -1,7 +1,8 @@
 use crate::render::{Instance, Kind};
 
 use super::super::trim::{FAST_BLOCK, same_block};
-use super::{Area, MANY, Scratch, bounds, finalize_each, hash};
+use super::super::RectList;
+use super::{InlineArea, MANY, Scratch, bounds, finalize_each_inline, hash};
 
 /// Maximum mismatched indices handled on the zero-HashMap same-length fast path before delegating
 /// to the general streaming multiset diff (`< MANY` so the exact `MANY` boundary and `> MANY`
@@ -29,7 +30,7 @@ pub(super) fn try_same_len_fast_diff(
     new: &[Instance],
     size: (u32, u32),
     s: &mut Scratch,
-) -> Option<(Area, usize)> {
+) -> Option<(InlineArea, usize)> {
     debug_assert_eq!(old.len(), new.len());
     s.diffs.clear();
     let mut offset = 0usize;
@@ -56,7 +57,7 @@ pub(super) fn try_same_len_fast_diff(
     }
     let m = s.diffs.len();
     if m == 0 {
-        return Some((Area::Rects(Vec::new()), 0));
+        return Some((InlineArea::Rects(RectList::new()), 0));
     }
     s.each.clear();
     if m <= FAST_STACK_MAX {
@@ -126,5 +127,5 @@ pub(super) fn try_same_len_fast_diff(
         }
     }
     let used = m.max(s.each.len());
-    Some((finalize_each(&mut s.each, size), used))
+    Some((finalize_each_inline(&mut s.each, size), used))
 }

@@ -181,7 +181,8 @@ impl Link {
         if let Some(h) = self.help.and_then(nonblank) {
             e = e.help(h.clone()).description(h);
         }
-        e = k.focus_ring_state(e.focusable(enabled), 2.0, 2.0, self.state == State::Focus && enabled);
+        let fr = k.focus_ring_metrics();
+        e = k.focus_ring_state(e.focusable(enabled), fr.width, fr.offset, self.state == State::Focus && enabled);
         if enabled {
             e = e.press_on_return().cursor(Cursor::Pointer);
             e = k.apply_interaction_motion(e);

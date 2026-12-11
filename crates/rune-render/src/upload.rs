@@ -59,11 +59,14 @@ impl Renderer {
         }
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         self.encode_fills(encoder);
-        if let Some(s) = &self.surfaces {
-            s.encode_waits(encoder);
-        }
-        if let Some(i) = &self.surface_importer {
-            i.encode_waits(encoder);
+        #[cfg(feature = "media")]
+        {
+            if let Some(s) = &self.surfaces {
+                s.encode_waits(encoder);
+            }
+            if let Some(i) = &self.surface_importer {
+                i.encode_waits(encoder);
+            }
         }
     }
 
@@ -228,6 +231,9 @@ impl Renderer {
         }
         self.uploads.next = None;
         self.uploads.next_prefix = None;
+        crate::damaged::lock(&self.damage)
+            .scratch
+            .clear_pending_verified_prefix();
         self.prepare(device, queue, atlas, &all, viewport);
         self.uploads.invalidate_ui_baseline();
         all.clear();
@@ -405,6 +411,9 @@ impl Renderer {
         let staging_lost = staging.lost() != self.uploads.lost.0;
         if staging_lost {
             self.uploads.lost.0 = staging.lost();
+            crate::damaged::lock(&self.damage)
+                .scratch
+                .clear_pending_verified_prefix();
             self.resend_uploads(atlas);
         }
         let atlas_work = rune_present::timing::stage::active()
@@ -417,7 +426,7 @@ impl Renderer {
                     .iter()
                     .enumerate()
                     .any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
-                || atlas.outlines.has_records());
+                || self.outlines_need_upload(&atlas.outlines, staging_lost));
         let mut glyph_atlas_stage = if atlas_work {
             rune_present::timing::stage::StageGuard::enter(
                 rune_present::timing::stage::FrameStage::GlyphAtlas,
@@ -582,7 +591,8 @@ impl Renderer {
             self.layers.prune_stale_glyph_bindings();
         }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated = self.fill_atlas(device, queue, &staging, atlas);
+        let fills_mutated =
+            atlas.has_pending_fills() && self.fill_atlas(device, queue, &staging, atlas);
         if atlas_mutated || atlas_changed || atlas_reset || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
@@ -591,6 +601,9 @@ impl Renderer {
         let buffer_reallocated = self.instances.ensure(device, instances.len());
         if buffer_reallocated {
             self.forget_instances();
+            crate::damaged::lock(&self.damage)
+                .scratch
+                .clear_pending_verified_prefix();
         }
         let mode = (
             self.srgb_blend,
@@ -601,17 +614,37 @@ impl Renderer {
             || atlas_changed
             || glyph_dropped_or_replaced
             || self.layers.binding_generation() != bindings_before;
-        let prefix_env = self.build_prefix_env(
-            viewport,
-            mode,
-            buffer_reallocated,
-            staging_lost,
-            unsubmitted_flush,
-            host_lost,
-            atlas_rebound,
-            atlas_gen_before,
+        let id = (instances.as_ptr().addr(), instances.len());
+        let has_prefix_candidate = !self
+            .uploads
+            .next
+            .as_ref()
+            .is_some_and(|(_, patched, expected)| *expected == id && patched.is_some())
+            && self
+                .uploads
+                .next_prefix
+                .as_ref()
+                .is_some_and(|(p, expected)| *expected == id && p.prefix_len > 0);
+        let prefix_env = has_prefix_candidate.then(|| {
+            self.build_prefix_env(
+                viewport,
+                mode,
+                buffer_reallocated,
+                staging_lost,
+                unsubmitted_flush,
+                host_lost,
+                atlas_rebound,
+                atlas_gen_before,
+            )
+        });
+        let write_out = self.write_instances(
+            device,
+            &staging,
+            instances,
+            is_ui,
+            prefix_env.as_ref(),
+            !arming_pose,
         );
-        let write_out = self.write_instances(device, &staging, instances, is_ui, &prefix_env, !arming_pose);
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
@@ -663,9 +696,12 @@ impl Renderer {
             }
         }
         let occ_before = self.uploads.occlusion.heap_bytes();
+        #[cfg(feature = "media")]
         self.uploads
             .occlusion
             .ensure(instances, self.surfaces.as_ref());
+        #[cfg(not(feature = "media"))]
+        self.uploads.occlusion.ensure(instances);
         if self.uploads.occlusion.heap_bytes() != occ_before {
             self.uploads.sync_gauge();
         }
@@ -690,6 +726,7 @@ impl Renderer {
             if atlas_changed || self.layers.binding_generation() != bindings_before {
                 self.refresh_layer_bindings(device);
             }
+            #[cfg(feature = "media")]
             if self.surfaces.is_some() {
                 self.position_layer_surfaces(queue);
             }

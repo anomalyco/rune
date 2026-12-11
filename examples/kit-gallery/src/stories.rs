@@ -1,7 +1,7 @@
 //! The stories, one function per `@opencode/ui` Storybook story id (title + export name).
 //! Layout wrappers copy each story's own inline styles.
 
-use rune::{Edge, El, Stagger, TextEdit, TextStyle, Transition, Tx, col, el, row, text};
+use rune::{Edge, El, TextEdit, TextStyle, Tx, col, el, row, text};
 use rune_kit::*;
 use rune_theme_opencode::icons as ic;
 
@@ -12,11 +12,13 @@ mod combobox;
 mod controls;
 mod diff;
 mod display;
+mod dialogs;
 pub(crate) mod field_menu;
 pub(crate) mod popup_menu;
 
 pub(crate) use diff::{custom_diff, sample_diff, scroll_bars_diff};
 mod hard_breaks;
+mod helpers;
 mod icons;
 pub(crate) mod images;
 mod index;
@@ -45,6 +47,9 @@ use field_menu::{menu_field_menu_fallback, menu_submenu_small_window};
 use popup_menu::menu_popup_menu_fallback;
 pub(crate) use text_stories::{focus_caret_sample, NOWRAP_CODE};
 use overlays::{focus_keyboard, hover_card_basic, hover_card_placements, menu_appearances, menu_basic, menu_checkbox, menu_radio, menu_rich, menu_submenu, menu_submenu_options, overlays_tx_callbacks, popover_basic, popover_bounded, popover_controlled, popover_wheel_outside, popup_list_rich_inline, toast_all, tooltip_help_arrow, tooltip_keybind, tooltip_path, tooltip_simple, tooltip_title_description};
+use dialogs::{dialog_basic, dialog_close_disabled, dialog_fit, motion_focus_modal, motion_stagger_list, popup_list_composer};
+pub(crate) use helpers::contains_ignore_case;
+use helpers::{STATES, cap_first, caption, flex, title_case};
 
 pub(super) type Story = fn(&G, &Kit, &mut Vec<El>) -> El;
 
@@ -404,186 +409,9 @@ stories! {
     "rune-image--decode" => images::decode,
 }
 
-fn popup_list_composer(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    let entries = [
-        ("review", "/review", "Review branch changes", &glyphs::SPARKLE, "⏎", false),
-        ("compact", "/compact", "Summarize the conversation", &glyphs::FILE_TEXT, "⌘K", false),
-        ("search", "/search", "Search workspace files", k.glyph.search, "⌘P", false),
-        ("share", "/share", "Create a read-only link", k.glyph.lock, "", true),
-    ];
-    let q = s.edits[7].text.trim_start_matches('/');
-    let filtered: Vec<_> = entries
-        .into_iter()
-        .filter(|(_, label, desc, ..)| {
-            contains_ignore_case(label, q) || contains_ignore_case(desc, q)
-        })
-        .collect();
-    let count = filtered.len();
-    let active = s.pick.get("popup-list").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(count.saturating_sub(1));
-    let items = filtered.into_iter().map(|(id, label, desc, glyph, hint, disabled)| {
-        let mut item = PopupItem::new(id, label)
-            .description(desc)
-            .leading(rune::icon(glyph, 14.0).color(k.c.icon_muted))
-            .disabled(disabled);
-        if !hint.is_empty() {
-            item = item.trailing(text(hint).font(k.ty.small_medium).color(k.c.text_faint));
-        }
-        item
-    });
-    PopupList::new("popup-list", "composer")
-        .open(is_open(s, "popup-list"))
-        .width(320.0)
-        .items(items)
-        .active((count > 0).then_some(active))
-        .on_active(|s: &mut G, i| { s.pick.insert("popup-list".into(), i.to_string()); })
-        .on_choose(|s: &mut G, id, _| {
-            s.edits[7] = TextEdit::new(format!("/{id} "));
-            s.edits[7].focused = true;
-            s.open = None;
-        })
-        .build(k, layer);
-    TextInput::new(&s.edits[7])
-        .width(Some(320.0))
-        .placeholder("Type / for commands or @ to mention…")
-        .animate_edit_layout()
-        .on_edit(|s: &mut G| &mut s.edits[7])
-        .on_change(|s: &mut G, _| { s.open = Some("popup-list".into()); s.pick.insert("popup-list".into(), "0".into()); })
-        .build(k)
-        .key("composer")
-}
-
-fn dialog_basic(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    Dialog::new("dialog", "Dialog").description("Description").open(is_open(s, "dialog"))
-        .on_close(close).child(body_text(k, "Dialog body content.")).build(k, layer);
-    Button::new("Open dialog").on_press(toggle("dialog")).build(k).key("opener")
-}
-
-fn dialog_fit(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    let actions = row().w_full().padding(16.0).gap(8.0).justify_end()
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k))
-        .child(Button::new("Delete").on_press(close).build(k));
-    Dialog::new("dialog-fit", "Delete item?").description("This cannot be undone.").width(400.0).fit()
-        .open(is_open(s, "dialog-fit")).on_close(close).child(actions).build(k, layer);
-    Button::new("Open confirmation").on_press(toggle("dialog-fit")).build(k).key("opener")
-}
-
-fn dialog_close_disabled(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    let saving = !s.is("dialog-close-enabled");
-    let label = if saving { "Autoriser la fermeture" } else { "Bloquer la fermeture" };
-    let actions = row().w_full().padding(16.0).gap(8.0).justify_end()
-        .child(Button::new(label).variant(ButtonVariant::Ghost).on_press(flip("dialog-close-enabled")).build(k).key("toggle-close"))
-        .child(Button::new("Fermer").disabled(saving).on_press(close).build(k).key("confirm"));
-    Dialog::new("dialog-close-disabled", "Enregistrer les modifications")
-        .description(if saving { "Patientez pendant l'enregistrement." } else { "Enregistrement terminé." })
-        .width(400.0).fit()
-        .open(is_open(s, "dialog-close-disabled"))
-        .close_label("Fermer")
-        .close_disabled(saving)
-        .on_close(close)
-        .child(actions)
-        .build(k, layer);
-    Button::new("Ouvrir le dialogue").on_press(toggle("dialog-close-disabled")).build(k).key("opener")
-}
-
-fn motion_focus_modal(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
-    Dialog::new("motion-dialog", "Loading").open(is_open(s, "motion-dialog")).on_close(close)
-        .child(row().gap(16.0).child(Spinner::new().build(k).key("spinner"))
-            .child(Loader::new().build(k).key("loader")))
-        .child(Button::new("Done").on_press(close).build(k).key("done")).build(k, layer);
-    col().gap(16.0)
-        .child(Button::new("Open dialog").on_press(toggle("motion-dialog")).build(k).key("opener"))
-        .child(Switch::new(s.is("switch")).label("Sync").on_toggle(|s: &mut G| s.flip("switch")).build(k).key("switch"))
-        .child(Checkbox::new(s.is("check")).label("Remember").on_toggle(|s: &mut G| s.flip("check")).build(k).key("check"))
-        .child(SegmentedControl::new(&["First", "Second"], Some(if s.is("second") { 1 } else { 0 }))
-            .on_pick(|s: &mut G, i, _| { if s.is("second") != (i == 1) { s.flip("second"); } }).build(k))
-}
-
-/// Five rows that rise and fade in one after another (`El::enter_delay` with a `Stagger`) and
-/// leave together.
-fn motion_stagger_list(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    const ROWS: [&str; 5] = ["Inbox", "Drafts", "Sent", "Archive", "Trash"];
-    let stagger = Stagger::new(0.05);
-    let rows = ROWS.iter().enumerate().filter(|_| s.is("rows")).map(|(i, label)| {
-        row().key(*label).w(240.0).h(36.0).px(12.0).center_y().fill(k.c.surface_base).radius(k.radius.md)
-            .child(text(*label).font(k.ty.ui).color(k.c.text_base))
-            .transition(Transition::offset(0.0, 12.0).combined(Transition::opacity()))
-            .enter_delay(stagger.delay(i, ROWS.len()))
-    });
-    col().gap(8.0)
-        .child(Button::new("Show rows").on_press(|s: &mut G| s.flip("rows")).build(k).key("opener"))
-        .child(col().key("rows").gap(4.0).children(rows))
-}
-
 pub fn render(s: &G, k: &'static Kit, overlays: &mut Vec<El>) -> El {
     match STORIES.iter().find(|(id, _)| *id == s.story) {
         Some((_, f)) => f(s, k, overlays),
         None => index::index(s, k, overlays),
     }
 }
-
-/// The stories' `font-size: 12px; color: var(--text-weak)` labels (line height inherited).
-fn caption(k: &Kit, label: &str) -> El {
-    text(label).font(TextStyle::new(12.0, 440.0).lh(24.0)).color(k.c.text_weak)
-}
-
-/// `display: flex; gap; align-items: center; flex-wrap: wrap`.
-fn flex(gap: f32) -> El {
-    row().gap(gap).center_y().flex_wrap()
-}
-
-pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.is_ascii() && needle.is_ascii() {
-        return haystack
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
-    }
-    haystack.to_lowercase().contains(&needle.to_lowercase())
-}
-
-/// CSS `text-transform: capitalize`: the first letter of every word (hyphens split words).
-fn title_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut start = true;
-    for ch in s.chars() {
-        if start {
-            if ch.is_ascii() {
-                out.push(ch.to_ascii_uppercase());
-            } else {
-                out.extend(ch.to_uppercase());
-            }
-        } else {
-            out.push(ch);
-        }
-        start = !ch.is_alphanumeric();
-    }
-    out
-}
-
-/// The stories' own `toTitleCase`: only the first letter.
-fn cap_first(s: &str) -> String {
-    let mut c = s.chars();
-    let Some(f) = c.next() else {
-        return String::new();
-    };
-    let mut out = String::with_capacity(s.len());
-    if f.is_ascii() {
-        out.push(f.to_ascii_uppercase());
-    } else {
-        out.extend(f.to_uppercase());
-    }
-    out.push_str(c.as_str());
-    out
-}
-
-const STATES: [(&str, State); 5] = [
-    ("default", State::Rest),
-    ("hover", State::Hover),
-    ("pressed", State::Pressed),
-    ("focus", State::Focus),
-    ("disabled", State::Disabled),
-];
-

@@ -6,7 +6,11 @@
 //! then draw the main list into the HDR scene with each effect layer inserted under or over the
 //! node it belongs to (copying the backdrop before distortion), and resolve with dither.
 
+mod canvas;
 mod gpu;
+mod lit;
+#[cfg(test)]
+use lit::interleaved_lit_bounds;
 mod scenes;
 #[cfg(test)]
 mod tests;
@@ -20,11 +24,13 @@ use rune_fx::{BlurMode, Fx, FxFrame, FxLayer, MotionBlurParams, MotionSamples, P
 use rune_light::{Light, LightRenderer, Prim, Scene as LightScene, Settings};
 use rune_motion::Vec2;
 
-use crate::knobs::{ALL, FX_COLORS, Scene};
+use crate::knobs::{ALL, Scene};
 use crate::stage::{self, mark_material, mark_node, mark_scene, node};
 use crate::{Grab, Lab};
 
-use gpu::{HDR, Res, Timer, pass, pass_merge, pass_ts};
+use canvas::{Anchor, Cv, Lay};
+use gpu::{HDR, Res, Timer, pass, pass_ts};
+use lit::{LitPlan, LitRun, LitRunKind, apply_opacity, push_lit_run, record_lit_inputs};
 use scenes::{Live, PrimCx, prim};
 
  const SRC_MASK: u32 = 0;
@@ -32,180 +38,6 @@ const SRC_NODE: u32 = 1;
 
 /// Fast unkeyed hashing for the per-frame anchor maps: internal scene and node ids, never input.
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
-
-#[derive(Clone, Copy)]
-enum Anchor {
-    Under(u8),
-    Over(u8),
-    /// Over everything in the canvas.
-    Top,
-}
-
-struct Lay {
-    layer: FxLayer,
-    scene: Scene,
-    anchor: Anchor,
-}
-
-/// One canvas on screen this frame.
-struct Cv<'a> {
-    s: &'a Lab,
-    sc: Scene,
-    t: f32,
-    now: f64,
-    scale: f32,
-    origin: [f32; 2],
-    /// Canvas opacity (presence): lights and effects scale with it.
-    a: f32,
-    pointer: Option<[f32; 2]>,
-    reduced: bool,
-    viewport: Rect,
-}
-
-impl Cv<'_> {
-    fn k(&self, id: &str) -> f32 {
-        self.s.k(self.sc, id)
-    }
-    fn on(&self, id: &str) -> bool {
-        self.s.on(self.sc, id)
-    }
-    /// Canvas points → window points.
-    fn w(&self, p: [f32; 2]) -> [f32; 2] {
-        [self.origin[0] + p[0], self.origin[1] + p[1]]
-    }
-    /// Canvas points → device pixels.
-    fn px(&self, p: [f32; 2]) -> [f32; 2] {
-        let q = self.w(p);
-        [q[0] * self.scale, q[1] * self.scale]
-    }
-    fn rounded(&self, r: Rect, radius: f32) -> Shape {
-        Shape::rounded(self.origin[0] + r.x, self.origin[1] + r.y, r.w, r.h, radius)
-    }
-    /// The whole viewport; the stage scissor clips it, so full-stage effects don't stop at the canvas edge.
-    fn everywhere(&self) -> Shape {
-        let v = self.viewport;
-        Shape::rounded(v.x, v.y, v.w, v.h, 0.0)
-    }
-    fn capsule(&self, r: Rect) -> Shape {
-        Shape::capsule(self.origin[0] + r.x, self.origin[1] + r.y, r.w, r.h)
-    }
-    fn circle(&self, c: [f32; 3]) -> Shape {
-        let q = self.w([c[0], c[1]]);
-        Shape::circle(q[0], q[1], c[2])
-    }
-    fn swatch(&self) -> u32 {
-        FX_COLORS[(self.k("color") as usize).min(FX_COLORS.len() - 1)]
-    }
-}
-
-/// Applies flattened `KIND_LAYER` opacity to `ins` without corrupting non-colour `border` payloads
-/// (Windfoil outline glyphs store their GPU outline record metadata in `border`, wrapped images
-/// store their placed rect in `border`, and layer headers store rotation/pivot in `border`).
- fn apply_opacity(ins: &Instance, opacity: f32) -> Instance {
-    let mut out = *ins;
-    out.scale_opacity(opacity);
-    out
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LitRunKind {
-    Base,
-    Text,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LitRun {
-    kind: LitRunKind,
-    start: u32,
-    end: u32,
-}
-
-fn push_lit_run(runs: &mut Vec<LitRun>, kind: LitRunKind, index: u32) {
-    if let Some(last) = runs.last_mut()
-        && last.kind == kind
-        && last.end == index
-    {
-        last.end = index + 1;
-    } else {
-        runs.push(LitRun { kind, start: index, end: index + 1 });
-    }
-}
-
-/// Returns `(first_text_run, last_base_run)` when any non-glyph lit run follows a glyph run,
-/// meaning separate base/text rasterization would invert painter order.
-fn interleaved_lit_bounds(runs: &[LitRun]) -> Option<(usize, usize)> {
-    let first_text = runs.iter().position(|r| r.kind == LitRunKind::Text)?;
-    let last_base = runs.iter().rposition(|r| r.kind == LitRunKind::Base)?;
-    (first_text < last_base).then_some((first_text, last_base))
-}
-
-struct LitPlan<'a> {
-    start: u32,
-    runs: &'a [LitRun],
-    clear: [f32; 4],
-}
-
-fn record_lit_inputs(
-    enc: &mut wgpu::CommandEncoder,
-    ui: &rune::render::Renderer,
-    res: &Res,
-    plan: LitPlan<'_>,
-    first_ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
-) {
-    let Some((first_text, last_base)) = interleaved_lit_bounds(plan.runs) else {
-        {
-            let mut p = pass_ts(enc, &res.base.view, Some(plan.clear), first_ts);
-            for run in plan.runs.iter().filter(|r| r.kind == LitRunKind::Base) {
-                ui.draw_range(&mut p, HDR, plan.start + run.start..plan.start + run.end);
-            }
-        }
-        {
-            let mut p = pass(enc, &res.text.view, Some([0.0; 4]));
-            for run in plan.runs.iter().filter(|r| r.kind == LitRunKind::Text) {
-                ui.draw_range(&mut p, HDR, plan.start + run.start..plan.start + run.end);
-            }
-        }
-        return;
-    };
-
-    {
-        let mut p = pass_ts(enc, &res.base_vis.view, Some(plan.clear), first_ts);
-        for run in &plan.runs[..first_text] {
-            debug_assert_eq!(run.kind, LitRunKind::Base);
-            ui.draw_range(&mut p, HDR, plan.start + run.start..plan.start + run.end);
-        }
-    }
-    drop(pass(enc, &res.text.view, Some([0.0; 4])));
-
-    for (idx, run) in plan.runs.iter().enumerate().skip(first_text) {
-        let range = plan.start + run.start..plan.start + run.end;
-        if idx > last_base {
-            // Trailing text after the final non-glyph run scales base_vis by (1 - a) in both rgb
-            // and alpha, leaving base_vis.rgb / base_vis.a unchanged.
-            debug_assert_eq!(run.kind, LitRunKind::Text);
-            let mut p = pass(enc, &res.text.view, None);
-            ui.draw_range(&mut p, HDR, range);
-            continue;
-        }
-        {
-            let mut p = pass(enc, &res.run.view, Some([0.0; 4]));
-            ui.draw_range(&mut p, HDR, range);
-        }
-        let (add, erase) = match run.kind {
-            LitRunKind::Base => (&res.base_vis.view, &res.text.view),
-            LitRunKind::Text => (&res.text.view, &res.base_vis.view),
-        };
-        let mut p = pass_merge(enc, add, erase);
-        p.set_pipeline(&res.merge.pipeline);
-        p.set_bind_group(0, &res.merge_bg, &[]);
-        p.draw(0..3, 0..1);
-    }
-
-    let mut p = pass(enc, &res.base.view, Some([0.0; 4]));
-    p.set_pipeline(&res.unpremul.pipeline);
-    p.set_bind_group(0, &res.unpremul_bg, &[]);
-    p.draw(0..3, 0..1);
-}
 
 #[derive(Default)]
 pub struct LabGfx {

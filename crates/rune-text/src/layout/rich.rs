@@ -333,7 +333,11 @@ impl TextSystem {
         style: TextStyle,
         options: RichLayoutOptions,
     ) -> (f32, f32) {
-        if self.has_measurer() && spans.is_empty() && span_styles.is_empty() {
+        if self.has_measurer()
+            && spans.is_empty()
+            && span_styles.is_empty()
+            && options.text_dir() != TextDir::Fixed(Flow::Rtl)
+        {
             let wrap = if options.wrap_anywhere { PlainWrap::Anywhere } else { PlainWrap::Word };
             if let (Some(min_m), Some(max_m)) = (
                 self.try_measure_custom(

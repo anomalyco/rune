@@ -15,6 +15,7 @@ fn pre_layout_measurement_matches_rendered_layout_including_text_scale() {
             border_width: 1.5,
             border_color: Color { r: 0.8, g: 0.3, b: 0.2, a: 1.0 },
             label: custom_k.ty.ui_medium,
+            ..KeybindMetrics::kit(&custom_k)
         });
         let custom_k = custom_k.with_text_scale(scale);
 
@@ -52,6 +53,7 @@ fn pre_layout_measurement_matches_rendered_layout_including_text_scale() {
                     border_width: 1.5,
                     border_color: Color { r: 0.8, g: 0.3, b: 0.2, a: 1.0 },
                     label: custom_k.ty.ui_medium,
+                    ..KeybindMetrics::kit(&custom_k)
                 });
                 let custom_k = custom_k.with_text_scale(sc);
                 let empty: [&str; 0] = [];

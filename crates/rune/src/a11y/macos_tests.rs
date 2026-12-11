@@ -10,6 +10,9 @@ const MACOS_SUBCLASS_RS: &str = include_str!("../../../../vendor/accesskit_macos
 const MACOS_PATCH: &str = include_str!("../../../../vendor/accesskit_macos.patch");
 const SYSTEM_MATERIAL_MACOS_RS: &str = include_str!("../system_material/macos.rs");
 
+#[path = "macos/roles_tests.rs"]
+mod roles_tests;
+
 fn ns_role_body() -> &'static str {
     let start = MACOS_NODE_RS
         .find("fn ns_role(")

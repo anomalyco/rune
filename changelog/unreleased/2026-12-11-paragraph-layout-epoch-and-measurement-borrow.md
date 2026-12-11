@@ -1,0 +1,1 @@
+- Runtime commit & paint keep: stamp each `ParagraphLayout` with a monotonic non-zero id so unchanged, settled `.by_line()` / multi-paragraph text nodes preserve their paint epoch across non-memo rebuilds (avoiding ancestor `PaintKeep` spine invalidation), and reuse a shared empty `LayoutRects` in `MeasureMode::Light` so live-resize measurements allocate zero `Rc` boxes.

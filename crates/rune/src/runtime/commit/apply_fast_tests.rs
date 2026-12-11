@@ -699,3 +699,192 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
     rt.frame(t);
     assert!(rt.core().paint.layer_paint_order().is_empty());
 }
+
+#[test]
+fn by_line_paragraph_layout_preserves_epoch_when_unchanged_and_invalidates_on_change() {
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+
+    struct State {
+        tick: u32,
+        code: String,
+        width: f32,
+        size: f32,
+        ink: Color,
+        span_ink: Color,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = crate::TextStyle::new(s.size, 400.0).mono();
+        let spans = vec![crate::text::Span::new(0, 2).color(s.span_ink)];
+        col().key("root").w_full().h_full().children([
+            col().key("code-card").w(s.width).child(
+                text(s.code.clone())
+                    .key("code")
+                    .font(style)
+                    .color(s.ink)
+                    .spans(spans)
+                    .w_full()
+                    .wrap()
+                    .by_line(),
+            ),
+            text(format!("tick-{}", s.tick)).key("sibling"),
+        ])
+    }
+
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        State {
+            tick: 0,
+            code: "fn alpha() {\n    let x = 1;\n    x + 2\n}".to_owned(),
+            width: 260.0,
+            size: 13.0,
+            ink: Color::WHITE,
+            span_ink: Color { r: 0.4, g: 0.7, b: 1.0, a: 1.0 },
+        },
+        view,
+        (360.0, 240.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt.set_paint_keep_strict(true);
+    let mut t = 0.0;
+    rt.frame(t);
+
+    let find = |rt: &Runtime<State>, key: &str| {
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        (n.epoch(), n.repainted())
+    };
+    let code_node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("code")).unwrap();
+    let TextLayout::Paragraphs(pl0) = code_node.text_layout().expect("code layout") else {
+        panic!("by_line multi-line text must use TextLayout::Paragraphs");
+    };
+    assert!(!pl0.waiting());
+
+    // 1. Sibling rebuild with unchanged by_line text preserves epoch on text and parent container.
+    let code_e0 = find(&rt, "code").0;
+    let card_e0 = find(&rt, "code-card").0;
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(t);
+    assert_eq!(find(&rt, "code"), (code_e0, false), "unchanged by_line text must keep epoch");
+    assert_eq!(find(&rt, "code-card"), (card_e0, false), "parent of unchanged by_line text must keep epoch");
+
+    // 2. Text change invalidates immediately.
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.code = "fn beta() {\n    let x = 2;\n    x + 3\n}".to_owned());
+    rt.frame(t);
+    let code_e1 = find(&rt, "code").0;
+    assert_ne!(code_e1, code_e0, "text change must invalidate by_line epoch");
+
+    // 3. Width change invalidates immediately.
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.width = 140.0);
+    rt.frame(t);
+    let code_e2 = find(&rt, "code").0;
+    assert_ne!(code_e2, code_e1, "width change must invalidate by_line epoch");
+
+    // 4. Font style change invalidates immediately.
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.size = 16.0);
+    rt.frame(t);
+    let code_e3 = find(&rt, "code").0;
+    assert_ne!(code_e3, code_e2, "font size change must invalidate by_line epoch");
+
+    // 5. Base ink color change invalidates immediately.
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.ink = Color { r: 0.9, g: 0.8, b: 0.5, a: 1.0 });
+    rt.frame(t);
+    let code_e4 = find(&rt, "code").0;
+    assert_ne!(code_e4, code_e3, "ink color change must invalidate by_line epoch");
+
+    // 6. Paint-only span color change invalidates even though ParagraphLayout cache hits.
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.span_ink = Color { r: 1.0, g: 0.3, b: 0.3, a: 1.0 });
+    rt.frame(t);
+    let code_e5 = find(&rt, "code").0;
+    assert_ne!(code_e5, code_e4, "paint-only span change must invalidate by_line epoch");
+
+    // 7. Subsequent sibling tick preserves epoch again.
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(t);
+    assert_eq!(find(&rt, "code"), (code_e5, false), "unchanged by_line text must keep epoch after changes settle");
+}
+
+#[test]
+fn waiting_paragraph_layout_never_preserves_epoch_until_settled() {
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+
+    struct State {
+        tick: u32,
+        doc: String,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = crate::TextStyle::new(13.0, 400.0).lh(20.0).mono();
+        col().key("root").size(480.0, 160.0).children([
+            text(s.doc.clone()).key("long-code").font(style).w(460.0).wrap().by_line(),
+            text(format!("tick-{}", s.tick)).key("sibling"),
+        ])
+    }
+
+    let doc: String = (0..240).map(|i| format!("let row_{i:03} = {i};")).collect::<Vec<_>>().join("\n");
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        State { tick: 0, doc },
+        view,
+        (480.0, 160.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt.set_paint_keep_strict(true);
+    let mut t = 0.0;
+    rt.frame(t);
+
+    let inspect = |rt: &Runtime<State>| {
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("long-code")).unwrap();
+        let TextLayout::Paragraphs(pl) = n.text_layout().expect("long-code layout") else {
+            panic!("expected ParagraphLayout");
+        };
+        (n.epoch(), n.repainted(), pl.waiting(), pl.id(), pl.clone())
+    };
+
+    let (e0, _, waiting0, id0, _) = inspect(&rt);
+    assert!(waiting0, "240-line mono by_line layout should remain waiting after first clipped frame");
+
+    // While waiting, a sibling commit must NOT preserve the old epoch.
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(t);
+    let (e1, _, waiting1, _, pl1) = inspect(&rt);
+    assert!(waiting1, "still waiting off-screen lines");
+    assert_ne!(e1, e0, "waiting ParagraphLayout must never preserve paint epoch");
+
+    // Settle all remaining waiting paragraphs in the text cache, then commit twice:
+    // the first commit adopts the settled layout (new id, new epoch); the next keeps its epoch.
+    let (filled, _) = rt
+        .core_mut()
+        .text
+        .fill_paragraphs(&pl1, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("fill remaining waiting lines");
+    assert!(!filled.waiting());
+    assert!(filled.id() > id0);
+
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(t);
+    let (e2, _, waiting2, id2, _) = inspect(&rt);
+    assert!(!waiting2, "commit should pick up settled ParagraphLayout");
+    assert_eq!(id2, filled.id());
+    assert_ne!(e2, e1, "transitioning from waiting to settled must invalidate epoch");
+
+    t += 1.0 / 60.0;
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(t);
+    let (e3, repainted3, waiting3, id3, _) = inspect(&rt);
+    assert!(!waiting3);
+    assert_eq!(id3, id2);
+    assert_eq!((e3, repainted3), (e2, false), "settled ParagraphLayout must preserve epoch across unchanged rebuilds");
+}

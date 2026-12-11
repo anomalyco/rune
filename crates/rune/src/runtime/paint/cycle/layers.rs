@@ -29,7 +29,7 @@ impl paint_state::PaintState {
     /// layer marker (`instances.len() < before`).
     pub(in crate::runtime::paint) fn end_paint_layer(
         &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw], marks: &mut Vec<u32>,
+        surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         start: usize, surface_start: usize,
     ) -> bool {
         let before = instances.len();
@@ -160,10 +160,16 @@ impl paint_state::PaintState {
         let root_inh = self.inh_scratch[oc.node];
         let hit_scale = if root_inh.hit_opacity == root_inh.opacity { oc.opacity_scale } else { root_inh.hit_opacity / oc.painted_v };
         if !hit_scale.is_finite() { return; }
+        let rewind_exact = !has_rewind_target
+            || (oc.opacity_scale == 1.0
+                && descendants.iter().all(|&(j, op_scale, _)| {
+                    !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
+                }));
         self.keep.cycles.has_keyed_cycle |= has_rewind_target;
+        self.keep.cycles.has_inexact_rewind_cycle |= !rewind_exact;
         self.keep.cycles.slots.push(Slot {
             node: oc.node, curve: oc.curve, scale: oc.scale, opacity_scale: oc.opacity_scale,
-            hit_scale, paint_scale: None, kind, descendants, has_rewind_target,
+            hit_scale, paint_scale: None, kind, descendants, has_rewind_target, rewind_exact,
         });
     }
 }
@@ -248,11 +254,13 @@ impl RuntimeCore {
             items.push(saved);
         }
         let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
+        let rewind_exact = !has_rewind_target || info.base_opacity == 1.0;
         self.paint.keep.cycles.has_keyed_cycle |= has_rewind_target;
+        self.paint.keep.cycles.has_inexact_rewind_cycle |= !rewind_exact;
         self.paint.keep.cycles.slots.push(Slot {
             node: info.node, curve, scale, opacity_scale: info.base_opacity, hit_scale: info.base_opacity,
             paint_scale: Some(paint_scale), kind: SlotKind::Instances(items), descendants: Vec::new(),
-            has_rewind_target,
+            has_rewind_target, rewind_exact,
         });
     }
 }

@@ -1,0 +1,414 @@
+//! Build entering virtual rows and apply an admitted remount plan to the layout tree.
+
+use super::emit::EmitCtx;
+use super::*;
+
+fn build_indexed_row(
+    rows: &crate::el::virtual_rows::RowSource,
+    state: crate::states::StatesRef<'_>,
+    path: &str,
+    key: &str,
+    i: usize,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
+) -> El {
+    let tag = crate::memo::virtual_row_tag(path, key);
+    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i)).key(key.to_owned());
+    if crate::input::key_diagnostics::clean(&row) {
+        return row;
+    }
+    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
+    key_diagnostics.record_duplicates(duplicates);
+    row
+}
+
+impl Measurement<'_> {
+    pub(super) fn apply_remount_plan(
+        mut self,
+        text: &mut TextSystem,
+        boundary_env: RemountBoundaryEnv,
+        mut plans: Vec<Plan>,
+        skipped: &SkippedVirtuals,
+    ) -> RemountOutcome {
+        let mut kept_rows = HashSet::default();
+        for plan in &plans {
+            match plan {
+                Plan::List(plan) => {
+                    let keys = &self.virtuals[&plan.path].keys;
+                    for row_i in plan.mounted_indices() {
+                        let key = &keys[row_i];
+                        if plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
+                            kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
+                        }
+                    }
+                }
+                Plan::Items(plan) => {
+                    for key in &plan.next_mounted {
+                        if plan.mounted_items.contains_key(key) {
+                            kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
+                        }
+                    }
+                }
+            }
+        }
+        for path in &skipped.lists {
+            if let Some(v) = self.virtuals.get(path) {
+                for key in &v.shown {
+                    kept_rows.insert(crate::memo::virtual_row_tag(path, key));
+                }
+            }
+        }
+        for path in &skipped.items {
+            for key in self.virtual_items.mounted_keys(path) {
+                kept_rows.insert(crate::memo::virtual_row_tag(path, key));
+            }
+        }
+
+        let emptied = self.panic.enabled().then(|| self.memo.emptied());
+        let memo = crate::memo::enter_partial(
+            std::mem::take(self.memo),
+            &kept_rows,
+            self.env,
+            self.system_accent,
+            self.system_reduced_motion,
+            self.system_reduced_transparency,
+            self.system_increased_contrast,
+            self.languages_gen,
+            crate::theme::blends_srgb(),
+            self.memo_chrome_bits(),
+            self.window_size,
+            self.viewport_metrics,
+            self.caret.clone(),
+            self.layout_seen.clone(),
+        );
+        let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
+        let state = self.app.states_ref();
+        let mut nested_virtual = false;
+        let mut retained_blocker: Option<String> = None;
+        let mut build_rows = || {
+            for plan in &mut plans {
+                match plan {
+                    Plan::List(plan) => {
+                        let v = self.virtuals.get_mut(&plan.path).unwrap();
+                        if let Some(i) = plan.focused {
+                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
+                            measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
+                            if plan.pinned.contains(&i) {
+                                let before = v.selection.pins.texts().len();
+                                selectable::virtual_selection::collect_row_into_pins(
+                                    &mut v.selection.pins,
+                                    &row,
+                                    &plan.path,
+                                    &v.keys[i],
+                                    i,
+                                    plan.list_group.as_deref(),
+                                    plan.inert,
+                                    plan.selection_off,
+                                );
+                                if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                                    selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                                }
+                            }
+                        }
+                        for &i in &plan.pinned {
+                            if Some(i) == plan.focused {
+                                continue;
+                            }
+                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
+                            let before = v.selection.pins.texts().len();
+                            selectable::virtual_selection::collect_row_into_pins(
+                                &mut v.selection.pins,
+                                &row,
+                                &plan.path,
+                                &v.keys[i],
+                                i,
+                                plan.list_group.as_deref(),
+                                plan.inert,
+                                plan.selection_off,
+                            );
+                            if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                                selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                            }
+                        }
+                        let mounted_iter = plan.mounted_indices();
+                        for (pos, row_i) in mounted_iter.enumerate() {
+                            let key = &v.keys[row_i];
+                            if !plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
+                                #[cfg(debug_assertions)]
+                                v.check_append_row_key(&plan.path, row_i, self.commits, |i| (plan.rows.key)(state, i));
+                                let p_before = crate::el::portal::portal_gen();
+                                let t_before = crate::el::portal::overlay_target_gen();
+                                let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
+                                if Measurement::may_have_retained_in(&row) {
+                                    retained_blocker = Some(plan.path.clone());
+                                    break;
+                                }
+                                if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                    || ((crate::el::portal::portal_gen() != p_before
+                                        || crate::el::portal::overlay_target_gen() != t_before)
+                                        && crate::el::portal::scan_portal_flags(&row) != (false, false))
+                                {
+                                    nested_virtual = true;
+                                    break;
+                                }
+                                if plan.pinned_header == Some(row_i) {
+                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, Some((plan.pinned_top, v.pad_left, v.pad_right)));
+                                } else if v.is_sticky_header(row_i) {
+                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                }
+                                plan.built_rows.push((pos, row_i, row));
+                            }
+                        }
+                    }
+                    Plan::Items(plan) => {
+                        for (pos, key) in plan.next_mounted.iter().enumerate() {
+                            if !plan.mounted_items.contains_key(key) {
+                                let p_before = crate::el::portal::portal_gen();
+                                let t_before = crate::el::portal::overlay_target_gen();
+                                let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
+                                if Measurement::may_have_retained_in(&item) {
+                                    retained_blocker = Some(plan.path.clone());
+                                    break;
+                                }
+                                if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                    || ((crate::el::portal::portal_gen() != p_before
+                                        || crate::el::portal::overlay_target_gen() != t_before)
+                                        && crate::el::portal::scan_portal_flags(&item) != (false, false))
+                                {
+                                    nested_virtual = true;
+                                    break;
+                                }
+                                plan.built_items.push((pos, item));
+                            }
+                        }
+                    }
+                }
+                if nested_virtual || retained_blocker.is_some() {
+                    break;
+                }
+            }
+        };
+        if let Some(emptied) = emptied {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_rows)) {
+                drop((memo, view_time));
+                self.note_remount_panic(emptied, payload);
+                return RemountOutcome::Fallback;
+            }
+        } else { build_rows(); }
+        let (memo, replayed) = memo.finish();
+        drop(view_time);
+        *self.memo = memo;
+        if let Some(path) = retained_blocker {
+            self.virtual_items.clear_staged();
+            return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
+        }
+        if replayed.retained_seen {
+            let path = plans.first().map(|p| p.path().to_owned()).unwrap_or_default();
+            self.virtual_items.clear_staged();
+            return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
+        }
+        if nested_virtual {
+            self.virtual_items.clear_staged();
+            return RemountOutcome::Fallback;
+        }
+        self.caret_read |= replayed.caret;
+        self.window_size_read |= replayed.window_size;
+        self.edr_headroom_read |= replayed.edr_headroom;
+        for read in replayed.layout {
+            layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
+        }
+
+        for plan in &mut plans {
+            if let Plan::List(plan) = plan {
+                let v = self.virtuals.get_mut(&plan.path).unwrap();
+                plan.quiet = plan.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
+                for (pos, row_i, row) in &mut plan.built_rows {
+                    v.set_row_no_anchor(*row_i, row.cold.scroll_edges.no_anchor);
+                    row.flags.set(crate::el::ElFlags::VIRTUAL_MOUNT, plan.quiet[*pos]);
+                }
+                v.reanchor_if_excluded();
+            }
+        }
+
+        let old_len = self.nodes.len();
+        let mut on_spine = std::mem::take(&mut self.memo.remount_spine);
+        on_spine.clear();
+        on_spine.resize(old_len, false);
+        for plan in &plans {
+            let idx = plan.old_idx();
+            on_spine[idx] = true;
+            let mut cur = self.nodes[idx].parent();
+            while let Some(p) = cur {
+                if on_spine[p] {
+                    break;
+                }
+                on_spine[p] = true;
+                cur = self.nodes[p].parent();
+            }
+        }
+
+        text.sync_external_fonts();
+        let start_text_epoch = text.text_epoch();
+        let (emit_boundary, mut pre_blocker) = match self.admit_pre_emit(
+            &plans,
+            &skipped.lists,
+            &skipped.items,
+            &skipped.indices,
+            &on_spine,
+            start_text_epoch,
+            boundary_env,
+        ) {
+            Ok(candidate) => (Some(boundary::EmitBoundary::new(candidate)), None),
+            Err(blocker) => (None, blocker),
+        };
+
+        let scale = self.env.scale;
+        let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+        taffy.begin_commit();
+        let mut nodes = std::mem::take(self.spare_nodes);
+        nodes.clear();
+        nodes.reserve(old_len.max(32));
+        let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+        pending.clear();
+        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+        reused.clear();
+        let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
+        path_buf.clear();
+        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        old_to_new.clear();
+        old_to_new.resize(old_len, u32::MAX);
+        let empty_committed = HashMap::default();
+
+        let mut emit = EmitCtx {
+            old_nodes: self.nodes,
+            node_index: self.node_index,
+            committing: self.committing,
+            empty_committed: &empty_committed,
+            path_ids: self.path_ids,
+            next_id: self.next_id,
+            tables: self.tables,
+            foreground: self.defaults.foreground,
+            frozen_texts: self.frozen_texts,
+            scale,
+            virtuals: self.virtuals,
+            on_spine: &on_spine,
+            plans: plans.into_iter().map(|p| (p.old_idx(), Some(p))).collect(),
+            plan_cursor: 0,
+            taffy,
+            nodes,
+            pending,
+            reused,
+            path_buf,
+            old_to_new,
+            boundary: emit_boundary,
+        };
+        emit.emit_range(0..old_len, None);
+        let EmitCtx {
+            mut taffy,
+            mut nodes,
+            mut pending,
+            mut reused,
+            mut path_buf,
+            mut old_to_new,
+            boundary: emit_boundary,
+            ..
+        } = emit;
+
+        on_spine.clear();
+        self.memo.remount_spine = on_spine;
+        old_to_new.clear();
+        self.memo.remount_old_to_new = old_to_new;
+        path_buf.clear();
+        self.memo.path_scratch = path_buf;
+        taffy.finish_flatten();
+        let root_id = nodes[0].taffy;
+        let mut solved_boundary_idx: Option<usize> = None;
+        let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+            match self.try_solve_remount_boundary(
+                text,
+                &mut taffy,
+                &mut nodes,
+                &reused,
+                eb,
+                boundary_env,
+            ) {
+                Ok(b_idx) => {
+                    solved_boundary_idx = Some(b_idx);
+                    (taffy, nodes, Vec::new())
+                }
+                Err((blocker, b_idx_opt)) => {
+                    pre_blocker = Some(blocker);
+                    if let Some(b_idx) = b_idx_opt {
+                        boundary::dirty_boundary_ancestors_to_root(&mut taffy, &nodes, b_idx);
+                    }
+                    if text.text_epoch() != start_text_epoch {
+                        for n in nodes.iter().filter(|n| n.text().is_some()) {
+                            taffy.mark_dirty_and_ancestors(
+                                n.taffy,
+                                std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                                    .map(|p| nodes[p].taffy),
+                            );
+                        }
+                    }
+                    self.solve(text, taffy, root_id, nodes, &reused)
+                }
+            }
+        } else {
+            self.solve(text, taffy, root_id, nodes, &reused)
+        };
+        if self.measure_virtuals(&nodes, false, None) {
+            if let Some(b_idx) = solved_boundary_idx {
+                boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
+            }
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            self.node_index.rebuild(self.nodes.len());
+            for (i, n) in self.nodes.iter().enumerate() {
+                self.node_index.insert(n.id, i);
+            }
+            nodes.clear();
+            *self.spare_nodes = nodes;
+            pending.clear();
+            reused.clear();
+            self.memo.pending_scratch = pending;
+            self.memo.reused_scratch = reused;
+            self.virtual_items.clear_staged();
+            *self.layout = layout;
+            return RemountOutcome::Retry;
+        }
+        if self.committing {
+            if solved_boundary_idx.is_some() {
+                self.stats.bounded_remounts += 1;
+                self.stats.layout_commit_kind = Some("remount_bounded");
+            } else {
+                if let Some(blocker) = pre_blocker {
+                    blocker.record(self.stats);
+                }
+                self.stats.layout_commit_kind = Some("remount_full");
+            }
+        }
+        RemountOutcome::Measured(Measured {
+            kind: relayout::CommitKind::Remount,
+            layout,
+            nodes,
+            reduced_motion: self.reduced_motion,
+            time_scale: self.time_scale,
+            zoom: self.zoom,
+            defaults: self.defaults.clone(),
+            titlebar: self.titlebar,
+            caret_read: self.caret_read,
+            window_size_read: Some(self.window_size_read),
+            wm_state_read: None,
+            primary_pointer_read: None,
+            edr_headroom_read: Some(self.edr_headroom_read),
+            app_drag_read: None,
+            layout_reads: self.layout_reads,
+            memo_flattened: Some(pending),
+            memo_reused: reused,
+            selection: Vec::new(),
+            above_fit_styles,
+            root_authored_height: None,
+            retained_rebuilt: 0,
+            #[cfg(debug_assertions)]
+            retained_snapshots: Vec::new(),
+        })
+    }
+}

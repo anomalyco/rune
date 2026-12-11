@@ -29,6 +29,273 @@ fn needs_gpu_degradable_classification_covers_every_variant() {
 }
 
 #[test]
+fn needs_gpu_cosmetic_classification_and_hard_cause_never_mask_hard_blockers() {
+    use super::super::NeedsGpu;
+    use crate::render::{KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, LAYER_MASK_PARAM, LAYER_SHADER_PARAM};
+
+    for cosmetic in [
+        NeedsGpu::LayerBlur,
+        NeedsGpu::LayerMotionBlur,
+        NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::BackdropBlur,
+    ] {
+        assert!(cosmetic.is_cosmetic_modifier(), "{cosmetic:?} must be cosmetic");
+        assert!(cosmetic.is_degradable(), "{cosmetic:?} must also be degradable");
+    }
+
+    for hard in [
+        NeedsGpu::NativeSurface,
+        NeedsGpu::LayerMask,
+        NeedsGpu::ElementShader,
+        NeedsGpu::Effect,
+        NeedsGpu::LinearBlend,
+        NeedsGpu::SlugText,
+        NeedsGpu::OutlineGlyph,
+        NeedsGpu::UnknownKind,
+        NeedsGpu::Target,
+    ] {
+        assert!(!hard.is_cosmetic_modifier(), "{hard:?} must NOT be cosmetic");
+    }
+
+    let size = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let box_inst = rect([8.0, 8.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP);
+    let layer_blur = Instance {
+        rect: [8.0, 8.0, 16.0, 16.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_LAYER, 6.0, 0.0],
+        clip: NO_CLIP,
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+    let layer_end = Instance { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..rect([0.0; 4], [0.0; 4], NO_CLIP) };
+
+    // Cosmetic-only scene has no hard cause.
+    let cosmetic_only = [layer_blur, box_inst, layer_end];
+    let scene_cosmetic = Scene::new(&cosmetic_only, &atlas, &images, size, clear);
+    assert_eq!(scene_cosmetic.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(scene_cosmetic.hard_needs_gpu_cause(), None);
+
+    // Cosmetic modifier earlier in the frame must NEVER mask a later ElementShader, LayerMask, or Effect.
+    let shader_layer = Instance {
+        params: [0.0, KIND_LAYER, 0.0, LAYER_SHADER_PARAM],
+        ..layer_blur
+    };
+    let mixed_shader = [layer_blur, box_inst, layer_end, shader_layer, box_inst, layer_end];
+    let scene_shader = Scene::new(&mixed_shader, &atlas, &images, size, clear);
+    assert_eq!(scene_shader.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(scene_shader.hard_needs_gpu_cause(), Some((NeedsGpu::ElementShader, Some(3))));
+
+    let mask_layer = Instance {
+        params: [0.0, KIND_LAYER, 0.0, LAYER_MASK_PARAM],
+        ..layer_blur
+    };
+    let mixed_mask = [layer_blur, box_inst, layer_end, mask_layer, box_inst, layer_end];
+    let scene_mask = Scene::new(&mixed_mask, &atlas, &images, size, clear);
+    assert_eq!(scene_mask.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(scene_mask.hard_needs_gpu_cause(), Some((NeedsGpu::LayerMask, Some(3))));
+
+    let effect_inst = Instance {
+        rect: [32.0, 8.0, 16.0, 16.0],
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        ..box_inst
+    };
+    let mixed_effect = [layer_blur, box_inst, layer_end, effect_inst];
+    let scene_effect = Scene::new(&mixed_effect, &atlas, &images, size, clear).compositor(true);
+    assert_eq!(scene_effect.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(scene_effect.hard_needs_gpu_cause(), Some((NeedsGpu::Effect, Some(3))));
+
+    // NativeSurface always takes priority as a hard blocker even with cosmetic modifiers present.
+    let scene_native = Scene::new(&cosmetic_only, &atlas, &images, size, clear).native_surfaces(true);
+    assert_eq!(scene_native.hard_needs_gpu_cause(), Some((NeedsGpu::NativeSurface, None)));
+}
+
+#[test]
+fn mixed_linear_blend_prioritizes_unrepresentable_hard_blockers_and_refuses_failed_gpu_native_surface() {
+    use super::super::NeedsGpu;
+    use crate::render::{
+        KIND_EFFECT, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, LAYER_MASK_PARAM, LAYER_SHADER_PARAM,
+    };
+    use crate::text::FontSmoothing;
+
+    let size = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let box_inst = rect([8.0, 8.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP);
+    let layer_blur = Instance {
+        rect: [8.0, 8.0, 16.0, 16.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_LAYER, 6.0, 0.0],
+        clip: NO_CLIP,
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+    let layer_end = Instance {
+        params: [0.0, KIND_LAYER_END, 0.0, 0.0],
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+
+    // Mixed LinearBlend + NativeSurface must ALWAYS report NativeSurface (never LinearBlend), so a
+    // failed-GPU host refuses degraded blank painting on both frame 1 and mid-session.
+    let cosmetic_insts = [layer_blur, box_inst, layer_end];
+    let mixed_native = Scene::new(&cosmetic_insts, &atlas, &images, size, clear)
+        .srgb_blend(false)
+        .native_surfaces(true);
+    assert_eq!(mixed_native.needs_gpu_cause(), Some((NeedsGpu::NativeSurface, None)));
+    assert_eq!(mixed_native.hard_needs_gpu_cause(), Some((NeedsGpu::NativeSurface, None)));
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let why = painter
+        .paint(&mixed_native, &mut Target::new(&mut buf, size.0, size.1))
+        .unwrap_err();
+    assert_eq!(why, NeedsGpu::NativeSurface);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::gpu::fallback::Policy;
+        use crate::window::cpu_first::{
+            CpuFirst, CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy,
+        };
+
+        assert_eq!(
+            CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::Failed, false, why),
+            NeedsGpuPolicy {
+                paint: NeedsGpuPaint::Unavailable,
+                escalation: NeedsGpuEscalation::GpuUnavailable,
+            },
+        );
+        assert_eq!(
+            CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::Failed, true, why),
+            NeedsGpuPolicy {
+                paint: NeedsGpuPaint::KeepPreviousFrame,
+                escalation: NeedsGpuEscalation::GpuUnavailable,
+            },
+        );
+    }
+
+    // Other unrepresentable hard blockers also take priority over LinearBlend.
+    let mixed_slug = Scene::new(&cosmetic_insts, &atlas, &images, size, clear)
+        .srgb_blend(false)
+        .font_smoothing(FontSmoothing::Slug);
+    assert_eq!(mixed_slug.needs_gpu_cause(), Some((NeedsGpu::SlugText, None)));
+    assert_eq!(mixed_slug.hard_needs_gpu_cause(), Some((NeedsGpu::SlugText, None)));
+
+    let shader_layer = Instance { params: [0.0, KIND_LAYER, 0.0, LAYER_SHADER_PARAM], ..layer_blur };
+    let mixed_shader = [layer_blur, box_inst, layer_end, shader_layer, box_inst, layer_end];
+    let scene_shader = Scene::new(&mixed_shader, &atlas, &images, size, clear).srgb_blend(false);
+    assert_eq!(scene_shader.needs_gpu_cause(), Some((NeedsGpu::ElementShader, Some(3))));
+    assert_eq!(scene_shader.hard_needs_gpu_cause(), Some((NeedsGpu::ElementShader, Some(3))));
+
+    let mask_layer = Instance { params: [0.0, KIND_LAYER, 0.0, LAYER_MASK_PARAM], ..layer_blur };
+    let mixed_mask = [layer_blur, box_inst, layer_end, mask_layer, box_inst, layer_end];
+    let scene_mask = Scene::new(&mixed_mask, &atlas, &images, size, clear).srgb_blend(false);
+    assert_eq!(scene_mask.needs_gpu_cause(), Some((NeedsGpu::LayerMask, Some(3))));
+    assert_eq!(scene_mask.hard_needs_gpu_cause(), Some((NeedsGpu::LayerMask, Some(3))));
+
+    let effect_inst = Instance { params: [0.0, KIND_EFFECT, 0.0, 1.0], ..box_inst };
+    let mixed_effect = [layer_blur, box_inst, layer_end, effect_inst];
+    let scene_effect = Scene::new(&mixed_effect, &atlas, &images, size, clear)
+        .srgb_blend(false)
+        .compositor(true);
+    assert_eq!(scene_effect.needs_gpu_cause(), Some((NeedsGpu::Effect, Some(3))));
+    assert_eq!(scene_effect.hard_needs_gpu_cause(), Some((NeedsGpu::Effect, Some(3))));
+
+    let missing_glyph = Instance {
+        rect: [12.0, 12.0, 8.0, 12.0],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        ..box_inst
+    };
+    let mixed_glyph = [layer_blur, box_inst, layer_end, missing_glyph];
+    let scene_glyph = Scene::new(&mixed_glyph, &atlas, &images, size, clear).srgb_blend(false);
+    assert_eq!(scene_glyph.needs_gpu_cause(), Some((NeedsGpu::OutlineGlyph, Some(3))));
+    assert_eq!(scene_glyph.hard_needs_gpu_cause(), Some((NeedsGpu::OutlineGlyph, Some(3))));
+
+    // LinearBlend paired only with cosmetic modifiers still reports LinearBlend.
+    let scene_linear_cosmetic = Scene::new(&cosmetic_insts, &atlas, &images, size, clear).srgb_blend(false);
+    assert_eq!(scene_linear_cosmetic.needs_gpu_cause(), Some((NeedsGpu::LinearBlend, None)));
+    assert_eq!(scene_linear_cosmetic.hard_needs_gpu_cause(), Some((NeedsGpu::LinearBlend, None)));
+}
+
+#[test]
+fn missing_or_empty_bitmap_glyph_pages_classify_as_hard_blockers_never_cosmetic() {
+    use super::super::NeedsGpu;
+    use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
+    use crate::{Env, Runtime, el, text};
+
+    let size = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let empty_atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let box_inst = rect([8.0, 8.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP);
+    let layer_blur = Instance {
+        rect: [8.0, 8.0, 16.0, 16.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_LAYER, 6.0, 0.0],
+        clip: NO_CLIP,
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+    let layer_end = Instance {
+        params: [0.0, KIND_LAYER_END, 0.0, 0.0],
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+    let bitmap_glyph = |page: f32| Instance {
+        rect: [12.0, 12.0, 8.0, 12.0],
+        radii: [0.0; 4],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        params: [0.0, KIND_GLYPH, page, 1.0],
+        uv: [0.0, 0.0, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+
+    // Empty page 0, out-of-range page 3, negative page, and NaN page are all hard blockers
+    // (never silently omitted in raster::glyph or masked by an earlier cosmetic LayerBlur).
+    for page in [0.0, 3.0, -1.0, f32::NAN] {
+        let glyph = bitmap_glyph(page);
+        let standalone = [box_inst, glyph];
+        let scene = Scene::new(&standalone, &empty_atlas, &images, size, clear);
+        assert_eq!(scene.needs_gpu_cause(), Some((NeedsGpu::OutlineGlyph, Some(1))), "page={page:?}");
+        assert_eq!(scene.hard_needs_gpu_cause(), Some((NeedsGpu::OutlineGlyph, Some(1))), "page={page:?}");
+
+        let mixed = [layer_blur, box_inst, layer_end, glyph];
+        let mixed_scene = Scene::new(&mixed, &empty_atlas, &images, size, clear);
+        assert_eq!(mixed_scene.needs_gpu(), Some(NeedsGpu::LayerBlur), "page={page:?}");
+        assert_eq!(
+            mixed_scene.hard_needs_gpu_cause(),
+            Some((NeedsGpu::OutlineGlyph, Some(3))),
+            "cosmetic LayerBlur must never mask missing/empty glyph page={page:?}",
+        );
+        let mut painter = CpuPainter::new(1);
+        let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+        assert_eq!(
+            painter.paint(&mixed_scene.degraded(true), &mut Target::new(&mut buf, size.0, size.1)).unwrap_err(),
+            NeedsGpu::OutlineGlyph,
+            "degraded paint must refuse missing/empty glyph page={page:?}",
+        );
+    }
+
+    // A populated CPU bitmap glyph page is NOT flagged as a hard blocker.
+    let mut rt = Runtime::new(
+        (),
+        |_, _| el().size(64.0, 64.0).child(text("Hi")),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    super::super::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+    let mut painter = CpuPainter::new(1);
+    painter.fill_masks(&mut rt.core_mut().text.atlas);
+    assert!(
+        rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH && i.radii[3] <= 0.0),
+        "test must exercise a real bitmap KIND_GLYPH instance",
+    );
+    let populated = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color());
+    assert_eq!(populated.needs_gpu(), None);
+    assert_eq!(populated.hard_needs_gpu_cause(), None);
+}
+
+#[test]
 fn degraded_mode_paints_all_degradable_needs_gpu_scenes_and_refuses_non_degradable() {
     use super::super::NeedsGpu;
     use crate::render::{KIND_EFFECT, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, shader_consts};

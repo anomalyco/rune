@@ -120,6 +120,40 @@ fn rec_state_transitions_and_tape_record_unchanged_match_full_recording() {
     fast.step_rec(RecEvent::Resume);
     assert!(!fast.can_record_unchanged(1, vp_a));
     assert!(!fast.record_unchanged(1, 2.05, vp_a));
+    assert!(!fast.record_slot_deltas(1, 2.05, vp_a, &[(1, q1_moved, false)]));
+
+    // 3. `Tape::record_slot_deltas` refuses unsynced/unknown nodes atomically and matches full
+    //    `begin`/`sample_tagged`/`end_for` bit-for-bit on synced partial updates.
+    let (mut dfast, mut dfull) = (Tape::new(1.0, 1 << 20), Tape::new(1.0, 1 << 20));
+    assert!(!dfast.record_slot_deltas(1, 0.0, vp_a, &[]));
+    for t in [&mut dfast, &mut dfull] {
+        t.begin(0.0, vp_a);
+        t.sample_tagged(1, q1, false, Some("title"), || unreachable!());
+        t.sample_tagged(2, q2, false, None, || "badge".to_owned());
+        t.end_for(1);
+    }
+    let words_before = dfast.words.len();
+    assert!(!dfast.record_slot_deltas(1, 0.02, vp_a, &[(1, q1_moved, false), (999, q3, false)]));
+    assert_eq!(dfast.words.len(), words_before, "rejected delta must not partially mutate tape");
+    assert!(dfast.record_slot_deltas(1, 0.02, vp_a, &[(1, q1_moved, false)]));
+    dfull.begin(0.02, vp_a);
+    dfull.sample_tagged(1, q1_moved, false, Some("title"), || unreachable!());
+    dfull.sample_tagged(2, q2, false, None, || "badge".to_owned());
+    dfull.end_for(1);
+    // Transitioning an already-interned node to `secure = true` scrubs and zeroizes its name.
+    assert!(dfast.record_slot_deltas(1, 0.04, vp_a, &[(2, q2, true)]));
+    dfull.begin(0.04, vp_a);
+    dfull.sample_tagged(1, q1_moved, false, Some("title"), || unreachable!());
+    dfull.sample_tagged(2, q2, true, None, || unreachable!());
+    dfull.end_for(1);
+    let (dc_fast, dc_full) = (Clip::from_tape(&dfast), Clip::from_tape(&dfull));
+    assert_eq!(dc_fast.len(), dc_full.len());
+    assert!(dc_fast.frame(dc_fast.len() - 1).iter().all(|(id, _)| dc_fast.name(*id) != "badge"));
+    for k in 0..dc_fast.len() {
+        assert_eq!(dc_fast.frame(k), dc_full.frame(k));
+        assert_eq!(dc_fast.changes(k), dc_full.changes(k));
+        assert_eq!(dc_fast.frame_words(k), dc_full.frame_words(k));
+    }
 }
 
 #[test]
@@ -546,8 +580,8 @@ fn loop_step_opacity_slots_unblocked_with_rewind_and_match_fresh_clip() {
     assert_eq!(tw_rt.core().paint_count(), tw_paints);
     assert_eq!(tw_rt.state.rewind.frames(), 11);
 
-    // 3. Keyed opacity track bails cleanly (`Err("rewind: keyed opacity")`) so ordinary paint
-    //    records exact opacity deltas in Rewind.
+    // 3. Keyed opacity track runs inside `loop_step` using O(slots) incremental `Rewind` delta
+    //    recording and matches a fresh full-frame `Clip` bit-for-bit.
     struct KeyedState {
         op: f32,
         rewind: Rewind,
@@ -557,33 +591,55 @@ fn loop_step_opacity_slots_unblocked_with_rewind_and_match_fresh_clip() {
             el().key("fading-panel").size(100.0, 24.0).opacity(s.op).fill(Color::WHITE),
         )
     }
-    let mut keyed = Runtime::new(
-        KeyedState { op: 0.25, rewind: Rewind::new() },
-        keyed_view,
-        (240.0, 120.0),
-        Env::new(true, 1.0),
-    );
-    keyed.set_system_reduced_motion(false);
-    keyed.frame(0.0);
-    keyed.update(|s, tx| {
-        tx.record_rewind(Some(&s.rewind));
-        s.op = 0.9;
-        tx.motion_curve(rune_motion::Curve::tween(0.4, rune_motion::Easing::LINEAR));
-    });
-    keyed.frame(DT);
+    let make_keyed = || {
+        let mut rt = Runtime::new(
+            KeyedState { op: 0.25, rewind: Rewind::new() },
+            keyed_view,
+            (240.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.record_rewind(Some(&s.rewind));
+            s.op = 0.9;
+            tx.motion_curve(rune_motion::Curve::tween(0.4, rune_motion::Easing::LINEAR));
+        });
+        rt.frame(DT);
+        rt
+    };
+    let (mut keyed, mut keyed_ref) = (make_keyed(), make_keyed());
     keyed.core_mut().wall_start = Some(crate::time::now());
-    assert_eq!(
-        keyed.core_mut().loop_step(DT),
-        Err("rewind: keyed opacity"),
-        "keyed opacity track must fall back so Rewind captures opacity changes"
-    );
-    keyed.frame(DT);
+    let k_paints0 = keyed.core().paint_count();
+    let mut k_fast = 0usize;
+    for step in 0..10 {
+        if keyed.core_mut().loop_step(DT).is_ok() {
+            k_fast += 1;
+        } else {
+            keyed.frame(DT);
+        }
+        keyed_ref.core_mut().set_loop_check_clock(keyed.core().clock);
+        keyed_ref.frame(DT);
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&keyed.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&keyed_ref.core().instances),
+            "keyed opacity step {step}: instances diverged"
+        );
+    }
+    assert!(k_fast >= 8, "keyed opacity track must run on loop_step, got {k_fast}");
+    assert_eq!(keyed.core().paint_count(), k_paints0 + (10 - k_fast) as u64);
     let keyed_clip = keyed.state.rewind.freeze();
-    assert_eq!(keyed_clip.len(), 2);
-    let changes = keyed_clip.changes(1);
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].name, "fading-panel");
-    assert!(changes[0].after.unwrap().opacity > changes[0].before.unwrap().opacity);
+    let keyed_ref_clip = keyed_ref.state.rewind.freeze();
+    assert_eq!(keyed_clip.len(), keyed_ref_clip.len());
+    for k in 0..keyed_clip.len() {
+        assert_eq!(keyed_clip.frame(k), keyed_ref_clip.frame(k), "keyed opacity frame {k} differs");
+        assert_eq!(keyed_clip.changes(k), keyed_ref_clip.changes(k), "keyed opacity changes {k} differ");
+        assert_eq!(keyed_clip.frame_words(k), keyed_ref_clip.frame_words(k), "keyed opacity words {k} differ");
+    }
+    let ch1 = keyed_clip.changes(1);
+    assert_eq!(ch1.len(), 1);
+    assert_eq!(ch1[0].name, "fading-panel");
+    assert!(ch1[0].after.unwrap().opacity > ch1[0].before.unwrap().opacity);
 }
 
 #[test]
@@ -630,22 +686,104 @@ fn loop_step_rewind_guard_covers_keyed_cycle_unkeyed_cycle_and_slides() {
     assert_eq!(unkeyed.core().paint_count(), paints0);
     assert_eq!(unkeyed.state.rewind.frames(), frames0 + 6);
 
-    // 2. Keyed `El::cycle` refuses `loop_step` with `"rewind: keyed cycle"` (precomputed flag).
-    let mut keyed = Runtime::new(
-        CycleState { keyed_dot: true, rewind: Rewind::new() },
-        cycle_view,
-        (200.0, 100.0),
-        Env::new(true, 1.0),
-    );
-    keyed.set_system_reduced_motion(false);
-    keyed.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
-    keyed.frame(0.0);
+    // 2. Keyed `El::cycle` succeeds on `loop_step` with O(slots) incremental `Rewind` delta
+    //    recording and matches full `frame()` bit-for-bit.
+    let make_keyed_cycle = || {
+        let mut rt = Runtime::new(
+            CycleState { keyed_dot: true, rewind: Rewind::new() },
+            cycle_view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+        rt.frame(0.0);
+        rt
+    };
+    // Virtual-clock checked parity across mid-cycle stops (zero Instant subtraction; wasm32-safe).
+    let mut kc_checked = make_keyed_cycle();
+    for step in 1..=6 {
+        assert_eq!(kc_checked.core_mut().loop_step_checked(0.08), Err("checked against an ordinary frame"), "kc checked {step}");
+        kc_checked.frame(0.08);
+        assert_eq!(kc_checked.core_mut().loop_checked(), Some((0, 0.0)), "kc checked {step}");
+    }
+    let (mut keyed, mut keyed_ref) = (make_keyed_cycle(), make_keyed_cycle());
     keyed.core_mut().wall_start = Some(crate::time::now());
-    assert_eq!(keyed.core_mut().loop_step(DT), Err("rewind: keyed cycle"));
+    let k_paints0 = keyed.core().paint_count();
+    for step in 1..=6u32 {
+        assert!(keyed.core_mut().loop_step(DT).is_ok(), "keyed cycle step {step} must run on loop_step");
+        keyed_ref.core_mut().set_loop_check_clock(keyed.core().clock);
+        keyed_ref.frame(DT);
+    }
+    assert_eq!(keyed.core().paint_count(), k_paints0, "keyed cycle loop_step must skip full paint");
+    let kc_fast = keyed.state.rewind.freeze();
+    let kc_ref = keyed_ref.state.rewind.freeze();
+    assert_eq!(kc_fast.len(), kc_ref.len());
+    for k in 0..kc_fast.len() {
+        assert_eq!(kc_fast.frame(k), kc_ref.frame(k), "keyed cycle rewind frame {k} differs");
+        assert_eq!(kc_fast.changes(k), kc_ref.changes(k), "keyed cycle rewind changes {k} differ");
+        assert_eq!(kc_fast.frame_words(k), kc_ref.frame_words(k), "keyed cycle rewind words {k} differ");
+    }
 
-    // 3. Marquee `Slide` refuses `loop_step` with `"rewind: slide"` even when `Rewind` is paused.
+    // 3. `SlideKind::Counter` (`TextShimmer`) and `SlideKind::Marquee` succeed on `loop_step`
+    //    with `Rewind` attached and produce bit-identical quantized `Rewind` clips vs full `frame()`.
     #[cfg(not(target_arch = "wasm32"))]
     {
+        struct ShimmerState {
+            rewind: Rewind,
+        }
+        fn shimmer_view(_: &ShimmerState, _: &mut Cx<ShimmerState>) -> El {
+            let band = rune_motion::LoopSpec::slide(1.2, [0.0, 0.0], [1.0, 0.0]);
+            let counter = rune_motion::LoopSpec::slide(1.2, [0.0, 0.0], [-1.0, 0.0]);
+            el().key("root").size(240.0, 80.0).child(
+                el().key("shimmer-win")
+                    .absolute(10.0, 10.0)
+                    .size(80.0, 24.0)
+                    .clip_fade(12.0, 0.0, 12.0, 0.0)
+                    .looping(band)
+                    .child(
+                        el().key("shimmer-counter")
+                            .size(80.0, 24.0)
+                            .looping(counter)
+                            .child(el().key("shimmer-bar").size(80.0, 24.0).fill(Color::WHITE)),
+                    ),
+            )
+        }
+        let make_shimmer = || {
+            let mut rt = Runtime::new(
+                ShimmerState { rewind: Rewind::new() },
+                shimmer_view,
+                (240.0, 80.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+            rt.frame(0.0);
+            rt
+        };
+        let (mut sh_fast, mut sh_ref) = (make_shimmer(), make_shimmer());
+        sh_fast.core_mut().wall_start = Some(crate::time::now());
+        let sh_paints0 = sh_fast.core().paint_count();
+        for step in 1..=8 {
+            assert!(sh_fast.core_mut().loop_step(DT).is_ok(), "shimmer step {step} must take loop_step");
+            sh_ref.core_mut().set_loop_check_clock(sh_fast.core().clock);
+            sh_ref.frame(DT);
+        }
+        assert_eq!(sh_fast.core().paint_count(), sh_paints0, "shimmer loop_step must skip full paint");
+        let sh_clip_fast = sh_fast.state.rewind.freeze();
+        let sh_clip_ref = sh_ref.state.rewind.freeze();
+        assert_eq!(sh_clip_fast.len(), sh_clip_ref.len());
+        let mut saw_win_delta = false;
+        for k in 0..sh_clip_fast.len() {
+            assert_eq!(sh_clip_fast.frame(k), sh_clip_ref.frame(k), "shimmer frame {k} differs");
+            assert_eq!(sh_clip_fast.changes(k), sh_clip_ref.changes(k), "shimmer changes {k} differ");
+            assert_eq!(sh_clip_fast.frame_words(k), sh_clip_ref.frame_words(k), "shimmer words {k} differ");
+            if k > 0 && sh_clip_fast.changes(k).iter().any(|c| c.name == "shimmer-win") {
+                saw_win_delta = true;
+            }
+        }
+        assert!(saw_win_delta, "shimmer-win movement must be recorded in Rewind deltas");
+
         struct SlideState {
             rewind: Rewind,
         }
@@ -658,29 +796,46 @@ fn loop_step_rewind_guard_covers_keyed_cycle_unkeyed_cycle_and_slides() {
                 .h(24.0)
                 .gap(16.0)
                 .looping(spec)
-                .child(el().size(12.0, 12.0).fill(Color::WHITE))
-                .child(el().size(12.0, 12.0).fill(Color::WHITE));
+                .child(el().key("item-a").size(12.0, 12.0).fill(Color::WHITE))
+                .child(el().key("item-b").size(12.0, 12.0).fill(Color::WHITE));
             el().size(480.0, 48.0).child(
                 el().key("vp").absolute(40.0, 12.0).size(220.0, 24.0).clip_x().child(strip),
             )
         }
-        let mut slide_rt = Runtime::new(
-            SlideState { rewind: Rewind::new() },
-            slide_view,
-            (480.0, 48.0),
-            Env::new(true, 1.0),
-        );
-        slide_rt.set_system_reduced_motion(false);
-        slide_rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
-        slide_rt.frame(0.0);
-        slide_rt.core_mut().wall_start = Some(crate::time::now());
-        assert_eq!(slide_rt.core_mut().loop_step(DT), Err("rewind: slide"));
-        drop(slide_rt.state.rewind.freeze());
-        assert_eq!(
-            slide_rt.core_mut().loop_step(DT),
-            Err("rewind: slide"),
-            "slide must still refuse loop_step while Rewind is paused so paint.drawn never goes stale"
-        );
+        let make_marquee = || {
+            let mut rt = Runtime::new(
+                SlideState { rewind: Rewind::new() },
+                slide_view,
+                (480.0, 48.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+            rt.frame(0.0);
+            rt
+        };
+        let (mut mq_fast, mut mq_ref) = (make_marquee(), make_marquee());
+        mq_fast.core_mut().wall_start = Some(crate::time::now());
+        let mq_paints0 = mq_fast.core().paint_count();
+        for step in 1..=8 {
+            assert!(mq_fast.core_mut().loop_step(DT).is_ok(), "marquee step {step} must take loop_step");
+            mq_ref.core_mut().set_loop_check_clock(mq_fast.core().clock);
+            mq_ref.frame(DT);
+        }
+        assert_eq!(mq_fast.core().paint_count(), mq_paints0, "marquee loop_step must skip full paint");
+        let mq_clip_fast = mq_fast.state.rewind.freeze();
+        let mq_clip_ref = mq_ref.state.rewind.freeze();
+        assert_eq!(mq_clip_fast.len(), mq_clip_ref.len());
+        for k in 0..mq_clip_fast.len() {
+            assert_eq!(mq_clip_fast.frame(k), mq_clip_ref.frame(k), "marquee frame {k} differs");
+            assert_eq!(mq_clip_fast.changes(k), mq_clip_ref.changes(k), "marquee changes {k} differ");
+            assert_eq!(mq_clip_fast.frame_words(k), mq_clip_ref.frame_words(k), "marquee words {k} differ");
+        }
+        // While Rewind is paused, marquee still runs on loop_step and keeps paint.drawn fresh.
+        let strip_idx = mq_fast.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("strip")).unwrap();
+        let drawn_before = mq_fast.core().paint.drawn[strip_idx][0];
+        assert!(mq_fast.core_mut().loop_step(DT).is_ok(), "paused Rewind marquee stays on loop_step");
+        assert!(mq_fast.core().paint.drawn[strip_idx][0] < drawn_before, "paint.drawn must stay fresh while paused");
     }
 }
 

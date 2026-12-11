@@ -54,8 +54,20 @@ impl Renderer {
         if let Some(wake) = &self.frame_wake { wake.notify(); }
     }
 
+    fn emit_lcd_refused(why: &str) {
+        let msg = format!("subpixel text can't blend by channel here ({why}); it draws grayscale");
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderTextFallback,
+            None,
+            &msg,
+        );
+    }
+
     fn refuse_lcd(why: &str) -> Lcd {
-        eprintln!("rune: subpixel text can't blend by channel here ({why}); it draws grayscale");
+        Self::emit_lcd_refused(why);
         rune_text::note_dual_source(false);
         Lcd::Refused
     }
@@ -165,4 +177,33 @@ fn lcd_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wg
         alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
     };
     Renderer::pipeline_with(device, layout, shader, format, vertex_entry, "uber subpixel", blend)
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use std::sync::{Arc, Mutex};
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use super::Renderer;
+
+    #[test]
+    fn refuse_lcd_emits_shader_text_fallback_diagnostic() {
+        let tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _guard = tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                rune_core::sync::lock_unpoisoned(&sink).push(diag.clone());
+            }
+        });
+
+        Renderer::emit_lcd_refused("no dual-source blending");
+
+        let list = rune_core::sync::lock_unpoisoned(&seen);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Shader);
+        assert_eq!(list[0].severity(), DiagnosticSeverity::Degraded);
+        assert_eq!(list[0].code(), DiagnosticCode::ShaderTextFallback);
+        assert_eq!(list[0].window(), None);
+        assert!(list[0].message().contains("no dual-source blending"));
+    }
 }

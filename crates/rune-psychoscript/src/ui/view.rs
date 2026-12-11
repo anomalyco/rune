@@ -159,6 +159,13 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     Ok(ctx.new_array_from(&out))
 }
 
+/// Formats a rejected `ui.each` or memo value out of line: only a bad view pays for it.
+#[cold]
+#[inline(never)]
+fn view_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 #[cold]
 #[inline(never)]
 fn memo_key_err(ctx: &mut HostCtx<'_>, what: &str) -> Val {
@@ -192,10 +199,10 @@ fn eval_picker(
 ) -> Result<Val, String> {
     if let Some(name) = field_name {
         if !ctx.is_object(item) {
-            return Err(format!(
+            return Err(view_err(format_args!(
                 "ui.each: item {i} is a {}, not an object with fields",
                 ctx.type_name(item)
-            ));
+            )));
         }
         return Ok(ctx.obj_get_str(item, name).unwrap_or(Val::UNDEFINED));
     }
@@ -291,14 +298,14 @@ impl VersionBudget<'_> {
     #[inline]
     fn spend(&mut self, cost: usize) -> Result<(), String> {
         if cost > self.item {
-            return Err(format!(
+            return Err(view_err(format_args!(
                 "a memo version exceeds max per-key budget ({MAX_VERSION_ITEMS})"
-            ));
+            )));
         }
         if cost > *self.total {
-            return Err(format!(
+            return Err(view_err(format_args!(
                 "memo versions exceed max aggregate budget ({MAX_LIST_VERSION_ITEMS})"
-            ));
+            )));
         }
         self.item -= cost;
         *self.total -= cost;
@@ -364,9 +371,9 @@ fn hash_version(
 ) -> Result<(), String> {
     if ctx.is_array(v) {
         if depth >= MAX_VERSION_DEPTH {
-            return Err(format!(
+            return Err(view_err(format_args!(
                 "a memo version array exceeds max nesting depth ({MAX_VERSION_DEPTH})"
-            ));
+            )));
         }
         let len = ctx.array_len(v).unwrap_or(0);
         if len == 0 {
@@ -411,10 +418,10 @@ fn hash_version(
             h.write_bytes(s.as_bytes());
             Ok(())
         }
-        other => Err(format!(
+        other => Err(view_err(format_args!(
             "a memo version must be null, undefined, a boolean, a number, a string, or an array of them, got {}",
             props::name(other)
-        )),
+        ))),
     })
 }
 

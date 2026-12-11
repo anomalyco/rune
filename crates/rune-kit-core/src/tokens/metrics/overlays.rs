@@ -1,11 +1,12 @@
 //! Transient overlay metrics (`DialogMetrics`, `PopupRowMetrics`, `SelectMetrics`,
 //! `PopoverMetrics`, `MenuMetrics`, `PopupBackdrop`) and their [`Kit`] accessors.
 
-use rune::El;
+use rune::{Color, El, TextStyle};
 
 use super::*;
 
-/// A [`Dialog`](crate::Dialog)'s panel corner radius, header padding, and optional title style.
+/// A [`Dialog`](crate::Dialog)'s panel corner radius, header padding, optional title style,
+/// surface fill/border, and optional close-button size.
 ///
 /// ```
 /// # use rune_kit_core::{DialogMetrics, Kit};
@@ -20,13 +21,32 @@ pub struct DialogMetrics {
     /// Override for the title text style. `None` keeps the built-in styles (15/20 with a
     /// description, `k.ty.ui_medium` on a 16 line without).
     pub title: Option<TextStyle>,
+    /// Optional panel fill colour (`None` keeps `k.c.layer_01`).
+    pub fill: Option<Color>,
+    /// Panel border width in points (`0.0` omits the border).
+    pub border_width: f32,
+    /// Optional panel border colour once [`Self::border_width`] is positive (`None` keeps
+    /// `k.c.border_base`).
+    pub border_color: Option<Color>,
+    /// Optional [`ControlSize`] for the header close [`IconButton`](crate::IconButton). When
+    /// `Some(size)` (or when [`Metrics::icon_button`] is explicitly customized), the close
+    /// button uses `k.icon_button_metrics(size)` directly instead of the compact 20 × 20 override.
+    pub close_button_size: Option<ControlSize>,
 }
 
 impl DialogMetrics {
-    /// The built-in dialog: `k.radius.md` corners, 16 point header padding, and the built-in
-    /// title styles (`title: None`).
+    /// The built-in dialog: `k.radius.md` corners, 16 point header padding, the built-in title
+    /// styles, default `k.c.layer_01` fill, no border, and the built-in compact close button.
     pub fn kit(k: &Kit) -> DialogMetrics {
-        DialogMetrics { radius: k.radius.md, padding: 16.0, title: None }
+        DialogMetrics {
+            radius: k.radius.md,
+            padding: 16.0,
+            title: None,
+            fill: None,
+            border_width: 0.0,
+            border_color: None,
+            close_button_size: None,
+        }
     }
 }
 
@@ -72,7 +92,9 @@ impl SelectMetrics {
     }
 }
 
-/// A [`Popover`](crate::Popover)'s default minimum and maximum surface width.
+/// A [`Popover`](crate::Popover)'s default minimum and maximum surface width, plus the surface
+/// border width and colour shared by [`Popover`](crate::Popover) and
+/// [`popover::raised`](crate::popover::raised) overlays.
 ///
 /// ```
 /// # use rune_kit_core::{Kit, PopoverMetrics};
@@ -83,12 +105,16 @@ impl SelectMetrics {
 pub struct PopoverMetrics {
     pub min_width: f32,
     pub max_width: f32,
+    /// Surface border width in points (`1.0` by default; `0.0` omits the border).
+    pub border_width: f32,
+    /// Optional surface border colour (`None` keeps `k.alpha(k.c.std_border, 0.5)`).
+    pub border_color: Option<Color>,
 }
 
 impl PopoverMetrics {
-    /// The built-in width clamp: 200 to 320 points.
+    /// The built-in popover metrics: 200 to 320 points wide with a 1-point half-strength border.
     pub fn kit(_k: &Kit) -> PopoverMetrics {
-        PopoverMetrics { min_width: 200.0, max_width: 320.0 }
+        PopoverMetrics { min_width: 200.0, max_width: 320.0, border_width: 1.0, border_color: None }
     }
 }
 
@@ -124,11 +150,19 @@ pub struct MenuMetrics {
     pub standard_separator_below: f32,
     /// Inner border width of a standard menu (`0.0` omits the border).
     pub standard_inner_border: f32,
+    /// Inner border width of a compact menu (`0.0` omits the border).
+    pub border_width: f32,
+    /// Optional override for the menu surface border colour (`None` keeps
+    /// `k.alpha(k.c.std_border, 0.5)`).
+    pub border_color: Option<Color>,
+    /// Optional override for the menu surface fill colour (`None` keeps `k.c.layer_01` for
+    /// compact menus and `k.c.surface_raised` for standard menus).
+    pub fill: Option<Color>,
 }
 
 impl MenuMetrics {
     /// The built-in menu spacing: 2 pt padding and separator margins for compact, 4 pt for
-    /// standard, and a 1 pt standard inner border.
+    /// standard, a 1 pt standard inner border, and no compact border or colour overrides.
     pub fn kit(_k: &Kit) -> MenuMetrics {
         MenuMetrics {
             padding: 2.0,
@@ -138,6 +172,9 @@ impl MenuMetrics {
             standard_separator_above: 4.0,
             standard_separator_below: 4.0,
             standard_inner_border: 1.0,
+            border_width: 0.0,
+            border_color: None,
+            fill: None,
         }
     }
 }
@@ -201,7 +238,15 @@ impl PopupBackdrop {
 impl Kit {
     pub(crate) fn dialog_metrics(&self) -> DialogMetrics {
         let m = self.metrics.dialog.unwrap_or_else(|| DialogMetrics::kit(self));
-        DialogMetrics { radius: non_neg(m.radius), padding: non_neg(m.padding), title: m.title }
+        DialogMetrics {
+            radius: non_neg(m.radius),
+            padding: non_neg(m.padding),
+            title: m.title,
+            fill: m.fill,
+            border_width: non_neg(m.border_width),
+            border_color: m.border_color,
+            close_button_size: m.close_button_size,
+        }
     }
     pub(crate) fn popup_row_metrics(&self) -> PopupRowMetrics {
         let m = self.metrics.popup_row.unwrap_or_else(|| PopupRowMetrics::kit(self));
@@ -215,7 +260,12 @@ impl Kit {
         let m = self.metrics.popover.unwrap_or_else(|| PopoverMetrics::kit(self));
         let min_width = non_neg(m.min_width);
         let max_width = non_neg(m.max_width).max(min_width);
-        PopoverMetrics { min_width, max_width }
+        PopoverMetrics {
+            min_width,
+            max_width,
+            border_width: non_neg(m.border_width),
+            border_color: m.border_color,
+        }
     }
     pub(crate) fn menu_metrics(&self) -> MenuMetrics {
         let m = self.metrics.menu.unwrap_or_else(|| MenuMetrics::kit(self));
@@ -227,6 +277,9 @@ impl Kit {
             standard_separator_above: non_neg(m.standard_separator_above),
             standard_separator_below: non_neg(m.standard_separator_below),
             standard_inner_border: non_neg(m.standard_inner_border),
+            border_width: non_neg(m.border_width),
+            border_color: m.border_color,
+            fill: m.fill,
         }
     }
     pub(crate) fn popup_backdrop(&self) -> PopupBackdrop {

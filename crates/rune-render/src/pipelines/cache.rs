@@ -139,7 +139,7 @@ struct Store {
     backdrop_blit_base: Option<BackdropBlitBase>,
     backdrop_blit: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     #[cfg(not(target_arch = "wasm32"))]
-    csd_corners_shader: Option<wgpu::ShaderModule>,
+    csd_corners_shader: Option<dxbc::TrackedShader>,
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     damage_blit_base: Option<DamageBlitBase>,
@@ -245,7 +245,7 @@ cached_pipelines! {
     compact_glyph_pipelines: get_compact_glyph_pipeline / put_compact_glyph_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     =>
     #[cfg(not(target_arch = "wasm32"))]
-    csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> wgpu::ShaderModule;
+    csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> dxbc::TrackedShader;
     backdrop_blit_base: get_backdrop_blit_base / put_backdrop_blit_base -> BackdropBlitBase;
     damage_blit_base: get_damage_blit_base / put_damage_blit_base -> DamageBlitBase;
     damage_clear_base: get_damage_clear_base / put_damage_clear_base -> DamageClearBase;
@@ -267,6 +267,7 @@ pub struct DevicePipelineCache {
     owners: AtomicUsize,
     evicted: AtomicBool,
     store: Mutex<Store>,
+    pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
 }
@@ -303,9 +304,14 @@ impl DevicePipelineCache {
     fn new(id: Option<DeviceId>) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let pinned_coordinator = Arc::new(crate::variant::coord::PinnedCoordinator::new());
+            if id.is_none() {
+                pinned_coordinator.mark_shutdown();
+            }
             Self {
                 id, owners: AtomicUsize::new(1), evicted: AtomicBool::new(id.is_none()),
                 store: Mutex::new(Store::default()),
+                pinned_coordinator,
                 #[cfg(any(target_os = "android", target_os = "linux"))]
                 save_coordinator: std::sync::OnceLock::new(),
             }
@@ -344,8 +350,13 @@ impl DevicePipelineCache {
     /// Marks this device's cache evicted, removes it from the registry, and drops all cached GPU
     /// handles outside any lock. Safe to call repeatedly or from a device-lost callback.
     pub fn evict(&self) {
+        // Publish `evicted` before shutting down `pinned_coordinator`: any in-flight worker racing
+        // in between sees `put_pinned_returning_displaced` return `PublishOutcome::Rejected` and
+        // aborts without returning evicted pipelines to waiters.
         #[cfg(not(target_arch = "wasm32"))]
         self.evicted.store(true, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pinned_coordinator.mark_shutdown();
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(coord) = self.save_coordinator.get() { coord.mark_shutdown(); }
         #[cfg(target_arch = "wasm32")]
@@ -393,6 +404,37 @@ impl DevicePipelineCache {
         drop((displaced, value));
     }
 
+    /// Returns the per-device coordinator that deduplicates and serializes background pinned-
+    /// pipeline builds onto one on-demand worker thread.
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+    pub(crate) fn pinned_coordinator(
+        &self,
+    ) -> Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>> {
+        Arc::clone(&self.pinned_coordinator)
+    }
+
+    /// Inserts compiled pinned pipelines into the device cache while distinguishing concurrent
+    /// eviction (`PublishOutcome::Rejected`) from a successful write (`PublishOutcome::Published`),
+    /// returning any displaced or uninserted vector so callers holding an outer coordinator lock
+    /// drop GPU handles outside all locks.
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+    pub(crate) fn put_pinned_returning_displaced(
+        &self,
+        format: wgpu::TextureFormat,
+        precompiled: bool,
+        value: Vec<Option<wgpu::RenderPipeline>>,
+    ) -> crate::variant::coord::PublishOutcome<Vec<Option<wgpu::RenderPipeline>>> {
+        let mut value = Some(value);
+        match self.write(|s| {
+            s.pinned.insert((format, precompiled), value.take().expect("value taken once"))
+        }) {
+            Some(displaced) => crate::variant::coord::PublishOutcome::Published(displaced),
+            None => crate::variant::coord::PublishOutcome::Rejected(
+                value.expect("value untouched when write rejected by eviction"),
+            ),
+        }
+    }
+
     /// Refills the cached uber shader on an existing `CachedUber` entry, dropping any displaced
     /// or uninserted handle outside `store`'s lock.
     pub fn set_uber_shader(&self, key: UberKey, shader: dxbc::Shaders) {
@@ -408,20 +450,20 @@ impl DevicePipelineCache {
     /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_modules(&self) {
-        let mut dropped = Vec::new();
+        let mut dropped_shaders = Vec::new();
+        let mut dropped_modules = Vec::new();
         self.write(|s| {
-            let push = |out: &mut Vec<wgpu::ShaderModule>, sh: dxbc::Shaders| { out.push(sh.vertex); out.push(sh.fragment); };
-            for (_, u) in &mut s.ubers.entries { if let Some(sh) = u.shader.take() { push(&mut dropped, sh); } }
-            for (_, sh) in s.lcd_shaders.entries.drain(..) { push(&mut dropped, sh); }
-            for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { push(&mut dropped, sh); } }
-            for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { push(&mut dropped, sh); } }
-            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(m) = b.module.take() { dropped.push(m); } }
-            if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
-            if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
-            if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped.push(m); }
-            if let Some(m) = s.csd_corners_shader.take() { dropped.push(m); }
+            for (_, u) in &mut s.ubers.entries { if let Some(sh) = u.shader.take() { dropped_shaders.push(sh); } }
+            for (_, sh) in s.lcd_shaders.entries.drain(..) { dropped_shaders.push(sh); }
+            for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { dropped_shaders.push(sh); } }
+            for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } }
+            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(m) = b.module.take() { dropped_modules.push(m); } }
+            if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            if let Some(m) = s.csd_corners_shader.take() { dropped_modules.push(m); }
         });
-        drop(dropped);
+        drop((dropped_shaders, dropped_modules));
     }
 
     fn read<R>(&self, f: impl FnOnce(&Store) -> R) -> Option<R> {
@@ -534,6 +576,8 @@ impl Drop for DevicePipelineGuard {
     fn drop(&mut self) {
         if self.cache.release_owner() {
             self.cache.evict();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.cache.pinned_coordinator.shutdown_and_join();
             #[cfg(any(target_os = "android", target_os = "linux"))]
             if let Some(coord) = self.cache.save_coordinator.get() { coord.shutdown_and_join(); }
         }

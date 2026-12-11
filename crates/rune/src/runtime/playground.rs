@@ -48,6 +48,7 @@ impl RuntimeCore {
         if self.kbd.focus.path().is_some() {
             self.set_focus(app, None, false);
         }
+        self.finish_pressing_for_stage(app);
         self.cancel_popups(app);
         self.cancel_file_dialogs(app);
         self.cancel_shares(app);
@@ -74,6 +75,7 @@ impl RuntimeCore {
         if !has_pending { return; }
         let keep = replays_only && self.focused_index().is_some_and(|i| self.tree.under(i, |k| k == "playground-side"));
         if swaps && !keep && self.kbd.focus.path().is_some() { self.set_focus(app, None, false); }
+        if swaps { self.finish_pressing_for_stage(app); }
         let clock = self.clock;
         if !app.playground_apply(clock) { return; }
         self.commit.clear_memo();
@@ -95,7 +97,7 @@ impl RuntimeCore {
         self.select_step(selectable::phase::Event::Release);
         self.edit.clear_input_click();
         self.stop_drag_edge_scroll();
-        self.pointer.clear_for_stage();
+        self.clear_pointer_for_stage();
         self.host.clear_titlebar();
         let Some(playground) = app.playground_mut() else { return };
         if was_open {

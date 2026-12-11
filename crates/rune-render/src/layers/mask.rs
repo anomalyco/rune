@@ -347,12 +347,13 @@ fn make_uniform_slab(
 pub struct MaskPipelines {
     layout: wgpu::PipelineLayout,
     mask_layout: wgpu::BindGroupLayout,
-    shader: Option<wgpu::ShaderModule>,
+    shader: Option<crate::dxbc::TrackedShader>,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
     uniforms: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    upload_meta: super::descriptor::SlotMeta,
 }
 
 impl MaskPipelines {
@@ -384,7 +385,27 @@ impl MaskPipelines {
         let stride = (size_of::<MaskUniforms>() as u32).next_multiple_of(align);
         let capacity = 8;
         let (uniforms, bind_group) = make_uniform_slab(device, &mask_layout, stride, capacity);
-        Self { layout, mask_layout, shader: None, entries: Vec::new(), stride, capacity, uniforms, bind_group }
+        Self {
+            layout,
+            mask_layout,
+            shader: None,
+            entries: Vec::new(),
+            stride,
+            capacity,
+            uniforms,
+            bind_group,
+            upload_meta: super::descriptor::SlotMeta::new(),
+        }
+    }
+
+    #[inline]
+    pub fn forget_descriptors(&mut self) {
+        self.upload_meta.invalidate();
+    }
+
+    #[inline]
+    pub fn is_confirmed_for(&self, ctx: super::descriptor::DescriptorCtx) -> bool {
+        self.upload_meta.is_confirmed_for(ctx)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -401,39 +422,29 @@ impl MaskPipelines {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
-        let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
+        let shader = self.shader.get_or_insert_with(|| {
             let wgsl = source();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("linear mask layer composite"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("linear mask layer composite"), &wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("linear mask layer composite"),
-            layout: Some(&self.layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-            },
-            primitive: super::super::metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
+        let pipeline = shader.create_render_pipeline(
+            device,
+            &crate::dxbc::RenderPipelineSpec {
+                label: Some("linear mask layer composite"),
+                layout: Some(&self.layout),
+                vertex_entry: Some("vs"),
+                vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+                primitive: super::super::metallib::uber_primitive(),
+                fragment_entry: Some("fs"),
+                fragment_constants: &[],
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(super::super::blend_mode_state(blend)),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_deref(),
-        });
+                cache: pipeline_cache.as_deref(),
+            },
+        );
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.entries.push((format, blend, pipeline));
     }
@@ -453,7 +464,14 @@ impl MaskPipelines {
         }
     }
 
-    fn upload(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging, masks: &[LayerMaskDraw]) {
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &rune_staging::Staging,
+        masks: &[LayerMaskDraw],
+        ctx: super::descriptor::DescriptorCtx,
+        commit: &mut super::descriptor::DescriptorCommit,
+    ) {
         if masks.is_empty() {
             return;
         }
@@ -463,11 +481,19 @@ impl MaskPipelines {
             self.uniforms = uniforms;
             self.bind_group = bind_group;
             self.capacity = new_cap;
+            self.upload_meta.on_new_buffer();
+            self.upload_meta.reset();
         }
         for (idx, draw) in masks.iter().enumerate() {
             let u = draw.to_uniforms();
             let offset = u64::from(self.stride) * (idx as u64);
             staging.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(&u));
+        }
+        if !ctx.device_lost {
+            self.upload_meta.stage_new_value(ctx);
+            self.upload_meta.record_flushed_write(ctx, commit);
+        } else {
+            self.upload_meta.invalidate();
         }
     }
 
@@ -525,10 +551,12 @@ impl Renderer {
 
     /// Uploads uniform blocks for this frame's pending linear-mask draws when the cache is active.
     pub fn upload_layer_masks(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
-        if let Some(cache) = self.layers.mask.as_mut()
-            && self.layers.plan.iter().any(|l| l.mask.is_some())
-        {
-            cache.upload(device, staging, &self.layers.pending_masks);
+        if self.layers.mask.is_some() && self.layers.plan.iter().any(|l| l.mask.is_some()) {
+            let ctx = self.descriptor_ctx(staging);
+            let layers = &mut self.layers;
+            if let Some(cache) = layers.mask.as_mut() {
+                cache.upload(device, staging, &layers.pending_masks, ctx, &mut layers.descriptor_commit);
+            }
         }
     }
 

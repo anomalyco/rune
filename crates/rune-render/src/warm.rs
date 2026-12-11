@@ -20,6 +20,7 @@ pub struct WarmRenderer {
     pub pinned_building: variant::PinnedState,
     pub(crate) element_shader_worker: element_shader::CompileWorker,
     pub(crate) first_frame_submitted: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "media")]
     pub(crate) surfaces_building: Option<rune_media::native_surface::Building>,
     pub(crate) pipeline: wgpu::RenderPipeline,
     pub(crate) format: wgpu::TextureFormat,
@@ -84,6 +85,7 @@ impl Renderer {
         let WarmRenderer {
             effect_warm,
             first_frame_submitted,
+            #[cfg(feature = "media")]
             surfaces_building,
             pipeline,
             format,
@@ -138,9 +140,12 @@ impl Renderer {
         Renderer {
             effect_warm,
             first_frame_submitted,
+            #[cfg(feature = "media")]
             surfaces: None,
+            #[cfg(feature = "media")]
             surface_importer: None,
             fade_stops: [0.0; 2],
+            #[cfg(feature = "media")]
             surfaces_building,
             pipeline,
             format,
@@ -232,15 +237,19 @@ impl Renderer {
     #[doc(hidden)]
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub fn into_warm(self) -> Option<WarmRenderer> {
+        #[cfg(feature = "media")]
         if self.surfaces.is_some() || self.surface_importer.is_some() {
             return None;
         }
         let Renderer {
             effect_warm,
             first_frame_submitted,
+            #[cfg(feature = "media")]
             surfaces: _,
+            #[cfg(feature = "media")]
             surface_importer: _,
             fade_stops: _,
+            #[cfg(feature = "media")]
             surfaces_building,
             pipeline,
             format,
@@ -300,6 +309,7 @@ impl Renderer {
         Some(WarmRenderer {
             effect_warm,
             first_frame_submitted,
+            #[cfg(feature = "media")]
             surfaces_building,
             pipeline,
             format,

@@ -222,6 +222,7 @@ impl RuntimeCore {
         self.tree.blank_leaves()
     }
 
+    #[cfg(feature = "media")]
     #[inline]
     pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
         self.tree.videos()

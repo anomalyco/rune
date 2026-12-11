@@ -428,6 +428,30 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn renderer_kind(&self) -> crate::RendererKind { self.core.renderer_kind() }
+    /// Window-scoped settled rendering tier backing this window, or `None` while probing or
+    /// awaiting CPU-first handover (and in unclassified headless/web runtimes until set via
+    /// [`Runtime::set_render_tier`](crate::Runtime::set_render_tier)).
+    ///
+    /// Reports [`Some(RenderTier::HardwareGpu)`](crate::RenderTier::HardwareGpu) once a hardware
+    /// GPU surface attaches, [`Some(RenderTier::SoftwareGpu)`](crate::RenderTier::SoftwareGpu)
+    /// once a software GPU adapter (such as DX12 WARP or Vulkan `lavapipe`) attaches, and
+    /// [`Some(RenderTier::SoftwareCpu)`](crate::RenderTier::SoftwareCpu) once the window settles
+    /// on Rune's CPU painter (`CpuFirst::Only`, `SoftwareDeferred`, permanent handover failure,
+    /// or macOS without Metal). Changes invalidate the view and memoized scopes once per real
+    /// transition.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, RenderTier, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     if cx.render_tier().is_some_and(RenderTier::is_software) { el() } else { el().blur(8.0) }
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// assert_eq!(rt.render_tier(), None);
+    /// rt.set_render_tier(Some(RenderTier::SoftwareCpu));
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn render_tier(&self) -> Option<crate::RenderTier> { self.core.render_tier() }
     /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
     /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
     /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark

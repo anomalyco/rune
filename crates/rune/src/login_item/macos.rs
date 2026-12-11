@@ -130,12 +130,16 @@ pub(super) trait SmBackend {
     fn open_settings(&self);
 }
 
+#[cold]
+#[inline(never)]
 fn missing_plist_error(plist_name: &str) -> LoginItemError {
     LoginItemError::Failed(format!(
         "bundled macOS LaunchAgent plist \"{plist_name}\" was not found at {LAUNCH_AGENTS_REL_DIR}/{plist_name}"
     ))
 }
 
+#[cold]
+#[inline(never)]
 fn nil_service_error(target: MacosServiceTarget<'_>) -> LoginItemError {
     match target {
         MacosServiceTarget::MainApp => {

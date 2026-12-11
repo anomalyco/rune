@@ -56,7 +56,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) turn_index: u32,
     pub(super) direct_shape_turn: Option<(f32, [f32; 2])>,
     pub(super) caret: Option<[f32; 4]>,
-    pub(super) video_clock: crate::video::Clock,
+    pub(super) video_clock: super::finish::VideoClock,
     pub(super) sel_ranges: &'a [(usize, usize, usize)],
     pub(super) mark_ranges: &'a [(usize, usize, usize)],
     pub(super) video_signature: &'a mut u64,
@@ -140,7 +140,7 @@ impl RuntimeCore {
         // unfilled boxes keep the full rect so they can act as shadow-only glows (#596).
         let slant = n.vis.slant;
         let slant_uv = if slant != 0.0 { [slant, 0.0, 0.0, -1.0] } else { [0.0; 4] };
-        let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && n.vis.surface.is_none();
+        let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && !n.vis.has_surface();
         let see_through = casts && fill_a < 1.0 && (fill_a > 0.0 || n.vis.shadow_outside);
         let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
         let cast = shadow_paint::Caster {
@@ -164,7 +164,7 @@ impl RuntimeCore {
         if (n.vis.press().a > 0.0 || self.scene.store().is_animating(n.id, P_PRESS_C)) && prs_v > 0.0 {
             overlay = over(premul(self.color(n.id, P_PRESS_C, n.vis.press()), prs_v, srgb), overlay);
         }
-        let layered = n.vis.gradient.is_some() || n.vis.radial.is_some() || n.vis.surface.is_some();
+        let layered = n.vis.gradient.is_some() || n.vis.radial.is_some() || n.vis.has_surface();
         let base_color = |c: Color| blend::flat_base(c, srgb, !layered && n.vis.border_width() == 0.0 && c.a * o < 1.0);
         let base = if native_material.is_some() { [0.0; 4] } else { base_color(resolved_fill) };
         let fill = if layered { base } else { over(overlay, base) }.map(|c| c * o);
@@ -340,6 +340,7 @@ impl RuntimeCore {
                     });
                 }
             }
+            #[cfg(feature = "media")]
             if let Some((surface, fit)) = &n.vis.surface {
                 if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker()) {
                     // A clip whose next picture isn't due for a while wakes the window
@@ -360,6 +361,8 @@ impl RuntimeCore {
                     rect: [r[0], r[1], w, h], radii, clip, fade: crate::render::pack_fade(fade, fade_origin, clip), opacity: o,
                 });
             }
+            #[cfg(not(feature = "media"))]
+            let _ = (now, fade_origin, video_clock, video_signature);
             let ov = overlay.map(|c| c * o);
             if apart && ov[3] > 0.0005 {
                 let mut under = border_paint::fill_under(Instance { fill: ov, ..ring }, false);
@@ -407,7 +410,9 @@ impl RuntimeCore {
                     && base[3] * (base_own * pinh.paint_opacity * hairline_alpha) * min_stop > 0.0005
                 {
                     let paint_scale = base_own * pinh.paint_opacity;
-                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect, n.key.is_some() || n.trace_name.is_some());
+                    let ink = blend::flat_base(resolved_fill, srgb, true);
+                    let ink_opaque = blend::flat_base(resolved_fill, srgb, false);
+                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (ink, ink_opaque, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect, n.key.is_some() || n.trace_name.is_some());
                     recorded_plain_rect = true;
                 }
                 self.instances.push(Instance { fill, ..ring });
@@ -634,6 +639,7 @@ impl RuntimeCore {
                 pos_gliding,
                 rot_in_layer,
                 rot_eligible,
+                loop_vis,
                 caret,
                 shown: if !turned && !in_cache { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
                 shown_x: if !turned && !in_cache { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },

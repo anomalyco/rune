@@ -11,6 +11,9 @@ pub use policy::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(unused_imports))]
+pub(in crate::render) use policy::should_skip_macos_prewarm;
 #[cfg(target_os = "linux")]
 pub(crate) use policy::set_linux_display_handle;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -60,6 +63,26 @@ pub(crate) const MAX_VIEWS: u32 = 16_384;
 /// Vulkan loaders crash when two threads create instances or devices at once (seen with
 /// parallel GPU tests on lavapipe), so Rune creates them one at a time.
 pub(super) static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Failure returned by [`Gpu::try_for_display_with_requirement`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayDeviceError {
+    /// `hardware_only` was requested (with no pinned `WGPU_ADAPTER_NAME` override), and only
+    /// software adapters qualified; rejected before `request_device` and shader compilation.
+    NoHardwareAdapter(String),
+    /// Adapter or device creation failed for another reason.
+    Failed(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DisplayDeviceError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::NoHardwareAdapter(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
 
 /// [`Gpu::new`]'s failure, outlined so the panic formatting stays off its inlined path.
 #[cold]
@@ -114,7 +137,20 @@ impl Gpu {
     /// on the adapter a surface would get, with the surface uncaptured-error policy installed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn try_for_display(instance: wgpu::Instance, wanted: wgpu::Features) -> Result<Gpu, String> {
-        Self::try_picked(instance, None, wanted, false, true)
+        Self::try_for_display_with_requirement(instance, wanted, false)
+            .map_err(DisplayDeviceError::into_message)
+    }
+
+    /// Like [`Self::try_for_display`], rejecting software adapters with
+    /// [`DisplayDeviceError::NoHardwareAdapter`] before `request_device` when `hardware_only` is
+    /// true (while still honoring pinned `WGPU_ADAPTER_NAME` overrides).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_for_display_with_requirement(
+        instance: wgpu::Instance,
+        wanted: wgpu::Features,
+        hardware_only: bool,
+    ) -> Result<Gpu, DisplayDeviceError> {
+        Self::try_picked_with_requirement(instance, None, wanted, false, true, hardware_only)
     }
 
     /// Active DX12 swap-chain presentation system on Windows: DirectComposition (`DxgiFromVisual`)
@@ -220,8 +256,9 @@ impl Gpu {
         let res = PROBE.get_or_init(|| {
             let mut instance = Self::instance();
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            Self::pick_quiet_with_linux_gl_locked(&mut instance, None, false)
+            Self::pick_quiet_with_linux_gl_locked(&mut instance, None, false, false)
                 .map(|_| ())
+                .map_err(crate::gpu::pick::PickError::into_message)
                 .inspect_err(|error| failure = Some(error.clone()))
         });
         if let Some(error) = failure {

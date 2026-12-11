@@ -83,11 +83,11 @@ impl Keybind {
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
+        let m = k.keybind_metrics();
         let (fill, ink) = match self.variant {
-            KeybindVariant::Neutral => (c.layer_03, c.text_muted),
+            KeybindVariant::Neutral => (m.fill.unwrap_or(c.layer_03), m.text_color.unwrap_or(c.text_muted)),
             KeybindVariant::Ghost => (rune::Color::TRANSPARENT, c.text_faint),
         };
-        let m = k.keybind_metrics();
         let (height, radius, padding_x) = (m.height, m.radius, m.padding_x);
         let border = match self.variant {
             KeybindVariant::Neutral if m.border_width > 0.0 && m.border_color.a > 0.0 => {

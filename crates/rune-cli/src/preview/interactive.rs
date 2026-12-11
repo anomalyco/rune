@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::CliError;
+use crate::args::error_fmt;
 
 use super::bundle::InteractiveInput;
 use super::fs_safe::{ByteBudget, check_no_symlink_dir};
@@ -25,7 +26,7 @@ pub(super) fn load_interactive_dir(
     budget: &mut ByteBudget,
 ) -> Result<InteractiveInput, CliError> {
     check_no_symlink_dir(dir)
-        .map_err(|e| CliError::new(format!("interactive directory invalid: {e}")))?;
+        .map_err(|e| error_fmt(format_args!("interactive directory invalid: {e}")))?;
 
     let max_depth = MAX_ASSET_DEPTH.saturating_sub(1);
     let mut files: Vec<(String, PathBuf)> = Vec::new();
@@ -39,7 +40,7 @@ pub(super) fn load_interactive_dir(
         .collect();
     let (wasm_rel, wasm_path) = match wasm_candidates.as_slice() {
         [] => {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "interactive directory {} contains no top-level .wasm file",
                 dir.display()
             )));
@@ -50,7 +51,7 @@ pub(super) fn load_interactive_dir(
             .find(|(n, _)| n.ends_with("_bg.wasm"))
             .cloned()
             .ok_or_else(|| {
-                CliError::new(format!(
+                error_fmt(format_args!(
                     "interactive directory {} contains multiple .wasm files without a unique *_bg.wasm entry",
                     dir.display()
                 ))
@@ -74,7 +75,7 @@ pub(super) fn load_interactive_dir(
         .or_else(|| (top_js.len() == 1).then(|| &top_js[0]))
         .cloned()
         .ok_or_else(|| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "interactive directory {} is missing matching top-level JS entry module (expected {preferred_js})",
                 dir.display()
             ))
@@ -108,20 +109,23 @@ fn collect_interactive_files(
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), CliError> {
     if depth > max_depth {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "interactive directory nesting exceeds maximum depth {max_depth} at {}",
             dir.display()
         )));
     }
     let entries = fs::read_dir(dir)
-        .map_err(|e| CliError::new(format!("failed to read {}: {e}", dir.display())))?;
+        .map_err(|e| error_fmt(format_args!("failed to read {}: {e}", dir.display())))?;
     let mut children: Vec<(String, PathBuf, io::Result<DirEntryKind>)> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| {
-            CliError::new(format!("failed to read entry in {}: {e}", dir.display()))
+            error_fmt(format_args!(
+                "failed to read entry in {}: {e}",
+                dir.display()
+            ))
         })?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "non-UTF-8 entry name inside interactive dir: {}",
                 entry.path().display()
             )));
@@ -136,9 +140,9 @@ fn collect_interactive_files(
 
     for (name, path, kind) in children {
         let kind =
-            kind.map_err(|e| CliError::new(format!("failed to stat {}: {e}", path.display())))?;
+            kind.map_err(|e| error_fmt(format_args!("failed to stat {}: {e}", path.display())))?;
         if kind == DirEntryKind::SymlinkOrReparse {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "refusing to bundle symlink or junction inside interactive dir: {}",
                 path.display()
             )));
@@ -152,7 +156,7 @@ fn collect_interactive_files(
             continue;
         }
         if !is_safe_path_segment(&name, true) {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "unsafe path segment {name:?} inside interactive dir {}",
                 path.display()
             )));
@@ -167,7 +171,7 @@ fn collect_interactive_files(
         } else if kind == DirEntryKind::File {
             out.push((rel, path));
             if out.len() > MAX_ASSETS {
-                return Err(CliError::new(format!(
+                return Err(error_fmt(format_args!(
                     "interactive directory exceeds maximum {MAX_ASSETS} files"
                 )));
             }

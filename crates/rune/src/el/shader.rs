@@ -7,7 +7,7 @@ use crate::color::Color;
 use crate::el::El;
 use crate::live::{Live, Source};
 
-pub use rune_render::{MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderSpec};
+pub use rune_render::{MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec};
 
 #[derive(Clone)]
 enum LiveUniformSource {
@@ -272,6 +272,7 @@ pub struct ElementShader {
     spec: ShaderSpec,
     uniforms: ShaderUniforms,
     clock: bool,
+    pending: ShaderPending,
 }
 
 impl ElementShader {
@@ -281,6 +282,7 @@ impl ElementShader {
             spec: spec.into(),
             uniforms: ShaderUniforms::new(),
             clock: false,
+            pending: ShaderPending::Unshaded,
         }
     }
 
@@ -300,6 +302,22 @@ impl ElementShader {
     /// Shorthand for [`Self::clock(true)`](Self::clock).
     pub fn with_clock(self) -> Self {
         self.clock(true)
+    }
+
+    /// Controls what Rune draws for this element while its GPU shader pipeline is still compiling
+    /// asynchronously (defaults to [`ShaderPending::Unshaded`]).
+    ///
+    /// Pass [`ShaderPending::Hidden`] for reveal-style shaders that mount the element masked or
+    /// cut away so the full unmasked element never flashes on screen before the first compile
+    /// settles.
+    pub fn pending(mut self, pending: ShaderPending) -> Self {
+        self.pending = pending;
+        self
+    }
+
+    /// Shorthand for [`Self::pending(ShaderPending::Hidden)`](Self::pending).
+    pub fn hide_while_compiling(self) -> Self {
+        self.pending(ShaderPending::Hidden)
     }
 
     /// Appends one static `f32` uniform parameter.
@@ -372,6 +390,12 @@ impl ElementShader {
     #[inline]
     pub const fn uses_clock(&self) -> bool {
         self.clock
+    }
+
+    /// What Rune draws while this shader's GPU pipeline compiles asynchronously.
+    #[inline]
+    pub const fn pending_mode(&self) -> ShaderPending {
+        self.pending
     }
 
     /// Whether any uniform parameter is backed by a [`Live`] value.

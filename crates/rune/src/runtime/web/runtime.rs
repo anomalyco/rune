@@ -276,8 +276,8 @@ impl RuntimeCore {
         let [pos] = needs[..] else { return false };
         if !matches!(self.frame.queue.iter().nth(pos), Some(Action::Focus(..))) { return false; }
         let mut tx = self.transaction(app);
-        let action = self.frame.queue.remove(pos);
-        let res = self.run_action(app, action, None, &mut tx);
+        let queued = self.frame.queue.remove_queued(pos);
+        let res = self.run_action(app, queued.action, queued.press_activation, queued.mods_snapshot, &mut tx);
         self.commit.dirty |= res.ran;
         if res.shared {
             app.notify_state_changed();

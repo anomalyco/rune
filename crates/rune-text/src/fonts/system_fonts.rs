@@ -30,6 +30,7 @@ mod coverage;
 mod direct_write;
 mod dirs;
 mod dispatch;
+mod family_names;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod fontconfig;
 mod installed;
@@ -37,6 +38,7 @@ mod keyboard;
 #[cfg(test)]
 mod keyboard_tests;
 mod loaded_files;
+mod script_fallbacks;
 mod switch;
 mod warm;
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
@@ -62,6 +64,17 @@ mod platform {
 pub use dirs::system_font_files;
 pub use installed::{InstalledFamily, family_coverage, family_maps, installed_families};
 pub use switch::{set_system_fonts, system_fonts_enabled};
+
+use family_names::{css_or_named, slot_resolves};
+pub(crate) use family_names::{
+    emoji_family_list, family_list, named_list, named_list_uses_system_mono, names_system_mono,
+    present_families,
+};
+use script_fallbacks::{is_cjk, shared_primary_family_ids};
+#[cfg(test)]
+use script_fallbacks::register_system_cjk;
+#[cfg(test)]
+pub(super) use script_fallbacks::register_system_cjk_ids;
 
 #[cfg_attr(
     not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))),
@@ -163,52 +176,6 @@ const SYSTEM_MONO_FAMILIES: &[&str] = &["Droid Sans Mono", "Roboto Mono", "Noto 
 #[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
 const SYSTEM_MONO_FAMILIES: &[&str] = &["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"];
 
-/// Whether the CSS family list `list` names `ui-monospace`, which stands for `Family::SystemMono`'s
-/// families, so the mono slot can be SF Mono, whose family name is hidden.
-pub(crate) fn names_system_mono(list: &str) -> bool {
-    FontFamilyName::parse_css_list(list).flatten().any(|f| f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace))
-}
-
-/// Whether a `Family::Named` CSS list (containing a comma) names unquoted `ui-monospace`.
-pub(crate) fn named_list_uses_system_mono(list: &str) -> bool {
-    list.contains(',') && names_system_mono(list)
-}
-
-/// Parses `list`, replacing unquoted `ui-monospace` with `system_mono`, returning `(out, saw)`.
-fn expand_ui_monospace<'a>(list: &'a str, system_mono: &'a [String]) -> (Vec<FontFamilyName<'a>>, bool) {
-    let mut saw = false;
-    let mut out = Vec::new();
-    for f in FontFamilyName::parse_css_list(list).flatten() {
-        if f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace) {
-            saw = true;
-            out.extend(system_mono.iter().map(|name| FontFamilyName::named(name)));
-        } else {
-            out.push(f);
-        }
-    }
-    (out, saw)
-}
-
-/// `list` parsed, with `ui-monospace` replaced by the installed `Family::SystemMono` families.
-/// When that leaves no named family (no monospace font installed, or the web), `sans` follows,
-/// so text still finds a font.
-pub(crate) fn family_list<'a>(list: &'a str, system_mono: &'a [String], sans: &'a str) -> Vec<FontFamilyName<'a>> {
-    let (mut out, system) = expand_ui_monospace(list, system_mono);
-    if system && !out.iter().any(|f| matches!(f, FontFamilyName::Named(_))) {
-        out.extend(FontFamilyName::parse_css_list(sans).flatten());
-    }
-    out
-}
-
-/// The families from `names` present in `collection`, in order.
-pub(crate) fn present_families(
-    collection: &mut Collection,
-    aliases: &super::aliases::FamilyAliases,
-    names: &[&'static str],
-) -> Vec<&'static str> {
-    names.iter().copied().filter(|name| aliases.resolve_id(collection, name).is_some()).collect()
-}
-
 /// File-name fragments (lowercase) of the CJK fonts desktops ship, most preferred first: what the
 /// tests check for what's installed (the platform's fallback finds the files the app loads).
 /// macOS names Hiragino Sans's files in Japanese (`ヒラギノ角ゴシック W3.ttc`), in either Unicode
@@ -225,109 +192,6 @@ pub(crate) const CJK_FONT_FILES: [&str; 30] = [
     "malgun", "msjh", "wqy", "wenquanyi", "droidsansfallback", "sarasa", "lxgw", "ukai", "uming", "simsun",
     "applegothic",
 ];
-
-/// Deduplicated family IDs resolved from a single slot CSS list (`sans` or `mono`).
-fn slot_family_ids(
-    collection: &mut Collection,
-    aliases: &super::aliases::FamilyAliases,
-    slot: &str,
-) -> Vec<FamilyId> {
-    let mut ids = Vec::new();
-    for f in css_or_named(slot) {
-        if let FontFamilyName::Named(name) = f
-            && let Some(id) = aliases.resolve_id(collection, &name)
-            && !ids.contains(&id)
-        {
-            ids.push(id);
-        }
-    }
-    ids
-}
-
-/// Family IDs present in *both* the sans and mono slots. Only families in both slots are already
-/// tried before CJK script fallbacks on every text stack; a CJK family in `sans` alone must stay
-/// eligible for `cjk_families` so `Family::Mono` and inline `Span::mono()` runs can fall back to it.
-fn shared_primary_family_ids(
-    collection: &mut Collection,
-    aliases: &super::aliases::FamilyAliases,
-    sans: &str,
-    mono: &str,
-) -> Vec<FamilyId> {
-    let mut shared = slot_family_ids(collection, aliases, sans);
-    let mono_ids = slot_family_ids(collection, aliases, mono);
-    // Filters the sans list in place instead of collecting a second `Vec`.
-    shared.retain(|id| mono_ids.contains(id));
-    shared
-}
-
-/// Whether family `id`'s default (or first) face maps any CJK codepoint (`is_cjk`) to a non-zero
-/// glyph ID. Used to share CJK-capable `sans` families with `mono` via `cjk_families` without
-/// adding Latin-only primary fonts to CJK fallback stacks.
-fn family_covers_cjk(
-    collection: &mut Collection,
-    source_cache: &mut SourceCache,
-    id: FamilyId,
-) -> bool {
-    let Some(font) = collection
-        .family(id)
-        .and_then(|f| f.default_font().or_else(|| f.fonts().first()).cloned())
-    else {
-        return false;
-    };
-    let Some(blob) = font.load(Some(source_cache)) else {
-        return false;
-    };
-    let Ok(face) = skrifa::FontRef::from_index(blob.as_ref(), font.index()) else {
-        return false;
-    };
-    use skrifa::MetadataProvider;
-    let cmap = face.charmap();
-    if ['一', '的', 'あ', '가', 'ㄅ']
-        .into_iter()
-        .any(|ch| cmap.map(ch).is_some_and(|gid| gid.to_u32() != 0))
-    {
-        return true;
-    }
-    cmap.mappings()
-        .any(|(cp, gid)| gid.to_u32() != 0 && char::from_u32(cp).is_some_and(is_cjk))
-}
-
-/// The CJK fonts in `files` as fallbacks after the app's, memory-mapped, so a 20 MB CJK
-/// collection costs a mapping, not a read. Every CJK fallback so far (`all`) is ordered again
-/// for each language, so a Japanese font loaded after a Chinese one still comes first for
-/// Japanese text.
-#[cfg(test)]
-fn register_system_cjk(
-    collection: &mut Collection,
-    aliases: &mut super::aliases::FamilyAliases,
-    loaded: &mut LoadedFiles,
-    files: Vec<std::path::PathBuf>,
-    families: (&str, &str),
-    all: &mut Vec<FamilyId>,
-) {
-    let added = load_files(collection, aliases, loaded, files.into_iter().take(16));
-    register_system_cjk_ids(collection, aliases, added, families, all);
-}
-
-#[cfg(test)]
-pub(super) fn register_system_cjk_ids(
-    collection: &mut Collection,
-    aliases: &super::aliases::FamilyAliases,
-    added: Vec<FamilyId>,
-    families: (&str, &str),
-    all: &mut Vec<FamilyId>,
-) {
-    let shared_primary = shared_primary_family_ids(collection, aliases, families.0, families.1);
-    let before = all.len();
-    for id in added {
-        if !shared_primary.contains(&id) && !all.contains(&id) {
-            all.push(id);
-        }
-    }
-    if all.len() > before {
-        super::language::register(collection, all);
-    }
-}
 
 /// What `TextSystem::load_fallbacks` has looked up, so each system font is looked for once.
 #[derive(Default)]
@@ -378,13 +242,6 @@ impl Fallbacks {
         self.color_families.clear();
         self.monospace_families.clear();
     }
-}
-
-/// Han, kana, hangul, bopomofo and their punctuation and full-width forms.
-fn is_cjk(ch: char) -> bool {
-    matches!(ch as u32,
-        0x1100..=0x11FF | 0x2E80..=0x2FDF | 0x2FF0..=0x303F | 0x3040..=0x31FF | 0x3200..=0x4DBF | 0x4E00..=0x9FFF
-        | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
 }
 
 /// Characters no font is looked up for: controls, joiners, bidi marks, variation selectors,
@@ -459,45 +316,6 @@ impl TextSystem {
             .or_else(|| added.into_iter().next());
         if let Some(name) = emoji_id.and_then(|id| self.font_cx.collection.family_name(id)).map(intern) {
             self.push_symbol_family(name, true);
-        }
-    }
-
-    /// Registers CJK fallback families for all slots: the app's non-primary families, any
-    /// CJK-capable `sans` family absent from `mono` (so `Family::Mono` and inline `Span::mono()`
-    /// runs inherit it instead of drawing `.notdef`), and any loaded system CJK families not
-    /// already present in both `sans` and `mono`. When a slot still resolves to no family and no
-    /// bundled family is registered, includes the app's registered families so a host with no
-    /// system fonts falls back to a bundled font instead of measuring as zero. Run where the slots
-    /// are set.
-    pub(crate) fn sync_cjk_fallbacks(&mut self) {
-        let collection = &mut self.font_cx.collection;
-        let source_cache = &mut self.font_cx.source_cache;
-        let aliases = &self.family_aliases;
-        let sans_ids = slot_family_ids(collection, aliases, &self.families.0);
-        let mono_ids = slot_family_ids(collection, aliases, &self.families.1);
-        fn push_unique(dst: &mut Vec<FamilyId>, id: FamilyId) {
-            if !dst.contains(&id) { dst.push(id); }
-        }
-        let mut next: Vec<FamilyId> = Vec::new();
-        for &id in &self.fallbacks.own_families {
-            if !sans_ids.contains(&id) && !mono_ids.contains(&id) { push_unique(&mut next, id); }
-        }
-        for &id in &sans_ids {
-            if !mono_ids.contains(&id) && !next.contains(&id) && family_covers_cjk(collection, source_cache, id) {
-                next.push(id);
-            }
-        }
-        for &id in &self.fallbacks.system_cjk {
-            if !(sans_ids.contains(&id) && mono_ids.contains(&id)) { push_unique(&mut next, id); }
-        }
-        if (!slot_resolves(collection, aliases, &self.sans) || !slot_resolves(collection, aliases, &self.mono))
-            && !self.fallbacks.own_families.iter().any(|id| next.contains(id))
-        {
-            for &id in &self.fallbacks.own_families { push_unique(&mut next, id); }
-        }
-        if next != self.fallbacks.cjk_families {
-            self.register_cjk_fallbacks(&next);
-            self.fallbacks.cjk_families = next;
         }
     }
 
@@ -591,56 +409,6 @@ pub(crate) fn installed_family_files(name: &str) -> Vec<std::path::PathBuf> {
     platform::family_files(&[name])
 }
 
-/// Parses a CSS family list, falling back to one literal family name when CSS parsing yields
-/// nothing (for hidden family names such as `.SF NS` that are not CSS identifiers).
-fn css_or_named(list: &str) -> Vec<FontFamilyName<'_>> {
-    let parsed: Vec<FontFamilyName<'_>> = FontFamilyName::parse_css_list(list).flatten().collect();
-    if parsed.is_empty() && !list.trim().is_empty() && !list.contains(',') {
-        vec![FontFamilyName::named(list)]
-    } else {
-        parsed
-    }
-}
-
-/// Parses an explicit emoji family setting: a CSS family list when it contains a comma or outer
-/// quotes, or a single literal family name otherwise (so names with spaces, digits, or leading
-/// dots such as `"Twemoji 17"` or `".Apple Color Emoji UI"` work without CSS quoting).
-pub(crate) fn emoji_family_list(list: &str) -> Vec<FontFamilyName<'_>> {
-    let trimmed = list.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    if trimmed.contains(',')
-        || (trimmed.len() >= 2
-            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-                || (trimmed.starts_with('\'') && trimmed.ends_with('\''))))
-    {
-        css_or_named(trimmed)
-            .into_iter()
-            .filter(|f| matches!(f, FontFamilyName::Named(_)))
-            .collect()
-    } else {
-        vec![FontFamilyName::named(trimmed)]
-    }
-}
-
-/// Whether the slot `list` names a family the collection has, or `ui-monospace`, whose
-/// families load with the text that asks for them (`family_list` then falls back to sans).
-fn slot_resolves(collection: &mut Collection, aliases: &super::aliases::FamilyAliases, list: &str) -> bool {
-    names_system_mono(list)
-        || css_or_named(list).iter().any(|f| matches!(f, FontFamilyName::Named(name) if aliases.resolve_id(collection, name).is_some()))
-}
-
-/// `Family::Named`'s families: one literal name, or a CSS list when it has a comma (with unquoted
-/// `ui-monospace` replaced by `system_mono`, matching `family_list`).
-pub(crate) fn named_list<'a>(list: &'a str, system_mono: &'a [String]) -> Vec<FontFamilyName<'a>> {
-    if list.contains(',') {
-        expand_ui_monospace(list, system_mono).0
-    } else {
-        vec![FontFamilyName::named(list)]
-    }
-}
-
 pub(crate) use loaded_files::LoadedFiles;
 
 pub(crate) fn register_blob(
@@ -675,61 +443,6 @@ pub(super) fn load_preloaded(
     entries: impl IntoIterator<Item = (std::path::PathBuf, parley::fontique::Blob<u8>)>,
 ) -> Vec<FamilyId> {
     loaded.load_preloaded(collection, aliases, entries)
-}
-
-fn append_unique_fallbacks(collection: &mut Collection, key: FallbackKey, ids: &[FamilyId]) {
-    let existing: Vec<FamilyId> = collection.fallback_families(key).collect();
-    let fresh: Vec<FamilyId> = ids.iter().copied().filter(|id| !existing.contains(id)).collect();
-    if !fresh.is_empty() {
-        collection.append_fallbacks(key, fresh.into_iter());
-    }
-}
-
-impl TextSystem {
-    /// Registers CJK fallback families on `font_cx.collection`, merging monotonically when the
-    /// collection is shared across windows so one window never clears another's CJK fallbacks.
-    pub(super) fn register_cjk_fallbacks(&mut self, ids: &[FamilyId]) {
-        if let Some(shared) = self.shared_fonts.as_ref() {
-            let mut global = shared.cjk_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
-            let before = global.len();
-            for &id in ids {
-                if !global.contains(&id) {
-                    global.push(id);
-                }
-            }
-            if global.len() > before {
-                super::language::register(&mut self.font_cx.collection, &global);
-            }
-        } else {
-            super::language::register(&mut self.font_cx.collection, ids);
-        }
-    }
-
-    /// Appends deduplicated fallback families for `script` (plus `Latn` for Arabic/Hebrew common
-    /// punctuation), serialized across windows sharing a collection.
-    pub(super) fn append_script_fallbacks(&mut self, script: &[u8; 4], added: &[FamilyId]) {
-        if added.is_empty() {
-            return;
-        }
-        let _guard = self
-            .shared_fonts
-            .as_ref()
-            .map(|shared| shared.script_fallbacks.lock().unwrap_or_else(|e| e.into_inner()));
-        // The Arabic comma, semicolon and question mark (and Urdu's full stop) are Common
-        // characters: after Latin text they join its run, which looks only at Latin fallbacks.
-        if matches!(script, b"Arab" | b"Hebr") {
-            append_unique_fallbacks(
-                &mut self.font_cx.collection,
-                FallbackKey::new(Script::from_bytes(*b"Latn"), None),
-                added,
-            );
-        }
-        append_unique_fallbacks(
-            &mut self.font_cx.collection,
-            FallbackKey::new(Script::from_bytes(*script), None),
-            added,
-        );
-    }
 }
 
 #[cfg(test)]

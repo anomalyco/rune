@@ -200,6 +200,7 @@ fn assert_flows_identical(
 fn span_proof_packs_into_paragraph_layout_padding_with_zero_size_growth() {
     #[allow(dead_code)]
     struct ParagraphLayoutWithoutProof {
+        id: types::ParagraphLayoutId,
         paragraphs: Vec<Paragraph>,
         line_widgets: Vec<PlacedLineWidget>,
         width: f32,

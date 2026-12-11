@@ -285,7 +285,15 @@ unsafe extern "system" fn native_surface_created(
         // SAFETY: `env` and `surface` are valid JNI handles for `android.view.Surface`.
         let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env, surface) };
         if win.is_null() {
-            eprintln!("rune: ANativeWindow_fromSurface returned null");
+            let msg = "ANativeWindow_fromSurface returned null";
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                None,
+                msg,
+            );
             return;
         }
         let _ = dispatch(

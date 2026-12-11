@@ -1,0 +1,208 @@
+//! Connects to the notification portal or FDO daemon and sends notification requests.
+
+use super::{
+    PROBE_TIMEOUT, Post, classify_zbus_error, fdo_hints, portal_notification, publish_status, timeout,
+};
+use crate::linux_format::{
+    BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, actions_for,
+    body_for, portal_probe_fallback, status_from_error_kind,
+};
+use std::time::Duration;
+use zbus::proxy::SignalStream;
+use zbus::{Connection, MatchRule, MessageStream, Proxy, message::Type};
+
+pub(super) const FDO_NAME: &str = "org.freedesktop.Notifications";
+const FDO_PATH: &str = "/org/freedesktop/Notifications";
+pub(super) const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_INTERFACE: &str = "org.freedesktop.portal.Notification";
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) enum ActiveBackend {
+    None,
+    Portal {
+        proxy: Proxy<'static>,
+        signals: Box<SignalStream<'static>>,
+        version: u32,
+        shown: PortalShown,
+    },
+    Fdo {
+        proxy: Proxy<'static>,
+        signals: Box<MessageStream>,
+        caps: Caps,
+        shown: FdoShown,
+    },
+}
+
+async fn connect_portal(
+    conn: &Connection,
+) -> zbus::Result<(Proxy<'static>, Box<SignalStream<'static>>, u32)> {
+    let proxy = Proxy::new(conn, PORTAL_NAME, PORTAL_PATH, PORTAL_INTERFACE).await?;
+    let version: u32 = proxy.get_property("version").await?;
+    if version == 0 {
+        return Err(zbus::Error::Failure("notification portal reported version 0".into()));
+    }
+    let signals = Box::new(proxy.receive_signal("ActionInvoked").await?);
+    Ok((proxy, signals, version))
+}
+
+async fn connect_fdo(
+    conn: &Connection,
+) -> zbus::Result<(Proxy<'static>, Box<MessageStream>, Caps)> {
+    let proxy = Proxy::new(conn, FDO_NAME, FDO_PATH, FDO_NAME).await?;
+    // One stream for every signal, so `ActivationToken` stays ahead of its `ActionInvoked`;
+    // only the server's, so no other peer on the bus can fake a click.
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(FDO_NAME)?
+        .interface(FDO_NAME)?
+        .path(FDO_PATH)?
+        .build();
+    let signals = Box::new(MessageStream::for_match_rule(rule, conn, None).await?);
+    let caps: Vec<String> = proxy.call("GetCapabilities", &()).await?;
+    Ok((proxy, signals, Caps::from_list(&caps)))
+}
+
+pub(super) async fn probe_fdo(conn: &Connection) -> (ActiveBackend, BackendStatus) {
+    match timeout(PROBE_TIMEOUT, Box::pin(connect_fdo(conn))).await {
+        Some(Ok((proxy, signals, caps))) => (
+            ActiveBackend::Fdo { proxy, signals, caps, shown: FdoShown::new() },
+            BackendStatus::Ready,
+        ),
+        Some(Err(err)) => (ActiveBackend::None, status_from_error_kind(classify_zbus_error(&err))),
+        None => (ActiveBackend::None, BackendStatus::Unavailable),
+    }
+}
+
+pub(super) async fn probe_backend(
+    conn: &Connection,
+    sandboxed: bool,
+    portal_shown: Option<PortalShown>,
+) -> (ActiveBackend, BackendStatus) {
+    if sandboxed {
+        match timeout(PROBE_TIMEOUT, Box::pin(connect_portal(conn))).await {
+            Some(Ok((proxy, signals, version))) => {
+                return (
+                    ActiveBackend::Portal {
+                        proxy,
+                        signals,
+                        version,
+                        shown: portal_shown.unwrap_or_else(PortalShown::new),
+                    },
+                    BackendStatus::Ready,
+                );
+            }
+            Some(Err(err)) => {
+                if portal_probe_fallback(classify_zbus_error(&err))
+                    == PortalProbeFallback::ReportDenied
+                {
+                    return (ActiveBackend::None, BackendStatus::Denied);
+                }
+            }
+            None => {}
+        }
+    }
+    probe_fdo(conn).await
+}
+
+fn apply_rpc_error(active: &mut ActiveBackend, kind: DbusErrorKind) {
+    match kind {
+        DbusErrorKind::AccessDenied => publish_status(BackendStatus::Denied),
+        DbusErrorKind::ServiceUnavailable => {
+            *active = ActiveBackend::None;
+            publish_status(BackendStatus::Unavailable);
+        }
+        DbusErrorKind::Other => {}
+    }
+}
+
+pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
+    let outcome = match active {
+        ActiveBackend::None => return,
+        ActiveBackend::Portal { proxy, version, shown, .. } => {
+            let notification = portal_notification(&post.n, *version);
+            let args = (post.n.id.as_str(), notification);
+            match timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("AddNotification", &args)).await {
+                Some(Ok(())) => {
+                    shown.record(post.n.id, post.n.info);
+                    Some(Ok(()))
+                }
+                Some(Err(err)) => Some(Err(classify_zbus_error(&err))),
+                None => None,
+            }
+        }
+        ActiveBackend::Fdo { proxy, caps, shown, .. } => {
+            let replaces = shown.replaces_id(&post.n.id);
+            let actions = actions_for(&post.n, *caps);
+            let body = body_for(&post.n.body, *caps);
+            let hints = fdo_hints(&post.n, post.desktop_entry.as_deref());
+            let args = (
+                post.app_name.as_str(),
+                replaces,
+                post.app_icon.as_str(),
+                post.n.title.as_str(),
+                body.as_str(),
+                actions,
+                hints,
+                -1i32,
+            );
+            match timeout(RPC_TIMEOUT, proxy.call::<_, _, u32>("Notify", &args)).await {
+                Some(Ok(server)) => {
+                    shown.record(post.n.id, server, post.n.info);
+                    Some(Ok(()))
+                }
+                Some(Err(err)) => Some(Err(classify_zbus_error(&err))),
+                None => None,
+            }
+        }
+    };
+    match outcome {
+        Some(Ok(())) => publish_status(BackendStatus::Ready),
+        Some(Err(kind)) => apply_rpc_error(active, kind),
+        None => {}
+    }
+}
+
+pub(super) async fn handle_remove(active: &mut ActiveBackend, ids: Vec<String>) {
+    let mut rpc_err = None;
+    match active {
+        ActiveBackend::None => return,
+        ActiveBackend::Portal { proxy, shown, .. } => {
+            for id in ids {
+                shown.remove(&id);
+                if let Some(Err(err)) = timeout(
+                    RPC_TIMEOUT,
+                    proxy.call::<_, _, ()>("RemoveNotification", &(id.as_str(),)),
+                )
+                .await
+                {
+                    let kind = classify_zbus_error(&err);
+                    if kind != DbusErrorKind::Other {
+                        rpc_err = Some(kind);
+                        break;
+                    }
+                }
+            }
+        }
+        ActiveBackend::Fdo { proxy, shown, .. } => {
+            for id in ids {
+                if let Some(server) = shown.remove_by_id(&id)
+                    && let Some(Err(err)) = timeout(
+                        RPC_TIMEOUT,
+                        proxy.call::<_, _, ()>("CloseNotification", &(server,)),
+                    )
+                    .await
+                {
+                    let kind = classify_zbus_error(&err);
+                    if kind != DbusErrorKind::Other {
+                        rpc_err = Some(kind);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(kind) = rpc_err {
+        apply_rpc_error(active, kind);
+    }
+}

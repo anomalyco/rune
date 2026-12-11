@@ -763,3 +763,206 @@ fn late_out_of_order_cached_submit_invalidates_reused_uncached_target() {
     );
     assert_eq!(renderer.layer_stats().extra_passes, 0);
 }
+
+#[test]
+fn draw_layer_range_binary_search_matches_linear_scan_across_nested_and_culled_ranges() {
+    let mk_layer = |begin: u32, end: u32, parent: Option<usize>| Layer {
+        begin, end, parent,
+        edges: [0.0, 0.0, 10.0, 10.0], vis: [0.0, 0.0, 10.0, 10.0], clip: NO_CLIP, limit: NO_CLIP,
+        fade: [0; 4], opacity: 1.0, blend: Blend::SourceOver, blend_mode: BlendMode::Normal,
+        blur: 0.0, shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2],
+        scroll_fade_blur: None, support: 0.0, cache: None, cached_hit: false,
+        planned: Planned::Inline, turn: None, free: false, hw_bilinear: false,
+        frame: [0.0; 4], hole: [0.0; 4],
+    };
+    let plan = vec![
+        mk_layer(5, 40, None), mk_layer(8, 18, Some(0)), mk_layer(10, 14, Some(1)),
+        mk_layer(22, 35, Some(0)), mk_layer(50, 60, None), mk_layer(80, 120, None),
+        mk_layer(85, 95, Some(5)), mk_layer(100, 110, Some(5)),
+    ];
+    let linear = |range: std::ops::Range<u32>| -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut cursor = range.start;
+        for (i, l) in plan.iter().enumerate() {
+            if l.begin < cursor || l.begin >= range.end { continue; }
+            out.push(i);
+            cursor = l.end + 1;
+        }
+        out
+    };
+    for r in [0..0, 0..5, 0..130, 6..40, 9..18, 41..50, 41..65, 50..61, 61..80, 81..120, 121..140] {
+        assert_eq!(encode::plan_indices_in_range(&plan, r.clone()), linear(r.clone()), "range {r:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn can_keep_unchanged_layers_retains_masked_scroll_fade_blur_and_tiled_and_fails_closed() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut atlas = Atlas::new();
+    let confirm = |renderer: &Renderer| {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode_layers(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll device");
+    };
+
+    // 0. Detached renderer (host_hooks == None) must fail closed even after submit/poll.
+    {
+        let mut detached = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mask = LayerMaskDraw::new(0, [0.0, 0.0, 64.0, 64.0], 0.0, &[(0.0, 0.0), (1.0, 1.0)]);
+        let mut begin = Instance::begin_layer([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0], LayerSpec::default());
+        begin.params[3] = LAYER_MASK_PARAM;
+        begin.uv = pack_u64_f32(mask.state_hash);
+        let instances = vec![begin, clipped_rect([4.0, 4.0, 40.0, 40.0], NO_CLIP, RED), Instance::end_layer()];
+        detached.set_layer_masks(std::slice::from_ref(&mask));
+        detached.next_instances(1, None, &instances);
+        detached.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (128, 128));
+        confirm(&detached);
+        let staging = detached.uploads.staging.as_ref().expect("staging").clone();
+        assert!(!detached.can_keep_unchanged_layers(instances.len(), (128, 128), &staging), "detached renderer must fail closed");
+    }
+
+    // 1. Masked layer: fails closed while unconfirmed or held across prepare_ui, retains once confirmed.
+    {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
+        let mask = LayerMaskDraw::new(0, [0.0, 0.0, 64.0, 64.0], 0.0, &[(0.0, 0.0), (1.0, 1.0)]);
+        let mut begin = Instance::begin_layer([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0], LayerSpec::default());
+        begin.params[3] = LAYER_MASK_PARAM;
+        begin.uv = pack_u64_f32(mask.state_hash);
+        let mut instances = vec![
+            begin,
+            clipped_rect([4.0, 4.0, 40.0, 40.0], NO_CLIP, RED),
+            Instance::end_layer(),
+            clipped_rect([72.0, 8.0, 20.0, 20.0], NO_CLIP, RED),
+        ];
+        renderer.set_layer_masks(std::slice::from_ref(&mask));
+        renderer.next_instances(1, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (128, 128));
+        let staging = renderer.uploads.staging.as_ref().expect("staging").clone();
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging), "unconfirmed mask upload must fail closed");
+
+        // A held unsubmitted encoder keeps mask confirmation false even after prepare_ui swaps unsubmitted_flush.
+        let mut held = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode_layers(&mut held);
+        instances[3].fill = [0.0, 0.5, 0.5, 1.0];
+        renderer.next_instances(2, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (128, 128));
+        assert_eq!(renderer.layers.prepares, 2, "held unsubmitted encoder must not retain masked plan");
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
+        drop(held);
+        // Drain Frame 2's pending descriptor batch before Frame 3 stages a fresh post-loss epoch.
+        confirm(&renderer);
+
+        // Clean prepare + submit + poll confirms mask uniforms so outside-layer edits retain the plan.
+        renderer.next_instances(3, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (128, 128));
+        let prepares_confirmed = renderer.layers.prepares;
+        confirm(&renderer);
+        assert!(renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
+
+        instances[3].fill = [0.0, 1.0, 0.0, 1.0];
+        renderer.next_instances(4, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (128, 128));
+        assert_eq!(renderer.layers.prepares, prepares_confirmed, "confirmed masked plan must be retained");
+
+        let mask_changed = LayerMaskDraw::new(0, [0.0, 0.0, 64.0, 64.0], 0.5, &[(0.0, 0.0), (1.0, 1.0)]);
+        renderer.set_layer_masks(&[mask_changed]);
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
+        renderer.set_layer_masks(std::slice::from_ref(&mask));
+        assert!(renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
+
+        renderer.layers.forget_descriptors();
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
+    }
+
+    // 2. Scroll-fade-blur: promotes skip_render on Frame 2, then retains Frame 3+ with zero blur passes.
+    {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
+        let mk_sfb = |sigma: f32| {
+            LayerScrollFadeBlurDraw::new(
+                0,
+                [0.0, 0.0, 128.0, 128.0],
+                [
+                    ScrollFadeBlurEdge::default(),
+                    ScrollFadeBlurEdge { strip_width_px: 24.0, sigma_edge_px: sigma },
+                    ScrollFadeBlurEdge::default(),
+                    ScrollFadeBlurEdge::default(),
+                ],
+            )
+            .expect("active top strip")
+        };
+        let sfb = mk_sfb(4.0);
+        let mut begin = Instance::begin_layer([0.0, 0.0, 128.0, 128.0], [0.0, 0.0, 128.0, 128.0], LayerSpec::default());
+        begin.params[3] = LAYER_SCROLL_FADE_BLUR_PARAM;
+        begin.uv = pack_u64_f32(sfb.state_hash);
+        let mut instances = vec![
+            begin,
+            clipped_rect([4.0, 4.0, 120.0, 120.0], NO_CLIP, RED),
+            Instance::end_layer(),
+            clipped_rect([0.0, 136.0, 20.0, 20.0], NO_CLIP, RED),
+        ];
+        renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb));
+        renderer.next_instances(1, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (160, 160));
+        assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::ScrollFadeBlur { .. }));
+        let staging = renderer.uploads.staging.as_ref().expect("staging").clone();
+        // Frame 1: strip has skip_render == false, so plan must not retain before promoting skip_render.
+        confirm(&renderer);
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (160, 160), &staging));
+
+        // Frame 2: prepare_scroll_fade_blurs promotes skip_render = true; Frame 3+ retains with 0 extra passes.
+        renderer.next_instances(2, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (160, 160));
+        assert_eq!(renderer.layers.prepares, 2);
+        assert_eq!(renderer.layer_stats().extra_passes, 0, "Frame 2 must promote strip skip_render = true");
+        assert!(renderer.can_keep_unchanged_layers(instances.len(), (160, 160), &staging));
+
+        instances[3].fill = [0.0, 0.0, 1.0, 1.0];
+        renderer.next_instances(3, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (160, 160));
+        assert_eq!(renderer.layers.prepares, 2, "promoted scroll-fade-blur plan must retain on outside edit");
+        assert_eq!(renderer.layer_stats().extra_passes, 0);
+
+        renderer.set_fade_stops([0.1, 0.9]);
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (160, 160), &staging));
+        renderer.set_fade_stops([0.0, 0.0]);
+        assert!(renderer.can_keep_unchanged_layers(instances.len(), (160, 160), &staging));
+        renderer.set_layer_scroll_fade_blurs(&[mk_sfb(6.0)]);
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (160, 160), &staging));
+    }
+
+    // 3. Tiled cached layer: fails closed while unconfirmed/needs_render, retains once confirmed, fails closed on forget/evict.
+    {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
+        let mut instances = vec![
+            cached_layer_begin([0.0, 0.0, 5000.0, 5000.0], [0.0, 0.0, 256.0, 256.0], 77, 1),
+            clipped_rect([8.0, 8.0, 120.0, 120.0], NO_CLIP, RED),
+            Instance::end_layer(),
+            clipped_rect([260.0, 8.0, 20.0, 20.0], NO_CLIP, RED),
+        ];
+        renderer.next_instances(1, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (320, 320));
+        assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Tiled { .. }));
+        let staging = renderer.uploads.staging.as_ref().expect("staging").clone();
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (320, 320), &staging));
+        confirm(&renderer);
+
+        renderer.next_instances(2, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (320, 320));
+        assert_eq!(renderer.layers.prepares, 2);
+        confirm(&renderer);
+        assert!(renderer.can_keep_unchanged_layers(instances.len(), (320, 320), &staging));
+
+        instances[3].fill = [0.2, 0.8, 0.2, 1.0];
+        renderer.next_instances(3, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (320, 320));
+        assert_eq!(renderer.layers.prepares, 2, "confirmed resident tiled plan must retain on outside edit");
+
+        renderer.layers.forget_descriptors();
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), (320, 320), &staging));
+    }
+}

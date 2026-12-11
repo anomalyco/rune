@@ -3,65 +3,16 @@
 //! pass on Metal when the target exposes `TEXTURE_BINDING`, otherwise `copy_texture_to_texture`),
 //! and a new pass re-opens with `LoadOp::Load`.
 pub mod blit;
+mod copy_rect;
+mod retention;
+mod split;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use blit::BACKDROP_BLIT_WGSL;
 use super::*;
 
-/// Consecutive prepared frames an unused pooled backdrop copy or blur pyramid stays warm before
-/// automatic reclamation (~0.5 s at 120 Hz, 1 s at 60 Hz) during continuous drawing.
-pub const BACKDROP_IDLE_FRAMES: u32 = 60;
-
-/// Explicit idle-release state machine for pooled backdrop copies and the backdrop-blur pyramid.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BackdropRetention {
-    /// Used by the most recently prepared frame.
-    #[default]
-    Active,
-    /// Not read by the last `idle_frames` consecutive prepared frames.
-    IdleCounting { idle_frames: u32 },
-}
-
-/// Events driving [`BackdropRetention`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BackdropRetentionEvent {
-    Used,
-    Unused,
-}
-
-/// Effect returned by [`BackdropRetention::step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BackdropRetentionEffect {
-    Keep,
-    Release,
-}
-
-impl BackdropRetention {
-    /// Advances retention by one prepared frame and tells the caller whether to keep or drop the
-    /// GPU texture(s).
-    pub fn step(&mut self, event: BackdropRetentionEvent) -> BackdropRetentionEffect {
-        match (*self, event) {
-            (_, BackdropRetentionEvent::Used) => {
-                *self = Self::Active;
-                BackdropRetentionEffect::Keep
-            }
-            (Self::Active, BackdropRetentionEvent::Unused) => {
-                *self = Self::IdleCounting { idle_frames: 1 };
-                BackdropRetentionEffect::Keep
-            }
-            (Self::IdleCounting { idle_frames }, BackdropRetentionEvent::Unused) => {
-                let next = idle_frames.saturating_add(1);
-                if next >= BACKDROP_IDLE_FRAMES {
-                    *self = Self::Active;
-                    BackdropRetentionEffect::Release
-                } else {
-                    *self = Self::IdleCounting { idle_frames: next };
-                    BackdropRetentionEffect::Keep
-                }
-            }
-        }
-    }
-}
+pub use copy_rect::{CopyRect, clamp_copy_rect};
+pub use retention::{BACKDROP_IDLE_FRAMES, BackdropRetention, BackdropRetentionEffect, BackdropRetentionEvent};
 
 pub struct Backdrop {
     pub format: wgpu::TextureFormat,
@@ -268,157 +219,6 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             }
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn split_for_backdrop<'r>(
-        &mut self,
-        renderer: &'r Renderer,
-        at: u32,
-        instance: &Instance,
-        format: wgpu::TextureFormat,
-        origin: [f32; 2],
-        size: [u32; 2],
-        in_layer: bool,
-        scissor: [u32; 4],
-        hook: &mut EffectBackdropHook<'_>,
-    ) -> Option<&'r wgpu::TextureView> {
-        let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
-            let site = EffectSite {
-                index: at,
-                instance,
-                mark: super::effect_mark(instance),
-                data: instance.uv,
-                scale: instance.params[3],
-                opacity: instance.fill[3],
-                slant: instance.border[2],
-                format,
-                origin,
-                size,
-                scissor,
-                in_layer,
-                srgb_blend: renderer.srgb_blend,
-                backdrop: Some(&bd.view),
-                fade_stops: renderer.fade_stops,
-            };
-            hook(EffectPhase::Backdrop(encoder), &site);
-        })?;
-        Some(&bd.view)
-    }
-
-    /// Ends the pass, copies its target into the pooled backdrop of `format` (all of it, or
-    /// only `copy`, window device-pixel rects `[x0, y0, x1, y1]` merged into one union copy when
-    /// compact), runs `then` on the encoder, and re-opens the pass with `LoadOp::Load`.
-    ///
-    /// On `wgpu::Backend::Metal`, targets exposing `TEXTURE_BINDING` copy through an exact-texel
-    /// `textureLoad` render pass instead of `copy_texture_to_texture` so no `MTLBlitCommandEncoder`
-    /// is opened (avoiding Apple Silicon's AGX blit-encoder driver memory pool, #4136 / #4145).
-    /// Returns `None` when the pass is borrowed, no backdrop of `format` is pooled, or the target
-    /// exposes neither a usable render-pass blit nor `COPY_SRC`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn split<'r>(
-        &mut self,
-        renderer: &'r Renderer,
-        format: wgpu::TextureFormat,
-        origin: [f32; 2],
-        size: [u32; 2],
-        in_layer: bool,
-        copy: Option<&[[f32; 4]]>,
-        then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
-    ) -> Option<&'r Backdrop> {
-        let bd = renderer.backdrops.iter().find(|b| b.format == format)?;
-        let (bd_size, src_size, plan, path) = {
-            let ActivePass::Owned(owned) = self else { return None };
-            let src_tex = owned.view.texture();
-            let bd_size = [bd.texture.width(), bd.texture.height()];
-            let src_size = [size[0].min(src_tex.width()), size[1].min(src_tex.height())];
-            let plan = blit::plan_copy(copy, origin, src_size, bd.origin, bd_size);
-            let mut path = bd.select_copy_path(src_tex)?;
-            if path == blit::BackdropCopyPath::RenderPassBlit
-                && !plan.all_offsets_packable(origin, src_size, bd.origin, bd_size)
-            {
-                if src_tex.usage().contains(wgpu::TextureUsages::COPY_SRC) {
-                    path = blit::BackdropCopyPath::CopyTexture;
-                } else {
-                    return None;
-                }
-            }
-            (bd_size, src_size, plan, path)
-        };
-        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, blur_batch: _ } = self.take()?;
-        // The pass ends here: the encoder is free until it re-opens below.
-        drop(pass);
-        let src_tex = view.texture();
-        match path {
-            blit::BackdropCopyPath::RenderPassBlit => {
-                if let blit::BackdropCopyMode::PreferBlit(blit) = &bd.copy {
-                    blit.encode(encoder, src_tex, bd.format, &bd.view, bd_size, in_layer, plan, origin, src_size, bd.origin);
-                }
-            }
-            blit::BackdropCopyPath::CopyTexture => {
-                if in_layer {
-                    let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("backdrop clear"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &bd.view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                }
-                plan.for_each_rect(origin, src_size, bd.origin, bd_size, |c| {
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: src_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x: c.src_x, y: c.src_y, z: 0 },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &bd.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x: c.dst_x, y: c.dst_y, z: 0 },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d { width: c.w, height: c.h, depth_or_array_layers: 1 },
-                    );
-                });
-            }
-        }
-        bd.last_copy.record(path);
-        then(&mut *encoder, bd);
-        let mut next = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(if in_layer { "isolated group" } else { "frame" }),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: timestamps.as_ref().filter(|t| t.end_of_pass_write_index.is_some()).map(|t| wgpu::RenderPassTimestampWrites {
-                query_set: t.query_set,
-                beginning_of_pass_write_index: None,
-                end_of_pass_write_index: t.end_of_pass_write_index,
-            }),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        }).forget_lifetime();
-        let [vw, vh] = src_size;
-        if vw > 0 && vh > 0 {
-            next.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
-            match scissor {
-                Some([x, y, w, h]) => next.set_scissor_rect(x, y, w, h),
-                None => next.set_scissor_rect(0, 0, vw, vh),
-            }
-        }
-        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque, blur_batch: None });
-        Some(bd)
-    }
 }
 
 /// Shared by `Deref` and `DerefMut`, out of line of every pass access.
@@ -555,70 +355,6 @@ impl Renderer {
             self.backdrops.push(entry);
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CopyRect {
-    pub src_x: u32,
-    pub src_y: u32,
-    pub dst_x: u32,
-    pub dst_y: u32,
-    pub w: u32,
-    pub h: u32,
-}
-
-impl CopyRect {
-    pub fn area(self) -> u64 {
-        u64::from(self.w).saturating_mul(u64::from(self.h))
-    }
-
-    pub const fn pack_offset(self) -> Option<u32> {
-        let Some([dx, dy]) = blit::texel_offset(self) else { return None };
-        blit::pack_texel_offset(dx, dy)
-    }
-
-    pub fn union(self, other: Self) -> Self {
-        let src_x = self.src_x.min(other.src_x);
-        let src_y = self.src_y.min(other.src_y);
-        let src_x1 = (self.src_x + self.w).max(other.src_x + other.w);
-        let src_y1 = (self.src_y + self.h).max(other.src_y + other.h);
-        Self {
-            src_x,
-            src_y,
-            dst_x: self.dst_x.min(other.dst_x),
-            dst_y: self.dst_y.min(other.dst_y),
-            w: src_x1 - src_x,
-            h: src_y1 - src_y,
-        }
-    }
-}
-
-/// Clamps window device-pixel rect `r` (`[x0, y0, x1, y1]`) to both the active pass target
-/// (at `origin` with size `src_size`) and the pooled backdrop copy (at `bd_origin` with size
-/// `bd_size`). Returns `None` when empty.
-pub fn clamp_copy_rect(
-    r: [f32; 4],
-    origin: [f32; 2],
-    src_size: [u32; 2],
-    bd_origin: [u32; 2],
-    bd_size: [u32; 2],
-) -> Option<CopyRect> {
-    let span = |lo: f32, hi: f32, o: f32, src: u32, at: u32, dst: u32| {
-        let lo = lo.floor().max(o.ceil()).max(at as f32);
-        let hi = hi.ceil().min(o + src as f32).min((at + dst) as f32);
-        (lo, (hi - lo).max(0.0) as u32)
-    };
-    let (x, w) = span(r[0], r[2], origin[0], src_size[0], bd_origin[0], bd_size[0]);
-    let (y, h) = span(r[1], r[3], origin[1], src_size[1], bd_origin[1], bd_size[1]);
-    if w == 0 || h == 0 { return None; }
-    Some(CopyRect {
-        src_x: (x - origin[0].ceil()) as u32,
-        src_y: (y - origin[1].ceil()) as u32,
-        dst_x: x as u32 - bd_origin[0],
-        dst_y: y as u32 - bd_origin[1],
-        w,
-        h,
-    })
 }
 
 /// Restricts a root render pass to the top-left `viewport` sub-rectangle when rendering into a

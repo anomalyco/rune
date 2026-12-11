@@ -305,6 +305,11 @@ impl LayerSlabs {
     }
 
     #[inline]
+    pub fn quad_is_confirmed(&self, slot: u32, ctx: DescriptorCtx) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.quad_meta.get(slot as usize).is_some_and(|m| m.is_confirmed_for(ctx)))
+    }
+
+    #[inline]
     pub fn projection_is_submitted(&self, slot: u32, ctx: DescriptorCtx) -> bool {
         matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(|m| m.is_submitted_for(ctx)))
     }

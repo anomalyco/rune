@@ -47,6 +47,17 @@ impl Pass {
     }
 }
 
+thread_local! {
+    static EMPTY_LAYOUT_RECTS: layout_read::LayoutRects = layout_read::LayoutRects::default();
+}
+
+/// Returns a shared empty `LayoutRects` without allocating fresh `Rc` boxes on every
+/// `MeasureMode::Light` live-resize pass.
+#[inline]
+fn empty_layout_rects() -> layout_read::LayoutRects {
+    EMPTY_LAYOUT_RECTS.with(Clone::clone)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum MeasureMode<'a> {
     Full {
@@ -67,6 +78,7 @@ struct ViewMeasured {
     pending: Vec<memo_reuse::PendingFlat>,
     reused: Vec<memo_reuse::ReusedSpan>,
     above_fit_styles: Vec<(usize, CompactStyle)>,
+    root_authored_height: Option<Dimension>,
 }
 
 impl RuntimeCore {
@@ -132,7 +144,7 @@ impl RuntimeCore {
             MeasureMode::Light { app, content_sizing, content_limits } => (
                 app, true, false, false, content_sizing, content_limits,
                 cx::viewport::ViewportMetrics::from_window_size(window_size),
-                None, None, Default::default(), false, true,
+                None, None, empty_layout_rects(), false, true,
             ),
         };
         let mut m = measurement!(self, {
@@ -194,6 +206,7 @@ impl Measurement<'_> {
             window_backdrop: self.window_backdrop,
             window_backdrop_supported: self.window_backdrop_supported,
             renderer_kind: self.renderer_kind,
+            render_tier: self.render_tier,
             caption_color: None,
             titlebar: Default::default(),
             system_accent: self.system_accent,
@@ -432,7 +445,7 @@ impl Measurement<'_> {
     }
 
     pub(in crate::runtime) fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
-        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles } = loop {
+        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height } = loop {
             passes += 1;
             self.pass = Pass::of(passes);
             self.abandon_build_staging();
@@ -467,6 +480,7 @@ impl Measurement<'_> {
             memo_reused,
             selection: Vec::new(),
             above_fit_styles,
+            root_authored_height,
             retained_rebuilt: 0,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -571,6 +585,7 @@ impl Measurement<'_> {
             nodes.reserve(self.nodes.len().max(32));
             // Root constraints are part of the retained style, not a dirty write after flattening.
             // A window that fits its content lays the root out at its natural height.
+            let root_authored_height = Some(root.style.size().height);
             relayout::apply_root_sizing(&mut root.style, self.viewport, self.content_sizing, self.content_limits);
             let (mut pending, reused, root_id, missed_virtual_memo) = {
                 let mut pending = std::mem::take(&mut self.memo.pending_scratch);
@@ -633,7 +648,7 @@ impl Measurement<'_> {
             if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts); }
             taffy.finish_flatten();
             let (taffy, nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
-            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles };
+            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height };
         }
     }
 }
@@ -676,6 +691,8 @@ pub(in crate::runtime) struct Measured {
     /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
     /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
     pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
+    /// Root element's authored `size.height` before `apply_root_sizing` clamped it (`Some` on rebuild).
+    pub(in crate::runtime) root_authored_height: Option<Dimension>,
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
     #[cfg(debug_assertions)]

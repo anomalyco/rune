@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
@@ -15,7 +16,7 @@ use parking_lot::Mutex;
 use wgpu::custom::*;
 use wgpu::naga;
 
-use super::binding::{BoundGroup, GROUPS, SmallU32, bind_group, bind_group_raw, recycle_pass_keep, set_immediates};
+use super::binding::{BoundGroup, GROUPS, SmallU32, StageSlots, StoreCache, bind_group, bind_group_raw, recycle_pass_keep, set_immediates};
 use super::derive::Use;
 use super::encode::Rec;
 use super::layout::{COMPUTE, Counts, GroupRaw, LayoutRaw, PipelineLayout};
@@ -124,6 +125,7 @@ pub(super) fn open_pass_encoder<T>(
 #[derive(Debug)]
 pub(super) struct PassBindings {
     groups: [BoundGroup; GROUPS],
+    store_cache: StoreCache,
     /// Groups to apply at the next draw or dispatch, a bit each.
     dirty: u32,
     sizes_dirty: bool,
@@ -136,16 +138,27 @@ pub(super) struct PassBindings {
 
 impl PassBindings {
     pub(super) fn new() -> Self {
-        Self { groups: Default::default(), dirty: 0, sizes_dirty: false, sizes_scratch: SmallU32::default(),
-            immediates: Vec::new(), immediates_dirty: false, swaps: SWAPS.load(Ordering::Relaxed) }
+        Self {
+            groups: Default::default(),
+            store_cache: StoreCache::default(),
+            dirty: 0,
+            sizes_dirty: false,
+            sizes_scratch: SmallU32::default(),
+            immediates: Vec::new(),
+            immediates_dirty: false,
+            swaps: SWAPS.load(Ordering::Acquire),
+        }
     }
-    pub(super) fn swaps_unchanged(&self) -> bool { SWAPS.load(Ordering::Relaxed) == self.swaps }
+    pub(super) fn swaps_unchanged(&self) -> bool { SWAPS.load(Ordering::Acquire) == self.swaps }
     fn bound(&self) -> u32 { self.groups.iter().enumerate().filter(|(_, g)| g.group.is_some()).fold(0, |m, (i, _)| m | 1 << i) }
-    /// Advances `swaps` if any buffer storage swapped since the last check, marking bound groups dirty.
+    /// Advances `swaps` if any buffer storage swapped since the last check, invalidating cached
+    /// resolved buffers and marking bound groups dirty.
     pub(super) fn sync_swaps(&mut self) -> bool {
-        let swaps = SWAPS.load(Ordering::Relaxed);
+        let swaps = SWAPS.load(Ordering::Acquire);
         if swaps == self.swaps { return false }
         self.swaps = swaps;
+        self.store_cache.clear();
+        for g in &mut self.groups { g.invalidate_buffers(); }
         self.dirty = self.bound();
         true
     }
@@ -160,7 +173,8 @@ impl PassBindings {
         self.sizes_dirty = true;
     }
     pub(super) fn reset(&mut self) {
-        for g in &mut self.groups { g.group = None; g.offsets.clear(); }
+        for g in &mut self.groups { g.clear(); }
+        self.store_cache.clear();
         self.dirty = 0;
         self.sizes_dirty = false;
         self.immediates.clear();
@@ -175,16 +189,18 @@ impl PassBindings {
     pub(super) fn set_immediates(&mut self, offset: u32, data: &[u8]) { set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data); }
     pub(super) fn flush<S>(
         &mut self, layout: &LayoutRaw, keep: &mut Keep, state: &mut S,
-        mut apply_group: impl FnMut(&GroupRaw, &[u32], &[Counts; 3], &mut Keep, &mut S) -> bool,
+        mut apply_group: impl FnMut(&mut BoundGroup, &mut StoreCache, &[Counts; 3], &mut Keep, &mut S) -> bool,
         upload_sizes: impl FnOnce(&[BoundGroup], &mut SmallU32, &mut Keep, &mut S) -> bool,
         upload_immediates: impl FnOnce(&[u8], &mut S),
     ) -> bool {
         if (0..layout.bases.len().min(GROUPS)).any(|i| self.groups[i].group.as_ref().is_some_and(|g| g.invalid)) { return false }
         while self.dirty != 0 {
             let index = self.dirty.trailing_zeros() as usize;
-            self.dirty &= self.dirty - 1;
-            let (Some(group), Some(bases)) = (&self.groups[index].group, layout.bases.get(index)) else { continue };
-            if !apply_group(group, self.groups[index].offsets.as_slice(), bases, keep, state) { return false }
+            let bit = 1u32 << index;
+            let Some(bases) = layout.bases.get(index) else { self.dirty &= !bit; continue };
+            if self.groups[index].group.is_none() { self.dirty &= !bit; continue }
+            if !apply_group(&mut self.groups[index], &mut self.store_cache, bases, keep, state) { return false }
+            self.dirty &= !bit;
             self.sizes_dirty = true;
         }
         if std::mem::take(&mut self.sizes_dirty) && !upload_sizes(&self.groups, &mut self.sizes_scratch, keep, state) { return false }
@@ -203,12 +219,13 @@ pub(crate) struct MetalComputePass {
     keep: Keep,
     pipeline: Option<Arc<ComputeRaw>>,
     bindings: PassBindings,
+    slots: StageSlots,
 }
 send_sync!(MetalComputePass);
 
 impl MetalComputePass {
     fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<dyn MTLComputeCommandEncoder>>, keep: Keep) -> Self {
-        MetalComputePass { rec, raw, keep, pipeline: None, bindings: PassBindings::new() }
+        MetalComputePass { rec, raw, keep, pipeline: None, bindings: PassBindings::new(), slots: StageSlots::default() }
     }
 
     pub(super) fn begin(rec: Arc<Mutex<Rec>>, desc: &wgpu::ComputePassDescriptor<'_>) -> Self {
@@ -239,32 +256,77 @@ impl MetalComputePass {
         self.bindings.flush(
             layout,
             &mut self.keep,
-            &mut (),
-            |group, offsets, bases, keep, _| {
+            &mut self.slots,
+            |bound, store_cache, bases, keep, slots| {
+                if !bound.ensure_buffers(COMPUTE..COMPUTE + 1, store_cache) { return false }
+                let Some(group) = bound.group.as_deref() else { return false };
+                let offsets = bound.offsets.as_slice();
+                if offsets.len() != group.dynamic_count {
+                    rec.lock().shared_arc().report(
+                        wgpu::ErrorFilter::Validation,
+                        format!(
+                            "compute pass: bind group expects {} dynamic offsets, got {}",
+                            group.dynamic_count,
+                            offsets.len(),
+                        ),
+                    );
+                    return false;
+                }
+                let mut buffers = bound.resolved_buffers().iter();
                 let base = bases[COMPUTE];
                 let binds = &group.stages[COMPUTE];
                 // SAFETY: slots come from the pipeline layout the shader was compiled against, and the
                 // resources stay alive in the pass's keep list.
                 unsafe {
                     for b in &binds.buffers {
-                        let Some(buffer) = b.store.current() else { return false };
-                        let offset = (b.offset + b.dynamic.map_or(0, |i| u64::from(offsets[i]))) as usize;
-                        enc.setBuffer_offset_atIndex(Some(&buffer.raw), offset, usize::from(base.buffers + b.slot));
-                        keep.push(buffer);
+                        let Some(buffer) = buffers.next() else { return false };
+                        let dyn_off = match b.dynamic {
+                            Some(i) => match offsets.get(i) { Some(&v) => u64::from(v), None => return false },
+                            None => 0,
+                        };
+                        let Some(offset) = b.offset.checked_add(dyn_off).and_then(|o| usize::try_from(o).ok()) else { return false };
+                        let at = usize::from(base.buffers + b.slot);
+                        let addr = Retained::as_ptr(&buffer.raw).cast::<()>().addr();
+                        if slots.bind_buffer(at, addr, offset) {
+                            enc.setBuffer_offset_atIndex(Some(&buffer.raw), offset, at);
+                            keep.retain(buffer);
+                        }
                     }
-                    for (slot, texture) in &binds.textures { enc.setTexture_atIndex(Some(texture), usize::from(base.textures + slot)); }
-                    for (slot, sampler) in &binds.samplers { enc.setSamplerState_atIndex(Some(sampler), usize::from(base.samplers + slot)); }
+                    for (slot, texture) in &binds.textures {
+                        let at = usize::from(base.textures + slot);
+                        let addr = Retained::as_ptr(texture).cast::<()>().addr();
+                        if slots.bind_texture(at, addr) {
+                            enc.setTexture_atIndex(Some(texture), at);
+                        }
+                    }
+                    for (slot, sampler) in &binds.samplers {
+                        let at = usize::from(base.samplers + slot);
+                        let addr = Retained::as_ptr(sampler).cast::<()>().addr();
+                        if slots.bind_sampler(at, addr) {
+                            enc.setSamplerState_atIndex(Some(sampler), at);
+                        }
+                    }
                 }
-                super::arg_buffer::apply_compute(enc, base.buffers, &binds.arg_buffers, &group.indirect_resources);
+                if !binds.arg_buffers.is_empty() || !group.indirect_resources.is_empty() {
+                    for (slot, _) in &binds.arg_buffers {
+                        slots.invalidate_buffer(usize::from(base.buffers + slot));
+                    }
+                    super::arg_buffer::apply_compute(enc, base.buffers, &binds.arg_buffers, &group.indirect_resources);
+                }
+                for (slot, _) in &binds.acceleration_structures {
+                    slots.invalidate_buffer(usize::from(base.buffers + slot));
+                }
                 super::ray_query::apply_compute(rec, enc, group, base.buffers, keep)
             },
-            |groups, scratch, keep, _| {
+            |groups, scratch, keep, slots| {
                 let Some(slot) = layout.stages[COMPUTE].sizes_buffer else { return true };
-                pipeline.sized.is_empty()
-                    || super::arg_buffer::upload_compute_sizes(rec, enc, slot, groups, &pipeline.sized, scratch, keep)
+                if pipeline.sized.is_empty() { return true }
+                slots.invalidate_buffer(usize::from(slot));
+                super::arg_buffer::upload_compute_sizes(rec, enc, slot, groups, &pipeline.sized, scratch, keep)
             },
-            |immediates, _| {
+            |immediates, slots| {
                 if let Some(slot) = layout.stages[COMPUTE].immediates_buffer {
+                    slots.invalidate_buffer(usize::from(slot));
                     super::arg_buffer::set_compute_bytes(enc, immediates, usize::from(slot));
                 }
             },
@@ -298,8 +360,8 @@ impl ComputePassInterface for MetalComputePass {
             unsafe { enc.setThreadgroupMemoryLength_atIndex(size as usize, index) };
         }
         self.bindings.on_pipeline_change(relayout, next.layout.immediates);
-        self.keep.push(next.clone());
-        self.pipeline = Some(next.clone());
+        self.keep.retain(next);
+        self.pipeline = Some(Arc::clone(next));
     }
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
         if self.raw.is_some() { self.bindings.set_bind_group(&self.rec, &mut self.keep, index, group, offsets); }

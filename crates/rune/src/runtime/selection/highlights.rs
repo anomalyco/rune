@@ -204,6 +204,7 @@ impl RuntimeCore {
         if !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
         let text_elements: rustc_hash::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
+            if self.tree.node_is_secure(i) { continue; }
             let n = &self.tree.nodes[i];
             let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
             let Some(&at) = text_elements.get(n.path.as_str()) else { continue };
@@ -259,6 +260,8 @@ impl RuntimeCore {
                     press: 0.0,
                     parent: Some(i),
                     caret: None,
+                    preedit_range: None,
+                    single_line_scroll: 0.0,
                     selected: None,
                     level: None,
                     expanded: None,

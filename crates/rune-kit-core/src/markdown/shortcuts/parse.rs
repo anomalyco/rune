@@ -300,7 +300,7 @@ fn ends_with_sep_word(w: &str, word: &str) -> bool {
     }
     prefix.is_empty()
         || prefix.ends_with(['+', '-'])
-        || prefix.chars().last().is_some_and(is_mod_glyph)
+        || prefix.chars().next_back().is_some_and(is_mod_glyph)
 }
 
 /// Splits whitespace-separated tokens while keeping `"Page Up"`, `"Page Down"`, and `"Caps Lock"`

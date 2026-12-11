@@ -30,4 +30,6 @@ mod event_time_tests;
 #[cfg(test)]
 mod map_tests;
 #[cfg(test)]
+mod pressing_change_tests;
+#[cfg(test)]
 mod telemetry_tests;

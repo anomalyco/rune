@@ -373,6 +373,9 @@ impl GrowTrack {
                     if fresh_mount {
                         self.rate = self.raw_rate.min(220.0);
                     }
+                    if let Pace::Climbing { quiet, .. } = &mut self.pace {
+                        *quiet = 0.0;
+                    }
                 }
                 if restart && let Pace::Climbing { restart: r, active, .. } = &mut self.pace {
                     *r = pace::RESTART_DECAY;
@@ -579,7 +582,7 @@ impl GrowTrack {
             match &mut self.pace {
                 Pace::Rest => {
                     let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
-                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, superseded: false };
+                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, quiet: 0.0, superseded: false };
                 }
                 Pace::Climbing { superseded, .. } => *superseded = false,
             }

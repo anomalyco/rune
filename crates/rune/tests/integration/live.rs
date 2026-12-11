@@ -221,7 +221,7 @@ fn pixels_set_wakes_only_the_runtime_showing_it() {
     shown.set_live_visible(true);
     assert_eq!(shown_wakes.load(Ordering::Relaxed), 2);
     shown.frame(0.01);
-    assert_eq!(&shown.images.pages[0].data[..4], &[0; 4], "it draws the latest image once it shows again");
+    assert_eq!(&shown.images.pages[0].data()[..4], &[0; 4], "it draws the latest image once it shows again");
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn repeated_pixel_sets_coalesce_into_one_wake_and_one_upload() {
     assert_eq!(wakes.load(Ordering::Relaxed), 1, "fifty sets between frames wake once");
     rt.frame(0.01);
     assert_eq!(rt.images.pages[0].dirty, Some((0, 1)), "one row upload");
-    assert_eq!(&rt.images.pages[0].data[..8], &[49; 8], "of the latest image");
+    assert_eq!(&rt.images.pages[0].data()[..8], &[49; 8], "of the latest image");
     assert!(!rt.live_pending());
     rt.images.pages[0].dirty = None;
     rt.frame(0.01);

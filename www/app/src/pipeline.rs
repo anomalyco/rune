@@ -132,20 +132,15 @@ impl Pipeline {
 }
 
 /// The centre of each step in a box `w` by `h`, laid out as a row or a column.
-fn centers(w: f32, h: f32, stacked: bool) -> Vec<[f32; 2]> {
+fn centers(w: f32, h: f32, stacked: bool) -> [[f32; 2]; STEPS.len()] {
     let n = STEPS.len() as f32;
-    (0..STEPS.len())
-        .map(|i| {
-            let i = i as f32;
-            if stacked {
-                let step = (h - GAP_COL * (n - 1.0)) / n;
-                [w / 2.0, i * (step + GAP_COL) + step / 2.0]
-            } else {
-                let step = (w - GAP_ROW * (n - 1.0)) / n;
-                [i * (step + GAP_ROW) + step / 2.0, h / 2.0]
-            }
-        })
-        .collect()
+    if stacked {
+        let step = (h - GAP_COL * (n - 1.0)) / n;
+        std::array::from_fn(|i| [w / 2.0, i as f32 * (step + GAP_COL) + step / 2.0])
+    } else {
+        let step = (w - GAP_ROW * (n - 1.0)) / n;
+        std::array::from_fn(|i| [i as f32 * (step + GAP_ROW) + step / 2.0, h / 2.0])
+    }
 }
 
 fn along(c: &[[f32; 2]], p: f32) -> [f32; 2] {

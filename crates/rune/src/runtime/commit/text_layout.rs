@@ -1,8 +1,10 @@
 use super::*;
 
+mod custom_elision;
 mod elision;
 mod leaf_measure;
 
+pub(in crate::runtime) use custom_elision::{clamped_custom, custom_first_line_width, truncated_custom};
 pub(crate) use elision::Elision;
 pub(in crate::runtime) use elision::{clamped, truncated};
 #[cfg(test)]
@@ -182,7 +184,7 @@ pub(in crate::runtime) fn release_kept_layouts(
     taffy: &LayoutEngine,
     text: &mut TextSystem,
     reused: &[memo_reuse::ReusedSpan],
-    released_layouts: &mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
+    released_layouts: &mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
 ) {
     if released_layouts.len() != old.len() {
         released_layouts.clear();
@@ -226,10 +228,16 @@ pub(in crate::runtime) fn release_kept_layouts(
         if !o.has_text() { continue; }
         let laid = o.take_text_layout();
         let Some(was) = o.text_spec() else { continue };
-        if let Some(TextLayout::Single(ref l)) = laid
-            && let Some(lid) = text.layout_id(l)
-        {
-            released_layouts[idx] = Some((o.id, lid));
+        match laid {
+            Some(TextLayout::Single(ref l)) => {
+                if let Some(lid) = text.layout_id(l) {
+                    released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single(lid)));
+                }
+            }
+            Some(TextLayout::Paragraphs(ref p)) if !p.waiting() => {
+                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));
+            }
+            _ => {}
         }
         let Some(next) = nodes.get_mut(now_idx).filter(|n| n.id == o.id) else { continue };
         // A by-paragraph field lays its next text out from this one, keeping the paragraphs

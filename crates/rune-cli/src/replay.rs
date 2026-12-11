@@ -13,7 +13,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::CliError;
-use crate::args::ReplayArgs;
+use crate::args::{ReplayArgs, error_fmt};
 use crate::capture::{MAX_DECODE_BYTES, SemanticDiff, first_semantic_diff, read_file_bounded};
 
 /// Exit code returned when a replay plan omits one or more required external effects.
@@ -81,9 +81,9 @@ pub fn evaluate_plan(
     }
     for (idx, v) in clock.iter().enumerate() {
         if !v.as_f64().is_some_and(|d| d.is_finite() && d >= 0.0) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "effects.clock_dt_s[{idx}] must be finite and non-negative"
-            ));
+            )));
         }
     }
 
@@ -144,7 +144,7 @@ fn len_err(lhs: &str, a: usize, rel: &str, rhs: &str, b: usize) -> String {
 fn parse_actual_revisions_file(raw: &[u8], label: &Path) -> Result<Vec<Value>, CliError> {
     let label = label.display();
     let val: Value = serde_json::from_slice(raw)
-        .map_err(|e| CliError::new(format!("{label}: invalid JSON: {e}")))?;
+        .map_err(|e| error_fmt(format_args!("{label}: invalid JSON: {e}")))?;
     match val {
         Value::Array(arr) => Ok(arr),
         Value::Object(mut obj) => match obj
@@ -152,11 +152,11 @@ fn parse_actual_revisions_file(raw: &[u8], label: &Path) -> Result<Vec<Value>, C
             .or_else(|| obj.remove("actualRevisions"))
         {
             Some(Value::Array(arr)) => Ok(arr),
-            _ => Err(CliError::new(format!(
+            _ => Err(error_fmt(format_args!(
                 "{label}: expected a JSON array or an object with a \"revisions\" array"
             ))),
         },
-        _ => Err(CliError::new(format!(
+        _ => Err(error_fmt(format_args!(
             "{label}: expected a JSON array of semantic snapshots"
         ))),
     }
@@ -182,7 +182,7 @@ fn stdout_err(e: &dyn fmt::Display) -> CliError {
 pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
     let raw = read_file_bounded(&opts.plan, MAX_DECODE_BYTES)?;
     let plan: Value = serde_json::from_slice(&raw)
-        .map_err(|e| CliError::new(format!("{}: invalid JSON: {e}", opts.plan.display())))?;
+        .map_err(|e| error_fmt(format_args!("{}: invalid JSON: {e}", opts.plan.display())))?;
 
     let actual_buf = match &opts.actual_revisions {
         Some(path) => {
@@ -276,4 +276,11 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

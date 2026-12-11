@@ -12,6 +12,7 @@
 //! `Elevation::default()` + field-assignment + `with_input` contract is guarded in
 //! `crates/rune-kit/tests/integration/elevation_compat.rs`.
 
+#[cfg(feature = "media")]
 use rune::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
 use rune::render::{Blend, ClipCurve, LayerSpec};
 use rune::{Color, Family, OpticalSize, RunOptions, ScrollSpec, Span, TextStyle};
@@ -116,6 +117,7 @@ fn span_exhaustive_literal_compiles() {
     assert!(italic);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn byte_frame_exhaustive_literal_compiles() {
     let frame = ByteFrame {
@@ -133,6 +135,7 @@ fn byte_frame_exhaustive_literal_compiles() {
     assert!(planes[1].is_empty());
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn surface_draw_exhaustive_literal_compiles() {
     let draw = SurfaceDraw {

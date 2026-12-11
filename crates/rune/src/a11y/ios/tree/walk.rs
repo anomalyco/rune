@@ -1,0 +1,366 @@
+//! Walks the mirrored tree in reading order and collects UIKit accessibility elements.
+
+use accesskit::{Action, Live, Node, NodeId, Role};
+
+use super::{IosTreeState, WalkAcc, WalkCtx};
+use crate::a11y::ios::{
+    IosCustomAction, IosElement, IosFrame, is_atomic_control, is_internal_text_node,
+    is_item_or_text_container, is_node_actionable, is_scroll_container, is_status_or_meter,
+    mul_affine, non_blank, resolve_hint, resolve_value, scroll_axes_of, supports_activate,
+    traits_for_node, transform_rect,
+};
+use crate::a11y::tree::ANNOUNCER;
+
+impl IosTreeState {
+    pub(super) fn walk(&self, id: NodeId, ctx: WalkCtx, acc: &mut WalkAcc) {
+        if !acc.reachable.insert(id.0) {
+            return;
+        }
+        let Some(node) = self.nodes.get(&id.0) else {
+            return;
+        };
+        if id == ANNOUNCER {
+            return;
+        }
+        let is_focused = self.focus == Some(id);
+        if !ctx.is_root && !is_focused && node.is_hidden() {
+            return;
+        }
+        let role = node.role();
+        if !ctx.is_root && is_internal_text_node(node) {
+            return;
+        }
+
+        // Skip root's scale transform (points -> physical px); UIKit works in logical points.
+        let transform = if ctx.is_root {
+            ctx.transform
+        } else {
+            match node.transform() {
+                Some(local) => mul_affine(ctx.transform, *local),
+                None => ctx.transform,
+            }
+        };
+
+        if !ctx.is_root
+            && matches!(node.live(), Some(Live::Polite | Live::Assertive))
+            && let Some(spoken) = self.resolve_spoken_text(node)
+        {
+            acc.live_now.insert(id.0, spoken);
+        }
+
+        let is_modal_dialog = node.is_modal() && matches!(role, Role::Dialog | Role::AlertDialog);
+        if is_modal_dialog {
+            acc.has_modal = true;
+        }
+        let in_modal = ctx.in_modal || is_modal_dialog;
+
+        let raw_frame = node.bounds().map(|r| transform_rect(ctx.transform, r));
+        let child_clip = if !ctx.is_root && node.clips_children() {
+            match (ctx.clip, raw_frame.filter(|f| !f.is_empty())) {
+                (Some(parent), Some(mine)) => Some(parent.intersect(mine)),
+                (None, Some(mine)) => Some(mine),
+                (parent, None) => parent,
+            }
+        } else {
+            ctx.clip
+        };
+
+        let scroll = if !ctx.is_root && is_scroll_container(node) {
+            let axes = scroll_axes_of(node);
+            if axes.0 || axes.1 {
+                if acc.first_scroll.is_none() {
+                    acc.first_scroll = Some((id, axes));
+                }
+                Some((id, axes))
+            } else {
+                ctx.scroll
+            }
+        } else {
+            ctx.scroll
+        };
+
+        let child_ctx = WalkCtx {
+            transform,
+            clip: child_clip,
+            scroll,
+            in_modal,
+            is_root: false,
+        };
+
+        if ctx.is_root || role == Role::Window {
+            for &child in node.children() {
+                self.walk(child, child_ctx, acc);
+            }
+            return;
+        }
+
+        if is_atomic_control(role) || role == Role::Heading {
+            let has_interactive_desc =
+                self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc);
+            self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+            self.finish_leaf_or_interactive_children(node, child_ctx, has_interactive_desc, acc);
+            return;
+        }
+
+        if role == Role::Label {
+            let has_interactive_desc =
+                self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc);
+            if self.resolve_label(node).is_some() || is_node_actionable(node, is_focused) {
+                self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+            }
+            self.finish_leaf_or_interactive_children(node, child_ctx, has_interactive_desc, acc);
+            return;
+        }
+
+        if matches!(role, Role::Image | Role::Canvas | Role::SvgRoot) {
+            if self.resolve_label(node).is_some()
+                || node.description().is_some_and(non_blank)
+                || is_node_actionable(node, is_focused)
+            {
+                self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+            }
+            self.mark_subtree_reachable(node, &mut acc.reachable);
+            return;
+        }
+
+        if is_item_or_text_container(role) {
+            let actionable = is_node_actionable(node, is_focused);
+            if actionable
+                && !self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc)
+            {
+                self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+                self.mark_subtree_reachable(node, &mut acc.reachable);
+                return;
+            }
+            let before = acc.elements.len();
+            for &child in node.children() {
+                self.walk(child, child_ctx, acc);
+            }
+            if acc.elements.len() == before
+                && (actionable
+                    || self.resolve_label(node).is_some()
+                    || node.value().is_some_and(non_blank))
+            {
+                self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+            }
+            return;
+        }
+
+        if is_status_or_meter(role) {
+            let before = acc.elements.len();
+            if self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc) {
+                for &child in node.children() {
+                    self.walk(child, child_ctx, acc);
+                }
+            }
+            if acc.elements.len() == before
+                && (self.resolve_label(node).is_some()
+                    || node.value().is_some_and(non_blank)
+                    || node.numeric_value().is_some()
+                    || is_node_actionable(node, is_focused))
+            {
+                self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+                self.mark_subtree_reachable(node, &mut acc.reachable);
+            }
+            return;
+        }
+
+        let before = acc.elements.len();
+        for &child in node.children() {
+            self.walk(child, child_ctx, acc);
+        }
+        if acc.elements.len() == before
+            && role != Role::GenericContainer
+            && role != Role::ScrollView
+            && (is_node_actionable(node, is_focused) || self.direct_label(node).is_some())
+        {
+            self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+        }
+    }
+
+    fn finish_leaf_or_interactive_children(
+        &self,
+        node: &Node,
+        child_ctx: WalkCtx,
+        has_interactive_desc: bool,
+        acc: &mut WalkAcc,
+    ) {
+        if has_interactive_desc {
+            for &child in node.children() {
+                self.walk_interactive_only(child, child_ctx, acc);
+            }
+        } else {
+            self.mark_subtree_reachable(node, &mut acc.reachable);
+        }
+    }
+
+    fn walk_interactive_only(&self, id: NodeId, ctx: WalkCtx, acc: &mut WalkAcc) {
+        let Some(node) = self.nodes.get(&id.0) else {
+            return;
+        };
+        let is_focused = self.focus == Some(id);
+        if !is_focused && node.is_hidden() {
+            return;
+        }
+        if is_internal_text_node(node) {
+            acc.reachable.insert(id.0);
+            return;
+        }
+        if is_node_actionable(node, is_focused) || is_atomic_control(node.role()) {
+            self.walk(id, ctx, acc);
+            return;
+        }
+        acc.reachable.insert(id.0);
+        let transform = match node.transform() {
+            Some(local) => mul_affine(ctx.transform, *local),
+            None => ctx.transform,
+        };
+        let next_ctx = WalkCtx { transform, ..ctx };
+        for &child in node.children() {
+            self.walk_interactive_only(child, next_ctx, acc);
+        }
+    }
+
+    fn mark_subtree_reachable(&self, node: &Node, reachable: &mut rustc_hash::FxHashSet<u64>) {
+        for &cid in node.children() {
+            if reachable.insert(cid.0)
+                && let Some(child) = self.nodes.get(&cid.0)
+            {
+                self.mark_subtree_reachable(child, reachable);
+            }
+        }
+    }
+
+    pub(super) fn has_interactive_descendant_cached(
+        &self,
+        id: u64,
+        node: &Node,
+        cache: &mut rustc_hash::FxHashMap<u64, Option<bool>>,
+    ) -> bool {
+        self.has_interactive_descendant_inner(id, node, cache).0
+    }
+
+    fn has_interactive_descendant_inner(
+        &self,
+        id: u64,
+        node: &Node,
+        cache: &mut rustc_hash::FxHashMap<u64, Option<bool>>,
+    ) -> (bool, bool) {
+        match cache.get(&id).copied() {
+            Some(Some(val)) => return (val, false),
+            Some(None) => return (false, true),
+            None => {}
+        }
+        cache.insert(id, None);
+        let (mut found, mut hit_cycle) = (false, false);
+        for &cid in node.children() {
+            let Some(child) = self.nodes.get(&cid.0) else { continue };
+            let is_focused = self.focus == Some(cid);
+            if (!is_focused && child.is_hidden()) || is_internal_text_node(child) {
+                continue;
+            }
+            if is_node_actionable(child, is_focused) || is_atomic_control(child.role()) {
+                found = true;
+                break;
+            }
+            if matches!(cache.get(&cid.0), Some(None)) {
+                hit_cycle = true;
+                continue;
+            }
+            let (sub_found, sub_cycle) = self.has_interactive_descendant_inner(cid.0, child, cache);
+            if sub_found {
+                found = true;
+                break;
+            }
+            hit_cycle |= sub_cycle;
+        }
+        if found || !hit_cycle {
+            cache.insert(id, Some(found));
+        } else {
+            cache.remove(&id);
+        }
+        (found, hit_cycle)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_element(
+        &self,
+        id: NodeId,
+        node: &Node,
+        raw_frame: Option<IosFrame>,
+        clip: Option<IosFrame>,
+        scroll: Option<(NodeId, (bool, bool))>,
+        in_modal: bool,
+        is_focused: bool,
+        acc: &mut WalkAcc,
+    ) {
+        let frame = match (raw_frame, clip) {
+            (Some(f), Some(c)) if !f.is_empty() && !c.is_empty() => {
+                let clipped = f.intersect(c);
+                if clipped.is_empty() {
+                    if !is_focused {
+                        return;
+                    }
+                    c
+                } else {
+                    clipped
+                }
+            }
+            (Some(f), _) => f,
+            (None, _) => IosFrame::default(),
+        };
+
+        let disabled = node.is_disabled();
+        let label = self.resolve_label(node);
+        let value = resolve_value(node, label.as_deref());
+        let hint = resolve_hint(node, label.as_deref(), value.as_deref());
+        let traits = traits_for_node(node);
+        let activatable = !disabled && supports_activate(node);
+        let adjustable = !disabled
+            && (node.supports_action(Action::Increment)
+                || node.supports_action(Action::Decrement));
+
+        let custom_actions = if disabled {
+            Vec::new()
+        } else {
+            node.custom_actions()
+                .iter()
+                .map(|a| IosCustomAction {
+                    id: a.id,
+                    name: a.description.clone(),
+                })
+                .collect()
+        };
+
+        let user_input_labels = label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()])
+            .unwrap_or_default();
+
+        let (scroll_container, scroll_axes) = match scroll {
+            Some((sid, axes)) => (Some(sid), axes),
+            None => (None, (false, false)),
+        };
+
+        acc.elements.push(IosElement {
+            node_id: id,
+            role: node.role(),
+            identifier: node.author_id().map(str::to_owned),
+            label,
+            value,
+            hint,
+            user_input_labels,
+            traits,
+            frame,
+            activatable,
+            adjustable,
+            custom_actions,
+            scroll_container,
+            scroll_axes,
+            in_modal,
+            focused: is_focused,
+        });
+    }
+}

@@ -140,13 +140,11 @@ impl RuntimeCore {
         text
     }
 
-    /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a direct child),
-    /// excluding dialogs (`"dialog"`) and select listboxes (`"listbox"`).
+    /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a non-modal direct
+    /// child of a wrapper), excluding dialogs (`"dialog"`, `"alertdialog"`) and select listboxes
+    /// (`"listbox"`).
     pub(in crate::runtime) fn is_menu_modal(&self, i: usize) -> bool {
-        let menu = |j: usize| self.tree.nodes.get(j).is_some_and(|n| n.role() == "menu");
-        menu(i) || (i.saturating_add(1)..self.tree.nodes.len())
-            .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
-            .any(|j| self.tree.nodes[j].parent() == Some(i) && menu(j))
+        focus::is_menu_modal_node(&self.tree.nodes, i)
     }
 
     /// The live modal that becomes active if `modal` closes, if any (for nested-modal repost checks).
@@ -287,6 +285,7 @@ impl RuntimeCore {
         held.click_slop = self.tree.nodes[di].handlers.click_slop.filter(|_| !touch);
         held.touch = touch;
         self.pointer.hold_press(held);
+        self.begin_pressing_observer();
         true
     }
 

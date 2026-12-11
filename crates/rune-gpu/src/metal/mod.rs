@@ -365,6 +365,8 @@ macro_rules! send_sync {
 pub(crate) use send_sync;
 
 /// What a call this backend doesn't implement says, naming the way back to wgpu.
+#[cold]
+#[inline(never)]
 fn unsupported_message(what: std::fmt::Arguments<'_>) -> String {
     format!("Rune's Metal backend doesn't support {what}; draw with wgpu instead: App::gpu_backend(GpuBackend::Wgpu) or RUNE_GPU_BACKEND=wgpu")
 }

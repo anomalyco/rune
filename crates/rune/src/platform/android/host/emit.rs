@@ -278,7 +278,15 @@ pub(super) fn dispatch_with_target(
                                     guard.host.surface = None;
                                     guard.host.stack.drop_renderers();
                                 }
-                                eprintln!("rune: android surface attach failed: {err}");
+                                let msg = format!("android surface attach failed: {err}");
+                                eprintln!("rune: {msg}");
+                                rune_core::diagnostic::emit(
+                                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                                    rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                    None,
+                                    &msg,
+                                );
                             }
                         }
                     }

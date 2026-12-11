@@ -345,7 +345,7 @@ pub(crate) fn hide_reset(
     rt.set_key_modifier_state(crate::KeyModifierState::default());
     rt.cancel_pointer();
     rt.finish_composition();
-    rt.keys_lost();
+    rt.keys_lost_without_app();
 }
 
 /// Samples OS accessibility preferences (reduced motion, contrast theme, increased contrast,
