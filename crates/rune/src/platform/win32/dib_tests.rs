@@ -275,7 +275,7 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
         GdiFlush();
     }
 
-    // Verify the destination DC has no leftover application clip region after RestoreDC.
+    // Verify the destination DC has no leftover application clip region after SelectClipRgn(null).
     // SAFETY: `CreateRectRgn` yields a probe `HRGN` for `GetClipRgn`, freed immediately after.
     let has_clip = unsafe {
         let probe = CreateRectRgn(0, 0, 1, 1);
@@ -284,7 +284,7 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
         DeleteObject(probe);
         res
     };
-    assert_eq!(has_clip, 0, "RestoreDC must clear the temporary clip region");
+    assert_eq!(has_clip, 0, "SelectClipRgn(dst, null) must clear the temporary clip region");
 
     // Verify every pixel: inside r0 or r1 must equal src_px, everywhere else (including inside
     // the union bounding box) must remain untouched dst_px.
@@ -330,7 +330,7 @@ fn gdi_try_clipped_blit_distinguishes_clip_setup_fallback_from_bitblt_failure() 
     };
     assert_eq!(blit_fail, super::ClipOutcome::Failed);
 
-    // Verify `RestoreDC` still cleared the temporary clip region after `BitBlt` failure.
+    // Verify `ClipGuard` (`SelectClipRgn(dst, null)`) still cleared the clip region after `BitBlt` failure.
     // SAFETY: `CreateRectRgn` yields a probe `HRGN` for `GetClipRgn`, freed immediately after.
     let has_clip = unsafe {
         let probe = CreateRectRgn(0, 0, 1, 1);
@@ -339,7 +339,7 @@ fn gdi_try_clipped_blit_distinguishes_clip_setup_fallback_from_bitblt_failure() 
         DeleteObject(probe);
         res
     };
-    assert_eq!(has_clip, 0, "RestoreDC must clear the clip region even when BitBlt fails");
+    assert_eq!(has_clip, 0, "SelectClipRgn(dst, null) must clear the clip region even when BitBlt fails");
 }
 
 #[test]
@@ -784,4 +784,6 @@ fn gdi_detached_front_dib_lazily_binds_dc_and_copies_pixels() {
         GdiFlush();
     }
     assert_eq!(dst.bytes_ref(), front.bytes_ref());
+    front.detach_dc();
+    assert!(front.dc().is_null(), "detach_dc must release the worker-owned memory DC cleanly");
 }

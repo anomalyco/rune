@@ -105,8 +105,13 @@ impl Host {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
                 super::super::render::poll_subtree_captures(self);
+                #[cfg(target_os = "macos")]
+                let wake_redraw = self.drain_native_view_focus();
+                #[cfg(target_os = "windows")]
+                let wake_redraw = self.drain_native_view_focus()
+                    | self.win.as_mut().is_some_and(Win::take_cpu_present_failed_wake);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                if self.drain_native_view_focus() {
+                if wake_redraw {
                     self.reset_frame_hold();
                     if let Some(w) = self.win.as_mut() {
                         crate::window::Presented::invalidate(&mut w.presented);

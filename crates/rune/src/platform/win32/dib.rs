@@ -412,6 +412,22 @@ impl Dib {
         }
     }
 
+    /// Deselects `self.bitmap` and deletes `self.dc` on the calling thread while leaving the
+    /// process-owned `HBITMAP` and persistent `HRGN`s intact for safe cross-thread drop or
+    /// `free_later`.
+    pub(super) fn detach_dc(&mut self) {
+        if !self.dc.is_null() {
+            // SAFETY: `self.dc` and `self.old` belong exclusively to `self`; deselecting
+            // `self.bitmap` before `DeleteDC` releases the memory DC on its owning thread.
+            unsafe {
+                SelectObject(self.dc, self.old);
+                DeleteDC(self.dc);
+            }
+            self.dc = std::ptr::null_mut();
+            self.old = std::ptr::null_mut();
+        }
+    }
+
     /// Whether a client area of `size` fits in it.
     pub(crate) fn fits(&self, size: (u32, u32)) -> bool {
         size.0 <= self.width && size.1 <= self.height
@@ -493,7 +509,7 @@ impl Dib {
         let Some(window) = (unsafe { WindowDc::get(hwnd) }) else {
             return PresentOutcome::Failed;
         };
-        let blitted = match plan {
+        let mut blitted = match plan {
             damage::BlitPlan::Empty => return empty,
             damage::BlitPlan::Bounds(bounds) => {
                 // SAFETY: `window` and `src_dc` are valid DCs and `bounds` fits inside `self`.
@@ -516,9 +532,10 @@ impl Dib {
         };
         if flush_gdi {
             // SAFETY: flushes this thread's GDI batch before releasing `WindowDc` so the kernel
-            // finishes reading `self`'s DIB section before the UI thread mutates `front`.
-            unsafe {
-                GdiFlush();
+            // finishes reading `self`'s DIB section before the UI thread mutates `front`. A zero
+            // return signals a batched GDI error and triggers full synchronous recovery.
+            if unsafe { GdiFlush() } == 0 {
+                blitted = false;
             }
         }
         if blitted { PresentOutcome::Blitted } else { PresentOutcome::Failed }
@@ -574,13 +591,10 @@ pub(crate) enum Blit<'a> {
 #[cfg(target_os = "windows")]
 impl Drop for Dib {
     fn drop(&mut self) {
-        // SAFETY: `self.dc` (when created) and `self.bitmap` are ours; the bitmap leaves the DC
-        // before both go. `self.clip_rgns` drops next and deletes any lazily created `HRGN`s.
+        self.detach_dc();
+        // SAFETY: `self.bitmap` is deselected from any DC and belongs exclusively to `self`;
+        // `self.clip_rgns` drops next and deletes any lazily created `HRGN`s.
         unsafe {
-            if !self.dc.is_null() {
-                SelectObject(self.dc, self.old);
-                DeleteDC(self.dc);
-            }
             DeleteObject(self.bitmap);
         }
     }

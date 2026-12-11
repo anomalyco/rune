@@ -42,14 +42,14 @@ use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_si
 pub(in crate::window) struct Cpu {
     buffer: Buffer,
     /// Off-thread double-DIB GDI presenter (`front` DIB + `PresentWorker`).
-    presenter: AsyncPresenter,
+    pub(super) presenter: AsyncPresenter,
     pub(super) painter: CpuPainter,
     /// What the window has of the buffer.
     pub(super) shown: Shown,
     /// `scale_factor() as f32` bits at the last copied frame, so DPI changes always blit whole.
     shown_scale_bits: u32,
     /// Whether the DIB backing was missing, newly created, or replaced since the last full blit.
-    backing_lost: bool,
+    pub(super) backing_lost: bool,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
     show: Option<bool>,
     /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
@@ -385,7 +385,7 @@ impl Host {
         let native = {
             let mode = SurfaceMode::Cpu {
                 cpu: Cpu {
-                    buffer, presenter: AsyncPresenter::default(), painter, shown: Shown::Nothing,
+                    buffer, presenter: AsyncPresenter::with_wake({ let h = self.native_handle.clone(); Arc::new(move || h.send(WakeEvent::App)) }), painter, shown: Shown::Nothing,
                     shown_scale_bits: scale.to_bits(), backing_lost: false, show: Some(focus),
                     last_frame: CpuLastFrame::None, needs_gpu_log: NeedsGpuLogGate::default(),
                 },
@@ -662,8 +662,9 @@ impl CpuFrameBackend for Win32CpuFrame {
                     }
                     return RenderPrep::Abort;
                 }
-                // The CPU held its previous frame for this handover turn, so do not leave
-                // handover paused waiting for CPU input draws: let gpu_draws_same_frame run now.
+                // The CPU held its previous frame for this handover turn, so drain any in-flight
+                // async GDI present before `gpu_draws_same_frame` / handover commit runs.
+                cpu.presenter.shutdown_free_later();
                 unpause_handover(host.win.as_mut());
                 RenderPrep::Ready(None)
             }
@@ -676,7 +677,7 @@ impl CpuFrameBackend for Win32CpuFrame {
         let (width, height) = (l.config.width, l.config.height);
         let scale_bits = (l.window.scale_factor() as f32).to_bits();
         let minimized = l.minimized();
-        let allow_async = !state.resizing && matches!(l.native.mode, SurfaceMode::Cpu { .. });
+        let allow_async = !state.resizing && !host.app.rt().has_pending_after_presented() && matches!(l.native.mode, SurfaceMode::Cpu { .. });
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return false };
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         if cpu.presenter.collect_completed() { cpu.backing_lost = true; }
@@ -690,9 +691,8 @@ impl CpuFrameBackend for Win32CpuFrame {
                 (width, height), state.owed, cpu.shown_scale_bits != scale_bits, cpu.backing_lost, upload.present_rects,
                 |blit| {
                     let Some(hwnd) = crate::platform::win32::hwnd(&l.window) else { return PresentOutcome::Failed };
-                    let is_all = matches!(blit, Blit::All);
-                    let out = presenter.present_frame(dib, hwnd, (width, height), blit, &upload, allow_async);
-                    if out == PresentOutcome::Blitted && is_all { full_copied_hwnd = Some(hwnd); }
+                    let (out, full_blitted) = presenter.present_frame(dib, hwnd, (width, height), blit, &upload, allow_async);
+                    if full_blitted { full_copied_hwnd = Some(hwnd); }
                     out
                 },
             );
