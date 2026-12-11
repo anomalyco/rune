@@ -297,6 +297,44 @@ fn bounded_max_stall_still_unlocks_creeping_pointer_on_sibling() {
 }
 
 #[test]
+fn alternating_jitter_on_sibling_still_switches_after_max_stall() {
+    let mut rt = mount(AimState::default());
+    let exp = rect(&rt, "export");
+    let start = (exp[0] + exp[2] * 0.15, exp[1] + exp[3] * 0.5);
+    open_export_at(&mut rt, start.0, start.1);
+
+    let share = rect(&rt, "share");
+    let base_x = share[0] + share[2] * 0.55;
+    let y = share[1] + share[3] * 0.5;
+    // Land on sibling submenu row `share`, then arm aim-cone grace with a horizontal move toward
+    // the open submenu before the initial 100 ms switch delay fires.
+    rt.pointer_move(base_x - 2.0, y);
+    rt.frame(0.02);
+    rt.pointer_move(base_x, y);
+    rt.frame(0.02);
+    assert!(rt.state.export_open);
+    assert!(!rt.state.share_open);
+
+    // Alternate Away (-2 pt) and TowardSubmenu (+2 pt) before each 40 ms frame (1.4 s total).
+    // Even though each Away clears `grace_until`, `lock_started` stays monotonic so the sibling
+    // switches once `AIM_MAX_STALL` (1 s) elapses.
+    for step in 1..=35 {
+        rt.pointer_move(base_x - 2.0, y);
+        rt.pointer_move(base_x, y);
+        rt.frame(0.04);
+        if step <= 6 {
+            assert!(
+                rt.state.export_open && !rt.state.share_open,
+                "jitter inside original AIM_MAX_STALL stays on export during normal grace ({step})",
+            );
+        }
+    }
+    assert!(!rt.state.export_open, "alternating jitter must not reset AIM_MAX_STALL indefinitely");
+    assert!(rt.state.share_open, "sibling submenu must open once AIM_MAX_STALL elapses");
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}
+
+#[test]
 fn safe_triangle_state_is_isolated_across_runtimes_on_same_thread() {
     let mut rt_a = mount(AimState::default());
     let mut rt_b = mount(AimState::default());

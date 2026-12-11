@@ -230,7 +230,10 @@ impl MenuAimStore {
             }
             MoveIntent::NeutralInCone => {}
             MoveIntent::Away => {
-                entry.lock_started = None;
+                // Keep `lock_started` monotonic across transient `Away` jitter while the pointer
+                // remains outside the submenu so alternating `Away`/`TowardSubmenu` moves cannot
+                // reset `AIM_MAX_STALL`. It clears only when the submenu closes, changes, or the
+                // pointer enters the submenu.
                 entry.grace_until = None;
             }
         }
@@ -255,7 +258,6 @@ impl MenuAimStore {
             Some(Duration::from_secs_f64(remaining).max(MIN_DEFER))
         } else {
             entry.grace_until = None;
-            entry.lock_started = None;
             None
         }
     }
@@ -320,16 +322,63 @@ mod tests {
         // Rest timeout expires at 1.05 + 0.10 = 1.15.
         assert_eq!(store.remaining_grace("file", "export-sub", 1.16), None);
 
+        // Closing and re-opening the submenu resets `lock_started` for a fresh aim sequence.
+        store.sync_open_sub("file", None);
+        store.sync_open_sub("file", Some("export-sub"));
+
         // Continuous tiny steps still hit the bounded max-stall cap.
         let mut x = 60.0;
         let mut t = 2.0;
-        store.record_pointer_move("file", None, [x, 72.0], t);
-        for _ in 0..25 {
+        store.record_pointer_move("file", None, [x, 80.0], t);
+        for step in 0..25 {
             x += 1.0;
             t += 0.05;
             store.record_pointer_move("file", None, [x, 80.0], t);
+            if step == 4 {
+                assert!(store.remaining_grace("file", "export-sub", t + 0.01).is_some());
+            }
         }
         // Started at 2.05 -> max stall caps at 3.05, so at t = 3.25 grace is gone.
         assert_eq!(store.remaining_grace("file", "export-sub", t), None);
+    }
+
+    #[test]
+    fn aim_store_jitter_cannot_reset_max_stall_until_submenu_entered_or_changed() {
+        let mut store = MenuAimStore::default();
+        store.record_layout("file", [20.0, 40.0, 160.0, 220.0]);
+        store.record_layout("export-sub", [180.0, 60.0, 160.0, 120.0]);
+        store.sync_open_sub("file", Some("export-sub"));
+
+        // Initial diagonal move arms `lock_started` at t = 1.05 (cap = 2.05).
+        store.record_pointer_move("file", None, [60.0, 90.0], 1.0);
+        store.record_pointer_move("file", None, [90.0, 95.0], 1.05);
+        assert!(store.remaining_grace("file", "export-sub", 1.08).is_some());
+
+        // Alternate Away (-2 pt) and TowardSubmenu (+2 pt) every 30 ms for > 1 s.
+        // Each Away clears `grace_until` without resetting `lock_started`.
+        let mut t = 1.05;
+        for step in 0..20 {
+            t += 0.03;
+            store.record_pointer_move("file", None, [88.0, 95.0], t);
+            assert_eq!(store.remaining_grace("file", "export-sub", t), None);
+
+            t += 0.03;
+            store.record_pointer_move("file", None, [90.0, 95.0], t);
+            if step < 14 {
+                assert!(
+                    store.remaining_grace("file", "export-sub", t + 0.01).is_some(),
+                    "jitter should still defer before original AIM_MAX_STALL at step {step} (t={t:.2})",
+                );
+            }
+        }
+        // By step 19, t = 2.25 > 2.05 -> original 1 s cap is exhausted.
+        assert_eq!(store.remaining_grace("file", "export-sub", t), None);
+
+        // Entering the submenu resets `lock_started` on the parent menu.
+        store.record_pointer_move("export-sub", Some("file"), [200.0, 95.0], 3.0);
+        assert_eq!(store.remaining_grace("file", "export-sub", 3.0), None);
+        store.record_pointer_move("file", None, [80.0, 95.0], 3.05);
+        store.record_pointer_move("file", None, [100.0, 95.0], 3.10);
+        assert!(store.remaining_grace("file", "export-sub", 3.12).is_some());
     }
 }
