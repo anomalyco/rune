@@ -33,7 +33,7 @@ pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>, supported: &[
 
 /// Non-generic body of [`negotiate`], compiled once for every caller's iterator.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn negotiate_inner<'a>(preferred: &mut dyn Iterator<Item = &'a str>, supported: &[&str]) -> Option<usize> {
+fn negotiate_inner(preferred: &mut dyn Iterator<Item = &str>, supported: &[&str]) -> Option<usize> {
     let expander = LocaleExpander::new_extended();
     let parse = |tag: &str| {
         let raw = Locale::try_from_str(&normalize_tag_sep(tag)).ok()?.id;
@@ -65,7 +65,7 @@ fn negotiate_inner<'a>(preferred: &mut dyn Iterator<Item = &'a str>, supported: 
 /// Non-generic body of [`negotiate`] on browser `wasm32-unknown-unknown`, expanding likely
 /// subtags via `new Intl.Locale(tag).maximize()`.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn negotiate_inner<'a>(preferred: &mut dyn Iterator<Item = &'a str>, supported: &[&str]) -> Option<usize> {
+fn negotiate_inner(preferred: &mut dyn Iterator<Item = &str>, supported: &[&str]) -> Option<usize> {
     use crate::web_intl::{MaximizedTag, parse_maximized_tag};
 
     let targets: Vec<Option<MaximizedTag>> = supported.iter().copied().map(parse_maximized_tag).collect();
