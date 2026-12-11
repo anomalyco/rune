@@ -274,6 +274,7 @@ impl ApplicationHandler<Wake> for Browser {
                 if self.islands.should_exit_loop() { event_loop.exit(); }
                 return;
             }
+            Wake::SyncTimer => return,
             _ => {}
         }
         if self.shared.quitting.load(Ordering::Acquire) {
@@ -352,7 +353,7 @@ impl ApplicationHandler<Wake> for Browser {
                 if self.resize_redraw.fired() { self.redraw(event_loop); }
                 return;
             }
-            Wake::Islands | Wake::SyncGroup(_) | Wake::SyncUrl | Wake::IslandResizeRedraw(_) => return,
+            Wake::Islands | Wake::SyncGroup(_) | Wake::SyncUrl | Wake::IslandResizeRedraw(_) | Wake::SyncTimer => return,
         }
         let Some(window) = self.window.as_ref() else { return };
         let (mut should_end, mut needs_redraw, mut newly_queued) = (false, false, Vec::new());
@@ -412,9 +413,19 @@ impl ApplicationHandler<Wake> for Browser {
             return;
         }
         if matches!(event, WindowEvent::Focused(_)) { return; }
+        if let WindowEvent::Occluded(occluded) = event {
+            self.occluded = occluded;
+            if let Some(r) = &mut *self.running.borrow_mut() {
+                r.note_occluded(occluded);
+            }
+            return;
+        }
         if matches!(event, WindowEvent::RedrawRequested)
             && let Some(r) = &mut *self.running.borrow_mut()
         {
+            if !self.occluded && self.shared.is_visible() {
+                r.note_occluded(false);
+            }
             r.note_redraw_delivered();
         }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
@@ -448,9 +459,6 @@ impl ApplicationHandler<Wake> for Browser {
                 r.resize_surface(window, window.inner_size(), scale_factor as f32);
                 self.resize_redraw.resized();
             }
-            WindowEvent::Occluded(occluded) => {
-                r.note_occluded(occluded);
-            }
             WindowEvent::ThemeChanged(theme) => { let dark = theme == winit::window::Theme::Dark; r.frame_touch.mark_full(); r.app.rt_mut().set_system_dark(dark); r.in_canvas.manager.set_system_dark(dark); r.request_redraw(window); }
             _ => {}
         }
@@ -475,7 +483,7 @@ impl ApplicationHandler<Wake> for Browser {
         crate::cursor::os::make_pending(event_loop);
         // Channels the app serves with `task::serve` get their turn after the handlers that fed them.
         crate::task::pump();
-        let mut earliest: Option<(Instant, u64)> = None;
+        let mut earliest: Option<Instant> = None;
         let mut needs_redraw = false;
         {
             let running = self.running.try_borrow_mut();
@@ -501,24 +509,23 @@ impl ApplicationHandler<Wake> for Browser {
                         }
                     }
                     web_math::raf_wake::CanvasWakeAction::WaitUntil(target) => {
-                        let at = wall_start + Duration::from_secs_f64(target.max(0.0));
-                        earliest = Some((at, target.to_bits()));
+                        earliest = Some(wall_start + Duration::from_secs_f64(target.max(0.0)));
                     }
                 }
             }
         }
         if needs_redraw && let Some(window) = &self.window { window.request_redraw(); }
-        if let Some((at, target)) = self.islands.earliest_deadline()
-            && earliest.is_none_or(|(best, _)| at < best)
+        if let Some(at) = self.islands.earliest_deadline()
+            && earliest.is_none_or(|best| at < best)
         {
-            earliest = Some((at, target.to_bits()));
+            earliest = Some(at);
         }
-        let (flow, waiting) = match earliest {
-            Some((at, bits)) => (ControlFlow::WaitUntil(crate::time::for_winit(at)), Some(bits)),
-            None => (ControlFlow::Wait, None),
+        let flow = match earliest {
+            Some(at) => ControlFlow::WaitUntil(crate::time::for_winit(at)),
+            None => ControlFlow::Wait,
         };
-        if self.waiting != waiting || waiting.is_none() && !matches!(event_loop.control_flow(), ControlFlow::Wait) {
-            self.waiting = waiting;
+        if self.waiting != earliest || earliest.is_none() && !matches!(event_loop.control_flow(), ControlFlow::Wait) {
+            self.waiting = earliest;
             event_loop.set_control_flow(flow);
         }
     }
@@ -528,7 +535,7 @@ impl ApplicationHandler<Wake> for Browser {
         if self.terminal.failed() { return; }
         if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
             let covered = self.running.borrow().as_ref().is_some_and(|r| {
-                web_math::web_wake_covered(!self.shared.is_visible(), r.suspended)
+                web_math::raf_wake::web_timer_wake_covered(r.raf_wake, !self.shared.is_visible(), r.suspended)
             });
             if covered {
                 self.covered_wake(event_loop);

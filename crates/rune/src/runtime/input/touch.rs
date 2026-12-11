@@ -170,6 +170,11 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn touching(&self) -> bool { self.pointer.touching() }
 
+    /// Whether a touch finger is active or a touch down/up event is being processed now.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_touch_input(&self) -> bool { self.pointer.is_touch_input() }
+
     /// Whether the runtime is strictly inside an active single-finger touch-scroll pan
     /// (`Mode::Pan` + `TouchScroll::Dragging` on the same viewport) with no drag, selection,
     /// edge-drag, pinch, raw touch contact, gesture arena contact, or uncancelled press capture.

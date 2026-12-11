@@ -7,7 +7,9 @@
 
 use rune_motion::{NodeId, Vec2};
 
-use crate::present::{ArmedPoseLayer, PosePlan, PoseRejectReason, PresentBridge};
+use crate::present::{
+    ArmedPoseLayer, PosePlan, PoseRejectReason, PresentBridge, PropertyUpdate, RetainedLayerId,
+};
 use crate::runtime::scroll_mode::{self, Event as ModeEvent, ScrollMode};
 use crate::runtime::scroll_nudge::Nudge;
 use crate::runtime::scroll_touch::TouchScroll;
@@ -16,12 +18,21 @@ use crate::runtime::{AnimSource, RuntimeCore, SCROLL_DECAY, XMotion};
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 struct CoastPoseRollback {
     id: NodeId,
+    layer_id: RetainedLayerId,
+    prev_offset: Vec2,
+    delta: Vec2,
     clock: f64,
     offset_y: f64,
     mode: ScrollMode,
     offset_x: f64,
     x_motion: XMotion,
     hand: Nudge,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+struct CoastPoseStep {
+    rollback: CoastPoseRollback,
+    deferred_hand: Option<(NodeId, f64)>,
 }
 
 impl RuntimeCore {
@@ -140,7 +151,12 @@ impl RuntimeCore {
     }
 
     /// Returns `true` when `armed` is driven strictly by one in-bounds touch-coasting fling with
-    /// zero other animating sources, scroll viewports, overscroll, observers, or virtual lists.
+    /// zero other animating sources, scroll viewports, overscroll, or scroll observers.
+    ///
+    /// Note: `virtual_rows` viewports admit active finger pans (`TouchScroll::Dragging`) via
+    /// `verify_armed_virtual_window_live`, while post-lift `TouchScroll::Coasting` fails closed
+    /// here (via `viewport_allows_pose_only_scroll` / `structural_virtual_list_for_viewport`) so
+    /// virtual rows remount seamlessly across fling coasts.
     pub(super) fn can_pose_only_touch_coast(&self, armed: &ArmedPoseLayer) -> bool {
         let Some(TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() else {
             return false;
@@ -221,7 +237,6 @@ impl RuntimeCore {
     }
 
     /// Whether an active touch-scroll fling is currently coasting and animating.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn touch_coast_animating(&self) -> bool {
         matches!(
@@ -233,9 +248,11 @@ impl RuntimeCore {
     /// Like [`Self::step_retained_pose_only`], also advancing a single armed touch-coasting scroll
     /// viewport directly onto the retained pose when no wheel/presenter frame is already pending.
     ///
-    /// Fail-closed and atomic: if preflight fails (edge contact, settle, painted-coverage exit,
-    /// or `step_retained_pose_only` rejection), restores `ScrollState` and `self.clock` verbatim
-    /// so the caller's same-frame `Full` fallback steps cleanly with zero double-advance.
+    /// Fail-closed and atomic: if a touch fling is active while the presenter already has
+    /// independent pending work, or if preflight / `step_retained_pose_only` fails (edge contact,
+    /// settle, virtual-window check, painted-coverage exit, or generation/binding change),
+    /// restores `ScrollState`, `self.clock`, `scroll_hold_wake`, and `PresentBridge` verbatim so
+    /// the caller's same-frame `Full` fallback steps cleanly with zero double-advance.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn step_retained_pose_only_with_coast(
         &mut self,
@@ -244,29 +261,41 @@ impl RuntimeCore {
         atlas_epoch: u64,
         binding_epoch: u64,
     ) -> Result<PosePlan, PoseRejectReason> {
+        let touch_coasting = self.touch_coast_animating();
         let already_ready = self
             .paint
             .present
             .as_deref()
             .is_some_and(PresentBridge::can_take_pose_only_frame);
+        if touch_coasting && already_ready {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+        }
         if already_ready {
             return self.step_retained_pose_only(target_size_px, atlas_epoch, binding_epoch);
         }
-        let Some(rollback) = self.advance_touch_coast_for_pose(dt_s)? else {
+        let Some(step) = self.advance_touch_coast_for_pose(dt_s)? else {
             return Err(PoseRejectReason::NoArmedLayer);
         };
         let res = self.step_retained_pose_only(target_size_px, atlas_epoch, binding_epoch);
-        if res.is_err() {
-            self.rollback_touch_coast_pose(rollback);
+        match res {
+            Ok(plan) => {
+                if let Some((id, next_clock)) = step.deferred_hand {
+                    self.note_hand_scroll_frame(id, next_clock);
+                }
+                Ok(plan)
+            }
+            Err(reason) => {
+                self.rollback_touch_coast_pose(step.rollback, reason, true);
+                Err(reason)
+            }
         }
-        res
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     fn advance_touch_coast_for_pose(
         &mut self,
         dt_s: f64,
-    ) -> Result<Option<CoastPoseRollback>, PoseRejectReason> {
+    ) -> Result<Option<CoastPoseStep>, PoseRejectReason> {
         let Some(armed) = self
             .paint
             .present
@@ -285,7 +314,8 @@ impl RuntimeCore {
         if !dt_s.is_finite() || dt_s < 0.0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        let dt = (dt_s * f64::from(self.time_scale)) as f32;
+        let clamped_dt_s = dt_s.min(crate::frame::clock::MAX_GAP);
+        let dt = (clamped_dt_s * f64::from(self.time_scale)) as f32;
         if !dt.is_finite() || dt < 0.0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
@@ -311,8 +341,23 @@ impl RuntimeCore {
         } else {
             (prev_x, next_axis)
         };
+        let prev_offset = Vec2::new(prev_x as f32, prev_y as f32);
         let new_offset = Vec2::new(next_x as f32, next_y as f32);
         let delta = Vec2::new((next_x - prev_x) as f32, (next_y - prev_y) as f32);
+        if let Err(reason) = self.verify_armed_virtual_window_live(&armed, Some((next_x, next_y))) {
+            if let Some(bridge) = self.paint.present.as_deref_mut() {
+                bridge.record_pose_wheel_frame();
+                if reason == PoseRejectReason::OutsidePaintedCoverage {
+                    bridge.request_same_gesture_rearm();
+                } else {
+                    bridge.clear_lazy_pose_arm();
+                }
+                let auth =
+                    (reason == PoseRejectReason::OutsidePaintedCoverage).then_some(new_offset);
+                let _ = bridge.invalidate_pose(reason, auth, delta);
+            }
+            return Err(reason);
+        }
         if !armed
             .painted_coverage
             .covers_scroll_offset(new_offset, armed.base_bounds.size())
@@ -333,16 +378,20 @@ impl RuntimeCore {
         let next_clock = if self.wall_start.is_some() {
             self.now_clock().max(prev_clock)
         } else {
-            prev_clock + dt_s
+            prev_clock + clamped_dt_s
         };
         let moved = (next_x - prev_x).abs() > 1e-6 || (next_y - prev_y).abs() > 1e-6;
         let track_hand = self.tracks_hand_scroll_hover();
+        let deferred_hand = (moved && track_hand && dt > 0.0).then_some((id, next_clock));
         let rollback = {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 return Err(PoseRejectReason::NoArmedLayer);
             };
             let rollback = CoastPoseRollback {
                 id,
+                layer_id: armed.layer_id,
+                prev_offset,
+                delta,
                 clock: prev_clock,
                 offset_y: prev_y,
                 mode: st.mode,
@@ -372,21 +421,49 @@ impl RuntimeCore {
             } else {
                 st.mode = st.mode.to_momentum(next_v);
             }
+            if deferred_hand.is_some() {
+                st.hand_moved(next_clock);
+            }
             rollback
         };
         self.clock = next_clock;
-        if moved && track_hand && dt > 0.0 {
-            self.note_hand_scroll_frame(id, next_clock);
-        }
         if !self.route_wheel_to_retained_pose(id, new_offset, delta, moved) {
-            self.rollback_touch_coast_pose(rollback);
+            self.rollback_touch_coast_pose(
+                rollback,
+                PoseRejectReason::OutsidePaintedCoverage,
+                false,
+            );
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
-        Ok(Some(rollback))
+        Ok(Some(CoastPoseStep {
+            rollback,
+            deferred_hand,
+        }))
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    fn rollback_touch_coast_pose(&mut self, rb: CoastPoseRollback) {
+    fn sync_scroll_hold_wake(&mut self) {
+        let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
+            .then(|| self.scroll.wheel_phased_hover_hold_due(self.now_clock()))
+            .flatten();
+        let earliest_hold_due = self
+            .scroll
+            .scrolls
+            .values()
+            .flat_map(|st| [st.nudge.due(), st.hand.due()])
+            .flatten()
+            .chain(phased_hold_due)
+            .min_by(f64::total_cmp);
+        self.wake_for_scroll_hold(earliest_hold_due);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    fn rollback_touch_coast_pose(
+        &mut self,
+        rb: CoastPoseRollback,
+        reason: PoseRejectReason,
+        revert_bridge_delta: bool,
+    ) {
         self.clock = rb.clock;
         if let Some(st) = self.scroll.scrolls.get_mut(&rb.id) {
             st.offset = rb.offset_y;
@@ -394,6 +471,22 @@ impl RuntimeCore {
             st.x.offset = rb.offset_x;
             st.x.motion = rb.x_motion;
             st.hand = rb.hand;
+        }
+        self.sync_scroll_hold_wake();
+        if revert_bridge_delta {
+            let now_s = self.present_clock_s();
+            if let Some(bridge) = self.paint.present.as_deref_mut() {
+                if rb.delta != Vec2::ZERO {
+                    let _ = bridge.send_property(
+                        PropertyUpdate::ScrollDelta {
+                            id: rb.layer_id,
+                            delta: Vec2::new(-rb.delta.x, -rb.delta.y),
+                        },
+                        now_s,
+                    );
+                }
+                let _ = bridge.invalidate_pose(reason, Some(rb.prev_offset), Vec2::ZERO);
+            }
         }
     }
 }

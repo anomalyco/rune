@@ -127,6 +127,7 @@ struct RetainedMockState {
     views: std::cell::Cell<u32>,
     taps: std::cell::Cell<u32>,
     pressable_rows: bool,
+    with_web_image: bool,
 }
 
 fn retained_view(s: &RetainedMockState, _: &mut Cx<RetainedMockState>) -> El {
@@ -143,15 +144,22 @@ fn retained_view(s: &RetainedMockState, _: &mut Cx<RetainedMockState>) -> El {
             row
         }
     });
+    let mut host = crate::col()
+        .key("scroll-host")
+        .size(320.0, 240.0)
+        .scroll(crate::ScrollSpec::default())
+        .children(rows);
+    if s.with_web_image {
+        host = host.child(
+            el().key("dom-web-image")
+                .size(320.0, 28.0)
+                .web_image("https://example.com/a.png"),
+        );
+    }
     el().w_full().h_full().child(
-        crate::col()
-            .key("scroll-host")
-            .size(320.0, 240.0)
-            .scroll(crate::ScrollSpec::default())
-            .children(rows)
-            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(
-                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 1120.0 - 240.0), 0.0),
-            )),
+        host.retained_layer(RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 1120.0 - 240.0), 0.0),
+        )),
     )
 }
 
@@ -161,6 +169,7 @@ fn retained_view(s: &RetainedMockState, _: &mut Cx<RetainedMockState>) -> El {
 struct MockWebPoseHost {
     rt: Runtime<RetainedMockState>,
     clock: FrameClock,
+    fake_now: Option<Instant>,
     draw: WebDrawKind,
     frame_touch: WebFrameTouch,
     decision: WebFrameDecision,
@@ -183,11 +192,15 @@ impl MockWebPoseHost {
         Self::with_state(RetainedMockState::default())
     }
 
-    fn new_pressable() -> Self {
-        Self::with_state(RetainedMockState {
+    fn new_pressable_deterministic() -> Self {
+        let mut host = Self::with_state(RetainedMockState {
             pressable_rows: true,
             ..RetainedMockState::default()
-        })
+        });
+        let start = host.clock.last();
+        host.rt.wall_start = None;
+        host.fake_now = Some(start);
+        host
     }
 
     fn with_state(state: RetainedMockState) -> Self {
@@ -215,6 +228,7 @@ impl MockWebPoseHost {
         Self {
             rt,
             clock: FrameClock::new(start),
+            fake_now: None,
             draw: WebDrawKind::Gpu,
             frame_touch: WebFrameTouch::Full,
             decision: WebFrameDecision::Full,
@@ -273,6 +287,16 @@ impl MockWebPoseHost {
 
     fn scroll_offset_y(&self) -> f64 {
         self.rt.scroll_offset_f64("scroll-host").expect("scroll-host").1
+    }
+
+    fn now(&self) -> Instant {
+        self.fake_now.unwrap_or_else(crate::time::now)
+    }
+
+    fn advance_ms(&mut self, ms: u64) {
+        if let Some(now) = &mut self.fake_now {
+            *now += std::time::Duration::from_millis(ms);
+        }
     }
 
     fn simulate_reconfigure(&mut self) {
@@ -366,7 +390,7 @@ impl FrameHost for MockWebPoseHost {
     }
 
     fn step_runtime(&mut self) -> StepInfo {
-        let now = crate::time::now();
+        let now = self.now();
         if self.decision == WebFrameDecision::PoseOnly {
             self.sync_meta();
             if self.draw == WebDrawKind::Gpu && self.armed_gpu {
@@ -461,7 +485,7 @@ impl FrameHost for MockWebPoseHost {
         let (fid, pose_only) = prepared;
         if self.draw == WebDrawKind::Cpu {
             self.cpu_draws += 1;
-            return crate::time::now();
+            return self.now();
         }
         if self.device_lost_mid_submit {
             self.device_lost_mid_submit = false;
@@ -478,7 +502,7 @@ impl FrameHost for MockWebPoseHost {
                     bridge.retire_gpu_frame(fid);
                 }
             }
-            return crate::time::now();
+            return self.now();
         }
         if pose_only {
             self.pose_draws += 1;
@@ -491,7 +515,7 @@ impl FrameHost for MockWebPoseHost {
             self.full_draws += 1;
         }
         self.encoded_frame_id = fid;
-        crate::time::now()
+        self.now()
     }
 
     fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
@@ -621,7 +645,7 @@ fn focused_window_without_active_caret_and_sustained_scroll_over_hand_hold_keep_
 
 #[test]
 fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_closed() {
-    let mut host = MockWebPoseHost::new_pressable();
+    let mut host = MockWebPoseHost::new_pressable_deterministic();
     host.rt.window_focus(true);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
     assert!(!host.armed_gpu);
@@ -664,7 +688,7 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
     // post-lift frame so subsequent Untouched coast frames hit PoseOnly with 0 view rebuilds!
     host.touch(1, crate::TouchPhase::Ended, 100.0, 80.0, 0.065);
     assert_eq!(host.frame_touch, WebFrameTouch::Full);
-    std::thread::sleep(std::time::Duration::from_millis(16));
+    host.advance_ms(16);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
     assert!(host.armed_gpu, "post-lift Full frame must re-arm GPU pose for touch coast");
     assert!(host.rt.core().touch_coast_animating());
@@ -672,7 +696,7 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
     let views_before_coast = host.rt.state.views.get();
     let mut prev_y = host.scroll_offset_y();
     for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        host.advance_ms(16);
         assert!(host.frame_touch.is_untouched());
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
         let next_y = host.scroll_offset_y();
@@ -723,4 +747,68 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
         over.pose_draws, pose_before_over,
         "rubber-band overscroll must fail closed to Full"
     );
+}
+
+#[test]
+fn touch_coast_with_ready_presenter_fails_closed_instead_of_freezing_fling() {
+    let mut host = MockWebPoseHost::new_pressable_deterministic();
+    host.rt.window_focus(true);
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+
+    host.touch(1, crate::TouchPhase::Started, 100.0, 200.0, 0.00);
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    host.touch(1, crate::TouchPhase::Moved, 100.0, 180.0, 0.01);
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    host.touch(1, crate::TouchPhase::Moved, 100.0, 140.0, 0.02);
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    host.touch(1, crate::TouchPhase::Ended, 100.0, 140.0, 0.025);
+    host.advance_ms(16);
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    assert!(host.armed_gpu);
+    assert!(host.rt.core().touch_coast_animating());
+
+    // Simulate an independent presenter pending frame alongside active touch coasting:
+    // gate and step must fail closed to Full so touch momentum keeps advancing instead of freezing!
+    host.rt
+        .core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .expect("present bridge")
+        .set_pending_pose_wheel(true);
+    assert_eq!(
+        host.rt.core().can_pose_only_frame_with_touch_coast(),
+        Err(PoseRejectReason::UnrelatedDirtyOrCommit)
+    );
+    let pose_before = host.pose_draws;
+    let y_before = host.scroll_offset_y();
+    host.advance_ms(16);
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    assert_eq!(
+        host.pose_draws, pose_before,
+        "ready presenter alongside active touch coast must fail closed to Full"
+    );
+    assert!(
+        host.scroll_offset_y() > y_before + 1.0,
+        "Full fallback must keep advancing touch fling: {} -> {}",
+        y_before,
+        host.scroll_offset_y()
+    );
+}
+
+#[test]
+fn retained_layer_containing_web_image_is_excluded_and_never_arms_pose_only() {
+    let mut host = MockWebPoseHost::with_state(RetainedMockState {
+        with_web_image: true,
+        ..RetainedMockState::default()
+    });
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    assert!(
+        !host.rt.core().has_active_retained_layers(),
+        "retained layer containing El::web_image must fail closed as ExternalSurface"
+    );
+    host.wheel(-24.0);
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    assert!(!host.armed_gpu, "El::web_image scrollport must never arm GPU pose");
+    assert_eq!(host.pose_draws, 0);
 }

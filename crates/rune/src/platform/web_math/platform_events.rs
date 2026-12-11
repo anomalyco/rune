@@ -196,6 +196,10 @@ pub(crate) fn apply_init(
         VisibilityAction::Hide => (InitAction::CommitHidden, true),
         VisibilityAction::Show => (InitAction::CommitFrame, true),
         VisibilityAction::Redraw => (InitAction::CommitFrame, false),
+        VisibilityAction::NoOp if !shared.is_visible() => {
+            rt.set_live_visible(app, false);
+            (InitAction::CommitHidden, true)
+        }
         VisibilityAction::NoOp => (
             if needs_frame { InitAction::CommitFrame } else { InitAction::NoOp },
             false,

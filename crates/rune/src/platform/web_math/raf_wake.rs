@@ -20,9 +20,33 @@ pub(crate) enum WebRafState {
     /// `about_to_wait` again, so own-canvas `WaitUntil` timers are redundant and suppressed
     /// (`ControlFlow::Wait`).
     Armed,
-    /// Occluded or hidden canvas (`WindowEvent::Occluded(true)`): browsers may pause or throttle
-    /// rAF, so timers MUST arm `ControlFlow::WaitUntil` even if a redraw was requested.
+    /// Occluded or hidden canvas (`WindowEvent::Occluded(true)` or hidden startup): browsers may
+    /// pause or throttle rAF, so timers MUST arm `ControlFlow::WaitUntil` and step via
+    /// `covered_wake()` even if a redraw was requested.
     Occluded,
+}
+
+/// Initial [`WebRafState`] when a canvas starts running.
+///
+/// Starting occluded or in a hidden document begins in [`WebRafState::Occluded`] so initial
+/// redraw requests never suppress `ControlFlow::WaitUntil` timers before the tab becomes visible.
+#[inline]
+pub(crate) const fn initial_web_raf_state(occluded: bool, hidden: bool) -> WebRafState {
+    if occluded || hidden {
+        WebRafState::Occluded
+    } else {
+        WebRafState::Idle
+    }
+}
+
+/// Whether a timer wake for a canvas should run `covered_wake()` directly instead of calling
+/// `request_redraw()`.
+///
+/// True when hidden, suspended, or [`WebRafState::Occluded`] (where browsers may pause or
+/// throttle `requestAnimationFrame`), preventing infinite overdue `WaitUntil` rearm loops.
+#[inline]
+pub(crate) fn web_timer_wake_covered(raf: WebRafState, hidden: bool, suspended: bool) -> bool {
+    super::web_wake_covered(hidden, suspended) || raf == WebRafState::Occluded
 }
 
 /// Inputs driving [`step_web_raf`].
@@ -106,18 +130,11 @@ pub(crate) fn plan_canvas_wake(
     let Some(deadline) = deadline else {
         return CanvasWakeAction::WaitOnly;
     };
-    if super::web_wake_covered(hidden, suspended) {
+    if web_timer_wake_covered(raf, hidden, suspended) {
         return CanvasWakeAction::WaitUntil(super::web_hidden_timer_target(deadline, polled_at));
     }
     match raf {
         WebRafState::Armed => CanvasWakeAction::WaitOnly,
-        WebRafState::Occluded => {
-            if deadline <= elapsed {
-                CanvasWakeAction::WaitUntil(super::web_hidden_timer_target(deadline, polled_at))
-            } else {
-                CanvasWakeAction::WaitUntil(deadline)
-            }
-        }
         WebRafState::Idle => {
             if deadline <= elapsed {
                 CanvasWakeAction::RequestRedraw
@@ -125,6 +142,7 @@ pub(crate) fn plan_canvas_wake(
                 CanvasWakeAction::WaitUntil(deadline)
             }
         }
+        WebRafState::Occluded => unreachable!("handled by web_timer_wake_covered"),
     }
 }
 

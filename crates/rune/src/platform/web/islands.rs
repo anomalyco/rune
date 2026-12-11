@@ -74,6 +74,7 @@ struct IslandSlot {
     fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
     pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     pending: Option<PendingIsland>,
+    occluded: bool,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
     _panic_target: super::panic_hook::TargetGuard,
 }
@@ -233,8 +234,18 @@ impl IslandManager {
         if matches!(event, WindowEvent::Focused(_)) {
             return true;
         }
+        if let WindowEvent::Occluded(occluded) = event {
+            self.slots[idx].occluded = occluded;
+            if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
+                r.note_occluded(occluded);
+            }
+            return true;
+        }
         if matches!(event, WindowEvent::RedrawRequested) {
             if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
+                if !self.slots[idx].occluded && self.slots[idx].shared.is_visible() {
+                    r.note_occluded(false);
+                }
                 r.note_redraw_delivered();
             }
             self.redraw_slot(idx, proxy);
@@ -264,9 +275,6 @@ impl IslandManager {
                 if let Some(side) = r.draw.gpu_mut() { side.damage.reset(); }
                 r.resize_surface(&slot.window, slot.window.inner_size(), scale_factor as f32);
                 slot.resize_redraw.resized();
-            }
-            WindowEvent::Occluded(occluded) => {
-                r.note_occluded(occluded);
             }
             WindowEvent::ThemeChanged(theme) => {
                 r.frame_touch.mark_full();
@@ -345,8 +353,8 @@ impl IslandManager {
     /// Returns the earliest pending timer wake across all mounted islands, requesting immediate
     /// redraws for any visible idle island whose deadline has already arrived while avoiding
     /// `ControlFlow::WaitUntil` churn for visible islands with an armed rAF redraw.
-    pub(super) fn earliest_deadline(&self) -> Option<(Instant, f64)> {
-        let mut earliest: Option<(Instant, f64)> = None;
+    pub(super) fn earliest_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
         for slot in &self.slots {
             let mut needs_redraw = false;
             {
@@ -370,8 +378,8 @@ impl IslandManager {
                     }
                     web_math::raf_wake::CanvasWakeAction::WaitUntil(target) => {
                         let at = wall_start + Duration::from_secs_f64(target.max(0.0));
-                        if earliest.is_none_or(|(best, _)| at < best) {
-                            earliest = Some((at, target));
+                        if earliest.is_none_or(|best| at < best) {
+                            earliest = Some(at);
                         }
                     }
                 }
@@ -392,7 +400,7 @@ impl IslandManager {
             let rt = r.app.rt();
             let Some(wall_start) = rt.wall_start else { continue };
             let Some(deadline) = r.merged_wake_deadline() else { continue };
-            let covered = web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended);
+            let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, !slot.shared.is_visible(), r.suspended);
             let target = if covered {
                 web_math::web_hidden_timer_target(deadline, rt.polled_at())
             } else {

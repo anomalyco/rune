@@ -434,7 +434,8 @@ impl FrameHost for WebFrameHost<'_> {
         }
         if !self.tick && self.pose_plan.is_none() { self.r.sync_input(false); }
         let rt = self.r.app.rt();
-        if self.pose_plan.is_none() && !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }
+        let skip_cursor = self.pose_plan.is_some() && (rt.pointer().is_none() || rt.is_touch_input());
+        if !skip_cursor && !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }
         #[cfg(not(feature = "web-video"))]
         if !rt.surfaces.is_empty() {
             self.fatal_error = Some("native video surfaces are unsupported on web".into());

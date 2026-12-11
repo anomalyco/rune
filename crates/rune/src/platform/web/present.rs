@@ -269,12 +269,15 @@ impl Running {
         }
     }
 
-    /// Clears pending host frame correlations (for example when hiding a tab).
+    /// Clears pending host frame correlations (for example when hiding a tab) and wakes
+    /// `about_to_wait` via `Wake::SyncTimer` so raw DOM hides arm `ControlFlow::WaitUntil`
+    /// immediately without mutating app state.
     #[inline]
     pub(super) fn clear_retained_present_pending(&mut self) {
         if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
             bridge.clear_pending_confirmations();
         }
+        self.proxy.send_event(super::Wake::SyncTimer).ok();
     }
 
     /// Invalidates the lazy presenter on WebGPU device loss, WebGL2 context loss, or CPU fallback

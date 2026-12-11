@@ -303,13 +303,20 @@ impl RuntimeCore {
         let Some(bridge) = self.paint.present.as_deref() else {
             return Err(PoseRejectReason::NoArmedLayer);
         };
+        let touch_coasting = self.touch_coast_animating();
+        let bridge_ready = bridge.can_take_pose_only_frame();
         let coast_pose = allow_touch_coast
+            && touch_coasting
+            && !bridge_ready
             && bridge.has_base_stream()
             && bridge.contents.len() == 1
             && bridge
                 .armed_pose_layer()
                 .is_some_and(|armed| self.can_pose_only_touch_coast(armed));
-        if !bridge.can_take_pose_only_frame() && !coast_pose {
+        if touch_coasting && !coast_pose {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+        }
+        if !bridge_ready && !coast_pose {
             return Err(PoseRejectReason::NoArmedLayer);
         }
         if let Some(armed) = bridge.armed_pose_layer() {
