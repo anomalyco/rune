@@ -76,7 +76,9 @@ fn horizontal_touch_drag_axis_drags_horizontally_and_yields_vertically_to_scroll
     assert_eq!(ups.len(), 1, "yielded drag must hear exactly one Up: {:?}", rt.state.drags);
     assert!(ups[0].3, "yielded drag Up must be cancelled: {:?}", rt.state.drags);
 
-    // 3. Tap within slop still fires on_press and non-cancelled Up.
+    // 3. Once the list settles, a tap within slop still fires on_press and non-cancelled Up.
+    rt.settle_all();
+    rt.frame(0.0);
     rt.state.drags.clear();
     rt.touch(3, TouchPhase::Started, 100.0, 60.0, 1.0);
     rt.touch(3, TouchPhase::Moved, 102.0, 61.0, 1.01);

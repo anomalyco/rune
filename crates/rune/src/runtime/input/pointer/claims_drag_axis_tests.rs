@@ -649,7 +649,9 @@ fn touch_claims_along_axis_and_pans_perpendicular_scroll_view() {
     assert!(rt.state.drags.is_empty(), "vertical swipe must not drag horizontal pager");
     assert!(rt.scroll.scrolls[&vlist].offset >= 50.0, "vertical swipe must pan list, got {}", rt.scroll.scrolls[&vlist].offset);
 
-    // 4. Touch cancelled mid-claimed-drag delivers cancelled Phase::Up.
+    // 4. Once the list settles, a touch cancelled mid-claimed-drag delivers cancelled Phase::Up.
+    rt.settle_all();
+    rt.frame(0.0);
     rt.touch(4, TouchPhase::Started, 100.0, 60.0, 0.30);
     rt.touch(4, TouchPhase::Moved, 140.0, 60.0, 0.32);
     rt.touch(4, TouchPhase::Cancelled, 140.0, 60.0, 0.34);

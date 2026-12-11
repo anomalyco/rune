@@ -9,6 +9,31 @@ use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 /// trackpad pans and anchor-shift alignment.
 pub(in crate::runtime) const RUBBER_COEFF: f64 = 0.55;
 pub(in crate::runtime) const RUBBER_DIM: f64 = 300.0;
+/// Minimum coast velocity (logical pt/s) at which a touch-down catches a scrolling viewport
+/// instead of pressing the content beneath it. Slower tail settling stays tappable so users
+/// never hit dead taps as a list finishes coasting.
+pub(in crate::runtime) const CATCH_MOMENTUM_VEL: f32 = 120.0;
+/// Minimum distance past `[0.0, max]` (logical pt) that counts as actively overscrolled or
+/// rebounding when catching a viewport on touch-down.
+const CATCH_OVERSCROLL_EPS: f64 = 0.5;
+
+/// A scroll viewport that was actively coasting or rebounding when a finger landed on it,
+/// captured before `TouchEvent::Down` halts its motion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct CaughtScroll {
+    pub(in crate::runtime) id: NodeId,
+    pub(in crate::runtime) horizontal: bool,
+    /// Signed offset velocity (logical pt/s) right before halting momentum.
+    pub(in crate::runtime) velocity: f32,
+}
+
+/// Result of [`RuntimeCore::touch_scroll_start`]: the vertical viewport under the finger (if
+/// any) plus any viewport caught mid-coast or mid-rebound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct TouchScrollStart {
+    pub(in crate::runtime) vertical: Option<NodeId>,
+    pub(in crate::runtime) caught: Option<CaughtScroll>,
+}
 
 /// Applies the elastic rubber-band curve to raw target offset `to` against `[0.0, max]`.
 pub(in crate::runtime) fn rubber_band(to: f64, max: f64) -> f64 {
@@ -221,19 +246,61 @@ fn rebound(offset: f64, velocity: f32, target: f64, dt: f32) -> (f64, f32) {
 }
 
 impl RuntimeCore {
+    /// Returns `Some(CaughtScroll)` when viewport `id` on axis `horizontal` is actively coasting
+    /// (`|v| >= CATCH_MOMENTUM_VEL`) or overscrolled/rebounding past `[0.0, max]`.
+    fn caught_scroll_on(&self, id: NodeId, horizontal: bool) -> Option<CaughtScroll> {
+        let st = self.scroll.scrolls.get(&id)?;
+        let (v, offset, max) = if horizontal {
+            (st.x.coast(), st.x.offset, st.x.max)
+        } else {
+            (st.coast(), st.offset, st.max)
+        };
+        let velocity = if v.is_finite() { v } else { 0.0 };
+        let overscrolled = offset < -CATCH_OVERSCROLL_EPS || offset > max + CATCH_OVERSCROLL_EPS;
+        (velocity.abs() >= CATCH_MOMENTUM_VEL || overscrolled)
+            .then_some(CaughtScroll { id, horizontal, velocity })
+    }
+
+    /// Converts a caught viewport's logical offset velocity (pt/s) into finger-coordinate
+    /// velocity (screen `+x` right, `+y` down), matching `VelocityTrack` and `TouchEffect::Fling`
+    /// across vertical, horizontal LTR, and horizontal RTL (`AxisScroll::toward`) viewports.
+    pub(in crate::runtime) fn caught_finger_velocity(&self, caught: CaughtScroll) -> f32 {
+        if !caught.velocity.is_finite() {
+            return 0.0;
+        }
+        if caught.horizontal {
+            self.scroll.scrolls.get(&caught.id)
+                .map_or(-caught.velocity, |st| st.x.toward(f64::from(caught.velocity)) as f32)
+        } else {
+            -caught.velocity
+        }
+    }
+
     /// A touch went down: it stops the momentum of the viewports under it and holds the
     /// vertical one until the pan picks its axis (`touch_scroll_pan`). A horizontal one still
     /// settling from an earlier touch (momentum or its edge return) holds where the finger
-    /// caught it instead.
-    pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> Option<NodeId> {
+    /// caught it instead. Returns both the vertical viewport and any viewport caught mid-coast
+    /// or mid-rebound before its motion is halted.
+    pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> TouchScrollStart {
         let across = self.scroll_at_axis(x, y, true).and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.x.offset)));
         let vertical = self.scroll_at(x, y);
         if let Some(id) = vertical && let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
         }
+        let across_caught = across.and_then(|(id, _)| self.caught_scroll_on(id, true));
+        let vertical_caught = vertical.and_then(|id| self.caught_scroll_on(id, false));
+        let active_horizontal = matches!(
+            (self.pointer.touch_scroll(), across),
+            (Some(t), Some((id, _))) if t.horizontal() && t.id() == id
+        );
+        let caught = if active_horizontal {
+            across_caught.or(vertical_caught)
+        } else {
+            vertical_caught.or(across_caught)
+        };
         let held = vertical.and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.offset)));
         self.step_touch(TouchEvent::Down { across, vertical: held });
-        vertical
+        TouchScrollStart { vertical, caught }
     }
 
     /// The touch that went down at (x, y) started panning, mostly horizontally or not: a

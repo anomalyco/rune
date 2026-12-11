@@ -942,3 +942,52 @@ fn reduced_motion_keeps_a_pull_past_the_top_for_pull_to_refresh() {
     assert_eq!(rt_fit.scroll.scrolls[&fit].offset, 0.0);
     assert!(fit_log.borrow().is_empty(), "non-overflowing viewport must stay at 0: {:?}", fit_log.borrow());
 }
+
+#[test]
+fn touch_scroll_start_reports_caught_momentum_overscroll_and_rtl_velocity_sign() {
+    use crate::{Direction, ScrollSpec, col, el, row};
+    let make = |rtl: bool| {
+        let mut rt = Runtime::new(
+            rtl,
+            |rtl: &bool, _: &mut Cx<bool>| {
+                let tiles = (0..10).fold(row(), |r, i| r.child(el().key(format!("t{i}")).size(100.0, 100.0)));
+                let mut strip = col().key("strip").size(300.0, 100.0).scroll_x().child(tiles);
+                if *rtl { strip = strip.dir(Direction::Rtl); }
+                col().key("page").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false })
+                    .child(strip).child(el().w_full().h(800.0))
+            },
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let id = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+        let (page, strip) = (id("page"), id("strip"));
+        (rt, page, strip)
+    };
+    let (mut rt, page, strip) = make(false);
+    // Idle and slow tail (< 120 pt/s) return caught: None.
+    assert_eq!(rt.core_mut().touch_scroll_start(150.0, 50.0), TouchScrollStart { vertical: Some(page), caught: None });
+    let set_v = |rt: &mut Runtime<bool>, v: f32| { let st = rt.scroll.scrolls.get_mut(&page).unwrap(); st.mode = st.mode.to_momentum(v); };
+    set_v(&mut rt, CATCH_MOMENTUM_VEL - 10.0);
+    assert_eq!(rt.core_mut().touch_scroll_start(150.0, 50.0).caught, None);
+    assert_eq!(rt.scroll.scrolls[&page].coast(), 0.0);
+    // Fast vertical coast and vertical overscroll are caught before halting.
+    set_v(&mut rt, 600.0);
+    let fast = rt.core_mut().touch_scroll_start(150.0, 50.0);
+    assert_eq!(fast.caught, Some(CaughtScroll { id: page, horizontal: false, velocity: 600.0 }));
+    assert_eq!(rt.core().caught_finger_velocity(fast.caught.unwrap()), -600.0);
+    assert_eq!(rt.scroll.scrolls[&page].coast(), 0.0);
+    rt.scroll.scrolls.get_mut(&page).unwrap().offset = -12.0;
+    assert_eq!(rt.core_mut().touch_scroll_start(150.0, 50.0).caught, Some(CaughtScroll { id: page, horizontal: false, velocity: 0.0 }));
+    rt.scroll.scrolls.get_mut(&page).unwrap().offset = 0.0;
+    // Horizontal LTR and RTL coasting report exact signed offset velocity and flipped/matched finger sign.
+    rt.scroll.scrolls.get_mut(&strip).unwrap().x.set_coast(500.0);
+    let ltr = rt.core_mut().touch_scroll_start(150.0, 50.0);
+    assert_eq!(ltr.caught, Some(CaughtScroll { id: strip, horizontal: true, velocity: 500.0 }));
+    assert_eq!(rt.core().caught_finger_velocity(ltr.caught.unwrap()), -500.0);
+    let (mut rt_rtl, _, strip_rtl) = make(true);
+    rt_rtl.scroll.scrolls.get_mut(&strip_rtl).unwrap().x.set_coast(500.0);
+    let rtl = rt_rtl.core_mut().touch_scroll_start(150.0, 50.0);
+    assert_eq!(rtl.caught, Some(CaughtScroll { id: strip_rtl, horizontal: true, velocity: 500.0 }));
+    assert_eq!(rt_rtl.core().caught_finger_velocity(rtl.caught.unwrap()), 500.0);
+}

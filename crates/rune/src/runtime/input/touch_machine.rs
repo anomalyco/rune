@@ -30,6 +30,26 @@ pub(super) const SPAN_SLOP: f32 = TOUCH_SLOP * 2.0;
 pub(super) const MIN_SPAN: f32 = 16.0;
 /// Angular turn (degrees) before two-finger rotation emits `Began` (subtracted on activation).
 pub(super) const ROTATE_SLOP_DEG: f32 = 8.0;
+/// Minimum deliberate fling velocity (pt/s) needed to chain momentum from a caught coasting
+/// viewport onto a subsequent same-direction fling. Slow drags stay unboosted.
+pub(super) const FLING_BOOST_MIN_VEL: f32 = 250.0;
+/// Maximum elapsed time (seconds) from catching a coasting viewport to lifting the finger for
+/// sequential fling momentum chaining to apply.
+pub(super) const FLING_BOOST_WINDOW_SECS: f64 = 0.45;
+/// Fraction of the caught viewport's velocity added to a rapid same-direction fling.
+pub(super) const FLING_BOOST_FACTOR: f32 = 0.5;
+/// Maximum fling velocity (pt/s), matching `TouchEffect::Fling` and `VelocityTrack`.
+pub(super) const MAX_FLING_VELOCITY: f32 = 8000.0;
+
+/// Momentum carried from a `Mode::Caught` touch into a same-viewport, same-axis `Mode::Pan` so
+/// rapid sequential same-direction flings chain velocity like iOS `UIScrollView`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FlingBoost {
+    /// Caught viewport's signed velocity in finger coordinates (`+x` right, `+y` down).
+    pub(super) vel: f32,
+    /// Event timestamp (`origin_time`) when the finger caught the viewport.
+    pub(super) at: f64,
+}
 
 /// One active finger on a touchscreen: its platform id and latest window-point position.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,13 +59,25 @@ pub(super) struct Contact {
 }
 
 /// Phase of a single active finger.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
     /// Still within `TOUCH_SLOP`: lifting here is a tap. `scroll` is the vertical viewport
     /// under the finger, held until the pan picks its axis; `edge` holds the innermost matching
     /// `El::on_edge_drag` claimant for each physical edge whose zone the finger landed in;
     /// `tap_focus` records whether lifting as a tap should commit deferred focus and selection.
     Pending { scroll: Option<NodeId>, edge: super::edge_drag::EdgeCandidates, tap_focus: bool },
+    /// Landed on an actively coasting or rebounding viewport and halted it without pressing the
+    /// content underneath: lifting within `TOUCH_SLOP` settles the viewport with zero click or
+    /// focus change, while moving past `TOUCH_SLOP` resumes panning (carrying `caught_vel` into
+    /// `Mode::Pan` for rapid same-direction fling chaining).
+    Caught {
+        scroll: Option<NodeId>,
+        caught_id: NodeId,
+        caught_horizontal: bool,
+        /// Caught viewport's signed velocity at touch-down in finger coordinates (`+x` right,
+        /// `+y` down), matching `VelocityTrack` and `TouchEffect::Fling`.
+        caught_vel: f32,
+    },
     /// Landed on a bare `.window_drag()` region and still within `TOUCH_SLOP`: holds the drag
     /// until the finger moves past the slop, so taps, double-taps and long presses still work.
     WindowDragPending,
@@ -59,23 +91,27 @@ pub(super) enum Mode {
     /// An active edge drag was cancelled mid-touch (Escape, unmount, focus loss, modal, or
     /// `cancel_pointer`): moves emit nothing and release returns to `Idle` without clicking.
     Cancelled,
-    /// It pans viewport `scroll` along one axis.
-    Pan { scroll: NodeId, horizontal: bool },
+    /// It pans viewport `scroll` along one axis. `boost` carries the caught viewport's velocity
+    /// when this pan resumed from `Mode::Caught` on the same viewport and axis.
+    Pan { scroll: NodeId, horizontal: bool, boost: Option<FlingBoost> },
     /// A long press opened the menu under it: it lifts on nothing.
     Menu,
 }
 
 impl Mode {
-    /// The viewport the touch holds: the one it pans, or while pending the one under it.
+    /// The viewport the touch holds: the one it pans, caught, or while pending the one under it.
     pub(super) fn scroll(self) -> Option<NodeId> {
         match self {
             Mode::Pending { scroll, .. } => scroll,
+            Mode::Caught { caught_id, .. } => Some(caught_id),
             Mode::Pan { scroll, .. } => Some(scroll),
             Mode::WindowDragPending | Mode::WindowDragging | Mode::Drag | Mode::Edge { .. } | Mode::Cancelled | Mode::Menu => None,
         }
     }
 
-    pub(super) fn horizontal(self) -> bool { matches!(self, Mode::Pan { horizontal: true, .. }) }
+    pub(super) fn horizontal(self) -> bool {
+        matches!(self, Mode::Pan { horizontal: true, .. } | Mode::Caught { caught_horizontal: true, .. })
+    }
 
     pub(super) fn hold_eligible(self) -> bool { matches!(self, Mode::Pending { .. } | Mode::WindowDragPending) }
 
@@ -92,6 +128,8 @@ impl Mode {
 pub(super) struct Finger {
     pub(super) id: u64,
     pub(super) origin: (f32, f32),
+    /// Event timestamp when the finger went down (`StartSingle`).
+    pub(super) origin_time: f64,
     /// Latest window-point position, used as the anchor if a second finger joins.
     pub(super) pos: (f32, f32),
     /// Timestamp of the latest down or move event.
@@ -153,17 +191,23 @@ impl TouchState {
         }
     }
 
-    /// If a move of finger `id` to `pos` crosses `TOUCH_SLOP` out of `Mode::Pending`, returns
-    /// `(origin, horizontal_bias, vertical_scroll)` so the caller can supply read-only
-    /// `SlopResolution` facts to `TouchInput::Move`.
+    /// If a move of finger `id` to `pos` crosses `TOUCH_SLOP` out of `Mode::Pending` or
+    /// `Mode::Caught`, returns `(origin, horizontal_bias, vertical_scroll)` so the caller can
+    /// supply read-only `SlopResolution` facts to `TouchInput::Move`.
     #[inline]
     pub(super) fn single_slop_query(&self, id: u64, pos: (f32, f32)) -> Option<((f32, f32), bool, Option<NodeId>)> {
         let Self::Single(f) = *self else { return None };
         if f.id != id { return None; }
-        let Mode::Pending { scroll, edge, .. } = f.mode else { return None };
+        let (scroll, edge) = match f.mode {
+            Mode::Pending { scroll, edge, .. } => (scroll, Some(edge)),
+            Mode::Caught { scroll, .. } => (scroll, None),
+            _ => return None,
+        };
         let (dx, dy) = (pos.0 - f.origin.0, pos.1 - f.origin.1);
         if dx.hypot(dy) <= TOUCH_SLOP { return None; }
-        if super::edge_drag::moves_away_edge(dx, dy).is_some_and(|e| edge[e.index()].is_some()) {
+        if let Some(edge) = edge
+            && super::edge_drag::moves_away_edge(dx, dy).is_some_and(|e| edge[e.index()].is_some())
+        {
             return None;
         }
         Some((f.origin, dx.abs() > dy.abs(), scroll))
@@ -246,7 +290,7 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
     match (*state, input) {
         (TouchState::Idle, TouchInput::StartSingle { id, pos, time, mode }) => {
             let vel = crate::runtime::scroll_trackpad::VelocityTrack::new(time, 0.0);
-            *state = TouchState::Single(Finger { id, origin: pos, pos, at: time, vel, mode });
+            *state = TouchState::Single(Finger { id, origin: pos, origin_time: time, pos, at: time, vel, mode });
             Effects::none()
         }
         (TouchState::Single(f), TouchInput::SecondDown { id, pos, targets })
@@ -368,7 +412,7 @@ fn step_single_move(
             let pan = if horizontal_bias { res.across.map(|id| (id, true)) } else { scroll.map(|id| (id, false)) };
             if let Some((id, horizontal)) = pan {
                 effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal: horizontal_bias, vertical: scroll });
-                f.mode = Mode::Pan { scroll: id, horizontal };
+                f.mode = Mode::Pan { scroll: id, horizontal, boost: None };
             } else {
                 effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
                 f.mode = Mode::Cancelled;
@@ -376,8 +420,8 @@ fn step_single_move(
         } else {
             effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal: horizontal_bias, vertical: scroll });
             f.mode = match (horizontal_bias.then_some(res.across).flatten(), scroll) {
-                (Some(id), _) => Mode::Pan { scroll: id, horizontal: true },
-                (None, Some(id)) => Mode::Pan { scroll: id, horizontal: false },
+                (Some(id), _) => Mode::Pan { scroll: id, horizontal: true, boost: None },
+                (None, Some(id)) => Mode::Pan { scroll: id, horizontal: false, boost: None },
                 (None, None) => {
                     if tap_focus { effects.push(TouchEffect::BeginTouchSelectionDrag { origin: f.origin }); }
                     Mode::Drag
@@ -385,7 +429,27 @@ fn step_single_move(
             };
         }
         effects.push(TouchEffect::CancelHold);
+    } else if past_slop && let Mode::Caught { scroll, caught_id, caught_horizontal, caught_vel } = f.mode {
+        let horizontal_bias = dx.abs() > dy.abs();
+        let across = slop.and_then(|res| horizontal_bias.then_some(res.across).flatten());
+        let pan = match (across, scroll) {
+            (Some(id), _) => Some((id, true)),
+            (None, Some(id)) => Some((id, false)),
+            (None, None) => None,
+        };
+        if let Some((id, horizontal)) = pan {
+            effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal: horizontal_bias, vertical: scroll });
+            let boost = (id == caught_id && horizontal == caught_horizontal && caught_vel != 0.0)
+                .then_some(FlingBoost { vel: caught_vel, at: f.origin_time });
+            f.mode = Mode::Pan { scroll: id, horizontal, boost };
+        } else {
+            effects.push(TouchEffect::EndScroll { scroll: Some(caught_id), velocity: 0.0 });
+            f.mode = Mode::Cancelled;
+        }
+        effects.push(TouchEffect::CancelHold);
     }
+    // Keep cumulative travel from `f.origin` without subtracting `TOUCH_SLOP` so direct finger
+    // panning preserves exact 1:1 offset and rubber-band alignment (`offset == origin - dy`).
     let horizontal = f.mode.horizontal();
     let along = if horizontal { dx } else { dy };
     let prev_along = if horizontal { prev_pos.0 - f.origin.0 } else { prev_pos.1 - f.origin.1 };
@@ -398,9 +462,28 @@ fn step_single_move(
         Mode::Pan { scroll, .. } => effects.push(TouchEffect::PanMove { scroll, along }),
         Mode::Drag => effects.push(TouchEffect::PointerMove(pos)),
         Mode::Edge { node, edge } => effects.push(edge_drag(node, edge, crate::Phase::Move, f.origin, pos, false)),
-        Mode::Pending { .. } | Mode::WindowDragPending | Mode::WindowDragging | Mode::Cancelled | Mode::Menu => {}
+        Mode::Pending { .. } | Mode::Caught { .. } | Mode::WindowDragPending | Mode::WindowDragging | Mode::Cancelled | Mode::Menu => {}
     }
     effects
+}
+
+/// Chains momentum from a caught coasting scroll onto a rapid same-direction fling (matching iOS
+/// `UIScrollView` sequential fling acceleration). Both `release_vel` and `boost.vel` are in finger
+/// coordinates (`+x` right, `+y` down), so matching signs mean the same scroll direction across
+/// vertical, horizontal LTR, and horizontal RTL viewports.
+fn apply_fling_boost(release_vel: f32, boost: Option<FlingBoost>, lift_time: f64) -> f32 {
+    let Some(boost) = boost else { return release_vel };
+    if !release_vel.is_finite() || !boost.vel.is_finite() || !lift_time.is_finite() || !boost.at.is_finite() {
+        return release_vel;
+    }
+    let dt = lift_time - boost.at;
+    if dt < 0.0 || dt > FLING_BOOST_WINDOW_SECS || release_vel.abs() < FLING_BOOST_MIN_VEL {
+        return release_vel;
+    }
+    if boost.vel == 0.0 || release_vel.signum() != boost.vel.signum() {
+        return release_vel;
+    }
+    (release_vel + boost.vel * FLING_BOOST_FACTOR).clamp(-MAX_FLING_VELOCITY, MAX_FLING_VELOCITY)
 }
 
 fn step_single_end(
@@ -411,8 +494,12 @@ fn step_single_end(
 ) -> Effects<TouchEffect> {
     let mut effects = Effects::none();
     effects.push(TouchEffect::CancelHold);
-    let pan = matches!(f.mode, Mode::Pan { .. });
-    let velocity = if pan && !cancelled { f.vel.release_velocity(time) } else { 0.0 };
+    let velocity = match f.mode {
+        Mode::Pan { boost, .. } if !cancelled => {
+            apply_fling_boost(f.vel.release_velocity(time), boost, time)
+        }
+        _ => 0.0,
+    };
     effects.push(TouchEffect::EndScroll { scroll: f.mode.scroll(), velocity });
     if let Mode::Edge { node, edge } = f.mode {
         effects.push(edge_drag(node, edge, crate::Phase::Up, f.origin, pos, cancelled));
@@ -426,11 +513,12 @@ fn step_single_end(
         effects.push(TouchEffect::ReleaseWithoutClick);
         return effects;
     }
-    if matches!(f.mode, Mode::Menu | Mode::Edge { .. } | Mode::Cancelled) {
+    if matches!(f.mode, Mode::Menu | Mode::Edge { .. } | Mode::Cancelled | Mode::Caught { .. }) {
         effects.push(TouchEffect::ReleaseWithoutClick);
         return effects;
     }
     // A pan cancelled the press, so its release clicks nothing.
+    let pan = matches!(f.mode, Mode::Pan { .. });
     let release_pos = if pan { f.origin } else { pos };
     if matches!(f.mode, Mode::Pending { tap_focus: true, .. }) {
         effects.push(TouchEffect::CommitTap(release_pos));
