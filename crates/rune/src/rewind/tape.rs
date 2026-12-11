@@ -250,8 +250,10 @@ pub(crate) struct Tape {
     live_base_count: usize,
     /// Known elements past which the next frame's end forgets those nothing kept refers to.
     compact_at: usize,
-    /// `(names.len(), evicted_frames)` recorded when an active `trim_unused()` scan found fewer
-    /// dead slots than the threshold, preventing repeated no-op ring scans until state changes.
+    /// Evicted frames with `byte_len > 0` (evicting unchanged frames cannot free element IDs).
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    evicted_nonempty_frames: u64,
+    /// `(names.len(), evicted_nonempty_frames)` from the last no-op active `trim_unused()` scan.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     last_trim_scan: (usize, u64),
     lease: procwatch::Lease,
@@ -266,6 +268,8 @@ impl Tape {
             last: Vec::new(), seen: Vec::new(), present: Vec::new(), next_present: Vec::new(),
             serial: 0, open: None, clock: FrameClock::default(), frames: VecDeque::new(),
             ring: DeltaRing::new(), base: Vec::new(), live_base_count: 0, compact_at: COMPACT_AT,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            evicted_nonempty_frames: 0,
             #[cfg(any(test, not(target_arch = "wasm32")))]
             last_trim_scan: (0, 0),
             lease: procwatch::Lease::empty(&REWIND_GAUGE),
@@ -409,8 +413,8 @@ impl Tape {
             }
         }
         let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
-            // Impossible in practice (>= 4 GiB in one frame), but rollback the ring tail rather
-            // than truncating `byte_len` and desynchronizing `frames` from `ring`.
+            // Unreachable in practice: 27-bit `MAX_ID` with one entry per ID caps valid frames
+            // below `u32::MAX` (~4.16 GiB), so roll back the tail rather than desyncing `ring`.
             self.ring.truncate_tail(start);
             self.next_present.clear();
             self.rec.step(RecEvent::MarkNeedsSync);
@@ -569,13 +573,13 @@ impl Tape {
         };
         let min_dead = TRIM_COMPACT_DEAD_SLOTS.min(ratio_min);
         if self.dead_slots_upper_bound() >= min_dead
-            && (total, self.evicted_frames) != self.last_trim_scan
+            && (total, self.evicted_nonempty_frames) != self.last_trim_scan
         {
             if self.compact_with_min_dead(min_dead) {
                 self.compact_at = next_compact_at(self.names.len());
                 self.last_trim_scan = (0, 0);
             } else {
-                self.last_trim_scan = (total, self.evicted_frames);
+                self.last_trim_scan = (total, self.evicted_nonempty_frames);
             }
         }
         self.shrink_slack();
@@ -685,6 +689,10 @@ impl Tape {
             return;
         };
         self.evicted_frames = self.evicted_frames.saturating_add(1);
+        #[cfg(any(test, not(target_arch = "wasm32")))]
+        if mark.byte_len > 0 {
+            self.evicted_nonempty_frames = self.evicted_nonempty_frames.saturating_add(1);
+        }
         self.ring.drain_frame_into_base(
             mark.byte_len as usize,
             &mut self.base,
@@ -694,9 +702,13 @@ impl Tape {
     }
 
     fn evict(&mut self, now: f64) {
-        while self.frames.len() > 1
-            && (self.clock.base_t < now - self.window || self.bytes() > self.max_bytes)
-        {
+        while self.frames.len() > 1 {
+            let front_t = self.clock.base_t;
+            let expired = now.is_finite()
+                && (!front_t.is_finite() || front_t > now || now - front_t > self.window);
+            if !expired && self.bytes() <= self.max_bytes {
+                break;
+            }
             self.evict_front_frame();
         }
     }

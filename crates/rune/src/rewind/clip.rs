@@ -238,7 +238,10 @@ impl Clip {
     }
 
     /// Seconds the clip covers.
-    pub fn duration(&self) -> f64 { -self.time(0) }
+    pub fn duration(&self) -> f64 {
+        let d = -self.time(0);
+        if d.is_finite() && d > 0.0 { d } else { 0.0 }
+    }
 
     /// The largest move of any element in frame `k`, in points (0.25 when only opacity changed).
     pub fn activity(&self, k: usize) -> f32 { self.activity.get(k).copied().unwrap_or(0.0) }
