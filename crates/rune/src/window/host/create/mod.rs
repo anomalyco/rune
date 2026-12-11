@@ -504,6 +504,7 @@ impl Host {
             present_log: hook_log,
             shadow,
             aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
+            attention: Default::default(),
             background_color: Default::default(),
             panel,
             materials,

@@ -183,8 +183,10 @@ pub(in crate::window) struct Win {
 #[cfg(target_os = "macos")]
 impl Drop for Win {
     fn drop(&mut self) {
-        // Cancel any pending off-thread Metal completion wake and invalidate the surface
-        // generation before native views/observers and the surface drop.
+        // Cancel any active AppKit user-attention request (e.g. a critical Dock bounce) and any
+        // pending off-thread Metal completion wake, and invalidate the surface generation before
+        // native views/observers and the surface drop.
+        self.native.attention.cancel();
         self.native.slot_wake.detach_surface(self.surface.as_ref());
     }
 }
@@ -207,13 +209,22 @@ impl Drop for Win {
     }
 }
 
-/// Maps `WindowHandle::flash(on)` to winit's non-focus-stealing attention hint on non-Windows
-/// platforms (`Informational` for `true`, `None` to clear).
-#[cfg(any(not(target_os = "windows"), test))]
+/// Maps [`Attention`](crate::window::Attention) to winit's non-focus-stealing attention hint on
+/// platforms without a direct attention backend (`Informational` -> `Informational`,
+/// `Critical` -> `Critical`, `None` -> `None` to clear).
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
 pub(in crate::window) const fn user_attention_for_flash(
-    on: bool,
+    attention: Option<crate::window::Attention>,
 ) -> Option<winit::window::UserAttentionType> {
-    if on { Some(winit::window::UserAttentionType::Informational) } else { None }
+    match attention {
+        Some(crate::window::Attention::Informational) => {
+            Some(winit::window::UserAttentionType::Informational)
+        }
+        Some(crate::window::Attention::Critical) => {
+            Some(winit::window::UserAttentionType::Critical)
+        }
+        None => None,
+    }
 }
 
 impl Win {
@@ -364,15 +375,17 @@ impl Win {
         self.window.focus_window();
     }
 
-    /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising,
+    /// Requests (`Some(_)`) or clears (`None`) non-focus-stealing user attention without raising,
     /// unminimizing, or requesting keyboard focus.
-    pub(in crate::window) fn flash(&self, on: bool) {
+    pub(in crate::window) fn flash(&self, attention: Option<crate::window::Attention>) {
         #[cfg(target_os = "windows")]
         if crate::platform::win32::is_live_window(&self.window) {
-            crate::platform::win32::taskbar::flash(&self.window, on);
+            crate::platform::win32::taskbar::flash(&self.window, attention);
         }
-        #[cfg(not(target_os = "windows"))]
-        self.window.request_user_attention(user_attention_for_flash(on));
+        #[cfg(target_os = "macos")]
+        self.native.attention.apply(attention);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        self.window.request_user_attention(user_attention_for_flash(attention));
     }
 
     /// Whether this window is backed by an adopted macOS `NSPanel`.
