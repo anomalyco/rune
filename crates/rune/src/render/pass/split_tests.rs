@@ -358,32 +358,30 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
     assert_eq!(cfg_srgb_view.format, wgpu::TextureFormat::Rgba8UnormSrgb);
     assert_eq!(cfg_srgb_view.view_formats, vec![wgpu::TextureFormat::Rgba8Unorm]);
 
-    let make_view = |with_blur: bool| {
-        move |_: &(), _: &mut crate::Cx<()>| -> El {
-            let stripes = row().size(256.0, 160.0).absolute(0.0, 0.0).children((0..64).map(|i| {
-                let c = if i % 2 == 0 {
-                    Color::BLACK.alpha(0.9)
-                } else {
-                    Color::WHITE.alpha(0.9)
-                };
-                el().size(4.0, 160.0).fill(c)
-            }));
-            let tint = Color { r: 0.14, g: 0.16, b: 0.22, a: 0.32 };
-            let mut plain_cap = el().absolute(16.0, 24.0).size(100.0, 96.0).radius(16.0).fill(tint);
-            let mut vib_cap = el().absolute(140.0, 24.0).size(100.0, 96.0).radius(16.0).fill(tint);
-            if with_blur {
-                plain_cap = plain_cap.backdrop_blur(10.0);
-                vib_cap = vib_cap.backdrop_blur(
-                    BackdropBlur::new(16.0).saturate(1.35).brightness(1.08),
-                );
-            }
-            el().size(256.0, 160.0).child(stripes).child(plain_cap).child(vib_cap)
+    fn view(with_blur: &bool, _: &mut crate::Cx<bool>) -> El {
+        let stripes = row().size(256.0, 160.0).absolute(0.0, 0.0).children((0..64).map(|i| {
+            let c = if i % 2 == 0 {
+                Color::BLACK.alpha(0.9)
+            } else {
+                Color::WHITE.alpha(0.9)
+            };
+            el().size(4.0, 160.0).fill(c)
+        }));
+        let tint = Color { r: 0.14, g: 0.16, b: 0.22, a: 0.32 };
+        let mut plain_cap = el().absolute(16.0, 24.0).size(100.0, 96.0).radius(16.0).fill(tint);
+        let mut vib_cap = el().absolute(140.0, 24.0).size(100.0, 96.0).radius(16.0).fill(tint);
+        if *with_blur {
+            plain_cap = plain_cap.backdrop_blur(10.0);
+            vib_cap = vib_cap.backdrop_blur(
+                BackdropBlur::new(16.0).saturate(1.35).brightness(1.08),
+            );
         }
-    };
+        el().size(256.0, 160.0).child(stripes).child(plain_cap).child(vib_cap)
+    }
 
     let render_case = |cfg: &wgpu::SurfaceConfiguration, with_blur: bool| -> (Vec<u8>, Option<BackdropCopyPath>) {
         let target_format = crate::window::blend_target(cfg.format, true);
-        let mut rt = Runtime::new((), make_view(with_blur), (size.0 as f32, size.1 as f32), Env::new(false, 1.0));
+        let mut rt = Runtime::new(with_blur, view, (size.0 as f32, size.1 as f32), Env::new(false, 1.0));
         rt.set_srgb_blend(true);
         rt.set_transparent(true);
         rt.frame(0.0);
@@ -444,5 +442,82 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
         let blurred_right = stripe_spread(&blur_px, size.0, 72, 156, 224);
         assert!(unblurred_right > 100, "{label}: plain right stripes must have high contrast ({unblurred_right})");
         assert!(blurred_right <= 6, "{label}: vibrancy sigma=16 capsule must blur, not fill-only (spread={blurred_right})");
+    }
+}
+
+#[test]
+fn gpu_draw_backdrop_blur_skips_composite_when_encode_batch_misses_first_bind() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (160u32, 96u32);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let instances = [
+        Instance {
+            rect: [12.0, 16.0, 56.0, 56.0],
+            radii: [0.0; 4],
+            fill: [0.0; 4],
+            border: [0.0; 4],
+            params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        Instance {
+            rect: [92.0, 16.0, 56.0, 56.0],
+            radii: [0.0; 4],
+            fill: [0.0; 4],
+            border: [0.0; 4],
+            params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+    assert!(renderer.is_backdrop_blur_single_batch());
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("encode_batch failure target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let readback = rune_staging::Readback::new(device, "encode_batch failure readback", size.0, size.1, 4);
+
+    // Frame 1 encodes a solid-white pyramid into the shared blur texture.
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &target_view, [1.0, 1.0, 1.0, 1.0]);
+    renderer.submit(queue, enc1);
+    let passes_after_frame1 = renderer.backdrop_blur_encoded_passes();
+    assert!(passes_after_frame1 > 0, "frame 1 must encode the shared blur pyramid");
+
+    // Remove the first-pass backdrop bind group without re-preparing, then draw into a solid-black
+    // target: encode_batch must return false, and neither batch member may composite stale white
+    // pyramid pixels or mark the batch ready.
+    renderer.backdrop_blur.as_mut().unwrap().first.clear();
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc2, &target_view, [0.0, 0.0, 0.0, 1.0]);
+    readback.copy_from(&mut enc2, &target);
+    renderer.submit(queue, enc2);
+    let px = readback.read(device);
+
+    assert_eq!(
+        renderer.backdrop_blur_encoded_passes(),
+        passes_after_frame1,
+        "skipped encode_batch must not record pyramid passes",
+    );
+    for (label, x, y) in [("first batch member", 40u32, 44u32), ("second batch member", 120u32, 44u32)] {
+        let i = ((y * size.0 + x) * 4) as usize;
+        assert_eq!(
+            &px[i..i + 4],
+            &[0, 0, 0, 255],
+            "{label} must skip compositing stale white pyramid pixels when encode_batch returns false",
+        );
     }
 }

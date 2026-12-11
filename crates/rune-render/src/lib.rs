@@ -509,6 +509,39 @@ pub(crate) fn gpu_log_enabled() -> bool {
     *ENABLED.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
 }
 
+#[cold]
+#[inline(never)]
+fn gpu_log_claim(fingerprint: u64) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_DEDUP_KEYS: usize = 256;
+    static SEEN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    guard.len() < MAX_DEDUP_KEYS && guard.insert(fingerprint)
+}
+
+/// Emits a `RUNE_GPU_LOG` diagnostic line to stderr at most once per distinct `key`
+/// (up to a bounded cap of distinct keys), so steady-state animation frames do not flood
+/// stderr with repeated identical fallback warnings.
+#[cold]
+#[inline(never)]
+pub(crate) fn gpu_log_fallback_once(key: impl std::hash::Hash, msg: impl FnOnce() -> String) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+
+    if !gpu_log_enabled() {
+        return;
+    }
+    let mut hasher = DefaultHasher::new();
+    std::hash::Hash::hash(&key, &mut hasher);
+    if gpu_log_claim(hasher.finish()) {
+        eprintln!("{} (further identical warnings suppressed)", msg());
+    }
+}
+
 /// Out-of-line panic for [`Renderer::new`] and [`Renderer::new_classic`], so the formatting
 /// machinery stays off both constructors.
 #[cold]

@@ -3,7 +3,7 @@
 use super::*;
 
 /// Why [`ActivePass::split`] could not copy the active render target into a pooled backdrop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SplitFailure {
     /// No pooled [`Backdrop`] exists for the pass's `format`.
     NoPooledBackdrop,
@@ -52,6 +52,14 @@ impl SplitFailure {
     }
 }
 
+struct SplitPlan<'r, 'c> {
+    bd: &'r Backdrop,
+    bd_size: [u32; 2],
+    src_size: [u32; 2],
+    plan: blit::CopyPlan<'c>,
+    path: blit::BackdropCopyPath,
+}
+
 #[cold]
 #[inline(never)]
 fn log_split_fallback(
@@ -60,8 +68,10 @@ fn log_split_fallback(
     in_layer: bool,
     backdrops: &[Backdrop],
 ) {
-    let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
-    eprintln!("rune: ActivePass::split skipped: {}", err.describe(format, in_layer, &pool));
+    crate::gpu_log_fallback_once(("ActivePass::split", err, format, in_layer), || {
+        let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
+        format!("rune: ActivePass::split skipped: {}", err.describe(format, in_layer, &pool))
+    });
 }
 
 impl<'a, 'p> ActivePass<'a, 'p> {
@@ -121,19 +131,18 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         copy: Option<&[[f32; 4]]>,
         then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
     ) -> Option<&'r Backdrop> {
-        match self.split_checked(renderer, format, origin, size, in_layer, copy, then) {
-            Ok(bd) => Some(bd),
-            Err(err) => {
-                if crate::gpu_log_enabled() {
-                    log_split_fallback(err, format, in_layer, &renderer.backdrops);
-                }
-                None
-            }
+        if let Some(bd) = self.split_raw(renderer, format, origin, size, in_layer, copy, then) {
+            return Some(bd);
         }
+        if crate::gpu_log_enabled() {
+            let err = self.diagnose_split_failure(renderer, format, origin, size, copy);
+            log_split_fallback(err, format, in_layer, &renderer.backdrops);
+        }
+        None
     }
 
     /// Like [`Self::split`], returning the structured [`SplitFailure`] when the pass cannot be
-    /// split so callers can emit targeted diagnostics under `RUNE_GPU_LOG`.
+    /// split so callers can inspect or log the exact reason.
     #[allow(clippy::too_many_arguments)]
     pub fn split_checked<'r>(
         &mut self,
@@ -145,45 +154,111 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         copy: Option<&[[f32; 4]]>,
         then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
     ) -> Result<&'r Backdrop, SplitFailure> {
-        let Some(bd) = renderer.backdrops.iter().find(|b| b.format == format) else {
-            return Err(SplitFailure::NoPooledBackdrop);
-        };
-        let (bd_size, src_size, plan, path) = {
-            let ActivePass::Owned(owned) = self else {
-                return Err(match self {
-                    ActivePass::Borrowed { .. } => SplitFailure::BorrowedPass,
-                    ActivePass::Parked => SplitFailure::ParkedPass,
-                    ActivePass::Owned(_) => unreachable!(),
-                });
-            };
-            let src_tex = owned.view.texture();
-            let bd_size = [bd.texture.width(), bd.texture.height()];
-            let src_size = [size[0].min(src_tex.width()), size[1].min(src_tex.height())];
-            let plan = blit::plan_copy(copy, origin, src_size, bd.origin, bd_size);
-            let Some(mut path) = bd.select_copy_path(src_tex) else {
-                return Err(SplitFailure::UnsupportedCopyPath {
-                    src_format: src_tex.format(),
-                    src_usage: src_tex.usage(),
-                    prefer_blit: matches!(bd.copy, blit::BackdropCopyMode::PreferBlit(_)),
-                });
-            };
-            if path == blit::BackdropCopyPath::RenderPassBlit
-                && !plan.all_offsets_packable(origin, src_size, bd.origin, bd_size)
-            {
-                if src_tex.usage().contains(wgpu::TextureUsages::COPY_SRC) {
-                    path = blit::BackdropCopyPath::CopyTexture;
-                } else {
-                    return Err(SplitFailure::UnpackableBlitOffset {
-                        src_format: src_tex.format(),
-                        src_usage: src_tex.usage(),
-                    });
-                }
+        if let Some(bd) = self.split_raw(renderer, format, origin, size, in_layer, copy, then) {
+            return Ok(bd);
+        }
+        Err(self.diagnose_split_failure(renderer, format, origin, size, copy))
+    }
+
+    /// Fast path for [`Self::split`] that avoids collecting [`SplitFailure`] diagnostic metadata
+    /// unless a caller explicitly requests it (e.g. under `RUNE_GPU_LOG=1`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn split_raw<'r>(
+        &mut self,
+        renderer: &'r Renderer,
+        format: wgpu::TextureFormat,
+        origin: [f32; 2],
+        size: [u32; 2],
+        in_layer: bool,
+        copy: Option<&[[f32; 4]]>,
+        then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
+    ) -> Option<&'r Backdrop> {
+        let split = self.try_plan_split(renderer, format, origin, size, copy)?;
+        let open = self.take()?;
+        Some(self.finish_split(renderer, split, open, origin, in_layer, then))
+    }
+
+    fn try_plan_split<'r, 'c>(
+        &self,
+        renderer: &'r Renderer,
+        format: wgpu::TextureFormat,
+        origin: [f32; 2],
+        size: [u32; 2],
+        copy: Option<&'c [[f32; 4]]>,
+    ) -> Option<SplitPlan<'r, 'c>> {
+        let bd = renderer.backdrops.iter().find(|b| b.format == format)?;
+        let ActivePass::Owned(owned) = self else { return None };
+        let src_tex = owned.view.texture();
+        let bd_size = [bd.texture.width(), bd.texture.height()];
+        let src_size = [size[0].min(src_tex.width()), size[1].min(src_tex.height())];
+        let plan = blit::plan_copy(copy, origin, src_size, bd.origin, bd_size);
+        let mut path = bd.select_copy_path(src_tex)?;
+        if path == blit::BackdropCopyPath::RenderPassBlit
+            && !plan.all_offsets_packable(origin, src_size, bd.origin, bd_size)
+        {
+            if src_tex.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+                path = blit::BackdropCopyPath::CopyTexture;
+            } else {
+                return None;
             }
-            (bd_size, src_size, plan, path)
+        }
+        Some(SplitPlan { bd, bd_size, src_size, plan, path })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn diagnose_split_failure(
+        &self,
+        renderer: &Renderer,
+        format: wgpu::TextureFormat,
+        origin: [f32; 2],
+        size: [u32; 2],
+        copy: Option<&[[f32; 4]]>,
+    ) -> SplitFailure {
+        let Some(bd) = renderer.backdrops.iter().find(|b| b.format == format) else {
+            return SplitFailure::NoPooledBackdrop;
         };
-        let Some(OpenPass { pass, encoder, view, scissor, timestamps, opaque, blur_batch: _ }) = self.take() else {
-            return Err(SplitFailure::ParkedPass);
+        let ActivePass::Owned(owned) = self else {
+            return match self {
+                ActivePass::Borrowed { .. } => SplitFailure::BorrowedPass,
+                ActivePass::Parked => SplitFailure::ParkedPass,
+                ActivePass::Owned(_) => unreachable!(),
+            };
         };
+        let src_tex = owned.view.texture();
+        let bd_size = [bd.texture.width(), bd.texture.height()];
+        let src_size = [size[0].min(src_tex.width()), size[1].min(src_tex.height())];
+        let plan = blit::plan_copy(copy, origin, src_size, bd.origin, bd_size);
+        let Some(path) = bd.select_copy_path(src_tex) else {
+            return SplitFailure::UnsupportedCopyPath {
+                src_format: src_tex.format(),
+                src_usage: src_tex.usage(),
+                prefer_blit: matches!(bd.copy, blit::BackdropCopyMode::PreferBlit(_)),
+            };
+        };
+        if path == blit::BackdropCopyPath::RenderPassBlit
+            && !plan.all_offsets_packable(origin, src_size, bd.origin, bd_size)
+            && !src_tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
+        {
+            return SplitFailure::UnpackableBlitOffset {
+                src_format: src_tex.format(),
+                src_usage: src_tex.usage(),
+            };
+        }
+        SplitFailure::ParkedPass
+    }
+
+    fn finish_split<'r>(
+        &mut self,
+        renderer: &'r Renderer,
+        split: SplitPlan<'r, '_>,
+        open: OpenPass<'a, 'p>,
+        origin: [f32; 2],
+        in_layer: bool,
+        then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
+    ) -> &'r Backdrop {
+        let SplitPlan { bd, bd_size, src_size, plan, path } = split;
+        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, blur_batch: _ } = open;
         // The pass ends here: the encoder is free until it re-opens below.
         drop(pass);
         let src_tex = view.texture();
@@ -257,6 +332,6 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             }
         }
         *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque, blur_batch: None });
-        Ok(bd)
+        bd
     }
 }

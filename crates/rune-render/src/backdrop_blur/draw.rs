@@ -322,18 +322,29 @@ impl Renderer {
             let start = record.batch_pos as usize;
             let members = &blur.batch_members[start..batch_end];
             let regions = &blur.batch_regions[start..batch_end];
-            if let Err(err) = pass.split_checked(
-                self,
-                format,
-                origin,
-                size,
-                target.is_some(),
-                Some(regions),
-                |encoder, backdrop| {
-                    blur.encode_batch(encoder, backdrop.format, target.is_some(), members);
-                },
-            ) {
+            let mut encoded = false;
+            if pass
+                .split_raw(
+                    self,
+                    format,
+                    origin,
+                    size,
+                    target.is_some(),
+                    Some(regions),
+                    |encoder, backdrop| {
+                        encoded = blur.encode_batch(encoder, backdrop.format, target.is_some(), members);
+                    },
+                )
+                .is_none()
+            {
                 if crate::gpu_log_enabled() {
+                    let err = pass.diagnose_split_failure(
+                        self,
+                        format,
+                        origin,
+                        size,
+                        Some(regions),
+                    );
                     log_draw_split_fallback(
                         err,
                         at,
@@ -345,6 +356,9 @@ impl Renderer {
                         &self.backdrops,
                     );
                 }
+                return;
+            }
+            if !encoded {
                 return;
             }
             pass.set_blur_batch(Some(record.batch));
@@ -414,18 +428,22 @@ impl Renderer {
 
 #[cold]
 #[inline(never)]
-fn log_draw_fallback(reason: &str, at: u32, format: wgpu::TextureFormat, in_layer: bool) {
-    eprintln!(
-        "rune: backdrop_blur degraded to fill-only ({reason}: at={at}, format={format:?}, in_layer={in_layer})"
-    );
+fn log_draw_fallback(reason: &'static str, at: u32, format: wgpu::TextureFormat, in_layer: bool) {
+    crate::gpu_log_fallback_once(("backdrop_blur::draw", reason, format, in_layer), || {
+        format!(
+            "rune: backdrop_blur degraded to fill-only ({reason}: at={at}, format={format:?}, in_layer={in_layer})"
+        )
+    });
 }
 
 #[cold]
 #[inline(never)]
 fn log_draw_record_missing(at: u32, format: wgpu::TextureFormat, in_layer: bool, prepared: usize) {
-    eprintln!(
-        "rune: backdrop_blur degraded to fill-only (record not prepared: at={at}, format={format:?}, in_layer={in_layer}, prepared_records={prepared})"
-    );
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::record_missing", format, in_layer), || {
+        format!(
+            "rune: backdrop_blur degraded to fill-only (record not prepared: at={at}, format={format:?}, in_layer={in_layer}, prepared_records={prepared})"
+        )
+    });
 }
 
 #[cold]
@@ -436,10 +454,12 @@ fn log_draw_missing_composite(
     in_layer: bool,
     composites: &[(wgpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)],
 ) {
-    let available: Vec<wgpu::TextureFormat> = composites.iter().map(|(f, _)| *f).collect();
-    eprintln!(
-        "rune: backdrop_blur degraded to fill-only (missing composite pipeline: at={at}, format={format:?}, in_layer={in_layer}, composites={available:?})"
-    );
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::missing_composite", format, in_layer), || {
+        let available: Vec<wgpu::TextureFormat> = composites.iter().map(|(f, _)| *f).collect();
+        format!(
+            "rune: backdrop_blur degraded to fill-only (missing composite pipeline: at={at}, format={format:?}, in_layer={in_layer}, composites={available:?})"
+        )
+    });
 }
 
 #[cold]
@@ -451,14 +471,16 @@ fn log_draw_epoch_mismatch(
     expected_epoch: u64,
     blur: &BackdropBlur,
 ) {
-    let encoded = blur.pyramid.as_ref().and_then(|p| {
-        let g = p.encoded.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref().map(|e| (e.epoch, e.format, e.in_layer, e.records.len()))
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::epoch_mismatch", format, in_layer), || {
+        let encoded = blur.pyramid.as_ref().and_then(|p| {
+            let g = p.encoded.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|e| (e.epoch, e.format, e.in_layer, e.records.len()))
+        });
+        format!(
+            "rune: backdrop_blur degraded to fill-only (cached pyramid epoch mismatch: at={at}, format={format:?}, in_layer={in_layer}, expected_epoch={expected_epoch}, batches={}, encoded={encoded:?})",
+            blur.batches.len(),
+        )
     });
-    eprintln!(
-        "rune: backdrop_blur degraded to fill-only (cached pyramid epoch mismatch: at={at}, format={format:?}, in_layer={in_layer}, expected_epoch={expected_epoch}, batches={}, encoded={encoded:?})",
-        blur.batches.len(),
-    );
 }
 
 #[cold]
@@ -474,23 +496,27 @@ fn log_draw_split_fallback(
     filter_slot: Option<usize>,
     backdrops: &[pass::Backdrop],
 ) {
-    let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
-    eprintln!(
-        "rune: backdrop_blur degraded to fill-only (split failed: {}; at={at}, opaque={opaque}, batch={batch}, filter_slot={filter_slot:?})",
-        err.describe(format, in_layer, &pool),
-    );
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::split", err, format, in_layer, opaque), || {
+        let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
+        format!(
+            "rune: backdrop_blur degraded to fill-only (split failed: {}; at={at}, opaque={opaque}, batch={batch}, filter_slot={filter_slot:?})",
+            err.describe(format, in_layer, &pool),
+        )
+    });
 }
 
 #[cold]
 #[inline(never)]
 fn log_draw_filter_fallback(
-    reason: &str,
+    reason: &'static str,
     at: u32,
     format: wgpu::TextureFormat,
     in_layer: bool,
     filter_slot: usize,
 ) {
-    eprintln!(
-        "rune: backdrop_blur degraded to fill-only ({reason}: at={at}, format={format:?}, in_layer={in_layer}, filter_slot={filter_slot})"
-    );
+    crate::gpu_log_fallback_once(("backdrop_blur::draw::filter", reason, format, in_layer), || {
+        format!(
+            "rune: backdrop_blur degraded to fill-only ({reason}: at={at}, format={format:?}, in_layer={in_layer}, filter_slot={filter_slot})"
+        )
+    });
 }
