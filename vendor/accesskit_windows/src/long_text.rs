@@ -193,17 +193,143 @@ pub(crate) fn drawn_lines<'a>(node: &NodeRef<'a>, text: Text<'a>) -> Vec<DrawnLi
     drawn_state(node, text).lines
 }
 
-fn bands(drawn: &[DrawnLine]) -> Vec<Band> {
-    let mut out: Vec<Band> = Vec::new();
-    for (idx, d) in drawn.iter().enumerate() {
-        if let Some(last) = out.last_mut()
-            && last.end == d.start
+fn continues_prev(drawn: &[DrawnLine], k: usize) -> bool {
+    k > 0
+        && drawn[k].node.data().previous_on_line().is_some()
+        && drawn[k - 1].end == drawn[k].start
+}
+
+fn continues_next(drawn: &[DrawnLine], k: usize) -> bool {
+    k + 1 < drawn.len()
+        && drawn[k].node.data().next_on_line().is_some()
+        && drawn[k + 1].start == drawn[k].end
+}
+
+/// Visual-line byte spans `(start, end)` formed by merging adjacent `DrawnLine` segments linked
+/// by `previous_on_line`/`next_on_line` (e.g. a visual line split at spelling boundaries).
+fn visual_lines(drawn: &[DrawnLine]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(drawn.len());
+    for (k, d) in drawn.iter().enumerate() {
+        if continues_prev(drawn, k)
+            && let Some(last) = out.last_mut()
         {
-            last.end = d.end;
+            last.1 = d.end;
+        } else {
+            out.push((d.start, d.end));
+        }
+    }
+    out
+}
+
+/// Merged contiguous UTF-8 byte spans of drawn segments marked `is_spelling_error()`.
+pub(crate) fn spelling_spans(drawn: &[DrawnLine]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for d in drawn {
+        if d.start < d.end && d.node.data().is_spelling_error() {
+            if let Some(last) = out.last_mut()
+                && last.1 == d.start
+            {
+                last.1 = d.end;
+            } else {
+                out.push((d.start, d.end));
+            }
+        }
+    }
+    out
+}
+
+/// Contiguous `(start, end, is_spelling_error)` UTF-8 byte span containing byte offset `at`.
+pub(crate) fn spelling_run_at(
+    drawn: &[DrawnLine],
+    text_len: usize,
+    at: usize,
+) -> (usize, usize, bool) {
+    let at = at.min(text_len);
+    let spans = spelling_spans(drawn);
+    if spans.is_empty() {
+        return (0, text_len, false);
+    }
+    if at == text_len {
+        if let Some(&(ea, eb)) = spans.last() {
+            if eb == text_len {
+                return (ea, eb, true);
+            }
+            return (eb, text_len, false);
+        }
+        return (0, text_len, false);
+    }
+    let idx = spans.partition_point(|&(_, eb)| eb <= at);
+    if let Some(&(ea, eb)) = spans.get(idx)
+        && ea <= at
+    {
+        return (ea, eb, true);
+    }
+    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
+    let end = spans.get(idx).map_or(text_len, |&(ea, _)| ea);
+    (start, end, false)
+}
+
+/// Spelling state across byte range `a..b` (or at degenerate caret `a == b`):
+/// `Some(true)` = all misspelled, `Some(false)` = all clean, `None` = mixed.
+pub(crate) fn spelling_in_range(
+    drawn: &[DrawnLine],
+    text_len: usize,
+    a: usize,
+    b: usize,
+) -> Option<bool> {
+    let (a, b) = (a.min(b).min(text_len), a.max(b).min(text_len));
+    if a == b {
+        return Some(spelling_run_at(drawn, text_len, a).2);
+    }
+    let spans = spelling_spans(drawn);
+    let mut has_err = false;
+    let mut has_clean = false;
+    let mut cursor = a;
+    for (ea, eb) in spans {
+        let ov_start = cursor.max(a.max(ea));
+        let ov_end = b.min(eb);
+        if ov_start >= ov_end {
+            continue;
+        }
+        if ov_start > cursor {
+            has_clean = true;
+        }
+        has_err = true;
+        cursor = ov_end;
+        if has_err && has_clean {
+            return None;
+        }
+    }
+    if cursor < b {
+        has_clean = true;
+    }
+    if has_err && has_clean {
+        None
+    } else {
+        Some(has_err)
+    }
+}
+
+/// Whether byte `at` sits at the end of a non-empty drawn visual line (ignoring internal
+/// spelling-run splits on the same visual line).
+pub(crate) fn is_visual_line_end(drawn: &[DrawnLine], at: usize) -> bool {
+    drawn
+        .iter()
+        .enumerate()
+        .any(|(k, d)| d.end == at && d.start < at && !continues_next(drawn, k))
+}
+
+fn bands(vlines: &[(usize, usize)]) -> Vec<Band> {
+    let mut out: Vec<Band> = Vec::new();
+    for (idx, &(start, end)) in vlines.iter().enumerate() {
+        if let Some(last) = out.last_mut()
+            && last.end == start
+        {
+            last.end = end;
             last.count += 1;
             continue;
         }
-        out.push(Band { start: d.start, end: d.end, first: idx, count: 1 });
+        out.push(Band { start, end, first: idx, count: 1 });
     }
     out
 }
@@ -290,9 +416,15 @@ pub(crate) fn bounding_boxes(node: &NodeRef, text: Text, a: usize, b: usize) -> 
     }
     if a == b {
         if state.upstream_caret && a == state.caret_byte {
-            if let Some(d) = drawn
+            if let Some((_, d)) = drawn
                 .iter()
-                .find(|d| a == d.end && d.start < d.end && !line_is_hard_end(text, d.end))
+                .enumerate()
+                .find(|&(k, d)| {
+                    a == d.end
+                        && d.start < d.end
+                        && !continues_next(drawn, k)
+                        && !line_is_hard_end(text, d.end)
+                })
                 && let Some(mut rect) = d.node.data().bounds()
             {
                 let x = caret_x_in_line(&d.node, a - d.start, true);
@@ -349,12 +481,28 @@ pub(crate) fn byte_at_point(node: &NodeRef, text: Text, point: Point, for_char: 
     let drawn = drawn_lines(node, text);
     let d = drawn.iter().min_by(|a, b| {
         let dist = |ln: &DrawnLine| match ln.node.data().bounds() {
-            Some(r) if point.y < r.y0 => r.y0 - point.y,
-            Some(r) if point.y > r.y1 => point.y - r.y1,
-            Some(_) => 0.0,
-            None => f64::INFINITY,
+            Some(r) => {
+                let dy = if point.y < r.y0 {
+                    r.y0 - point.y
+                } else if point.y > r.y1 {
+                    point.y - r.y1
+                } else {
+                    0.0
+                };
+                let dx = if point.x < r.x0 {
+                    r.x0 - point.x
+                } else if point.x > r.x1 {
+                    point.x - r.x1
+                } else {
+                    0.0
+                };
+                (dy, dx)
+            }
+            None => (f64::INFINITY, f64::INFINITY),
         };
-        dist(a).total_cmp(&dist(b))
+        let (ya, xa) = dist(a);
+        let (yb, xb) = dist(b);
+        ya.total_cmp(&yb).then_with(|| xa.total_cmp(&xb))
     })?;
     let bounds = d.node.data().bounds()?;
     let rel_x = (point.x - bounds.x0) as f32;
@@ -492,21 +640,20 @@ impl<'a> Text<'a> {
     pub(crate) fn is_start_in(self, i: usize, unit: Unit, state: &DrawnState) -> bool {
         let i = self.clamp(i);
         if unit == Unit::Line && !state.lines.is_empty() {
+            let vlines = visual_lines(&state.lines);
             if state.upstream_caret
                 && i == state.caret_byte
-                && state
-                    .lines
+                && vlines
                     .iter()
-                    .any(|d| i == d.end && d.start < d.end && !line_is_hard_end(self, d.end))
+                    .any(|&(s, e)| i == e && s < e && !line_is_hard_end(self, e))
             {
                 return false;
             }
-            if let Some(d) = state
-                .lines
+            if let Some(&(s, _)) = vlines
                 .iter()
-                .find(|d| (d.start <= i && i < d.end) || (d.start == i && d.end == i))
+                .find(|&&(s, e)| (s <= i && i < e) || (s == i && e == i))
             {
-                return i == d.start;
+                return i == s;
             }
         }
         self.is_start(i, unit)
@@ -555,14 +702,15 @@ impl<'a> Text<'a> {
         if unit != Unit::Line || drawn.is_empty() {
             return self.next(i, unit);
         }
-        if let Some(d) = drawn.iter().find(|d| d.start <= i && i < d.end) {
-            return d.end;
+        let vlines = visual_lines(drawn);
+        if let Some(&(_, e)) = vlines.iter().find(|&&(s, e)| s <= i && i < e) {
+            return e;
         }
         let nl = self.next(i, Unit::Line);
-        drawn
+        vlines
             .iter()
-            .find(|d| d.start > i && d.start < nl)
-            .map_or(nl, |d| d.start)
+            .find(|&&(s, _)| s > i && s < nl)
+            .map_or(nl, |&(s, _)| s)
     }
 
     /// The last unit start before `i`, or the text's start.
@@ -603,20 +751,21 @@ impl<'a> Text<'a> {
         if unit != Unit::Line || drawn.is_empty() || i == 0 {
             return self.prev(i, unit);
         }
-        if let Some(d) = drawn.iter().rfind(|d| d.start < i && i <= d.end) {
-            return d.start;
+        let vlines = visual_lines(drawn);
+        if let Some(&(s, _)) = vlines.iter().rfind(|&&(s, e)| s < i && i <= e) {
+            return s;
         }
-        if drawn.iter().any(|d| d.start == i) {
-            if let Some(prev_d) = drawn.iter().rfind(|d| d.end == i && d.start < i) {
-                return prev_d.start;
+        if vlines.iter().any(|&(s, _)| s == i) {
+            if let Some(&(ps, _)) = vlines.iter().rfind(|&&(s, e)| e == i && s < i) {
+                return ps;
             }
             return self.prev(i, Unit::Line);
         }
         let p = self.prev(i, Unit::Line);
-        drawn
+        vlines
             .iter()
-            .rfind(|d| d.start >= p && d.start < i)
-            .map_or(p, |d| d.start)
+            .rfind(|&&(s, _)| s >= p && s < i)
+            .map_or(p, |&(s, _)| s)
     }
 
     /// Moves `i` by `count` unit starts, stopping at either end of the text.
@@ -649,8 +798,8 @@ impl<'a> Text<'a> {
     pub(crate) fn line_of_in(self, i: usize, state: &DrawnState) -> usize {
         let i = self.clamp(i);
         let s = self.0;
-        let drawn = &state.lines;
-        let bs = bands(drawn);
+        let vlines = visual_lines(&state.lines);
+        let bs = bands(&vlines);
         with_checkpoints(s, state.content_key, |marks| {
             if bs.is_empty() {
                 return count_newlines_between(s, 0, i, marks);
@@ -662,9 +811,9 @@ impl<'a> Text<'a> {
                     return lines + count_newlines_between(s, cursor, i, marks);
                 }
                 lines += count_newlines_between(s, cursor, b.start, marks);
-                let band_slice = &drawn[b.first..b.first + b.count];
+                let band_slice = &vlines[b.first..b.first + b.count];
                 let has_trailing_empty =
-                    band_slice.last().is_some_and(|d| d.start == b.end && d.end == b.end);
+                    band_slice.last().is_some_and(|&(vs, ve)| vs == b.end && ve == b.end);
                 let in_band_at_end = i == b.end
                     && b.end == s.len()
                     && (has_trailing_empty || !line_is_hard_end(self, b.end));
@@ -679,12 +828,12 @@ impl<'a> Text<'a> {
                     if state.upstream_caret && i == state.caret_byte {
                         if let Some(sub) = band_slice
                             .iter()
-                            .position(|d| i == d.end && d.start < d.end && !line_is_hard_end(self, d.end))
+                            .position(|&(vs, ve)| i == ve && vs < ve && !line_is_hard_end(self, ve))
                         {
                             return lines + sub;
                         }
                     }
-                    let sub = band_slice.iter().rposition(|d| d.start <= i).unwrap_or(0);
+                    let sub = band_slice.iter().rposition(|&(vs, _)| vs <= i).unwrap_or(0);
                     return lines + sub;
                 }
                 lines += b.count;
@@ -697,8 +846,8 @@ impl<'a> Text<'a> {
     /// Line `n`'s bytes, counting drawn wrapped lines visually.
     pub(crate) fn line_in(self, n: usize, state: &DrawnState) -> Option<(usize, usize)> {
         let s = self.0;
-        let drawn = &state.lines;
-        let bs = bands(drawn);
+        let vlines = visual_lines(&state.lines);
+        let bs = bands(&vlines);
         with_checkpoints(s, state.content_key, |marks| {
             if bs.is_empty() {
                 let start = if n == 0 {
@@ -722,14 +871,13 @@ impl<'a> Text<'a> {
                 }
                 rem -= gap_lines;
                 if rem < b.count {
-                    let d = &drawn[b.first + rem];
-                    return Some((d.start, d.end));
+                    return Some(vlines[b.first + rem]);
                 }
                 rem -= b.count;
                 cursor = b.end;
             }
             let drawn_has_end_empty =
-                drawn.last().is_some_and(|d| d.start == s.len() && d.end == s.len());
+                vlines.last().is_some_and(|&(vs, ve)| vs == s.len() && ve == s.len());
             if cursor >= s.len() {
                 if !drawn_has_end_empty && line_is_hard_end(self, s.len()) && rem == 0 {
                     return Some((s.len(), s.len()));

@@ -30,7 +30,8 @@ use crate::{
     filters::filter,
     long_text::{
         bounding_boxes as long_bounding_boxes, byte_at_point as long_byte_at_point,
-        content_key as long_content_key, long_text, range_at_offset as long_range_at_offset,
+        content_key as long_content_key, drawn_state as long_drawn_state, long_text,
+        range_at_offset as long_range_at_offset, spelling_run_at as long_spelling_run_at,
         to_atspi_offset,
     },
     text_attributes::ATTRIBUTE_GETTERS,
@@ -2115,8 +2116,11 @@ impl PlatformNode {
         self.resolve_for_text(|node| {
             if let Some((text, _)) = long_text(&node) {
                 let key = long_content_key(&node);
-                text.byte_at_offset(offset, key)
+                let at = text
+                    .byte_at_offset(offset, key)
                     .ok_or(Error::IndexOutOfRange)?;
+                let state = long_drawn_state(&node, text);
+                let (span_a, span_b, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
                 let mut result = HashMap::new();
                 if include_defaults {
                     for (name, getter) in ATTRIBUTE_GETTERS.entries() {
@@ -2125,7 +2129,15 @@ impl PlatformNode {
                         }
                     }
                 }
-                return Ok((result, 0, to_atspi_offset(text.usv_count(key))?));
+                if is_err && (include_defaults || !node.data().is_spelling_error()) {
+                    result.insert("invalid", "spelling".into());
+                }
+                let (usv_start, usv_end) = text.usv_span(span_a, span_b, key);
+                return Ok((
+                    result,
+                    to_atspi_offset(usv_start)?,
+                    to_atspi_offset(usv_end)?,
+                ));
             }
             let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
             let mut result = HashMap::with_capacity(ATTRIBUTE_GETTERS.len());

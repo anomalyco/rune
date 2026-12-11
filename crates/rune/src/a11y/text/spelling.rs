@@ -171,14 +171,14 @@ pub(super) fn split_lines_for_spelling(
     misspelled: &[(usize, usize)],
     max_runs: usize,
 ) -> Vec<Line> {
-    split_lines_for_spelling_with(content, lines, misspelled, max_runs, true)
+    split_lines_for_spelling_with(Some(content), lines, misspelled, max_runs, true)
 }
 
 /// Like [`split_lines_for_spelling`], letting callers specify whether RTL character positions
 /// are measured from the run's right edge (`true` for BiDi `TextRun`s, `false` for left-origin
-/// long-field visual lines).
+/// long-field visual lines) and omit `content` when `word_starts` are not emitted.
 pub(super) fn split_lines_for_spelling_with(
-    content: &str,
+    content: Option<&str>,
     lines: Vec<Line>,
     misspelled: &[(usize, usize)],
     max_runs: usize,
@@ -282,31 +282,35 @@ pub(super) fn split_lines_for_spelling_with(
                 _ => (None, None),
             };
             let is_first_overall = out.is_empty();
-            let seg_word_starts = if seg.c_end <= 256 {
-                line.word_starts
-                    .iter()
-                    .copied()
-                    .filter(|&ws| {
-                        let wi = usize::from(ws);
-                        wi >= seg.c_start && wi < seg.c_end
-                    })
-                    .map(|ws| (usize::from(ws) - seg.c_start) as u8)
-                    .filter(|&ws| !(is_first_overall && ws == 0))
-                    .collect()
-            } else {
-                let slice_str = seg_text
-                    .as_deref()
-                    .unwrap_or_else(|| content.get(seg.b_start..seg.b_end).unwrap_or_default());
-                let mut ws = rune_text::segmenter::word_starts_for_lengths(slice_str, &seg_lengths);
-                if !is_first_overall
-                    && seg_idx > 0
-                    && slice_str.chars().next().is_some_and(|c| !c.is_whitespace())
-                    && !ws.contains(&0)
-                {
-                    ws.insert(0, 0);
+            let seg_word_starts = if let Some(content) = content {
+                if seg.c_end <= 256 {
+                    line.word_starts
+                        .iter()
+                        .copied()
+                        .filter(|&ws| {
+                            let wi = usize::from(ws);
+                            wi >= seg.c_start && wi < seg.c_end
+                        })
+                        .map(|ws| (usize::from(ws) - seg.c_start) as u8)
+                        .filter(|&ws| !(is_first_overall && ws == 0))
+                        .collect()
+                } else {
+                    let slice_str = seg_text
+                        .as_deref()
+                        .unwrap_or_else(|| content.get(seg.b_start..seg.b_end).unwrap_or_default());
+                    let mut ws = rune_text::segmenter::word_starts_for_lengths(slice_str, &seg_lengths);
+                    if !is_first_overall
+                        && seg_idx > 0
+                        && slice_str.chars().next().is_some_and(|c| !c.is_whitespace())
+                        && !ws.contains(&0)
+                    {
+                        ws.insert(0, 0);
+                    }
+                    ws.retain(|&w| !(is_first_overall && w == 0) && usize::from(w) < seg_lengths.len());
+                    ws
                 }
-                ws.retain(|&w| !(is_first_overall && w == 0) && usize::from(w) < seg_lengths.len());
-                ws
+            } else {
+                Vec::new()
             };
             out.push(Line {
                 range: seg.b_start..seg.b_end,

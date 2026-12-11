@@ -1500,10 +1500,10 @@ index 7aee09b..b3bc9e4 100644
  pub use subclass::SubclassingAdapter;
 diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
-index 0000000..dcadab3
+index 0000000..b6bee33
 --- /dev/null
 +++ b/src/long_text.rs
-@@ -0,0 +1,796 @@
+@@ -0,0 +1,944 @@
 +// Rune (vendor/accesskit_windows.patch): a text field too long for its toolkit to publish text
 +// runs (Rune stops at 64 KiB) keeps its text ranges. The toolkit marks such a field by putting its
 +// selection on the field itself, as byte offsets into its value, and publishes a single
@@ -1699,17 +1699,143 @@ index 0000000..dcadab3
 +    drawn_state(node, text).lines
 +}
 +
-+fn bands(drawn: &[DrawnLine]) -> Vec<Band> {
-+    let mut out: Vec<Band> = Vec::new();
-+    for (idx, d) in drawn.iter().enumerate() {
-+        if let Some(last) = out.last_mut()
-+            && last.end == d.start
++fn continues_prev(drawn: &[DrawnLine], k: usize) -> bool {
++    k > 0
++        && drawn[k].node.data().previous_on_line().is_some()
++        && drawn[k - 1].end == drawn[k].start
++}
++
++fn continues_next(drawn: &[DrawnLine], k: usize) -> bool {
++    k + 1 < drawn.len()
++        && drawn[k].node.data().next_on_line().is_some()
++        && drawn[k + 1].start == drawn[k].end
++}
++
++/// Visual-line byte spans `(start, end)` formed by merging adjacent `DrawnLine` segments linked
++/// by `previous_on_line`/`next_on_line` (e.g. a visual line split at spelling boundaries).
++fn visual_lines(drawn: &[DrawnLine]) -> Vec<(usize, usize)> {
++    let mut out: Vec<(usize, usize)> = Vec::with_capacity(drawn.len());
++    for (k, d) in drawn.iter().enumerate() {
++        if continues_prev(drawn, k)
++            && let Some(last) = out.last_mut()
 +        {
-+            last.end = d.end;
++            last.1 = d.end;
++        } else {
++            out.push((d.start, d.end));
++        }
++    }
++    out
++}
++
++/// Merged contiguous UTF-8 byte spans of drawn segments marked `is_spelling_error()`.
++pub(crate) fn spelling_spans(drawn: &[DrawnLine]) -> Vec<(usize, usize)> {
++    let mut out: Vec<(usize, usize)> = Vec::new();
++    for d in drawn {
++        if d.start < d.end && d.node.data().is_spelling_error() {
++            if let Some(last) = out.last_mut()
++                && last.1 == d.start
++            {
++                last.1 = d.end;
++            } else {
++                out.push((d.start, d.end));
++            }
++        }
++    }
++    out
++}
++
++/// Contiguous `(start, end, is_spelling_error)` UTF-8 byte span containing byte offset `at`.
++pub(crate) fn spelling_run_at(
++    drawn: &[DrawnLine],
++    text_len: usize,
++    at: usize,
++) -> (usize, usize, bool) {
++    let at = at.min(text_len);
++    let spans = spelling_spans(drawn);
++    if spans.is_empty() {
++        return (0, text_len, false);
++    }
++    if at == text_len {
++        if let Some(&(ea, eb)) = spans.last() {
++            if eb == text_len {
++                return (ea, eb, true);
++            }
++            return (eb, text_len, false);
++        }
++        return (0, text_len, false);
++    }
++    let idx = spans.partition_point(|&(_, eb)| eb <= at);
++    if let Some(&(ea, eb)) = spans.get(idx)
++        && ea <= at
++    {
++        return (ea, eb, true);
++    }
++    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
++    let end = spans.get(idx).map_or(text_len, |&(ea, _)| ea);
++    (start, end, false)
++}
++
++/// Spelling state across byte range `a..b` (or at degenerate caret `a == b`):
++/// `Some(true)` = all misspelled, `Some(false)` = all clean, `None` = mixed.
++pub(crate) fn spelling_in_range(
++    drawn: &[DrawnLine],
++    text_len: usize,
++    a: usize,
++    b: usize,
++) -> Option<bool> {
++    let (a, b) = (a.min(b).min(text_len), a.max(b).min(text_len));
++    if a == b {
++        return Some(spelling_run_at(drawn, text_len, a).2);
++    }
++    let spans = spelling_spans(drawn);
++    let mut has_err = false;
++    let mut has_clean = false;
++    let mut cursor = a;
++    for (ea, eb) in spans {
++        let ov_start = cursor.max(a.max(ea));
++        let ov_end = b.min(eb);
++        if ov_start >= ov_end {
++            continue;
++        }
++        if ov_start > cursor {
++            has_clean = true;
++        }
++        has_err = true;
++        cursor = ov_end;
++        if has_err && has_clean {
++            return None;
++        }
++    }
++    if cursor < b {
++        has_clean = true;
++    }
++    if has_err && has_clean {
++        None
++    } else {
++        Some(has_err)
++    }
++}
++
++/// Whether byte `at` sits at the end of a non-empty drawn visual line (ignoring internal
++/// spelling-run splits on the same visual line).
++pub(crate) fn is_visual_line_end(drawn: &[DrawnLine], at: usize) -> bool {
++    drawn
++        .iter()
++        .enumerate()
++        .any(|(k, d)| d.end == at && d.start < at && !continues_next(drawn, k))
++}
++
++fn bands(vlines: &[(usize, usize)]) -> Vec<Band> {
++    let mut out: Vec<Band> = Vec::new();
++    for (idx, &(start, end)) in vlines.iter().enumerate() {
++        if let Some(last) = out.last_mut()
++            && last.end == start
++        {
++            last.end = end;
 +            last.count += 1;
 +            continue;
 +        }
-+        out.push(Band { start: d.start, end: d.end, first: idx, count: 1 });
++        out.push(Band { start, end, first: idx, count: 1 });
 +    }
 +    out
 +}
@@ -1796,9 +1922,15 @@ index 0000000..dcadab3
 +    }
 +    if a == b {
 +        if state.upstream_caret && a == state.caret_byte {
-+            if let Some(d) = drawn
++            if let Some((_, d)) = drawn
 +                .iter()
-+                .find(|d| a == d.end && d.start < d.end && !line_is_hard_end(text, d.end))
++                .enumerate()
++                .find(|&(k, d)| {
++                    a == d.end
++                        && d.start < d.end
++                        && !continues_next(drawn, k)
++                        && !line_is_hard_end(text, d.end)
++                })
 +                && let Some(mut rect) = d.node.data().bounds()
 +            {
 +                let x = caret_x_in_line(&d.node, a - d.start, true);
@@ -1855,12 +1987,28 @@ index 0000000..dcadab3
 +    let drawn = drawn_lines(node, text);
 +    let d = drawn.iter().min_by(|a, b| {
 +        let dist = |ln: &DrawnLine| match ln.node.data().bounds() {
-+            Some(r) if point.y < r.y0 => r.y0 - point.y,
-+            Some(r) if point.y > r.y1 => point.y - r.y1,
-+            Some(_) => 0.0,
-+            None => f64::INFINITY,
++            Some(r) => {
++                let dy = if point.y < r.y0 {
++                    r.y0 - point.y
++                } else if point.y > r.y1 {
++                    point.y - r.y1
++                } else {
++                    0.0
++                };
++                let dx = if point.x < r.x0 {
++                    r.x0 - point.x
++                } else if point.x > r.x1 {
++                    point.x - r.x1
++                } else {
++                    0.0
++                };
++                (dy, dx)
++            }
++            None => (f64::INFINITY, f64::INFINITY),
 +        };
-+        dist(a).total_cmp(&dist(b))
++        let (ya, xa) = dist(a);
++        let (yb, xb) = dist(b);
++        ya.total_cmp(&yb).then_with(|| xa.total_cmp(&xb))
 +    })?;
 +    let bounds = d.node.data().bounds()?;
 +    let rel_x = (point.x - bounds.x0) as f32;
@@ -1998,21 +2146,20 @@ index 0000000..dcadab3
 +    pub(crate) fn is_start_in(self, i: usize, unit: Unit, state: &DrawnState) -> bool {
 +        let i = self.clamp(i);
 +        if unit == Unit::Line && !state.lines.is_empty() {
++            let vlines = visual_lines(&state.lines);
 +            if state.upstream_caret
 +                && i == state.caret_byte
-+                && state
-+                    .lines
++                && vlines
 +                    .iter()
-+                    .any(|d| i == d.end && d.start < d.end && !line_is_hard_end(self, d.end))
++                    .any(|&(s, e)| i == e && s < e && !line_is_hard_end(self, e))
 +            {
 +                return false;
 +            }
-+            if let Some(d) = state
-+                .lines
++            if let Some(&(s, _)) = vlines
 +                .iter()
-+                .find(|d| (d.start <= i && i < d.end) || (d.start == i && d.end == i))
++                .find(|&&(s, e)| (s <= i && i < e) || (s == i && e == i))
 +            {
-+                return i == d.start;
++                return i == s;
 +            }
 +        }
 +        self.is_start(i, unit)
@@ -2061,14 +2208,15 @@ index 0000000..dcadab3
 +        if unit != Unit::Line || drawn.is_empty() {
 +            return self.next(i, unit);
 +        }
-+        if let Some(d) = drawn.iter().find(|d| d.start <= i && i < d.end) {
-+            return d.end;
++        let vlines = visual_lines(drawn);
++        if let Some(&(_, e)) = vlines.iter().find(|&&(s, e)| s <= i && i < e) {
++            return e;
 +        }
 +        let nl = self.next(i, Unit::Line);
-+        drawn
++        vlines
 +            .iter()
-+            .find(|d| d.start > i && d.start < nl)
-+            .map_or(nl, |d| d.start)
++            .find(|&&(s, _)| s > i && s < nl)
++            .map_or(nl, |&(s, _)| s)
 +    }
 +
 +    /// The last unit start before `i`, or the text's start.
@@ -2109,20 +2257,21 @@ index 0000000..dcadab3
 +        if unit != Unit::Line || drawn.is_empty() || i == 0 {
 +            return self.prev(i, unit);
 +        }
-+        if let Some(d) = drawn.iter().rfind(|d| d.start < i && i <= d.end) {
-+            return d.start;
++        let vlines = visual_lines(drawn);
++        if let Some(&(s, _)) = vlines.iter().rfind(|&&(s, e)| s < i && i <= e) {
++            return s;
 +        }
-+        if drawn.iter().any(|d| d.start == i) {
-+            if let Some(prev_d) = drawn.iter().rfind(|d| d.end == i && d.start < i) {
-+                return prev_d.start;
++        if vlines.iter().any(|&(s, _)| s == i) {
++            if let Some(&(ps, _)) = vlines.iter().rfind(|&&(s, e)| e == i && s < i) {
++                return ps;
 +            }
 +            return self.prev(i, Unit::Line);
 +        }
 +        let p = self.prev(i, Unit::Line);
-+        drawn
++        vlines
 +            .iter()
-+            .rfind(|d| d.start >= p && d.start < i)
-+            .map_or(p, |d| d.start)
++            .rfind(|&&(s, _)| s >= p && s < i)
++            .map_or(p, |&(s, _)| s)
 +    }
 +
 +    /// Moves `i` by `count` unit starts, stopping at either end of the text.
@@ -2155,8 +2304,8 @@ index 0000000..dcadab3
 +    pub(crate) fn line_of_in(self, i: usize, state: &DrawnState) -> usize {
 +        let i = self.clamp(i);
 +        let s = self.0;
-+        let drawn = &state.lines;
-+        let bs = bands(drawn);
++        let vlines = visual_lines(&state.lines);
++        let bs = bands(&vlines);
 +        with_checkpoints(s, state.content_key, |marks| {
 +            if bs.is_empty() {
 +                return count_newlines_between(s, 0, i, marks);
@@ -2168,9 +2317,9 @@ index 0000000..dcadab3
 +                    return lines + count_newlines_between(s, cursor, i, marks);
 +                }
 +                lines += count_newlines_between(s, cursor, b.start, marks);
-+                let band_slice = &drawn[b.first..b.first + b.count];
++                let band_slice = &vlines[b.first..b.first + b.count];
 +                let has_trailing_empty =
-+                    band_slice.last().is_some_and(|d| d.start == b.end && d.end == b.end);
++                    band_slice.last().is_some_and(|&(vs, ve)| vs == b.end && ve == b.end);
 +                let in_band_at_end = i == b.end
 +                    && b.end == s.len()
 +                    && (has_trailing_empty || !line_is_hard_end(self, b.end));
@@ -2185,12 +2334,12 @@ index 0000000..dcadab3
 +                    if state.upstream_caret && i == state.caret_byte {
 +                        if let Some(sub) = band_slice
 +                            .iter()
-+                            .position(|d| i == d.end && d.start < d.end && !line_is_hard_end(self, d.end))
++                            .position(|&(vs, ve)| i == ve && vs < ve && !line_is_hard_end(self, ve))
 +                        {
 +                            return lines + sub;
 +                        }
 +                    }
-+                    let sub = band_slice.iter().rposition(|d| d.start <= i).unwrap_or(0);
++                    let sub = band_slice.iter().rposition(|&(vs, _)| vs <= i).unwrap_or(0);
 +                    return lines + sub;
 +                }
 +                lines += b.count;
@@ -2203,8 +2352,8 @@ index 0000000..dcadab3
 +    /// Line `n`'s bytes, counting drawn wrapped lines visually.
 +    pub(crate) fn line_in(self, n: usize, state: &DrawnState) -> Option<(usize, usize)> {
 +        let s = self.0;
-+        let drawn = &state.lines;
-+        let bs = bands(drawn);
++        let vlines = visual_lines(&state.lines);
++        let bs = bands(&vlines);
 +        with_checkpoints(s, state.content_key, |marks| {
 +            if bs.is_empty() {
 +                let start = if n == 0 {
@@ -2228,14 +2377,13 @@ index 0000000..dcadab3
 +                }
 +                rem -= gap_lines;
 +                if rem < b.count {
-+                    let d = &drawn[b.first + rem];
-+                    return Some((d.start, d.end));
++                    return Some(vlines[b.first + rem]);
 +                }
 +                rem -= b.count;
 +                cursor = b.end;
 +            }
 +            let drawn_has_end_empty =
-+                drawn.last().is_some_and(|d| d.start == s.len() && d.end == s.len());
++                vlines.last().is_some_and(|&(vs, ve)| vs == s.len() && ve == s.len());
 +            if cursor >= s.len() {
 +                if !drawn_has_end_empty && line_is_hard_end(self, s.len()) && rem == 0 {
 +                    return Some((s.len(), s.len()));
@@ -4536,7 +4684,7 @@ index f4a97e3..1bb8157 100644
 +    }
 +}
 diff --git a/src/text.rs b/src/text.rs
-index 6b18382..7f93403 100644
+index 6b18382..b5d9f0e 100644
 --- a/src/text.rs
 +++ b/src/text.rs
 @@ -5,10 +5,13 @@
@@ -4556,14 +4704,17 @@ index 6b18382..7f93403 100644
  };
  use std::sync::{Arc, RwLock, Weak};
  use windows::{
-@@ -19,7 +22,51 @@ use windows::{
+@@ -19,7 +22,54 @@ use windows::{
      core::*,
  };
  
 -use crate::{context::Context, util::*};
 +use crate::{
 +    context::Context,
-+    long_text::{Text, Unit, bounding_boxes, drawn_lines, drawn_state, long_text},
++    long_text::{
++        Text, Unit, bounding_boxes, drawn_lines, drawn_state, is_visual_line_end, long_text,
++        spelling_in_range,
++    },
 +    util::*,
 +};
 +
@@ -4609,7 +4760,7 @@ index 6b18382..7f93403 100644
  
  fn upgrade_range<'a>(weak: &WeakRange, tree_state: &'a TreeState) -> Result<Range<'a>> {
      if let Some(range) = weak.upgrade(tree_state) {
-@@ -209,28 +256,99 @@ fn move_position(
+@@ -209,28 +259,99 @@ fn move_position(
  #[implement(ITextRangeProvider)]
  pub(crate) struct PlatformRange {
      context: Weak<Context>,
@@ -4715,7 +4866,7 @@ index 6b18382..7f93403 100644
      }
  
      fn with_tree_state<F, T>(&self, f: F) -> Result<T>
-@@ -241,13 +359,13 @@ impl PlatformRange {
+@@ -241,13 +362,13 @@ impl PlatformRange {
      }
  
      fn upgrade_node<'a>(&self, tree_state: &'a TreeState) -> Result<NodeRef<'a>> {
@@ -4733,7 +4884,7 @@ index 6b18382..7f93403 100644
      }
  
      fn read_with_context<F, T>(&self, f: F) -> Result<T>
-@@ -272,10 +390,10 @@ impl PlatformRange {
+@@ -272,10 +393,10 @@ impl PlatformRange {
          F: FnOnce(&mut Range) -> Result<T>,
      {
          self.with_tree_state(|tree_state| {
@@ -4747,7 +4898,7 @@ index 6b18382..7f93403 100644
              result
          })
      }
-@@ -284,13 +402,15 @@ impl PlatformRange {
+@@ -284,13 +405,15 @@ impl PlatformRange {
      where
          for<'a> F: FnOnce(Range<'a>, &Tree) -> ActionRequest,
      {
@@ -4770,7 +4921,7 @@ index 6b18382..7f93403 100644
      }
  
      fn require_same_context(&self, other: &PlatformRange) -> Result<()> {
-@@ -302,11 +422,16 @@ impl PlatformRange {
+@@ -302,11 +425,16 @@ impl PlatformRange {
      }
  }
  
@@ -4788,7 +4939,7 @@ index 6b18382..7f93403 100644
          }
      }
  }
-@@ -319,14 +444,16 @@ impl Clone for PlatformRange {
+@@ -319,14 +447,16 @@ impl Clone for PlatformRange {
  #[allow(non_snake_case)]
  impl ITextRangeProvider_Impl for PlatformRange_Impl {
      fn Clone(&self) -> Result<ITextRangeProvider> {
@@ -4810,7 +4961,7 @@ index 6b18382..7f93403 100644
      }
  
      fn CompareEndpoints(
-@@ -335,42 +462,73 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -335,42 +465,73 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
          other: Ref<ITextRangeProvider>,
          other_endpoint: TextPatternRangeEndpoint,
      ) -> Result<i32> {
@@ -4833,6 +4984,11 @@ index 6b18382..7f93403 100644
 -            let other_range = other.upgrade_for_read(tree_state)?;
 -            if range.node().id() != other_range.node().id() {
 -                return Err(invalid_arg());
+-            }
+-            let pos = position_from_endpoint(&range, endpoint)?;
+-            let other_pos = position_from_endpoint(&other_range, other_endpoint)?;
+-            let result = pos.partial_cmp(&other_pos).unwrap();
+-            Ok(result as i32)
 +        uia_catch(|| {
 +            let other = unsafe { required_param(&other)?.as_impl() };
 +            if self.is_long() || other.is_long() {
@@ -4858,11 +5014,7 @@ index 6b18382..7f93403 100644
 +                let other_pos = weak_comparable_position_from_endpoint(runs(&other_state)?, other_endpoint)?;
 +                let result = pos.cmp(other_pos);
 +                return Ok(result as i32);
-             }
--            let pos = position_from_endpoint(&range, endpoint)?;
--            let other_pos = position_from_endpoint(&other_range, other_endpoint)?;
--            let result = pos.partial_cmp(&other_pos).unwrap();
--            Ok(result as i32)
++            }
 +            self.require_same_context(other)?;
 +            self.with_tree_state(|tree_state| {
 +                let range = self.upgrade_for_read(tree_state)?;
@@ -4910,7 +5062,7 @@ index 6b18382..7f93403 100644
                  Ok(())
              });
          }
-@@ -417,6 +575,33 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -417,6 +578,43 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
      }
  
      fn GetAttributeValue(&self, id: UIA_TEXTATTRIBUTE_ID) -> Result<VARIANT> {
@@ -4928,14 +5080,24 @@ index 6b18382..7f93403 100644
 +                            CaretPosition_Unknown
 +                        } else if text.is_start_in(at, Unit::Line, &state) {
 +                            CaretPosition_BeginningOfLine
-+                        } else if at_hard_end
-+                            || state.lines.iter().any(|d| d.end == at && d.start < at)
-+                        {
++                        } else if at_hard_end || is_visual_line_end(&state.lines, at) {
 +                            CaretPosition_EndOfLine
 +                        } else {
 +                            CaretPosition_Unknown
 +                        };
 +                        value.0.into()
++                    }
++                    // Rune (vendor/accesskit_windows.patch): expose AccessKit's per-run
++                    // `IsSpellingError` flag on long/elided fields via `UIA_AnnotationTypesAttributeId`.
++                    UIA_AnnotationTypesAttributeId => {
++                        let state = drawn_state(&node, text);
++                        let value = match spelling_in_range(&state.lines, text.len(), *start, *end) {
++                            None => TextRangePropertyValue::Mixed,
++                            Some(is_err) => TextRangePropertyValue::Single(
++                                is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
++                            ),
++                        };
++                        Variant::from(value).into()
 +                    }
 +                    _ => unsafe { UiaGetReservedNotSupportedValue() }.unwrap().into(),
 +                })
@@ -4944,7 +5106,7 @@ index 6b18382..7f93403 100644
          self.read(|range| match id {
              UIA_IsReadOnlyAttributeId => {
                  // TBD: do we ever want to support mixed read-only/editable text?
-@@ -483,6 +668,35 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -483,6 +681,35 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                      .map(|o| o == VerticalOffset::Superscript),
              )
              .into()),
@@ -4980,7 +5142,7 @@ index 6b18382..7f93403 100644
              // TODO: implement more attributes
              _ => {
                  let value = unsafe { UiaGetReservedNotSupportedValue() }.unwrap();
-@@ -492,6 +706,23 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -492,6 +719,23 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
      }
  
      fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
@@ -5004,7 +5166,7 @@ index 6b18382..7f93403 100644
          self.read_with_context(|range, context| {
              let rects = range.bounding_boxes();
              if rects.is_empty() {
-@@ -511,13 +742,30 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -511,13 +755,30 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
  
      fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
          // Revisit this if we eventually support embedded objects.
@@ -5040,7 +5202,7 @@ index 6b18382..7f93403 100644
          // The Microsoft docs imply that the provider isn't _required_
          // to truncate text at the max length, so we just ignore it.
          self.read(|range| {
-@@ -529,6 +777,27 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -529,6 +790,27 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
      }
  
      fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
@@ -5068,7 +5230,7 @@ index 6b18382..7f93403 100644
          self.write(|range| {
              let degenerate = range.is_degenerate();
              let start = range.start();
-@@ -557,6 +826,20 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -557,6 +839,20 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
          unit: TextUnit,
          count: i32,
      ) -> Result<i32> {
@@ -5089,7 +5251,7 @@ index 6b18382..7f93403 100644
          self.write(|range| {
              let pos = position_from_endpoint(range, endpoint)?;
              let (pos, moved) =
-@@ -572,26 +855,54 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -572,26 +868,54 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
          other: Ref<ITextRangeProvider>,
          other_endpoint: TextPatternRangeEndpoint,
      ) -> Result<()> {
@@ -5104,6 +5266,11 @@ index 6b18382..7f93403 100644
 -            let mut range = upgrade_range(&state, tree_state)?;
 -            if range.node().id() != other_range.node().id() {
 -                return Err(invalid_arg());
+-            }
+-            let pos = position_from_endpoint(&other_range, other_endpoint)?;
+-            set_endpoint_position(&mut range, endpoint, pos)?;
+-            *state = range.downgrade();
+-            Ok(())
 +        uia_catch(|| {
 +            let other = unsafe { required_param(&other)?.as_impl() };
 +            self.require_same_context(other)?;
@@ -5125,11 +5292,7 @@ index 6b18382..7f93403 100644
 +                    set_long_endpoint(start, end, endpoint, text.clamp(at));
 +                    Ok(())
 +                });
-             }
--            let pos = position_from_endpoint(&other_range, other_endpoint)?;
--            set_endpoint_position(&mut range, endpoint, pos)?;
--            *state = range.downgrade();
--            Ok(())
++            }
 +            // We have to obtain the tree state and ranges manually to avoid
 +            // lifetime issues, and work with the two locks in a specific order
 +            // to avoid deadlock.
@@ -5159,7 +5322,7 @@ index 6b18382..7f93403 100644
          self.do_action(|range, tree| {
              let (target_node, target_tree) = tree.state().locate_node(range.node().id()).unwrap();
              ActionRequest {
-@@ -614,6 +925,9 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -614,6 +938,9 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
      }
  
      fn ScrollIntoView(&self, align_to_top: BOOL) -> Result<()> {
@@ -5169,6 +5332,200 @@ index 6b18382..7f93403 100644
          self.do_action(|range, tree| {
              let position = if align_to_top.into() {
                  range.start()
+@@ -650,3 +977,193 @@ fn platform_range_impl_send_sync() {
+     fn assert_send_sync<T: Send + Sync>() {}
+     assert_send_sync::<PlatformRange>();
+ }
++
++#[cfg(test)]
++mod spelling_tests {
++    use super::*;
++    use crate::{context::ActionHandlerNoMut, window_handle::WindowHandle};
++    use accesskit::{Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
++    use windows::Win32::{
++        Foundation::HWND,
++        System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
++    };
++
++    struct DummyActionHandler;
++
++    impl ActionHandlerNoMut for DummyActionHandler {
++        fn do_action(&self, _request: ActionRequest) {}
++    }
++
++    fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
++        let update = TreeUpdate {
++            nodes,
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(1),
++        };
++        let tree = Tree::new(update, false);
++        Context::new(
++            WindowHandle(HWND::default()),
++            tree,
++            Arc::new(DummyActionHandler),
++            false,
++        )
++    }
++
++    fn find_id(context: &Arc<Context>, target: NodeId) -> FullNodeId {
++        fn find<'a>(node: NodeRef<'a>, target: NodeId) -> Option<FullNodeId> {
++            if node.locate().0 == target {
++                return Some(node.id());
++            }
++            node.children().find_map(|c| find(c, target))
++        }
++        let tree = context.read_tree();
++        find(tree.state().root(), target).unwrap_or_else(|| panic!("missing node {target:?}"))
++    }
++
++    fn read_annotation_ids(val: &VARIANT) -> Vec<i32> {
++        assert_eq!(val.vt(), VT_ARRAY | VT_I4);
++        let sa = unsafe { val.Anonymous.Anonymous.Anonymous.parray };
++        assert!(!sa.is_null());
++        let lb = unsafe { SafeArrayGetLBound(sa, 1) }.unwrap();
++        let ub = unsafe { SafeArrayGetUBound(sa, 1) }.unwrap();
++        let mut out = Vec::new();
++        for i in lb..=ub {
++            let mut item = 0i32;
++            unsafe { SafeArrayGetElement(sa, &i, (&mut item as *mut i32).cast()) }.unwrap();
++            out.push(item);
++        }
++        out
++    }
++
++    fn assert_mixed(val: &VARIANT) {
++        assert_eq!(val.vt(), VT_UNKNOWN);
++        let expected = unsafe { UiaGetReservedMixedAttributeValue() }.unwrap();
++        let got = unsafe { (*val.Anonymous.Anonymous.Anonymous.punkVal).as_ref().unwrap() };
++        assert_eq!(got, &expected);
++    }
++
++    #[test]
++    fn long_and_elided_fields_report_spelling_annotation_types_and_visual_lines() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1), NodeId(20)]);
++
++        let long_val = "Hello wrnog world\nnext line";
++        let mut long_field = Node::new(Role::MultilineTextInput);
++        long_field.set_value(long_val);
++        long_field.set_text_selection(TextSelection {
++            anchor: WeakPosition { node: NodeId(1), character_index: 6 },
++            focus: WeakPosition { node: NodeId(1), character_index: 11 },
++        });
++        long_field.set_children(vec![NodeId(2)]);
++
++        let mut long_box = Node::new(Role::GenericContainer);
++        long_box.set_class_name("\x1frune-lines");
++        long_box.set_author_id("1234:0");
++        long_box.set_children(vec![NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
++
++        let mut seg0 = Node::new(Role::GenericContainer);
++        seg0.set_class_name("\x1frune-line");
++        seg0.set_author_id("0:6");
++        seg0.set_next_on_line(NodeId(4));
++
++        let mut seg1 = Node::new(Role::GenericContainer);
++        seg1.set_class_name("\x1frune-line");
++        seg1.set_author_id("6:11");
++        seg1.set_previous_on_line(NodeId(3));
++        seg1.set_next_on_line(NodeId(5));
++        seg1.set_is_spelling_error();
++
++        let mut seg2 = Node::new(Role::GenericContainer);
++        seg2.set_class_name("\x1frune-line");
++        seg2.set_author_id("11:18");
++        seg2.set_previous_on_line(NodeId(4));
++
++        let mut seg3 = Node::new(Role::GenericContainer);
++        seg3.set_class_name("\x1frune-line");
++        seg3.set_author_id("18:27");
++
++        let elided_val = "wrnog visible extra filler before anotherr hidden";
++        let mut elided_field = Node::new(Role::TextInput);
++        elided_field.set_value(elided_val);
++        elided_field.set_text_selection(TextSelection {
++            anchor: WeakPosition { node: NodeId(20), character_index: 0 },
++            focus: WeakPosition { node: NodeId(20), character_index: 0 },
++        });
++        elided_field.set_children(vec![NodeId(21)]);
++
++        let mut elided_box = Node::new(Role::GenericContainer);
++        elided_box.set_class_name("\x1frune-lines");
++        elided_box.set_author_id("5678:0");
++        elided_box.set_children(vec![NodeId(22), NodeId(23)]);
++
++        let mut eseg0 = Node::new(Role::GenericContainer);
++        eseg0.set_class_name("\x1frune-line");
++        eseg0.set_author_id("0:5");
++        eseg0.set_next_on_line(NodeId(23));
++        eseg0.set_is_spelling_error();
++
++        let mut eseg1 = Node::new(Role::GenericContainer);
++        eseg1.set_class_name("\x1frune-line");
++        eseg1.set_author_id("5:49");
++        eseg1.set_previous_on_line(NodeId(22));
++
++        let ctx = make_context(vec![
++            (NodeId(0), root),
++            (NodeId(1), long_field),
++            (NodeId(2), long_box),
++            (NodeId(3), seg0),
++            (NodeId(4), seg1),
++            (NodeId(5), seg2),
++            (NodeId(6), seg3),
++            (NodeId(20), elided_field),
++            (NodeId(21), elided_box),
++            (NodeId(22), eseg0),
++            (NodeId(23), eseg1),
++        ]);
++
++        let lf_id = find_id(&ctx, NodeId(1));
++        let weak = Arc::downgrade(&ctx);
++        let range = |a, b| -> ITextRangeProvider {
++            PlatformRange::new_long(&weak, lf_id, a, b).into()
++        };
++
++        // Misspelled word, clean word, mixed span, and degenerate carets.
++        let err_val = unsafe { range(6, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
++        assert_eq!(read_annotation_ids(&err_val), vec![AnnotationType_SpellingError.0]);
++
++        let clean_val = unsafe { range(0, 6).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
++        assert_eq!(clean_val.vt(), VT_EMPTY);
++
++        let mixed_val = unsafe { range(0, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
++        assert_mixed(&mixed_val);
++
++        let caret_in_err = unsafe { range(8, 8).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
++        assert_eq!(read_annotation_ids(&caret_in_err), vec![AnnotationType_SpellingError.0]);
++
++        let caret_after_err = unsafe { range(11, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
++        assert_eq!(caret_after_err.vt(), VT_EMPTY);
++
++        // Internal spelling split must not trigger BeginningOfLine/EndOfLine or fragment ExpandToEnclosingUnit(Line).
++        let caret_pos = unsafe { range(6, 6).GetAttributeValue(UIA_CaretPositionAttributeId) }.unwrap();
++        assert_eq!(caret_pos.vt(), VT_I4);
++        assert_eq!(unsafe { caret_pos.Anonymous.Anonymous.Anonymous.lVal }, CaretPosition_Unknown.0);
++
++        let line_range = range(2, 2);
++        unsafe { line_range.ExpandToEnclosingUnit(TextUnit_Line) }.unwrap();
++        let line_text = unsafe { line_range.GetText(-1) }.unwrap();
++        assert_eq!(line_text.to_string(), "Hello wrnog world\n");
++
++        // Elided field: visible "wrnog" is marked; hidden "anotherr" past ellipsis stays clean.
++        let ef_id = find_id(&ctx, NodeId(20));
++        let erange = |a, b| -> ITextRangeProvider {
++            PlatformRange::new_long(&weak, ef_id, a, b).into()
++        };
++        let e_err = unsafe { erange(0, 5).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
++        assert_eq!(read_annotation_ids(&e_err), vec![AnnotationType_SpellingError.0]);
++        let e_hidden = unsafe { erange(34, 42).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
++        assert_eq!(e_hidden.vt(), VT_EMPTY);
++        let e_mixed = unsafe { erange(0, elided_val.len()).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
++        assert_mixed(&e_mixed);
++    }
++}
 diff --git a/src/util.rs b/src/util.rs
 index 45b1d47..24b3e11 100644
 --- a/src/util.rs

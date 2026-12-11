@@ -33,7 +33,10 @@ use std::{cell::RefCell, rc::{Rc, Weak}};
 use crate::{
     context::Context,
     filters::filter,
-    long_text::{Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text},
+    long_text::{
+        Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text, spelling_run_at,
+        spelling_spans,
+    },
     util::*,
 };
 
@@ -382,6 +385,111 @@ fn table_header<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
     }
     find_header_row_group(node)
         .or_else(|| container_rows(node).into_iter().find(row_has_column_header))
+}
+
+/// Rune (vendor/accesskit_macos.patch): build one `NSAttributedString` slice carrying the text
+/// attributes of `node` plus `AXMarkedMisspelled`/`AXMisspelled` when `is_spelling_error` is set.
+fn attributed_text_part(
+    node: &NodeRef,
+    text: &str,
+    is_spelling_error: bool,
+) -> Id<NSAttributedString> {
+    let ns_text = NSString::from_str(text);
+    let mut attrs = NSMutableDictionary::new();
+    if let Some(color) = node.background_color() {
+        attrs.insert_id(
+            unsafe { NSAccessibilityBackgroundColorTextAttribute },
+            to_color_attribute(color),
+        );
+    }
+    if let Some(color) = node.foreground_color() {
+        attrs.insert_id(
+            unsafe { NSAccessibilityForegroundColorTextAttribute },
+            to_color_attribute(color),
+        );
+    }
+    let mut font_attrs = NSMutableDictionary::<NSAccessibilityFontAttributeKey, AnyObject>::new();
+    if let Some(family) = node.font_family() {
+        font_attrs.insert_id(
+            unsafe { NSAccessibilityFontFamilyKey },
+            Id::into_super(Id::into_super(NSString::from_str(family))),
+        );
+    }
+    if let Some(size) = node.font_size() {
+        font_attrs.insert_id(
+            unsafe { NSAccessibilityFontSizeKey },
+            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_f32(size)))),
+        );
+    }
+    if let Some(weight) = node.font_weight() {
+        if weight >= 700.0 {
+            font_attrs.insert_id(
+                ns_string!("AXFontBold"),
+                Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
+            );
+        }
+    }
+    if node.is_italic() {
+        font_attrs.insert_id(
+            ns_string!("AXFontItalic"),
+            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
+        );
+    }
+    if !font_attrs.is_empty() {
+        attrs.insert_id(
+            unsafe { NSAccessibilityFontTextAttribute },
+            Id::into_super(Id::into_super(Id::into_super(font_attrs))),
+        );
+    }
+    if let Some(deco) = node.underline() {
+        attrs.insert_id(
+            unsafe { NSAccessibilityUnderlineTextAttribute },
+            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
+        );
+        attrs.insert_id(
+            unsafe { NSAccessibilityUnderlineColorTextAttribute },
+            to_color_attribute(deco.color),
+        );
+    }
+    if let Some(deco) = node.strikethrough() {
+        attrs.insert_id(
+            unsafe { NSAccessibilityStrikethroughTextAttribute },
+            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
+        );
+        attrs.insert_id(
+            unsafe { NSAccessibilityStrikethroughColorTextAttribute },
+            to_color_attribute(deco.color),
+        );
+    }
+    if is_spelling_error {
+        attrs.insert_id(
+            unsafe { NSAccessibilityMarkedMisspelledTextAttribute },
+            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
+        );
+        attrs.insert_id(
+            unsafe { NSAccessibilityMisspelledTextAttribute },
+            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
+        );
+    }
+    if let Some(language) = node.language() {
+        attrs.insert_id(
+            unsafe { NSAccessibilityLanguageTextAttribute },
+            Id::into_super(Id::into_super(NSString::from_str(language))),
+        );
+    }
+    if let Some(align) = node.text_align() {
+        let ns_align = match align {
+            TextAlign::Left => NSTextAlignment::Left,
+            TextAlign::Center => NSTextAlignment::Center,
+            TextAlign::Right => NSTextAlignment::Right,
+            TextAlign::Justify => NSTextAlignment::Justified,
+        };
+        attrs.insert_id(
+            unsafe { NSAccessibilityTextAlignmentAttribute },
+            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_isize(ns_align.0)))),
+        );
+    }
+    unsafe { NSAttributedString::new_with_attributes(&ns_text, &attrs) }
 }
 
 /// Rune: bytes `a..b` of a long field's value ([`long_text`]) as AppKit's range.
@@ -1410,112 +1518,40 @@ declare_class!(
                 if let Some((text, _)) = long_text(node) {
                     let state = drawn_state(node, text);
                     let (a, b) = long_bytes(text, range, state.content_key);
-                    let plain = NSAttributedString::from_nsstring(&NSString::from_str(text.slice(a, b)));
-                    return Some(plain);
+                    let mut result = NSMutableAttributedString::new();
+                    unsafe { result.beginEditing() };
+                    let mut cursor = a;
+                    for (ea, eb) in spelling_spans(&state.lines) {
+                        let ov_start = cursor.max(a.max(ea));
+                        let ov_end = b.min(eb);
+                        if ov_start >= ov_end {
+                            continue;
+                        }
+                        if cursor < ov_start {
+                            let part = attributed_text_part(node, text.slice(cursor, ov_start), false);
+                            unsafe { result.appendAttributedString(&part) };
+                        }
+                        let part = attributed_text_part(node, text.slice(ov_start, ov_end), true);
+                        unsafe { result.appendAttributedString(&part) };
+                        cursor = ov_end;
+                    }
+                    if cursor < b {
+                        let part = attributed_text_part(node, text.slice(cursor, b), false);
+                        unsafe { result.appendAttributedString(&part) };
+                    }
+                    unsafe { result.endEditing() };
+                    return Some(Id::into_super(result));
                 }
                 if node.supports_text_ranges() {
                     if let Some(range) = from_ns_range(node, range) {
                         let mut result = NSMutableAttributedString::new();
                         unsafe { result.beginEditing() };
                         range.traverse_text::<_, ()>(|node, text| {
-                            let ns_text = NSString::from_str(text);
-                            let mut attrs = NSMutableDictionary::new();
-                            if let Some(color) = node.background_color() {
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityBackgroundColorTextAttribute },
-                                    to_color_attribute(color)
-                                );
-                            }
-                            if let Some(color) = node.foreground_color() {
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityForegroundColorTextAttribute },
-                                    to_color_attribute(color)
-                                );
-                            }
-                            let mut font_attrs = NSMutableDictionary::<NSAccessibilityFontAttributeKey, AnyObject>::new();
-                            if let Some(family) = node.font_family() {
-                                font_attrs.insert_id(
-                                    unsafe { NSAccessibilityFontFamilyKey },
-                                    Id::into_super(Id::into_super(NSString::from_str(family)))
-                                );
-                            }
-                            if let Some(size) = node.font_size() {
-                                font_attrs.insert_id(
-                                    unsafe { NSAccessibilityFontSizeKey },
-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_f32(size))))
-                                );
-                            }
-                            if let Some(weight) = node.font_weight() {
-                                if weight >= 700.0 {
-                                    font_attrs.insert_id(
-                                        ns_string!("AXFontBold"),
-                                        Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
-                                    );
-                                }
-                            }
-                            if node.is_italic() {
-                                font_attrs.insert_id(
-                                    ns_string!("AXFontItalic"),
-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
-                                );
-                            }
-                            if !font_attrs.is_empty() {
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityFontTextAttribute },
-                                    Id::into_super(Id::into_super(Id::into_super(font_attrs)))
-                                );
-                            }
-                            if let Some(deco) = node.underline() {
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityUnderlineTextAttribute },
-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
-                                );
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityUnderlineColorTextAttribute },
-                                    to_color_attribute(deco.color)
-                                );
-                            }
-                            if let Some(deco) = node.strikethrough() {
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityStrikethroughTextAttribute },
-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
-                                );
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityStrikethroughColorTextAttribute },
-                                    to_color_attribute(deco.color)
-                                );
-                            }
-                            // Rune (vendor/accesskit_macos.patch): expose AccessKit's per-run
-                            // `IsSpellingError` flag to VoiceOver and Accessibility Inspector.
-                            if node.data().is_spelling_error() {
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityMarkedMisspelledTextAttribute },
-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
-                                );
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityMisspelledTextAttribute },
-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
-                                );
-                            }
-                            if let Some(language) = node.language() {
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityLanguageTextAttribute },
-                                    Id::into_super(Id::into_super(NSString::from_str(language)))
-                                );
-                            }
-                            if let Some(align) = node.text_align() {
-                                let ns_align = match align {
-                                    TextAlign::Left => NSTextAlignment::Left,
-                                    TextAlign::Center => NSTextAlignment::Center,
-                                    TextAlign::Right => NSTextAlignment::Right,
-                                    TextAlign::Justify => NSTextAlignment::Justified,
-                                };
-                                attrs.insert_id(
-                                    unsafe { NSAccessibilityTextAlignmentAttribute },
-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_isize(ns_align.0))))
-                                );
-                            }
-                            let part = unsafe { NSAttributedString::new_with_attributes(&ns_text, &attrs) };
+                            let part = attributed_text_part(
+                                &node,
+                                text,
+                                node.data().is_spelling_error(),
+                            );
                             unsafe { result.appendAttributedString(&part) };
                             None
                         });
@@ -1599,10 +1635,11 @@ declare_class!(
         #[method(accessibilityStyleRangeForIndex:)]
         fn style_range_for_index(&self, index: NSInteger) -> NSRange {
             self.resolve(|node| {
-                // A long field's text is one style.
                 if let Some((text, _)) = long_text(node) {
                     let state = drawn_state(node, text);
-                    return long_ns_range(text, 0, text.len(), state.content_key);
+                    let at = text.from_utf16_with(index.max(0) as _, state.content_key);
+                    let (span_a, span_b, _) = spelling_run_at(&state.lines, text.len(), at);
+                    return long_ns_range(text, span_a, span_b, state.content_key);
                 }
                 if node.supports_text_ranges() && index >= 0 {
                     if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
@@ -1611,9 +1648,43 @@ declare_class!(
                         } else {
                             pos.backward_to_format_start()
                         };
-                        let mut range = start.to_degenerate_range();
-                        range.set_end(pos.forward_to_format_end());
-                        return to_ns_range(&range);
+                        let end = pos.forward_to_format_end();
+                        let mut fmt_range = start.to_degenerate_range();
+                        fmt_range.set_end(end);
+                        let mut run_start = start.to_global_utf16_index();
+                        let mut run_end = end.to_global_utf16_index();
+                        let cur = pos.to_global_utf16_index();
+                        let want_spelling = pos.inner_node().data().is_spelling_error();
+                        let mut at = run_start;
+                        let mut past_cur = false;
+                        fmt_range.traverse_text::<_, ()>(|run_node, slice| {
+                            let len = slice.encode_utf16().count();
+                            let next = at + len;
+                            let matches = run_node.data().is_spelling_error() == want_spelling;
+                            if !past_cur {
+                                if next <= cur {
+                                    if !matches {
+                                        run_start = next;
+                                    }
+                                } else {
+                                    past_cur = true;
+                                    if matches {
+                                        run_end = next;
+                                    } else {
+                                        run_end = at;
+                                        return Some(());
+                                    }
+                                }
+                            } else if matches {
+                                run_end = next;
+                            } else {
+                                run_end = at;
+                                return Some(());
+                            }
+                            at = next;
+                            None
+                        });
+                        return NSRange::new(run_start, run_end.saturating_sub(run_start));
                     }
                 }
                 NSRange::new(0, 0)
@@ -3358,5 +3429,179 @@ mod tests {
                 data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
             }]
         );
+    }
+
+    fn ax_attributed_string_for_range(
+        node: &PlatformNode,
+        range: NSRange,
+    ) -> Option<Id<NSAttributedString>> {
+        unsafe { msg_send_id![node, accessibilityAttributedStringForRange: range] }
+    }
+
+    fn ax_style_range_for_index(node: &PlatformNode, index: NSInteger) -> NSRange {
+        unsafe { msg_send![node, accessibilityStyleRangeForIndex: index] }
+    }
+
+    fn ax_range_for_line(node: &PlatformNode, line: NSInteger) -> NSRange {
+        unsafe { msg_send![node, accessibilityRangeForLine: line] }
+    }
+
+    fn ax_line_for_index(node: &PlatformNode, index: NSInteger) -> NSInteger {
+        unsafe { msg_send![node, accessibilityLineForIndex: index] }
+    }
+
+    fn attr_bool_at(
+        attr_str: &NSAttributedString,
+        key: &NSString,
+        index: usize,
+    ) -> (Option<bool>, NSRange) {
+        let mut eff = NSRange::new(0, 0);
+        let val: Option<Id<AnyObject>> = unsafe {
+            msg_send_id![
+                attr_str,
+                attribute: key,
+                atIndex: index,
+                effectiveRange: &mut eff as *mut NSRange
+            ]
+        };
+        let flag = val.map(|obj| {
+            let is_number: Bool = unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
+            assert!(is_number.as_bool(), "expected NSNumber attribute");
+            let number = unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
+            number.as_bool()
+        });
+        (flag, eff)
+    }
+
+    #[test]
+    fn long_and_elided_fields_expose_spelling_attributes_and_preserve_visual_lines() {
+        use accesskit::TextPosition;
+
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(20)]);
+
+        // Windowed long field whose first visual line is split around misspelled "wrnog".
+        let long_val = "Hello wrnog world\nnext line";
+        let mut long_field = Node::new(Role::MultilineTextInput);
+        long_field.set_value(long_val);
+        long_field.set_text_selection(TextSelection {
+            anchor: TextPosition { node: NodeId(1), character_index: 6 },
+            focus: TextPosition { node: NodeId(1), character_index: 11 },
+        });
+        long_field.set_children(vec![NodeId(2)]);
+
+        let mut long_box = Node::new(Role::GenericContainer);
+        long_box.set_class_name("\x1frune-lines");
+        long_box.set_author_id("1234:0");
+        long_box.set_children(vec![NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
+
+        let mut seg0 = Node::new(Role::GenericContainer);
+        seg0.set_class_name("\x1frune-line");
+        seg0.set_author_id("0:6");
+        seg0.set_next_on_line(NodeId(4));
+
+        let mut seg1 = Node::new(Role::GenericContainer);
+        seg1.set_class_name("\x1frune-line");
+        seg1.set_author_id("6:11");
+        seg1.set_previous_on_line(NodeId(3));
+        seg1.set_next_on_line(NodeId(5));
+        seg1.set_is_spelling_error();
+
+        let mut seg2 = Node::new(Role::GenericContainer);
+        seg2.set_class_name("\x1frune-line");
+        seg2.set_author_id("11:18");
+        seg2.set_previous_on_line(NodeId(4));
+
+        let mut seg3 = Node::new(Role::GenericContainer);
+        seg3.set_class_name("\x1frune-line");
+        seg3.set_author_id("18:27");
+
+        // Elided field: visible "wrnog" is marked; hidden "anotherr" past ellipsis stays clean.
+        let elided_val = "wrnog visible extra filler before anotherr hidden";
+        let mut elided_field = Node::new(Role::TextInput);
+        elided_field.set_value(elided_val);
+        elided_field.set_text_selection(TextSelection {
+            anchor: TextPosition { node: NodeId(20), character_index: 0 },
+            focus: TextPosition { node: NodeId(20), character_index: 0 },
+        });
+        elided_field.set_children(vec![NodeId(21)]);
+
+        let mut elided_box = Node::new(Role::GenericContainer);
+        elided_box.set_class_name("\x1frune-lines");
+        elided_box.set_author_id("5678:0");
+        elided_box.set_children(vec![NodeId(22), NodeId(23)]);
+
+        let mut eseg0 = Node::new(Role::GenericContainer);
+        eseg0.set_class_name("\x1frune-line");
+        eseg0.set_author_id("0:5");
+        eseg0.set_next_on_line(NodeId(23));
+        eseg0.set_is_spelling_error();
+
+        let mut eseg1 = Node::new(Role::GenericContainer);
+        eseg1.set_class_name("\x1frune-line");
+        eseg1.set_author_id("5:49");
+        eseg1.set_previous_on_line(NodeId(22));
+
+        let (ctx, _) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), long_field),
+                (NodeId(2), long_box),
+                (NodeId(3), seg0),
+                (NodeId(4), seg1),
+                (NodeId(5), seg2),
+                (NodeId(6), seg3),
+                (NodeId(20), elided_field),
+                (NodeId(21), elided_box),
+                (NodeId(22), eseg0),
+                (NodeId(23), eseg1),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+        });
+
+        let marked_key = unsafe { NSAccessibilityMarkedMisspelledTextAttribute };
+        let misspelled_key = unsafe { NSAccessibilityMisspelledTextAttribute };
+
+        let lf = platform_node(&ctx, NodeId(1));
+        let attr = ax_attributed_string_for_range(&lf, NSRange::new(0, 18))
+            .expect("long-field attributed string");
+        let plain: Id<NSString> = unsafe { msg_send_id![&*attr, string] };
+        assert_eq!(plain.to_string(), "Hello wrnog world\n");
+
+        let (m0, r0) = attr_bool_at(&attr, marked_key, 0);
+        assert_eq!((m0, r0.location, r0.length), (None, 0, 6));
+        let (m1, r1) = attr_bool_at(&attr, marked_key, 6);
+        assert_eq!((m1, r1.location, r1.length), (Some(true), 6, 5));
+        let (s1, sr1) = attr_bool_at(&attr, misspelled_key, 6);
+        assert_eq!((s1, sr1.location, sr1.length), (Some(true), 6, 5));
+        let (m2, r2) = attr_bool_at(&attr, marked_key, 11);
+        assert_eq!((m2, r2.location, r2.length), (None, 11, 7));
+
+        let style_clean = ax_style_range_for_index(&lf, 2);
+        assert_eq!((style_clean.location, style_clean.length), (0, 6));
+        let style_err = ax_style_range_for_index(&lf, 7);
+        assert_eq!((style_err.location, style_err.length), (6, 5));
+        let style_tail = ax_style_range_for_index(&lf, 14);
+        assert_eq!((style_tail.location, style_tail.length), (11, 16));
+
+        // Visual-line queries stay unified across spelling-split segments.
+        let line0 = ax_range_for_line(&lf, 0);
+        assert_eq!((line0.location, line0.length), (0, 18));
+        let line1 = ax_range_for_line(&lf, 1);
+        assert_eq!((line1.location, line1.length), (18, 9));
+        assert_eq!(ax_line_for_index(&lf, 14), 0);
+        assert_eq!(ax_line_for_index(&lf, 20), 1);
+
+        let ef = platform_node(&ctx, NodeId(20));
+        let eattr = ax_attributed_string_for_range(&ef, NSRange::new(0, elided_val.len()))
+            .expect("elided-field attributed string");
+        let (em0, er0) = attr_bool_at(&eattr, marked_key, 0);
+        assert_eq!((em0, er0.location, er0.length), (Some(true), 0, 5));
+        let (es0, _) = attr_bool_at(&eattr, misspelled_key, 0);
+        assert_eq!(es0, Some(true));
+        let (em1, er1) = attr_bool_at(&eattr, marked_key, 34);
+        assert_eq!((em1, er1.location, er1.length), (None, 5, 44));
     }
 }

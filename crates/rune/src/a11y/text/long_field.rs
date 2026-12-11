@@ -6,7 +6,7 @@ use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirect
 use std::hash::{Hash, Hasher};
 
 use super::RUN_MAX_BYTES;
-use super::runs::{self, Line, build_visual_line, push_piece_lines_in, push_span_chunks};
+use super::runs::{self, DrawnText, Line, build_visual_line, push_piece_lines_in, push_span_chunks};
 use super::spelling;
 use super::super::tree::{LINES_BOX_CLASS, LINE_CLASS, Walk, drawn_line_id, lines_box_id, round};
 use crate::runtime::caret_index;
@@ -180,27 +180,60 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
     );
     box_node.set_author_id(format!("{content_key:x}:{upstream}"));
 
-    let elided_owned = n.elided.and_then(|el| {
-        let spec = n.text_spec()?;
-        let full = spec.display_str(Some(input));
-        (el.drawn_len(full.len()) <= RUN_MAX_BYTES).then(|| el.drawn_text(spec, full))
-    });
-    let mut drawn = drawn_lines(view, i, w.clip_y, elided_owned.as_deref());
+    let full_content = n.text_spec().map(|s| s.display_str(Some(input))).unwrap_or("");
+    let drawn_text = match (n.elided, n.text_spec()) {
+        (Some(el), Some(spec)) => DrawnText::Elided {
+            full: full_content,
+            el,
+            ellipsis: el.ellipsis_str(spec),
+        },
+        _ => DrawnText::Full(full_content),
+    };
+    let mut drawn = drawn_lines(view, i, w.clip_y, drawn_text);
     if !drawn.is_empty()
         && !n.is_secure()
         && !view.node_is_secure(i)
-        && let Some(spec) = n.text_spec()
+        && n.text_spec().is_some()
     {
-        let full_content = spec.display_str(Some(input));
-        if let (Some(el), Some(elided_str)) = (n.elided, elided_owned.as_deref()) {
-            let disp_misspelled = spelling::field_display_misspelled(view, i, full_content);
+        if let Some(el) = n.elided {
+            let mut bands: Vec<(usize, usize)> = Vec::new();
+            let after = el.after();
+            for l in &drawn {
+                if l.range.is_empty() {
+                    continue;
+                }
+                let (ha, hb) = (l.range.start.min(el.head), l.range.end.min(el.head));
+                if ha < hb {
+                    bands.push((ha, hb));
+                }
+                if l.range.end > after {
+                    let ta = el.tail + l.range.start.saturating_sub(after);
+                    let tb = el.tail + (l.range.end - after);
+                    if ta < tb {
+                        bands.push((ta, tb));
+                    }
+                }
+            }
+            if bands.len() > 1 {
+                bands.sort_unstable();
+                bands.dedup_by(|next, prev| {
+                    if next.0 <= prev.1.saturating_add(256) {
+                        prev.1 = prev.1.max(next.1);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            let disp_misspelled = spelling::field_display_misspelled_in_bands(view, i, full_content, &bands);
             if !disp_misspelled.is_empty() {
+                let drawn_len = drawn_text.len();
                 let mut elided_misspelled = Vec::with_capacity(disp_misspelled.len());
                 for (da, db) in disp_misspelled {
                     for (pa, pb) in el.visible_parts(da, db).into_iter().flatten() {
-                        if pb <= elided_str.len()
-                            && elided_str.is_char_boundary(pa)
-                            && elided_str.is_char_boundary(pb)
+                        if pb <= drawn_len
+                            && drawn_text.floor_char_boundary(pa) == pa
+                            && drawn_text.floor_char_boundary(pb) == pb
                         {
                             elided_misspelled.push((pa, pb));
                         }
@@ -209,7 +242,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                 if elided_misspelled.len() > 1 {
                     elided_misspelled.sort_unstable();
                     elided_misspelled.dedup_by(|next, prev| {
-                        if next.0 <= prev.1 {
+                        if next.0 < prev.1 {
                             prev.1 = prev.1.max(next.1);
                             true
                         } else {
@@ -219,7 +252,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                 }
                 if !elided_misspelled.is_empty() {
                     drawn = spelling::split_lines_for_spelling_with(
-                        elided_str,
+                        None,
                         drawn,
                         &elided_misspelled,
                         MAX_DRAWN_LINES,
@@ -227,7 +260,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                     );
                 }
             }
-        } else if n.elided.is_none() {
+        } else {
             let mut bands: Vec<(usize, usize)> = Vec::new();
             for l in &drawn {
                 if l.range.is_empty() {
@@ -244,7 +277,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
             let misspelled = spelling::field_display_misspelled_in_bands(view, i, full_content, &bands);
             if !misspelled.is_empty() {
                 drawn = spelling::split_lines_for_spelling_with(
-                    full_content,
+                    None,
                     drawn,
                     &misspelled,
                     MAX_DRAWN_LINES,
@@ -346,19 +379,13 @@ fn drawn_lines(
     view: SemanticView<'_>,
     i: usize,
     clip_y: [f32; 2],
-    elided_content: Option<&str>,
+    content: DrawnText<'_>,
 ) -> Vec<Line> {
     let n = &view.nodes()[i];
     let (Some(spec), Some(tl), Some(input)) = (n.text_spec(), n.text_layout(), n.input.as_deref()) else {
         return Vec::new();
     };
-    if n.elided.is_some() && elided_content.is_none() {
-        return Vec::new();
-    }
-    // `spec.display_str` is already the laid-out display string (borrowing `edit.text` when plain), so no
-    // copy of a multi-megabyte buffer is ever made here.
     let full_content = spec.display_str(Some(input));
-    let content = elided_content.unwrap_or(full_content);
     let layout = tl.view();
     let (origin, px) = super::node_text_origin(view, i, spec, layout);
     let base_h = layout.spec_height_with_mode(spec.style, view.scale(), spec.exact_lines, spec.cold.line_height_mode);
@@ -386,7 +413,7 @@ fn drawn_lines(
                     if ly1 < top_px || ly0 > bot_px {
                         continue;
                     }
-                    if let Some(built) = runs::build_custom_line(custom, idx, content, px, origin, false) {
+                    if let Some(built) = runs::build_custom_line_in(custom, idx, content, px, origin, false) {
                         out.push(built);
                     }
                 }
@@ -415,7 +442,7 @@ fn drawn_lines(
         if !covered {
             if let crate::text::TextFlow::Custom(custom) = layout {
                 if let Some(li) = custom_caret_line_index(&custom.measured.lines, caret, upstream)
-                    && let Some(cl) = runs::build_custom_line(custom, li, content, px, origin, false)
+                    && let Some(cl) = runs::build_custom_line_in(custom, li, content, px, origin, false)
                 {
                     insert_caret_line(&mut out, cl);
                 }
@@ -448,12 +475,8 @@ fn drawn_lines(
                             // A whole layout's piece ends at `usize::MAX`, past any break.
                             let br = if cp.is_whole() {
                                 0
-                            } else if content.as_bytes().get(cp.end..cp.end + 2) == Some(b"\r\n") {
-                                2
-                            } else if content.as_bytes().get(cp.end) == Some(&b'\n') {
-                                1
                             } else {
-                                0
+                                content.newline_bytes_at(cp.end)
                             };
                             if li + 1 == total && br > 0 {
                                 cl.range.end += br;
@@ -471,11 +494,11 @@ fn drawn_lines(
     out
 }
 
-fn line_ends_hard_break(content: &str, range: &std::ops::Range<usize>) -> bool {
-    range.end > range.start && matches!(content.as_bytes().get(range.end - 1), Some(b'\n' | b'\r'))
+fn line_ends_hard_break(content: DrawnText<'_>, range: &std::ops::Range<usize>) -> bool {
+    range.end > range.start && matches!(content.byte_at(range.end - 1), Some(b'\n' | b'\r'))
 }
 
-fn line_covers_caret(l: &Line, caret: usize, upstream: bool, content: &str) -> bool {
+fn line_covers_caret(l: &Line, caret: usize, upstream: bool, content: DrawnText<'_>) -> bool {
     if l.range.start < caret && caret < l.range.end {
         return true;
     }
@@ -491,7 +514,7 @@ fn line_covers_caret(l: &Line, caret: usize, upstream: bool, content: &str) -> b
         // than the line starting at `caret` (unless `caret` is at start-of-text or after a hard break).
         return !upstream
             || caret == 0
-            || matches!(content.as_bytes().get(caret - 1), Some(b'\n' | b'\r'));
+            || matches!(content.byte_at(caret - 1), Some(b'\n' | b'\r'));
     }
     false
 }

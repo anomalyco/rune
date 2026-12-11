@@ -194,10 +194,10 @@ index 066ab9f..081a4fe 100644
  #[cfg(feature = "simplified-api")]
 diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
-index 0000000..ce4be46
+index 0000000..2d66548
 --- /dev/null
 +++ b/src/long_text.rs
-@@ -0,0 +1,1085 @@
+@@ -0,0 +1,1338 @@
 +// Rune (vendor/accesskit_atspi_common.patch): a text field too long for its toolkit to publish
 +// text runs (Rune stops at 64 KiB) keeps its AT-SPI Text / EditableText interfaces and selection.
 +// The toolkit marks such a field by putting its selection on the field itself, as UTF-8 byte
@@ -421,6 +421,82 @@ index 0000000..ce4be46
 +    }
 +}
 +
++fn continues_prev(drawn: &[DrawnLine], k: usize) -> bool {
++    k > 0
++        && drawn[k].node.data().previous_on_line().is_some()
++        && drawn[k - 1].end == drawn[k].start
++}
++
++fn continues_next(drawn: &[DrawnLine], k: usize) -> bool {
++    k + 1 < drawn.len()
++        && drawn[k].node.data().next_on_line().is_some()
++        && drawn[k + 1].start == drawn[k].end
++}
++
++/// Visual-line byte spans `(start, end)` formed by merging adjacent `DrawnLine` segments linked
++/// by `previous_on_line`/`next_on_line` (e.g. a visual line split at spelling boundaries).
++fn visual_lines(drawn: &[DrawnLine]) -> Vec<(usize, usize)> {
++    let mut out: Vec<(usize, usize)> = Vec::with_capacity(drawn.len());
++    for (k, d) in drawn.iter().enumerate() {
++        if continues_prev(drawn, k)
++            && let Some(last) = out.last_mut()
++        {
++            last.1 = d.end;
++        } else {
++            out.push((d.start, d.end));
++        }
++    }
++    out
++}
++
++/// Merged contiguous UTF-8 byte spans of drawn segments marked `is_spelling_error()`.
++fn spelling_spans(drawn: &[DrawnLine]) -> Vec<(usize, usize)> {
++    let mut out: Vec<(usize, usize)> = Vec::new();
++    for d in drawn {
++        if d.start < d.end && d.node.data().is_spelling_error() {
++            if let Some(last) = out.last_mut()
++                && last.1 == d.start
++            {
++                last.1 = d.end;
++            } else {
++                out.push((d.start, d.end));
++            }
++        }
++    }
++    out
++}
++
++/// Contiguous `(start, end, is_spelling_error)` UTF-8 byte span containing byte offset `at`.
++pub(crate) fn spelling_run_at(
++    drawn: &[DrawnLine],
++    text_len: usize,
++    at: usize,
++) -> (usize, usize, bool) {
++    let at = at.min(text_len);
++    let spans = spelling_spans(drawn);
++    if spans.is_empty() {
++        return (0, text_len, false);
++    }
++    if at == text_len {
++        if let Some(&(ea, eb)) = spans.last() {
++            if eb == text_len {
++                return (ea, eb, true);
++            }
++            return (eb, text_len, false);
++        }
++        return (0, text_len, false);
++    }
++    let idx = spans.partition_point(|&(_, eb)| eb <= at);
++    if let Some(&(ea, eb)) = spans.get(idx)
++        && ea <= at
++    {
++        return (ea, eb, true);
++    }
++    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
++    let end = spans.get(idx).map_or(text_len, |&(ea, _)| ea);
++    (start, end, false)
++}
++
 +fn line_is_rtl(line: &NodeRef) -> bool {
 +    line.data().text_direction() == Some(TextDirection::RightToLeft)
 +}
@@ -504,9 +580,15 @@ index 0000000..ce4be46
 +    if a == b {
 +        if state.upstream_caret
 +            && a == state.caret_byte
-+            && let Some(d) = drawn
++            && let Some((_, d)) = drawn
 +                .iter()
-+                .find(|d| a == d.end && d.start < d.end && !line_is_hard_end(text, d.end))
++                .enumerate()
++                .find(|&(k, d)| {
++                    a == d.end
++                        && d.start < d.end
++                        && !continues_next(drawn, k)
++                        && !line_is_hard_end(text, d.end)
++                })
 +            && let Some(mut rect) = d.node.data().bounds()
 +        {
 +            let x = caret_x_in_line(&d.node, a - d.start, true);
@@ -561,12 +643,28 @@ index 0000000..ce4be46
 +    let drawn = drawn_state(node, text).lines;
 +    let d = drawn.iter().min_by(|a, b| {
 +        let dist = |ln: &DrawnLine| match ln.node.data().bounds() {
-+            Some(r) if point.y < r.y0 => r.y0 - point.y,
-+            Some(r) if point.y > r.y1 => point.y - r.y1,
-+            Some(_) => 0.0,
-+            None => f64::INFINITY,
++            Some(r) => {
++                let dy = if point.y < r.y0 {
++                    r.y0 - point.y
++                } else if point.y > r.y1 {
++                    point.y - r.y1
++                } else {
++                    0.0
++                };
++                let dx = if point.x < r.x0 {
++                    r.x0 - point.x
++                } else if point.x > r.x1 {
++                    point.x - r.x1
++                } else {
++                    0.0
++                };
++                (dy, dx)
++            }
++            None => (f64::INFINITY, f64::INFINITY),
 +        };
-+        dist(a).total_cmp(&dist(b))
++        let (ya, xa) = dist(a);
++        let (yb, xb) = dist(b);
++        ya.total_cmp(&yb).then_with(|| xa.total_cmp(&xb))
 +    })?;
 +    let bounds = d.node.data().bounds()?;
 +    let rel_x = (point.x - bounds.x0) as f32;
@@ -791,21 +889,20 @@ index 0000000..ce4be46
 +    fn is_start_in(self, i: usize, unit: Unit, state: &DrawnState) -> bool {
 +        let i = self.clamp(i);
 +        if unit == Unit::Line && !state.lines.is_empty() {
++            let vlines = visual_lines(&state.lines);
 +            if state.upstream_caret
 +                && i == state.caret_byte
-+                && state
-+                    .lines
++                && vlines
 +                    .iter()
-+                    .any(|d| i == d.end && d.start < d.end && !line_is_hard_end(self, d.end))
++                    .any(|&(s, e)| i == e && s < e && !line_is_hard_end(self, e))
 +            {
 +                return false;
 +            }
-+            if let Some(d) = state
-+                .lines
++            if let Some(&(s, _)) = vlines
 +                .iter()
-+                .find(|d| (d.start <= i && i < d.end) || (d.start == i && d.end == i))
++                .find(|&&(s, e)| (s <= i && i < e) || (s == i && e == i))
 +            {
-+                return i == d.start;
++                return i == s;
 +            }
 +        }
 +        self.is_start(i, unit)
@@ -855,14 +952,15 @@ index 0000000..ce4be46
 +        if unit != Unit::Line || drawn.is_empty() {
 +            return self.next(i, unit);
 +        }
-+        if let Some(d) = drawn.iter().find(|d| d.start <= i && i < d.end) {
-+            return d.end;
++        let vlines = visual_lines(drawn);
++        if let Some(&(_, e)) = vlines.iter().find(|&&(s, e)| s <= i && i < e) {
++            return e;
 +        }
 +        let nl = self.next(i, Unit::Line);
-+        drawn
++        vlines
 +            .iter()
-+            .find(|d| d.start > i && d.start < nl)
-+            .map_or(nl, |d| d.start)
++            .find(|&&(s, _)| s > i && s < nl)
++            .map_or(nl, |&(s, _)| s)
 +    }
 +
 +    fn prev(self, i: usize, unit: Unit) -> usize {
@@ -901,20 +999,21 @@ index 0000000..ce4be46
 +        if unit != Unit::Line || drawn.is_empty() || i == 0 {
 +            return self.prev(i, unit);
 +        }
-+        if let Some(d) = drawn.iter().rfind(|d| d.start < i && i <= d.end) {
-+            return d.start;
++        let vlines = visual_lines(drawn);
++        if let Some(&(s, _)) = vlines.iter().rfind(|&&(s, e)| s < i && i <= e) {
++            return s;
 +        }
-+        if drawn.iter().any(|d| d.start == i) {
-+            if let Some(prev_d) = drawn.iter().rfind(|d| d.end == i && d.start < i) {
-+                return prev_d.start;
++        if vlines.iter().any(|&(s, _)| s == i) {
++            if let Some(&(ps, _)) = vlines.iter().rfind(|&&(s, e)| e == i && s < i) {
++                return ps;
 +            }
 +            return self.prev(i, Unit::Line);
 +        }
 +        let p = self.prev(i, Unit::Line);
-+        drawn
++        vlines
 +            .iter()
-+            .rfind(|d| d.start >= p && d.start < i)
-+            .map_or(p, |d| d.start)
++            .rfind(|&&(s, _)| s >= p && s < i)
++            .map_or(p, |&(s, _)| s)
 +    }
 +}
 +
@@ -1282,9 +1381,163 @@ index 0000000..ce4be46
 +        assert!(!field.supports_editable_text().unwrap());
 +        assert!(matches!(field.selection(0), Err(Error::UnsupportedInterface)));
 +    }
++
++    #[test]
++    fn long_and_elided_fields_report_spelling_attribute_runs_and_visual_lines() {
++        let make_field_with_segs = |value: &str,
++                                    key: u64,
++                                    segs: &[(usize, usize, Rect, bool, bool, bool)]| {
++            let mut root = Node::new(Role::Window);
++            root.set_children(vec![NodeId(1)]);
++
++            let mut field = Node::new(Role::MultilineTextInput);
++            field.set_value(value);
++            field.set_text_selection(TextSelection {
++                anchor: TextPosition {
++                    node: NodeId(1),
++                    character_index: 0,
++                },
++                focus: TextPosition {
++                    node: NodeId(1),
++                    character_index: 0,
++                },
++            });
++            field.set_children(vec![NodeId(2)]);
++
++            let mut lbox = Node::new(Role::GenericContainer);
++            lbox.set_class_name(LINES_BOX_CLASS);
++            lbox.set_author_id(format!("{key:x}:0"));
++            let mut child_ids = Vec::with_capacity(segs.len());
++            let mut nodes = vec![(NodeId(0), root), (NodeId(1), field)];
++            let mut line_nodes = Vec::with_capacity(segs.len());
++            for (idx, &(start, end, bounds, is_err, has_prev, has_next)) in segs.iter().enumerate() {
++                let lid = NodeId(100 + idx as u64);
++                child_ids.push(lid);
++                let mut ln = Node::new(Role::GenericContainer);
++                ln.set_class_name(LINE_CLASS);
++                ln.set_author_id(format!("{start}:{end}"));
++                ln.set_bounds(bounds);
++                if is_err {
++                    ln.set_is_spelling_error();
++                }
++                if has_prev {
++                    ln.set_previous_on_line(NodeId(100 + idx as u64 - 1));
++                }
++                if has_next {
++                    ln.set_next_on_line(NodeId(100 + idx as u64 + 1));
++                }
++                let slice = &value[start..end];
++                let lengths: Vec<u8> = slice.chars().map(|c| c.len_utf8() as u8).collect();
++                let count = lengths.len().max(1) as f32;
++                let cw = bounds.width() as f32 / count;
++                let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * cw).collect();
++                let widths: Vec<f32> = vec![cw; lengths.len()];
++                ln.set_character_lengths(lengths);
++                ln.set_character_positions(positions);
++                ln.set_character_widths(widths);
++                line_nodes.push((lid, ln));
++            }
++            lbox.set_children(child_ids);
++            nodes.push((NodeId(2), lbox));
++            nodes.extend(line_nodes);
++            nodes
++        };
++
++        // 1. Long multi-byte field > 64 KiB with a visual line split around misspelled "wrnog".
++        let prefix = "héllo 🦀\n".repeat(5_500);
++        assert!(prefix.len() > CHECKPOINT_STRIDE);
++        let prefix_usv = prefix.chars().count() as i32;
++        let line0 = "Hello wrnog world\n";
++        let line1 = "next line";
++        let full = format!("{prefix}{line0}{line1}");
++        let total_usv = full.chars().count() as i32;
++        let b0 = prefix.len();
++        let b1 = b0 + "Hello ".len();
++        let b2 = b1 + "wrnog".len();
++        let b3 = b0 + line0.len();
++        let b4 = full.len();
++
++        let (_adapter, field, _, _) = build(
++            make_field_with_segs(
++                &full,
++                0x2468,
++                &[
++                    (b0, b1, Rect::new(0.0, 0.0, 48.0, 20.0), false, false, true),
++                    (b1, b2, Rect::new(48.0, 0.0, 88.0, 20.0), true, true, true),
++                    (b2, b3, Rect::new(88.0, 0.0, 140.0, 20.0), false, true, false),
++                    (b3, b4, Rect::new(0.0, 20.0, 72.0, 40.0), false, false, false),
++                ],
++            ),
++            NodeId(1),
++        );
++
++        let (attrs0, s0, e0) = field.text_attribute_run(prefix_usv, false).unwrap();
++        assert!(!attrs0.contains_key("invalid"));
++        assert_eq!((s0, e0), (0, prefix_usv + 6));
++
++        let (attrs1, s1, e1) = field.text_attribute_run(prefix_usv + 6, false).unwrap();
++        assert_eq!(attrs1.get("invalid").map(String::as_str), Some("spelling"));
++        assert_eq!((s1, e1), (prefix_usv + 6, prefix_usv + 11));
++
++        let (attrs1_def, s1d, e1d) = field.text_attribute_run(prefix_usv + 10, true).unwrap();
++        assert_eq!(attrs1_def.get("invalid").map(String::as_str), Some("spelling"));
++        assert_eq!((s1d, e1d), (prefix_usv + 6, prefix_usv + 11));
++
++        let (attrs2, s2, e2) = field.text_attribute_run(prefix_usv + 11, false).unwrap();
++        assert!(!attrs2.contains_key("invalid"));
++        assert_eq!((s2, e2), (prefix_usv + 11, total_usv));
++
++        // Visual-line granularity stays unified across spelling-split segments.
++        assert_eq!(
++            field.string_at_offset(prefix_usv, Granularity::Line).unwrap(),
++            (line0.to_string(), prefix_usv, prefix_usv + line0.len() as i32)
++        );
++        assert_eq!(
++            field.string_at_offset(prefix_usv + 7, Granularity::Line).unwrap(),
++            (line0.to_string(), prefix_usv, prefix_usv + line0.len() as i32)
++        );
++
++        // 2. Elided field: visible "wrnog" is marked; hidden "anotherr" past ellipsis stays clean.
++        let elided_val = "wrnog visible extra filler before anotherr hidden";
++        let (_eadapter, efield, _, _) = build(
++            make_field_with_segs(
++                elided_val,
++                0x9abc,
++                &[
++                    (0, 5, Rect::new(0.0, 0.0, 40.0, 20.0), true, false, true),
++                    (5, elided_val.len(), Rect::new(40.0, 0.0, 140.0, 20.0), false, true, false),
++                ],
++            ),
++            NodeId(1),
++        );
++        let (ea0, es0, ee0) = efield.text_attribute_run(0, false).unwrap();
++        assert_eq!(ea0.get("invalid").map(String::as_str), Some("spelling"));
++        assert_eq!((es0, ee0), (0, 5));
++
++        let (ea1, es1, ee1) = efield.text_attribute_run(34, false).unwrap();
++        assert!(!ea1.contains_key("invalid"));
++        assert_eq!((es1, ee1), (5, elided_val.len() as i32));
++
++        // 3. Misspelled word at document end reports invalid:spelling at end offset.
++        let tail_val = "ok wrnog";
++        let (_tadapter, tfield, _, _) = build(
++            make_field_with_segs(
++                tail_val,
++                0xdef0,
++                &[
++                    (0, 3, Rect::new(0.0, 0.0, 24.0, 20.0), false, false, true),
++                    (3, 8, Rect::new(24.0, 0.0, 64.0, 20.0), true, true, false),
++                ],
++            ),
++            NodeId(1),
++        );
++        let (ta, ts, te) = tfield.text_attribute_run(8, false).unwrap();
++        assert_eq!(ta.get("invalid").map(String::as_str), Some("spelling"));
++        assert_eq!((ts, te), (3, 8));
++    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index cfcc46a..a2c843a 100644
+index cfcc46a..9993e19 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -9,8 +9,8 @@
@@ -1298,13 +1551,14 @@ index cfcc46a..a2c843a 100644
  };
  use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeState};
  use atspi_common::{
-@@ -28,12 +28,229 @@ use crate::{
+@@ -28,12 +28,230 @@ use crate::{
      adapter::Adapter,
      context::{AppContext, Context},
      filters::filter,
 +    long_text::{
 +        bounding_boxes as long_bounding_boxes, byte_at_point as long_byte_at_point,
-+        content_key as long_content_key, long_text, range_at_offset as long_range_at_offset,
++        content_key as long_content_key, drawn_state as long_drawn_state, long_text,
++        range_at_offset as long_range_at_offset, spelling_run_at as long_spelling_run_at,
 +        to_atspi_offset,
 +    },
      text_attributes::ATTRIBUTE_GETTERS,
@@ -1528,7 +1782,7 @@ index cfcc46a..a2c843a 100644
  impl NodeWrapper<'_> {
      pub(crate) fn name(&self) -> Option<String> {
          if self.0.label_comes_from_value() {
-@@ -397,8 +614,13 @@ impl NodeWrapper<'_> {
+@@ -397,8 +615,13 @@ impl NodeWrapper<'_> {
      }
  
      fn size_of_set(&self) -> Option<String> {
@@ -1544,7 +1798,7 @@ index cfcc46a..a2c843a 100644
              .map(|s| s.to_string())
      }
  
-@@ -414,6 +636,20 @@ impl NodeWrapper<'_> {
+@@ -414,6 +637,20 @@ impl NodeWrapper<'_> {
          self.0.braille_role_description()
      }
  
@@ -1565,7 +1819,7 @@ index cfcc46a..a2c843a 100644
      fn attributes(&self) -> HashMap<&'static str, String> {
          let mut attributes = HashMap::new();
          if let Some(placeholder) = self.placeholder() {
-@@ -434,6 +670,16 @@ impl NodeWrapper<'_> {
+@@ -434,6 +671,16 @@ impl NodeWrapper<'_> {
          if let Some(role_description) = self.braille_role_description() {
              attributes.insert("brailleroledescription", role_description.to_string());
          }
@@ -1582,7 +1836,7 @@ index cfcc46a..a2c843a 100644
  
          attributes
      }
-@@ -442,8 +688,16 @@ impl NodeWrapper<'_> {
+@@ -442,8 +689,16 @@ impl NodeWrapper<'_> {
          self.0.is_root()
      }
  
@@ -1600,7 +1854,7 @@ index cfcc46a..a2c843a 100644
      }
  
      fn supports_component(&self) -> bool {
-@@ -455,7 +709,7 @@ impl NodeWrapper<'_> {
+@@ -455,7 +710,7 @@ impl NodeWrapper<'_> {
      }
  
      fn supports_editable_text(&self) -> bool {
@@ -1609,7 +1863,7 @@ index cfcc46a..a2c843a 100644
      }
  
      fn supports_hyperlink(&self) -> bool {
-@@ -474,7 +728,7 @@ impl NodeWrapper<'_> {
+@@ -474,7 +729,7 @@ impl NodeWrapper<'_> {
      }
  
      fn supports_text(&self) -> bool {
@@ -1618,7 +1872,7 @@ index cfcc46a..a2c843a 100644
      }
  
      fn supports_value(&self) -> bool {
-@@ -510,6 +764,9 @@ impl NodeWrapper<'_> {
+@@ -510,6 +765,9 @@ impl NodeWrapper<'_> {
          if self.supports_value() {
              interfaces.insert(Interface::Value);
          }
@@ -1628,7 +1882,7 @@ index cfcc46a..a2c843a 100644
          interfaces
      }
  
-@@ -523,18 +780,23 @@ impl NodeWrapper<'_> {
+@@ -523,18 +781,23 @@ impl NodeWrapper<'_> {
      }
  
      fn n_actions(&self) -> i32 {
@@ -1659,7 +1913,7 @@ index cfcc46a..a2c843a 100644
      }
  
      fn raw_bounds_and_transform(&self) -> (Option<Rect>, Affine) {
-@@ -888,6 +1150,39 @@ impl PlatformNode {
+@@ -888,6 +1151,39 @@ impl PlatformNode {
          })
      }
  
@@ -1699,7 +1953,7 @@ index cfcc46a..a2c843a 100644
      pub fn adapter_id(&self) -> usize {
          self.adapter_id
      }
-@@ -1118,15 +1413,42 @@ impl PlatformNode {
+@@ -1118,15 +1414,42 @@ impl PlatformNode {
      }
  
      pub fn do_action(&self, index: i32) -> Result<bool> {
@@ -1749,7 +2003,7 @@ index cfcc46a..a2c843a 100644
          Ok(true)
      }
  
-@@ -1414,6 +1736,9 @@ impl PlatformNode {
+@@ -1414,6 +1737,9 @@ impl PlatformNode {
  
      pub fn character_count(&self) -> Result<i32> {
          self.resolve_for_text(|node| {
@@ -1759,7 +2013,7 @@ index cfcc46a..a2c843a 100644
              node.document_range()
                  .end()
                  .to_global_usv_index()
-@@ -1424,6 +1749,11 @@ impl PlatformNode {
+@@ -1424,6 +1750,11 @@ impl PlatformNode {
  
      pub fn caret_offset(&self) -> Result<i32> {
          self.resolve_for_text(|node| {
@@ -1771,7 +2025,7 @@ index cfcc46a..a2c843a 100644
              node.text_selection_focus().map_or(Ok(-1), |focus| {
                  focus
                      .to_global_usv_index()
-@@ -1439,6 +1769,16 @@ impl PlatformNode {
+@@ -1439,6 +1770,16 @@ impl PlatformNode {
          granularity: Granularity,
      ) -> Result<(String, i32, i32)> {
          self.resolve_for_text(|node| {
@@ -1788,7 +2042,7 @@ index cfcc46a..a2c843a 100644
              let range = text_range_from_offset(&node, offset, granularity)?;
              let text = range.text();
              let start = range
-@@ -1458,6 +1798,12 @@ impl PlatformNode {
+@@ -1458,6 +1799,12 @@ impl PlatformNode {
  
      pub fn text(&self, start_offset: i32, end_offset: i32) -> Result<String> {
          self.resolve_for_text(|node| {
@@ -1801,7 +2055,7 @@ index cfcc46a..a2c843a 100644
              let range = text_range_from_offsets(&node, start_offset, end_offset)
                  .ok_or(Error::IndexOutOfRange)?;
              Ok(range.text())
-@@ -1466,6 +1812,27 @@ impl PlatformNode {
+@@ -1466,6 +1813,27 @@ impl PlatformNode {
  
      pub fn set_caret_offset(&self, offset: i32) -> Result<bool> {
          self.resolve_for_text_with_context(|node, tree, context| {
@@ -1829,7 +2083,7 @@ index cfcc46a..a2c843a 100644
              let offset = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
              let (target_node, target_tree) =
                  tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
-@@ -1483,6 +1850,14 @@ impl PlatformNode {
+@@ -1483,6 +1851,14 @@ impl PlatformNode {
  
      pub fn text_attribute_value(&self, offset: i32, attribute_name: &str) -> Result<String> {
          self.resolve_for_text(|node| {
@@ -1844,7 +2098,7 @@ index cfcc46a..a2c843a 100644
              let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
              Ok(ATTRIBUTE_GETTERS
                  .get(attribute_name)
-@@ -1512,8 +1887,15 @@ impl PlatformNode {
+@@ -1512,8 +1888,15 @@ impl PlatformNode {
  
      pub fn character_extents(&self, offset: i32, coord_type: CoordType) -> Result<AtspiRect> {
          self.resolve_for_text_with_context(|node, _, context| {
@@ -1862,7 +2116,7 @@ index cfcc46a..a2c843a 100644
                  let window_bounds = context.read_root_window_bounds();
                  let new_origin = window_bounds.accesskit_point_to_atspi_point(
                      bounds.origin(),
-@@ -1536,6 +1918,12 @@ impl PlatformNode {
+@@ -1536,6 +1919,12 @@ impl PlatformNode {
                  coord_type,
              );
              let point = node.transform().inverse() * point;
@@ -1875,7 +2129,7 @@ index cfcc46a..a2c843a 100644
              node.text_position_at_point(point)
                  .to_global_usv_index()
                  .try_into()
-@@ -1545,6 +1933,11 @@ impl PlatformNode {
+@@ -1545,6 +1934,11 @@ impl PlatformNode {
  
      pub fn n_selections(&self) -> Result<i32> {
          self.resolve_for_text(|node| {
@@ -1887,7 +2141,7 @@ index cfcc46a..a2c843a 100644
              match node.text_selection().filter(|range| !range.is_degenerate()) {
                  Some(_) => Ok(1),
                  None => Ok(0),
-@@ -1558,6 +1951,15 @@ impl PlatformNode {
+@@ -1558,6 +1952,15 @@ impl PlatformNode {
          }
  
          self.resolve_for_text(|node| {
@@ -1903,7 +2157,7 @@ index cfcc46a..a2c843a 100644
              node.text_selection()
                  .filter(|range| !range.is_degenerate())
                  .map_or(Ok((-1, -1)), |range| {
-@@ -1588,6 +1990,25 @@ impl PlatformNode {
+@@ -1588,6 +1991,25 @@ impl PlatformNode {
          }
  
          self.resolve_for_text_with_context(|node, tree, context| {
@@ -1929,7 +2183,7 @@ index cfcc46a..a2c843a 100644
              // Simply collapse the selection to the position of the caret if a caret is
              // visible, otherwise set the selection to 0.
              let selection_end = node
-@@ -1618,6 +2039,29 @@ impl PlatformNode {
+@@ -1618,6 +2040,29 @@ impl PlatformNode {
          }
  
          self.resolve_for_text_with_context(|node, tree, context| {
@@ -1959,7 +2213,7 @@ index cfcc46a..a2c843a 100644
              let range = text_range_from_offsets(&node, start_offset, end_offset)
                  .ok_or(Error::IndexOutOfRange)?;
              let (target_node, target_tree) =
-@@ -1639,7 +2083,17 @@ impl PlatformNode {
+@@ -1639,7 +2084,17 @@ impl PlatformNode {
          coord_type: CoordType,
      ) -> Result<AtspiRect> {
          self.resolve_for_text_with_context(|node, _, context| {
@@ -1978,14 +2232,17 @@ index cfcc46a..a2c843a 100644
                  let window_bounds = context.read_root_window_bounds();
                  let new_origin = window_bounds.accesskit_point_to_atspi_point(
                      rect.origin(),
-@@ -1659,6 +2113,20 @@ impl PlatformNode {
+@@ -1659,6 +2114,31 @@ impl PlatformNode {
          include_defaults: bool,
      ) -> Result<(HashMap<&'static str, String>, i32, i32)> {
          self.resolve_for_text(|node| {
 +            if let Some((text, _)) = long_text(&node) {
 +                let key = long_content_key(&node);
-+                text.byte_at_offset(offset, key)
++                let at = text
++                    .byte_at_offset(offset, key)
 +                    .ok_or(Error::IndexOutOfRange)?;
++                let state = long_drawn_state(&node, text);
++                let (span_a, span_b, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
 +                let mut result = HashMap::new();
 +                if include_defaults {
 +                    for (name, getter) in ATTRIBUTE_GETTERS.entries() {
@@ -1994,12 +2251,20 @@ index cfcc46a..a2c843a 100644
 +                        }
 +                    }
 +                }
-+                return Ok((result, 0, to_atspi_offset(text.usv_count(key))?));
++                if is_err && (include_defaults || !node.data().is_spelling_error()) {
++                    result.insert("invalid", "spelling".into());
++                }
++                let (usv_start, usv_end) = text.usv_span(span_a, span_b, key);
++                return Ok((
++                    result,
++                    to_atspi_offset(usv_start)?,
++                    to_atspi_offset(usv_end)?,
++                ));
 +            }
              let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
              let mut result = HashMap::with_capacity(ATTRIBUTE_GETTERS.len());
              for (name, getter) in ATTRIBUTE_GETTERS.entries() {
-@@ -1679,13 +2147,52 @@ impl PlatformNode {
+@@ -1679,13 +2159,52 @@ impl PlatformNode {
                  pos.backward_to_format_start()
              };
              let end = pos.forward_to_format_end();
@@ -2055,7 +2320,7 @@ index cfcc46a..a2c843a 100644
                      .try_into()
                      .map_err(|_| Error::TooManyCharacters)?,
              ))
-@@ -1699,6 +2206,23 @@ impl PlatformNode {
+@@ -1699,6 +2218,23 @@ impl PlatformNode {
          scroll_type: ScrollType,
      ) -> Result<bool> {
          self.resolve_for_text_with_context(|node, tree, context| {
@@ -2079,7 +2344,7 @@ index cfcc46a..a2c843a 100644
              if let Some(range) = text_range_from_offsets(&node, start_offset, end_offset) {
                  let position = if matches!(
                      scroll_type,
-@@ -1741,7 +2265,17 @@ impl PlatformNode {
+@@ -1741,7 +2277,17 @@ impl PlatformNode {
                  coord_type,
              );
  
@@ -2098,7 +2363,7 @@ index cfcc46a..a2c843a 100644
                  let point = Point::new(target_point.x - rect.x0, target_point.y - rect.y0);
                  let (target_node, target_tree) =
                      tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
-@@ -2063,3 +2597,606 @@ pub struct CacheNode {
+@@ -2063,3 +2609,606 @@ pub struct CacheNode {
      pub role: AtspiRole,
      pub states: StateSet,
  }

@@ -106,9 +106,9 @@ impl Elision {
         (a, b.max(a))
     }
 
-    /// Reconstructs the drawn (elided) string of `content` matching the laid-out `TextLayout`.
-    pub(crate) fn drawn_text(self, spec: &TextSpec, content: &str) -> String {
-        let ellipsis = if self.ellipsis_len == 0 {
+    /// The ellipsis string inserted between `content[..head]` and `content[tail..]`.
+    pub(crate) fn ellipsis_str<'a>(self, spec: &'a TextSpec) -> &'a str {
+        if self.ellipsis_len == 0 {
             ""
         } else if self.ascii_ellipsis {
             Self::ASCII_ELLIPSIS
@@ -116,14 +116,92 @@ impl Elision {
             mt.ellipsis_str()
         } else {
             Self::ELLIPSIS
-        };
+        }
+    }
+
+    /// Normalized `(head, tail, after, total)` UTF-8 byte anchors for `content` + `ellipsis`.
+    fn drawn_anchors(self, content: &str, ellipsis: &str) -> (usize, usize, usize, usize) {
         let head = content.floor_char_boundary(self.head.min(content.len()));
         let tail = content.ceil_char_boundary(self.tail.min(content.len())).max(head);
-        let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
-        out.push_str(&content[..head]);
-        out.push_str(ellipsis);
-        out.push_str(&content[tail..]);
-        out
+        let after = head + ellipsis.len();
+        let total = after + (content.len() - tail);
+        (head, tail, after, total)
+    }
+
+    /// Byte length of the virtual elided string for `content` + `ellipsis`, in O(1).
+    pub(crate) fn drawn_total_len(self, content: &str, ellipsis: &str) -> usize {
+        self.drawn_anchors(content, ellipsis).3
+    }
+
+    /// Clamps drawn (elided) byte index `i` down to a UTF-8 character boundary in O(1) without
+    /// materializing the full elided string.
+    pub(crate) fn drawn_floor_char_boundary(self, content: &str, ellipsis: &str, i: usize) -> usize {
+        let (head, tail, after, total) = self.drawn_anchors(content, ellipsis);
+        let i = i.min(total);
+        if i <= head {
+            content.floor_char_boundary(i)
+        } else if i < after {
+            head + ellipsis.floor_char_boundary(i - head)
+        } else {
+            after + (content.floor_char_boundary(tail + (i - after)) - tail)
+        }
+    }
+
+    /// Returns the UTF-8 byte at drawn (elided) index `i`, in O(1) without allocating.
+    pub(crate) fn drawn_byte_at(self, content: &str, ellipsis: &str, i: usize) -> Option<u8> {
+        let (head, tail, after, total) = self.drawn_anchors(content, ellipsis);
+        if i >= total {
+            return None;
+        }
+        if i < head {
+            content.as_bytes().get(i).copied()
+        } else if i < after {
+            ellipsis.as_bytes().get(i - head).copied()
+        } else {
+            content.as_bytes().get(tail + (i - after)).copied()
+        }
+    }
+
+    /// Returns drawn (elided) byte slice `range` from `content` + `ellipsis`, borrowing when the
+    /// slice stays inside one segment and allocating only when it crosses the ellipsis.
+    pub(crate) fn drawn_slice<'a>(
+        self,
+        content: &'a str,
+        ellipsis: &'a str,
+        range: std::ops::Range<usize>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let (head, tail, after, total) = self.drawn_anchors(content, ellipsis);
+        if range.start > range.end || range.end > total {
+            return None;
+        }
+        if range.end <= head {
+            return content.get(range).map(std::borrow::Cow::Borrowed);
+        }
+        if range.start >= head && range.end <= after {
+            return ellipsis
+                .get((range.start - head)..(range.end - head))
+                .map(std::borrow::Cow::Borrowed);
+        }
+        if range.start >= after {
+            let s = tail + (range.start - after);
+            let e = tail + (range.end - after);
+            return content.get(s..e).map(std::borrow::Cow::Borrowed);
+        }
+        let mut out = String::with_capacity(range.end - range.start);
+        if range.start < head {
+            out.push_str(content.get(range.start..head)?);
+        }
+        let es = range.start.max(head) - head;
+        let ee = range.end.min(after) - head;
+        if es < ee {
+            out.push_str(ellipsis.get(es..ee)?);
+        }
+        if range.end > after {
+            let ts = tail + range.start.saturating_sub(after);
+            let te = tail + (range.end - after);
+            out.push_str(content.get(ts..te)?);
+        }
+        Some(std::borrow::Cow::Owned(out))
     }
 
     /// `spans` moved onto the drawn string.

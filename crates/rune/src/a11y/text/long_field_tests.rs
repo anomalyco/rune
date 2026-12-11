@@ -275,3 +275,89 @@ fn atspi_vendor_carries_long_text_support_and_matches_patch() {
     assert!(ATSPI_PATCH.contains("+        self.0.supports_text_ranges() || long_text(self.0).is_some()"));
     assert!(ATSPI_PATCH.contains("+fn node_selection_state("));
 }
+
+#[test]
+fn elided_field_over_64kib_still_emits_visible_drawn_and_spelling_runs() {
+    let _guard = crate::spell::with_test_misspelled(|text: &str| {
+        let mut out = Vec::new();
+        for needle in ["wrnog", "anotherr"] {
+            let mut at = 0;
+            while let Some(pos) = text[at..].find(needle) {
+                let start = at + pos;
+                let end = start + needle.len();
+                out.push((start, end));
+                at = end;
+            }
+        }
+        out.sort_unstable();
+        out
+    });
+
+    struct ClampedLong {
+        edit: TextEdit,
+    }
+    fn view(s: &ClampedLong, _: &mut Cx<ClampedLong>) -> El {
+        let mut input = text_input(&s.edit, crate::tok::type_::BODY)
+            .key("clamped_big")
+            .label("Clamped big")
+            .w(1600.0)
+            .h(120.0)
+            .spellcheck(true)
+            .on_edit(|s: &mut ClampedLong| &mut s.edit);
+        if let Some(t) = &mut input.text {
+            t.wrap = true;
+            t.max_lines = 420;
+        }
+        col().size(1640.0, 140.0).child(input)
+    }
+
+    let mut body = String::from("Hello wrnog world ");
+    body.push_str(&"word ".repeat(26_000));
+    body.push_str("anotherr");
+    assert!(body.len() > RUN_MAX_BYTES);
+
+    let mut rt = Runtime::new(
+        ClampedLong { edit: TextEdit::new(body) },
+        view,
+        (1640.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+
+    let idx = node_index_by_key(&rt, "clamped_big");
+    let el = rt.tree.nodes[idx].elided.expect("clamped 130 KiB single-paragraph field must elide");
+    let full_len = rt.state.edit.text.len();
+    assert!(
+        el.drawn_len(full_len) > RUN_MAX_BYTES,
+        "clamped elided output ({} B) must exceed 64 KiB threshold",
+        el.drawn_len(full_len),
+    );
+    assert!(rt.core().a11y_uses_long_field(idx));
+
+    let tree = rt.accessibility_tree();
+    let (_, node) = ak_node(&tree, "clamped_big");
+    let val = node.value().expect("clamped long field value");
+    let box_node = node
+        .children()
+        .iter()
+        .find_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+        .filter(|n| n.class_name() == Some(LINES_BOX_CLASS))
+        .expect("missing \x1frune-lines container");
+    let lines: Vec<&accesskit::Node> = box_node
+        .children()
+        .iter()
+        .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+        .filter(|n| n.class_name() == Some(LINE_CLASS))
+        .collect();
+    assert!(!lines.is_empty(), "elided output > 64 KiB must still emit visible drawn runs");
+    let err_words: Vec<&str> = lines
+        .iter()
+        .filter(|n| n.is_spelling_error())
+        .map(|n| {
+            let (a, b) = n.author_id().and_then(|s| s.split_once(':')).expect("line span");
+            &val[a.parse::<usize>().unwrap()..b.parse::<usize>().unwrap()]
+        })
+        .collect();
+    assert_eq!(err_words, vec!["wrnog"]);
+}
