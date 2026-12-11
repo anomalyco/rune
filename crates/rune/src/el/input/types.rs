@@ -317,6 +317,10 @@ pub struct InputSpec {
     pub(crate) field_menu_disabled: bool,
     /// `El::spellcheck`: the platform's checker marks misspelled words.
     pub(crate) spellcheck: bool,
+    /// [`El::spellcheck_skip`] / [`El::spellcheck_skip_range`]: sorted, disjoint UTF-8 byte ranges
+    /// in `edit.text` excluded from spellchecking (paint marks, context-menu suggestions, and
+    /// accessibility spelling-error runs).
+    pub(crate) spellcheck_skip: Vec<(u32, u32)>,
     /// [`El::reveal_caret_on_focus`]: scroll enclosing viewports to the caret when this field gains focus.
     pub(crate) reveal_caret_on_focus: bool,
     /// [`El::select_all_on_focus`]: select all text on keyboard, autofocus, or programmatic focus.
@@ -345,6 +349,70 @@ impl InputSpec {
     pub(crate) fn clear_pixel_closures(&mut self) {
         self.pill_image = None;
         self.pill_inline_image = None;
+    }
+
+    /// Whether model UTF-8 byte range `(a, b)` in `self.edit.text` overlaps any explicit
+    /// [`El::spellcheck_skip`] range or any atomic [`Mark::Pill`](crate::Mark::Pill) chip.
+    pub(crate) fn is_spellcheck_skipped(&self, a: usize, b: usize) -> bool {
+        if a >= b {
+            return true;
+        }
+        if self.is_spellcheck_explicitly_skipped(a, b) {
+            return true;
+        }
+        !self.edit.is_plain() && self.edit.pills().any(|(r, _)| r.start < b && a < r.end)
+    }
+
+    /// Whether model UTF-8 byte range `(a, b)` overlaps any explicit [`El::spellcheck_skip`] range.
+    pub(crate) fn is_spellcheck_explicitly_skipped(&self, a: usize, b: usize) -> bool {
+        if a >= b || self.spellcheck_skip.is_empty() {
+            return false;
+        }
+        let idx = self.spellcheck_skip.partition_point(|&(_, end)| (end as usize) <= a);
+        self.spellcheck_skip.get(idx).is_some_and(|&(start, _)| (start as usize) < b)
+    }
+
+    /// Whether the entire model slice `from..to` is covered by a single skipped range or pill,
+    /// avoiding a spell-checker query altogether.
+    pub(crate) fn is_spellcheck_slice_fully_skipped(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return true;
+        }
+        let idx = self.spellcheck_skip.partition_point(|&(_, end)| (end as usize) < to);
+        if self
+            .spellcheck_skip
+            .get(idx)
+            .is_some_and(|&(start, end)| (start as usize) <= from && (end as usize) >= to)
+        {
+            return true;
+        }
+        !self.edit.is_plain() && self.edit.pills().any(|(r, _)| r.start <= from && r.end >= to)
+    }
+
+    /// Active misspelled model byte ranges in `self.edit.text`, filtered by
+    /// [`El::spellcheck_skip`], atomic [`Mark::Pill`](crate::Mark::Pill) ranges, and optional
+    /// typing-pause caret offset. Always empty when spellcheck is off, the field is secure,
+    /// read-only, or actively composing IME preedit.
+    pub(crate) fn active_misspelled_ranges(
+        &self,
+        read_only: bool,
+        wake: Option<&std::sync::Arc<crate::live::Wake>>,
+        pause_caret: Option<usize>,
+    ) -> Vec<(usize, usize)> {
+        let e = &self.edit;
+        if !self.spellcheck || e.is_secure() || read_only || e.preedit().is_some() {
+            return Vec::new();
+        }
+        if self.is_spellcheck_slice_fully_skipped(0, e.text.len()) {
+            return Vec::new();
+        }
+        crate::spell::misspelled(&e.text, wake)
+            .iter()
+            .copied()
+            .filter(|&(a, b)| {
+                !self.is_spellcheck_skipped(a, b) && pause_caret.is_none_or(|c| c < a || c > b)
+            })
+            .collect()
     }
 }
 

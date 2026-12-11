@@ -15,6 +15,59 @@ impl El {
         }
         self
     }
+    /// Exclude UTF-8 byte ranges in this text field's `edit.text` from spellchecking (code spans,
+    /// identifiers, fenced code lines, or mentions), matching HTML's `spellcheck="false"` on inline
+    /// spans. Misspelled words overlapping any skipped range draw no red marker, offer no spelling
+    /// suggestions or Learn Spelling in the field menu, and are not marked as spelling errors in the
+    /// accessibility tree. Atomic [`Mark::Pill`](crate::Mark::Pill) chips are skipped by default.
+    ///
+    /// Out-of-bounds ends clamp to the text length; empty or non-char-boundary ranges are ignored.
+    /// Overlapping or touching ranges merge, and repeated calls accumulate. Ignored on non-input
+    /// elements and secure fields (which never spellcheck).
+    ///
+    /// ```
+    /// # use rune::{TextEdit, TextStyle, text_input};
+    /// let edit = TextEdit::new("check wrnog m8i-8xlarge");
+    /// let code = 12..edit.text.len();
+    /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .spellcheck(true)
+    ///     .spellcheck_skip([code]);
+    /// ```
+    pub fn spellcheck_skip(
+        mut self,
+        ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+    ) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let text = i.edit.text.as_str();
+            let len = text.len().min(u32::MAX as usize);
+            let mut added = false;
+            for r in ranges {
+                let start = r.start.min(len);
+                let end = r.end.min(len);
+                if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                    i.spellcheck_skip.push((start as u32, end as u32));
+                    added = true;
+                }
+            }
+            if added && i.spellcheck_skip.len() > 1 {
+                i.spellcheck_skip.sort_unstable();
+                i.spellcheck_skip.dedup_by(|next, prev| {
+                    if next.0 <= prev.1 {
+                        prev.1 = prev.1.max(next.1);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        self
+    }
+    /// Exclude a single UTF-8 byte range in this text field's `edit.text` from spellchecking (see
+    /// [`El::spellcheck_skip`]).
+    pub fn spellcheck_skip_range(self, range: std::ops::Range<usize>) -> Self {
+        self.spellcheck_skip([range])
+    }
     pub fn placeholder(mut self, s: impl Into<String>, c: Color) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.placeholder = s.into();

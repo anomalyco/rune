@@ -339,6 +339,7 @@ impl NodeRare {
                 .saturating_add(vec_cap_bytes(&inp.line_widgets))
                 .saturating_add(vec_cap_bytes(&inp.line_layouts))
                 .saturating_add(vec_cap_bytes(&inp.no_wrap_ranges))
+                .saturating_add(vec_cap_bytes(&inp.spellcheck_skip))
                 .saturating_add(inp.concealed_override.as_ref().map_or(0, vec_cap_bytes))
                 .saturating_add(inp.replacements_override.as_ref().map_or(0, |v| {
                     vec_cap_bytes(v).saturating_add(v.iter().map(|(_, s)| s.capacity()).sum::<usize>())

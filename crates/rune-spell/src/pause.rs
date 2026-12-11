@@ -179,3 +179,27 @@ pub fn tick(watch: &mut Option<Watch>, now: f64) -> (Option<f64>, bool) {
     let fresh = std::mem::replace(&mut w.seen, arrived) != arrived;
     (wake, redraw || fresh)
 }
+
+/// The caret byte waiting unmarked during an active typing pause on `path` with collapsed
+/// `range`, without mutating `watch`. Returns `None` when settled, on another field, or when
+/// `range` is non-empty.
+#[doc(hidden)]
+pub fn waiting_for(watch: Option<&Watch>, path: &str, range: (usize, usize)) -> Option<usize> {
+    if range.0 != range.1 {
+        return None;
+    }
+    let w = watch.filter(|w| w.path == path)?;
+    waiting(w.pause)
+}
+
+/// Compact O(1) signature of any active typing pause in `watch` (`0` when settled or absent),
+/// so accessibility stamps detect when the pause starts, moves, or expires.
+#[doc(hidden)]
+pub fn state_sig(watch: Option<&Watch>) -> u64 {
+    let Some(w) = watch else { return 0 };
+    let Some(caret) = waiting(w.pause) else { return 0 };
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    (&w.path, caret).hash(&mut h);
+    h.finish().max(1)
+}

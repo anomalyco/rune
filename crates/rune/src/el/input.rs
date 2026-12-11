@@ -90,6 +90,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         field_menu: None,
         field_menu_disabled: false,
         spellcheck: false,
+        spellcheck_skip: Vec::new(),
         reveal_caret_on_focus: false,
         select_all_on_focus: false,
         read_only: false,

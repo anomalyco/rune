@@ -10,8 +10,8 @@ use accesskit::{
     VerticalOffset,
 };
 use accesskit_consumer::{
-    FullNodeId, NodeRef, TextPosition as Position, TextRange as Range, Tree, TreeState,
-    WeakTextRange as WeakRange,
+    FullNodeId, NodeRef, TextPosition as Position, TextRange as Range, TextRangePropertyValue,
+    Tree, TreeState, WeakTextRange as WeakRange,
 };
 use std::sync::{Arc, RwLock, Weak};
 use windows::{
@@ -24,7 +24,10 @@ use windows::{
 
 use crate::{
     context::Context,
-    long_text::{Text, Unit, bounding_boxes, drawn_lines, drawn_state, long_text},
+    long_text::{
+        Text, Unit, bounding_boxes, drawn_lines, drawn_state, is_visual_line_end, long_text,
+        spelling_in_range,
+    },
     util::*,
 };
 
@@ -589,14 +592,24 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                             CaretPosition_Unknown
                         } else if text.is_start_in(at, Unit::Line, &state) {
                             CaretPosition_BeginningOfLine
-                        } else if at_hard_end
-                            || state.lines.iter().any(|d| d.end == at && d.start < at)
-                        {
+                        } else if at_hard_end || is_visual_line_end(&state.lines, at) {
                             CaretPosition_EndOfLine
                         } else {
                             CaretPosition_Unknown
                         };
                         value.0.into()
+                    }
+                    // Rune (vendor/accesskit_windows.patch): expose AccessKit's per-run
+                    // `IsSpellingError` flag on long/elided fields via `UIA_AnnotationTypesAttributeId`.
+                    UIA_AnnotationTypesAttributeId => {
+                        let state = drawn_state(&node, text);
+                        let value = match spelling_in_range(&state.lines, text.len(), *start, *end) {
+                            None => TextRangePropertyValue::Mixed,
+                            Some(is_err) => TextRangePropertyValue::Single(
+                                is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
+                            ),
+                        };
+                        Variant::from(value).into()
                     }
                     _ => unsafe { UiaGetReservedNotSupportedValue() }.unwrap().into(),
                 })
@@ -668,6 +681,35 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                     .map(|o| o == VerticalOffset::Superscript),
             )
             .into()),
+            // Rune (vendor/accesskit_windows.patch): expose AccessKit's per-run
+            // `IsSpellingError` flag via UIA `UIA_AnnotationTypesAttributeId`.
+            UIA_AnnotationTypesAttributeId => {
+                let mut found: Option<bool> = None;
+                let mixed = range
+                    .traverse_text(|node, _| {
+                        let cur = node.data().is_spelling_error();
+                        match found {
+                            Some(prev) if prev != cur => Some(()),
+                            None => {
+                                found = Some(cur);
+                                None
+                            }
+                            _ => None,
+                        }
+                    })
+                    .is_some();
+                let value = if mixed {
+                    TextRangePropertyValue::Mixed
+                } else {
+                    let is_err = found.unwrap_or_else(|| {
+                        range.start().inner_node().data().is_spelling_error()
+                    });
+                    TextRangePropertyValue::Single(
+                        is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
+                    )
+                };
+                Ok(Variant::from(value).into())
+            }
             // TODO: implement more attributes
             _ => {
                 let value = unsafe { UiaGetReservedNotSupportedValue() }.unwrap();
@@ -934,4 +976,194 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
 fn platform_range_impl_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<PlatformRange>();
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::*;
+    use crate::{context::ActionHandlerNoMut, window_handle::WindowHandle};
+    use accesskit::{Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
+    use windows::Win32::{
+        Foundation::HWND,
+        System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
+    };
+
+    struct DummyActionHandler;
+
+    impl ActionHandlerNoMut for DummyActionHandler {
+        fn do_action(&self, _request: ActionRequest) {}
+    }
+
+    fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+        };
+        let tree = Tree::new(update, false);
+        Context::new(
+            WindowHandle(HWND::default()),
+            tree,
+            Arc::new(DummyActionHandler),
+            false,
+        )
+    }
+
+    fn find_id(context: &Arc<Context>, target: NodeId) -> FullNodeId {
+        fn find<'a>(node: NodeRef<'a>, target: NodeId) -> Option<FullNodeId> {
+            if node.locate().0 == target {
+                return Some(node.id());
+            }
+            node.children().find_map(|c| find(c, target))
+        }
+        let tree = context.read_tree();
+        find(tree.state().root(), target).unwrap_or_else(|| panic!("missing node {target:?}"))
+    }
+
+    fn read_annotation_ids(val: &VARIANT) -> Vec<i32> {
+        assert_eq!(val.vt(), VT_ARRAY | VT_I4);
+        let sa = unsafe { val.Anonymous.Anonymous.Anonymous.parray };
+        assert!(!sa.is_null());
+        let lb = unsafe { SafeArrayGetLBound(sa, 1) }.unwrap();
+        let ub = unsafe { SafeArrayGetUBound(sa, 1) }.unwrap();
+        let mut out = Vec::new();
+        for i in lb..=ub {
+            let mut item = 0i32;
+            unsafe { SafeArrayGetElement(sa, &i, (&mut item as *mut i32).cast()) }.unwrap();
+            out.push(item);
+        }
+        out
+    }
+
+    fn assert_mixed(val: &VARIANT) {
+        assert_eq!(val.vt(), VT_UNKNOWN);
+        let expected = unsafe { UiaGetReservedMixedAttributeValue() }.unwrap();
+        let got = unsafe { (*val.Anonymous.Anonymous.Anonymous.punkVal).as_ref().unwrap() };
+        assert_eq!(got, &expected);
+    }
+
+    #[test]
+    fn long_and_elided_fields_report_spelling_annotation_types_and_visual_lines() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(20)]);
+
+        let long_val = "Hello wrnog world\nnext line";
+        let mut long_field = Node::new(Role::MultilineTextInput);
+        long_field.set_value(long_val);
+        long_field.set_text_selection(TextSelection {
+            anchor: WeakPosition { node: NodeId(1), character_index: 6 },
+            focus: WeakPosition { node: NodeId(1), character_index: 11 },
+        });
+        long_field.set_children(vec![NodeId(2)]);
+
+        let mut long_box = Node::new(Role::GenericContainer);
+        long_box.set_class_name("\x1frune-lines");
+        long_box.set_author_id("1234:0");
+        long_box.set_children(vec![NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
+
+        let mut seg0 = Node::new(Role::GenericContainer);
+        seg0.set_class_name("\x1frune-line");
+        seg0.set_author_id("0:6");
+        seg0.set_next_on_line(NodeId(4));
+
+        let mut seg1 = Node::new(Role::GenericContainer);
+        seg1.set_class_name("\x1frune-line");
+        seg1.set_author_id("6:11");
+        seg1.set_previous_on_line(NodeId(3));
+        seg1.set_next_on_line(NodeId(5));
+        seg1.set_is_spelling_error();
+
+        let mut seg2 = Node::new(Role::GenericContainer);
+        seg2.set_class_name("\x1frune-line");
+        seg2.set_author_id("11:18");
+        seg2.set_previous_on_line(NodeId(4));
+
+        let mut seg3 = Node::new(Role::GenericContainer);
+        seg3.set_class_name("\x1frune-line");
+        seg3.set_author_id("18:27");
+
+        let elided_val = "wrnog visible extra filler before anotherr hidden";
+        let mut elided_field = Node::new(Role::TextInput);
+        elided_field.set_value(elided_val);
+        elided_field.set_text_selection(TextSelection {
+            anchor: WeakPosition { node: NodeId(20), character_index: 0 },
+            focus: WeakPosition { node: NodeId(20), character_index: 0 },
+        });
+        elided_field.set_children(vec![NodeId(21)]);
+
+        let mut elided_box = Node::new(Role::GenericContainer);
+        elided_box.set_class_name("\x1frune-lines");
+        elided_box.set_author_id("5678:0");
+        elided_box.set_children(vec![NodeId(22), NodeId(23)]);
+
+        let mut eseg0 = Node::new(Role::GenericContainer);
+        eseg0.set_class_name("\x1frune-line");
+        eseg0.set_author_id("0:5");
+        eseg0.set_next_on_line(NodeId(23));
+        eseg0.set_is_spelling_error();
+
+        let mut eseg1 = Node::new(Role::GenericContainer);
+        eseg1.set_class_name("\x1frune-line");
+        eseg1.set_author_id("5:49");
+        eseg1.set_previous_on_line(NodeId(22));
+
+        let ctx = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), long_field),
+            (NodeId(2), long_box),
+            (NodeId(3), seg0),
+            (NodeId(4), seg1),
+            (NodeId(5), seg2),
+            (NodeId(6), seg3),
+            (NodeId(20), elided_field),
+            (NodeId(21), elided_box),
+            (NodeId(22), eseg0),
+            (NodeId(23), eseg1),
+        ]);
+
+        let lf_id = find_id(&ctx, NodeId(1));
+        let weak = Arc::downgrade(&ctx);
+        let range = |a, b| -> ITextRangeProvider {
+            PlatformRange::new_long(&weak, lf_id, a, b).into()
+        };
+
+        // Misspelled word, clean word, mixed span, and degenerate carets.
+        let err_val = unsafe { range(6, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(read_annotation_ids(&err_val), vec![AnnotationType_SpellingError.0]);
+
+        let clean_val = unsafe { range(0, 6).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(clean_val.vt(), VT_EMPTY);
+
+        let mixed_val = unsafe { range(0, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_mixed(&mixed_val);
+
+        let caret_in_err = unsafe { range(8, 8).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(read_annotation_ids(&caret_in_err), vec![AnnotationType_SpellingError.0]);
+
+        let caret_after_err = unsafe { range(11, 11).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(caret_after_err.vt(), VT_EMPTY);
+
+        // Internal spelling split must not trigger BeginningOfLine/EndOfLine or fragment ExpandToEnclosingUnit(Line).
+        let caret_pos = unsafe { range(6, 6).GetAttributeValue(UIA_CaretPositionAttributeId) }.unwrap();
+        assert_eq!(caret_pos.vt(), VT_I4);
+        assert_eq!(unsafe { caret_pos.Anonymous.Anonymous.Anonymous.lVal }, CaretPosition_Unknown.0);
+
+        let line_range = range(2, 2);
+        unsafe { line_range.ExpandToEnclosingUnit(TextUnit_Line) }.unwrap();
+        let line_text = unsafe { line_range.GetText(-1) }.unwrap();
+        assert_eq!(line_text.to_string(), "Hello wrnog world\n");
+
+        // Elided field: visible "wrnog" is marked; hidden "anotherr" past ellipsis stays clean.
+        let ef_id = find_id(&ctx, NodeId(20));
+        let erange = |a, b| -> ITextRangeProvider {
+            PlatformRange::new_long(&weak, ef_id, a, b).into()
+        };
+        let e_err = unsafe { erange(0, 5).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(read_annotation_ids(&e_err), vec![AnnotationType_SpellingError.0]);
+        let e_hidden = unsafe { erange(34, 42).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_eq!(e_hidden.vt(), VT_EMPTY);
+        let e_mixed = unsafe { erange(0, elided_val.len()).GetAttributeValue(UIA_AnnotationTypesAttributeId) }.unwrap();
+        assert_mixed(&e_mixed);
+    }
 }

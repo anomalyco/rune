@@ -392,6 +392,21 @@ impl<'a> SemanticView<'a> {
         self.core.pointer_event(i, x, y)
     }
 
+    #[inline(always)]
+    pub(crate) fn live_waker(self) -> &'a std::sync::Arc<crate::live::Wake> {
+        self.core.live_wake()
+    }
+
+    #[inline(always)]
+    pub(crate) fn spell_pause_caret(self, path: &str, range: (usize, usize)) -> Option<usize> {
+        crate::spell::pause::waiting_for(self.core.edit.spell_watch.as_ref(), path, range)
+    }
+
+    #[inline(always)]
+    pub(crate) fn spell_pause_sig(self) -> u64 {
+        crate::spell::pause::state_sig(self.core.edit.spell_watch.as_ref())
+    }
+
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn motion_active(self) -> bool {

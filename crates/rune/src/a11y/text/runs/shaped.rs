@@ -34,6 +34,7 @@ pub(super) fn push_piece_runs(
             word_starts: Vec::new(),
             rtl: p.flow == crate::el::Flow::Rtl,
             continues_line: false,
+            spelling_error: false,
         });
     }
     finish_piece_newline(&p, content, first, true, true, out);
@@ -167,6 +168,7 @@ fn push_bidi_line_runs(
             word_starts: Vec::new(),
             rtl: line_rtl,
             continues_line: false,
+            spelling_error: false,
         });
         return true;
     }
@@ -275,6 +277,7 @@ fn push_bidi_line_runs(
                 word_starts,
                 rtl: run_rtl,
                 continues_line: si > 0,
+                spelling_error: false,
             });
         } else {
             for (r, vis_left, vis_w, wb, _, _) in slice {
@@ -323,6 +326,7 @@ fn push_bidi_line_runs(
                 word_starts,
                 rtl: run_rtl,
                 continues_line: si > 0,
+                spelling_error: false,
             });
         }
         si += 1;

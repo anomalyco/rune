@@ -132,7 +132,7 @@ mod zoom;
 pub(crate) use commit::inline::is_elided_inline_child;
 pub(crate) use commit::memo_reuse;
 pub(crate) use commit::path as element_path;
-pub(crate) use commit::text_layout::{caret_index, text_width};
+pub(crate) use commit::text_layout::{Elision, caret_index, text_width};
 pub(crate) use commit::why::CommitWhy;
 #[cfg(all(test, debug_assertions))]
 use commit::layout_diagnostics;

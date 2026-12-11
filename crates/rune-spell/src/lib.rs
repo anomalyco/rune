@@ -24,6 +24,9 @@ mod hunspell;
 mod linux;
 #[doc(hidden)]
 pub mod pause;
+mod revision;
+#[doc(hidden)]
+pub use revision::{TestOverrideGuard, revision, thread_learn_count, with_test_misspelled};
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
@@ -250,7 +253,7 @@ fn default_languages(available: &[String], preferred: &[String]) -> Vec<String> 
 }
 
 /// The current generation, for a thread's checkers to know when to start over.
-pub(crate) fn generation() -> u64 { GENERATION.load(Ordering::Relaxed) }
+pub(crate) fn generation() -> u64 { GENERATION.load(Ordering::Acquire) }
 
 /// Whether a whitespace-delimited token contains at least two alphabetic characters and is
 /// therefore worth checking. Empty, whitespace-only, numeric, punctuation-only, and
@@ -272,15 +275,13 @@ pub(crate) fn has_checkable_word(text: &str) -> bool {
 /// waits on it. `wake` is the window to draw again then.
 #[doc(hidden)]
 pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> Ranges {
+    if let Some(found) = revision::test_misspelled(text) {
+        return found;
+    }
     if !has_checkable_word(text) {
         return Rc::from([]);
     }
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
-        text.hash(&mut h);
-        h.finish()
-    };
+    let key = revision::hash_str(text);
     CHECKED.with_borrow_mut(|(generation, checked)| {
         if *generation != self::generation() {
             *generation = self::generation();
@@ -331,12 +332,6 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
 /// line's answer is kept once all its words have one, so a key in a long draft looks up the
 /// lines it didn't change, not their words.
 fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> (Vec<(usize, usize)>, bool) {
-    use std::hash::{Hash, Hasher};
-    let line_key = |line: &str| {
-        let mut h = rustc_hash::FxHasher::default();
-        line.hash(&mut h);
-        h.finish()
-    };
     WORDS.with_borrow_mut(|w| {
         if w.generation != self::generation() {
             *w = Words { generation: self::generation(), ..Words::default() };
@@ -345,7 +340,7 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
         if w.lines.len() > MAX_WORDS { w.lines.clear(); }
         // The lines without a kept answer, and their words.
         // Each line is hashed once: a key in a 2,000-line draft hashes its lines, not twice.
-        let keys: Vec<u64> = text.split('\n').map(line_key).collect();
+        let keys: Vec<u64> = text.split('\n').map(revision::hash_str).collect();
         let mut open: Vec<(usize, &str, u64)> = Vec::new();
         let mut at = 0;
         for (line, &k) in text.split('\n').zip(&keys) {
@@ -565,9 +560,10 @@ pub fn learn(word: &str) {
     if word.trim().is_empty() {
         return;
     }
-    platform::learn(word);
+    if !revision::has_test_override() { platform::learn(word); }
     CHECKED.with_borrow_mut(|(_, checked)| checked.clear());
     WORDS.with_borrow_mut(|w| *w = Words::default());
+    revision::note_learned();
 }
 
 #[cfg(test)]

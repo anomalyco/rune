@@ -23,6 +23,7 @@ pub(crate) struct Line {
     pub word_starts: Vec<u8>,
     pub rtl: bool,
     pub continues_line: bool,
+    pub spelling_error: bool,
 }
 
 /// `content`'s BiDi-split `TextRun`s from `layout` (device px at `s`), placed from `origin` in points.
@@ -83,6 +84,7 @@ pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, o
                 word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
                 rtl: false,
                 continues_line: false,
+                spelling_error: false,
             })
         })
         .collect()
@@ -122,13 +124,83 @@ fn push_waiting_ascii_line(
         text: None,
         raw_offsets: None,
         rect: [origin[0], origin[1] + py / s, max_x, ascii.height / s],
-        lengths, positions, widths, word_starts, rtl: false, continues_line: false,
+        lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false,
     });
     true
 }
 
+/// Borrowed view over either an unelided display string or a virtual elided string
+/// (`full[..head] + ellipsis + full[tail..]`), allowing drawn-line extraction over elided layouts
+/// of any length (including `> 64 KiB`) without materializing the full elided buffer.
+#[derive(Clone, Copy)]
+pub(super) enum DrawnText<'a> {
+    Full(&'a str),
+    Elided {
+        full: &'a str,
+        el: crate::runtime::Elision,
+        ellipsis: &'a str,
+    },
+}
+
+impl<'a> DrawnText<'a> {
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Full(s) => s.len(),
+            Self::Elided { full, el, ellipsis } => el.drawn_total_len(full, ellipsis),
+        }
+    }
+
+    pub(super) fn byte_at(self, i: usize) -> Option<u8> {
+        match self {
+            Self::Full(s) => s.as_bytes().get(i).copied(),
+            Self::Elided { full, el, ellipsis } => el.drawn_byte_at(full, ellipsis, i),
+        }
+    }
+
+    pub(super) fn floor_char_boundary(self, i: usize) -> usize {
+        match self {
+            Self::Full(s) => s.floor_char_boundary(i.min(s.len())),
+            Self::Elided { full, el, ellipsis } => el.drawn_floor_char_boundary(full, ellipsis, i),
+        }
+    }
+
+    pub(super) fn newline_bytes_at(self, i: usize) -> usize {
+        match self {
+            Self::Full(s) => {
+                if s.as_bytes().get(i..i + 2) == Some(b"\r\n") {
+                    2
+                } else if s.as_bytes().get(i) == Some(&b'\n') {
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::Elided { .. } => 0,
+        }
+    }
+
+    pub(super) fn get_slice(self, range: std::ops::Range<usize>) -> Option<std::borrow::Cow<'a, str>> {
+        match self {
+            Self::Full(s) => s.get(range).map(std::borrow::Cow::Borrowed),
+            Self::Elided { full, el, ellipsis } => el.drawn_slice(full, ellipsis, range),
+        }
+    }
+}
+
 pub(super) fn push_span_chunks(
     content: &str,
+    span: std::ops::Range<usize>,
+    pos: f32,
+    width: f32,
+    lengths: &mut Vec<u8>,
+    positions: &mut Vec<f32>,
+    widths: &mut Vec<f32>,
+) {
+    push_span_chunks_in(DrawnText::Full(content), span, pos, width, lengths, positions, widths);
+}
+
+fn push_span_chunks_in(
+    content: DrawnText<'_>,
     span: std::ops::Range<usize>,
     pos: f32,
     width: f32,
@@ -163,7 +235,7 @@ pub(super) fn push_span_chunks(
 pub(super) fn build_visual_line(
     p: &crate::text::Piece<'_>,
     line: parley::layout::Line<'_, crate::text::Ink>,
-    content: &str,
+    content: DrawnText<'_>,
     s: f32,
     origin: [f32; 2],
 ) -> Option<Line> {
@@ -203,18 +275,18 @@ pub(super) fn build_visual_line(
                 *last += gap as u8;
             } else {
                 let prev_end = positions.last().zip(widths.last()).map_or(0.0, |(&px, &pw)| px + pw);
-                push_span_chunks(content, at..start, prev_end, 0.0, &mut lengths, &mut positions, &mut widths);
+                push_span_chunks_in(content, at..start, prev_end, 0.0, &mut lengths, &mut positions, &mut widths);
             }
         }
         if wb && !lengths.is_empty() && lengths.len() < 256 {
             word_starts.push(lengths.len() as u8);
         }
-        push_span_chunks(content, start..r.end, vis_pos, vis_w, &mut lengths, &mut positions, &mut widths);
+        push_span_chunks_in(content, start..r.end, vis_pos, vis_w, &mut lengths, &mut positions, &mut widths);
         at = r.end;
     }
     if at < range.end {
         let end_x = (max_right - line_start).max(0.0) / s;
-        push_span_chunks(content, at..range.end, end_x, 0.0, &mut lengths, &mut positions, &mut widths);
+        push_span_chunks_in(content, at..range.end, end_x, 0.0, &mut lengths, &mut positions, &mut widths);
     }
     word_starts.retain(|&w| (w as usize) < lengths.len());
     if !m.block_min_coord.is_finite() || !m.block_max_coord.is_finite() || m.block_max_coord < m.block_min_coord {
@@ -223,14 +295,14 @@ pub(super) fn build_visual_line(
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
     let rect = [origin[0] + line_start / s, origin[1] + top, (max_right - line_start).max(0.0) / s, height];
-    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false })
+    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false, spelling_error: false })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_piece_lines_in(
     layout: TextFlow<'_>,
     p: crate::text::Piece<'_>,
-    content: &str,
+    content: DrawnText<'_>,
     s: f32,
     origin: [f32; 2],
     band: Option<(f32, f32)>,
@@ -254,8 +326,11 @@ pub(super) fn push_piece_lines_in(
                 word_starts: Vec::new(),
                 rtl: p.flow == crate::el::Flow::Rtl,
                 continues_line: false,
+                spelling_error: false,
             });
-            finish_piece_newline(&p, content, first, true, false, out);
+            if let DrawnText::Full(s) = content {
+                finish_piece_newline(&p, s, first, true, false, out);
+            }
         }
         return;
     }
@@ -296,22 +371,27 @@ pub(super) fn push_piece_lines_in(
     if !p.is_whole() && total == 0 && out.len() == first && out.len() < max_out
         && band.is_none_or(|(top_px, bot_px)| p.y + p.height >= top_px && p.y <= bot_px)
     {
-            out.push(Line {
-                range: p.start..p.start,
-                text: None,
-                raw_offsets: None,
-                rect: [origin[0], origin[1] + p.y / s, 0.0, p.height / s],
-                lengths: Vec::new(),
-                positions: Vec::new(),
-                widths: Vec::new(),
-                word_starts: Vec::new(),
-                rtl: p.flow == crate::el::Flow::Rtl,
-                continues_line: false,
-            });
-            finish_piece_newline(&p, content, first, true, false, out);
-            return;
+        out.push(Line {
+            range: p.start..p.start,
+            text: None,
+            raw_offsets: None,
+            rect: [origin[0], origin[1] + p.y / s, 0.0, p.height / s],
+            lengths: Vec::new(),
+            positions: Vec::new(),
+            widths: Vec::new(),
+            word_starts: Vec::new(),
+            rtl: p.flow == crate::el::Flow::Rtl,
+            continues_line: false,
+            spelling_error: false,
+        });
+        if let DrawnText::Full(s) = content {
+            finish_piece_newline(&p, s, first, true, false, out);
+        }
+        return;
     }
-    finish_piece_newline(&p, content, first, total > 0 && last_built == Some(total - 1), false, out);
+    if let DrawnText::Full(s) = content {
+        finish_piece_newline(&p, s, first, total > 0 && last_built == Some(total - 1), false, out);
+    }
 }
 
 #[inline]
@@ -414,7 +494,7 @@ fn custom_line_is_rtl(line: &crate::text::MeasuredLine) -> bool {
 fn custom_line_break_len(
     line: &crate::text::MeasuredLine,
     next_start: Option<usize>,
-    content: &str,
+    content: DrawnText<'_>,
 ) -> usize {
     let end = line.bytes.end;
     let Some(limit) = next_start.map(|ns| ns.min(content.len())).or_else(|| {
@@ -425,15 +505,11 @@ fn custom_line_break_len(
     if end >= limit {
         return 0;
     }
-    let gap = content.as_bytes().get(end..limit).unwrap_or_default();
-    if gap.starts_with(b"\r\n") {
-        2
-    } else if gap.starts_with(b"\n") {
-        1
-    } else if line.end == crate::text::LineEnd::HardBreak && gap.starts_with(b"\r") {
-        1
-    } else {
-        0
+    match (content.byte_at(end), (end + 1 < limit).then(|| content.byte_at(end + 1)).flatten()) {
+        (Some(b'\r'), Some(b'\n')) => 2,
+        (Some(b'\n'), _) => 1,
+        (Some(b'\r'), _) if line.end == crate::text::LineEnd::HardBreak => 1,
+        _ => 0,
     }
 }
 
@@ -452,8 +528,20 @@ pub(super) fn build_custom_line(
     origin: [f32; 2],
     for_text_run: bool,
 ) -> Option<Line> {
+    build_custom_line_in(custom, idx, DrawnText::Full(content), s, origin, for_text_run)
+}
+
+pub(super) fn build_custom_line_in(
+    custom: &crate::text::CustomTextLayout,
+    idx: usize,
+    content: DrawnText<'_>,
+    s: f32,
+    origin: [f32; 2],
+    for_text_run: bool,
+) -> Option<Line> {
     let l = custom.measured.lines.get(idx)?;
-    let words = content.get(l.bytes.clone())?;
+    let words = content.get_slice(l.bytes.clone())?;
+    let words = words.as_ref();
     let pt_scale = if s.is_finite() && s > 0.0 { custom.scale / s } else { 1.0 };
     let next_start = custom.measured.lines.get(idx + 1).map(|n| n.bytes.start);
     let br = custom_line_break_len(l, next_start, content);
@@ -579,6 +667,7 @@ pub(super) fn build_custom_line(
         word_starts,
         rtl,
         continues_line: false,
+        spelling_error: false,
     })
 }
 
