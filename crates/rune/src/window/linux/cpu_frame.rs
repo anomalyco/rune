@@ -3,7 +3,7 @@
 //!
 //! The window opens with no GPU: no Vulkan driver is loaded, no device or pipeline made. The
 //! CPU renderer (`render::cpu_boot`) paints the real view into a buffer the display takes as it
-//! is (`platform::cpu_frames`: a `wl_shm` buffer on Wayland, an image put to the window on X11),
+//! is (`platform::cpu_frames`: a `wl_shm` buffer on Wayland, MIT-SHM or disjoint-rect `PutImage` on X11),
 //! and the window comes on screen with that frame. Input, hover, typing and animation run as on
 //! any frame. The view's text and images stay where the CPU frames put them: masks the CPU filled
 //! upload on the GPU's first frame.
@@ -328,8 +328,10 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let Some(l) = host.win.as_mut() else { return false };
         let Some(cpu) = l.native.mode.cpu() else { return false };
         // A frame that changed nothing looks again, having waited for the display, whether it
-        // wants the window's pixels: the request that asked for this frame may be why.
-        let owed = state.owed || (rects.is_empty() && cpu.frames.exposed(true));
+        // wants the window's pixels: the request that asked for this frame may be why. Also poll
+        // non-blockingly when rects are present so an `Expose` drained during X11 SHM completion
+        // wait still repaints the whole window.
+        let owed = state.owed || cpu.frames.exposed(rects.is_empty());
         let put = if owed { Put::All } else { Put::Rects(rects) };
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         // winit asks the compositor for the next frame's time with what is committed now.
