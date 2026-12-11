@@ -1,7 +1,7 @@
 //! Image-atlas GPU uploads, page pruning, and oversized GPU instance-buffer shrinking.
 
 use rune_image::pixels::ImageAtlas;
-use crate::{Instance, Renderer, pipelines};
+use crate::{Instance, Renderer};
 
 /// Minimum byte floor when shrinking `Renderer::instances` (256 instances = 32 KiB, matching
 /// initial capacity).
@@ -25,14 +25,23 @@ impl Renderer {
     }
 
     fn upload_images_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let uploader_key = crate::upload::worker::for_device(device, self.device_key.as_u64())
+            .map(|w| w.device_key());
+        #[cfg(target_arch = "wasm32")]
+        let uploader_key: Option<u64> = None;
         if images.pages.is_empty() && self.images.is_empty() {
-            if !retain_cpu { images.release_cpu_pages(); }
+            if !retain_cpu {
+                images.set_gpu_device_key(uploader_key);
+                images.release_cpu_pages();
+            }
             return self.refresh_layer_bindings(device);
         }
         let staging = self.uploads.staging(device, queue);
         if staging.lost() != self.uploads.lost.1 {
             self.uploads.lost.1 = staging.lost();
             self.uploads.block_images.textures.clear();
+            self.uploads.block_images.standalone_textures.clear();
             self.uploads.block_images.keys.clear();
             images.invalidate();
         }
@@ -49,9 +58,15 @@ impl Renderer {
         self.uploads.block_images.keys.resize(images.pages.len(), None);
         self.layers.resize_image_versions(images.pages.len());
         for index in 0..images.pages.len() {
-            let (active, width, height, block_meta) = {
+            let (active, width, height, block_meta, standalone_meta) = {
                 let page = &images.pages[index];
-                (page.is_active(), page.width, page.height, page.block_meta())
+                (
+                    page.is_active(),
+                    page.width,
+                    page.height,
+                    page.block_meta(),
+                    page.standalone_meta(),
+                )
             };
             // A page past the device's largest texture (placed before this renderer said its limit)
             // draws nothing rather than failing validation.
@@ -68,7 +83,27 @@ impl Renderer {
                 continue;
             }
             if let Some(meta) = block_meta {
-                self.upload_block_page(device, queue, images, index, meta, &mut dropped_or_replaced);
+                self.upload_block_page(
+                    device,
+                    queue,
+                    images,
+                    index,
+                    meta,
+                    uploader_key,
+                    &mut dropped_or_replaced,
+                );
+                continue;
+            }
+            if let Some(meta) = standalone_meta {
+                self.upload_standalone_page(
+                    device,
+                    queue,
+                    images,
+                    index,
+                    meta,
+                    uploader_key,
+                    &mut dropped_or_replaced,
+                );
                 continue;
             }
             if self.uploads.block_images.keys[index].take().is_some() {
@@ -84,14 +119,15 @@ impl Renderer {
                 let prev = self.images[index].take();
                 dropped_or_replaced |= prev.is_some();
                 let texture = Self::image_texture(device, width, height);
-                if pipelines::GPU_IMAGE_COPY_ON_GROW
-                    && let Some((old, _)) = &prev
+                if let Some((old, _)) = &prev
                     && old.width() == width
                     && height > old.height()
                     && old.format() == wgpu::TextureFormat::Rgba8UnormSrgb
                     && images.can_copy_rows_on_grow(index)
+                    && staging.try_copy_texture_rows(old, &texture, old.height())
                 {
-                    staging.copy_texture_rows(old, &texture, old.height());
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::upload::worker::note_gpu_copy();
                     force_full = false;
                 }
                 let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
@@ -103,6 +139,8 @@ impl Renderer {
             let mut uploaded = false;
             images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
                 uploaded = true;
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::upload::worker::note_texture_write();
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             });
             if recreated || uploaded {
@@ -112,7 +150,10 @@ impl Renderer {
             }
         }
         self.prune_block_textures(images);
-        if !retain_cpu { images.release_cpu_pages(); }
+        if !retain_cpu {
+            images.set_gpu_device_key(uploader_key);
+            images.release_cpu_pages();
+        }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
         self.refresh_layer_bindings(device);
     }
@@ -165,12 +206,15 @@ impl Renderer {
         self.image_batches.clear();
         self.effects.clear();
         let shrunk = self.shrink_instance_buffer_if_oversized(0);
-        let had_slots = !self.images.is_empty() || !self.uploads.block_images.textures.is_empty();
+        let had_slots = !self.images.is_empty()
+            || !self.uploads.block_images.textures.is_empty()
+            || !self.uploads.block_images.standalone_textures.is_empty();
         if had_slots || had {
             self.images.clear();
             self.uploads.block_images.mip_levels.clear();
             self.uploads.block_images.keys.clear();
             self.uploads.block_images.textures.clear();
+            self.uploads.block_images.standalone_textures.clear();
             self.layers.clear_images();
             if had { self.layers.bump_image_content_gen(); }
         }
@@ -204,6 +248,10 @@ impl Renderer {
         }
         for (index, (slot, page)) in self.images.iter_mut().zip(&images.pages).enumerate() {
             let mismatch = if let Some(meta) = page.block_meta() {
+                !page.is_active()
+                    || self.uploads.block_images.keys.get(index).copied().flatten()
+                        != Some((meta.source_id, meta.mip_level, meta.generation))
+            } else if let Some(meta) = page.standalone_meta() {
                 !page.is_active()
                     || self.uploads.block_images.keys.get(index).copied().flatten()
                         != Some((meta.source_id, meta.mip_level, meta.generation))

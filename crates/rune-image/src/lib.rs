@@ -25,6 +25,9 @@ mod from_url;
 mod gpu_only;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod gpu_only_tests;
+mod gpu_upload;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod gpu_upload_tests;
 #[cfg(any(test, feature = "svg", all(target_arch = "wasm32", target_os = "unknown")))]
 mod gzip;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
@@ -76,6 +79,12 @@ pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub use from_url::font_file;
+#[doc(hidden)]
+pub use gpu_upload::{
+    BlockUploadInfo, GpuImageHandle, GpuImageUploader, GpuResidentSlot, GpuUploadPayload,
+    STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, register_gpu_uploader,
+    unregister_gpu_uploader,
+};
 pub use image::Image;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
@@ -83,6 +92,9 @@ pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, Lotti
 pub use mips::downsample_rgba_to as downsample_rgba;
 #[doc(hidden)]
 pub use mips::scaled_dimensions;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
@@ -175,25 +187,31 @@ struct State {
     pixels: Pixels,
     decoded: OnceLock<Result<DecodedSlot, DecodeFailure>>,
     reload: std::sync::Mutex<Option<ReloadSpec>>,
+    gpu: Arc<gpu_upload::GpuResidentSlot>,
+    waker: Option<rune_core::Waker>,
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
 
 impl State {
+    #[cfg(test)]
     pub(crate) fn new(id: ImageId, pixels: Pixels) -> Self {
-        Self::new_with_reload(id, pixels, None)
+        Self::new_with_reload_and_waker(id, pixels, None, None)
     }
 
-    pub(crate) fn new_with_reload(
+    pub(crate) fn new_with_reload_and_waker(
         id: ImageId,
         pixels: Pixels,
         reload: Option<ReloadSpec>,
+        waker: Option<rune_core::Waker>,
     ) -> Self {
         Self {
             id,
             pixels,
             decoded: OnceLock::new(),
             reload: std::sync::Mutex::new(reload),
+            gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
+            waker,
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }

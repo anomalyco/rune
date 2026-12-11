@@ -1,0 +1,230 @@
+//! Unit tests for GPU-free off-UI-thread image upload coordination (`Image::warm()`,
+//! `Image::is_resident()`, standalone threshold placement, and off-UI-thread sub-mip generation).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use crate::gpu_upload::{
+    GpuImageUploader, GpuResidentSlot, GpuUploadPayload, STANDALONE_IMAGE_THRESHOLD,
+    register_gpu_uploader, unregister_gpu_uploader,
+};
+use crate::pixels::{Backing, ImageAtlas};
+use crate::{ImageCache, ImageLimits, take_sub_mip_builds_on_current_thread};
+
+struct MockUploader {
+    device_key: u64,
+    alive: Arc<AtomicBool>,
+    enqueued: Mutex<Vec<GpuUploadPayload>>,
+    notify_tx: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl MockUploader {
+    fn new(device_key: u64) -> (Arc<Self>, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let u = Arc::new(Self {
+            device_key,
+            alive: Arc::new(AtomicBool::new(true)),
+            enqueued: Mutex::new(Vec::new()),
+            notify_tx: Mutex::new(Some(tx)),
+        });
+        let weak: std::sync::Weak<dyn GpuImageUploader> = Arc::downgrade(&u);
+        register_gpu_uploader(weak);
+        (u, rx)
+    }
+
+    fn take_payloads(&self) -> Vec<GpuUploadPayload> {
+        std::mem::take(&mut *self.enqueued.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for MockUploader {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        unregister_gpu_uploader(self.device_key);
+    }
+}
+
+impl GpuImageUploader for MockUploader {
+    fn device_key(&self) -> u64 {
+        self.device_key
+    }
+
+    fn max_texture_dim(&self) -> u32 {
+        8192
+    }
+
+    fn is_live(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&self, payload: GpuUploadPayload) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        self.enqueued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(payload);
+        if let Some(tx) = self
+            .notify_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            tx.send(()).ok();
+        }
+        true
+    }
+}
+
+#[test]
+fn warm_and_is_resident_lifecycle_pending_resident_evict_and_device_loss() {
+    const DEV_KEY: u64 = 0x7000_0001;
+    let (uploader, rx) = MockUploader::new(DEV_KEY);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    let cache = ImageCache::new(Arc::new(move || {
+        w.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let img = cache.rgba(300, 200, vec![200u8; 300 * 200 * 4]);
+    assert_eq!(img.wait(), Ok([300, 200]));
+    assert!(!img.is_resident_on(DEV_KEY));
+
+    // Request warm -> payload arrives at mock uploader without blocking UI thread.
+    img.warm();
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("warm should enqueue payload");
+    assert!(
+        !img.is_resident_on(DEV_KEY),
+        "must not report resident before worker publishes"
+    );
+
+    let payloads = uploader.take_payloads();
+    assert_eq!(payloads.len(), 1);
+    let wakes_before = wakes.load(Ordering::Relaxed);
+    let slot_weak = payloads[0]
+        .publish(DEV_KEY, Arc::downgrade(&uploader.alive), Arc::new(42u32))
+        .expect("slot alive");
+    assert!(img.is_resident_on(DEV_KEY));
+    assert!(
+        wakes.load(Ordering::Relaxed) > wakes_before,
+        "publishing GPU handle must wake cache waker"
+    );
+
+    // Explicit eviction clears residency immediately.
+    let slot: Arc<GpuResidentSlot> = slot_weak.upgrade().expect("slot still alive");
+    slot.evict_device(DEV_KEY);
+    assert!(!img.is_resident_on(DEV_KEY));
+
+    // Re-publish, then simulate device loss by flipping `alive = false`.
+    let _slot2 = payloads[0].publish(DEV_KEY, Arc::downgrade(&uploader.alive), Arc::new(99u32));
+    assert!(img.is_resident_on(DEV_KEY));
+    uploader.alive.store(false, Ordering::Release);
+    assert!(
+        !img.is_resident_on(DEV_KEY),
+        "device loss must immediately invalidate residency"
+    );
+}
+
+#[test]
+fn large_decoded_image_builds_sub_mips_off_ui_thread() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    // 1280x720 photo (> STANDALONE_IMAGE_THRESHOLD): sub-mips must build on the decode worker.
+    let rgba = vec![120u8; 1280 * 720 * 4];
+    let img = cache.rgba(1280, 720, rgba);
+    assert_eq!(img.wait(), Ok([1280, 720]));
+    assert!(
+        img.decoded().unwrap().unwrap().mips.has_sub_mips(),
+        "1280x720 decoded image must build sub-mips off-thread on the decode worker"
+    );
+
+    let _reset = take_sub_mip_builds_on_current_thread();
+    let mut atlas = ImageAtlas::default();
+    let placed = atlas
+        .place(img.pixels(), [454.0, 256.0])
+        .expect("places standalone mip");
+    assert_eq!(
+        take_sub_mip_builds_on_current_thread(),
+        0,
+        "placing 1280x720 downscaled at 454x256 must perform 0 UI-thread sub-mip builds"
+    );
+    assert_eq!(placed.rect, [0, 0, 640, 360]);
+    assert!(atlas.pages[placed.page].standalone_meta().is_some());
+}
+
+#[test]
+fn standalone_threshold_routes_large_stills_to_standalone_pages_and_small_to_shelf() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let small = cache.rgba(64, 64, [10, 20, 30, 255].repeat(64 * 64));
+    let large_w = STANDALONE_IMAGE_THRESHOLD + 64;
+    let large = cache.rgba(large_w, 128, [220, 40, 60, 255].repeat(large_w as usize * 128));
+    assert_eq!(small.wait(), Ok([64, 64]));
+    assert_eq!(large.wait(), Ok([large_w, 128]));
+
+    let mut atlas = ImageAtlas::default();
+    let p_small = atlas.place(small.pixels(), [64.0, 64.0]).unwrap();
+    let p_large = atlas.place(large.pixels(), [large_w as f32, 128.0]).unwrap();
+    assert!(
+        atlas.pages[p_small.page].standalone_meta().is_none(),
+        "small <=256 image stays on shared shelf page"
+    );
+    assert!(
+        atlas.pages[p_large.page].standalone_meta().is_some(),
+        "large >256 image gets dedicated standalone page"
+    );
+    assert_eq!(p_large.rect, [0, 0, large_w, 128]);
+    assert_ne!(p_small.page, p_large.page);
+
+    // CpuPainter readback (`read_page_rgba`) returns exact standalone mip bytes.
+    let read = atlas.read_page_rgba(p_large.page);
+    assert_eq!(read.len(), large_w as usize * 128 * 4);
+    assert_eq!(&read[0..4], &[220, 40, 60, 255]);
+}
+
+#[test]
+fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes() {
+    const DEV_KEY: u64 = 0x7000_0002;
+    let (uploader, rx) = MockUploader::new(DEV_KEY);
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 300, 200);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[50, 180, 90, 255].repeat(300 * 200)).unwrap();
+        drop(w);
+        out
+    };
+    let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
+    assert_eq!(img.wait(), Ok([300, 200]));
+    assert!(img.decoded_bytes() > 0);
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    atlas.set_gpu_device_key(Some(DEV_KEY));
+
+    // Before worker finishes, place() queues upload and returns None (never stalls UI thread).
+    assert!(atlas.place(img.pixels(), [300.0, 200.0]).is_none());
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("place() must enqueue off-thread GPU upload");
+
+    let payloads = uploader.take_payloads();
+    assert_eq!(payloads.len(), 1);
+    let _slot = payloads[0].publish(DEV_KEY, Arc::downgrade(&uploader.alive), Arc::new(7u32));
+    assert!(img.is_resident_on(DEV_KEY));
+    assert_eq!(
+        img.decoded_bytes(),
+        0,
+        "with_gpu_only(true) releases CPU pixels as soon as off-thread upload publishes"
+    );
+
+    // Next frame places immediately as a pre-uploaded standalone page.
+    let placed = atlas
+        .place(img.pixels(), [300.0, 200.0])
+        .expect("resident standalone image places immediately");
+    assert_eq!(placed.rect, [0, 0, 300, 200]);
+    assert!(atlas.page_gpu_handle(placed.page, DEV_KEY).is_some());
+}

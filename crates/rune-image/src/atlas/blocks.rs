@@ -58,7 +58,7 @@ impl ImageAtlas {
             .any(|&(p, ..)| p == page)
     }
 
-    fn has_uploaded_block_sibling(&self, source_id: u64, generation: u64) -> bool {
+    pub(super) fn has_uploaded_block_sibling(&self, source_id: u64, generation: u64) -> bool {
         self.pages.iter().any(|p| {
             p.is_active()
                 && p.gpu_uploaded

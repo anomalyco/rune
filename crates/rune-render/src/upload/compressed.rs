@@ -3,11 +3,11 @@
 //! accounting for [`Renderer`].
 
 use rune_image::pixels::ImageAtlas;
-use rune_image::{BlockFormat, BlockPageMeta};
+use rune_image::{BlockFormat, BlockPageMeta, StandalonePageMeta};
 
 use crate::Renderer;
 
-/// Shared multi-mip GPU texture owned by one block-compressed image (`source_id`).
+/// Shared multi-mip GPU texture owned by one standalone or block-compressed image (`source_id`).
 ///
 /// Multiple `ImageAtlas` pages viewing different mip levels of the same image bind different
 /// `base_mip_level` views of this single `wgpu::Texture` so the GPU stores each mip chain once.
@@ -15,14 +15,16 @@ pub(crate) struct BlockGpuTexture {
     pub(crate) texture: wgpu::Texture,
     pub(crate) generation: u64,
     pub(crate) format: wgpu::TextureFormat,
+    pub(crate) base_mip: u32,
     pub(crate) mip_count: u32,
 }
 
-/// Per-renderer block-compressed image binding and shared multi-mip GPU texture state.
+/// Per-renderer block-compressed and standalone multi-mip image binding state.
 pub(crate) struct BlockImageState {
     pub(crate) mip_levels: Vec<u32>,
     pub(crate) keys: Vec<Option<(u64, u32, u64)>>,
     pub(crate) textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
+    pub(crate) standalone_textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) disabled_compression_features: wgpu::Features,
 }
@@ -33,6 +35,7 @@ impl Default for BlockImageState {
             mip_levels: Vec::new(),
             keys: Vec::new(),
             textures: rustc_hash::FxHashMap::default(),
+            standalone_textures: rustc_hash::FxHashMap::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             disabled_compression_features: wgpu::Features::empty(),
         }
@@ -71,7 +74,7 @@ pub(crate) fn block_wgpu_format(format: BlockFormat, srgb: bool) -> wgpu::Textur
 
 /// Whether rounding level 0 up to `(phys_w, phys_h)` preserves the exact block grid at every
 /// sub-mip `0..mip_count` of `virt` (`base_size`).
-fn all_mip_block_grids_match(
+pub(crate) fn all_mip_block_grids_match(
     virt: [u32; 2],
     phys: [u32; 2],
     mip_count: u32,
@@ -121,7 +124,7 @@ impl Renderer {
     /// shared multi-mip block textures bound across sibling mip pages).
     pub(crate) fn for_each_unique_image_texture(&self, mut f: impl FnMut(usize, &wgpu::Texture)) {
         let blocks = &self.uploads.block_images;
-        if blocks.textures.is_empty() {
+        if blocks.textures.is_empty() && blocks.standalone_textures.is_empty() {
             for (idx, slot) in self.images.iter().enumerate() {
                 if let Some((tex, _)) = slot {
                     f(idx, tex);
@@ -129,11 +132,13 @@ impl Renderer {
             }
             return;
         }
-        let mut seen: Vec<u64> = Vec::with_capacity(blocks.textures.len());
+        let mut seen: Vec<u64> =
+            Vec::with_capacity(blocks.textures.len() + blocks.standalone_textures.len());
         for (idx, slot) in self.images.iter().enumerate() {
             let Some((tex, _)) = slot else { continue };
             if let Some(Some((source_id, _, _))) = blocks.keys.get(idx)
-                && blocks.textures.contains_key(source_id)
+                && (blocks.textures.contains_key(source_id)
+                    || blocks.standalone_textures.contains_key(source_id))
             {
                 if seen.contains(source_id) {
                     continue;
@@ -144,8 +149,190 @@ impl Renderer {
         }
     }
 
+    /// Adopts an off-UI-thread uploaded standalone multi-mip RGBA8 texture for `index` in O(1),
+    /// or uploads synchronously on `wasm32` / frame-0 headless draws where no worker texture was
+    /// pre-published (#6107).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_standalone_page(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &mut ImageAtlas,
+        index: usize,
+        meta: StandalonePageMeta,
+        uploader_key: Option<u64>,
+        dropped_or_replaced: &mut bool,
+    ) {
+        let key = (meta.source_id, meta.mip_level, meta.generation);
+        if let Some(dev_key) = uploader_key
+            && let Some(handle) = images.page_gpu_handle(index, dev_key)
+            && let Ok(uploaded) = handle.downcast::<crate::upload::worker::UploadedImageTexture>()
+            && uploaded.device_key == dev_key
+            && uploaded.generation == meta.generation
+            && !uploaded.is_block_native
+            && meta.mip_level >= uploaded.base_mip
+            && meta.mip_level - uploaded.base_mip < uploaded.mip_count
+        {
+            let view_mip = meta.mip_level - uploaded.base_mip;
+            images.mark_standalone_page_uploaded(index);
+            self.uploads.block_images.standalone_textures.insert(
+                meta.source_id,
+                BlockGpuTexture {
+                    texture: uploaded.texture.clone(),
+                    generation: meta.generation,
+                    format: uploaded.format,
+                    base_mip: uploaded.base_mip,
+                    mip_count: uploaded.mip_count,
+                },
+            );
+            let same_binding = self.uploads.block_images.keys[index] == Some(key)
+                && self.uploads.block_images.mip_levels[index] == view_mip
+                && self.images[index]
+                    .as_ref()
+                    .is_some_and(|(t, _)| *t == uploaded.texture);
+            if !same_binding {
+                let prev = self.images[index].take();
+                *dropped_or_replaced |= prev.is_some();
+                let bind = Self::image_bind_group_mip(
+                    device,
+                    &self.bind_layout,
+                    &self.globals,
+                    self.uber.outlines(),
+                    &self.atlas,
+                    &uploaded.texture,
+                    &self.image_sampler,
+                    None,
+                    view_mip,
+                );
+                self.images[index] = Some((uploaded.texture.clone(), bind));
+                self.uploads.block_images.mip_levels[index] = view_mip;
+                self.uploads.block_images.keys[index] = Some(key);
+                self.layers.bump_image_version(index);
+                self.layers.sync_uploaded_image_slots(index, images);
+                self.layers.invalidate_caches_for_image_page(index);
+                self.layers.bump_image_page_content(index);
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::upload::worker::note_texture_adopted();
+            }
+            return;
+        }
+
+        let need_upload = self
+            .uploads
+            .block_images
+            .standalone_textures
+            .get(&meta.source_id)
+            .is_none_or(|st| {
+                st.generation != meta.generation
+                    || meta.mip_level < st.base_mip
+                    || meta.mip_level - st.base_mip >= st.mip_count
+            });
+        if need_upload {
+            let Some(upload) = images.take_standalone_upload(index) else {
+                images.request_standalone_reload(index);
+                return;
+            };
+            let total_mips = upload.mip_count();
+            let mut base_mip = 0usize;
+            let mut base_dims = (0u32, 0u32);
+            while base_mip < total_mips {
+                if let Some((w, h, _)) = upload.mip(base_mip)
+                    && w > 0
+                    && h > 0
+                    && w.max(h) <= self.max_texture_dim
+                {
+                    base_dims = (w, h);
+                    break;
+                }
+                base_mip += 1;
+            }
+            if base_dims.0 == 0 || base_dims.1 == 0 {
+                images.clear_page_uploads(index);
+                return;
+            }
+            let gpu_mips = (total_mips - base_mip) as u32;
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let texture = Self::standalone_image_texture(
+                device,
+                format,
+                base_dims.0,
+                base_dims.1,
+                gpu_mips,
+            );
+            for lv in 0..gpu_mips {
+                if let Some((w, h, bytes)) = upload.mip(base_mip + lv as usize) {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::upload::worker::note_texture_write();
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: lv,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bytes,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    );
+                }
+            }
+            self.uploads.block_images.standalone_textures.insert(
+                meta.source_id,
+                BlockGpuTexture {
+                    texture,
+                    generation: meta.generation,
+                    format,
+                    base_mip: base_mip as u32,
+                    mip_count: gpu_mips,
+                },
+            );
+            images.finish_standalone_upload(index, upload);
+        } else {
+            images.mark_standalone_page_uploaded(index);
+        }
+        let Some(st) = self.uploads.block_images.standalone_textures.get(&meta.source_id) else {
+            return;
+        };
+        if meta.mip_level < st.base_mip || meta.mip_level - st.base_mip >= st.mip_count {
+            return;
+        }
+        let view_mip = meta.mip_level - st.base_mip;
+        let same_binding = self.uploads.block_images.keys[index] == Some(key)
+            && self.uploads.block_images.mip_levels[index] == view_mip
+            && self.images[index].as_ref().is_some_and(|(t, _)| *t == st.texture);
+        if !same_binding {
+            let tex = st.texture.clone();
+            let prev = self.images[index].take();
+            *dropped_or_replaced |= prev.is_some();
+            let bind = Self::image_bind_group_mip(
+                device,
+                &self.bind_layout,
+                &self.globals,
+                self.uber.outlines(),
+                &self.atlas,
+                &tex,
+                &self.image_sampler,
+                None,
+                view_mip,
+            );
+            self.images[index] = Some((tex, bind));
+            self.uploads.block_images.mip_levels[index] = view_mip;
+            self.uploads.block_images.keys[index] = Some(key);
+            self.layers.bump_image_version(index);
+            self.layers.sync_uploaded_image_slots(index, images);
+            self.layers.invalidate_caches_for_image_page(index);
+            self.layers.bump_image_page_content(index);
+        }
+    }
+
     /// Uploads or binds block-compressed page `index` into a dedicated GPU block texture (when
-    /// supported by `device`) or a software-decoded RGBA8 fallback texture (when unsupported).
+    /// supported by `device`) or a software-decoded RGBA8 fallback texture (when unsupported),
+    /// adopting an off-UI-thread pre-uploaded texture in O(1) whenever available.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_block_page(
         &mut self,
         device: &wgpu::Device,
@@ -153,6 +340,7 @@ impl Renderer {
         images: &mut ImageAtlas,
         index: usize,
         meta: BlockPageMeta,
+        uploader_key: Option<u64>,
         dropped_or_replaced: &mut bool,
     ) {
         let (bw, bh) = meta.format.block_dimensions();
@@ -180,6 +368,60 @@ impl Renderer {
 
         let key = (meta.source_id, meta.mip_level, meta.generation);
 
+        if let Some(dev_key) = uploader_key
+            && let Some(handle) = images.page_gpu_handle(index, dev_key)
+            && let Ok(uploaded) = handle.downcast::<crate::upload::worker::UploadedImageTexture>()
+            && uploaded.device_key == dev_key
+            && uploaded.generation == meta.generation
+            && uploaded.is_block_native == multi_mip_ok
+            && (!native_ok || uploaded.is_block_native)
+            && meta.mip_level >= uploaded.base_mip
+            && meta.mip_level - uploaded.base_mip < uploaded.mip_count
+        {
+            let view_mip = meta.mip_level - uploaded.base_mip;
+            images.mark_block_page_uploaded(index);
+            self.uploads.block_images.textures.insert(
+                meta.source_id,
+                BlockGpuTexture {
+                    texture: uploaded.texture.clone(),
+                    generation: meta.generation,
+                    format: uploaded.format,
+                    base_mip: uploaded.base_mip,
+                    mip_count: uploaded.mip_count,
+                },
+            );
+            let same_binding = self.uploads.block_images.keys[index] == Some(key)
+                && self.uploads.block_images.mip_levels[index] == view_mip
+                && self.images[index]
+                    .as_ref()
+                    .is_some_and(|(t, _)| *t == uploaded.texture);
+            if !same_binding {
+                let prev = self.images[index].take();
+                *dropped_or_replaced |= prev.is_some();
+                let bind = Self::image_bind_group_mip(
+                    device,
+                    &self.bind_layout,
+                    &self.globals,
+                    self.uber.outlines(),
+                    &self.atlas,
+                    &uploaded.texture,
+                    &self.image_sampler,
+                    None,
+                    view_mip,
+                );
+                self.images[index] = Some((uploaded.texture.clone(), bind));
+                self.uploads.block_images.mip_levels[index] = view_mip;
+                self.uploads.block_images.keys[index] = Some(key);
+                self.layers.bump_image_version(index);
+                self.layers.sync_uploaded_image_slots(index, images);
+                self.layers.invalidate_caches_for_image_page(index);
+                self.layers.bump_image_page_content(index);
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::upload::worker::note_texture_adopted();
+            }
+            return;
+        }
+
         if multi_mip_ok {
             let need_upload = self.uploads.block_images.textures.get(&meta.source_id).is_none_or(|bt| {
                 bt.generation != meta.generation
@@ -204,6 +446,8 @@ impl Renderer {
                         let ph = virt_h.next_multiple_of(bh);
                         let row_bytes = (pw / bw) * 16;
                         let rows = ph / bh;
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        crate::upload::worker::note_texture_write();
                         queue.write_texture(
                             wgpu::TexelCopyTextureInfo {
                                 texture: &texture,
@@ -231,6 +475,7 @@ impl Renderer {
                         texture,
                         generation: meta.generation,
                         format: target_format,
+                        base_mip: 0,
                         mip_count: meta.mip_count,
                     },
                 );
@@ -296,6 +541,8 @@ impl Renderer {
             let texture = Self::block_image_texture(device, target_format, phys_page_w, phys_page_h, 1);
             let row_bytes = (phys_page_w / bw) * 16;
             let rows = phys_page_h / bh;
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::upload::worker::note_texture_write();
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -365,8 +612,10 @@ impl Renderer {
         let texture = if meta.srgb {
             Self::image_texture(device, w, h)
         } else {
-            Self::texture(device, "image block fallback", wgpu::TextureFormat::Rgba8Unorm, w, h)
+            Self::standalone_image_texture(device, wgpu::TextureFormat::Rgba8Unorm, w, h, 1)
         };
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::upload::worker::note_texture_write();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -403,23 +652,36 @@ impl Renderer {
         self.layers.bump_image_page_content(index);
     }
 
-    /// Drops shared block GPU textures no longer referenced by any active native block page.
+    /// Drops shared block and standalone GPU textures no longer referenced by any active page.
     pub(crate) fn prune_block_textures(&mut self, images: &ImageAtlas) {
-        if self.uploads.block_images.textures.is_empty() {
-            return;
-        }
         let gpu_images = &self.images;
-        self.uploads.block_images.textures.retain(|&source_id, bt| {
-            images.pages.iter().enumerate().any(|(idx, p)| {
-                p.is_active()
-                    && p.block_meta().is_some_and(|m| {
-                        m.source_id == source_id
-                            && m.generation == bt.generation
-                            && gpu_images.get(idx).and_then(Option::as_ref).is_some_and(|(t, _)| {
-                                t.format() == bt.format && t.mip_level_count() == bt.mip_count
-                            })
-                    })
-            })
-        });
+        if !self.uploads.block_images.textures.is_empty() {
+            self.uploads.block_images.textures.retain(|&source_id, bt| {
+                images.pages.iter().enumerate().any(|(idx, p)| {
+                    p.is_active()
+                        && p.block_meta().is_some_and(|m| {
+                            m.source_id == source_id
+                                && m.generation == bt.generation
+                                && gpu_images.get(idx).and_then(Option::as_ref).is_some_and(|(t, _)| {
+                                    t.format() == bt.format && t.mip_level_count() == bt.mip_count
+                                })
+                        })
+                })
+            });
+        }
+        if !self.uploads.block_images.standalone_textures.is_empty() {
+            self.uploads.block_images.standalone_textures.retain(|&source_id, st| {
+                images.pages.iter().enumerate().any(|(idx, p)| {
+                    p.is_active()
+                        && p.standalone_meta().is_some_and(|m| {
+                            m.source_id == source_id
+                                && m.generation == st.generation
+                                && gpu_images.get(idx).and_then(Option::as_ref).is_some_and(|(t, _)| {
+                                    t.format() == st.format && t.mip_level_count() == st.mip_count
+                                })
+                        })
+                })
+            });
+        }
     }
 }

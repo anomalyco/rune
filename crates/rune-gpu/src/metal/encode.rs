@@ -376,7 +376,7 @@ impl Zeros {
     }
 }
 
-fn texture_block_copy_size(texture: &TextureRaw) -> Option<u32> {
+pub(super) fn texture_block_copy_size(texture: &TextureRaw) -> Option<u32> {
     if super::format::compact_format_of_mtl(texture.mtl_format).is_some() {
         Some(4)
     } else {

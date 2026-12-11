@@ -99,6 +99,18 @@ pub(crate) struct FrameInner {
     ticket: AtomicU64,
     /// Dedicated wake sources belonging to derived `Pixels::with_animation_control` handles.
     derived: crate::animated::control::DerivedSources,
+    /// Off-UI-thread GPU residency slot shared with `Image`'s `State` (unset for raw `Pixels`).
+    gpu: std::sync::OnceLock<Arc<crate::gpu_upload::GpuResidentSlot>>,
+    /// Weak back-reference to the owning `Image` `State` so `ImageAtlas::place` can enqueue
+    /// off-UI-thread GPU uploads without creating a reference cycle.
+    image_state: std::sync::OnceLock<std::sync::Weak<crate::State>>,
+}
+
+impl FrameInner {
+    #[inline]
+    pub(crate) fn gpu_slot(&self) -> Option<&Arc<crate::gpu_upload::GpuResidentSlot>> {
+        self.gpu.get()
+    }
 }
 
 fn next_pixels_id() -> u64 {
@@ -180,6 +192,8 @@ impl Pixels {
                 generation: AtomicU64::new(generation),
                 ticket: AtomicU64::new(0),
                 derived: crate::animated::control::DerivedSources::default(),
+                gpu: std::sync::OnceLock::new(),
+                image_state: std::sync::OnceLock::new(),
             }),
             source: rune_core::live::Source::new(0),
             url: None,
@@ -225,6 +239,25 @@ impl Pixels {
     pub(crate) fn keeping(mut self, keep: Arc<dyn std::any::Any + Send + Sync>) -> Pixels {
         self.keep = Some(keep);
         self
+    }
+
+    pub(crate) fn attach_image_state(
+        &self,
+        gpu: Arc<crate::gpu_upload::GpuResidentSlot>,
+        state: std::sync::Weak<crate::State>,
+    ) {
+        self.inner.gpu.set(gpu).ok();
+        self.inner.image_state.set(state).ok();
+    }
+
+    #[inline]
+    pub(crate) fn gpu_slot(&self) -> Option<&Arc<crate::gpu_upload::GpuResidentSlot>> {
+        self.inner.gpu.get()
+    }
+
+    #[inline]
+    pub(crate) fn image_state(&self) -> Option<Arc<crate::State>> {
+        self.inner.image_state.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// Returns a derived `Pixels` handle sharing this buffer's decoded frames and cache lifetime,

@@ -55,7 +55,7 @@ impl ImageAtlas {
             && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
         {
             for slot in self.slots.values_mut() {
-                if slot.page >= IMAGE_ATLAS_MAX_PAGES && !self.pages[slot.page].is_block() {
+                if slot.page >= IMAGE_ATLAS_MAX_PAGES && !self.pages[slot.page].is_standalone_image() {
                     slot.relocate = true;
                 }
             }

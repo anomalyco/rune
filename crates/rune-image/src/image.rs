@@ -35,6 +35,7 @@ impl std::fmt::Debug for Image {
 impl Image {
     /// A handle on `state`, whose pixels keep it in the cache while drawn.
     pub(crate) fn new(state: Arc<State>) -> Image {
+        state.pixels.attach_image_state(Arc::clone(&state.gpu), Arc::downgrade(&state));
         let pixels = state.pixels.clone().keeping(state.clone());
         Image(state, pixels)
     }
@@ -97,7 +98,7 @@ impl Image {
     /// CPU bytes this decoded image currently retains: its materialized mip pixel buffers plus
     /// any kept animation frames.
     ///
-    /// For images up to `1024 × 1024` pixels, sub-mips are built lazily on first downscaled
+    /// For small images up to `256 × 256` pixels, sub-mips are built lazily on first downscaled
     /// draw or `with_mip` access (opaque images retain mip 0 only until `level >= 1`;
     /// translucent images retain mip 0 and straight-alpha mip 1 until `level >= 2`). Larger
     /// images build their full mip pyramid eagerly off-thread.
@@ -184,6 +185,32 @@ impl Image {
         }
     }
     pub fn is_ready(&self) -> bool { self.0.decoded.get().is_some() }
+    /// Requests background decoding and off-UI-thread GPU texture upload for this still image
+    /// ahead of drawing.
+    ///
+    /// Returns immediately without blocking. If the image is still decoding, GPU upload starts as
+    /// soon as decoding completes; if a GPU device is active, texture creation and mip uploads run
+    /// on the upload worker and wake the app when resident. No-op for multi-frame animations or
+    /// failed decodes.
+    pub fn warm(&self) {
+        self.0.gpu.mark_warm_requested();
+        if self.0.decoded.get().is_some() {
+            let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
+        }
+    }
+    /// Returns `true` when this image's GPU texture is already uploaded and ready for the next
+    /// frame to bind with no UI-thread texture creation or pixel upload.
+    ///
+    /// Returns `false` while decoding, while uploading, on decode error, after eviction, or after
+    /// GPU device loss.
+    pub fn is_resident(&self) -> bool {
+        self.0.gpu.is_resident()
+    }
+    /// Whether this image's GPU texture is currently resident on the specific device `device_key`.
+    #[doc(hidden)]
+    pub fn is_resident_on(&self, device_key: u64) -> bool {
+        self.0.gpu.is_resident_on(device_key)
+    }
     pub fn error(&self) -> Option<&ImageError> { self.0.decoded.get()?.as_ref().err().map(|f| &f.error) }
     /// Returns `true` when this image finished resolving and failed specifically because the
     /// requested icon or file was not found (as opposed to still pending, decoded, or failing
@@ -267,6 +294,9 @@ impl Image {
         };
         if self.0.decoded.set(slot).is_ok() && has_mips {
             self.0.pixels.notify_all();
+            if self.0.gpu.warm_requested() {
+                let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
+            }
         }
     }
 }

@@ -430,7 +430,12 @@ impl RuntimeCore {
             self.commit.dirty = true;
             self.text.atlas.resident_caches.clear();
         }
-        self.images.set_backing(if kind.is_cpu() { crate::pixels::Backing::Cpu } else { crate::pixels::Backing::Gpu });
+        if kind.is_cpu() {
+            self.images.set_gpu_device_key(None);
+            self.images.set_backing(crate::pixels::Backing::Cpu);
+        } else {
+            self.images.set_backing(crate::pixels::Backing::Gpu);
+        }
     }
 
     /// Tab visits every control when on, else only text fields and lists, like macOS with
