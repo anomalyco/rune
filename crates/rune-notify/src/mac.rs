@@ -169,19 +169,16 @@ pub(super) unsafe fn request_permission_on(
     }
 }
 
-/// Tracks the latest in-flight post generation per notification identifier so a `remove(id)` or a
-/// newer `post(id)` that runs before `requestAuthorizationWithOptions:completionHandler:` finishes
-/// cancels the stale submission.
+/// Tracks the latest in-flight post generation per notification identifier and serializes
+/// `post_on` submissions with `remove_on`, so a `remove(id)` or newer `post(id)` racing with
+/// `requestAuthorizationWithOptions:completionHandler:` never lets a stale
+/// `addNotificationRequest:` land after `remove` has already cleared the center.
+///
+/// Lock order is strictly `pending_posts` -> `categories`; `UNUserNotificationCenter` calls are
+/// async XPC and never re-enter `pending_posts`.
 fn pending_posts() -> &'static Mutex<PendingGenerations> {
     static PENDING: OnceLock<Mutex<PendingGenerations>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(PendingGenerations::default()))
-}
-
-fn cancel_pending(ids: &[&str]) {
-    let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
-    for id in ids {
-        pending.remove(id);
-    }
 }
 
 pub(super) fn post(n: Notification) {
@@ -194,14 +191,17 @@ unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&No
     let seq = pending_posts().lock().unwrap_or_else(|e| e.into_inner()).post(&n.id);
     let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
         super::caught("a notification post callback", (), || {
-            let current = pending_posts()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .complete(&n.id, seq);
+            // Hold `pending_posts` across both `complete` and `add_fn` so a concurrent `remove`
+            // cannot clear the center between checking `complete` and submitting
+            // `addNotificationRequest:`. Panics inside `add_fn` drop this guard inside `caught`,
+            // and callers recover cleanly via `into_inner()`.
+            let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
+            let current = pending.complete(&n.id, seq);
             if granted.as_bool() && current {
                 // SAFETY: caller guarantees `add_fn` is valid when authorization is granted.
                 unsafe { add_fn(&n) };
             }
+            drop(pending);
         });
     });
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
@@ -310,16 +310,32 @@ pub(super) fn remove(ids: &[&str]) {
     if ids.is_empty() {
         return;
     }
-    cancel_pending(ids);
-    // SAFETY: gated on `bundled()` and wrapped in an autorelease pool; `items` holds `ids.len()`
-    // live `NSString` pointers for `arrayWithObjects:count:`.
+    // SAFETY: `remove` is gated on `bundled()`, so `center()` returns the app's singleton
+    // `UNUserNotificationCenter` without throwing.
+    unsafe { remove_on(center(), ids) };
+}
+
+unsafe fn remove_on(center: *mut AnyObject, ids: &[&str]) {
+    if ids.is_empty() {
+        return;
+    }
+    // Hold `pending_posts` across both cancelling in-flight generations and issuing the center's
+    // removal calls so a concurrent `post_on` completion cannot submit `addNotificationRequest:`
+    // after `remove` has already cleared the center.
+    let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
+    for id in ids {
+        pending.remove(id);
+    }
+    // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
+    // wrapped in an autorelease pool where `items` holds `ids.len()` live `NSString` pointers for
+    // `arrayWithObjects:count:`.
     objc2::rc::autoreleasepool(|_| unsafe {
         let items: Vec<*mut AnyObject> = ids.iter().map(|id| ns(id)).collect();
         let array: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: items.as_ptr(), count: items.len()];
-        let center = center();
         let _: () = msg_send![center, removePendingNotificationRequestsWithIdentifiers: array];
         let _: () = msg_send![center, removeDeliveredNotificationsWithIdentifiers: array];
     });
+    drop(pending);
 }
 
 /// The click's notification id and string user info, from a `UNNotificationResponse`.
@@ -579,7 +595,12 @@ mod tests {
             done: &Block<dyn Fn(Bool, *mut AnyObject)>,
         ) {
             match MODE.load(Ordering::SeqCst) {
-                MODE_CANCEL => cancel_pending(&["n-race"]),
+                MODE_CANCEL => {
+                    pending_posts()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove("n-race");
+                }
                 MODE_SUPERSEDE => {
                     let seq = pending_posts()
                         .lock()
@@ -647,6 +668,126 @@ mod tests {
             );
         });
         assert!(!ADD_CALLED.load(Ordering::SeqCst), "superseded post must not invoke add");
-        cancel_pending(&["n-race"]);
+        pending_posts().lock().unwrap_or_else(|e| e.into_inner()).remove("n-race");
+    }
+
+    #[test]
+    fn post_on_and_remove_on_serialize_under_pending_posts_lock() {
+        use std::sync::mpsc::{self, Receiver, SyncSender};
+        use std::time::Duration;
+
+        static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        static ADD_ENTERED_TX: Mutex<Option<SyncSender<()>>> = Mutex::new(None);
+        static REMOVE_STARTING_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+        static AUTH_STARTED_TX: Mutex<Option<SyncSender<()>>> = Mutex::new(None);
+        static AUTH_GATE_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+        static REMOVE_ENTERED_TX: Mutex<Option<SyncSender<()>>> = Mutex::new(None);
+        static HOLD_REMOVE_PENDING: AtomicBool = AtomicBool::new(false);
+
+        fn record(event: &'static str) {
+            EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+        }
+        fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        }
+        fn set<T>(slot: &Mutex<Option<T>>, value: Option<T>) {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = value;
+        }
+        extern "C" fn request_auth_serialize(_: *mut AnyObject, _: Sel, _: usize, done: &Block<dyn Fn(Bool, *mut AnyObject)>) {
+            if let Some(tx) = take(&AUTH_STARTED_TX) { tx.send(()).expect("signal auth started"); }
+            if let Some(rx) = take(&AUTH_GATE_RX) { rx.recv_timeout(Duration::from_secs(5)).expect("remove_on must enter center removal"); }
+            done.call((Bool::YES, std::ptr::null_mut()));
+        }
+        extern "C" fn remove_pending_serialize(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+            record("remove_pending");
+            if let Some(tx) = take(&REMOVE_ENTERED_TX) { tx.send(()).expect("signal remove_pending entered"); }
+            if HOLD_REMOVE_PENDING.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(25)); }
+        }
+        extern "C" fn remove_delivered_serialize(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+            record("remove_delivered");
+        }
+        unsafe fn slow_add(_: &Notification) {
+            record("add_enter");
+            if let Some(tx) = take(&ADD_ENTERED_TX) { tx.send(()).expect("signal add_fn entered"); }
+            if let Some(rx) = take(&REMOVE_STARTING_RX) { rx.recv_timeout(Duration::from_secs(5)).expect("remover thread must start racing"); }
+            std::thread::sleep(Duration::from_millis(25));
+            record("add_exit");
+        }
+        fn run_post(cls: &'static AnyClass, id: &str, title: &str) {
+            // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let c: Retained<AnyObject> = msg_send![cls, new];
+                post_on(Retained::as_ptr(&c).cast_mut(), Notification::new(id, title), slow_add);
+            });
+        }
+        fn run_remove(cls: &'static AnyClass, id: &str) {
+            // SAFETY: `cls` implements both remove selectors inside this autorelease pool.
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let c: Retained<AnyObject> = msg_send![cls, new];
+                remove_on(Retained::as_ptr(&c).cast_mut(), &[id]);
+            });
+        }
+
+        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+        let cls = *CLASS.get_or_init(|| {
+            const NAME: &std::ffi::CStr = c"RuneMacSerializeCenter";
+            if let Some(cls) = AnyClass::get(NAME) {
+                return cls;
+            }
+            let mut b = ClassBuilder::new(NAME, class!(NSObject)).expect("serialize test center class");
+            // SAFETY: all three methods match UNUserNotificationCenter's Objective-C selector ABIs.
+            unsafe {
+                b.add_method(sel!(requestAuthorizationWithOptions:completionHandler:), request_auth_serialize as extern "C" fn(_, _, _, _));
+                b.add_method(sel!(removePendingNotificationRequestsWithIdentifiers:), remove_pending_serialize as extern "C" fn(_, _, _));
+                b.add_method(sel!(removeDeliveredNotificationsWithIdentifiers:), remove_delivered_serialize as extern "C" fn(_, _, _));
+            }
+            b.register()
+        });
+
+        // Case 1: `remove_on` races with an in-progress `add_fn`; it must linearize strictly AFTER `add_fn`.
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        HOLD_REMOVE_PENDING.store(false, Ordering::SeqCst);
+        let (add_entered_tx, add_entered_rx) = mpsc::sync_channel::<()>(1);
+        let (remove_starting_tx, remove_starting_rx) = mpsc::sync_channel::<()>(1);
+        set(&ADD_ENTERED_TX, Some(add_entered_tx));
+        set(&REMOVE_STARTING_RX, Some(remove_starting_rx));
+        set(&AUTH_STARTED_TX, None);
+        set(&AUTH_GATE_RX, None);
+        set(&REMOVE_ENTERED_TX, None);
+
+        let remover = std::thread::spawn(move || {
+            add_entered_rx.recv_timeout(Duration::from_secs(5)).expect("post_on must enter add_fn");
+            remove_starting_tx.send(()).expect("signal remover is calling remove_on");
+            run_remove(cls, "n-serialize-race");
+        });
+        run_post(cls, "n-serialize-race", "In-progress");
+        remover.join().expect("remover thread must not panic");
+        assert_eq!(
+            std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner())),
+            ["add_enter", "add_exit", "remove_pending", "remove_delivered"],
+            "remove_on must linearize strictly after an in-progress add_fn finishes"
+        );
+
+        // Case 2: `remove_on` wins `pending_posts` first; `post_on` must wait and cancel before `add_fn`.
+        HOLD_REMOVE_PENDING.store(true, Ordering::SeqCst);
+        let (auth_started_tx, auth_started_rx) = mpsc::sync_channel::<()>(1);
+        let (remove_entered_tx, remove_entered_rx) = mpsc::sync_channel::<()>(1);
+        set(&ADD_ENTERED_TX, None);
+        set(&REMOVE_STARTING_RX, None);
+        set(&AUTH_STARTED_TX, Some(auth_started_tx));
+        set(&AUTH_GATE_RX, Some(remove_entered_rx));
+        set(&REMOVE_ENTERED_TX, Some(remove_entered_tx));
+
+        let remover = std::thread::spawn(move || {
+            auth_started_rx.recv_timeout(Duration::from_secs(5)).expect("post_on must start auth");
+            run_remove(cls, "n-serialize-cancel");
+        });
+        run_post(cls, "n-serialize-cancel", "Cancelled");
+        remover.join().expect("remover thread must not panic");
+        assert_eq!(
+            std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner())),
+            ["remove_pending", "remove_delivered"],
+            "remove_on winning pending_posts must cancel post_on before add_fn starts"
+        );
     }
 }
