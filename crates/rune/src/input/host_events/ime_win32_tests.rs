@@ -272,3 +272,37 @@ fn windows_hkl_is_cjk_classifies_cjk_and_latin_layouts_accurately() {
         );
     }
 }
+
+#[test]
+fn ime_sync_note_os_detached_reattaches_himc_when_text_field_focuses_before_wake() {
+    let area = [14.0, 28.0, 2.0, 18.0];
+    let mut ime = ImeSync::default();
+    ime.park_from_disabled();
+    assert!(ime.is_parked());
+    assert!(ime.is_os_associated());
+
+    // `WM_INPUTLANGCHANGE` switched to a CJK/IME layout while unfocused and natively detached
+    // `HIMC` (`IACE_CHILDREN`). Recording `note_os_detached()` transitions `Parked -> Disabled`.
+    ime.note_os_detached();
+    assert!(!ime.is_parked());
+    assert!(!ime.is_os_associated());
+
+    // If the user clicks into a text field before the wake paint runs, `step_input` must emit
+    // `SetAllowed(true)` + `SetCursorArea` to re-attach native CJK IME instead of staying detached.
+    let was = ime.is_os_associated();
+    let step = ime.step_input(ImeStepInput {
+        reset: false,
+        area: Some(area),
+        purpose: ImePurpose::Normal,
+        secure_focus: false,
+        focused: true,
+        scale: 1.0,
+        keep_warm: false,
+    });
+    assert_eq!(
+        ime_ops(was, step).into_iter().collect::<Vec<_>>(),
+        vec![ImeOp::SetAllowed(true), ImeOp::SetCursorArea(area)],
+    );
+    assert!(ime.is_enabled());
+    assert!(ime.is_os_associated());
+}

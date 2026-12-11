@@ -175,6 +175,16 @@ impl ImeSync {
         }
     }
 
+    /// Transitions `Parked -> Disabled` when `WM_INPUTLANGCHANGE` natively detached `HIMC`
+    /// (`IACE_CHILDREN`) for a CJK/IME layout while unfocused, so a text field focused before the
+    /// wake paint still emits `SetAllowed(true)` and re-attaches native IME cleanly.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn note_os_detached(&mut self) {
+        if matches!(self.allowed, ImeAllowed::Parked) {
+            self.allowed = ImeAllowed::Disabled;
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn clear(&mut self) {
         let purpose =
@@ -651,6 +661,10 @@ pub(crate) fn prewarm_win32_ime(window: &Window, rt: &RuntimeCore, ime_state: &m
     if !crate::platform::ime::install(window) {
         return;
     }
+    if crate::platform::ime::take_os_detached(window) {
+        ime_state.note_os_detached();
+        window.set_ime_allowed(false);
+    }
     if ime_state.is_os_associated()
         || !window.has_focus()
         || rt.has_secure_focus()
@@ -670,6 +684,11 @@ pub(crate) fn sync_ime(
     ime_state: &mut ImeSync,
     focused: bool,
 ) {
+    #[cfg(target_os = "windows")]
+    if crate::platform::ime::take_os_detached(window) {
+        ime_state.note_os_detached();
+        window.set_ime_allowed(false);
+    }
     let was_associated = ime_state.is_os_associated();
     // Only query the Win32 keyboard layout when keeping an already-associated `HIMC` parked is
     // eligible (`was_associated && focused && rt.ime_area.is_none() && !secure`).

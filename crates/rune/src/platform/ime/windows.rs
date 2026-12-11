@@ -64,6 +64,10 @@ struct Window {
     /// Set by `WM_INPUTLANGCHANGE` while no editable field is focused so the host immediately
     /// re-evaluates `ImeAllowed::Parked` on wake or before handling the next shortcut key.
     layout_changed: bool,
+    /// Set when `WM_INPUTLANGCHANGE` detached `HIMC` natively (`IACE_CHILDREN`) for an IME/CJK
+    /// layout while unfocused so `sync_ime` reconciles `ImeSync` + winit even if a text field
+    /// focuses before the wake paint runs.
+    os_detached: bool,
 }
 
 thread_local! {
@@ -116,6 +120,17 @@ pub(crate) fn take_layout_changed(window: &winit::window::Window) -> bool {
     WINDOWS.with_borrow_mut(|all| {
         all.get_mut(&k)
             .is_some_and(|w| std::mem::take(&mut w.layout_changed))
+    })
+}
+
+/// Consumes any pending native `HIMC` detachment recorded by `WM_INPUTLANGCHANGE` while unfocused.
+pub(crate) fn take_os_detached(window: &winit::window::Window) -> bool {
+    let Some((_, k)) = key(window) else {
+        return false;
+    };
+    WINDOWS.with_borrow_mut(|all| {
+        all.get_mut(&k)
+            .is_some_and(|w| std::mem::take(&mut w.os_detached))
     })
 }
 
@@ -250,6 +265,10 @@ unsafe extern "system" fn procedure(
 ) -> LRESULT {
     match message {
         WM_INPUTLANGCHANGE => {
+            let hkl = std::ptr::without_provenance_mut(lparam as usize);
+            // SAFETY: `hkl` is the Win32 `HKL` delivered in `WM_INPUTLANGCHANGE`'s `lParam`.
+            let is_ime = unsafe { ImmIsIME(hkl) } != 0
+                || crate::input::host_events::windows_hkl_is_cjk(lparam as usize);
             let wake = with_windows_mut(|all| {
                 let Some(w) = all.get_mut(&hwnd.addr()) else {
                     return false;
@@ -258,17 +277,17 @@ unsafe extern "system" fn procedure(
                     return false;
                 }
                 w.layout_changed = true;
+                if is_ime {
+                    w.os_detached = true;
+                }
                 true
             })
             .unwrap_or(false);
             if wake {
-                let hkl = std::ptr::without_provenance_mut(lparam as usize);
-                // SAFETY: `hkl` is the Win32 `HKL` delivered in `WM_INPUTLANGCHANGE`'s `lParam`.
-                let is_ime = unsafe { ImmIsIME(hkl) } != 0
-                    || crate::input::host_events::windows_hkl_is_cjk(lparam as usize);
                 if is_ime {
                     // Detach `HIMC` immediately before `TranslateMessage` sees any queued shortcut
-                    // key; `layout_changed` + `InvalidateRect` below reconcile `ImeSync` and winit.
+                    // key; `os_detached` + `layout_changed` + `InvalidateRect` reconcile `ImeSync`
+                    // and winit even if a text field focuses before the wake paint runs.
                     // SAFETY: `hwnd` is this live window; null `HIMC` + `IACE_CHILDREN` detaches.
                     unsafe {
                         ImmAssociateContextEx(hwnd, std::ptr::null_mut(), IACE_CHILDREN);
