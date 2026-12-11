@@ -255,10 +255,12 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
     let settled = false;
     let activeReader = null;
     let timer = null;
+    let lastError = null;
 
-    const finish = (bytes) => {
+    const finish = (bytes, error = null) => {
         if (settled) return;
         settled = true;
+        if (error !== null) lastError = error;
         if (timer !== null) {
             try { clearTimeout(timer); } catch {}
             timer = null;
@@ -319,7 +321,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
             if (declared !== null && declared > cap) {
                 cancelBodyQuietly(resp.body);
                 if (controller) { try { controller.abort(); } catch {} }
-                finish(null);
+                finish(null, new Error('wasm response Content-Length exceeds max_wasm_bytes'));
                 return;
             }
             let bytes = null;
@@ -362,7 +364,7 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                 }
                 if (aborted || settled) return;
                 if (overflow) {
-                    finish(null);
+                    finish(null, new Error('wasm response stream exceeds max_wasm_bytes'));
                     return;
                 }
                 bytes = new Uint8Array(total);
@@ -371,23 +373,60 @@ export function fetchWasmModule(url, maxBytes, timeoutMs, onDone) {
                     bytes.set(c, offset);
                     offset += c.byteLength;
                 }
-            } else {
-                const ab = await resp.arrayBuffer();
+            } else if (typeof resp.blob === 'function') {
+                const blob = await resp.blob();
                 if (aborted || settled) return;
-                if (ab.byteLength > cap) {
+                if (
+                    !blob ||
+                    typeof blob.size !== 'number' ||
+                    !Number.isFinite(blob.size) ||
+                    blob.size < 0 ||
+                    blob.size > cap
+                ) {
+                    if (controller) { try { controller.abort(); } catch {} }
+                    throw new Error('wasm response blob exceeds max_wasm_bytes');
+                }
+                if (blob.size < MIN_WASM_BYTES) {
                     finish(null);
                     return;
                 }
+                if (typeof blob.arrayBuffer !== 'function') {
+                    throw new Error('wasm response blob cannot be read as ArrayBuffer');
+                }
+                const ab = await blob.arrayBuffer();
+                if (aborted || settled) return;
+                if (ab.byteLength > cap) {
+                    throw new Error('wasm response buffer exceeds max_wasm_bytes');
+                }
                 bytes = new Uint8Array(ab);
+            } else if (declared !== null && typeof resp.arrayBuffer === 'function') {
+                if (declared < MIN_WASM_BYTES) {
+                    finish(null);
+                    return;
+                }
+                const ab = await resp.arrayBuffer();
+                if (aborted || settled) return;
+                if (ab.byteLength > cap) {
+                    throw new Error('wasm response buffer exceeds max_wasm_bytes');
+                }
+                bytes = new Uint8Array(ab);
+            } else {
+                cancelBodyQuietly(resp.body);
+                if (controller) { try { controller.abort(); } catch {} }
+                throw new Error('unbounded non-streaming wasm response: missing body stream, blob(), and Content-Length');
             }
             finish(isValidWasmBytes(bytes, cap) ? bytes : null);
-        } catch {
-            finish(null);
+        } catch (err) {
+            finish(null, err instanceof Error ? err : new Error(String(err)));
         }
     };
 
     const promise = run();
-    return { abort, promise };
+    return {
+        abort,
+        promise,
+        get error() { return lastError; },
+    };
 }
 
 export function abortFetchHandle(handle) {

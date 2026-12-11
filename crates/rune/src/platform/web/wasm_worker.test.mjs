@@ -450,11 +450,96 @@ test('fetchWasmModule enforces HTML rejection, byte caps, \\0asm magic, and abor
         assert.equal(cancelledBeforeDone, true);
     });
 
-    // 3c. Fallback arrayBuffer() path enforces cap when body stream is unavailable.
+    // 3c. Non-streaming blob() fallback checks blob.size BEFORE allocating ArrayBuffer.
+    let smallBlobArrayBufferCalled = false;
     await withGlobals({
         fetch: async () => ({
             ok: true,
             headers: new Headers({ 'content-type': 'application/wasm' }),
+            body: null,
+            async blob() {
+                return {
+                    size: validWasm.byteLength,
+                    async arrayBuffer() {
+                        smallBlobArrayBufferCalled = true;
+                        return validWasm.slice().buffer;
+                    },
+                };
+            },
+            async arrayBuffer() { throw new Error('must prefer blob() over response.arrayBuffer()'); },
+        }),
+    }, async () => {
+        let got = undefined;
+        const h = fetchWasmModule('blob-ok.wasm', 4096, 5000, (b) => { got = b; });
+        await h.promise;
+        assert.equal(smallBlobArrayBufferCalled, true);
+        assert.ok(got instanceof Uint8Array);
+        assert.deepEqual([...got], [...validWasm]);
+        assert.equal(h.error, null);
+    });
+
+    let bigBlobArrayBufferCalled = false;
+    let bigRespArrayBufferCalled = false;
+    await withGlobals({
+        fetch: async () => ({
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/wasm' }),
+            body: null,
+            async blob() {
+                return {
+                    size: 32,
+                    async arrayBuffer() {
+                        bigBlobArrayBufferCalled = true;
+                        throw new Error('must not allocate ArrayBuffer for oversized blob');
+                    },
+                };
+            },
+            async arrayBuffer() {
+                bigRespArrayBufferCalled = true;
+                throw new Error('must not buffer response directly');
+            },
+        }),
+    }, async () => {
+        let got = undefined;
+        const h = fetchWasmModule('blob-huge.wasm', 16, 5000, (b) => { got = b; });
+        await h.promise;
+        assert.equal(got, null);
+        assert.equal(bigBlobArrayBufferCalled, false);
+        assert.equal(bigRespArrayBufferCalled, false);
+        assert.match(h.error?.message ?? '', /exceeds max_wasm_bytes/);
+    });
+
+    // 3d. Non-streaming response without body.getReader, blob(), or Content-Length fails closed.
+    let unboundedArrayBufferCalled = false;
+    let unboundedAborted = false;
+    await withGlobals({
+        fetch: async (_url, init) => {
+            init.signal.addEventListener('abort', () => { unboundedAborted = true; });
+            return {
+                ok: true,
+                headers: new Headers({ 'content-type': 'application/wasm' }),
+                body: null,
+                async arrayBuffer() {
+                    unboundedArrayBufferCalled = true;
+                    throw new Error('must not buffer unbounded response');
+                },
+            };
+        },
+    }, async () => {
+        let got = undefined;
+        const h = fetchWasmModule('unbounded.wasm', 16, 5000, (b) => { got = b; });
+        await h.promise;
+        assert.equal(got, null);
+        assert.equal(unboundedArrayBufferCalled, false);
+        assert.equal(unboundedAborted, true);
+        assert.match(h.error?.message ?? '', /unbounded non-streaming/);
+    });
+
+    // 3e. Non-streaming response with valid Content-Length <= cap still rejects oversized buffer.
+    await withGlobals({
+        fetch: async () => ({
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/wasm', 'content-length': '16' }),
             body: null,
             async arrayBuffer() {
                 const oversized = new Uint8Array(32);
@@ -464,23 +549,29 @@ test('fetchWasmModule enforces HTML rejection, byte caps, \\0asm magic, and abor
         }),
     }, async () => {
         let got = undefined;
-        const h = fetchWasmModule('fallback.wasm', 16, 5000, (b) => { got = b; });
+        const h = fetchWasmModule('lying-length.wasm', 16, 5000, (b) => { got = b; });
         await h.promise;
         assert.equal(got, null);
+        assert.match(h.error?.message ?? '', /exceeds max_wasm_bytes/);
     });
 
     // 4. Non-wasm bytes rejected.
+    let badMagicRead = false;
     await withGlobals({
         fetch: async () => ({
             ok: true,
-            headers: new Headers({ 'content-type': 'application/octet-stream' }),
+            headers: new Headers({ 'content-type': 'application/octet-stream', 'content-length': '8' }),
             body: null,
-            async arrayBuffer() { return new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer; },
+            async arrayBuffer() {
+                badMagicRead = true;
+                return new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer;
+            },
         }),
     }, async () => {
         let got = undefined;
         const h = fetchWasmModule('mod.wasm', 4096, 5000, (b) => { got = b; });
         await h.promise;
+        assert.equal(badMagicRead, true);
         assert.equal(got, null);
     });
 
