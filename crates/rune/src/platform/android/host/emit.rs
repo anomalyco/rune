@@ -390,19 +390,28 @@ pub(super) fn dispatch_with_target(
                     apply_view_schedule(env, &host.bridge, effect);
                 }
                 Effect::DrawFrame => {
+                    let mut pre_draw_changed = false;
                     #[cfg(feature = "accessibility")]
-                    let _ = host.stack.a11y_receive(&mut host.a11y);
+                    if host.stack.a11y_receive(&mut host.a11y) {
+                        pre_draw_changed = true;
+                    }
                     // Pump pending opens/shows and WindowHandle requests before drawing so a newly
                     // visible secure page never presents a frame before FLAG_SECURE and
                     // SurfaceView.setSecure(true) are applied on the UI thread.
-                    let _ = host.stack.pump();
-                    if host.stack.exclude_from_capture()
-                        && !host.exclude_from_capture
-                        && let Some(sync) = host.take_exclude_from_capture_sync(env)
-                    {
-                        pending_exclude_from_capture = Some(sync);
-                        for next in machine::step(&mut host.state, Event::Wake) {
-                            apply_view_schedule(env, &host.bridge, next);
+                    if host.stack.pump() {
+                        pre_draw_changed = true;
+                    }
+                    // Fail closed: never draw a secure page while capture exclusion is not yet
+                    // confirmed applied to RuneView (including when the bridge is missing or
+                    // LocalRef::promote fails).
+                    if host.stack.exclude_from_capture() && !host.exclude_from_capture {
+                        if let Some(sync) = host.take_exclude_from_capture_sync(env) {
+                            pending_exclude_from_capture = Some(sync);
+                            for next in machine::step(&mut host.state, Event::Wake) {
+                                apply_view_schedule(env, &host.bridge, next);
+                            }
+                        } else {
+                            host.state.pending_wake = true;
                         }
                         continue;
                     }
@@ -505,6 +514,8 @@ pub(super) fn dispatch_with_target(
                             }
                             queued_a11y_events = sync.events;
                         }
+                    } else if pre_draw_changed {
+                        host.state.pending_wake = true;
                     }
                 }
                 Effect::DetachHost => {
