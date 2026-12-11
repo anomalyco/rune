@@ -411,3 +411,101 @@ fn fetch_failure_and_corrupt_payload_do_not_retry_loop() {
         "failed URLs must never retry-loop"
     );
 }
+
+#[test]
+fn configured_emoji_family_skips_plain_text_and_fetches_on_emoji() {
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .bundled_fonts(false)
+            .system_fonts(false)
+            .with_font(INTER_REGULAR.to_vec())
+            .families("Inter", "Inter")
+            .emoji_family("App Emoji"),
+    );
+    let fetched = attach_local_on_demand(
+        &mut ts,
+        vec![LazyFont::for_family("App Emoji", "fonts/app-emoji.woff2")],
+    );
+    let wakes = AtomicUsize::new(0);
+    let sans = TextStyle::new(16.0, 400.0);
+
+    // Plain ASCII and Latin/text-presentation runs must never fetch the fallback emoji font.
+    let ascii = glyph_ids_for(&mut ts, "Hello world", &[], &[], sans);
+    assert!(!ascii.is_empty());
+    let latin = glyph_ids_for(&mut ts, "Café — plain text ☺\u{FE0E}", &[], &[], sans);
+    assert!(!latin.is_empty());
+    assert!(
+        fetched.lock().unwrap().is_empty(),
+        "plain ASCII/Latin shaping must trigger 0 emoji fetches"
+    );
+    assert_eq!(
+        ts.local_on_demand.as_ref().unwrap().state.status_of("fonts/app-emoji.woff2"),
+        Some(FetchStatus::Idle)
+    );
+
+    // A segment containing an emoji grapheme triggers the configured emoji family fetch once.
+    let before = glyph_ids_for(&mut ts, "Launch 🚀", &[], &[], sans);
+    assert!(!before.is_empty());
+    assert_eq!(*fetched.lock().unwrap(), vec!["fonts/app-emoji.woff2"]);
+    assert_eq!(
+        ts.local_on_demand.as_ref().unwrap().state.status_of("fonts/app-emoji.woff2"),
+        Some(FetchStatus::Loading)
+    );
+
+    // Completing the load installs the emoji font and upgrades the emoji run cleanly.
+    let epoch_before = ts.text_epoch();
+    let emoji_bytes = make_test_font("App Emoji", &['🚀'], true);
+    assert!(complete_local_load(&mut ts, "fonts/app-emoji.woff2", emoji_bytes, &wakes));
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    assert_ne!(ts.text_epoch(), epoch_before);
+
+    let upgraded = glyph_ids_for(&mut ts, "Launch 🚀", &[], &[], sans);
+    assert!(
+        upgraded.iter().any(|(gid, f)| *gid != 0 && f == "App Emoji"),
+        "loaded emoji face must upgrade emoji run cleanly: {upgraded:?}"
+    );
+    assert!(
+        upgraded.iter().any(|(gid, f)| *gid != 0 && f == "Inter"),
+        "plain ASCII prefix must stay on Inter: {upgraded:?}"
+    );
+    assert_eq!(fetched.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn explicitly_requested_emoji_family_and_quoted_emoji_list_gate_correctly() {
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .bundled_fonts(false)
+            .system_fonts(false)
+            .with_font(INTER_REGULAR.to_vec())
+            .families("Inter", "Inter")
+            .emoji_family(r#""App Emoji", "Backup Emoji""#),
+    );
+    let fetched = attach_local_on_demand(
+        &mut ts,
+        vec![
+            LazyFont::for_family("App Emoji", "fonts/app-emoji.woff2"),
+            LazyFont::for_family("Backup Emoji", "fonts/backup-emoji.woff2"),
+        ],
+    );
+    let sans = TextStyle::new(16.0, 400.0);
+
+    // Plain ASCII with default sans stack fetches neither fallback emoji family.
+    let ascii = glyph_ids_for(&mut ts, "Plain ASCII", &[], &[], sans);
+    assert!(!ascii.is_empty());
+    assert!(fetched.lock().unwrap().is_empty());
+
+    // Explicitly requesting the emoji family on plain ASCII fetches that requested family.
+    let explicit = sans.family(Family::Named("App Emoji"));
+    let named = glyph_ids_for(&mut ts, "Explicit", &[], &[], explicit);
+    assert!(!named.is_empty());
+    assert_eq!(*fetched.lock().unwrap(), vec!["fonts/app-emoji.woff2"]);
+
+    // An emoji segment also resolves the quoted CSS list fallback family.
+    let emoji = glyph_ids_for(&mut ts, "🚀", &[], &[], sans);
+    assert!(!emoji.is_empty());
+    assert_eq!(
+        *fetched.lock().unwrap(),
+        vec!["fonts/app-emoji.woff2", "fonts/backup-emoji.woff2"]
+    );
+}

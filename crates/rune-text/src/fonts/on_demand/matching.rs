@@ -7,6 +7,8 @@ use parley::{FontContext, FontFamilyName, Layout, PositionedLayoutItem};
 use rune_core::tok::TextStyle;
 
 use crate::fonts::aliases::FamilyAliases;
+use crate::fonts::fallback::Route;
+use crate::fonts::system_fonts::emoji_family_list;
 use crate::{Ink, Span};
 
 use super::{FetchStatus, OnDemandState};
@@ -30,14 +32,6 @@ fn span_weight_italic(style: TextStyle, spans: &[Span], at: usize) -> (f32, bool
 fn stack_mentions_family(stack: &[FontFamilyName<'_>], target: &str) -> bool {
     stack.iter().any(|f| {
         matches!(f, FontFamilyName::Named(name) if name.eq_ignore_ascii_case(target))
-    })
-}
-
-fn emoji_mentions_family(preferred_emoji: Option<&str>, target: &str) -> bool {
-    preferred_emoji.is_some_and(|list| {
-        list.split(',')
-            .map(str::trim)
-            .any(|name| name.eq_ignore_ascii_case(target))
     })
 }
 
@@ -112,6 +106,7 @@ pub(super) fn collect_matching_urls(
     mono: &[FontFamilyName<'_>],
     span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
     script_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+    routes: &[(Range<usize>, Route)],
     preferred_emoji: Option<&str>,
 ) -> Vec<String> {
     if text.is_empty() || !state.has_idle() {
@@ -120,9 +115,17 @@ pub(super) fn collect_matching_urls(
     let mut urls = Vec::new();
 
     if state.has_idle_family_rules() {
+        let emoji_families = match preferred_emoji {
+            Some(list) if routes.iter().any(|(_, route)| *route == Route::Emoji) => {
+                emoji_family_list(list)
+            }
+            _ => Vec::new(),
+        };
+        let has_any_emoji_route = !emoji_families.is_empty();
         let len = text.len();
+        let emoji_cuts = if has_any_emoji_route { routes.len() * 2 } else { 0 };
         let mut cuts = Vec::with_capacity(
-            2 + spans.len() * 2 + span_families.len() * 2 + script_families.len() * 2,
+            2 + spans.len() * 2 + span_families.len() * 2 + script_families.len() * 2 + emoji_cuts,
         );
         cuts.push(0);
         cuts.push(len);
@@ -146,6 +149,21 @@ pub(super) fn collect_matching_urls(
             }
             if text.is_char_boundary(b) {
                 cuts.push(b);
+            }
+        }
+        if has_any_emoji_route {
+            for (r, route) in routes {
+                if *route != Route::Emoji {
+                    continue;
+                }
+                let a = r.start.min(len);
+                let b = r.end.min(len);
+                if text.is_char_boundary(a) {
+                    cuts.push(a);
+                }
+                if text.is_char_boundary(b) {
+                    cuts.push(b);
+                }
             }
         }
         cuts.sort_unstable();
@@ -175,6 +193,10 @@ pub(super) fn collect_matching_urls(
                 .iter()
                 .rfind(|(r, _)| r.start <= a && a < r.end)
                 .map(|(_, s)| s.as_slice());
+            let seg_has_emoji = has_any_emoji_route
+                && routes
+                    .iter()
+                    .any(|(r, route)| *route == Route::Emoji && r.start < b && a < r.end);
 
             for i in 0..state.rules.len() {
                 let url_idx = state.rules[i].url_idx;
@@ -189,7 +211,7 @@ pub(super) fn collect_matching_urls(
                 }
                 let mentioned = stack_mentions_family(active_stack, target)
                     || script_stack.is_some_and(|s| stack_mentions_family(s, target))
-                    || emoji_mentions_family(preferred_emoji, target);
+                    || (seg_has_emoji && stack_mentions_family(&emoji_families, target));
                 if !mentioned {
                     continue;
                 }

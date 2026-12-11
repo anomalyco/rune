@@ -1138,6 +1138,7 @@ impl TextSystem {
             mono,
             &scratch.resolved_styles.families,
             &scratch.resolved_styles.scripts,
+            &scratch.routes,
         );
         if !self.has_unresolved_fallback && super::shape_styles::layout_has_notdef(&layout) {
             self.has_unresolved_fallback = true;

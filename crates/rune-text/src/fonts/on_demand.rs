@@ -597,6 +597,7 @@ impl TextSystem {
         mono: &[FontFamilyName<'_>],
         span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
         script_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+        routes: &[(Range<usize>, super::fallback::Route)],
     ) {
         #[cfg(test)]
         if let Some(mut local) = self.local_on_demand.take() {
@@ -612,6 +613,7 @@ impl TextSystem {
                 mono,
                 span_families,
                 script_families,
+                routes,
                 self.preferred_emoji.as_deref(),
             );
             let hook = local.fetcher.clone();
@@ -645,6 +647,7 @@ impl TextSystem {
                 mono,
                 span_families,
                 script_families,
+                routes,
                 self.preferred_emoji.as_deref(),
             );
             if urls.is_empty() {
