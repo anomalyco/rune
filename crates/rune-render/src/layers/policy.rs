@@ -48,27 +48,36 @@ pub const BUDGET_REF_BPP: u64 = 8;
 /// SDR 4 B/px formats scale to 16 MiB via [`default_cache_budget_for_bpp`] for identical pixel capacity.
 #[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_CACHE_BUDGET: u64 = 32 * 1024 * 1024;
-/// Default offscreen texture budget for `El::cache` subtrees at 8 B/px on `wasm32` (12 MiB;
-/// 6 MiB on 4 B/px SDR via [`default_cache_budget_for_bpp`]).
+/// Default offscreen texture budget for `El::cache` subtrees at 8 B/px on `wasm32` (28 MiB;
+/// 14 MiB on 4 B/px SDR via [`default_cache_budget_for_bpp`] so a full-screen 3x mobile viewport
+/// fits monolithic without tile-rounding overhead).
 #[cfg(target_arch = "wasm32")]
-pub const DEFAULT_CACHE_BUDGET: u64 = 12 * 1024 * 1024;
+pub const DEFAULT_CACHE_BUDGET: u64 = 28 * 1024 * 1024;
 /// Spare layer target pool ceiling at 8 B/px (`Layers::spare`, 16 MiB); SDR 4 B/px formats scale to
 /// 8 MiB via [`spare_bytes_for_bpp`], alongside `MAX_SPARE_TARGETS`.
 #[cfg(not(target_arch = "wasm32"))]
 pub const SPARE_BYTES: u64 = 16 * 1024 * 1024;
-/// Spare layer target pool ceiling at 8 B/px on `wasm32` (`Layers::spare`, 6 MiB; 3 MiB on 4 B/px SDR).
+/// Spare layer target pool ceiling at 8 B/px on `wasm32` (`Layers::spare`, 8 MiB; 4 MiB on 4 B/px SDR).
 #[cfg(target_arch = "wasm32")]
-pub const SPARE_BYTES: u64 = 6 * 1024 * 1024;
-/// Target count caps preserving pre-4B/px descriptor ceilings (D3D12 `MAX_VIEWS = 16,384`).
+pub const SPARE_BYTES: u64 = 8 * 1024 * 1024;
+/// Target count caps preserving exact 1:1 64×64 bucket parity with [`DEFAULT_CACHE_BUDGET`] and
+/// [`SPARE_BYTES`] (and D3D12 `MAX_VIEWS = 16,384` on desktop).
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_RETAINED_TARGETS: usize = 1024;
+#[cfg(target_arch = "wasm32")]
+pub const MAX_RETAINED_TARGETS: usize = 896;
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_SPARE_TARGETS: usize = 512;
+#[cfg(target_arch = "wasm32")]
+pub const MAX_SPARE_TARGETS: usize = 256;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAX_CACHE_DIM: u32 = 4096;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels on `wasm32`
-/// (larger subtrees route to viewport-culled `512x512` tiled backing).
+/// (3072 px fits 3x mobile viewports such as 1290×2796 monolithic; larger subtrees route to
+/// viewport-culled `512×512` tiled backing).
 #[cfg(target_arch = "wasm32")]
-pub const MAX_CACHE_DIM: u32 = 2048;
+pub const MAX_CACHE_DIM: u32 = 3072;
 
 /// Scales [`DEFAULT_CACHE_BUDGET`] proportionally to `bpp` (16 MiB at 4 B/px SDR, 32 MiB at 8 B/px HDR).
 #[inline]

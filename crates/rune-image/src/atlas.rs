@@ -30,9 +30,9 @@ pub const IMAGE_ATLAS_MAX_PAGES: usize = 4;
 /// Maximum retained decoded pixel bytes across atlas pages (40 MiB: 10 full 1024×1024 pages).
 #[cfg(not(target_arch = "wasm32"))]
 pub const IMAGE_ATLAS_MAX_BYTES: usize = 40 * 1024 * 1024;
-/// Maximum retained decoded pixel bytes across atlas pages (12 MiB ceiling on `wasm32`).
+/// Maximum retained decoded pixel bytes across atlas pages (16 MiB on `wasm32`: exact 4 × 4 MiB match).
 #[cfg(target_arch = "wasm32")]
-pub const IMAGE_ATLAS_MAX_BYTES: usize = 12 * 1024 * 1024;
+pub const IMAGE_ATLAS_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum retained slot entries in the atlas.
 #[cfg(not(target_arch = "wasm32"))]
 pub const IMAGE_ATLAS_MAX_SLOTS: usize = 2560;

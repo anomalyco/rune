@@ -326,10 +326,26 @@ fn shrink_empty_glyph_atlas_reclaims_grown_page0_and_overflow_pages_and_reupload
     // Non-empty atlas is left untouched.
     assert!(!renderer.core.shrink_empty_glyph_atlas(&text_sys.atlas));
 
-    // After release_hidden(), GPU page 0 shrinks to ATLAS_START_ROWS and overflow pages drop,
-    // while uploads.atlas_resets stays behind so the next prepare still triggers atlas_reset.
+    // Externally written GPU rows with no atlas reset must never be erased even when shelf rows
+    // report 0 on page 0.
+    let external_only = crate::text::TextSystem::default();
+    let saved_resets = renderer.uploads.atlas_resets;
+    renderer.uploads.atlas_resets = external_only.atlas.resets();
+    renderer.uploads.atlas_external_rows = vec![310];
+    assert!(
+        !renderer.core.shrink_empty_glyph_atlas(&external_only.atlas),
+        "live external atlas rows must block shrink when atlas_resets has not changed",
+    );
+    assert!(renderer.atlas.height() > ATLAS_START_ROWS);
+    assert_eq!(renderer.atlas_pages.len(), 1);
+    renderer.uploads.atlas_resets = saved_resets;
+
+    // After release_hidden() bumps atlas.resets(), GPU page 0 shrinks to ATLAS_START_ROWS,
+    // overflow pages drop, stale external rows clear, and uploads.atlas_resets stays behind so the
+    // next prepare still triggers atlas_reset.
     text_sys.release_hidden();
     assert!(renderer.core.shrink_empty_glyph_atlas(&text_sys.atlas));
+    assert!(renderer.uploads.atlas_external_rows.is_empty());
     assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
     assert!(renderer.atlas_pages.is_empty());
     assert!(renderer.layers.atlas_content_gen > content_gen_before);

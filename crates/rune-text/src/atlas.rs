@@ -97,11 +97,13 @@ impl AtlasGlyph {
 /// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction).
 pub(super) const MAX_STEADY_PAGES: usize = 2;
 /// Hard ceiling on total glyph atlas pages if a single frame or unframed loop overflows.
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) const MAX_OVERFLOW_PAGES: usize = 8;
-/// Hard ceiling on total glyph atlas pages on `wasm32` (3 pages = 12 MiB max R8Unorm).
+pub const MAX_OVERFLOW_PAGES: usize = 8;
+/// Hard ceiling on total glyph atlas pages on `wasm32` (4 pages = 16 MiB max R8Unorm).
+#[doc(hidden)]
 #[cfg(target_arch = "wasm32")]
-pub(super) const MAX_OVERFLOW_PAGES: usize = 3;
+pub const MAX_OVERFLOW_PAGES: usize = 4;
 /// Blank entries (spaces) a page eviction keeps: they sit on no page, so an eviction leaves them
 /// until there are more than this, then drops them all.
 pub(super) const MAX_BLANKS: usize = 2048;

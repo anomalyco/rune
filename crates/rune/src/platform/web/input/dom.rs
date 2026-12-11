@@ -76,7 +76,12 @@ impl Running {
         self.cursor.apply(window, crate::el::Cursor::Default, false);
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
         self.commit_dom_frame(window, false);
-        self.disarm_gpu_pose(); self.clear_retained_present_pending();
+        // Mirror native `window/host/lifecycle/close/release.rs`: clear pending confirmations and
+        // shut down `PresentBridge` before `rt.release_hidden()` so retained `base_instances` /
+        // `contents` free immediately, hidden `InlinePresenter` momentum wakes stop, and no stale
+        // retained hit target or property splice can reference dropped atlas/image handles.
+        self.clear_retained_present_pending();
+        self.shutdown_retained_present();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
         let tiles_before = self.app.rt().text.atlas.resident_cache_tiles.len();
         {

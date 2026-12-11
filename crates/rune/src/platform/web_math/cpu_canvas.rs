@@ -79,6 +79,36 @@ pub(crate) const fn cpu_strip_height(canvas_h: u32) -> u32 {
     }
 }
 
+/// Backing-store preparation step for `CpuCanvas::paint` given the previously committed size,
+/// the target physical pixel size, and whether a JS `ImageData` strip is currently allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuBackingPrep {
+    /// Existing canvas, BGRA framebuffer, and JS `ImageData` strip match the target size.
+    Keep,
+    /// Dimensions changed (initial paint, resize, or resume after `give_back(true)`): resize
+    /// the DOM `<canvas>`, restore 2D context defaults, allocate strip + BGRA buffer, and forget
+    /// prior tile hashes.
+    ResizeAndReset,
+    /// Dimensions matched, but the JS `ImageData` strip was missing: reallocate the strip and
+    /// forget prior tile hashes so unchanged tiles are never skipped onto an un-uploaded canvas.
+    ReallocStripAndForget,
+}
+
+/// Selects the backing-store preparation action for `CpuCanvas::paint`.
+pub(crate) const fn plan_cpu_backing_prep(
+    current_size: (u32, u32),
+    target_size: (u32, u32),
+    has_strip: bool,
+) -> CpuBackingPrep {
+    if current_size.0 != target_size.0 || current_size.1 != target_size.1 {
+        CpuBackingPrep::ResizeAndReset
+    } else if !has_strip {
+        CpuBackingPrep::ReallocStripAndForget
+    } else {
+        CpuBackingPrep::Keep
+    }
+}
+
 /// Clamped dirty rectangle (or horizontal strip of one) and its tight row-aligned byte slice inside
 /// the `canvas_w x canvas_h` BGRA framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

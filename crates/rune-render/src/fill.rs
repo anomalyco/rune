@@ -327,6 +327,12 @@ impl Renderer {
         if atlas.page_rows(0) != 0 || !atlas.pages.is_empty() || atlas.has_pending_fills() {
             return false;
         }
+        let atlas_reset = self.uploads.atlas_resets != atlas.resets();
+        // Never erase externally uploaded texels (`atlas_external_rows > 0`) unless `atlas`
+        // actually went through a reset (`release_masks` / `release_hidden`).
+        if !atlas_reset && self.uploads.atlas_external_rows.iter().any(|&rows| rows > 0) {
+            return false;
+        }
         let drop_overflow = !self.atlas_pages.is_empty();
         let shrink_page0 = self.atlas.height() > ATLAS_START_ROWS;
         if !drop_overflow && !shrink_page0 {
@@ -337,6 +343,9 @@ impl Renderer {
         };
         let filled = self.uber.outlines().is_some();
         self.submit_fills();
+        // Always disarm any armed GPU pose before dropping overflow pages or shrinking page 0 so
+        // `pose.glyph_binds` can never retain a dropped overflow page texture.
+        self.disarm_pose();
         if drop_overflow {
             self.atlas_pages.clear();
             self.uploads.atlas_external_rows.truncate(1);
@@ -349,6 +358,8 @@ impl Renderer {
             self.rebind_all(&device);
             self.rebind_spare_targets_for_shrink(&device);
             self.rebind_active_composites(&device);
+        } else if atlas_reset {
+            self.uploads.atlas_external_rows.clear();
         }
         self.refresh_layer_bindings(&device);
         self.layers.bump_atlas_content_gen();

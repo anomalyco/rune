@@ -488,3 +488,158 @@ fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
     assert!(!strips.is_empty());
     assert_eq!(buffer, before_hide, "resumed CPU framebuffer must match pre-hide frame");
 }
+
+#[test]
+fn cpu_canvas_failed_strip_alloc_rolls_back_and_retry_repaints_all_tiles() {
+    assert_eq!(plan_cpu_backing_prep((0, 0), (240, 120), false), CpuBackingPrep::ResizeAndReset);
+    assert_eq!(plan_cpu_backing_prep((240, 120), (240, 120), true), CpuBackingPrep::Keep);
+    assert_eq!(
+        plan_cpu_backing_prep((240, 120), (240, 120), false),
+        CpuBackingPrep::ReallocStripAndForget,
+    );
+    assert_eq!(plan_cpu_backing_prep((240, 120), (320, 120), true), CpuBackingPrep::ResizeAndReset);
+
+    const NATIVE_SIZE: (u32, u32) = (240, 120);
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col()
+                .size(NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32)
+                .fill(Color { r: 0.14, g: 0.22, b: 0.34, a: 1.0 })
+                .child(
+                    crate::text("Strip retry")
+                        .key("retry-label")
+                        .font(crate::TextStyle::new(16.0, 500.0))
+                        .color(Color { r: 0.96, g: 0.96, b: 0.98, a: 1.0 }),
+                )
+        },
+        (NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32),
+        Env::new(true, 1.0),
+    );
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+
+    let mut painter = CpuPainter::new(1);
+    let mut size = (0u32, 0u32);
+    let mut buffer = Vec::<u8>::new();
+    let mut has_strip = false;
+    let mut canvas_size = (0u32, 0u32);
+
+    let try_paint = |rt: &mut Runtime<()>,
+                     painter: &mut CpuPainter,
+                     size: &mut (u32, u32),
+                     buffer: &mut Vec<u8>,
+                     has_strip: &mut bool,
+                     canvas_size: &mut (u32, u32),
+                     allow_strip_alloc: bool|
+     -> Result<Vec<[u32; 4]>, NeedsGpu> {
+        let (w, h) = NATIVE_SIZE;
+        match plan_cpu_backing_prep(*size, (w, h), *has_strip) {
+            CpuBackingPrep::ResizeAndReset => {
+                *canvas_size = (w, h);
+                painter.forget();
+                *has_strip = allow_strip_alloc;
+                if !*has_strip {
+                    *buffer = Vec::new();
+                    *size = (0, 0);
+                    *canvas_size = (0, 0);
+                    return Err(NeedsGpu::Target);
+                }
+                buffer.clear();
+                buffer.resize(w as usize * h as usize * 4, 0);
+                *size = (w, h);
+            }
+            CpuBackingPrep::ReallocStripAndForget => {
+                painter.forget();
+                *has_strip = allow_strip_alloc;
+                if !*has_strip {
+                    *size = (0, 0);
+                    return Err(NeedsGpu::Target);
+                }
+            }
+            CpuBackingPrep::Keep => {}
+        }
+        painter.fill_masks(&mut rt.core_mut().text.atlas);
+        let core = rt.core();
+        let scene = Scene::new(
+            &core.instances,
+            &core.text.atlas,
+            &core.images,
+            (w, h),
+            core.clear_color(),
+        )
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops())
+        .backdrop_filters(core.backdrop_filters())
+        .lcd(false);
+        let painted = painter.paint(&scene, &mut Target::new(buffer, w, h))?;
+        let plan = painter.upload_plan(&painted, (w, h));
+        let rects = plan.present_rects.to_vec();
+        rt.core_mut().record_presented_damage_u32_at_scale(&rects, 1.0);
+        Ok(rects)
+    };
+
+    // Initial visible frame paints and caches all tiles.
+    let initial = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        true,
+    )
+    .expect("initial paint");
+    assert!(!initial.is_empty());
+    let before_hide = buffer.clone();
+
+    // Tab hide releases buffer, strip, and canvas size.
+    {
+        let core = rt.core_mut();
+        core.drop_images();
+        core.rest();
+        core.release_hidden();
+        let _ = painter.give_back(true, &mut core.text.atlas.resident_caches);
+    }
+    buffer = Vec::new();
+    size = (0, 0);
+    has_strip = false;
+    canvas_size = (0, 0);
+
+    // Resume attempt 1: strip allocation fails — must roll back size/canvas/buffer and return Err
+    // without leaving committed tile hashes or presenting a blank frame.
+    rt.frame(1.0 / 60.0);
+    let err = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err, NeedsGpu::Target);
+    assert_eq!(size, (0, 0));
+    assert_eq!(canvas_size, (0, 0));
+    assert_eq!(buffer.capacity(), 0);
+    assert!(!has_strip);
+
+    // Resume attempt 2: strip allocation succeeds — must repaint 100% of tiles (full viewport rect)
+    // and restore the exact pre-hide framebuffer.
+    let retry = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        true,
+    )
+    .expect("retry paint");
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(canvas_size, NATIVE_SIZE);
+    assert!(has_strip);
+    assert_eq!(retry, initial, "retry must repaint the full cold tile set");
+    assert_eq!(buffer, before_hide);
+}

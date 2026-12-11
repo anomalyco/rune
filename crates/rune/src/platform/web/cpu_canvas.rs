@@ -11,8 +11,9 @@ use std::cell::Cell;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 use super::web_math::cpu_canvas::{
-    CPU_IMAGE_STRIP_MAX_ROWS, NeedsGpuLogMask, WebCpuNeedsGpuAction, classify_cpu_needs_gpu,
-    cpu_backing_scale, cpu_strip_height, dirty_rect_strip_slices,
+    CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingPrep, NeedsGpuLogMask, WebCpuNeedsGpuAction,
+    classify_cpu_needs_gpu, cpu_backing_scale, cpu_strip_height, dirty_rect_strip_slices,
+    plan_cpu_backing_prep,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
@@ -185,20 +186,47 @@ impl CpuCanvas {
             Some(s) => (s.size.0.max(1), s.size.1.max(1), s.scale),
             None => (size.0.max(1), size.1.max(1), native_scale),
         };
-        if self.size != (w, h) {
-            self.sync_bounds();
-            // A new size clears the canvas, and the buffer starts again: every tile paints.
-            self.canvas.set_width(w);
-            self.canvas.set_height(h);
-            // Resizing resets the 2D context state back to defaults.
-            self.ctx.set_image_smoothing_enabled(false);
-            self.buffer.clear();
-            self.buffer.resize(w as usize * h as usize * 4, 0);
-            self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h))).ok();
-            self.painter.forget();
-            self.size = (w, h);
-        } else if self.image.is_none() {
-            self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h))).ok();
+        match plan_cpu_backing_prep(self.size, (w, h), self.image.is_some()) {
+            CpuBackingPrep::ResizeAndReset => {
+                self.sync_bounds();
+                // A new size clears the canvas, and the buffer starts again: every tile paints.
+                self.canvas.set_width(w);
+                self.canvas.set_height(h);
+                // Resizing resets the 2D context state back to defaults.
+                self.ctx.set_image_smoothing_enabled(false);
+                self.painter.forget();
+                self.image = self
+                    .ctx
+                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h)))
+                    .ok();
+                if self.image.is_none() {
+                    // Roll back backing state so a failed strip allocation never commits tile
+                    // hashes or reports an un-uploaded frame as drawn; the next paint retries and
+                    // repaints 100% of tiles.
+                    self.buffer = Vec::new();
+                    self.size = (0, 0);
+                    self.last_degraded = false;
+                    self.canvas.set_width(0);
+                    self.canvas.set_height(0);
+                    return Err(NeedsGpu::Target);
+                }
+                self.buffer.clear();
+                self.buffer.resize(w as usize * h as usize * 4, 0);
+                self.size = (w, h);
+            }
+            CpuBackingPrep::ReallocStripAndForget => {
+                self.painter.forget();
+                self.image = self
+                    .ctx
+                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h)))
+                    .ok();
+                if self.image.is_none() {
+                    self.size = (0, 0);
+                    self.last_degraded = false;
+                    return Err(NeedsGpu::Target);
+                }
+            }
+            CpuBackingPrep::Keep => {}
         }
         self.scale = effective_scale;
         let start = crate::time::Instant::now();
@@ -362,26 +390,46 @@ impl CpuCanvas {
         let measure = stats_wanted();
         let mut px = 0u64;
         let mut swizzle_ms = 0.0f64;
-        if let Some(image) = &self.image {
-            for &rect in rects {
-                for upload in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
-                    if let Ok(ms) = put_cpu_rect(
-                        &self.ctx,
-                        image,
-                        &self.buffer[upload.byte_start..upload.byte_end],
-                        w,
-                        upload.x0,
-                        upload.y0,
-                        upload.rw,
-                        upload.rh,
-                        measure,
-                        self.transparent,
-                    ) {
+        let Some(image) = &self.image else {
+            self.size = (0, 0);
+            self.last_degraded = false;
+            self.painter.forget();
+            return Err(NeedsGpu::Target);
+        };
+        let mut upload_failed = false;
+        for &rect in rects {
+            for upload in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
+                match put_cpu_rect(
+                    &self.ctx,
+                    image,
+                    &self.buffer[upload.byte_start..upload.byte_end],
+                    w,
+                    upload.x0,
+                    upload.y0,
+                    upload.rw,
+                    upload.rh,
+                    measure,
+                    self.transparent,
+                ) {
+                    Ok(ms) => {
                         swizzle_ms += ms;
+                        px += u64::from(upload.rw) * u64::from(upload.rh);
                     }
-                    px += u64::from(upload.rw) * u64::from(upload.rh);
+                    Err(_) => {
+                        upload_failed = true;
+                        break;
+                    }
                 }
             }
+            if upload_failed {
+                break;
+            }
+        }
+        if upload_failed {
+            self.size = (0, 0);
+            self.last_degraded = false;
+            self.painter.forget();
+            return Err(NeedsGpu::Target);
         }
         rt.record_presented_damage_u32_at_scale(plan.present_rects, effective_scale);
         let end = crate::time::Instant::now();

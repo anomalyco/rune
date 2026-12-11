@@ -900,21 +900,20 @@ fn oversized_target_drops_without_evicting_smaller_spares() {
 
 #[test]
 fn bpp_scaled_budgets_match_pixel_capacity_and_target_caps() {
-    // SDR (4 B/px): 16 MiB cache / 8 MiB spare (-24 MiB combined vs 8 B/px HDR baseline).
-    assert_eq!(default_cache_budget_for_bpp(4), 16 * 1024 * 1024);
-    assert_eq!(spare_bytes_for_bpp(4), 8 * 1024 * 1024);
-    // HDR (8 B/px): 32 MiB cache / 16 MiB spare preserved.
+    // SDR (4 B/px) scales to exactly half of the 8 B/px HDR reference ceilings.
+    assert_eq!(default_cache_budget_for_bpp(4), DEFAULT_CACHE_BUDGET / 2);
+    assert_eq!(spare_bytes_for_bpp(4), SPARE_BYTES / 2);
+    // HDR (8 B/px) preserves DEFAULT_CACHE_BUDGET / SPARE_BYTES.
     assert_eq!(default_cache_budget_for_bpp(8), DEFAULT_CACHE_BUDGET);
     assert_eq!(spare_bytes_for_bpp(8), SPARE_BYTES);
-    // Exact 1:1 64x64 bucket parity with MAX_RETAINED_TARGETS (1,024) and MAX_SPARE_TARGETS (512).
+    // Exact 1:1 64x64 bucket parity with MAX_RETAINED_TARGETS and MAX_SPARE_TARGETS.
     for bpp in [4u64, 8] {
         let bucket = 64 * 64 * bpp;
         assert_eq!((default_cache_budget_for_bpp(bpp) / bucket) as usize, MAX_RETAINED_TARGETS);
         assert_eq!((spare_bytes_for_bpp(bpp) / bucket) as usize, MAX_SPARE_TARGETS);
     }
-    // Full-viewport 2780x1439 (2816x1472 bucket) fits inside SDR cache (15.8125 MiB <= 16 MiB)
-    // but drops directly instead of parking in spares (15.8125 MiB > 8 MiB).
-    let viewport_sdr = 2816u64 * 1472 * 4;
+    // Full-viewport SDR cache fits target viewport while dropping directly instead of parking in spares.
+    let viewport_sdr = if cfg!(target_arch = "wasm32") { 1280u64 * 2752 * 4 } else { 2816u64 * 1472 * 4 };
     assert!(viewport_sdr <= default_cache_budget_for_bpp(4));
     assert!(viewport_sdr > spare_bytes_for_bpp(4));
 }
@@ -947,11 +946,13 @@ fn sdr_spare_cap_drops_oversized_and_bounds_pool_to_8_mib() {
     assert!(planner.moves.contains(&Move::DropSlot(0)), "15.81 MiB SDR target must drop directly: {:?}", planner.moves);
     assert!(!planner.moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))));
 
-    // 2. Closing nine 512x512 layers parks at most 8 on BOTH SDR (8 MiB) and HDR (16 MiB).
+    // 2. Closing (max_512 + 1) 512x512 layers parks at most max_512 on BOTH SDR and HDR.
+    let max_512 = (SPARE_BYTES / (512 * 512 * 8)) as usize;
     for bpp in [4u64, 8] {
-        let slots: Vec<Option<TestHeld>> = (0..9).map(|i| Some(mk([512, 512], bpp, i as u64 + 1))).collect();
+        let count = max_512 + 1;
+        let slots: Vec<Option<TestHeld>> = (0..count).map(|i| Some(mk([512, 512], bpp, i as u64 + 1))).collect();
         let mut spare: Vec<TestHeld> = Vec::new();
-        let specs: Vec<Spec> = (0..9).map(|_| Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0])).collect();
+        let specs: Vec<Spec> = (0..count).map(|_| Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0])).collect();
         let view = Pools { slots: &slots, retained: &[], spare: &spare, bpp };
         planner.decide(&plan_of(&specs, &[]), &view, default_cache_budget_for_bpp(bpp), true, 4096, 16384);
         let mut live = slots;
@@ -963,7 +964,7 @@ fn sdr_spare_cap_drops_oversized_and_bounds_pool_to_8_mib() {
                 _ => {}
             }
         }
-        assert_eq!(spare.len(), 8, "bpp={bpp}: nine 512x512 layers must park 8 spares");
+        assert_eq!(spare.len(), max_512, "bpp={bpp}: {count} 512x512 layers must park {max_512} spares");
         let kept_bytes: u64 = spare.iter().map(|t| t.0.bytes).sum();
         assert_eq!(kept_bytes, spare_bytes_for_bpp(bpp));
         assert!(spare.iter().all(|t| t.0.last_used >= 2), "oldest spare (last_used=1) must be evicted first");
@@ -972,17 +973,15 @@ fn sdr_spare_cap_drops_oversized_and_bounds_pool_to_8_mib() {
 
 #[test]
 fn budget_sync_tracks_format_bpp_and_preserves_explicit_override() {
-    let mut sync = BudgetSync::Default(DEFAULT_CACHE_BUDGET);
-    let mut budget = DEFAULT_CACHE_BUDGET;
-    // Initial SDR frame scales 32 MiB -> 16 MiB.
-    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(16 * 1024 * 1024));
-    budget = 16 * 1024 * 1024;
-    // Switching SDR -> HDR -> SDR follows bpp when no override was set.
-    assert_eq!(step_budget_sync(&mut sync, budget, 8), Some(32 * 1024 * 1024));
-    budget = 32 * 1024 * 1024;
-    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(16 * 1024 * 1024));
-    // Caller sets explicit 24 MiB override -> preserved across all bpp switches.
-    budget = 24 * 1024 * 1024;
+    let (sdr, hdr) = (default_cache_budget_for_bpp(4), default_cache_budget_for_bpp(8));
+    let (mut sync, mut budget) = (BudgetSync::Default(DEFAULT_CACHE_BUDGET), DEFAULT_CACHE_BUDGET);
+    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(sdr));
+    budget = sdr;
+    assert_eq!(step_budget_sync(&mut sync, budget, 8), Some(hdr));
+    budget = hdr;
+    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(sdr));
+    // Caller sets an explicit override distinct from both defaults -> preserved across all bpp switches.
+    budget = sdr + 8 * 1024 * 1024;
     assert_eq!(step_budget_sync(&mut sync, budget, 4), None);
     assert_eq!(sync, BudgetSync::Explicit);
     assert_eq!(step_budget_sync(&mut sync, budget, 8), None);
