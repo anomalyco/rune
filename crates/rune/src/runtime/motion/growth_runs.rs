@@ -6,6 +6,14 @@
 use super::*;
 use crate::growth::{FoldGlide, GrowTrack};
 
+/// Per-row state reported by [`MotionState::step_growth_runs`] for rows in an active run.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime) struct RunRow {
+    pub(in crate::runtime) id: NodeId,
+    pub(in crate::runtime) started_zero: bool,
+    pub(in crate::runtime) held: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::runtime) enum GrowthRun {
     /// Consecutive rows of one stack, moving on one spring.
@@ -43,13 +51,23 @@ impl GrowthRun {
     /// still stand together in `order`. Otherwise it breaks, and each row carries on alone from
     /// where it is, the row at the edge with the block's speed.
     fn commit(&mut self, order: &[NodeId], grows: &mut HashMap<NodeId, GrowTrack>) -> bool {
-        let GrowthRun::Formed { rows, targets, track, .. } = self else { return false };
-        let aims = rows.iter().zip(&*targets).all(|(id, &t)| grows.get(id).is_none_or(|g| (g.target - t).abs() < 1e-4));
+        let GrowthRun::Formed { rows, extents, targets, track } = self else { return false };
+        let aims = rows.iter().zip(&*targets).all(|(id, &t)| {
+            if t > 1e-4 {
+                grows.get(id).is_some_and(|g| (g.target - t).abs() < 1e-4) && order.contains(id)
+            } else {
+                grows.get(id).is_none_or(|g| (g.target - t).abs() < 1e-4)
+            }
+        });
         let present: Vec<usize> = rows.iter().filter_map(|id| order.iter().position(|o| o == id)).collect();
-        if aims && present.windows(2).all(|w| w[1] == w[0] + 1) { return true; }
+        if aims && !present.is_empty() && present.windows(2).all(|w| w[1] == w[0] + 1) { return true; }
         let speed = track.v;
-        for id in rows.iter() {
-            if let Some(g) = grows.get_mut(id) && g.h > 1e-4 && g.h < g.target.max(g.h) - 1e-4 {
+        for (id, &extent) in rows.iter().zip(&*extents) {
+            if let Some(g) = grows.get_mut(id)
+                && g.h > 1e-4
+                && g.h < extent - 1e-4
+                && (g.h - g.target).abs() > 1e-4
+            {
                 g.v = speed;
             }
         }
@@ -124,26 +142,34 @@ impl tracks::MotionState {
         }
     }
 
-    /// Steps a stack's blocks before its rows, and returns the rows they moved (which skip their
-    /// own step this frame, paired with whether each started at zero height) and how far they grew.
+    /// Steps a stack's blocks before its rows, and returns each active run row (which skips its
+    /// own step this frame, paired with whether it started at zero height and whether its run held
+    /// behind an unrevealed paced row) and how far they grew.
     pub(in crate::runtime) fn step_growth_runs(
         stack: &mut Stack,
         grows: &mut HashMap<NodeId, GrowTrack>,
         steps: crate::growth::Substeps,
         spec: crate::el::GrowthSpec,
-    ) -> (Vec<(NodeId, bool)>, f32) {
+    ) -> (Vec<RunRow>, f32) {
         let (mut rows, mut grown) = (Vec::new(), 0.0);
         let order = &stack.order;
         let closing = &stack.closing;
         stack.runs.retain_mut(|run| {
-            rows.extend(run.rows().iter().map(|&id| (id, grows.get(&id).is_some_and(|g| g.h <= 1e-4))));
             let waiting_on_paced = matches!(run, GrowthRun::Formed { rows: r, track, .. }
-                if track.h <= 1e-4 && track.target > 0.0 && r.first().is_some_and(|&first| {
-                    order.iter().take_while(|&&id| id != first).any(|id| {
-                        !closing.contains_key(id)
-                            && grows.get(id).is_some_and(|g| !g.streaming && g.paced() && g.h + 1.0 < g.target)
-                    })
-                }));
+                if track.h <= 1e-4 && track.target > 0.0
+                    && r.first()
+                        .and_then(|&first| order.iter().position(|&id| id == first))
+                        .is_some_and(|pos| {
+                            order[..pos].iter().any(|id| {
+                                !closing.contains_key(id)
+                                    && grows.get(id).is_some_and(|g| !g.streaming && g.paced() && g.h + 1.0 < g.target)
+                            })
+                        }));
+            rows.extend(run.rows().iter().map(|&id| RunRow {
+                id,
+                started_zero: grows.get(&id).is_some_and(|g| g.h <= 1e-4),
+                held: waiting_on_paced,
+            }));
             if waiting_on_paced {
                 return true;
             }

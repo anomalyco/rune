@@ -6,7 +6,7 @@ use super::*;
 impl Measurement<'_> {
     /// Lays the last commit's nodes out again at the viewport, in its layout tree. None when a
     /// virtual list's window has to move, which only the view can build.
-    pub(super) fn relayout(mut self, text: &mut TextSystem, prev_above_fit: &[(usize, CompactStyle)], tx: &Tx) -> Option<Measured> {
+    pub(super) fn relayout(mut self, text: &mut TextSystem, prev_above_fit: &[(usize, CompactStyle)], prev_root_height: Option<Dimension>, tx: &Tx) -> Option<Measured> {
         self.anchor_virtuals();
         let len = self.nodes.len();
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
@@ -44,6 +44,9 @@ impl Measurement<'_> {
         self.memo.split_scratch = split;
         let root = nodes[0].taffy;
         let mut style = taffy.style(root).clone();
+        if let Some(h) = prev_root_height {
+            style.set_size(Size { width: style.size().width, height: h });
+        }
         apply_root_sizing(&mut style, self.viewport, self.content_sizing, self.content_limits);
         taffy.set_style_and_mark_ancestors(root, style, std::iter::empty());
         // Restore authored unclamped styles on fitted anchored overlays and room styles on
@@ -89,6 +92,7 @@ impl Measurement<'_> {
             memo_reused: reused,
             selection: Vec::new(),
             above_fit_styles,
+            root_authored_height: prev_root_height,
             retained_rebuilt: 0,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),

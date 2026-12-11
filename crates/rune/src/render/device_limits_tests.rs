@@ -110,16 +110,24 @@ fn modifier_clamps_to_adapter_and_preserves_runes_baselines_across_targets() {
     assert_eq!(with_imm.max_texture_array_layers, 1024);
     assert!(with_imm.check_limits(&adapter));
 
-    // WebGPU baseline raises requested limits up to adapter while clamping non-power-of-two alignments.
+    // WebGPU baseline adopts adapter alignment, caps baseline max_buffer_size at 256 MiB, and
+    // lets modifiers raise buffer sizes and unrelated limits up to adapter caps.
     let mut webgpu_adapter = adapter.clone();
     webgpu_adapter.min_uniform_buffer_offset_alignment = 64;
     let webgpu_base = Gpu::webgpu_required_limits(&webgpu_adapter);
-    let webgpu_raised = crate::gpu::limits::apply_with(webgpu_base, &webgpu_adapter, wgpu::Features::empty(), |_, limits| {
+    assert_eq!(webgpu_base.max_buffer_size, 256 << 20);
+    assert_eq!(webgpu_base.max_storage_buffer_binding_size, 256 << 20);
+    assert_eq!(webgpu_base.min_uniform_buffer_offset_alignment, 64);
+    let webgpu_raised = crate::gpu::limits::apply_with(webgpu_base, &webgpu_adapter, wgpu::Features::empty(), |a, limits| {
         limits.max_texture_array_layers = u32::MAX;
+        limits.max_buffer_size = a.max_buffer_size;
+        limits.max_storage_buffer_binding_size = a.max_storage_buffer_binding_size;
         limits.min_uniform_buffer_offset_alignment = 100;
     });
     assert_eq!(webgpu_raised.max_texture_array_layers, 2048);
-    assert_eq!(webgpu_raised.min_uniform_buffer_offset_alignment, 128);
+    assert_eq!(webgpu_raised.max_buffer_size, 1 << 30);
+    assert_eq!(webgpu_raised.max_storage_buffer_binding_size, 512 << 20);
+    assert_eq!(webgpu_raised.min_uniform_buffer_offset_alignment, 64);
     assert!(webgpu_raised.check_limits(&webgpu_adapter));
 
     // WebGL2 baseline never exceeds WebGL2 adapter caps.
@@ -373,4 +381,70 @@ fn required_device_limits_clamps_computeless_gles_adapters_within_caps() {
     assert_eq!(requested_desktop.max_compute_workgroup_storage_size, desktop.max_compute_workgroup_storage_size);
     assert_eq!(requested_desktop.max_compute_invocations_per_workgroup, desktop.max_compute_invocations_per_workgroup);
     assert!(requested_desktop.check_limits(&desktop));
+}
+
+#[test]
+fn webgpu_required_limits_clamps_mobile_adapters_and_caps_baseline_buffer_size() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // Mobile Safari / Android WebGPU adapter with tighter non-resolution limits, stricter buffer
+    // alignments, smaller texture cap, and smaller buffer limits than wgpu::Limits::default().
+    let mobile = wgpu::Limits {
+        max_texture_dimension_1d: 4096,
+        max_texture_dimension_2d: 4096,
+        max_texture_dimension_3d: 256,
+        max_texture_array_layers: 128,
+        max_bind_groups: 4,
+        max_storage_buffers_per_shader_stage: 4,
+        max_storage_textures_per_shader_stage: 2,
+        max_uniform_buffer_binding_size: 16_384,
+        max_storage_buffer_binding_size: 64 * MIB,
+        max_buffer_size: 128 * MIB,
+        max_inter_stage_shader_variables: 12,
+        max_color_attachments: 4,
+        max_color_attachment_bytes_per_sample: 16,
+        max_compute_workgroup_storage_size: 8_192,
+        max_compute_invocations_per_workgroup: 128,
+        max_compute_workgroups_per_dimension: 32_768,
+        min_uniform_buffer_offset_alignment: 512,
+        min_storage_buffer_offset_alignment: 512,
+        ..wgpu::Limits::default()
+    };
+
+    let requested = Gpu::webgpu_required_limits_for(&mobile, wgpu::Features::empty());
+    assert!(requested.check_limits(&mobile), "clamped mobile WebGPU limits must stay within adapter caps");
+    assert_eq!(requested.max_texture_dimension_2d, 4096);
+    assert_eq!(requested.max_storage_buffers_per_shader_stage, 4);
+    assert_eq!(requested.max_uniform_buffer_binding_size, 16_384);
+    assert_eq!(requested.max_inter_stage_shader_variables, 12);
+    assert_eq!(requested.max_color_attachments, 4);
+    assert_eq!(requested.max_compute_workgroup_storage_size, 8_192);
+    assert_eq!(requested.min_uniform_buffer_offset_alignment, 512);
+    assert_eq!(requested.min_storage_buffer_offset_alignment, 512);
+    assert_eq!(requested.max_buffer_size, 128 * MIB);
+    assert_eq!(requested.max_storage_buffer_binding_size, 64 * MIB);
+
+    // High-memory mobile/desktop WebGPU adapter: baseline max_buffer_size caps at 256 MiB (with
+    // max_storage_buffer_binding_size <= max_buffer_size), while App::gpu_limits can still opt in.
+    let large = wgpu::Limits {
+        max_texture_dimension_2d: 16_384,
+        max_buffer_size: 4 * GIB,
+        max_storage_buffer_binding_size: 2 * GIB,
+        ..wgpu::Limits::default()
+    };
+    let baseline = Gpu::webgpu_required_limits_for(&large, wgpu::Features::empty());
+    assert!(baseline.check_limits(&large));
+    assert_eq!(baseline.max_texture_dimension_2d, 16_384);
+    assert_eq!(baseline.max_buffer_size, 256 * MIB);
+    assert_eq!(baseline.max_storage_buffer_binding_size, 256 * MIB);
+    assert!(baseline.max_storage_buffer_binding_size <= baseline.max_buffer_size);
+
+    let raised = crate::gpu::limits::apply_with(baseline, &large, wgpu::Features::empty(), |a, limits| {
+        limits.max_buffer_size = a.max_buffer_size;
+        limits.max_storage_buffer_binding_size = a.max_storage_buffer_binding_size;
+    });
+    assert_eq!(raised.max_buffer_size, 4 * GIB);
+    assert_eq!(raised.max_storage_buffer_binding_size, 2 * GIB);
+    assert!(raised.check_limits(&large));
 }

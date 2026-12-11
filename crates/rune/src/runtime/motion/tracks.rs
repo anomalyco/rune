@@ -26,18 +26,28 @@ pub(in crate::runtime) struct RecordedHandover {
 /// Retained render-side motion state: growth stacks, streaming word reveals, matched/launch/text
 /// flights, loops and rewind capture. Ordered hot-first under `#[repr(C)]` so `flying`, `flights`,
 /// frame flags and `loops` read during the paint walk sit together and first.
+/// One shadow removed from a staying element that is still fading out on `P_SHADOWS[slot]`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime) struct RetreatingShadow {
+    pub(in crate::runtime) slot: u8,
+    pub(in crate::runtime) alpha_cast: bool,
+    pub(in crate::runtime) shadow: crate::el::Shadow,
+}
+
 #[repr(C)]
 pub(crate) struct MotionState {
     /// Elements flying from a matched one, with their scene target. They paint last.
     pub(in crate::runtime) flying: Vec<(NodeId, MRect)>,
     pub(super) flights: Vec<TextFlight>,
     caught_up: f32,
-    slack_dt: f32,
+    slack_dt: Option<f32>,
     /// Opt-in wake-rate cap (Hz) when `El::reveal` word fades are the only active animation (`0.0` = display rate).
     reveal_fps: f32,
     /// Why the last frame was animating, as [`AnimSource`] bits, for traces.
     pub(in crate::runtime) anim_sources: u16,
     loops_active: bool,
+    /// At least one growth stack is moving, growing, or sliding this frame (`place_growth_rows`).
+    pub(in crate::runtime) has_active_growth: bool,
     /// Some node ran on a scaled clock (`El::time_scale`) at the last commit.
     time_scaled: bool,
     /// Motion has a cause (`Tx::unprompted`): a commit no input in this window caused mounts and
@@ -46,7 +56,7 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) motion_needs_cause: bool,
     pub(super) loops: HashMap<NodeId, rune_motion::LoopTrack>,
     /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
-    pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<(u8, crate::el::Shadow)>>,
+    pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
     /// Shared host deadline for non-image loops, caret blinks, animated icons, and delayed starts:
     /// unscaled wake time and corresponding animation time.
     loop_wake: Option<(f64, f64)>,
@@ -66,6 +76,9 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) stacks: HashMap<NodeId, Stack>,
     /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
     pub(super) fold_headers: HashMap<NodeId, String>,
+    /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
+    /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
+    pub(super) ride_dy: HashMap<NodeId, f32>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
     /// Intentional cuts landed on the current frame while tracing (`--trace`).
@@ -108,10 +121,11 @@ impl MotionState {
             flying: Vec::new(),
             flights: Vec::new(),
             caught_up: 0.0,
-            slack_dt: 0.0,
+            slack_dt: None,
             reveal_fps: 0.0,
             anim_sources: 0,
             loops_active: false,
+            has_active_growth: false,
             time_scaled: false,
             motion_needs_cause: false,
             loops: HashMap::default(),
@@ -124,6 +138,7 @@ impl MotionState {
             grows: HashMap::default(),
             stacks: HashMap::default(),
             fold_headers: HashMap::default(),
+            ride_dy: HashMap::default(),
             landing_holds: Default::default(),
             landed: Default::default(),
             reveals: HashMap::default(),
@@ -165,6 +180,8 @@ impl MotionState {
         self.fold_headers
             .retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.fold_headers, 16);
+        self.ride_dy.retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.ride_dy, 16);
         self.landing_holds.rest();
         self.landed.rest();
         shrink_map(&mut self.reveals, 32);
@@ -214,6 +231,7 @@ impl MotionState {
             .saturating_add(mb(&self.grows))
             .saturating_add(mb(&self.stacks))
             .saturating_add(mb(&self.fold_headers))
+            .saturating_add(mb(&self.ride_dy))
             .saturating_add(mb(&self.reveals))
             .saturating_add(vb(&self.reveals_kept))
             .saturating_add(vb(&self.matched))
@@ -281,7 +299,7 @@ impl MotionState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn retreating_shadows_of(&self, id: NodeId) -> &[(u8, crate::el::Shadow)] {
+    pub(in crate::runtime) fn retreating_shadows_of(&self, id: NodeId) -> &[RetreatingShadow] {
         if self.retreating_shadows.is_empty() {
             &[]
         } else {
@@ -322,7 +340,7 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn begin_slack_step(&mut self, step: f32) {
-        self.slack_dt = std::mem::take(&mut self.caught_up) + step;
+        self.slack_dt = Some(std::mem::take(&mut self.caught_up) + step);
     }
 
     #[inline]
@@ -508,6 +526,9 @@ impl MotionState {
                 }
                 keep
             });
+        }
+        if !self.ride_dy.is_empty() {
+            self.ride_dy.retain(|id, _| node_index.contains_key(id));
         }
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));

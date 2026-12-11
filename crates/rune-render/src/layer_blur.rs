@@ -72,23 +72,158 @@ pub fn work_target_size(have: Option<[u32; 2]>, target: [f32; 2], cap: [u32; 2])
     }
 }
 
-fn reduced_extent(size: [f32; 2], sigma: f32) -> [f32; 2] {
+pub(crate) fn reduced_extent(size: [f32; 2], sigma: f32) -> [f32; 2] {
     let reduction = (sigma.clamp(0.001, MAX_SIGMA) / 3.0).clamp(1.0, 8.0);
     size.map(|v| (v / reduction).ceil())
 }
 
+#[inline]
+fn bump_gen(generation: &mut u64) {
+    *generation = generation.wrapping_add(1);
+    if *generation == 0 {
+        *generation = 1;
+    }
+}
+
+/// Shared intermediate scratch textures reused sequentially across all blurred layers encoded in
+/// a frame. Each blurred layer finishes by writing back into its own target before the next layer
+/// runs, so at most one primary scratch (and one reduced work target when any active blur in the
+/// frame uses `Mode::Reduced`) is live regardless of how many layers blur concurrently.
+#[derive(Default)]
+pub struct ScratchPool {
+    primary: Option<(wgpu::Texture, wgpu::TextureView)>,
+    primary_gen: u64,
+    work: Option<(wgpu::Texture, wgpu::TextureView)>,
+    work_gen: u64,
+}
+
+impl ScratchPool {
+    pub fn bytes(&self) -> u64 {
+        self.primary
+            .as_ref()
+            .map_or(0, |(t, _)| super::residency::texture_logical_bytes(t))
+            .saturating_add(
+                self.work
+                    .as_ref()
+                    .map_or(0, |(t, _)| super::residency::texture_logical_bytes(t)),
+            )
+    }
+
+    pub fn allocations(&self) -> u32 {
+        u32::from(self.primary.is_some()) + u32::from(self.work.is_some())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_none() && self.work.is_none()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn primary_size(&self) -> Option<[u32; 2]> {
+        self.primary.as_ref().map(|(t, _)| [t.width(), t.height()])
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn work_size(&self) -> Option<[u32; 2]> {
+        self.work.as_ref().map(|(t, _)| [t.width(), t.height()])
+    }
+
+    #[inline]
+    pub fn primary_view(&self) -> Option<&wgpu::TextureView> {
+        self.primary.as_ref().map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn work_view(&self) -> Option<&wgpu::TextureView> {
+        self.work.as_ref().map(|(_, v)| v)
+    }
+
+    /// Drops both shared scratch textures and invalidates cached per-layer pool generations.
+    pub fn release(&mut self) {
+        if self.primary.take().is_some() {
+            bump_gen(&mut self.primary_gen);
+        }
+        if self.work.take().is_some() {
+            bump_gen(&mut self.work_gen);
+        }
+    }
+
+    /// Ensures the shared primary scratch (and reduced work scratch when `work_need` is `Some`)
+    /// covers the maximum extent needed by all blurring layers in the current frame, dropping
+    /// `work` when every active blur runs in `Mode::Direct`. Returns `(allocations, invalidated)`
+    /// where `invalidated` is `true` whenever `primary` or `work` was replaced or dropped.
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline: &Pipeline,
+        primary_need: [f32; 2],
+        primary_cap: [u32; 2],
+        work_need: Option<([f32; 2], [u32; 2])>,
+    ) -> (u32, bool) {
+        let mut allocations = 0u32;
+        let mut invalidated = false;
+        let primary_have = self.primary.as_ref().map(|(t, _)| [t.width(), t.height()]);
+        let primary_want = work_target_size(primary_have, primary_need, primary_cap);
+        if primary_have != Some(primary_want) {
+            self.primary = Some(pipeline.make_texture(device, "layer gaussian scratch", primary_want));
+            bump_gen(&mut self.primary_gen);
+            allocations += 1;
+            invalidated = true;
+        }
+        match work_need {
+            Some((need, cap)) => {
+                let work_have = self.work.as_ref().map(|(t, _)| [t.width(), t.height()]);
+                let work_want = work_target_size(work_have, need, cap);
+                if work_have != Some(work_want) {
+                    self.work = Some(pipeline.make_texture(device, "gaussian reduced work", work_want));
+                    bump_gen(&mut self.work_gen);
+                    allocations += 1;
+                    invalidated = true;
+                }
+            }
+            None => {
+                if self.work.take().is_some() {
+                    bump_gen(&mut self.work_gen);
+                    invalidated = true;
+                }
+            }
+        }
+        (allocations, invalidated)
+    }
+
+    /// Whether `scratch`'s cached bind groups match the textures currently resident in this pool.
+    #[inline]
+    pub fn ready_for(&self, scratch: &Scratch) -> bool {
+        if self.primary.is_none()
+            || scratch.primary_binds.is_none()
+            || scratch.primary_gen != self.primary_gen
+        {
+            return false;
+        }
+        match scratch.mode {
+            Mode::Reduced { .. } => {
+                self.work.is_some()
+                    && scratch.work_bind.is_some()
+                    && scratch.work_gen == self.work_gen
+            }
+            Mode::Direct { .. } => true,
+            Mode::Unprepared => false,
+        }
+    }
+}
+
 pub struct Scratch {
-    /// Owning layer texture bucket dimensions (`[width, height]`).
-    pub source_size: [u32; 2],
-    pub texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
-    /// Secondary reduced-resolution work target; allocated only in `Mode::Reduced` and dropped on
-    /// return to `Mode::Direct`.
-    pub work: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     pub uniforms: [wgpu::Buffer; 4],
-    /// `[0]` reads the owning layer `source` (pass 0); `[1]` reads `self.view` (pass 1); `[2]`
-    /// reads `self.view` for reduced reconstruction (pass 3).
-    pub bindings: [wgpu::BindGroup; 3],
+    /// Pass-0 input bind group reading the owning layer `source`.
+    source_bind: wgpu::BindGroup,
+    /// Pass-1 and pass-3 input bind groups reading `ScratchPool::primary`. Cleared when the
+    /// target parks or `ScratchPool` releases so dropped scratch textures are never pinned in VRAM.
+    primary_binds: Option<[wgpu::BindGroup; 2]>,
+    /// Generation of `ScratchPool::primary` that `primary_binds` were built against.
+    primary_gen: u64,
+    /// Pass-2 input bind group reading `ScratchPool::work` in `Mode::Reduced`.
+    work_bind: Option<wgpu::BindGroup>,
+    /// Generation of `ScratchPool::work` that `work_bind` was built against.
+    work_gen: u64,
     pub additive: bool,
     pub mode: Mode,
     /// Set by `forget_uniforms`: the next `prepare` writes even when nothing changed.
@@ -185,8 +320,10 @@ impl Pipeline {
         let precompiled = None;
         #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
         let pipelines = precompiled.unwrap_or_else(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
-            make(&shader, &[&shader; 5], true)
+            crate::dxbc::release_vulkan_ir_after(|| {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
+                make(&shader, &[&shader; 5], true)
+            })
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gaussian linear taps"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
@@ -222,40 +359,69 @@ impl Pipeline {
         })
     }
 
-    pub fn scratch(&self, device: &wgpu::Device, source: &wgpu::Texture, size: [f32; 2], sigma: f32) -> Scratch {
-        let source_size = [source.width(), source.height()];
-        let initial = work_target_size(None, reduced_extent(size, sigma), source_size);
-        let (texture, view) = self.make_texture(device, "layer gaussian scratch", initial);
+    pub fn scratch(&self, device: &wgpu::Device, source: &wgpu::Texture, pool: &ScratchPool) -> Scratch {
+        let primary_view = pool.primary_view().expect("blur scratch pool prepared before Scratch::new");
         let input = source.create_view(&Default::default());
         let uniforms = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gaussian taps"), size: std::mem::size_of::<Uniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         }));
-        let bindings = [
-            self.bind_input(device, "gaussian input", &input, &uniforms[0]),
-            self.bind_input(device, "gaussian input", &view, &uniforms[1]),
-            self.bind_input(device, "gaussian input", &view, &uniforms[3]),
-        ];
-        Scratch { source_size, texture, view, uniforms, bindings, work: None, additive: false, mode: Mode::Unprepared,
-            stale: false, #[cfg(any(test, feature = "test-hooks"))] uniform_writes: 0 }
+        let source_bind = self.bind_input(device, "gaussian input", &input, &uniforms[0]);
+        let primary_binds = Some([
+            self.bind_input(device, "gaussian input", primary_view, &uniforms[1]),
+            self.bind_input(device, "gaussian input", primary_view, &uniforms[3]),
+        ]);
+        Scratch {
+            uniforms,
+            source_bind,
+            primary_binds,
+            primary_gen: pool.primary_gen,
+            work_bind: None,
+            work_gen: 0,
+            additive: false,
+            mode: Mode::Unprepared,
+            stale: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            uniform_writes: 0,
+        }
     }
 
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, scratch: &Scratch, destination: &wgpu::TextureView) {
+    pub fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scratch: &Scratch,
+        pool: &ScratchPool,
+        destination: &wgpu::TextureView,
+    ) {
         let (size, reduced) = match scratch.mode {
             Mode::Unprepared => return,
             Mode::Direct { size, .. } => (size, None),
             Mode::Reduced { size, reduced, .. } => (size, Some(reduced)),
         };
-        let work = reduced.map(|_| scratch.work.as_ref().expect("a reduced blur allocates its work target"));
+        let primary_view = pool.primary_view().expect("a prepared blur requires a primary scratch texture");
+        let primary_binds = scratch
+            .primary_binds
+            .as_ref()
+            .expect("a prepared blur binds its primary scratch texture");
+        let work = reduced.map(|_| {
+            (
+                pool.work_view().expect("a reduced blur requires a work scratch texture"),
+                scratch.work_bind.as_ref().expect("a reduced blur binds its work target"),
+            )
+        });
         for axis in 0..if reduced.is_some() { 4 } else { 2 } {
             let (view, bind, at) = match (reduced, work) {
-                (Some(reduced), Some((_, work, bind))) => match axis {
-                    0 => (&scratch.view, &scratch.bindings[0], reduced),
-                    1 => (work, &scratch.bindings[1], reduced),
-                    2 => (&scratch.view, bind, reduced),
-                    _ => (destination, &scratch.bindings[2], size),
+                (Some(reduced), Some((work_view, work_bind))) => match axis {
+                    0 => (primary_view, &scratch.source_bind, reduced),
+                    1 => (work_view, &primary_binds[0], reduced),
+                    2 => (primary_view, work_bind, reduced),
+                    _ => (destination, &primary_binds[1], size),
                 },
-                _ => (if axis == 0 { &scratch.view } else { destination }, &scratch.bindings[axis], size),
+                _ => (
+                    if axis == 0 { primary_view } else { destination },
+                    if axis == 0 { &scratch.source_bind } else { &primary_binds[0] },
+                    size,
+                ),
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("layer gaussian axis"),
@@ -277,11 +443,6 @@ impl Pipeline {
 }
 
 impl Scratch {
-    pub fn bytes(&self) -> u64 {
-        super::residency::texture_logical_bytes(&self.texture)
-            .saturating_add(self.work.as_ref().map_or(0, |(t, _, _)| super::residency::texture_logical_bytes(t)))
-    }
-    pub fn allocations(&self) -> u32 { 1 + u32::from(self.work.is_some()) }
     pub fn uniform_bytes(&self) -> u64 {
         self.uniforms.iter().fold(0u64, |acc, b| acc.saturating_add(b.size()))
     }
@@ -291,67 +452,112 @@ impl Scratch {
     /// Makes the next `prepare` write the uniforms again.
     pub fn forget_uniforms(&mut self) { self.stale = true; }
 
+    /// Drops cached bind groups referencing `ScratchPool` textures (`primary` and `work`) so
+    /// released scratch textures are never retained in VRAM.
+    #[inline]
+    pub fn clear_pool_bindings(&mut self) {
+        self.primary_binds = None;
+        self.primary_gen = 0;
+        self.work_bind = None;
+        self.work_gen = 0;
+    }
+
+    /// Drops any `ScratchPool` bind group whose generation no longer matches `pool` (or whose
+    /// backing pool texture was released).
+    #[inline]
+    pub fn clear_stale_pool_bindings(&mut self, pool: &ScratchPool) {
+        if pool.primary.is_none() || self.primary_gen != pool.primary_gen {
+            self.primary_binds = None;
+            self.primary_gen = 0;
+        }
+        if pool.work.is_none() || self.work_gen != pool.work_gen {
+            self.work_bind = None;
+            self.work_gen = 0;
+        }
+    }
+
+    /// Test-only: whether this scratch holds any bind group referencing `ScratchPool` textures.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    pub fn has_pool_bindings(&self) -> bool {
+        self.primary_binds.is_some() || self.work_bind.is_some()
+    }
+
     #[inline]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         pipeline: &Pipeline,
         staging: &rune_staging::Staging,
+        pool: &ScratchPool,
         size: [f32; 2],
         sigma: f32,
         additive: bool,
-    ) -> u32 {
+    ) {
         let sigma = sigma.clamp(0.001, MAX_SIGMA);
-        if !self.stale && self.additive == additive && self.mode.matches(size, sigma) {
-            return 0;
+        if self.stale || self.additive != additive || !self.mode.matches(size, sigma) {
+            self.prepare_uniforms_cold(staging, size, sigma, additive);
         }
-        self.prepare_miss_cold(device, pipeline, staging, size, sigma, additive)
+        self.sync_pool_bindings(device, pipeline, pool);
+    }
+
+    #[inline]
+    fn sync_pool_bindings(&mut self, device: &wgpu::Device, pipeline: &Pipeline, pool: &ScratchPool) {
+        let want_work = matches!(self.mode, Mode::Reduced { .. });
+        if self.primary_binds.is_some()
+            && self.primary_gen == pool.primary_gen
+            && (!want_work || (self.work_bind.is_some() && self.work_gen == pool.work_gen))
+            && (want_work || self.work_bind.is_none())
+        {
+            return;
+        }
+        self.sync_pool_bindings_cold(device, pipeline, pool, want_work);
     }
 
     #[cold]
     #[inline(never)]
-    fn prepare_miss_cold(
+    fn sync_pool_bindings_cold(
         &mut self,
         device: &wgpu::Device,
         pipeline: &Pipeline,
+        pool: &ScratchPool,
+        want_work: bool,
+    ) {
+        if self.primary_binds.is_none() || self.primary_gen != pool.primary_gen {
+            let view = pool.primary_view().expect("blur scratch pool primary texture prepared");
+            self.primary_binds = Some([
+                pipeline.bind_input(device, "gaussian input", view, &self.uniforms[1]),
+                pipeline.bind_input(device, "gaussian input", view, &self.uniforms[3]),
+            ]);
+            self.primary_gen = pool.primary_gen;
+        }
+        if want_work {
+            if self.work_bind.is_none() || self.work_gen != pool.work_gen {
+                let view = pool.work_view().expect("blur scratch pool work texture prepared");
+                self.work_bind = Some(pipeline.bind_input(device, "gaussian reduced input", view, &self.uniforms[2]));
+                self.work_gen = pool.work_gen;
+            }
+        } else {
+            self.work_bind = None;
+            self.work_gen = 0;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_uniforms_cold(
+        &mut self,
         staging: &rune_staging::Staging,
         size: [f32; 2],
         sigma: f32,
         additive: bool,
-    ) -> u32 {
+    ) {
         let reduced = reduced_extent(size, sigma);
-        let next = if reduced != size {
+        self.mode = if reduced != size {
             Mode::Reduced { size, reduced, sigma }
         } else {
             Mode::Direct { size, sigma }
         };
-        let mut allocations = 0u32;
-        let primary_have = [self.texture.width(), self.texture.height()];
-        let primary_want = work_target_size(Some(primary_have), reduced, self.source_size);
-        if primary_want != primary_have {
-            let (texture, view) = pipeline.make_texture(device, "layer gaussian scratch", primary_want);
-            self.bindings[1] = pipeline.bind_input(device, "gaussian input", &view, &self.uniforms[1]);
-            self.bindings[2] = pipeline.bind_input(device, "gaussian input", &view, &self.uniforms[3]);
-            self.texture = texture;
-            self.view = view;
-            allocations += 1;
-        }
-        match next {
-            Mode::Reduced { reduced, .. } => {
-                let work_have = self.work.as_ref().map(|(t, _, _)| [t.width(), t.height()]);
-                let work_want = work_target_size(work_have, reduced, self.source_size);
-                if work_have != Some(work_want) {
-                    let (texture, view) = pipeline.make_texture(device, "gaussian reduced work", work_want);
-                    let bind = pipeline.bind_input(device, "gaussian reduced input", &view, &self.uniforms[2]);
-                    self.work = Some((texture, view, bind));
-                    allocations += 1;
-                }
-            }
-            Mode::Direct { .. } | Mode::Unprepared => {
-                self.work = None;
-            }
-        }
-        self.mode = next;
         self.additive = additive;
         self.stale = false;
         let (passes, reduced) = match self.mode {
@@ -379,7 +585,6 @@ impl Scratch {
             staging.write_buffer(&self.uniforms[pass], 0, bytemuck::bytes_of(&u));
             #[cfg(any(test, feature = "test-hooks"))] { self.uniform_writes += 1; }
         }
-        allocations
     }
 }
 

@@ -113,9 +113,9 @@ impl hit::HitState {
 }
 
 impl requests::ScrollTables {
-    pub(super) fn rest(&mut self) {
+    pub(super) fn rest(&mut self, idle_rest: bool) {
         shrink_vec(&mut self.stuck, 32);
-        shrink_vec(&mut self.sticky_frame, 32);
+        self.sticky_frame.rest(32, idle_rest);
         shrink_vec(&mut self.sticky_bands, 32);
         shrink_map(&mut self.fold_sections, 16);
         shrink_map(&mut self.scrolls, 16);
@@ -202,7 +202,7 @@ impl RuntimeCore {
     /// Drops in-flight text flights, cached glyph and icon masks, outline records, cached glyph
     /// runs and cached text quads when a hidden non-prewarmed overlay gives its GPU surface back.
     /// The next visible frame places what it draws again.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn drop_hidden_masks(&mut self) {
         self.paint.fast.invalidate_idle();
         self.motion.clear_flights();
@@ -251,9 +251,9 @@ impl RuntimeCore {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
         let live_hits = (self.hit.hits.len(), self.hit.wheel_hits.len());
-        shrink_vec(&mut self.instances, live_inst.max(128));
+        paint_keep::shrink_live_vec(&mut self.instances, 64, idle_rest);
         if self.track_marks && !self.marks.is_empty() {
-            shrink_vec(&mut self.marks, live_inst.max(128));
+            paint_keep::shrink_live_vec(&mut self.marks, 64, idle_rest);
         } else {
             if !self.marks.is_empty() {
                 self.paint.keep.invalidate();
@@ -267,11 +267,12 @@ impl RuntimeCore {
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
         }
-        self.scroll.rest();
+        self.scroll.rest(idle_rest);
         if idle_rest {
             paint::shape::clear_stroke_cache();
         }
-        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest, &self.tree);
+        let live_sticky_frames = self.scroll.sticky_frame.frames_len();
+        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();
@@ -315,7 +316,7 @@ impl RuntimeCore {
     /// virtual lists warm, skips full companion thread-local rest hooks, O(words) rewind-tape
     /// compaction (shrinking only slack rewind buffer capacities with 2× hysteresis), and
     /// `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_unused(&mut self) {
         // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
         // references from prior commits drop their strong counts on this pass; if zero view
@@ -323,12 +324,22 @@ impl RuntimeCore {
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(drop_spare, !self.commit.memo.is_empty());
-        let now_s = self.now_clock();
-        self.commit.trim_unused(now_s);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now_s = self.now_clock();
+            self.commit.trim_unused(now_s);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.commit.retained.trim_unused();
+            self.commit.layout.trim_in_place(false);
+            self.commit.sync_layout_gauge();
+        }
         self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
+        #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
         self.host.companion.trim_unused(self.commit.commits);
@@ -346,7 +357,13 @@ impl RuntimeCore {
         self.commit.rest();
         self.touch_visible_glyph_cache();
         self.text.rest();
-        self.images.rest();
+        let moved = self.images.rest_with_moves();
+        if !moved.is_empty() {
+            self.remap_compacted_image_uvs(&moved);
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rewind) = self.motion.rewind() {
             rewind.rest();
@@ -358,6 +375,24 @@ impl RuntimeCore {
             run_thread_rest_hooks();
         } else {
             run_thread_trim_hooks();
+        }
+    }
+
+    /// Updates already-built `KIND_IMAGE` instance UVs in place — across both `self.instances` and
+    /// any saved retained-layer presenter streams — when [`ImageAtlas::rest_with_moves`] compacts
+    /// shelf pages to a smaller height, so wake/expose redraws and retained-layer recompositions
+    /// before the next `build()` sample the relocated atlas texels cleanly.
+    fn remap_compacted_image_uvs(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
+        remap_image_uvs_slice(&mut self.instances, moved);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.remap_saved_instances(
+                |instances| {
+                    instances
+                        .iter()
+                        .any(|inst| relocated_image_uv_delta(inst, moved).is_some())
+                },
+                |instances| remap_image_uvs_slice(instances, moved),
+            );
         }
     }
 
@@ -424,6 +459,14 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn has_pending_gpu_resource_reads(&self) -> bool {
         self.host.companion.has_pending_gpu_resource_reads()
+    }
+
+    /// Drains any custom [`ShaderSpec`](crate::ShaderSpec)s queued via [`Tx::prewarm_shader`] or
+    /// [`Tx::prewarm_shaders`].
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
+        self.host.companion.take_prewarm_shaders()
     }
 
     /// On headless/non-hosted runtimes, fulfills queued [`Tx::read_gpu_resources`] callbacks in
@@ -505,6 +548,54 @@ impl RuntimeCore {
         }
         any
     }
+}
+
+fn relocated_image_uv_delta(
+    inst: &Instance,
+    moved: &[crate::pixels::RelocatedSlot],
+) -> Option<[f32; 2]> {
+    if inst.params[1] != KIND_IMAGE {
+        return None;
+    }
+    let page_f = inst.params[0];
+    if !page_f.is_finite() || page_f < 0.0 || page_f.fract() != 0.0 {
+        return None;
+    }
+    let page = page_f as usize;
+    let [u0, v0, uw, vh] = inst.uv;
+    if !u0.is_finite() || !v0.is_finite() || uw <= 0.0 || vh <= 0.0 {
+        return None;
+    }
+    for mv in moved {
+        if mv.page != page {
+            continue;
+        }
+        let [ox, oy, ow, oh] = mv.old;
+        let [nx, ny, _, _] = mv.new;
+        if u0 >= ox as f32
+            && u0 < (ox + ow) as f32
+            && v0 >= oy as f32
+            && v0 < (oy + oh) as f32
+        {
+            return Some([nx as f32 - ox as f32, ny as f32 - oy as f32]);
+        }
+    }
+    None
+}
+
+fn remap_image_uvs_slice(
+    instances: &mut [Instance],
+    moved: &[crate::pixels::RelocatedSlot],
+) -> bool {
+    let mut changed = false;
+    for inst in instances {
+        if let Some([dx, dy]) = relocated_image_uv_delta(inst, moved) {
+            inst.uv[0] += dx;
+            inst.uv[1] += dy;
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

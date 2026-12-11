@@ -119,9 +119,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
     for (window, old_context) in unsafe { (*inner).contexts.iter() } {
         let spot = old_context.as_ref().map(|old_context| old_context.ic_spot);
 
-        // Check if the IME was allowed on that context.
-        let is_allowed =
-            old_context.as_ref().map(|old_context| old_context.is_allowed()).unwrap_or_default();
+        // Read the requested IME permission independently of XIC existence so IM reconnects
+        // after `set_ime_allowed(false)` never re-enable IME on a secure field.
+        let is_allowed = unsafe { (*inner).allowed_windows.contains(window) };
 
         let new_context = {
             let result = unsafe {
@@ -139,8 +139,10 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
             }
             result.map_err(ReplaceImError::ContextCreationFailed)?
         };
-        if unsafe { (*inner).focused_windows.contains(window) } {
-            let _ = new_context.focus(xconn);
+        if is_allowed && unsafe { (*inner).focused_windows.contains(window) } {
+            if let Err(err) = new_context.focus(xconn) {
+                tracing::warn!("failed to focus rebuilt X11 input context: {err:?}");
+            }
         }
         new_contexts.insert(*window, Some(new_context));
     }
@@ -154,7 +156,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
         (*inner).is_destroyed = false;
         (*inner).is_fallback = is_fallback;
     }
-    let _ = xconn.flush_requests();
+    if let Err(err) = xconn.flush_requests() {
+        tracing::warn!("failed to flush rebuilt X11 input contexts: {err:?}");
+    }
     Ok(())
 }
 

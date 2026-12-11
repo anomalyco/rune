@@ -82,8 +82,7 @@ pub fn index_in_scopes(idx: u32, scopes: &[(u32, u32)]) -> bool {
 
 /// Quiet duration after the last UI upload before `Renderer::trim_unused` demotes
 /// `Baseline::Shadow` (`128 B/instance`) to compact `Baseline::Hashes` (`24 B` / 64 instances).
-#[cfg(not(target_arch = "wasm32"))]
-pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Explicit CPU tracking state for what the GPU instance buffer currently holds.
 ///
@@ -101,7 +100,6 @@ pub enum Baseline {
     Shadow {
         instances: Vec<Instance>,
         held_paint: Option<u64>,
-        #[cfg(not(target_arch = "wasm32"))]
         last_used: rune_core::time::Instant,
     },
     /// Compact per-64-instance digests of what the GPU instance buffer holds (`0 B` shadow).
@@ -113,7 +111,6 @@ impl Baseline {
         Self::Shadow {
             instances,
             held_paint,
-            #[cfg(not(target_arch = "wasm32"))]
             last_used: rune_core::time::now(),
         }
     }
@@ -146,7 +143,6 @@ impl Baseline {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_digests(&mut self) -> bool {
         let Self::Hashes { digests, .. } = self else { return false };
         if digests.is_empty() {
@@ -161,15 +157,20 @@ impl Baseline {
     }
 
     /// Shrinks active `Shadow`/`Hashes` during sustained drawing: frees empty vecs and trims
-    /// shadow slack past `max(50%, 256)` over `len.max(256)` down to 25% warm headroom.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// shadow slack past 15% over `len.max(256)` down to 6.25% (`1.0625×`) warm headroom.
     pub fn shrink_if_oversized(&mut self) -> bool {
         match self {
-            Self::Shadow { instances, .. } if instances.is_empty() && instances.capacity() > 0 => { *instances = Vec::new(); true }
+            Self::Shadow { instances, .. } if instances.is_empty() && instances.capacity() > 0 => {
+                *instances = Vec::new();
+                true
+            }
             Self::Shadow { instances, .. } if !instances.is_empty() => {
                 let target = instances.len().max(256);
-                if instances.capacity() <= target.saturating_add((target / 2).max(256)) { return false; }
-                instances.shrink_to(target.saturating_add(target / 4));
+                let max_cap = target.saturating_add(target.saturating_mul(3) / 20);
+                if instances.capacity() <= max_cap {
+                    return false;
+                }
+                instances.shrink_to(target.saturating_add(target >> 4));
                 true
             }
             Self::Hashes { .. } => self.shrink_digests(),
@@ -179,7 +180,6 @@ impl Baseline {
 
     /// Demotes `Shadow` -> `Hashes` when no UI upload has touched the shadow for at least
     /// [`SHADOW_QUIET_AFTER`], leaving active streaming or animating frames untouched.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn demote_if_quiet(&mut self, now: rune_core::time::Instant) -> bool {
         let quiet = matches!(
             self,

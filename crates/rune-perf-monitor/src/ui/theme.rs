@@ -1,14 +1,14 @@
 //! Achromatic dark and light color themes and tabular typography tokens for [`super::PerfPanel`].
 //!
-//! Uses strict vermilion restraint: vermilion appears only on breach status LEDs, frame bar tips
+//! Uses strict vermilion restraint: vermilion appears only on lagging display pace, frame bar tips
 //! strictly above the work budget (`ms > budget`), over-ceiling cap ticks (`ms > ceil`), and the
-//! single verified breach culprit arc and swatch.
+//! greedy minimum culprit set in the Budget Waterfall (plus matching culprit host spans).
 
 use rune::color::srgb_decode;
 use rune::{Color, TextStyle};
 
 /// Outer card corner radius (logical points) shared by all four docked panel layouts.
-pub const CARD_CORNER_RADIUS: f32 = 10.0;
+pub const CARD_CORNER_RADIUS: f32 = 8.0;
 
 const DARK_STAGE_RGB: [u32; 9] = [
     0x2f2f2f, 0x434343, 0x5a5a5a, 0x787878, 0xa4a4a4, 0xdcdcdc, 0x4e4e4e, 0x393939, 0x262626,
@@ -58,9 +58,9 @@ pub struct PerfTheme {
     pub icon_weak: Color,
     /// Keyboard focus outline ring color.
     pub focus_ring: Color,
-    /// Neutral status LED fill when calm or warming.
+    /// Neutral status fill when calm or warming.
     pub led_neutral: Color,
-    /// Muted amber accent for armed trigger, phantom wakes, and climbing memory slope.
+    /// Muted amber accent for armed trigger, phantom wakes, slipping pace, and climbing memory slope.
     pub amber: Color,
     /// Subtle translucent tint above the frame budget line.
     pub chart_over: Color,
@@ -72,7 +72,7 @@ pub struct PerfTheme {
     pub bar_calm: Color,
     /// Top stop of calm frame bars (and solid fill in compact tape charts).
     pub bar_calm_top: Color,
-    /// Breach accent (bottom stop of tips strictly `ms > budget`, cap ticks, culprit arc/LED).
+    /// Breach accent (bottom stop of tips strictly `ms > budget`, cap ticks, culprit waterfall bars).
     pub vermilion: Color,
     /// Top stop of breach frame bar tips (`ms > budget`).
     pub vermilion_top: Color,
@@ -155,32 +155,32 @@ impl PerfTheme {
     /// Default pure achromatic dark palette.
     pub fn dark() -> Self {
         let ink = Color::WHITE;
-        // Shared by `led_neutral` and `bar_calm`: decode it once (`for_dark` runs every render).
         let neutral = srgb_u24(0x7a7a7a, 1.0);
+        let chrome = srgb_u24(0xfafafa, 1.0);
         Self {
             dark: true,
-            bg_base: srgb_u24(0x131313, 1.0),
-            surface_1: srgb_u24(0x1a1a1a, 1.0),
+            bg_base: srgb_u24(0x151515, 1.0),
+            surface_1: srgb_u24(0x1c1c1c, 1.0),
             surface_hover: ink.alpha(0.06),
             surface_press: ink.alpha(0.11),
-            border_base: ink.alpha(0.11),
-            border_weak: ink.alpha(0.07),
-            text_chrome: srgb_u24(0xededed, 1.0),
-            text_muted: srgb_u24(0x9b9b9b, 1.0),
-            text_faint: srgb_u24(0x6e6e6e, 1.0),
+            border_base: ink.alpha(0.095),
+            border_weak: ink.alpha(0.06),
+            text_chrome: chrome,
+            text_muted: srgb_u24(0x9e9e9e, 1.0),
+            text_faint: srgb_u24(0x686868, 1.0),
             icon_weak: ink.alpha(0.45),
             focus_ring: ink.alpha(0.55),
             led_neutral: neutral,
-            amber: srgb_u24(0xe0b868, 1.0),
-            chart_over: ink.alpha(0.028),
-            chart_budget: ink.alpha(0.22),
+            amber: srgb_u24(0xf2cf76, 1.0),
+            chart_over: ink.alpha(0.025),
+            chart_budget: ink.alpha(0.18),
             chart_alloc: ink.alpha(0.36),
             bar_calm: neutral,
             bar_calm_top: srgb_u24(0x9a9a9a, 1.0),
             vermilion: srgb_u24(0xf17471, 1.0),
             vermilion_top: srgb_u24(0xf78e8b, 1.0),
             p995: srgb_u24(0xe8e8e8, 0.92),
-            mem_line: srgb_u24(0xfafafa, 1.0),
+            mem_line: chrome,
             mem_heap: ink.alpha(0.26),
             mem_peak: ink.alpha(0.24),
             mem_rest: ink.alpha(0.52),
@@ -195,25 +195,24 @@ impl PerfTheme {
     /// Default pure achromatic light palette.
     pub fn light() -> Self {
         let ink = Color::BLACK;
-        // Shared by `text_chrome` and `mem_line`: decode it once (`for_dark` runs every render).
         let chrome = srgb_u24(0x161616, 1.0);
         Self {
             dark: false,
-            bg_base: srgb_u24(0xf9f9f9, 1.0),
-            surface_1: srgb_u24(0xf0f0f0, 1.0),
+            bg_base: srgb_u24(0xffffff, 1.0),
+            surface_1: srgb_u24(0xf5f5f5, 1.0),
             surface_hover: ink.alpha(0.05),
             surface_press: ink.alpha(0.10),
-            border_base: ink.alpha(0.12),
-            border_weak: ink.alpha(0.08),
+            border_base: ink.alpha(0.105),
+            border_weak: ink.alpha(0.065),
             text_chrome: chrome,
             text_muted: srgb_u24(0x5c5c5c, 1.0),
-            text_faint: srgb_u24(0x888888, 1.0),
+            text_faint: srgb_u24(0x8a8a8a, 1.0),
             icon_weak: ink.alpha(0.45),
             focus_ring: ink.alpha(0.45),
             led_neutral: srgb_u24(0x808080, 1.0),
-            amber: srgb_u24(0x9a6b1a, 1.0),
+            amber: srgb_u24(0xb48414, 1.0),
             chart_over: ink.alpha(0.025),
-            chart_budget: ink.alpha(0.20),
+            chart_budget: ink.alpha(0.22),
             chart_alloc: ink.alpha(0.30),
             bar_calm: srgb_u24(0x707070, 1.0),
             bar_calm_top: srgb_u24(0x4f4f4f, 1.0),
@@ -231,53 +230,110 @@ impl PerfTheme {
             stages: LIGHT_STAGE_RGB.map(|c| srgb_u24(c, 1.0)),
         }
     }
+
+    /// Elevated neutral surface for chips and hatched bar backgrounds.
+    #[inline]
+    pub(crate) fn surface_2(&self) -> Color {
+        if self.dark {
+            srgb_u24(0x262626, 1.0)
+        } else {
+            srgb_u24(0xeaeaea, 1.0)
+        }
+    }
+
+    /// Stronger hairline for continuous vertical dashed vsync reference lines.
+    #[inline]
+    pub(crate) fn border_strong(&self) -> Color {
+        if self.dark {
+            Color::WHITE.alpha(0.18)
+        } else {
+            Color::BLACK.alpha(0.22)
+        }
+    }
+
+    /// Soft vermilion wash for hatched culprit residual bars.
+    #[inline]
+    pub(crate) fn vermilion_soft(&self) -> Color {
+        self.vermilion.alpha(if self.dark { 0.14 } else { 0.12 })
+    }
+
+    /// High-contrast neutral peak stage bar and Heap composition fill.
+    #[inline]
+    pub(crate) fn stage_peak(&self) -> Color {
+        if self.dark {
+            srgb_u24(0xd6d6d6, 1.0)
+        } else {
+            srgb_u24(0x242424, 1.0)
+        }
+    }
+
+    /// Medium-contrast neutral active stage bar fill.
+    #[inline]
+    pub(crate) fn stage_mid(&self) -> Color {
+        if self.dark {
+            srgb_u24(0x7d7d7d, 1.0)
+        } else {
+            srgb_u24(0x6e6e6e, 1.0)
+        }
+    }
+
+    /// Low-contrast neutral quiet stage bar fill.
+    #[inline]
+    pub(crate) fn stage_low(&self) -> Color {
+        if self.dark {
+            srgb_u24(0x555555, 1.0)
+        } else {
+            srgb_u24(0x9a9a9a, 1.0)
+        }
+    }
+
+    /// 45-degree diagonal hatch stroke color for Native memory and neutral Unattributed bars.
+    #[inline]
+    pub(crate) fn hatch_stroke(&self) -> Color {
+        if self.dark {
+            Color::WHITE.alpha(0.22)
+        } else {
+            Color::BLACK.alpha(0.22)
+        }
+    }
 }
 
 /// Shared sentence-case sans typography styles with OpenType tabular figures (`'tnum' 1`).
 pub(crate) mod typo {
     use super::TextStyle;
 
-    pub const SECTION_TITLE: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).tracking(-0.02);
-    pub const KPI_HERO: TextStyle = TextStyle::new(15.0, 500.0)
+    pub const SECTION_TITLE: TextStyle = TextStyle::new(11.5, 500.0).lh(15.0).tracking(-0.015);
+    pub const PACE_NUM: TextStyle = TextStyle::new(14.5, 500.0)
         .lh(18.0)
-        .tracking(-0.04)
+        .tracking(-0.025)
         .features("'tnum' 1");
-    pub const KPI_TAPE: TextStyle = TextStyle::new(13.0, 500.0)
+    pub const PACE_TAPE: TextStyle = TextStyle::new(13.0, 500.0)
         .lh(16.0)
+        .tracking(-0.025)
+        .features("'tnum' 1");
+    pub const KPI_TAPE_V: TextStyle = TextStyle::new(12.5, 500.0)
+        .lh(14.0)
         .tracking(-0.03)
         .features("'tnum' 1");
-    pub const KPI_TAPE_V: TextStyle = TextStyle::new(13.0, 500.0)
-        .lh(14.0)
-        .tracking(-0.04)
-        .features("'tnum' 1");
-    pub const RING_CENTER_LG: TextStyle = TextStyle::new(14.0, 500.0)
-        .lh(16.0)
-        .tracking(-0.04)
-        .features("'tnum' 1");
-    pub const RING_CENTER_SM: TextStyle = TextStyle::new(12.5, 500.0)
-        .lh(14.0)
-        .tracking(-0.04)
-        .features("'tnum' 1");
-    pub const ROW_LABEL: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0).tracking(-0.02);
-    pub const ROW_LABEL_MED: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0).tracking(-0.02);
-    pub const ROW_LABEL_NARROW: TextStyle = TextStyle::new(10.5, 400.0).lh(13.0).tracking(-0.02);
+    pub const CHIP: TextStyle = TextStyle::new(9.5, 500.0).lh(12.0).tracking(0.04);
+    pub const ROW_LABEL_NARROW: TextStyle = TextStyle::new(10.5, 400.0).lh(13.0).tracking(-0.015);
     pub const ROW_LABEL_NARROW_MED: TextStyle =
-        TextStyle::new(10.5, 500.0).lh(13.0).tracking(-0.02);
+        TextStyle::new(10.5, 500.0).lh(13.0).tracking(-0.015);
     pub const ROW_VALUE: TextStyle = TextStyle::new(11.0, 500.0)
         .lh(14.0)
-        .tracking(-0.03)
+        .tracking(-0.02)
         .features("'tnum' 1");
-    pub const ROW_VALUE_NARROW: TextStyle = TextStyle::new(10.0, 500.0)
+    pub const ROW_VALUE_NARROW: TextStyle = TextStyle::new(10.5, 500.0)
         .lh(13.0)
-        .tracking(-0.03)
+        .tracking(-0.02)
         .features("'tnum' 1");
     pub const META: TextStyle = TextStyle::new(11.0, 400.0)
         .lh(14.0)
-        .tracking(-0.02)
+        .tracking(-0.015)
         .features("'tnum' 1");
     pub const META_MED: TextStyle = TextStyle::new(11.0, 500.0)
         .lh(14.0)
-        .tracking(-0.02)
+        .tracking(-0.015)
         .features("'tnum' 1");
     pub const MICRO: TextStyle = TextStyle::new(10.5, 400.0)
         .lh(13.0)

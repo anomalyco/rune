@@ -88,7 +88,7 @@ impl El {
     /// columns around it), so a long list scrolls instead of running off the window.
     pub fn anchored_fit(self, key: impl Into<String>, side: Side, align: Align, gap: f32) -> Self {
         let mut e = self.anchored(key, side, align, gap);
-        if let Some(a) = e.cold.get_mut_if_some().and_then(|c| c.above.as_mut()) {
+        if let Some(a) = e.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
             a.fit = true;
         }
         e
@@ -121,7 +121,7 @@ impl El {
     /// Keep this [`El::anchored`] overlay at window scale instead of its anchor's zoom, for an
     /// overlay that zooms its own content (or must not zoom). Call it after `anchored`.
     pub fn anchored_unscaled(mut self) -> Self {
-        if let Some(a) = self.cold.get_mut_if_some().and_then(|c| c.above.as_mut()) {
+        if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
             a.unscaled = true;
         }
         self
@@ -130,7 +130,7 @@ impl El {
     /// popper rounds Floating UI's position (`Math.round` on x and y), so a menu under a trigger
     /// at half a point lands where a web menu does. Call it after `anchored`.
     pub fn anchored_round(mut self) -> Self {
-        if let Some(a) = self.cold.get_mut_if_some().and_then(|c| c.above.as_mut()) {
+        if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
             a.round = true;
         }
         self
@@ -141,7 +141,7 @@ impl El {
     /// Negative values clamp to `0.0`; non-finite values (`NaN`, infinity) fall back to `8.0`.
     /// Call it after `anchored`, `anchored_fit`, or `above`.
     pub fn anchored_margin(mut self, margin: f32) -> Self {
-        if let Some(a) = self.cold.get_mut_if_some().and_then(|c| c.above.as_mut()) {
+        if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
             a.margin = sanitize_margin(margin);
         }
         self

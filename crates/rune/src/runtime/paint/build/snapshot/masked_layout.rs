@@ -1,0 +1,522 @@
+//! Scratch constant-mask Taffy layout pass for [`Runtime::frame_snapshot`].
+//!
+//! Whenever the presented tree contains any non-empty unmasked `.secure()` text node (a revealed
+//! secure input, a revealed secure label, or text inside a `.secure()` ancestor), running the
+//! snapshot paint walk on live geometry would leak the revealed secret's character width or line
+//! count through auto-sized boxes, container sizes, and following siblings' coordinates.
+//!
+//! This module clones the retained Taffy `LayoutEngine`, marks every unmasked secure text leaf
+//! dirty, re-solves layout with the constant-length bullet mask (`MULTILINE_SECURE_MASK`) using
+//! uncached `Keep::Secret` shaping, and runs one side-effect-free snapshot paint pass over the
+//! masked geometry before restoring all live layout, text, paint, scroll, and IME state.
+
+use super::*;
+use super::super::*;
+
+/// Masked root-space layout pose for a presented node during [`RuntimeCore::rebuild_masked_snapshot`].
+#[derive(Clone, Copy)]
+pub(in crate::runtime::paint::build) struct MaskedNodePose {
+    pub(in crate::runtime::paint::build) exact: rune_motion::Rect,
+    pub(in crate::runtime::paint::build) snapped: rune_motion::Rect,
+    pub(in crate::runtime::paint::build) anchor: rune_motion::Vec2,
+}
+
+/// Whether `nodes[i]` is a non-empty unmasked `.secure()` text leaf (excluding positioned text)
+/// whose live layout depends on secret plaintext dimensions.
+#[inline]
+pub(super) fn is_unmasked_secure_text(nodes: &[Node], i: usize) -> bool {
+    types::TreeState::node_is_secure_in(nodes, i)
+        && nodes[i].has_unmasked_text_if_secure()
+        && nodes[i]
+            .text()
+            .is_some_and(|t| t.positioned().is_none() && !t.display_str(nodes[i].input.as_deref()).is_empty())
+}
+
+fn taffy_ancestors(nodes: &[Node], parent: Option<usize>) -> impl Iterator<Item = SlotId> + '_ {
+    std::iter::successors(parent, |&p| nodes[p].parent()).map(|p| nodes[p].taffy)
+}
+
+fn node_in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
+    while let Some(p) = nodes[candidate].parent() {
+        if p == root {
+            return true;
+        }
+        candidate = p;
+    }
+    false
+}
+
+fn apply_masked_span_y(nodes: &mut [Node], i: usize) {
+    let Some(parent) = nodes[i].parent() else { return };
+    let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
+    let mut found = None;
+    let mut j = parent + 1;
+    while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= parent) {
+        if j != i && !node_in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
+            found = Some(j);
+            break;
+        }
+        j += 1;
+    }
+    let Some(j) = found else { return };
+    let py = nodes[parent].target[1];
+    let y0 = nodes[j].target[1];
+    let h = (nodes[j].target[3] - y0).max(0.0);
+    let dy = y0 - nodes[i].target[1];
+    nodes[i].local.y = y0 - py;
+    nodes[i].local.h = h;
+    nodes[i].target[1] = y0;
+    nodes[i].target[3] = y0 + h;
+    if dy != 0.0 {
+        let mut k = i + 1;
+        while k < nodes.len() && nodes[k].parent().is_some_and(|p| p >= i) {
+            nodes[k].target[1] += dy;
+            nodes[k].target[3] += dy;
+            k += 1;
+        }
+    }
+}
+
+struct SavedNodeText {
+    index: usize,
+    layout: Option<TextLayout>,
+    elided: Option<Elision>,
+    epoch: u64,
+}
+
+struct MaskedSnapshotGuard<'a> {
+    core: &'a mut RuntimeCore,
+    saved_geom: Vec<(MRect, [f32; 4], [f32; 4])>,
+    saved_text: Vec<SavedNodeText>,
+    saved_inh: Vec<Inh>,
+    saved_inh_clips: Vec<([f32; 4], [f32; 4])>,
+    saved_inh_cold: Vec<InhCold>,
+    saved_turn_scratch: Vec<Turn>,
+    saved_self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+    saved_offset_snap_now: Vec<Option<[f32; 2]>>,
+    saved_row_dy: Vec<f32>,
+    saved_row_h: Vec<f32>,
+    saved_row_mask: Vec<f32>,
+    saved_row_lifts: Vec<(usize, f32)>,
+    saved_scale_frame: Option<AnotherFrame>,
+    saved_drawn: Vec<[f32; 4]>,
+    saved_drawn_scale: Vec<f32>,
+    saved_seen: paint_state::BitVec,
+    saved_unturned_drawn: Vec<([f32; 4], [f32; 4])>,
+    saved_pixel_snap: pixel_snap::Glides,
+    saved_static_scales: HashMap<NodeId, ScaleSettle>,
+    saved_material_fallbacks: Vec<NodeId>,
+    saved_last_anchors: HashMap<NodeId, ([f32; 4], f32, [f32; 4])>,
+    saved_text_rows: HashMap<NodeId, (f32, f32)>,
+    saved_stuck: Vec<[f32; 2]>,
+    saved_sticky_frame: inh::StickyFrameTable,
+    saved_sticky_bands: Vec<(usize, f32)>,
+    saved_ime: (Option<[f32; 4]>, crate::OptionAsAlt, crate::ImePurpose),
+    saved_input_scroll: HashMap<String, f32>,
+}
+
+impl Drop for MaskedSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(rec) = self.core.paint.fast.snapshot.as_deref_mut() {
+            rec.masked_pass = false;
+            rec.masked_poses.clear();
+        }
+        let tree = &mut self.core.tree;
+        for (i, (local, target, inset)) in self.saved_geom.drain(..).enumerate() {
+            if let Some(n) = tree.nodes.get_mut(i) {
+                n.local = local;
+                n.target = target;
+                tree.tables.set_node_inset(n, inset);
+            }
+        }
+        for saved in self.saved_text.drain(..) {
+            if let Some(n) = tree.nodes.get_mut(saved.index) {
+                n.set_text_layout(saved.layout);
+                n.set_elided(saved.elided);
+                n.set_text_epoch(saved.epoch);
+            }
+        }
+        self.core.paint.inh_scratch = std::mem::take(&mut self.saved_inh);
+        self.core.paint.inh_clips = std::mem::take(&mut self.saved_inh_clips);
+        self.core.paint.inh_cold = std::mem::take(&mut self.saved_inh_cold);
+        self.core.paint.turn_scratch = std::mem::take(&mut self.saved_turn_scratch);
+        self.core.paint.self_origin_delta = std::mem::take(&mut self.saved_self_origin_delta);
+        self.core.paint.offset_snap_now = std::mem::take(&mut self.saved_offset_snap_now);
+        self.core.paint.row_dy = std::mem::take(&mut self.saved_row_dy);
+        self.core.paint.row_h = std::mem::take(&mut self.saved_row_h);
+        self.core.paint.row_mask = std::mem::take(&mut self.saved_row_mask);
+        self.core.paint.row_lifts = std::mem::take(&mut self.saved_row_lifts);
+        self.core.paint.scale_frame = self.saved_scale_frame;
+        self.core.paint.drawn = std::mem::take(&mut self.saved_drawn);
+        self.core.paint.drawn_scale = std::mem::take(&mut self.saved_drawn_scale);
+        self.core.paint.seen = std::mem::take(&mut self.saved_seen);
+        self.core.paint.unturned_drawn = std::mem::take(&mut self.saved_unturned_drawn);
+        self.core.paint.pixel_snap = std::mem::take(&mut self.saved_pixel_snap);
+        self.core.paint.static_scales = std::mem::take(&mut self.saved_static_scales);
+        self.core.paint.material_fallbacks = std::mem::take(&mut self.saved_material_fallbacks);
+        self.core.paint.last_anchor_targets = std::mem::take(&mut self.saved_last_anchors);
+        self.core.paint.text_rows = std::mem::take(&mut self.saved_text_rows);
+        self.core.scroll.stuck = std::mem::take(&mut self.saved_stuck);
+        self.core.scroll.sticky_frame = std::mem::take(&mut self.saved_sticky_frame);
+        self.core.scroll.sticky_bands = std::mem::take(&mut self.saved_sticky_bands);
+        (self.core.ime_area, self.core.edit.ime_option_as_alt, self.core.edit.ime_purpose) = self.saved_ime;
+        self.core.edit.input_scroll = std::mem::take(&mut self.saved_input_scroll);
+    }
+}
+
+impl RuntimeCore {
+    /// Whether the currently presented tree contains any non-empty unmasked `.secure()` text leaf.
+    pub(super) fn has_unmasked_secure_text(&self) -> bool {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        (0..present_len).any(|i| is_unmasked_secure_text(&self.tree.nodes, i))
+    }
+
+    /// Recomputes layout on a cloned Taffy engine with every non-empty unmasked `.secure()` leaf
+    /// measured as the constant-length bullet mask (`MULTILINE_SECURE_MASK`), runs one
+    /// side-effect-free snapshot paint pass over the masked geometry, and restores all live state.
+    pub(super) fn rebuild_masked_snapshot(&mut self) {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        if present_len == 0
+            || self.commit.layout.mounted_node_index(self.tree.nodes[0].id.0) != Some(0)
+        {
+            return;
+        }
+
+        let mut taffy = self.commit.layout.clone();
+        for &(i, ref orig) in &self.commit.reuse.above_fit_styles {
+            if i < present_len && taffy.mounted_node_index(self.tree.nodes[i].id.0) == Some(i) {
+                let n = &self.tree.nodes[i];
+                taffy.set_style_and_mark_ancestors(
+                    n.taffy,
+                    orig.clone(),
+                    taffy_ancestors(&self.tree.nodes, n.parent()),
+                );
+            }
+        }
+        for i in 0..present_len {
+            let n = &self.tree.nodes[i];
+            if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref())
+                && taffy.mounted_node_index(n.id.0) == Some(i)
+            {
+                let parent_row = n.parent().is_some_and(|p| {
+                    matches!(
+                        taffy.style(self.tree.nodes[p].taffy).flex_direction(),
+                        FlexDirection::Row | FlexDirection::RowReverse
+                    )
+                });
+                taffy.set_style_and_mark_ancestors(
+                    n.taffy,
+                    fit_room(&fit.1, parent_row),
+                    taffy_ancestors(&self.tree.nodes, n.parent()),
+                );
+            }
+        }
+        let mut any_marked = false;
+        for i in 0..present_len {
+            if is_unmasked_secure_text(&self.tree.nodes, i)
+                && taffy.mounted_node_index(self.tree.nodes[i].id.0) == Some(i)
+            {
+                let n = &self.tree.nodes[i];
+                taffy.mark_dirty_and_ancestors(
+                    n.taffy,
+                    taffy_ancestors(&self.tree.nodes, n.parent()),
+                );
+                any_marked = true;
+            }
+        }
+        if !any_marked {
+            return;
+        }
+
+        let scale = self.env.scale;
+        let content_sizing = self.host.content_sizing;
+        let zoom_k = self.host.zoom.k;
+        let max_limit = self.host.content_limits.1.map(|(w, h)| (w / zoom_k, h / zoom_k));
+        let room = Size {
+            width: if content_sizing.fits_width() {
+                AvailableSpace::MaxContent
+            } else {
+                AvailableSpace::Definite(self.viewport.0)
+            },
+            height: if content_sizing.fits_height() {
+                AvailableSpace::MaxContent
+            } else {
+                AvailableSpace::Definite(self.viewport.1)
+            },
+        };
+        let root_id = self.tree.nodes[0].taffy;
+        let trailing_sizes = crate::runtime::commit::inline::measure_trailing_children(
+            &mut taffy,
+            &self.tree.nodes[..present_len],
+            &self.tree.tables,
+            &mut self.text,
+            scale,
+        );
+        compute_layout_with_trailing_masked(
+            &mut taffy,
+            root_id,
+            room,
+            &self.tree.nodes[..present_len],
+            &self.tree.tables,
+            &mut self.text,
+            scale,
+            &trailing_sizes,
+        );
+        if content_sizing.fits_width()
+            && let Some((max_w, _)) = max_limit
+            && max_w.is_finite()
+            && max_w > 0.0
+            && taffy.box_layout(root_id).size().width >= max_w - 0.5
+        {
+            let mut style = taffy.style(root_id).clone();
+            style.set_width(length(max_w));
+            taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
+            let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
+            compute_layout_with_trailing_masked(
+                &mut taffy,
+                root_id,
+                wrapped_room,
+                &self.tree.nodes[..present_len],
+                &self.tree.tables,
+                &mut self.text,
+                scale,
+                &trailing_sizes,
+            );
+        }
+        let mut refit = false;
+        for i in 0..present_len {
+            let n = &self.tree.nodes[i];
+            if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref())
+                && taffy.mounted_node_index(n.id.0) == Some(i)
+            {
+                let style = fitted(fit.0, &fit.1, taffy.box_layout(n.taffy).size());
+                taffy.set_style_and_mark_ancestors(
+                    n.taffy,
+                    style,
+                    taffy_ancestors(&self.tree.nodes, n.parent()),
+                );
+                refit = true;
+            }
+        }
+        if refit {
+            compute_layout_with_trailing_masked(
+                &mut taffy,
+                root_id,
+                room,
+                &self.tree.nodes[..present_len],
+                &self.tree.tables,
+                &mut self.text,
+                scale,
+                &trailing_sizes,
+            );
+        }
+
+        let preserved_flights: Vec<UnsupportedPaint> = self
+            .paint
+            .fast
+            .snapshot
+            .as_deref()
+            .map(|rec| {
+                rec.diagnostics
+                    .iter()
+                    .filter(|d| d.feature == "text_flight")
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let saved_geom: Vec<(MRect, [f32; 4], [f32; 4])> = self.tree.nodes[..present_len]
+            .iter()
+            .map(|n| (n.local, n.target, self.tree.tables.node_inset(n)))
+            .collect();
+        let saved_inh = std::mem::take(&mut self.paint.inh_scratch);
+        let saved_inh_clips = std::mem::take(&mut self.paint.inh_clips);
+        let saved_inh_cold = std::mem::take(&mut self.paint.inh_cold);
+        let saved_turn_scratch = std::mem::take(&mut self.paint.turn_scratch);
+        let saved_self_origin_delta = std::mem::take(&mut self.paint.self_origin_delta);
+        let saved_offset_snap_now = std::mem::take(&mut self.paint.offset_snap_now);
+        // Clear live growth-row offsets, heights, feather masks, and fold lifts for the masked
+        // pass so revealed `.secure()` nodes inside a `.growth(...)` stack emit settled masked
+        // Taffy heights rather than live revealed `GrowTrack` heights or spring offsets.
+        let saved_row_dy = std::mem::take(&mut self.paint.row_dy);
+        let saved_row_h = std::mem::take(&mut self.paint.row_h);
+        let saved_row_mask = std::mem::take(&mut self.paint.row_mask);
+        let saved_row_lifts = std::mem::take(&mut self.paint.row_lifts);
+        let saved_scale_frame = self.paint.scale_frame.take();
+        let saved_drawn = std::mem::take(&mut self.paint.drawn);
+        let saved_drawn_scale = std::mem::take(&mut self.paint.drawn_scale);
+        let saved_seen = std::mem::take(&mut self.paint.seen);
+        let saved_unturned_drawn = std::mem::take(&mut self.paint.unturned_drawn);
+        let saved_pixel_snap = std::mem::take(&mut self.paint.pixel_snap);
+        let saved_static_scales = self.paint.static_scales.clone();
+        let saved_material_fallbacks = std::mem::take(&mut self.paint.material_fallbacks);
+        let saved_last_anchors = self.paint.last_anchor_targets.clone();
+        let saved_text_rows = self.paint.text_rows.clone();
+        let saved_stuck = std::mem::take(&mut self.scroll.stuck);
+        let saved_sticky_frame = std::mem::take(&mut self.scroll.sticky_frame);
+        let saved_sticky_bands = std::mem::take(&mut self.scroll.sticky_bands);
+        let saved_ime = (self.ime_area, self.edit.ime_option_as_alt, self.edit.ime_purpose);
+        let saved_input_scroll = self.edit.input_scroll.clone();
+
+        let mut guard = MaskedSnapshotGuard {
+            core: self,
+            saved_geom,
+            saved_text: Vec::new(),
+            saved_inh,
+            saved_inh_clips,
+            saved_inh_cold,
+            saved_turn_scratch,
+            saved_self_origin_delta,
+            saved_offset_snap_now,
+            saved_row_dy,
+            saved_row_h,
+            saved_row_mask,
+            saved_row_lifts,
+            saved_scale_frame,
+            saved_drawn,
+            saved_drawn_scale,
+            saved_seen,
+            saved_unturned_drawn,
+            saved_pixel_snap,
+            saved_static_scales,
+            saved_material_fallbacks,
+            saved_last_anchors,
+            saved_text_rows,
+            saved_stuck,
+            saved_sticky_frame,
+            saved_sticky_bands,
+            saved_ime,
+            saved_input_scroll,
+        };
+
+        // Apply masked Taffy geometry to `nodes[..present_len]` (restored on guard drop).
+        let mut span_y = Vec::new();
+        {
+            let tree = &mut guard.core.tree;
+            for i in 0..present_len {
+                let mut l = taffy.box_layout(tree.nodes[i].taffy);
+                if let Some(p) = tree.nodes[i]
+                    .parent()
+                    .filter(|&p| tree.nodes[p].flow() == crate::el::Flow::Rtl && tree.nodes[i].pin() == crate::el::Pin::Flowing)
+                {
+                    l.x = tree.nodes[p].local.w - l.x - l.w;
+                }
+                if tree.nodes[i].flow() == crate::el::Flow::Rtl {
+                    l.inset.swap(0, 2);
+                }
+                tree.nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
+                let (px, py) = tree.nodes[i]
+                    .parent()
+                    .map_or((0.0, 0.0), |p| (tree.nodes[p].target[0], tree.nodes[p].target[1]));
+                let (x, y) = (px + l.x, py + l.y);
+                tree.nodes[i].target = [x, y, x + l.w, y + l.h];
+                tree.tables.set_node_inset(&mut tree.nodes[i], l.inset);
+                if tree.nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
+                    span_y.push(i);
+                }
+            }
+            for i in span_y {
+                apply_masked_span_y(&mut tree.nodes[..present_len], i);
+            }
+        }
+
+        // Re-lay out any non-secure wrapping/truncating/clamped text leaf whose content width
+        // shifted under the masked layout (e.g. a flex-grow sibling next to an auto-sized
+        // revealed `.secure()` field), and re-place inline children.
+        for i in 0..present_len {
+            if is_unmasked_secure_text(&guard.core.tree.nodes, i) {
+                continue;
+            }
+            let Some((width_sensitive, has_inline)) = guard.core.tree.nodes[i]
+                .text_spec()
+                .map(|sp| (sp.wrap || sp.truncate || sp.max_lines > 0, needs_inline_placement(sp)))
+            else {
+                continue;
+            };
+            let (old_local, _, old_ins) = guard.saved_geom[i];
+            let new_ins = guard.core.tree.tables.node_inset(&guard.core.tree.nodes[i]);
+            let old_w = (old_local.w - old_ins[0] - old_ins[2]).max(0.0);
+            let new_w = (guard.core.tree.nodes[i].local.w - new_ins[0] - new_ins[2]).max(0.0);
+            if width_sensitive && (new_w - old_w).abs() > 1e-4 {
+                let n = &guard.core.tree.nodes[i];
+                guard.saved_text.push(SavedNodeText {
+                    index: i,
+                    layout: n.text_layout().cloned(),
+                    elided: n.elided,
+                    epoch: n.text_epoch(),
+                });
+                let RuntimeCore { text, tree, .. } = &mut *guard.core;
+                crate::runtime::commit::relayout::lay_out_text(
+                    text,
+                    &mut tree.nodes[i],
+                    &tree.tables,
+                    new_w,
+                    scale,
+                );
+            }
+            if has_inline {
+                let RuntimeCore { text, tree, .. } = &mut *guard.core;
+                crate::runtime::commit::inline::place_inline_children(
+                    &mut taffy,
+                    text,
+                    &mut tree.nodes[..present_len],
+                    &mut tree.tables,
+                    i,
+                    scale,
+                );
+            }
+        }
+
+        // Build per-node masked poses combining masked Taffy geometry with non-layout `OFFSET`
+        // tracks so `build()` emits every box, clip, caret, selection, ancestor, and sibling from
+        // the constant-mask layout (never from live revealed widths or in-flight FRAME springs).
+        let mut acc_off: Vec<[f32; 2]> = Vec::with_capacity(present_len);
+        let mut masked_poses: Vec<MaskedNodePose> = Vec::with_capacity(present_len);
+        for i in 0..present_len {
+            let n = &guard.core.tree.nodes[i];
+            let parent_off = n.parent().and_then(|p| acc_off.get(p).copied()).unwrap_or([0.0, 0.0]);
+            let own_off = guard
+                .core
+                .scene
+                .get(n.id, prop::OFFSET)
+                .map_or([0.0, 0.0], |v| [v.x, v.y]);
+            let virtual_before = n
+                .parent()
+                .filter(|&p| {
+                    let pn = &guard.core.tree.nodes[p];
+                    pn.virtual_list() && pn.growth.is_some()
+                })
+                .and_then(|p| guard.core.commit.virtuals.get(guard.core.tree.nodes[p].path.as_str()))
+                .filter(|v| v.uses_growth_rows())
+                .map_or(0.0, |v| v.scene_before() as f32);
+            let off = [parent_off[0] + own_off[0], parent_off[1] + own_off[1] - virtual_before];
+            acc_off.push(off);
+            let exact = rune_motion::Rect::new(
+                n.target[0] + off[0],
+                n.target[1] + off[1],
+                n.local.w,
+                n.local.h,
+            );
+            let snapped = rune_motion::snap::snap_rect(exact, scale);
+            let af = guard
+                .core
+                .scene
+                .anchor_frac(n.id)
+                .unwrap_or(rune_motion::Vec2::new(0.5, 0.5));
+            let anchor = rune_motion::Vec2::new(exact.x + af.x * exact.w, exact.y + af.y * exact.h);
+            masked_poses.push(MaskedNodePose { exact, snapped, anchor });
+        }
+
+        if let Some(rec) = guard.core.paint.fast.snapshot.as_deref_mut() {
+            rec.masked_pass = true;
+            rec.masked_poses = masked_poses;
+        }
+        let _ = guard.core.build();
+        if !preserved_flights.is_empty()
+            && let Some(rec) = guard.core.paint.fast.snapshot.as_deref_mut()
+        {
+            rec.diagnostics.extend(preserved_flights);
+        }
+        drop(guard);
+    }
+}

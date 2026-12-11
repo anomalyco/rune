@@ -111,6 +111,25 @@ impl HitState {
         }
     }
 
+    #[inline]
+    pub(in crate::runtime) fn has_present_hits_stamp(&mut self) -> bool {
+        self.grids.get_mut().as_deref().is_some_and(|g| g.present_hits.stamp.is_some())
+    }
+
+    /// Re-stamps cached `present_hits` ID set across twin-buffer swaps when the newly painted
+    /// `hits` slice contains the exact same node IDs, even across a commit (`!was_built`).
+    #[inline]
+    pub(in crate::runtime) fn carry_unchanged_present_hits(&mut self, prev_ptr: *const ()) {
+        let Some(grids) = self.grids.get_mut().as_deref_mut() else { return };
+        let prev_seq = self.prev_hits_seq;
+        let cur_seq = self.grid_seq;
+        let len = self.hits.len();
+        let cur_ptr = self.hits.as_ptr().cast();
+        if grids.present_hits.stamp == Some((prev_seq, len, prev_ptr)) {
+            grids.present_hits.stamp = Some((cur_seq, len, cur_ptr));
+        }
+    }
+
     pub(in crate::runtime) fn clear_grids(&mut self) {
         self.invalidate_grids();
         *self.grids.get_mut() = None;
@@ -253,3 +272,6 @@ mod index_tests;
 
 #[cfg(test)]
 mod presented_cursor_tests;
+
+#[cfg(test)]
+mod register_tests;

@@ -2,9 +2,11 @@
 //! `El::paint_order`, sticky headers, `.raise()`, matched flights, anchored overlays and portals.
 use super::*;
 
+const NONE: u32 = u32::MAX;
+
 impl PaintState {
     #[inline]
-    pub(in crate::runtime) fn layer_paint_order(&self) -> &[usize] {
+    pub(in crate::runtime) fn layer_paint_order(&self) -> &[u32] {
         &self.layer_paint_order
     }
 
@@ -22,7 +24,7 @@ impl PaintState {
 
     #[inline]
     pub(in crate::runtime) fn is_lifted_anchor(&self, i: usize) -> bool {
-        self.lifted_anchors.binary_search(&i).is_ok()
+        u32::try_from(i).is_ok_and(|idx| self.lifted_anchors.binary_search(&idx).is_ok())
     }
 
     #[inline]
@@ -44,10 +46,11 @@ impl PaintState {
     ) {
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
         let n = tree.nodes.len();
+        assert!(n < u32::MAX as usize, "tree exceeds u32::MAX nodes ({n})");
         self.order_first.clear();
-        self.order_first.resize(n + 1, n);
+        self.order_first.resize(n + 1, NONE);
         self.order_next.clear();
-        self.order_next.resize(n, n);
+        self.order_next.resize(n, NONE);
         // Siblings paint by `El::paint_order`, then (with sticky elements about) sticky ones over
         // the rows they're stuck over and anchored overlays and modals over both.
         let rank = |i: usize| {
@@ -67,10 +70,10 @@ impl PaintState {
             };
             (paint_order, place)
         };
-        let prepend = |first: &mut [usize], next: &mut [usize], i: usize| {
+        let prepend = |first: &mut [u32], next: &mut [u32], i: usize| {
             let parent = tree.nodes[i].parent().map_or(0, |p| p + 1);
             next[i] = first[parent];
-            first[parent] = i;
+            first[parent] = i as u32;
         };
         let mut used_ranked = false;
         if tree.has_sticky || tree.has_paint_order {
@@ -78,7 +81,7 @@ impl PaintState {
             for i in (0..n).rev() {
                 let r = rank(i);
                 if r != (0, 0) {
-                    self.order_ranks.push((r, i));
+                    self.order_ranks.push((r, i as u32));
                 }
             }
             if !self.order_ranks.is_empty() {
@@ -89,11 +92,11 @@ impl PaintState {
                 self.order_ranks.sort_unstable();
                 let split = self.order_ranks.partition_point(|&(r, _)| r < (0, 0));
                 for &(_, i) in self.order_ranks[split..].iter().rev() {
-                    prepend(&mut self.order_first, &mut self.order_next, i);
+                    prepend(&mut self.order_first, &mut self.order_next, i as usize);
                 }
                 let mut skip = 0usize;
                 for i in (0..n).rev() {
-                    if self.order_lifted.get(skip) == Some(&i) {
+                    if self.order_lifted.get(skip) == Some(&(i as u32)) {
                         skip += 1;
                     } else {
                         prepend(&mut self.order_first, &mut self.order_next, i);
@@ -101,7 +104,7 @@ impl PaintState {
                 }
                 debug_assert_eq!(skip, self.order_lifted.len());
                 for &(_, i) in self.order_ranks[..split].iter().rev() {
-                    prepend(&mut self.order_first, &mut self.order_next, i);
+                    prepend(&mut self.order_first, &mut self.order_next, i as usize);
                 }
             }
         }
@@ -118,10 +121,11 @@ impl PaintState {
             flying
                 .iter()
                 .filter_map(|(id, _)| tree.node_index.get(id).copied())
-                .filter(|&i| !tree.nodes[i].vis.flight_in_place || is_launched(tree.nodes[i].id)),
+                .filter(|&i| !tree.nodes[i].vis.flight_in_place || is_launched(tree.nodes[i].id))
+                .map(|i| i as u32),
         );
         if tree.has_raise {
-            self.order_lifted.extend((0..n).filter(|&i| tree.nodes[i].vis_flags.raise()));
+            self.order_lifted.extend((0..n).filter(|&i| tree.nodes[i].vis_flags.raise()).map(|i| i as u32));
         }
         self.order_lifted.sort_unstable();
         self.order_lifted.dedup();
@@ -132,7 +136,7 @@ impl PaintState {
         }
         let mut next_pass = 1u32;
         for &r in &self.order_lifted {
-            self.order_lifted_pos[r] = next_pass;
+            self.order_lifted_pos[r as usize] = next_pass;
             next_pass += 1;
         }
         if tree.has_above || tree.has_portal {
@@ -142,31 +146,37 @@ impl PaintState {
             // draws and hit-tests above it.
             self.order_base_rank.clear();
             self.order_base_rank.resize(n, 0);
-            let mut rank_pos = 0usize;
+            let mut rank_pos = 0u32;
             let mut cur = self.order_first[0];
-            while cur < n {
-                self.order_base_rank[cur] = rank_pos;
+            while cur != NONE {
+                let cu = cur as usize;
+                self.order_base_rank[cu] = rank_pos;
                 rank_pos += 1;
-                if self.order_first[cur + 1] < n {
-                    cur = self.order_first[cur + 1];
+                if self.order_first[cu + 1] != NONE {
+                    cur = self.order_first[cu + 1];
                     continue;
                 }
                 loop {
-                    if self.order_next[cur] < n {
-                        cur = self.order_next[cur];
+                    let cu = cur as usize;
+                    if self.order_next[cu] != NONE {
+                        cur = self.order_next[cu];
                         break;
                     }
-                    match tree.nodes[cur].parent() {
-                        Some(parent) => cur = parent,
+                    match tree.nodes[cu].parent() {
+                        Some(parent) => cur = parent as u32,
                         None => {
-                            cur = n;
+                            cur = NONE;
                             break;
                         }
                     }
                 }
             }
             self.order_above.clear();
-            self.order_above.extend((0..n).filter(|&i| tree.nodes[i].above.is_some() || tree.nodes[i].portal_meta().is_some()));
+            self.order_above.extend(
+                (0..n)
+                    .filter(|&i| tree.nodes[i].above.is_some() || tree.nodes[i].portal_meta().is_some())
+                    .map(|i| i as u32),
+            );
             let pass_of = |mut k: usize, pos: &[u32]| -> u32 {
                 loop {
                     if pos[k] != 0 {
@@ -188,7 +198,8 @@ impl PaintState {
             };
             for _ in 0..max_rounds {
                 let mut changed = false;
-                for &i in &self.order_above {
+                for &i_u32 in &self.order_above {
+                    let i = i_u32 as usize;
                     let anchor_dep = tree.nodes[i].above.as_ref().and_then(|a| {
                         crate::runtime::anchor_index_live_in(&tree.nodes, key_index, i, a, &exiting)
                     });
@@ -198,7 +209,7 @@ impl PaintState {
                     for j in anchor_dep.into_iter().chain(owner_dep) {
                         if (pass_of(j, &self.order_lifted_pos), self.order_base_rank[j]) > (pass_of(i, &self.order_lifted_pos), self.order_base_rank[i]) {
                             if self.order_lifted_pos[i] == 0 {
-                                self.lifted_anchors.push(i);
+                                self.lifted_anchors.push(i_u32);
                             }
                             self.order_lifted_pos[i] = next_pass;
                             next_pass += 1;
@@ -226,8 +237,8 @@ impl PaintState {
             if !self.lifted_anchors.is_empty() || !self.order_lifted.is_empty() {
                 let lifted_pos = &self.order_lifted_pos;
                 self.order_lifted.clear();
-                self.order_lifted.extend((0..n).filter(|&i| lifted_pos[i] != 0));
-                self.order_lifted.sort_unstable_by_key(|&i| lifted_pos[i]);
+                self.order_lifted.extend((0..n).filter(|&i| lifted_pos[i] != 0).map(|i| i as u32));
+                self.order_lifted.sort_unstable_by_key(|&i| lifted_pos[i as usize]);
                 self.lifted_anchors.sort_unstable();
                 self.lifted_anchors.dedup();
             }
@@ -235,49 +246,51 @@ impl PaintState {
         self.layer_paint_order.clear();
         for top in std::iter::once(None).chain(self.order_lifted.iter().map(|&r| Some(r))) {
             let mut i = top.unwrap_or(self.order_first[0]);
-            while i < n {
+            while i != NONE {
+                let iu = i as usize;
                 // A flying, raised or lifted-anchor subtree paints in its own pass, not where the tree reaches it.
-                if top == Some(i) || self.order_lifted_pos.get(i).copied().unwrap_or(0) == 0 {
+                if top == Some(i) || self.order_lifted_pos.get(iu).copied().unwrap_or(0) == 0 {
                     self.layer_paint_order.push(i);
-                    if self.order_first[i + 1] < n {
-                        i = self.order_first[i + 1];
+                    if self.order_first[iu + 1] != NONE {
+                        i = self.order_first[iu + 1];
                         continue;
                     }
                 }
                 loop {
                     if top == Some(i) {
-                        i = n;
+                        i = NONE;
                         break;
                     }
-                    if self.order_next[i] < n {
-                        i = self.order_next[i];
+                    let iu = i as usize;
+                    if self.order_next[iu] != NONE {
+                        i = self.order_next[iu];
                         break;
                     }
-                    match tree.nodes[i].parent() {
-                        Some(parent) => i = parent,
+                    match tree.nodes[iu].parent() {
+                        Some(parent) => i = parent as u32,
                         None => {
-                            i = n;
+                            i = NONE;
                             break;
                         }
                     }
                 }
             }
         }
-        if self.layer_paint_order.iter().copied().eq(0..n) {
+        if self.layer_paint_order.iter().copied().eq(0..n as u32) {
             self.layer_paint_order.clear();
             self.lifted_anchors.clear();
         }
     }
 }
 
-fn move_before(first: &mut [usize], next: &mut [usize], parent: usize, e: usize, s: usize, n: usize) {
-    if e == s || next[e] == s {
+fn move_before(first: &mut [u32], next: &mut [u32], parent: usize, e: u32, s: u32) {
+    if e == s || next[e as usize] == s {
         return;
     }
     let (mut prev_e, mut prev_s) = (None, None);
     let (mut found_e, mut found_s) = (false, false);
     let (mut prev, mut cur) = (None, first[parent]);
-    while cur < n {
+    while cur != NONE {
         if cur == e {
             prev_e = prev;
             found_e = true;
@@ -289,31 +302,31 @@ fn move_before(first: &mut [usize], next: &mut [usize], parent: usize, e: usize,
             break;
         }
         prev = Some(cur);
-        cur = next[cur];
+        cur = next[cur as usize];
     }
     if !found_e || !found_s {
         return;
     }
-    let after_e = next[e];
+    let after_e = next[e as usize];
     match prev_e {
-        Some(pe) => next[pe] = after_e,
+        Some(pe) => next[pe as usize] = after_e,
         None => first[parent] = after_e,
     }
-    next[e] = s;
+    next[e as usize] = s;
     match prev_s {
-        Some(ps) => next[ps] = e,
+        Some(ps) => next[ps as usize] = e,
         None => first[parent] = e,
     }
 }
 
 fn place_exit_slots(
-    first: &mut [usize],
-    next: &mut [usize],
+    first: &mut [u32],
+    next: &mut [u32],
     tree: &types::TreeState,
     n: usize,
     rank: &impl Fn(usize) -> (i32, u8),
 ) {
-    let mut placed: Vec<(usize, usize)> = Vec::with_capacity(tree.exit_slots.len());
+    let mut placed: Vec<(u32, u32)> = Vec::with_capacity(tree.exit_slots.len());
     for (&exit_id, &before_id) in &tree.exit_slots {
         let Some(&e) = tree.node_index.get(&exit_id) else { continue };
         let Some(&s) = tree.node_index.get(&before_id) else { continue };
@@ -323,7 +336,7 @@ fn place_exit_slots(
         if (tree.has_sticky || tree.has_paint_order) && rank(e) != rank(s) {
             continue;
         }
-        placed.push((e, s));
+        placed.push((e as u32, s as u32));
     }
     if placed.is_empty() {
         return;
@@ -331,36 +344,37 @@ fn place_exit_slots(
     placed.sort_unstable_by_key(|&(e, _)| e);
     if placed.len() <= 8 {
         for (e, s) in placed {
-            let parent = tree.nodes[e].parent().map_or(0, |p| p + 1);
-            move_before(first, next, parent, e, s, n);
+            let parent = tree.nodes[e as usize].parent().map_or(0, |p| p + 1);
+            move_before(first, next, parent, e, s);
         }
         return;
     }
-    let mut prev = vec![n; n];
+    let mut prev = vec![NONE; n];
     for &head in first.iter().take(n + 1) {
         let mut cur = head;
-        while cur < n {
-            let nxt = next[cur];
-            if nxt < n {
-                prev[nxt] = cur;
+        while cur != NONE {
+            let nxt = next[cur as usize];
+            if nxt != NONE {
+                prev[nxt as usize] = cur;
             }
             cur = nxt;
         }
     }
     for (e, s) in placed {
-        if next[e] == s {
+        let (eu, su) = (e as usize, s as usize);
+        if next[eu] == s {
             continue;
         }
-        let parent = tree.nodes[e].parent().map_or(0, |p| p + 1);
-        let pe = prev[e];
-        let ae = next[e];
-        if pe < n { next[pe] = ae; } else { first[parent] = ae; }
-        if ae < n { prev[ae] = pe; }
-        let ps = prev[s];
-        next[e] = s;
-        prev[e] = ps;
-        prev[s] = e;
-        if ps < n { next[ps] = e; } else { first[parent] = e; }
+        let parent = tree.nodes[eu].parent().map_or(0, |p| p + 1);
+        let pe = prev[eu];
+        let ae = next[eu];
+        if pe != NONE { next[pe as usize] = ae; } else { first[parent] = ae; }
+        if ae != NONE { prev[ae as usize] = pe; }
+        let ps = prev[su];
+        next[eu] = s;
+        prev[eu] = ps;
+        prev[su] = e;
+        if ps != NONE { next[ps as usize] = e; } else { first[parent] = e; }
     }
 }
 

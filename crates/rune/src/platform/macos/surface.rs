@@ -176,9 +176,16 @@ unsafe fn set_wide_color_layer(
     // SAFETY: caller guarantees `layer` is a live `CAMetalLayer` on the main thread, and the
     // CoreGraphics color-space symbols are immutable static constants.
     unsafe {
-        let name = match color_space {
-            wgpu::SurfaceColorSpace::ExtendedSrgb => kCGColorSpaceExtendedSRGB,
-            _ => kCGColorSpaceExtendedLinearSRGB,
+        // Compact 10-bit extended-range formats (`MTLPixelFormatBGR10_XR` = 554 and
+        // `MTLPixelFormatBGR10_XR_sRGB` = 555) always store extended-sRGB gamma-encoded pixels.
+        const MTL_PIXEL_FORMAT_BGR10_XR: usize = 554;
+        const MTL_PIXEL_FORMAT_BGR10_XR_SRGB: usize = 555;
+        let pixel_format: usize = msg_send![layer, pixelFormat];
+        let is_xr = matches!(pixel_format, MTL_PIXEL_FORMAT_BGR10_XR | MTL_PIXEL_FORMAT_BGR10_XR_SRGB);
+        let name = if is_xr || color_space == wgpu::SurfaceColorSpace::ExtendedSrgb {
+            kCGColorSpaceExtendedSRGB
+        } else {
+            kCGColorSpaceExtendedLinearSRGB
         };
         let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: Bool::new(true)];
         if let Some(ext) = CGColorSpace::with_name(Some(name)) {

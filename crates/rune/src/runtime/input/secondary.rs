@@ -140,13 +140,11 @@ impl RuntimeCore {
         text
     }
 
-    /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a direct child),
-    /// excluding dialogs (`"dialog"`) and select listboxes (`"listbox"`).
+    /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a non-modal direct
+    /// child of a wrapper), excluding dialogs (`"dialog"`, `"alertdialog"`) and select listboxes
+    /// (`"listbox"`).
     pub(in crate::runtime) fn is_menu_modal(&self, i: usize) -> bool {
-        let menu = |j: usize| self.tree.nodes.get(j).is_some_and(|n| n.role() == "menu");
-        menu(i) || (i.saturating_add(1)..self.tree.nodes.len())
-            .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
-            .any(|j| self.tree.nodes[j].parent() == Some(i) && menu(j))
+        focus::is_menu_modal_node(&self.tree.nodes, i)
     }
 
     /// The live modal that becomes active if `modal` closes, if any (for nested-modal repost checks).
@@ -342,10 +340,11 @@ impl RuntimeCore {
         let Some(i) = self.live(path) else { return false };
         let n = &self.tree.nodes[i];
         let (Some(input), Some((x, y)), Some(layout)) = (n.input.as_deref(), self.pointer.pos, n.text_layout()) else { return false };
-        if !input.spellcheck || input.edit.is_secure() || self.is_node_read_only(i) { return false; }
+        if !input.spellcheck || input.edit.is_secure() || self.tree.node_is_secure(i) || self.is_node_read_only(i) { return false; }
         let Some([tx, ty]) = self.input_text_point(i, x, y) else { return false };
         let caret = super::input_click::hit(&input.edit, layout.view(), tx, ty, self.env.scale, input.single_line).caret;
-        crate::spell::misspelled_at(&input.edit.text, caret).is_some()
+        crate::spell::misspelled_at(&input.edit.text, caret)
+            .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b))
     }
 
     /// The secondary press went to the browser's own menu: its release opens none of Rune's.

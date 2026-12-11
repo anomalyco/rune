@@ -16,6 +16,7 @@
 //! through it in bounded slices so downstream lines preserve exact multiline delimiter state,
 //! while the oversized line itself reports [`LineStatus::Plain`] with empty runs.
 
+mod auto_doc;
 mod compact;
 mod edit;
 mod query;
@@ -28,6 +29,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{Lang, Wasm};
 
+use auto_doc::AutoDoc;
 use compact::CompactDoc;
 use edit::PlainDoc;
 
@@ -88,6 +90,8 @@ enum CompactFloor {
 enum Engine {
     /// [`Lang::PLAIN`] keeps lightweight line spans with zero lexer memory overhead.
     Plain(PlainDoc),
+    /// [`Lang::AUTO`] universal incremental lexical fallback engine (zero Wasm linear memory).
+    Auto(AutoDoc),
     /// Active translated `@pierre/highlights` live tokenizer instance.
     Live {
         wasm: Box<Wasm>,
@@ -120,6 +124,8 @@ pub struct HighlightSession {
     lang: Lang,
     config: SessionConfig,
     revision: u64,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web_gen_checked: u64,
     engine: Engine,
 }
 
@@ -153,7 +159,26 @@ impl HighlightSession {
 
     /// Creates a new session with explicit [`SessionConfig`] at revision `0`.
     pub fn with_config(lang: Lang, src: &str, config: SessionConfig) -> Self {
-        Self { lang, config, revision: 0, engine: init_engine(lang, src) }
+        Self {
+            lang,
+            config,
+            revision: 0,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            web_gen_checked: crate::web_ready_generation(),
+            engine: init_engine(lang, src),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fallback_auto_for_test(lang: Lang, src: &str) -> Self {
+        Self {
+            lang,
+            config: SessionConfig::default(),
+            revision: 0,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            web_gen_checked: 0,
+            engine: Engine::Auto(AutoDoc::new(src)),
+        }
     }
 
     /// Replaces the entire document inside a fresh lexer instance and bumps [`revision`](Self::revision).
@@ -162,6 +187,10 @@ impl HighlightSession {
     /// overgrown instance, freeing excess linear memory and recovering from `Evicted` or `Faulted`.
     pub fn reset(&mut self, src: &str) {
         self.revision = self.revision.saturating_add(1);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.web_gen_checked = crate::web_ready_generation();
+        }
         self.engine = init_engine(self.lang, src);
     }
 
@@ -170,6 +199,10 @@ impl HighlightSession {
     pub fn reset_with_lang(&mut self, lang: Lang, src: &str) {
         self.lang = lang;
         self.revision = self.revision.saturating_add(1);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.web_gen_checked = crate::web_ready_generation();
+        }
         self.engine = init_engine(lang, src);
     }
 
@@ -177,9 +210,14 @@ impl HighlightSession {
     /// reloads the current text in a fresh instance and bumps [`revision`](Self::revision).
     pub fn set_lang(&mut self, lang: Lang) {
         if self.lang == lang {
+            self.maybe_upgrade_web_engine();
             return;
         }
         self.lang = lang;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.web_gen_checked = crate::web_ready_generation();
+        }
         match &self.engine {
             Engine::Evicted | Engine::Faulted => {
                 self.revision = self.revision.saturating_add(1);
@@ -189,7 +227,7 @@ impl HighlightSession {
                 self.revision = self.revision.saturating_add(1);
                 self.engine = next;
             }
-            Engine::Plain(_) | Engine::Live { .. } => {
+            Engine::Plain(_) | Engine::Auto(_) | Engine::Live { .. } => {
                 let current = self.text();
                 self.revision = self.revision.saturating_add(1);
                 self.engine = init_engine(lang, &current);
@@ -278,7 +316,7 @@ impl HighlightSession {
     pub fn compact(&mut self) -> bool {
         let before_cap = match &self.engine {
             Engine::Live { wasm, .. } => wasm.mem.capacity(),
-            Engine::Plain(_) | Engine::Compact(_) | Engine::Evicted | Engine::Faulted => {
+            Engine::Plain(_) | Engine::Auto(_) | Engine::Compact(_) | Engine::Evicted | Engine::Faulted => {
                 return false;
             }
         };
@@ -303,14 +341,58 @@ impl HighlightSession {
         self.revision
     }
 
-    /// Cache key tag `(LEXER_DIGEST, lang, revision)`.
+    /// Whether this session is temporarily running [`Engine::Auto`] as a web fallback for a
+    /// dedicated language while `highlights.wasm` is loading or unavailable.
+    #[inline]
+    fn is_fallback_auto(&self) -> bool {
+        matches!(self.engine, Engine::Auto(_))
+            && self.lang != Lang::AUTO
+            && self.lang != Lang::PLAIN
+    }
+
+    /// Upgrades an open fallback [`Engine::Auto`] session to [`Engine::Live`] on browser
+    /// `wasm32` once `highlights.wasm` finishes compiling and bumps
+    /// [`crate::web_ready_generation`].
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(super) fn maybe_upgrade_web_engine(&mut self) {
+        if !self.is_fallback_auto() {
+            return;
+        }
+        let ready_gen = crate::web_ready_generation();
+        if ready_gen == 0 || ready_gen == self.web_gen_checked {
+            return;
+        }
+        self.web_gen_checked = ready_gen;
+        let current = self.text();
+        let upgraded = init_engine(self.lang, &current);
+        if matches!(upgraded, Engine::Live { .. }) {
+            self.engine = upgraded;
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
+    pub(super) fn maybe_upgrade_web_engine(&mut self) {}
+
+    /// Cache key tag `(lexer_digest, lang, revision)`.
+    ///
+    /// Uses a distinct fallback digest when a dedicated language is temporarily running the
+    /// [`Lang::AUTO`] fallback engine on browser `wasm32` so stamp-keyed host caches never
+    /// conflate fallback tokens with dedicated lexer output.
     pub fn stamp(&self) -> SessionStamp {
-        SessionStamp { lexer_digest: LEXER_DIGEST, lang: self.lang, revision: self.revision }
+        let lexer_digest = if self.is_fallback_auto() {
+            types::FALLBACK_AUTO_DIGEST
+        } else {
+            LEXER_DIGEST
+        };
+        SessionStamp { lexer_digest, lang: self.lang, revision: self.revision }
     }
 
     pub fn phase(&self) -> SessionPhase {
         match &self.engine {
             Engine::Plain(_) | Engine::Compact(_) => SessionPhase::Ready,
+            Engine::Auto(doc) => doc.phase(),
             Engine::Live { pending: None, .. } => SessionPhase::Ready,
             Engine::Live { pending: Some(c), .. } => {
                 SessionPhase::Pending { next_line: c.next_line, mid_line: c.mid_line }
@@ -321,11 +403,16 @@ impl HighlightSession {
     }
 
     pub fn is_pending(&self) -> bool {
-        matches!(self.engine, Engine::Live { pending: Some(_), .. })
+        match &self.engine {
+            Engine::Auto(doc) => doc.is_pending(),
+            Engine::Live { pending: Some(_), .. } => true,
+            _ => false,
+        }
     }
 
     pub fn next_pending_line(&self) -> Option<usize> {
-        match self.engine {
+        match &self.engine {
+            Engine::Auto(doc) => doc.next_pending_line(),
             Engine::Live { pending: Some(c), .. } => Some(c.next_line),
             _ => None,
         }
@@ -344,6 +431,7 @@ impl HighlightSession {
     pub fn line_count(&self) -> usize {
         match &self.engine {
             Engine::Plain(doc) => doc.lines.len(),
+            Engine::Auto(doc) => doc.line_count(),
             Engine::Live { line_count, .. } => *line_count,
             Engine::Compact(doc) => doc.line_count(),
             Engine::Evicted | Engine::Faulted => 0,
@@ -354,6 +442,7 @@ impl HighlightSession {
     pub fn byte_len(&self) -> usize {
         match &self.engine {
             Engine::Plain(doc) => doc.text.len(),
+            Engine::Auto(doc) => doc.byte_len(),
             Engine::Live { byte_len, .. } => *byte_len,
             Engine::Compact(doc) => doc.byte_len(),
             Engine::Evicted | Engine::Faulted => 0,
@@ -364,6 +453,7 @@ impl HighlightSession {
     pub fn memory_bytes(&self) -> usize {
         match &self.engine {
             Engine::Plain(doc) => doc.memory_bytes(),
+            Engine::Auto(doc) => doc.memory_bytes(),
             Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.mem.capacity(),
             Engine::Compact(doc) => doc.memory_bytes(),
             Engine::Evicted | Engine::Faulted => 0,
@@ -376,7 +466,8 @@ impl HighlightSession {
         let lc = self.line_count();
         let vp_start = viewport_lines.start.min(lc);
         let vp_end = viewport_lines.end.min(lc).max(vp_start);
-        match self.engine {
+        match &self.engine {
+            Engine::Auto(doc) => doc.is_viewport_ready(vp_end),
             Engine::Live { pending: Some(c), .. } => c.next_line >= vp_end,
             Engine::Plain(_) | Engine::Compact(_) | Engine::Live { pending: None, .. } => true,
             Engine::Evicted | Engine::Faulted => false,
@@ -466,7 +557,16 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
     if src.len() > i32::MAX as usize {
         return Engine::Faulted;
     }
-    let mut wasm = Box::new(Wasm::new());
+    if lang == Lang::AUTO {
+        return Engine::Auto(AutoDoc::new(src));
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let Some(wasm) = Wasm::try_new() else {
+        return Engine::Auto(AutoDoc::new(src));
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let wasm = Wasm::new();
+    let mut wasm = Box::new(wasm);
     let initialized = catch_unwind(AssertUnwindSafe(|| {
         let len = src.len() as i32;
         let ptr = wasm.live_stage(len) as u32 as usize;

@@ -1,0 +1,689 @@
+#![forbid(unsafe_code)]
+//! `Renderer`-level lifecycle, format promotion, uber rebind, trim, and per-frame preparation
+//! hooks for the `24 B` compact gray-glyph stream.
+
+use rune_staging::Staging;
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::CompactGlyphPlan;
+#[cfg(not(target_arch = "wasm32"))]
+use super::build::{
+    BuildPoll, CompactGlyphBuildOutput, collect_extra_formats, spawn_compact_glyph_build,
+    take_pipeline_for,
+};
+use super::build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
+use super::gpu::CompactGlyphGpu;
+use super::has_compact_glyph_candidate;
+#[cfg(not(target_arch = "wasm32"))]
+use super::pipeline::publish_compact_glyph_build;
+use super::pipeline::{CompactPrepareOutcome, supports_compact_glyphs};
+use crate::{Instance, Renderer};
+
+impl Renderer {
+    fn apply_compact_lifecycle(&mut self, event: CompactLifecycleEvent) {
+        for effect in self.compact_glyphs.step(event) {
+            match effect {
+                CompactLifecycleEffect::ForgetInstances => self.forget_instances(),
+                #[cfg(not(target_arch = "wasm32"))]
+                CompactLifecycleEffect::DrainWorker(thread) => {
+                    self.compact_glyph_draining.push_and_reap(thread);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_compact_lifecycle_deferred(&mut self, event: CompactLifecycleEvent) {
+        for effect in self.compact_glyphs.step(event) {
+            match effect {
+                CompactLifecycleEffect::ForgetInstances => {
+                    debug_assert!(
+                        false,
+                        "wide_skipped must be repaired before applying deferred compact transition"
+                    );
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                CompactLifecycleEffect::DrainWorker(thread) => {
+                    self.compact_glyph_draining.push_and_reap(thread);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn reset_compact_glyphs_to_inactive(&mut self) {
+        self.apply_compact_lifecycle(CompactLifecycleEvent::ResetToInactive);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reap_compact_glyph_workers(&mut self) {
+        self.compact_glyph_draining.reap_finished();
+    }
+
+    #[inline]
+    pub(crate) fn compact_glyphs_allowed(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !self.compact_glyphs_enabled {
+            return false;
+        }
+        self.vertex_entry == "vs" && !self.compact_glyphs.is_unsupported()
+    }
+
+    pub(crate) fn forget_compact_glyphs(&mut self) {
+        if let Some(cg) = self.compact_glyphs.active_mut() {
+            cg.forget();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_spawn_event(
+        &self,
+        device: &wgpu::Device,
+        primary: wgpu::TextureFormat,
+        additional: Option<wgpu::TextureFormat>,
+        plan: CompactGlyphPlan,
+        preserve_active: bool,
+    ) -> CompactLifecycleEvent {
+        let extra_formats = collect_extra_formats(primary, &self.extra, additional);
+        match spawn_compact_glyph_build(
+            device,
+            self.uber_key,
+            &self.bind_layout,
+            primary,
+            extra_formats,
+            self.frame_wake.clone(),
+            plan,
+        ) {
+            Some(job) if preserve_active => CompactLifecycleEvent::FormatBuildStarted(job),
+            Some(job) => CompactLifecycleEvent::BuildStarted(job),
+            None => CompactLifecycleEvent::Failed,
+        }
+    }
+
+    pub(crate) fn ensure_compact_glyph_extra_format(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_lost = self.is_host_lost_or_terminal_failed();
+        let Some(cg) = self.compact_glyphs.active_mut() else {
+            return;
+        };
+        if cg.try_ensure_extra_cached(device, self.uber_key, format) {
+            return;
+        }
+        // When `wide_skipped` is non-empty, `self.instances` GPU slots are absent and a caller may
+        // immediately invoke `draw_range(pass, format, range)` without an intervening `prepare`.
+        // Build synchronously (never dropping `Active(cg)` or its `wide_skipped_guard`); if
+        // building fails, keep `Active(cg)` intact so the next `prepare` repairs `wide_skipped`.
+        if !cg.wide_skipped.is_empty() {
+            let _ = cg.ensure_extra_format(device, self.uber_key, &self.bind_layout, format);
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if !cg.ensure_extra_format(device, self.uber_key, &self.bind_layout, format) {
+            self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let event = if host_lost {
+                CompactLifecycleEvent::ResetToInactive
+            } else {
+                self.build_spawn_event(
+                    device,
+                    self.format,
+                    Some(format),
+                    CompactGlyphPlan::default(),
+                    true,
+                )
+            };
+            self.apply_compact_lifecycle(event);
+        }
+    }
+
+    pub(crate) fn promote_compact_glyph_format(
+        &mut self,
+        device: &wgpu::Device,
+        old_format: wgpu::TextureFormat,
+        new_format: wgpu::TextureFormat,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_lost = self.is_host_lost_or_terminal_failed();
+        let Some(cg) = self.compact_glyphs.active_mut() else {
+            return;
+        };
+        if cg.try_promote_cached(device, self.uber_key, new_format) {
+            return;
+        }
+        // When `wide_skipped` is non-empty, `self.instances` GPU slots are absent and a caller may
+        // draw into `new_format` without an intervening `prepare`. Promote synchronously so
+        // `pipeline_for(new_format)` stays valid (keeping `Active(cg)` intact on failure so the
+        // next `prepare` repairs `wide_skipped` cleanly).
+        if !cg.wide_skipped.is_empty() {
+            if !cg.promote_format(device, self.uber_key, &self.bind_layout, new_format) {
+                self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
+            }
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = old_format;
+            if !cg.promote_format(device, self.uber_key, &self.bind_layout, new_format) {
+                self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let event = if host_lost {
+                CompactLifecycleEvent::ResetToInactive
+            } else {
+                self.build_spawn_event(
+                    device,
+                    new_format,
+                    Some(old_format),
+                    CompactGlyphPlan::default(),
+                    false,
+                )
+            };
+            self.apply_compact_lifecycle(event);
+        }
+    }
+
+    pub(crate) fn rebind_compact_glyphs_for_uber(&mut self, device: &wgpu::Device) {
+        let supported = supports_compact_glyphs(device);
+        if !supported {
+            self.apply_compact_lifecycle(CompactLifecycleEvent::UberChanged { supported: false });
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_lost = self.is_host_lost_or_terminal_failed();
+        #[cfg(not(target_arch = "wasm32"))]
+        let was_active_building = matches!(
+            self.compact_glyphs,
+            CompactGlyphState::ActiveBuilding { .. }
+        );
+        let rebound_cached = self.compact_glyphs.active_mut().map(|cg| {
+            cg.try_rebind_cached(
+                device,
+                self.uber_key,
+                &self.bind_layout,
+                self.format,
+                &self.extra,
+            )
+        });
+        let next_event = match rebound_cached {
+            Some(true) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    was_active_building.then_some(CompactLifecycleEvent::FormatBuildFinished)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    None
+                }
+            }
+            Some(false) => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let ok = self.compact_glyphs.active_mut().is_some_and(|cg| {
+                        cg.rebuild_for_uber(
+                            device,
+                            self.uber_key,
+                            &self.bind_layout,
+                            self.format,
+                            &self.extra,
+                        )
+                    });
+                    (!ok).then_some(CompactLifecycleEvent::Failed)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    Some(if host_lost {
+                        CompactLifecycleEvent::ResetToInactive
+                    } else {
+                        self.build_spawn_event(
+                            device,
+                            self.format,
+                            None,
+                            CompactGlyphPlan::default(),
+                            false,
+                        )
+                    })
+                }
+            }
+            None => Some(CompactLifecycleEvent::UberChanged { supported: true }),
+        };
+        if let Some(event) = next_event {
+            self.apply_compact_lifecycle(event);
+        }
+    }
+
+    pub(crate) fn trim_compact_glyph_cpu_shadow(
+        &mut self,
+        quiet_now: Option<rune_core::time::Instant>,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.compact_glyph_draining.reap_finished();
+        match &mut self.compact_glyphs {
+            CompactGlyphState::Active(cg) => cg.trim_cpu_shadow(quiet_now),
+            #[cfg(not(target_arch = "wasm32"))]
+            CompactGlyphState::ActiveBuilding { gpu, building } => {
+                gpu.trim_cpu_shadow(quiet_now);
+                building.plan.shrink_oversized();
+            }
+            CompactGlyphState::Inactive(plan) => plan.shrink_oversized(),
+            #[cfg(not(target_arch = "wasm32"))]
+            CompactGlyphState::Building(job) => job.plan.shrink_oversized(),
+            CompactGlyphState::Unsupported => {}
+        }
+    }
+
+    pub(crate) fn shrink_compact_glyphs_if_oversized(&mut self, device: &wgpu::Device) -> bool {
+        let Some(cg) = self.compact_glyphs.active_mut() else {
+            return false;
+        };
+        cg.shrink_gpu_buffers_if_oversized(device)
+    }
+
+    /// Test-only: waits for any in-flight native background compact-glyph pipeline build thread
+    /// to finish so the next `prepare` deterministically promotes `Building`/`ActiveBuilding`.
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    pub fn wait_compact_glyphs(&mut self) {
+        match &mut self.compact_glyphs {
+            CompactGlyphState::Building(job) => job.join_worker(),
+            CompactGlyphState::ActiveBuilding { building, .. } => building.join_worker(),
+            CompactGlyphState::Inactive(_)
+            | CompactGlyphState::Active(_)
+            | CompactGlyphState::Unsupported => {}
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_built_pipelines(
+        &self,
+        device: &wgpu::Device,
+        built: &CompactGlyphBuildOutput,
+    ) -> Option<(
+        wgpu::RenderPipeline,
+        Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    )> {
+        let primary_pipe = take_pipeline_for(device, self.uber_key, self.format, built)?;
+        let mut extra_pipes = Vec::with_capacity(self.extra.len());
+        for &(fmt, _) in &self.extra {
+            if fmt == self.format || extra_pipes.iter().any(|(f, _)| *f == fmt) {
+                continue;
+            }
+            let p = take_pipeline_for(device, self.uber_key, fmt, built)?;
+            extra_pipes.push((fmt, p));
+        }
+        Some((primary_pipe, extra_pipes))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_compact_glyph_build(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &Staging,
+        instances: &[Instance],
+        built: CompactGlyphBuildOutput,
+    ) -> CompactPrepareOutcome {
+        let mut plan = match &mut self.compact_glyphs {
+            CompactGlyphState::Building(job) => std::mem::take(&mut job.plan),
+            _ => CompactGlyphPlan::default(),
+        };
+        if built.uber_key != self.uber_key {
+            let supported = supports_compact_glyphs(device);
+            self.apply_compact_lifecycle(CompactLifecycleEvent::UberChanged { supported });
+            if let CompactGlyphState::Inactive(dst) = &mut self.compact_glyphs {
+                plan.clear();
+                *dst = plan;
+            }
+            return CompactPrepareOutcome::empty();
+        }
+        publish_compact_glyph_build(
+            device,
+            built.uber_key,
+            &built.base,
+            (built.primary.0, &built.primary.1),
+            &built.extra,
+        );
+        if let Some((primary_pipe, extra_pipes)) = self.collect_built_pipelines(device, &built) {
+            let mut cg = CompactGlyphGpu::from_parts(
+                device,
+                built.base.style_bgl,
+                self.format,
+                primary_pipe,
+                extra_pipes,
+            );
+            cg.plan = plan;
+            cg.plan.pack(instances);
+            let (uploaded_glyphs, uploaded_style_bytes) = cg.upload_delta_from(device, staging, 0);
+            self.apply_compact_lifecycle(CompactLifecycleEvent::Activated(Box::new(cg)));
+            return CompactPrepareOutcome {
+                uploaded_glyphs,
+                uploaded_style_bytes,
+                deferred_event: None,
+            };
+        }
+        if self.is_host_lost_or_terminal_failed() {
+            self.apply_compact_lifecycle(CompactLifecycleEvent::ResetToInactive);
+            return CompactPrepareOutcome::empty();
+        }
+        let event = self.build_spawn_event(device, self.format, None, plan, false);
+        self.apply_compact_lifecycle(event);
+        CompactPrepareOutcome::empty()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_active_compact_glyph_build(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &Staging,
+        instances: &[Instance],
+        first_dirty: usize,
+        built: CompactGlyphBuildOutput,
+    ) -> CompactPrepareOutcome {
+        if built.uber_key != self.uber_key {
+            if let Some(cg) = self.compact_glyphs.active_mut() {
+                cg.clear_plan_preserving_skipped();
+            }
+            return CompactPrepareOutcome {
+                uploaded_glyphs: 0,
+                uploaded_style_bytes: 0,
+                deferred_event: Some(CompactLifecycleEvent::UberChanged {
+                    supported: supports_compact_glyphs(device),
+                }),
+            };
+        }
+        publish_compact_glyph_build(
+            device,
+            built.uber_key,
+            &built.base,
+            (built.primary.0, &built.primary.1),
+            &built.extra,
+        );
+        if let Some((primary_pipe, extra_pipes)) = self.collect_built_pipelines(device, &built) {
+            if let Some(cg) = self.compact_glyphs.active_mut() {
+                cg.style_bgl = built.base.style_bgl;
+                cg.style_bind_group =
+                    CompactGlyphGpu::style_bind(device, &cg.style_bgl, &cg.style_buffer);
+                cg.pipeline_format = self.format;
+                cg.pipeline = primary_pipe;
+                cg.extra_pipelines = extra_pipes;
+            }
+            self.apply_compact_lifecycle(CompactLifecycleEvent::FormatBuildFinished);
+            if let Some(cg) = self.compact_glyphs.active_mut() {
+                let retained_glyphs = cg.plan.pack_from(instances, first_dirty);
+                let (uploaded_glyphs, uploaded_style_bytes) =
+                    cg.upload_delta_from(device, staging, retained_glyphs);
+                return CompactPrepareOutcome {
+                    uploaded_glyphs,
+                    uploaded_style_bytes,
+                    deferred_event: None,
+                };
+            }
+            return CompactPrepareOutcome::empty();
+        }
+        if let Some(cg) = self.compact_glyphs.active_mut() {
+            cg.clear_plan_preserving_skipped();
+        }
+        let deferred_event = if self.is_host_lost_or_terminal_failed() {
+            Some(CompactLifecycleEvent::ResetToInactive)
+        } else {
+            Some(self.build_spawn_event(
+                device,
+                self.format,
+                None,
+                CompactGlyphPlan::default(),
+                false,
+            ))
+        };
+        CompactPrepareOutcome {
+            uploaded_glyphs: 0,
+            uploaded_style_bytes: 0,
+            deferred_event,
+        }
+    }
+
+    /// Plans and uploads the `24 B` compact gray-glyph stream for `instances`.
+    ///
+    /// On a `DevicePipelineCache` hit, [`CompactGlyphGpu`] constructs immediately with zero
+    /// compilation cost. On a cache miss on native targets, pipeline compilation runs off the UI
+    /// thread (`CompactGlyphState::Building` / `ActiveBuilding`) while frames fall back cleanly
+    /// to the pixel-identical wide `128 B` stream, notifying `frame_wake` on completion.
+    pub(crate) fn prepare_compact_glyphs(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &Staging,
+        instances: &[Instance],
+        allow_compact: bool,
+        first_dirty: usize,
+    ) -> CompactPrepareOutcome {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.compact_glyph_draining.reap_finished();
+        if !allow_compact || !self.compact_glyphs_allowed() {
+            if let Some(cg) = self.compact_glyphs.active_mut() {
+                cg.clear_plan_preserving_skipped();
+            }
+            return CompactPrepareOutcome::empty();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let active_poll =
+            if let CompactGlyphState::ActiveBuilding { building, .. } = &mut self.compact_glyphs {
+                Some(building.poll())
+            } else {
+                None
+            };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(poll_res) = active_poll {
+            return match poll_res {
+                BuildPoll::Pending => {
+                    if let Some(cg) = self.compact_glyphs.active_mut() {
+                        cg.clear_plan_preserving_skipped();
+                    }
+                    CompactPrepareOutcome {
+                        uploaded_glyphs: 0,
+                        uploaded_style_bytes: 0,
+                        deferred_event: Some(CompactLifecycleEvent::DemoteActiveToBuilding),
+                    }
+                }
+                BuildPoll::Failed => {
+                    if let Some(cg) = self.compact_glyphs.active_mut() {
+                        cg.clear_plan_preserving_skipped();
+                    }
+                    CompactPrepareOutcome {
+                        uploaded_glyphs: 0,
+                        uploaded_style_bytes: 0,
+                        deferred_event: Some(CompactLifecycleEvent::Failed),
+                    }
+                }
+                BuildPoll::Ready(built) => self.finish_active_compact_glyph_build(
+                    device,
+                    staging,
+                    instances,
+                    first_dirty,
+                    built,
+                ),
+            };
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let poll_res = if let CompactGlyphState::Building(job) = &mut self.compact_glyphs {
+            Some(job.poll())
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(poll_res) = poll_res {
+            return match poll_res {
+                BuildPoll::Pending => CompactPrepareOutcome::empty(),
+                BuildPoll::Failed => {
+                    self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
+                    CompactPrepareOutcome::empty()
+                }
+                BuildPoll::Ready(built) => {
+                    self.finish_compact_glyph_build(device, staging, instances, built)
+                }
+            };
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_lost = self.is_host_lost_or_terminal_failed();
+        enum InactiveStep {
+            Stay,
+            Event(CompactLifecycleEvent),
+            Activated {
+                gpu: Box<CompactGlyphGpu>,
+                uploaded_glyphs: u64,
+                uploaded_style_bytes: u64,
+            },
+        }
+        let inactive_step = if let CompactGlyphState::Inactive(scratch) = &mut self.compact_glyphs {
+            if !has_compact_glyph_candidate(instances) {
+                Some(InactiveStep::Stay)
+            } else {
+                scratch.pack(instances);
+                if scratch.is_empty() {
+                    Some(InactiveStep::Stay)
+                } else if !supports_compact_glyphs(device) {
+                    Some(InactiveStep::Event(CompactLifecycleEvent::Failed))
+                } else if let Some(mut cg) = CompactGlyphGpu::try_new_cached(
+                    device,
+                    self.uber_key,
+                    &self.bind_layout,
+                    self.format,
+                    &self.extra,
+                ) {
+                    std::mem::swap(&mut cg.plan, scratch);
+                    let (uploaded_glyphs, uploaded_style_bytes) =
+                        cg.upload_delta_from(device, staging, 0);
+                    Some(InactiveStep::Activated {
+                        gpu: Box::new(cg),
+                        uploaded_glyphs,
+                        uploaded_style_bytes,
+                    })
+                } else {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        if let Some(mut cg) = CompactGlyphGpu::try_new(
+                            device,
+                            self.uber_key,
+                            &self.bind_layout,
+                            self.format,
+                            &self.extra,
+                        ) {
+                            std::mem::swap(&mut cg.plan, scratch);
+                            let (uploaded_glyphs, uploaded_style_bytes) =
+                                cg.upload_delta_from(device, staging, 0);
+                            Some(InactiveStep::Activated {
+                                gpu: Box::new(cg),
+                                uploaded_glyphs,
+                                uploaded_style_bytes,
+                            })
+                        } else {
+                            Some(InactiveStep::Event(CompactLifecycleEvent::Failed))
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if host_lost {
+                            scratch.clear();
+                            Some(InactiveStep::Stay)
+                        } else {
+                            let plan = std::mem::take(scratch);
+                            let extra_formats =
+                                collect_extra_formats(self.format, &self.extra, None);
+                            let event = match spawn_compact_glyph_build(
+                                device,
+                                self.uber_key,
+                                &self.bind_layout,
+                                self.format,
+                                extra_formats,
+                                self.frame_wake.clone(),
+                                plan,
+                            ) {
+                                Some(job) => CompactLifecycleEvent::BuildStarted(job),
+                                None => CompactLifecycleEvent::Failed,
+                            };
+                            Some(InactiveStep::Event(event))
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(step) = inactive_step {
+            return match step {
+                InactiveStep::Stay => CompactPrepareOutcome::empty(),
+                InactiveStep::Event(event) => {
+                    self.apply_compact_lifecycle(event);
+                    CompactPrepareOutcome::empty()
+                }
+                InactiveStep::Activated {
+                    gpu,
+                    uploaded_glyphs,
+                    uploaded_style_bytes,
+                } => {
+                    self.apply_compact_lifecycle(CompactLifecycleEvent::Activated(gpu));
+                    CompactPrepareOutcome {
+                        uploaded_glyphs,
+                        uploaded_style_bytes,
+                        deferred_event: None,
+                    }
+                }
+            };
+        }
+        if let CompactGlyphState::Active(cg) = &mut self.compact_glyphs {
+            #[cfg(target_arch = "wasm32")]
+            if !cg.try_reconcile_extra_cached(device, self.uber_key, self.format, &self.extra)
+                && !cg.reconcile_extra_formats(
+                    device,
+                    self.uber_key,
+                    &self.bind_layout,
+                    self.format,
+                    &self.extra,
+                )
+            {
+                cg.clear_plan_preserving_skipped();
+                return CompactPrepareOutcome {
+                    uploaded_glyphs: 0,
+                    uploaded_style_bytes: 0,
+                    deferred_event: Some(CompactLifecycleEvent::Failed),
+                };
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !cg.try_reconcile_extra_cached(device, self.uber_key, self.format, &self.extra) {
+                cg.clear_plan_preserving_skipped();
+                let deferred_event = if host_lost {
+                    Some(CompactLifecycleEvent::ResetToInactive)
+                } else {
+                    let extra_formats = collect_extra_formats(self.format, &self.extra, None);
+                    match spawn_compact_glyph_build(
+                        device,
+                        self.uber_key,
+                        &self.bind_layout,
+                        self.format,
+                        extra_formats,
+                        self.frame_wake.clone(),
+                        CompactGlyphPlan::default(),
+                    ) {
+                        Some(job) => Some(CompactLifecycleEvent::BuildStarted(job)),
+                        None => Some(CompactLifecycleEvent::Failed),
+                    }
+                };
+                return CompactPrepareOutcome {
+                    uploaded_glyphs: 0,
+                    uploaded_style_bytes: 0,
+                    deferred_event,
+                };
+            }
+            let retained_glyphs = cg.plan.pack_from(instances, first_dirty);
+            let (uploaded_glyphs, uploaded_style_bytes) =
+                cg.upload_delta_from(device, staging, retained_glyphs);
+            return CompactPrepareOutcome {
+                uploaded_glyphs,
+                uploaded_style_bytes,
+                deferred_event: None,
+            };
+        }
+        CompactPrepareOutcome::empty()
+    }
+}

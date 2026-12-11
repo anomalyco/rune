@@ -84,12 +84,16 @@ mod draw_triangle_pinned_tests;
 #[cfg(test)]
 mod external_gpu_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod block_image_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_p3_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_plain_view_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 #[path = "render/native_surface_tests.rs"]
 mod native_surface;
 #[cfg(test)]
@@ -115,7 +119,7 @@ pub use device::{
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use device::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+pub(crate) use device::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
 #[cfg(target_os = "linux")]
 pub(crate) use device::set_linux_display_handle;
 pub(crate) use device::{choose_gpu_backend, discard_prewarm};
@@ -146,6 +150,8 @@ pub use rune_render::CLIP_WGSL;
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
 pub use rune_render::DXBC_PINNED_KINDS;
+#[doc(hidden)]
+pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
@@ -160,6 +166,7 @@ pub use rune_render::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render::PINNED_KINDS;
 pub use rune_render::PrewarmEffects;
+pub use rune_render::RenderTier;
 pub use rune_render::RendererKind;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(unused_imports))]
@@ -171,7 +178,8 @@ pub(crate) use rune_render::corner_extent;
 pub(crate) use rune_render::damage_restore_via_copy;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
-#[cfg(any(target_os = "windows", test))]
+pub(crate) use rune_render::PaintSurfaceDraw;
+#[cfg(all(feature = "media", any(target_os = "windows", test)))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub(crate) use rune_render::isolated_surfaces;
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,6 +195,9 @@ pub use rune_render::pinned_wgsl_blake3;
 pub use rune_render::precompiled_misses;
 #[cfg(feature = "frame-profile")]
 pub(crate) use rune_render::report_pinned;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render::uber_shader_identity;
@@ -214,8 +225,8 @@ pub use rune_render::{
 };
 #[allow(unused_imports)]
 pub(crate) use rune_render::{
-    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, ElementShaderDraw, Globals, INSTANCE_WORDS, KeptDraw, LAYER_MASK_PARAM,
-    LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerMaskDraw,
+    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, DropShadowEntry, ElementShaderDraw, ElementShaderTexture, Globals, INSTANCE_WORDS, KeptDraw, LAYER_DROP_SHADOW_PARAM, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM, MAX_DROP_SHADOWS, MAX_SHADER_TEXTURES,
+    LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,
     ShaderError, UploadPrefixProof, affine_bounds, can_tile_cache_bounds, effect_mark, end_layer,
@@ -238,6 +249,20 @@ pub mod metal {
     pub use crate::gpu::metal::{
         Obj, Owner, raw_device, signal_event_on_finish, texture_from_raw, wait_for_event,
     };
+}
+
+/// Classifies an attached GPU adapter into [`RenderTier::HardwareGpu`] or
+/// [`RenderTier::SoftwareGpu`] using its actual adapter identity (never OS heuristics or
+/// remote-session transport).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn render_tier_for_adapter(info: &wgpu::AdapterInfo) -> RenderTier {
+    #[cfg(not(target_arch = "wasm32"))]
+    let software = crate::gpu::pick::is_software_info(info);
+    #[cfg(target_arch = "wasm32")]
+    let software = crate::gpu::fallback::is_software_adapter(info)
+        || crate::gpu::present_policy::is_dx12_warp(info);
+    RenderTier::for_gpu(software)
 }
 
 /// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, or browser

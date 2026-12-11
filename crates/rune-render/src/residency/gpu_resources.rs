@@ -347,18 +347,21 @@ impl Renderer {
 
         let images = out.kind_mut(GpuResourceKind::ImageAtlas);
         images.add(texture_logical_bytes(&self.stand_in), 1);
-        for (tex, _) in self.images.iter().flatten() {
+        self.for_each_unique_image_texture(|_, tex| {
             images.add(texture_logical_bytes(tex), 1);
-        }
+        });
 
-        let native = out.kind_mut(GpuResourceKind::NativeSurfaces);
-        if let Some(sr) = &self.surfaces {
-            let r = sr.residency();
-            native.add(r.allocated_bytes, r.allocations);
-        }
-        if let Some(imp) = &self.surface_importer {
-            let r = imp.residency();
-            native.add(r.allocated_bytes, r.allocations);
+        #[cfg(feature = "media")]
+        {
+            let native = out.kind_mut(GpuResourceKind::NativeSurfaces);
+            if let Some(sr) = &self.surfaces {
+                let r = sr.residency();
+                native.add(r.allocated_bytes, r.allocations);
+            }
+            if let Some(imp) = &self.surface_importer {
+                let r = imp.residency();
+                native.add(r.allocated_bytes, r.allocations);
+            }
         }
 
         let st = self.uploads.staging_residency();

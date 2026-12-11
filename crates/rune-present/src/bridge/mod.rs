@@ -76,6 +76,7 @@ pub struct FallbackPose {
     pub opacity: f32,
     pub scroll_delta: Vec2,
     pub force_isolated: bool,
+    pub has_active_motion: bool,
 }
 
 /// Snapshot of the last committed per-layer properties used to emit minimal incremental patches
@@ -206,6 +207,14 @@ pub struct PresentBridge {
     has_base_stream: bool,
     /// Open capture stack slot (at most one: nested retained layers fall back cleanly).
     pub open_capture: Option<OpenRetainedCapture>,
+    /// Retained layer ids whose fallback slice replay was rejected this frame and must paint fresh
+    /// with their live pose baked through `RigidGlide` on the same-frame retry pass.
+    pub fallback_fresh_ids: Vec<(RetainedLayerId, FallbackReason)>,
+    /// Set when a late retained fallback rejects stale slice replay and requests a same-frame retry.
+    pub retry_fallback_build: bool,
+    /// Active fallback capture whose live pose was baked directly into `build()` (`(node_index,
+    /// gliding, scroll_delta, scroll_moving)`).
+    pub open_fallback_baked: Option<(usize, bool, Vec2, bool)>,
     /// Per-build scratch of captured eligible + fallback layers.
     pub frame_captures: Vec<CapturedLayer>,
     /// `inst_start` positions drained during the current `build()`.
@@ -350,6 +359,9 @@ impl PresentBridge {
             built_this_frame: false,
             has_base_stream: false,
             open_capture: None,
+            fallback_fresh_ids: Vec::new(),
+            retry_fallback_build: false,
+            open_fallback_baked: None,
             frame_captures: Vec::new(),
             drained_z_slots: Vec::new(),
             chrome_paint_spans: Vec::new(),
@@ -503,6 +515,9 @@ impl PresentBridge {
         overlay_hits: &mut Vec<[f32; 4]>,
     ) {
         self.open_capture = None;
+        self.fallback_fresh_ids.clear();
+        self.retry_fallback_build = false;
+        self.open_fallback_baked = None;
         self.frame_captures.clear();
         self.drained_z_slots.clear();
         self.chrome_paint_spans.clear();
@@ -518,6 +533,20 @@ impl PresentBridge {
             core::mem::swap(overlay_hits, &mut self.base_overlay_hits);
             self.has_base_stream = false;
         }
+    }
+
+    /// Clears per-pass capture scratch before a same-frame fresh fallback paint retry while
+    /// preserving `fallback_fresh_ids`.
+    #[inline]
+    pub fn reset_retry_pass(&mut self) {
+        self.open_capture = None;
+        self.open_fallback_baked = None;
+        self.frame_captures.clear();
+        self.drained_z_slots.clear();
+        self.chrome_paint_spans.clear();
+        self.chrome_pose_dirty = false;
+        self.last_applied_chrome = None;
+        self.retry_fallback_build = false;
     }
 
     /// Clears `built_this_frame` and returns whether `build()` already ran and composited this turn.

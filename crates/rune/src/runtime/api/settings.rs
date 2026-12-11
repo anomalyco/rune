@@ -107,6 +107,8 @@ impl<S: 'static> Runtime<S> {
         pub fn script_fallback(script: impl Into<crate::ScriptTag>) -> &[String];
         /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
         pub fn srgb_blend() -> bool;
+        /// Requested wide-color drawable depth ([`crate::WideColorDepth::Float16`] by default).
+        pub fn wide_color_depth() -> crate::WideColorDepth;
         /// Whether animated raster images drawn in this runtime are currently paused (`false` by
         /// default).
         pub fn animated_images_paused() -> bool;
@@ -137,6 +139,10 @@ impl<S: 'static> Runtime<S> {
         /// [`EdrHeadroom::SDR`](crate::EdrHeadroom::SDR) (`1.0`) on SDR displays, unsupported
         /// platforms, and headless runs until set with [`Self::set_edr_headroom`].
         pub fn edr_headroom() -> crate::EdrHeadroom;
+        /// Window-scoped settled rendering tier backing this runtime, or `None` while probing /
+        /// pending CPU-first handover or in an unclassified headless/web runtime, matching
+        /// [`Cx::render_tier`](crate::Cx::render_tier).
+        pub fn render_tier() -> Option<crate::RenderTier>;
     }
 
     runtime_core_forwarders! { @host
@@ -265,6 +271,26 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         pub fn set_renderer_kind(kind: crate::RendererKind);
+        /// Sets the window-scoped settled rendering tier reported by [`Cx::render_tier`] and
+        /// [`Self::render_tier`] for headless tests or hosts, marking the view and its memos dirty
+        /// once on a real transition. Defaults to `None` (pending / unclassified).
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, RenderTier, Runtime, el};
+        /// let mut rt = Runtime::new(
+        ///     (),
+        ///     |_: &(), cx: &mut Cx<()>| {
+        ///         if cx.render_tier().is_some_and(RenderTier::is_software) { el() } else { el().blur(8.0) }
+        ///     },
+        ///     (200.0, 100.0),
+        ///     Env::default(),
+        /// );
+        /// assert_eq!(rt.render_tier(), None);
+        /// rt.set_render_tier(Some(RenderTier::SoftwareCpu));
+        /// assert_eq!(rt.render_tier(), Some(RenderTier::SoftwareCpu));
+        /// rt.frame(0.0);
+        /// ```
+        pub fn set_render_tier(tier: Option<crate::RenderTier>);
         pub fn set_system_accent(accent: crate::SystemAccent);
         pub fn set_full_keyboard_access(on: bool);
         pub fn set_tab_visits_controls(on: bool);
@@ -353,6 +379,9 @@ impl<S: 'static> Runtime<S> {
         /// assert!(!rt.srgb_blend());
         /// ```
         pub fn set_srgb_blend(enabled: bool);
+        /// Switches the requested wide-color drawable depth, matching
+        /// [`Tx::set_wide_color_depth`](crate::Tx::set_wide_color_depth).
+        pub fn set_wide_color_depth(depth: crate::WideColorDepth);
         /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
         /// drawn in this runtime without rebuilding the view, matching
         /// [`Tx::set_animated_images_paused`](crate::Tx::set_animated_images_paused) (`false` by

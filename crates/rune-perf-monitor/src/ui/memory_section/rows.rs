@@ -1,163 +1,187 @@
-//! Secondary memory metric rows and the compact-tape memory tooltip text behind
-//! [`super::render_memory_section`] and `crate::ui::layout_tape`.
+//! Domain-pure memory helpers: GPU/CPU atlas gauge resolver, platform-aware footer builder, and
+//! multi-part process memory tooltip formatter shared across expanded and compact layouts.
 
-use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::ui::format::{format_bytes_mb, write_bytes_mb, write_rest_drop_mb, write_signed_rate};
+use rune::RendererKind;
+
+use crate::ui::PerfByteGauge;
+use crate::ui::format::{
+    format_bytes_gauge, format_bytes_mb, write_bytes_mb, write_rest_drop_mb, write_signed_rate,
+};
 use crate::ui::snapshot::{
-    MemoryBreakdown, PrimaryMemory, PrimaryMemoryKind, is_heap_exceeding_primary, memory_breakdown,
+    PrimaryMemory, PrimaryMemoryKind, is_heap_exceeding_primary, memory_breakdown,
 };
 
 const HEAP_EXCEEDS_WS_NOTE: &str = "Live heap exceeds resident WS (pages trimmed/paged out)";
 
-/// One secondary key/value metric row rendered beneath the memory sparkline.
+/// Resolved GPU or CPU-atlas readout for Column 3's `2×2` vitals grid and `BottomTape`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MemoryMetricRow {
+pub(crate) struct GfxGaugeReadout {
     pub label: &'static str,
     pub value: String,
-    pub help: Option<Cow<'static, str>>,
+    pub has_value: bool,
+    pub tooltip: String,
 }
 
-/// `prefix` followed by whatever `write` appends, built in one `String` instead of a
-/// `format!` over a separately formatted value.
-pub(super) fn prefixed(prefix: &str, write: impl FnOnce(&mut String)) -> String {
-    let mut out = String::with_capacity(prefix.len() + 16);
-    out.push_str(prefix);
-    write(&mut out);
-    out
+/// Platform-aware footer pair rendered at the bottom of Column 3 (`Memory`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryFooter {
+    pub left_label: &'static str,
+    pub left_value: String,
+    pub right_label: &'static str,
+    pub right_value: String,
 }
 
-fn metric(label: &'static str, value: String, help: Option<Cow<'static, str>>) -> MemoryMetricRow {
-    MemoryMetricRow { label, value, help }
-}
+/// Resolves the `GPU` or `CPU atlas` cell from `renderer_kind` and `attribution.gauges`,
+/// humanizing `gpu.logical` / `rune.cpu_atlas` and folding `gpu.evictable` (plus any additional
+/// host byte gauges) into the hover tooltip without mixing GPU memory into the OS RAM bar.
+pub(crate) fn resolve_gfx_gauge(
+    renderer: RendererKind,
+    gauges: &[PerfByteGauge<'_>],
+) -> GfxGaugeReadout {
+    let mut gpu_exact: Option<&PerfByteGauge<'_>> = None;
+    let mut gpu_fallback: Option<&PerfByteGauge<'_>> = None;
+    let mut evict_exact: Option<&PerfByteGauge<'_>> = None;
+    let mut evict_fallback: Option<&PerfByteGauge<'_>> = None;
+    let mut cpu_exact: Option<&PerfByteGauge<'_>> = None;
+    let mut cpu_fallback: Option<&PerfByteGauge<'_>> = None;
+    let mut extras: Vec<&PerfByteGauge<'_>> = Vec::new();
 
-#[inline]
-pub(super) fn memory_row_budget_tier(spark_h: f32, has_breakdown: bool) -> u8 {
-    let show_split_bar = has_breakdown && spark_h >= 54.0;
-    let eff_spark_h = if show_split_bar {
-        spark_h - 6.0
-    } else {
-        spark_h
-    };
-    if eff_spark_h >= 72.0 {
-        4
-    } else if eff_spark_h >= 56.0 {
-        3
-    } else {
-        2
-    }
-}
-
-/// Builds secondary memory rows for expanded layouts, keeping `"Heap live"` always visible
-/// (including on Windows `PrivateWs` alongside `RSS`, `Shared WS`, `Commit`, and custom byte
-/// gauges).
-pub(crate) fn build_memory_rows(
-    pm: &PrimaryMemory,
-    bd: Option<&MemoryBreakdown>,
-    spark_h: f32,
-    show_hero_peak: bool,
-    has_gauges: bool,
-) -> Vec<MemoryMetricRow> {
-    let tier = memory_row_budget_tier(spark_h, bd.is_some());
-    let heap_u64 = pm.heap_bytes.and_then(|b| u64::try_from(b).ok());
-    let heap_trimmed = is_heap_exceeding_primary(pm);
-    let is_private_ws = pm.kind == PrimaryMemoryKind::PrivateWs;
-    let mut heap_val = format_bytes_mb(heap_u64, false);
-    match bd {
-        Some(b) => {
-            write!(heap_val, " ({}%)", b.heap_pct).ok();
-        }
-        None if heap_trimmed => heap_val.push('*'),
-        None => {}
-    }
-    let heap_help: Cow<'static, str> = match bd {
-        Some(b) => Cow::Owned(format!(
-            "Counted allocator live heap bytes ({}% of {}; {} / {}% {})",
-            b.heap_pct,
-            pm.label,
-            format_bytes_mb(Some(b.non_heap_bytes), false),
-            b.overhead_pct,
-            if is_private_ws {
-                "non-heap private"
-            } else {
-                "overhead"
-            },
-        )),
-        None if heap_trimmed => {
-            Cow::Owned(["Counted allocator live heap bytes · ", HEAP_EXCEEDS_WS_NOTE].concat())
-        }
-        None => Cow::Borrowed("Counted allocator live heap bytes"),
-    };
-
-    let mut rows = Vec::with_capacity(4);
-    if is_private_ws {
-        let base_rss_help: Cow<'static, str> = match pm.shared_bytes {
-            Some(shared) => Cow::Owned(prefixed("Total working set (Private WS + ≈ ", |s| {
-                write_bytes_mb(s, Some(shared), false);
-                s.push_str(" shareable WS: DLLs, mapped files, and shared memory)");
-            })),
-            None => Cow::Borrowed(
-                "Total working set (includes shareable DLLs, mapped files, and shared memory)",
-            ),
-        };
-        let rss_help = if !show_hero_peak && let Some(pk) = pm.peak_bytes {
-            let mut help = base_rss_help.into_owned();
-            help.push_str(" · RSS peak ");
-            write_bytes_mb(&mut help, Some(pk), false);
-            Cow::Owned(help)
+    for g in gauges {
+        if g.name == "gpu.logical" {
+            if let Some(prev) = gpu_exact.replace(g) {
+                extras.push(prev);
+            }
+        } else if g.name == "gpu.evictable" {
+            if let Some(prev) = evict_exact.replace(g) {
+                extras.push(prev);
+            }
+        } else if g.name == "rune.cpu_atlas" {
+            if let Some(prev) = cpu_exact.replace(g) {
+                extras.push(prev);
+            }
+        } else if gpu_fallback.is_none() && g.name.contains("gpu") && !g.name.contains("evict") {
+            gpu_fallback = Some(g);
+        } else if evict_fallback.is_none() && g.name.contains("evictable") {
+            evict_fallback = Some(g);
+        } else if cpu_fallback.is_none() && g.name.contains("cpu_atlas") {
+            cpu_fallback = Some(g);
         } else {
-            base_rss_help
-        };
-        rows.push(metric(
-            "RSS",
-            format_bytes_mb(pm.rss_bytes, false),
-            Some(rss_help),
-        ));
-        if tier >= 4
-            && let Some(shared) = pm.shared_bytes
-        {
-            rows.push(metric(
-                "Shared WS",
-                prefixed("≈ ", |s| write_bytes_mb(s, Some(shared), false)),
-                Some(Cow::Borrowed(
-                    "Approximate shareable working set (RSS − Private WS): shared DLLs, mapped files, and shared memory",
-                )),
-            ));
-        }
-        if tier >= 3 && pm.commit_bytes.is_some() {
-            let help = Cow::Borrowed("Private committed virtual memory (PrivateUsage)");
-            rows.push(metric(
-                "Commit",
-                format_bytes_mb(pm.commit_bytes, false),
-                Some(help),
-            ));
-        }
-        rows.push(metric("Heap live", heap_val, Some(heap_help)));
-    } else {
-        if pm.secondary_bytes.is_some() {
-            let sec_help = (pm.secondary_label == "Anon RSS").then_some(Cow::Borrowed(
-                "Anonymous resident memory (RssAnon); excludes file-backed mappings",
-            ));
-            let value = format_bytes_mb(pm.secondary_bytes, false);
-            rows.push(metric(pm.secondary_label, value, sec_help));
-        }
-        rows.push(metric("Heap live", heap_val, Some(heap_help)));
-        if !has_gauges
-            && tier >= 3
-            && let Some(b) = bd
-        {
-            let mut value = format_bytes_mb(Some(b.non_heap_bytes), false);
-            write!(value, " ({}%)", b.overhead_pct).ok();
-            rows.push(metric("Overhead", value, None));
+            extras.push(g);
         }
     }
-    rows
+    let gpu_logical = match (gpu_exact, gpu_fallback) {
+        (Some(exact), Some(fb)) => {
+            extras.push(fb);
+            Some(exact)
+        }
+        (Some(exact), None) => Some(exact),
+        (None, fb) => fb,
+    };
+    let gpu_evictable = match (evict_exact, evict_fallback) {
+        (Some(exact), Some(fb)) => {
+            extras.push(fb);
+            Some(exact)
+        }
+        (Some(exact), None) => Some(exact),
+        (None, fb) => fb,
+    };
+    let cpu_atlas = match (cpu_exact, cpu_fallback) {
+        (Some(exact), Some(fb)) => {
+            extras.push(fb);
+            Some(exact)
+        }
+        (Some(exact), None) => Some(exact),
+        (None, fb) => fb,
+    };
+
+    let use_cpu =
+        renderer.is_cpu() || (gpu_logical.is_none_or(|g| g.bytes == 0) && cpu_atlas.is_some());
+
+    let (label, primary, base_tip) = if use_cpu {
+        (
+            "CPU atlas",
+            cpu_atlas,
+            "Software rasterizer glyph & image atlas",
+        )
+    } else {
+        (
+            "GPU",
+            gpu_logical,
+            "Logical GPU textures & buffers (separate from OS RAM)",
+        )
+    };
+
+    let (value, has_value) = match primary {
+        Some(g) => (format_bytes_gauge(g.bytes), true),
+        None => ("—".to_owned(), false),
+    };
+
+    let mut tooltip = String::with_capacity(128);
+    tooltip.push_str(base_tip);
+    if let Some(g) = primary {
+        write!(tooltip, " · {}", format_bytes_gauge(g.bytes)).ok();
+        if let Some(detail) = g.detail.filter(|d| !d.is_empty()) {
+            tooltip.push_str(" (");
+            tooltip.push_str(detail);
+            tooltip.push(')');
+        }
+    }
+    if !use_cpu && let Some(ev) = gpu_evictable {
+        write!(tooltip, " · {} evictable", format_bytes_gauge(ev.bytes)).ok();
+    }
+    for g in extras {
+        write!(tooltip, "\n{}: {}", g.name, format_bytes_gauge(g.bytes)).ok();
+        if let Some(detail) = g.detail.filter(|d| !d.is_empty()) {
+            tooltip.push_str(" (");
+            tooltip.push_str(detail);
+            tooltip.push(')');
+        }
+    }
+
+    GfxGaugeReadout {
+        label,
+        value,
+        has_value,
+        tooltip,
+    }
 }
 
-/// Formats the multi-part process memory tooltip shared by compact tape layouts (`bt-mem` and
-/// `rt-mem`), including primary memory, heap live share/trimmed note, RSS/shared WS, peak,
-/// commit, slope, and non-zero rest reclaim delta.
+/// Builds the platform-aware Column 3 footer:
+/// - Left: `RSS {rss}` on Windows (`PrivateWs`), `Peak {peak}` on macOS (`Footprint`) & Linux (`Rss`).
+/// - Right: `Rest {delta}` once observed, otherwise `Commit` / `Anon` / `RSS` before first rest.
+pub(crate) fn build_memory_footer(pm: &PrimaryMemory, rest_drop_mb: Option<i64>) -> MemoryFooter {
+    let (left_label, left_value) = match pm.kind {
+        PrimaryMemoryKind::PrivateWs => ("RSS", format_bytes_mb(pm.rss_bytes, false)),
+        PrimaryMemoryKind::Footprint | PrimaryMemoryKind::Rss => {
+            ("Peak", format_bytes_mb(pm.peak_bytes, false))
+        }
+    };
+    let (right_label, right_value) = if let Some(drop_mb) = rest_drop_mb {
+        let mut val = String::with_capacity(12);
+        write_rest_drop_mb(&mut val, drop_mb);
+        ("Rest", val)
+    } else if pm.commit_bytes.is_some() {
+        ("Commit", format_bytes_mb(pm.commit_bytes, false))
+    } else if pm.anon_bytes.is_some() {
+        ("Anon", format_bytes_mb(pm.anon_bytes, false))
+    } else if pm.kind == PrimaryMemoryKind::Footprint && pm.rss_bytes.is_some() {
+        ("RSS", format_bytes_mb(pm.rss_bytes, false))
+    } else {
+        ("Rest", "—".to_owned())
+    };
+    MemoryFooter {
+        left_label,
+        left_value,
+        right_label,
+        right_value,
+    }
+}
+
+/// Formats the multi-part process memory tooltip shared by expanded headers/footers and compact
+/// tape readouts (`bt-mem` and `rt-mem`), including primary memory, live heap share/trimmed note,
+/// RSS/shared WS, peak, commit, slope, and non-zero rest reclaim delta.
 pub(crate) fn format_memory_tooltip(
     pm: &PrimaryMemory,
     slope_mb: Option<f64>,
@@ -224,6 +248,7 @@ pub(crate) fn format_memory_tooltip(
             seg(&mut out, " · Peak ", pm.peak_bytes);
             seg(&mut out, " · Commit ", pm.commit_bytes);
             seg(&mut out, " · Anon RSS ", pm.anon_bytes);
+            seg(&mut out, " · Shared ", pm.shared_bytes);
             append_heap(&mut out);
         }
     }

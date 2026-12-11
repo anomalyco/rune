@@ -77,6 +77,11 @@ pub(crate) enum WebViewportKeyboard {
     /// Layout viewport height is the unoccluded reference height (or holding it while an animated
     /// `resizes-content` keyboard opens under active text focus).
     Baseline { width: f32, height: f32 },
+    /// Entered while unfocused solely because `100lvh` stayed pinned; if `100lvh` subsequently
+    /// shrinks below `baseline_h - EPS` while still unfocused (e.g. split-screen or DevTools
+    /// height shrink whose `100lvh` update trailed `innerHeight`), returns immediately to
+    /// [`Self::Baseline`]. Promotes to [`Self::KeyboardResized`] once a text field gains focus.
+    KeyboardResizedUnfocused { width: f32, baseline_h: f32 },
     /// Browser shrank `window.innerHeight` (`resizes-content`) for the software keyboard while
     /// preserving `width`.
     KeyboardResized { width: f32, baseline_h: f32 },
@@ -137,10 +142,11 @@ impl WebViewportKeyboard {
                 } else {
                     let shrink = height - layout_h;
                     let lvh_stable = sample.large_h.is_finite() && sample.large_h >= height - EPS;
-                    if (sample.text_focused && shrink >= MIN_RESIZE_KB_FOCUSED)
-                        || (!sample.text_focused && lvh_stable && shrink >= MIN_RESIZE_KB_UNFOCUSED_LVH)
-                    {
+                    if sample.text_focused && shrink >= MIN_RESIZE_KB_FOCUSED {
                         *self = Self::KeyboardResized { width, baseline_h: height };
+                        (Some((layout_w, height)), true)
+                    } else if !sample.text_focused && lvh_stable && shrink >= MIN_RESIZE_KB_UNFOCUSED_LVH {
+                        *self = Self::KeyboardResizedUnfocused { width, baseline_h: height };
                         (Some((layout_w, height)), true)
                     } else if sample.text_focused {
                         // Hold the pre-keyboard baseline while an animated `resizes-content`
@@ -150,6 +156,23 @@ impl WebViewportKeyboard {
                         *self = Self::Baseline { width: layout_w, height: layout_h };
                         (None, false)
                     }
+                }
+            }
+            Self::KeyboardResizedUnfocused { width, baseline_h } => {
+                let lvh_shrunk = sample.large_h.is_finite()
+                    && sample.large_h > 0.0
+                    && sample.large_h < baseline_h - EPS;
+                if (layout_w - width).abs() > EPS
+                    || layout_h >= baseline_h - RESIZE_KB_CLOSE_THRESHOLD
+                    || (!sample.text_focused && lvh_shrunk)
+                {
+                    *self = Self::Baseline { width: layout_w, height: layout_h };
+                    (None, false)
+                } else {
+                    if sample.text_focused {
+                        *self = Self::KeyboardResized { width, baseline_h };
+                    }
+                    (Some((layout_w, baseline_h)), true)
                 }
             }
             Self::KeyboardResized { width, baseline_h } => {
@@ -174,7 +197,11 @@ impl WebViewportKeyboard {
     /// surface rotates (width changes) or expands back before the DOM `resize` event arrives.
     /// Returns `true` when the runtime's resized-viewport override should be cleared.
     pub(crate) fn on_surface_resize(&mut self, width: f32, height: f32) -> bool {
-        let Self::KeyboardResized { width: base_w, baseline_h } = *self else { return false };
+        let (Self::KeyboardResized { width: base_w, baseline_h }
+        | Self::KeyboardResizedUnfocused { width: base_w, baseline_h }) = *self
+        else {
+            return false;
+        };
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return false;
         }
@@ -188,7 +215,7 @@ impl WebViewportKeyboard {
     /// Drops an active [`Self::KeyboardResized`] state if the primary pointer switches to hover.
     /// Returns `true` when the runtime's resized-viewport override should be cleared.
     pub(crate) fn reset_for_hover(&mut self) -> bool {
-        if matches!(*self, Self::KeyboardResized { .. }) {
+        if matches!(*self, Self::KeyboardResized { .. } | Self::KeyboardResizedUnfocused { .. }) {
             *self = Self::Unset;
             return true;
         }

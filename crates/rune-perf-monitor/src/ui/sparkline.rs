@@ -173,6 +173,12 @@ pub(crate) fn build_memory_spark(
     };
     let y_of = |v: f64| (pad_top + plot_h - ((v - min_v) * inv_v) as f32).clamp(0.0, y_bot);
 
+    let climbing = snap.process.slope_mb_per_sec().is_some_and(|s| s >= 0.25);
+    let line_color = if climbing {
+        theme.amber
+    } else {
+        theme.mem_line
+    };
     let mut shape = Shape::new();
     if !mini && let Some(pk) = peak_val {
         let line_h = hairline(px, h);
@@ -215,8 +221,8 @@ pub(crate) fn build_memory_spark(
             [0.0, pad_top],
             [0.0, y_bot],
             [
-                (0.0, theme.mem_line.alpha(theme.ram_grad_top)),
-                (1.0, theme.mem_line.alpha(0.0)),
+                (0.0, line_color.alpha(theme.ram_grad_top)),
+                (1.0, line_color.alpha(0.0)),
             ],
         );
         shape = shape.fill_gradient(poly, grad);
@@ -249,12 +255,8 @@ pub(crate) fn build_memory_spark(
     }
 
     if line_pts.len() >= 2 {
-        shape = shape.stroke(line_pts, if mini { 1.2 } else { 1.5 }, theme.mem_line);
+        shape = shape.stroke(line_pts, if mini { 1.2 } else { 1.5 }, line_color);
     }
-    let r = if mini { 1.6 } else { 2.6 };
-    shape.rounded_rect(
-        [last[0] - r, last[1] - r, r * 2.0, r * 2.0],
-        r,
-        theme.mem_line,
-    )
+    let r = if mini { 1.6 } else { 2.4 };
+    shape.rounded_rect([last[0] - r, last[1] - r, r * 2.0, r * 2.0], r, line_color)
 }

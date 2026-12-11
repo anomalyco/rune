@@ -88,7 +88,7 @@ fn paint_pos<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     } else {
         order
             .iter()
-            .position(|&i| i == idx)
+            .position(|&i| i as usize == idx)
             .unwrap_or_else(|| panic!("node {idx} ({key:?}) missing from layer_paint_order"))
     }
 }

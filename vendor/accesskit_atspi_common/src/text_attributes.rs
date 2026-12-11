@@ -53,6 +53,12 @@ fn language(node: &NodeRef) -> Option<String> {
     node.language().map(String::from)
 }
 
+// Rune (vendor/accesskit_atspi_common.patch): expose AccessKit's per-run
+// `IsSpellingError` flag as AT-SPI `invalid:spelling`.
+fn invalid(node: &NodeRef) -> Option<String> {
+    node.data().is_spelling_error().then(|| "spelling".into())
+}
+
 fn justification(node: &NodeRef) -> Option<String> {
     node.text_align().map(|align| {
         match align {
@@ -76,4 +82,5 @@ pub(crate) const ATTRIBUTE_GETTERS: phf::Map<&'static str, fn(&NodeRef) -> Optio
     "fg-color" => fg_color,
     "language" => language,
     "justification" => justification,
+    "invalid" => invalid,
 };

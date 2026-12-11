@@ -169,6 +169,11 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    pub(crate) fn set_languages(&mut self, languages: Vec<String>) {
+        self.env.languages = Some(std::rc::Rc::from(languages));
+        self.sync_top_env();
+    }
+
     pub(crate) fn set_host_visible(&mut self, visible: bool) {
         if self.host_visible == visible {
             return;
@@ -253,7 +258,7 @@ impl PageStack {
         self.top_page_mut().is_some_and(|p| p.key_up(mapped, env, &wake))
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn finish_composition(&mut self) {
         if let Some(top) = self.top_page_mut() {
             top.finish_composition();
@@ -299,6 +304,19 @@ impl PageStack {
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn top_transparent(&self) -> bool {
         self.top_page().is_some_and(AndroidPage::transparent)
+    }
+
+    /// Whether any currently visible page in the activity requests capture exclusion
+    /// (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
+    /// `WindowHandle::set_exclude_from_capture`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn exclude_from_capture(&self) -> bool {
+        self.visible_stack.iter().any(|&slot| {
+            self.slots
+                .get(slot)
+                .and_then(Option::as_deref)
+                .is_some_and(AndroidPage::exclude_from_capture)
+        })
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -403,13 +421,16 @@ impl PageStack {
         for page in self.slots.iter_mut().flatten() { page.drop_renderer(); }
     }
 
+    /// Draws the current top visible page onto the shared `AndroidSurface`, then pumps any
+    /// windows or close requests queued during the frame. Callers must pump pending opens and
+    /// sync `exclude_from_capture` before calling so a newly visible secure page is never drawn
+    /// onto an unprotected surface.
     #[cfg(target_os = "android")]
     pub(crate) fn draw_top(
         &mut self,
         surface: &mut AndroidSurface,
         target: Option<crate::time::Instant>,
     ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
-        let _ = self.pump();
         let top_slot = *self.visible_stack.last()?;
         let env = self.env.clone();
         let wake = self.waker.clone();
@@ -426,7 +447,20 @@ impl PageStack {
         let mut frame = match result {
             Ok(frame) => frame,
             Err(err) => {
-                eprintln!("rune: android page draw failed: {err}");
+                let window_key = self
+                    .slots
+                    .get(top_slot)
+                    .and_then(Option::as_deref)
+                    .map(AndroidPage::key);
+                let msg = format!("android page draw failed: {err}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                    window_key,
+                    &msg,
+                );
                 return None;
             }
         };
@@ -476,6 +510,52 @@ impl PageStack {
         if let Some(page) = self.top_page_mut() {
             page.handle_release();
         }
+    }
+
+    /// Releases runtime and GPU caches across every initialized page in the stack according to
+    /// `action`, invokes `on_rest` / `on_memory_warning` hooks as appropriate, and returns
+    /// whether the top visible page became stale (needs a redraw when foregrounded).
+    #[cfg(target_os = "android")]
+    pub(crate) fn trim_memory_on_surface(
+        &mut self,
+        surface: Option<&AndroidSurface>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        self.trim_memory_inner(surface.map(AndroidSurface::gpu), action)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim_memory(&mut self, action: super::memory::TrimMemoryAction) -> bool {
+        self.trim_memory_inner(
+            #[cfg(target_os = "android")]
+            None,
+            action,
+        )
+    }
+
+    fn trim_memory_inner(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        let top_slot = self.visible_stack.last().copied();
+        let mut stale = false;
+        for (slot, page_opt) in self.slots.iter_mut().enumerate() {
+            if let Some(page) = page_opt.as_mut() {
+                let page_stale = page.trim_memory(
+                    #[cfg(target_os = "android")]
+                    gpu,
+                    action,
+                );
+                if Some(slot) == top_slot {
+                    stale |= page_stale;
+                }
+            }
+        }
+        if self.pump() {
+            stale = true;
+        }
+        stale
     }
 
     /// Runs `on_close` on all visible pages (top-to-bottom) and drops every page.

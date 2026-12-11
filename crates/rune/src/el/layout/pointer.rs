@@ -117,7 +117,7 @@ impl El {
     /// # let _ = caret;
     /// ```
     pub fn ime_option_as_alt_mode(mut self, mode: crate::OptionAsAlt) -> Self {
-        if mode != crate::OptionAsAlt::None || !self.cold.is_empty() {
+        if mode != crate::OptionAsAlt::None || self.cold.option_as_alt != crate::OptionAsAlt::None {
             self.cold_mut().option_as_alt = mode;
         }
         self
@@ -140,7 +140,7 @@ impl El {
     /// # let _ = caret;
     /// ```
     pub fn ime_purpose(mut self, purpose: crate::ImePurpose) -> Self {
-        if purpose != crate::ImePurpose::Normal || !self.cold.is_empty() {
+        if purpose != crate::ImePurpose::Normal || self.cold.ime_purpose != crate::ImePurpose::Normal {
             self.cold_mut().ime_purpose = purpose;
         }
         self
@@ -273,7 +273,7 @@ impl El {
     /// peeks open when the pointer rests at the window's edge uses `hover_delays(40 ms, 0)`.
     pub fn hover_delays(mut self, enter: std::time::Duration, leave: std::time::Duration) -> Self {
         let d = [enter.as_secs_f32(), leave.as_secs_f32()];
-        if d != [0.0; 2] || !self.handlers.is_empty() {
+        if d != [0.0; 2] || self.handlers.hover_delay != [0.0; 2] {
             self.handlers.hover_delay = d;
         }
         self
@@ -339,15 +339,21 @@ impl El {
         let mut outer = col().key(area.clone());
         outer.style = self.style.take_box_placement();
         if let Some(c) = self.cold.get_mut_if_some() {
-            let (fit, above, above_boundary, transition) = (
-                std::mem::take(&mut c.aspect_fit),
-                c.above.take(),
-                c.above_boundary.take(),
-                c.transition.take(),
-            );
-            if fit > 0.0 || above.is_some() || above_boundary.is_some() || transition.is_some() {
+            let transition = c.transition.take();
+            let (fit, above, above_boundary) = if let Some(r) = c.rare.get_mut_if_some() {
+                (std::mem::take(&mut r.aspect_fit), r.above.take(), r.above_boundary.take())
+            } else {
+                (0.0, None, None)
+            };
+            if transition.is_some() || fit > 0.0 || above.is_some() || above_boundary.is_some() {
                 let o = outer.cold_mut();
-                (o.aspect_fit, o.above, o.above_boundary, o.transition) = (fit, above, above_boundary, transition);
+                o.transition = transition;
+                if fit > 0.0 || above.is_some() || above_boundary.is_some() {
+                    let r = &mut *o.rare;
+                    r.aspect_fit = fit;
+                    r.above = above;
+                    r.above_boundary = above_boundary;
+                }
             }
         }
         outer.vis.cold_mut().clip_to_content = true;

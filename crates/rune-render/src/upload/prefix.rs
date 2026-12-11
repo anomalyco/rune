@@ -676,7 +676,7 @@ impl Renderer {
         atlas_reset_or_rebound: bool,
         atlas_gen_before: u64,
     ) -> PrefixEnv {
-        let has_surfaces = self.surfaces.as_ref().is_some_and(|s| s.len() > 0);
+        let has_surfaces = self.has_any_surfaces();
         let mut first_custom_layer_draw = usize::MAX;
         for l in &self.layers.plan {
             if l.shader.is_some()
@@ -752,7 +752,7 @@ impl Renderer {
         let nonlayered = !self.uploads.has_layers
             && !has_effect_or_backdrop
             && self.layers.plan_is_empty()
-            && self.surfaces.as_ref().is_none_or(|s| s.len() == 0)
+            && !self.has_any_surfaces()
             && self.layers.pending_shaders.is_empty()
             && self.layers.pending_masks.is_empty()
             && self.layers.pending_motion_blurs.is_empty()

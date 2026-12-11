@@ -108,8 +108,10 @@ pub enum LineEnd {
 
 /// Input parameters passed to [`TextMeasurer::layout`].
 ///
-/// For secure/redacted fields, `display` contains only the masked display string (such as
-/// `"••••"`), never the underlying secret value.
+/// For hidden secure/redacted fields, `display` contains only the masked display string (such as
+/// `"••••"` or `"••••••••••••"`), never the underlying secret value. Revealed secure fields,
+/// revealed secure labels, and text inside secure subtrees bypass [`TextMeasurer`] completely
+/// and are shaped strictly by Rune's built-in shaper.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
 pub struct TextMeasureRequest<'a> {
@@ -265,9 +267,18 @@ pub(super) fn non_neg_finite(v: f32) -> f32 {
 }
 
 /// Whether `spec` at `align` is a plain-text leaf eligible for [`TextMeasurer`].
+///
+/// Redacted inputs are rejected by default and may cross [`TextMeasurer`] only when Rune's own
+/// bullet-mask generator explicitly sets `spec.masked_display = true` (never inferred from
+/// characters in `spec.content`, so a literal password such as `"••••"` can never slip through).
+/// Leaves whose paragraph base direction resolves to RTL fall back to Parley because
+/// [`TextMeasureRequest`] and [`MeasuredText`] do not carry paragraph direction and
+/// [`crate::TextFlow::Custom`] always reports LTR flow.
 #[inline]
 fn is_plain_measurable(spec: &TextInput<'_>, align: Alignment) -> bool {
-    align != Alignment::Justify
+    (!spec.redacted || spec.masked_display)
+        && align != Alignment::Justify
+        && spec.base() != parley::BaseDirection::Rtl
         && spec.spans.is_empty()
         && spec.pills.is_empty()
         && spec.span_boxes.is_empty()
@@ -319,7 +330,8 @@ impl TextSystem {
 
     /// Attempts to lay out a plain-text leaf using the attached [`TextMeasurer`]. Returns `None`
     /// immediately (one `Option` branch) when no measurer is installed, when `spec` carries rich
-    /// spans/blocks/inlines/justify, or when the measurer declines the leaf.
+    /// spans/blocks/inlines/justify or an RTL base direction, or when the measurer declines the
+    /// leaf.
     #[doc(hidden)]
     pub fn try_layout_custom(
         &self,

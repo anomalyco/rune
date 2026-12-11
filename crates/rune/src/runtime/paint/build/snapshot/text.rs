@@ -6,15 +6,18 @@
 //! shaped `parley::Layout<Ink>` runs and visual clusters, or from provider-measured
 //! [`crate::text::CustomTextLayout`] lines and clusters.
 
+mod atoms;
 mod custom;
 mod deco;
 mod field;
+mod redacted;
 
 use super::*;
 use super::super::*;
 
-/// High bit reserved by `rune-text`'s synthetic-bold pass inside `Ink(u32)`.
-const INK_INDEX_MASK: u32 = 0x7FFF_FFFF;
+/// Low 21 bits carry the layout-span ordinal inside `Ink(u32)`; bits 21..=31 are reserved by
+/// `rune-text` for monospace cell-centering shift (bits 21..=30) and synthetic bold (bit 31).
+const INK_INDEX_MASK: u32 = 0x001F_FFFF;
 
 /// Resolved line-decoration styles covering one cluster or text sub-run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,6 +235,8 @@ pub(super) fn emit_layout_runs(
                     || s.underline.is_some())
         })
         .collect();
+    let has_color_spans = spans.iter().any(|s| s.start < s.end && s.color.is_some());
+    let mut run_atoms = atoms::RunAtoms::new();
     for li in vis_lines {
         let Some(line) = layout.get(li) else { continue };
         let metrics = line.metrics();
@@ -240,13 +245,23 @@ pub(super) fn emit_layout_runs(
         if line_bot < clip[1] || line_top > clip[3] {
             continue;
         }
+        run_atoms.reset_line();
         for item in line.items() {
             let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-            let run = gr.run();
+            let run = *gr.run();
             if crate::text::is_hidden_size(run.font_size()) {
                 continue;
             }
             let ink_idx = (gr.style().brush.0 & INK_INDEX_MASK) as usize;
+            let gr_style_index = gr.style_index();
+            let baseline_y = (origin_px[1] + gr.baseline() * tk) * inv_s;
+            let run_x_px = origin_px[0] + gr.offset() * tk;
+            let run_adv_px = gr.advance() * tk;
+            let gr_glyph_count = gr.glyphs().count();
+            let (atom_slice, all_clusters) = run_atoms.slice_for(run, gr_style_index, gr_glyph_count);
+            if run_x_px + run_adv_px < clip[0] || run_x_px > clip[2] {
+                continue;
+            }
             let span = ink_idx.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
             let style = run_style_for_span(base_style, span, run.font_size() * inv_s);
             let resolved_family = if span.is_some_and(|sp| sp.mono) {
@@ -258,12 +273,6 @@ pub(super) fn emit_layout_runs(
             let span_underline = span.is_some_and(|sp| sp.underline.is_some_and(|c| c.a > 0.0));
             let rtl = run.is_rtl();
             let line_index = base_line + li;
-            let baseline_y = (origin_px[1] + gr.baseline() * tk) * inv_s;
-            let run_x_px = origin_px[0] + gr.offset() * tk;
-            let run_adv_px = gr.advance() * tk;
-            if run_x_px + run_adv_px < clip[0] || run_x_px > clip[2] {
-                continue;
-            }
 
             // Collect visual clusters and split into sub-runs when dynamic ink, line decorations,
             // or link URLs change mid-run (selection ink, highlight foreground, links, decorations,
@@ -320,28 +329,29 @@ pub(super) fn emit_layout_runs(
                 *cur_end = 0;
             };
 
-            for cl in run.visual_clusters() {
-                let adv_px = cl.advance() * tk;
-                let shaped_r = cl.text_range();
-                if cl.is_hard_line_break() {
-                    pen_px += adv_px;
+            for atom in atom_slice {
+                let atom_clusters = atom.clusters(all_clusters);
+                if atom_clusters.iter().all(parley::Cluster::is_hard_line_break) {
+                    pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 }
-                let cbyte = piece.map_or(shaped_r.start, |p| p.content(shaped_r.start));
-                let disp_r = if is_whole {
-                    clamp_utf8_range(display, shaped_r.start, shaped_r.end)
+                let atom_byte = atom.first_byte();
+                let cbyte = piece.map_or(atom_byte, |p| p.content(atom_byte));
+                let span_c = if has_color_spans {
+                    let b = atom_byte as u32;
+                    spans
+                        .iter()
+                        .rev()
+                        .find_map(|s| (s.start <= b && b < s.end).then_some(s.color).flatten())
                 } else {
-                    let p = piece.unwrap();
-                    let a = p.content(shaped_r.start).saturating_sub(piece_start);
-                    let b = p.content(shaped_r.end).saturating_sub(piece_start);
-                    clamp_utf8_range(display, a, b)
+                    None
                 };
-                let resolved = color_at_byte(cbyte, span_color.or(Some(base_color)))
+                let resolved = color_at_byte(cbyte, span_c.or(span_color).or(Some(base_color)))
                     .map(|c| scale_color_alpha(c, o));
                 let Some(cl_color) = resolved else {
                     // Hidden by streaming reveal (`alpha <= 0.0`).
                     flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
-                    pen_px += adv_px;
+                    pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 };
                 let cl_deco = deco_at_byte(cbyte, span_underline);
@@ -354,15 +364,31 @@ pub(super) fn emit_layout_runs(
                     cur_link = cl_link;
                     cur_x_px = run_x_px + pen_px;
                 }
-                let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
-                cur_start = cur_start.min(disp_r.start);
-                cur_end = cur_end.max(disp_r.end);
-                clusters.push(PaintCluster {
-                    bytes: disp_r,
-                    x: rel_x_pt,
-                    advance: adv_px * inv_s,
-                });
-                pen_px += adv_px;
+                for cl in atom_clusters {
+                    let adv_px = cl.advance() * tk;
+                    if cl.is_hard_line_break() {
+                        pen_px += adv_px;
+                        continue;
+                    }
+                    let shaped_r = cl.text_range();
+                    let disp_r = if is_whole {
+                        clamp_utf8_range(display, shaped_r.start, shaped_r.end)
+                    } else {
+                        let p = piece.unwrap();
+                        let a = p.content(shaped_r.start).saturating_sub(piece_start);
+                        let b = p.content(shaped_r.end).saturating_sub(piece_start);
+                        clamp_utf8_range(display, a, b)
+                    };
+                    let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
+                    cur_start = cur_start.min(disp_r.start);
+                    cur_end = cur_end.max(disp_r.end);
+                    clusters.push(PaintCluster {
+                        bytes: disp_r,
+                        x: rel_x_pt,
+                        advance: adv_px * inv_s,
+                    });
+                    pen_px += adv_px;
+                }
             }
             flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
         }
@@ -408,10 +434,13 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
 
+        let redacted = self.tree.node_is_secure(i);
+        let unmasked_secret = redacted && self.tree.nodes[i].has_unmasked_text_if_secure();
+        let masked = if unmasked_secret { self.build_masked_snapshot_layout(i, s) } else { None };
         let (ins, x0, x1, y0, y1, mut origin, glide, off) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
-            let flow = laid.view();
+            let flow = masked.as_ref().map_or_else(|| laid.view(), |m| crate::text::TextFlow::Single(&m.layout));
             let ins = self.tree.tables.node_inset(n).map(|v| v * zk * s);
             let zr = if cover.is_none()
                 && n.input.is_none()
@@ -440,7 +469,9 @@ impl RuntimeCore {
 
         let (mut clip, mut shown, mut shown_x) = (outer_clip, outer_shown, outer_shown_x);
         let mut pushed_text_clip = false;
-        let single_scroll = {
+        let single_scroll = if let Some(m) = masked.as_ref() {
+            self.masked_single_scroll(i, m, x0, x1, s, tk)
+        } else {
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid), Some(inp)) =
                 (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
@@ -448,15 +479,9 @@ impl RuntimeCore {
             {
                 let flow = laid.view();
                 let raw_scroll = single_line_scroll(
-                    &mut self.edit.input_scroll,
-                    &n.path,
-                    inp,
-                    spec.display_str(Some(inp)),
-                    flow,
-                    s,
-                    (x1 - x0) / tk.max(1e-4),
+                    &mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4),
                 );
-                Some((raw_scroll, flow.full_width() * tk > x1 - x0))
+                Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None
             }
@@ -468,6 +493,12 @@ impl RuntimeCore {
                 if clip[2] <= clip[0] || clip[3] <= clip[1] {
                     return;
                 }
+            }
+        } else if let Some(m) = masked.as_ref() {
+            if let Some(tc) = self.masked_trunc_clip(i, m, x0, x1, tk, clip) {
+                if tc[2] <= tc[0] || tc[3] <= tc[1] { return; }
+                clip = tc;
+                shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
             }
         } else if let Some((tc, _, overflows)) = self.text_clip(i, (r, r_exact), sc, clip) {
             if tc[2] <= tc[0] || tc[3] <= tc[1] {
@@ -499,7 +530,9 @@ impl RuntimeCore {
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
 
         // Block backgrounds, block markers & line fills.
-        self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, color, clip);
+        if !redacted {
+            self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, color, clip);
+        }
 
         // Field placeholder, selection, composition underlines, spellcheck, extra carets.
         self.paint.extra_carets_scratch.clear();
@@ -509,11 +542,11 @@ impl RuntimeCore {
         let window_focused = self.caret_window_focused();
         self.snapshot_text_field(
             i, &key, r, s, inv_s, now, o, color, tk, ins, x0, x1, y0, y1, origin, glide, off,
-            clip, shown, input_caret, gliding, read_only, window_focused,
+            clip, shown, input_caret, gliding, read_only, window_focused, masked.as_ref(),
             &mut active_caret, &mut selected_ink,
         );
 
-        let rows = {
+        let (rows, has_fx, has_grad, base_style) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
@@ -525,36 +558,20 @@ impl RuntimeCore {
             if let TextLayout::Paragraphs(p) = laid && p.waiting() {
                 self.paint.text_rows.insert(n.id, (rows.start, rows.end));
             }
-            rows
+            (rows, spec.has_glyph_effects(), spec.has_text_gradient(), spec.style)
         };
 
         // Span backgrounds, highlights, underline/strikethrough/overline decorations, inline icons/images.
-        self.snapshot_text_decorations(
-            i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
-        );
-
-        // Selectable read-only marks, selection, and browse caret.
-        self.snapshot_selectable_text(
-            i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
-            sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
-        );
-
-        // Shaped UTF-8 text runs (diagnostics for text effects / gradients).
-        let (has_fx, has_grad, redacted, base_style) = {
-            let n = &self.tree.nodes[i];
-            let Some(spec) = &n.text() else {
-                if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                    rec.pop_one();
-                }
-                return;
-            };
-            (
-                spec.has_glyph_effects(),
-                spec.has_text_gradient(),
-                spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure()),
-                spec.style,
-            )
-        };
+        if !redacted {
+            self.snapshot_text_decorations(
+                i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
+            );
+            // Selectable read-only marks, selection, and browse caret.
+            self.snapshot_selectable_text(
+                i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
+                sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
+            );
+        }
         if has_fx {
             self.paint.snapshot_warn("text_effect", key.as_deref());
         }
@@ -598,7 +615,9 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
         };
-        if !lands {
+        if !lands && let Some(m) = masked.as_ref() {
+            self.snapshot_redacted_text_runs(i, &key, m, rest_origin, glide, inv_s, tk, o, color, clip, base_style, &base_family);
+        } else if !lands {
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) {
                 let reveal = if spec.cold.advance_in.is_none() {

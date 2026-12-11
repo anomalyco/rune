@@ -110,13 +110,18 @@ impl TargetEncodeSync {
     }
 
     #[inline]
+    pub fn has_unsubmitted(&self) -> bool {
+        self.unsubmitted.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
     pub fn invalidate(&self) {
         self.confirmed_seq.store(0, Ordering::Release);
         self.latest_seq.store(0, Ordering::Release);
     }
 
     #[inline]
-    pub(super) fn on_record(&self, seq: u64) {
+    pub(in crate::layers) fn on_record(&self, seq: u64) {
         self.unsubmitted.fetch_add(1, Ordering::AcqRel);
         self.confirmed_seq.store(0, Ordering::Release);
         self.latest_seq.store(seq, Ordering::Release);

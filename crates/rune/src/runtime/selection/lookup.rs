@@ -147,7 +147,7 @@ impl RuntimeCore {
         }
         let n_nodes = self.tree.nodes.len();
         let order = self.paint.layer_paint_order();
-        let at = |k: usize| if order.is_empty() { k } else { order[k] };
+        let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
         let count = if order.is_empty() { n_nodes } else { order.len() };
         for rev in (0..count).rev() {
             let i = at(rev);

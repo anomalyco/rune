@@ -35,6 +35,10 @@ pub struct Layer {
     pub motion_blur: Option<usize>,
     pub motion_blur_reach: [f32; 2],
     pub scroll_fade_blur: Option<usize>,
+    pub drop_shadow: Option<usize>,
+    pub drop_shadow_reach: [f32; 4],
+    /// Optional per-layer explicit `ScrollFade::stops` curve (`LAYER_FADE_STOPS_PARAM`).
+    pub fade_stops: Option<[f32; 2]>,
     pub support: f32,
     /// The node and signature `El::cache` asked to keep it under.
     pub cache: Option<(u64, u64)>,
@@ -142,7 +146,7 @@ pub enum Kept {
 pub enum Move {
     /// Parks a slot's target for a later layer of its size.
     Park(usize),
-    /// Drops a slot's target: it no longer fits this layer and no later layer in the frame can take it.
+    /// Drops a slot's target directly because it exceeds the format's spare cap and cannot be parked.
     DropSlot(usize),
     /// Swaps two slots' targets so a later layer in this frame takes one that no longer fits here.
     Swap(usize, usize),
@@ -173,7 +177,7 @@ pub fn is_scissor_clip(clip: [f32; 4], fade: [u32; 4]) -> bool {
 /// Used on Windows DirectComposition (`video_layer`) so a playing clip entering a turned or
 /// otherwise isolated layer leaves its upright hardware video layer on that very frame instead
 /// of waiting one frame for `SurfaceRenderer::drew_isolated`.
-#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn isolated_surfaces(
     draws: &[rune_media::native_surface::SurfaceDraw],
@@ -215,6 +219,8 @@ pub fn isolated_surfaces(
                 let mask = inst.params[3] == LAYER_MASK_PARAM;
                 let motion_blur = inst.params[3] == LAYER_MOTION_BLUR_PARAM;
                 let sfb = inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM;
+                let drop_shadow = inst.params[3] == LAYER_DROP_SHADOW_PARAM;
+                let fade_stops = inst.layer_fade_stops().is_some();
                 let turn = inst.layer_transform().is_some();
                 let hole = if cache { 0.0 } else { inst.radii[3] };
                 let isolates = cache
@@ -222,6 +228,8 @@ pub fn isolated_surfaces(
                     || mask
                     || motion_blur
                     || sfb
+                    || drop_shadow
+                    || fade_stops
                     || opacity != 1.0
                     || additive
                     || has_blend_mode

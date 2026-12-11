@@ -29,8 +29,10 @@ const SOFTWARE_ADAPTER_TOKENS: &[&str] = &[
 /// `CpuCanvas`.
 ///
 /// Mirrors native `CpuFirst::Auto` on Windows and Linux: full-window `CpuFirst::Auto` pages
-/// already render live on `CpuCanvas`, so upgrading onto SwiftShader / `llvmpipe` is slower and
-/// uses more memory. `CpuFirst::Off`, `GpuLossPolicy::Terminal`, `App::web_document`, and inline
+/// (`WebStart::CpuFirst`) already render live on `CpuCanvas`, so upgrading onto SwiftShader /
+/// `llvmpipe` is slower and uses more memory. Full-window `CpuFirst::Gpu` pages
+/// (`WebStart::CpuFirstGpu`) explicitly want GPU handover even on software/fallback adapters,
+/// while `CpuFirst::Off`, `GpuLossPolicy::Terminal`, `App::web_document`, and inline
 /// `App::canvas_id` pages (`WebStart::GpuFirst`) have no CPU canvas and keep accepting software
 /// adapters so headless/VM hosts still render.
 pub(crate) const fn reject_software_adapters(start: WebStart) -> bool {

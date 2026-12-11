@@ -284,7 +284,7 @@ fn scaled_world_hits_sibling_overlap_unless_unscaled_parent_viewport_clips() {
 
 #[test]
 fn inner_digit_wheel_fade_does_not_clobber_growing_row_feather() {
-    use rune::render::{KIND_GLYPH, unpack_fade};
+    use rune::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, unpack_fade};
     let Some(gpu) = Gpu::test_headless() else { return };
     #[derive(Clone, Copy)]
     struct S {
@@ -341,12 +341,20 @@ fn inner_digit_wheel_fade_does_not_clobber_growing_row_feather() {
             // the 1.5 pt wheel fade must not overwrite the row's smoothstep growth feather.
             if (25.1..27.0).contains(&cmd_id) {
                 checked_overlap = true;
-                for inst in wheeled.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
-                    let (widths, _) = unpack_fade(inst.fade);
-                    assert!(
-                        widths[3] > 3.0 * scale,
-                        "scale {scale} h {cmd_id}: glyph bottom fade must keep outer smoothstep growth feather, got {widths:?}"
-                    );
+                let mut layer_bottoms = Vec::new();
+                for inst in &wheeled.instances {
+                    if inst.params[1] == KIND_LAYER {
+                        layer_bottoms.push(unpack_fade(inst.fade).0[3]);
+                    } else if inst.params[1] == KIND_LAYER_END {
+                        layer_bottoms.pop();
+                    } else if inst.params[1] == KIND_GLYPH {
+                        let own_b = unpack_fade(inst.fade).0[3];
+                        let outer_smooth = layer_bottoms.iter().copied().fold(own_b, f32::max);
+                        assert!(
+                            outer_smooth > 3.0 * scale,
+                            "scale {scale} h {cmd_id}: glyph bottom fade must keep outer smoothstep growth feather, got own={own_b} layers={layer_bottoms:?}"
+                        );
+                    }
                 }
                 let a = pixels(&gpu, &mut wheeled, size);
                 let b = pixels(&gpu, &mut plain, size);

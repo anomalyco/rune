@@ -22,7 +22,7 @@ pub(crate) struct ScrollTables {
     /// Per node, what its children stick within: the nearest vertical viewport's top and
     /// bottom, then the node's own content box top and bottom (unscaled points), while
     /// `has_sticky`.
-    pub(in crate::runtime) sticky_frame: Vec<[f32; 8]>,
+    pub(in crate::runtime) sticky_frame: crate::runtime::paint::inh::StickyFrameTable,
     /// Sections whose rows fade under their stuck header this frame (`ScrollFade::below_sticky`),
     /// with the paint clip top the header keeps.
     pub(in crate::runtime) sticky_bands: Vec<(usize, f32)>,
@@ -64,7 +64,7 @@ impl ScrollTables {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             stuck: Vec::new(),
-            sticky_frame: Vec::new(),
+            sticky_frame: crate::runtime::paint::inh::StickyFrameTable::new(),
             sticky_bands: Vec::new(),
             fold_sections: HashMap::default(),
             scrolls: HashMap::default(),
@@ -293,6 +293,9 @@ pub(in crate::runtime) enum Event<'a> {
     NewTail { viewport: &'a str, key: &'a str },
     /// A user or explicit scroll ends every request that would pull the view back.
     Cancel,
+    /// Caret-follow inside `viewport` drops holds and reveals only on `viewport`, leaving
+    /// sibling viewports' sticky-header holds intact.
+    CancelViewport { viewport: &'a str },
     /// An explicit destination wins over a reveal for its whole lifetime; holds stay.
     Destination,
     /// `Tx::stop_scroll` on `viewport`: drop any pending reveal targeting it, leaving other
@@ -506,6 +509,11 @@ impl Transition for Event<'_> {
                     requests.reveals.clear();
                 }
             }
+            Event::CancelViewport { viewport } => {
+                requests.keeps.retain(|k| k.viewport != viewport);
+                requests.reveals.retain(|r| r.viewport != viewport);
+                let _ = step_glide_reveal(&mut requests.glide_reveal, GlideRevealEvent::Stop { viewport });
+            }
             Event::Destination => {
                 if let Some(vp) = requests.glide_reveal.viewport() {
                     requests.reveals.retain(|r| r.viewport == vp);
@@ -580,7 +588,7 @@ impl RuntimeCore {
         let Some(cold) = tx.cold.as_deref_mut().filter(|cold| cold.scrolls()) else {
             // No request: only the caret to follow, if that.
             if follow {
-                self.drop_scroll_holds();
+                self.drop_caret_scroll_holds();
                 self.step_scroll(0.0);
                 self.follow_caret(app);
             }
@@ -595,7 +603,11 @@ impl RuntimeCore {
             self.release_stick_bottoms(&keys)
         };
         if cold.scroll_to.is_empty() && !destination && !follow { return; }
-        self.drop_scroll_holds();
+        if destination || cold.scroll_to.iter().any(|r| !r.unless_visible) {
+            self.drop_scroll_holds();
+        } else if follow {
+            self.drop_caret_scroll_holds();
+        }
         for r in cold.scroll_to.drain(..) { self.reveal_row(app, &r, snaps, &released); }
         if !destination && !follow { return; }
         self.step_scroll(0.0);

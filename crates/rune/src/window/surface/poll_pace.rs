@@ -49,6 +49,18 @@ pub(crate) const JUDDER_GUARD: Duration = Duration::from_micros(500);
 pub(crate) const MIN_REFRESH: Duration = Duration::from_millis(1);
 pub(crate) const MAX_REFRESH: Duration = Duration::from_millis(100);
 
+/// Valid QPC frequency bounds (1 kHz ..= 100 GHz), rejecting bogus zero, tiny, or overflowed
+/// virtualized/RDP counter frequencies.
+#[cfg(any(test, target_os = "windows"))]
+const MIN_QPC_FREQ: i64 = 1_000;
+#[cfg(any(test, target_os = "windows"))]
+const MAX_QPC_FREQ: i64 = 100_000_000_000;
+
+/// Maximum tolerated age of a past `qpcVBlank` timestamp relative to `qpc_now` before the sample
+/// is rejected as stale (e.g. a frozen VM/RDP DWM counter).
+#[cfg(any(test, target_os = "windows"))]
+const MAX_VBLANK_AGE: Duration = Duration::from_secs(1);
+
 /// Display refresh timing for snapping poll ticks onto the vblank grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VSyncGrid {
@@ -274,14 +286,35 @@ fn valid_period(period: Duration) -> bool {
     period >= MIN_REFRESH && period <= MAX_REFRESH
 }
 
-fn periods_match(a: Duration, b: Duration) -> bool {
+pub(crate) fn periods_match(a: Duration, b: Duration) -> bool {
     let diff = a.abs_diff(b).as_nanos();
     let max = a.max(b).as_nanos();
     max > 0 && diff * 20 <= max // within 5%
 }
 
+/// Converts a non-negative tick count at `freq` ticks/second into a `Duration` without
+/// silent `u128 -> u64` truncation or multiplication overflow.
+#[cfg(any(test, target_os = "windows"))]
+fn ticks_to_duration(ticks: u128, freq: u128) -> Option<Duration> {
+    let ns = ticks.checked_mul(1_000_000_000)? / freq;
+    u64::try_from(ns).ok().map(Duration::from_nanos)
+}
+
+/// Converts an optional monitor refresh rate in millihertz into a validated frame period
+/// within `MIN_REFRESH..=MAX_REFRESH` (10 Hz ..= 1000 Hz), falling back to `TIMER_FRAME` (60 Hz)
+/// when unknown or invalid (such as Win32's 1 Hz virtual RDP sentinel).
+pub(crate) fn validated_refresh_interval(monitor_mhz: Option<u32>) -> Duration {
+    monitor_mhz
+        .filter(|&mhz| mhz >= 10_000)
+        .map(|mhz| Duration::from_nanos(1_000_000_000_000u64 / u64::from(mhz)))
+        .filter(|&d| valid_period(d))
+        .unwrap_or(TIMER_FRAME)
+}
+
 /// Validates raw `DWM_TIMING_INFO` + QPC values and converts them to a [`VSyncGrid`] on `now`'s
-/// clock, matching Chromium's `TryGetVSyncParamsFromDwmCompInfo` (`ui/gl/vsync_provider_win.cc`).
+/// clock, matching Chromium's `TryGetVSyncParamsFromDwmCompInfo` (`ui/gl/vsync_provider_win.cc`)
+/// while also rejecting zero `qpc_vblank`, non-positive `qpc_now`, absurd frequencies, and
+/// stale or future phase skew.
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) fn dwm_grid_from_raw(
     now: Instant,
@@ -292,14 +325,19 @@ pub(crate) fn dwm_grid_from_raw(
     rate_num: u32,
     rate_den: u32,
 ) -> Option<VSyncGrid> {
-    if qpc_freq <= 0 || qpc_vblank > i64::MAX as u64 || qpc_refresh_period > i64::MAX as u64 {
+    if !(MIN_QPC_FREQ..=MAX_QPC_FREQ).contains(&qpc_freq)
+        || qpc_now <= 0
+        || qpc_vblank == 0
+        || qpc_vblank > i64::MAX as u64
+        || qpc_refresh_period > i64::MAX as u64
+    {
         return None;
     }
     let freq = qpc_freq as u128;
-    let rate_interval = (rate_num > 0 && rate_den > 0).then(|| {
-        Duration::from_nanos((u128::from(rate_den) * 1_000_000_000 / u128::from(rate_num)) as u64)
-    });
-    let qpc_interval = Duration::from_nanos((u128::from(qpc_refresh_period) * 1_000_000_000 / freq) as u64);
+    let rate_interval = (rate_num > 0 && rate_den > 0)
+        .then(|| ticks_to_duration(u128::from(rate_den), u128::from(rate_num)))
+        .flatten();
+    let qpc_interval = ticks_to_duration(u128::from(qpc_refresh_period), freq)?;
     let interval = if qpc_interval < MIN_REFRESH
         || rate_interval.is_some_and(|r| !r.is_zero() && qpc_interval < r / 2)
     {
@@ -311,14 +349,44 @@ pub(crate) fn dwm_grid_from_raw(
         return None;
     }
     let delta_ticks = i128::from(qpc_vblank as i64) - i128::from(qpc_now);
-    let delta_ns = (delta_ticks.unsigned_abs() * 1_000_000_000 / freq) as u64;
-    let delta = Duration::from_nanos(delta_ns);
-    let timebase = if delta_ticks >= 0 {
+    let delta = ticks_to_duration(delta_ticks.unsigned_abs(), freq)?;
+    let timebase = if delta_ticks > 0 {
+        if delta > interval {
+            return None;
+        }
         now.checked_add(delta)?
     } else {
+        if delta > MAX_VBLANK_AGE {
+            return None;
+        }
         now.checked_sub(delta)?
     };
     Some(VSyncGrid { timebase, interval })
+}
+
+/// Computes the next display vblank deadline after `now` from raw `DWM_TIMING_INFO` + QPC values,
+/// falling back cleanly to `now + TIMER_FRAME` (60 Hz) whenever any field is invalid.
+#[cfg(any(test, target_os = "windows"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn next_vblank_from_raw(
+    now: Instant,
+    qpc_now: i64,
+    qpc_freq: i64,
+    qpc_vblank: u64,
+    qpc_refresh_period: u64,
+    rate_num: u32,
+    rate_den: u32,
+) -> Instant {
+    dwm_grid_from_raw(
+        now,
+        qpc_now,
+        qpc_freq,
+        qpc_vblank,
+        qpc_refresh_period,
+        rate_num,
+        rate_den,
+    )
+    .map_or(now + TIMER_FRAME, |grid| next_tick(now, grid))
 }
 
 /// Resolves the window's display vblank grid from DWM timing and the window's monitor refresh
@@ -406,19 +474,21 @@ pub(crate) fn window_refresh_mhz(window: &winit::window::Window) -> Option<u32> 
 pub(crate) fn snap_to_next_tick(target: Instant, grid: VSyncGrid) -> Instant {
     let period_ns = grid.interval.as_nanos();
     debug_assert!(period_ns > 0);
-    if target >= grid.timebase {
-        let diff = target.duration_since(grid.timebase).as_nanos();
-        let rem = diff % period_ns;
-        if rem == 0 {
-            target
-        } else {
-            target + Duration::from_nanos((period_ns - rem) as u64)
-        }
-    } else {
-        let diff = grid.timebase.duration_since(target).as_nanos();
-        let rem = diff % period_ns;
-        target + Duration::from_nanos(rem as u64)
+    if period_ns == 0 {
+        return target;
     }
+    let add_ns = if target >= grid.timebase {
+        let diff = target.saturating_duration_since(grid.timebase).as_nanos();
+        let rem = diff % period_ns;
+        if rem == 0 { 0 } else { period_ns - rem }
+    } else {
+        let diff = grid.timebase.saturating_duration_since(target).as_nanos();
+        diff % period_ns
+    };
+    u64::try_from(add_ns)
+        .ok()
+        .and_then(|ns| target.checked_add(Duration::from_nanos(ns)))
+        .unwrap_or(target)
 }
 
 /// The next display tick strictly after `anchor` on `grid`, advancing an extra interval when
@@ -428,8 +498,8 @@ pub(crate) fn snap_to_next_tick(target: Instant, grid: VSyncGrid) -> Instant {
 pub(crate) fn next_tick(anchor: Instant, grid: VSyncGrid) -> Instant {
     let mut tick = snap_to_next_tick(anchor, grid);
     let guard = JUDDER_GUARD.min(grid.interval / 4);
-    if anchor + guard >= tick {
-        tick += grid.interval;
+    if anchor.checked_add(guard).is_some_and(|guarded| guarded >= tick) {
+        tick = tick.checked_add(grid.interval).unwrap_or(tick);
     }
     tick
 }

@@ -56,13 +56,14 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
 /// appears first when present.
 pub(super) fn collect_subtree_order(
     nodes: &[Node],
-    layer_paint_order: &[usize],
+    layer_paint_order: &[u32],
     root_idx: usize,
 ) -> Vec<usize> {
     let (in_subtree, inside_count) = mark_subtree(nodes, root_idx);
     let mut order = Vec::with_capacity(inside_count);
     if !layer_paint_order.is_empty() {
-        for &i in layer_paint_order {
+        for &i_u32 in layer_paint_order {
+            let i = i_u32 as usize;
             if in_subtree.get(i).copied() == Some(2) {
                 order.push(i);
             }
@@ -93,10 +94,10 @@ fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
         .and_then(|pr| core.paint.inh_scratch.get(pr).copied())
         .unwrap_or_else(|| core.root_inh());
     let mut pcold = *core.paint.inh_cold_of(&pinh);
-    (pinh.opacity, pinh.paint_opacity, pinh.hit_opacity, pinh.clip, pinh.paint_clip, pinh.turn) = (1.0, 1.0, 1.0, NO_CLIP, NO_CLIP, 0);
+    (pinh.opacity, pinh.paint_opacity, pinh.hit_opacity, pinh.clip_id, pinh.turn) = (1.0, 1.0, 1.0, inh::CLIP_DEFAULT, 0);
     pinh.set_in_cache(false); pinh.set_skip_paint(false); pinh.set_anchor_hidden(false);
     (pcold.first_fade, pcold.fade, pcold.fade_origin, pcold.paint_fade, pcold.paint_fade_origin) = (1.0, [0.0; 4], NO_CLIP, [0.0; 4], NO_CLIP);
-    (pcold.rounded, pcold.outer, pcold.blur, pcold.brightness, pcold.color_matrix, pcold.snap_parent) = (None, None, 0.0, 1.0, None, None);
+    (pcold.rounded, pcold.outer, pcold.blur, pcold.brightness, pcold.color_matrix, pcold.snap_parent, pcold.clip_spill) = (None, None, 0.0, 1.0, None, None, None);
     (pinh, pcold)
 }
 
@@ -143,6 +144,7 @@ pub(super) struct IsolatedWalkOutput {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
+    pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
     pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
 }
 
@@ -152,7 +154,7 @@ impl IsolatedWalkOutput {
     pub(super) fn translate_to_origin(
         &mut self,
         instances: &mut [Instance],
-        surfaces: &mut [crate::native_surface::SurfaceDraw],
+        surfaces: &mut [crate::render::PaintSurfaceDraw],
     ) {
         if self.origin_px == [0.0, 0.0] {
             return;
@@ -161,6 +163,7 @@ impl IsolatedWalkOutput {
         for inst in instances.iter_mut() {
             inst.translate(dx, dy);
         }
+        #[cfg(feature = "media")]
         for surf in surfaces {
             surf.rect[0] += dx;
             surf.rect[1] += dy;
@@ -170,6 +173,8 @@ impl IsolatedWalkOutput {
                 }
             }
         }
+        #[cfg(not(feature = "media"))]
+        let _ = surfaces;
         macro_rules! shift_draws {
             ($draws:expr) => {
                 for d in &mut $draws {
@@ -184,6 +189,7 @@ impl IsolatedWalkOutput {
         shift_draws!(self.layer_masks);
         shift_draws!(self.layer_motion_blurs);
         shift_draws!(self.layer_scroll_fade_blurs);
+        shift_draws!(self.layer_drop_shadows);
     }
 }
 
@@ -220,6 +226,7 @@ impl RuntimeCore {
                 rt.paint.layer_masks.len(),
                 rt.paint.layer_motion_blurs.len(),
                 rt.paint.layer_scroll_fade_blurs.len(),
+                rt.paint.layer_drop_shadows.len(),
                 rt.paint.backdrop_filters.len(),
             );
             let mut carry = rt.carry_paint(false);
@@ -231,7 +238,8 @@ impl RuntimeCore {
                 layer_masks: carry.paint.layer_masks.split_off(bases.1),
                 layer_motion_blurs: carry.paint.layer_motion_blurs.split_off(bases.2),
                 layer_scroll_fade_blurs: carry.paint.layer_scroll_fade_blurs.split_off(bases.3),
-                backdrop_filters: carry.paint.backdrop_filters.split_off(bases.4),
+                layer_drop_shadows: carry.paint.layer_drop_shadows.split_off(bases.4),
+                backdrop_filters: carry.paint.backdrop_filters.split_off(bases.5),
             })
         })
     }
@@ -248,6 +256,7 @@ impl RuntimeCore {
         // Save all mutable paint outputs touched during the isolated walk so the live frame stays
         // byte-for-byte untouched.
         let saved_instances = std::mem::take(&mut self.instances);
+        let saved_selection_rects = std::mem::take(&mut self.paint.selection_rect_indices);
         let saved_surfaces = std::mem::take(&mut self.surfaces);
         let saved_marks = std::mem::take(&mut self.marks);
         let saved_track_marks = std::mem::replace(&mut self.track_marks, false);
@@ -257,6 +266,7 @@ impl RuntimeCore {
         let walk_res = self.run_isolated_paint_walk(&order, IsolatedScaleMode::LiveNative, scope);
 
         let mut instances = std::mem::replace(&mut self.instances, saved_instances);
+        self.paint.selection_rect_indices = saved_selection_rects;
         let has_surfaces = !self.surfaces.is_empty();
         self.surfaces = saved_surfaces;
         self.marks = saved_marks;
@@ -277,6 +287,7 @@ impl RuntimeCore {
             layer_masks: out.layer_masks,
             layer_motion_blurs: out.layer_motion_blurs,
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+            layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
         })
     }

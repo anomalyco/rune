@@ -45,6 +45,74 @@ fn dirty_rect_row_slice_clamps_bounds_and_computes_tight_row_range() {
 }
 
 #[test]
+fn cpu_strip_height_caps_at_256_rows_and_strip_slices_cover_rects_exactly() {
+    assert_eq!(CPU_IMAGE_STRIP_MAX_ROWS, 256);
+    assert_eq!(cpu_strip_height(1), 1);
+    assert_eq!(cpu_strip_height(120), 120);
+    assert_eq!(cpu_strip_height(256), 256);
+    assert_eq!(cpu_strip_height(2796), 256);
+
+    // Full 3x iPhone viewport (1290 x 2796): 10 strips of 256 rows + final 236-row strip = 11 chunks.
+    let full: Vec<_> = dirty_rect_strip_slices(1290, 2796, [0, 0, 1290, 2796], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    assert_eq!(full.len(), 11);
+    let mut expected_y = 0u32;
+    for (idx, strip) in full.iter().enumerate() {
+        let expected_h = if idx < 10 { 256 } else { 236 };
+        assert_eq!(strip.x0, 0);
+        assert_eq!(strip.rw, 1290);
+        assert_eq!(strip.y0, expected_y);
+        assert_eq!(strip.rh, expected_h);
+        assert!(strip.rh <= CPU_IMAGE_STRIP_MAX_ROWS);
+        assert_eq!(strip.byte_start, expected_y as usize * 1290 * 4);
+        assert_eq!(strip.byte_end, (expected_y + expected_h) as usize * 1290 * 4);
+        expected_y += expected_h;
+    }
+    assert_eq!(expected_y, 2796);
+
+    // Partial dirty rect with non-zero x0 and y0 spanning 3 strips: [100, 300, 500, 900) on 1290 x 2796.
+    let partial: Vec<_> = dirty_rect_strip_slices(1290, 2796, [100, 300, 500, 900], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    assert_eq!(
+        partial,
+        vec![
+            DirtyRectUpload {
+                x0: 100,
+                y0: 300,
+                rw: 400,
+                rh: 256,
+                byte_start: 300 * 1290 * 4,
+                byte_end: 556 * 1290 * 4,
+            },
+            DirtyRectUpload {
+                x0: 100,
+                y0: 556,
+                rw: 400,
+                rh: 256,
+                byte_start: 556 * 1290 * 4,
+                byte_end: 812 * 1290 * 4,
+            },
+            DirtyRectUpload {
+                x0: 100,
+                y0: 812,
+                rw: 400,
+                rh: 88,
+                byte_start: 812 * 1290 * 4,
+                byte_end: 900 * 1290 * 4,
+            },
+        ],
+    );
+
+    // Exact multiple of 256 rows and out-of-bounds clamping produce exact non-empty strips.
+    let exact: Vec<_> = dirty_rect_strip_slices(64, 600, [8, 12, 80, 524], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    assert_eq!(exact.len(), 2);
+    assert_eq!((exact[0].x0, exact[0].y0, exact[0].rw, exact[0].rh), (8, 12, 56, 256));
+    assert_eq!((exact[1].x0, exact[1].y0, exact[1].rw, exact[1].rh), (8, 268, 56, 256));
+
+    // Empty, inverted, out-of-bounds, or zero-height strip cap yield zero slices.
+    assert!(dirty_rect_strip_slices(64, 64, [10, 10, 10, 20], 256).next().is_none());
+    assert!(dirty_rect_strip_slices(64, 64, [0, 0, 64, 64], 0).next().is_none());
+}
+
+#[test]
 fn classify_cpu_needs_gpu_degrades_all_degradable_and_holds_non_degradable() {
     for reason in [
         NeedsGpu::LinearBlend,
@@ -95,16 +163,18 @@ fn handover_drift_and_pending_gpu_gating_respect_degraded_and_blocked_frames() {
 
     use super::super::draw_mode::CpuReason;
 
-    // Normal CPU-first waits for frame 1 to present before taking GPU.
+    // Normal CPU-first (Auto and Gpu) waits for frame 1 to present before taking GPU.
     let boot = WebDrawMode::Cpu(CpuReason::PendingGpu);
-    assert!(!can_take_pending_gpu(false, false, WebStart::CpuFirst, boot, false));
-    assert!(can_take_pending_gpu(true, false, WebStart::CpuFirst, boot, false));
-    // Non-degradable NeedsGpu on frame 1 unblocks GPU takeover so the page does not deadlock blank.
-    assert!(can_take_pending_gpu(false, true, WebStart::CpuFirst, boot, false));
-    // Non-PendingGpu CPU pages never take initial GPU unless WebGL2 is restoring.
-    let lost = WebDrawMode::Cpu(CpuReason::WebGlLost);
-    assert!(!can_take_pending_gpu(true, true, WebStart::CpuFirst, lost, false));
-    assert!(can_take_pending_gpu(true, false, WebStart::CpuFirst, lost, true));
+    for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu] {
+        assert!(!can_take_pending_gpu(false, false, start, boot, false));
+        assert!(can_take_pending_gpu(true, false, start, boot, false));
+        // Non-degradable NeedsGpu on frame 1 unblocks GPU takeover so the page does not deadlock blank.
+        assert!(can_take_pending_gpu(false, true, start, boot, false));
+        // Non-PendingGpu CPU pages never take initial GPU unless WebGL2 is restoring.
+        let lost = WebDrawMode::Cpu(CpuReason::WebGlLost);
+        assert!(!can_take_pending_gpu(true, true, start, lost, false));
+        assert!(can_take_pending_gpu(true, false, start, lost, true));
+    }
 }
 
 #[test]
@@ -132,10 +202,10 @@ fn pending_gpu_gating_must_not_change_across_all_neighbouring_flags() {
     // - Draw states outside Cpu | ContextLost never take GPU even while webgl_restoring.
     for presented in [false, true] {
         for cpu_blocked_on_gpu in [false, true] {
-            for start in [WebStart::CpuFirst, WebStart::CpuOnly, WebStart::GpuFirst] {
+            for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu, WebStart::CpuOnly, WebStart::GpuFirst] {
                 for mode in all_modes {
                     for webgl_restoring in [false, true] {
-                        let is_cpu_first = start == WebStart::CpuFirst;
+                        let is_cpu_first = start.is_cpu_first();
                         let cpu_not_failed = mode == WebDrawMode::Cpu(CpuReason::PendingGpu);
                         let is_cpu_or_context_lost =
                             matches!(mode, WebDrawMode::Cpu(_) | WebDrawMode::ContextLost);

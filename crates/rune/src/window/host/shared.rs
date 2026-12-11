@@ -153,6 +153,7 @@ impl Host {
             fit_content_height,
             open_inactive,
             keep_running,
+            prewarm_shaders,
             on_created,
             on_ready,
             ..
@@ -184,8 +185,10 @@ impl Host {
             },
             emoji_family: defaults.emoji_family.clone(),
             prewarm_effects: defaults.prewarm_effects,
+            prewarm_shaders: defaults.prewarm_shaders.clone(),
             gpu_loss_latch: defaults.gpu_loss_latch.clone(),
         };
+        let prewarm_shaders = prewarm_shaders.unwrap_or_else(|| defaults.prewarm_shaders.clone());
         let geometry = SpecGeometry {
             title: "",
             size,
@@ -248,6 +251,7 @@ impl Host {
                 frame_latency: None,
                 wide_color: false,
                 wide_color_blend: crate::WideColorBlend::Linear,
+                wide_color_depth: crate::WideColorDepth::Float16,
                 vsync,
                 native_handle,
                 hooks,
@@ -274,6 +278,7 @@ impl Host {
                 gpu_loss_policy: defaults.gpu_loss_policy,
                 gpu_loss_latch: defaults.gpu_loss_latch,
                 prewarm_effects: defaults.prewarm_effects,
+                prewarm_shaders,
                 open_at_start: true,
                 fit_height: fit_content_height,
                 float_on_open: false,

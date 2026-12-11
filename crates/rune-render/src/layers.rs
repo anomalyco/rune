@@ -6,6 +6,7 @@ pub mod affine;
 pub mod bindings;
 pub mod descriptor;
 pub mod encode;
+pub mod drop_shadow;
 pub mod mask;
 pub mod motion_blur;
 pub mod scroll_fade_blur;
@@ -22,7 +23,7 @@ use bindings::PageBindings;
 use descriptor::DescriptorCommit;
 pub use tiles::{can_tile_cache_bounds, tiled_cache_resident};
 pub use plan::is_scissor_clip;
-#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 pub use plan::isolated_surfaces;
 pub use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools, hide_unclosed};
 
@@ -41,13 +42,17 @@ pub struct Layers {
     pub affine: Option<affine::AffinePipelines>, pub mask: Option<mask::MaskPipelines>,
     pub motion_blur: Option<motion_blur::MotionBlurPipelines>,
     pub scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
+    pub drop_shadow: drop_shadow::DropShadowState,
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
+    /// Shared blur intermediate textures reused sequentially across all blurred layers in a frame.
+    pub blur_pool: layer_blur::ScratchPool,
     pub element_shaders: Option<element_shader::Cache>,
     pub sync_element_shaders: bool,
     pub pending_shaders: Vec<element_shader::ElementShaderDraw>, pub pending_masks: Vec<mask::LayerMaskDraw>,
     pub pending_motion_blurs: Vec<motion_blur::LayerMotionBlurDraw>,
     pub pending_scroll_fade_blurs: Vec<scroll_fade_blur::LayerScrollFadeBlurDraw>,
+    pub pending_drop_shadows: Vec<drop_shadow::LayerDropShadowDraw>,
     pub pending_backdrop_filters: Vec<backdrop_blur::BackdropFilterDraw>,
     pub viewport: (u32, u32),
     pub slabs: slab::LayerSlabs,
@@ -102,10 +107,9 @@ pub struct Layers {
 impl Layers {
     #[inline]
     pub fn has_targets(&self) -> bool {
-        !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets()
+        !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets() || self.drop_shadow.has_targets()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub fn has_any_targets(&self) -> bool {
         self.has_targets() || !self.spare.is_empty()
@@ -113,12 +117,12 @@ impl Layers {
 
     /// Drops retained `wgpu::ShaderModule` handles held by lazy layer effect pipeline caches
     /// while keeping compiled `RenderPipeline`s and uniform slabs warm.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_effect_shader_modules(&mut self) {
         if let Some(a) = &mut self.affine { a.drop_shader_module(); }
         if let Some(m) = &mut self.mask { m.drop_shader_module(); }
         if let Some(mb) = &mut self.motion_blur { mb.drop_shader_module(); }
         if let Some(sfb) = &mut self.scroll_fade_blur.pipelines { sfb.drop_shader_modules(); }
+        if let Some(ds) = &mut self.drop_shadow.pipelines { ds.drop_shader_modules(); }
     }
 
     #[inline]
@@ -155,7 +159,7 @@ impl Layers {
             Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
             Some(Disposition::ScrollFadeBlur { .. }) => false,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
-                l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none()
+                l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none() && l.drop_shadow.is_none()
             }
         })
     }
@@ -173,12 +177,63 @@ impl Layers {
             .then_some(self.top_scopes.as_slice())
     }
 
+    /// Whether any live `Disposition::Render` layer this frame carries a non-zero Gaussian blur.
+    #[inline]
+    pub fn has_active_render_blur(&self) -> bool {
+        self.plan.iter().enumerate().any(|(i, l)| {
+            l.blur > 0.0
+                && matches!(self.planner.dispositions.get(i), Some(Disposition::Render { .. }))
+                && self.targets.get(i).is_some_and(Option::is_some)
+        })
+    }
+
+    /// Clears cached `ScratchPool` bind groups on every live, retained, and spare target so
+    /// released pool textures are never pinned in VRAM.
+    pub fn clear_blur_pool_bindings(&mut self) {
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
+            if let Some(blur) = t.blur.as_mut() {
+                blur.clear_pool_bindings();
+            }
+        }
+    }
+
+    /// Clears any cached `ScratchPool` bind groups whose generation no longer matches
+    /// `self.blur_pool` across live, retained, and spare targets.
+    pub fn clear_stale_blur_pool_bindings(&mut self) {
+        let pool = &self.blur_pool;
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
+            if let Some(blur) = t.blur.as_mut() {
+                blur.clear_stale_pool_bindings(pool);
+            }
+        }
+    }
+
+    /// Drops shared blur scratch textures and clears every target's cached blur pool bind groups
+    /// across live slots, `retained`, and `spare`.
+    pub fn release_blur_pool(&mut self) {
+        self.blur_pool.release();
+        self.clear_blur_pool_bindings();
+    }
+
+    /// Test-only: whether any live, retained, or spare target currently holds a `ScratchPool`
+    /// bind group.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_blur_pool_bindings(&self) -> bool {
+        self.targets
+            .iter()
+            .flatten()
+            .chain(&self.retained)
+            .chain(&self.spare)
+            .any(|t| t.blur.as_ref().is_some_and(layer_blur::Scratch::has_pool_bindings))
+    }
+
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
     /// alike, so a test can pin it against the peak dev held.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn watch_peak(&mut self) {
         let bytes: u64 = self.targets.iter().flatten().chain(&self.retained).chain(&self.spare).chain(self.tiled.all_targets())
-            .map(Renderer::target_bytes).sum();
+            .map(Renderer::target_bytes).sum::<u64>()
+            .saturating_add(self.blur_pool.bytes());
         self.peak = self.peak.max(bytes);
     }
 
@@ -208,14 +263,17 @@ impl Default for Layers {
             mask: None,
             motion_blur: None,
             scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState::default(),
+            drop_shadow: drop_shadow::DropShadowState::default(),
             additive: None,
             blur: None,
+            blur_pool: layer_blur::ScratchPool::default(),
             element_shaders: None,
             sync_element_shaders: false,
             pending_shaders: Vec::new(),
             pending_masks: Vec::new(),
             pending_motion_blurs: Vec::new(),
             pending_scroll_fade_blurs: Vec::new(),
+            pending_drop_shadows: Vec::new(),
             pending_backdrop_filters: Vec::new(),
             viewport: (0, 0),
             slabs: slab::LayerSlabs::default(),
@@ -249,10 +307,23 @@ impl Default for Layers {
     }
 }
 
+/// Which `Globals` uniform buffer `Target::composite` currently binds at `@group(0) @binding(0)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositeGlobalsState {
+    /// Bound to `Renderer::globals`.
+    Main,
+    /// Bound to `Target::composite_globals` (per-layer `ScrollFade::stops`).
+    Custom,
+    /// Backing buffer was replaced or dropped; `prepare_layers_inner` must rebind `composite`.
+    Stale,
+}
+
 pub struct Target {
     pub identity: u64,
     pub composite_parent: Option<(u64, u32)>,
     pub composite_slab_gen: u64,
+    pub composite_globals: Option<(wgpu::Buffer, [u32; 8])>,
+    pub composite_globals_state: CompositeGlobalsState,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub slab_slot: slab::SlabSlot,
@@ -329,11 +400,11 @@ impl Renderer {
     pub fn target_bytes(t: &Target) -> u64 {
         let mut bytes = u64::from(t.texture.width()) * u64::from(t.texture.height())
             * u64::from(t.texture.format().block_copy_size(None).unwrap());
-        if let Some(blur) = &t.blur {
-            bytes += blur.bytes();
-        }
         if let Some(shader) = &t.shader {
             bytes += shader.bytes();
+        }
+        if t.composite_globals.is_some() {
+            bytes += std::mem::size_of::<Globals>() as u64;
         }
         bytes
     }
@@ -356,6 +427,7 @@ impl Renderer {
         self.layers.allocations += 1;
         Target { texture, view, slab_slot, slab_gen,
             identity: self.layers.allocations, composite_parent: None, composite_slab_gen: slab_gen,
+            composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
             base, composite, images: Vec::new(), glyphs: Vec::new(),
             bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
             blur: None, shader: None,
@@ -370,7 +442,7 @@ impl Renderer {
     pub fn isolates(&self, index: usize) -> bool {
         let l = &self.layers.plan[index];
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -395,6 +467,7 @@ impl Renderer {
         if let Some(m) = &mut self.layers.mask { m.ensure_for_format(device, format); }
         if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
         if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
+        if let Some(ds) = &mut self.layers.drop_shadow.pipelines { ds.ensure_for_format(device, format); }
         self.ensure_blend_modes_for_format(device, format);
     }
 
@@ -410,6 +483,7 @@ impl Renderer {
         target.map_or(Blend::SourceOver, |p| self.layers.plan[p].blend)
     }
 
+    #[cfg(feature = "media")]
     pub fn position_layer_surfaces(&self, queue: &wgpu::Queue) {
         let Some(s) = &self.surfaces else { return };
         for index in 0..s.len() {

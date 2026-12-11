@@ -218,7 +218,10 @@ impl DamageState {
             self.armed.shrink_to(MAX_RECTS);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        shrink_vec_hysteresis(&mut self.filtered_patched, 64);
+        {
+            shrink_vec_hysteresis(&mut self.filtered_patched, 64);
+            self.loop_units.trim_unused();
+        }
         self.sync_gauge();
     }
 
@@ -269,7 +272,7 @@ impl Renderer {
     /// Drops the retained full-window damage texture at hidden/parked rest (`give_back(true)`,
     /// `clear_for_park`), returning `true` if an allocated texture was released. Keeps blit/clear
     /// pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn release_damage_retained(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let retired = d.clear_retained_with(RetainedEvent::Release);
@@ -281,7 +284,7 @@ impl Renderer {
     /// Drops the retained full-window damage texture at visible idle rest (`give_back(false)`)
     /// across all platforms without blocking on GPU work, returning `true` if an allocated
     /// texture was released. Keeps blit/clear pipelines warm.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_idle(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let retired = d.clear_retained_with(RetainedEvent::IdleTrim);
@@ -293,7 +296,7 @@ impl Renderer {
     /// Drops `RetainedState::Current`/`Behind` during periodic active soft trim (`trim_unused`)
     /// once `ACTIVE_TRIM_RELEASE_FRAMES` drawn frames have elapsed without a `KeptDraw::Partial`
     /// draw, returning `true` if an allocated texture was released. Keeps blit/clear pipelines warm.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_active(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let (_, retired) = d.retained.step(RetainedEvent::ActiveTrim);
@@ -316,7 +319,8 @@ impl Renderer {
 
     /// Synchronizes `DamageState::loop_units` with `Uploads::baseline` after `write_instances`:
     /// promotes a pending `arm_loop` cache to `Synced` only when `uploaded_patched && d.loop_armed`;
-    /// every non-loop upload transitions to `Unsynced`.
+    /// every non-loop upload invalidates synchronization while retaining uniquely owned capacity in
+    /// `Recycled`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_damage_loop_units_after_prepare(&mut self, uploaded_patched: bool) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -332,7 +336,7 @@ impl Renderer {
 
     /// Periodic soft trim for partial-damage CPU scratch (`DamageState::trim_unused`), invoked
     /// during `Renderer::trim_unused` and `Renderer::give_back`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_unused(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         d.trim_unused();

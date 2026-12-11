@@ -19,7 +19,14 @@ pub struct WarmRenderer {
     #[doc(hidden)]
     pub pinned_building: variant::PinnedState,
     pub(crate) element_shader_worker: element_shader::CompileWorker,
+    pub(crate) lcd: variant::Lcd,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) lcd_draining: crate::draw::compact_glyph::WorkerDrain,
+    pub(crate) compact_glyphs: crate::draw::compact_glyph::CompactGlyphState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) compact_glyph_draining: crate::draw::compact_glyph::WorkerDrain,
     pub(crate) first_frame_submitted: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "media")]
     pub(crate) surfaces_building: Option<rune_media::native_surface::Building>,
     pub(crate) pipeline: wgpu::RenderPipeline,
     pub(crate) format: wgpu::TextureFormat,
@@ -35,7 +42,6 @@ pub struct WarmRenderer {
     pub(crate) globals: wgpu::Buffer,
     pub(crate) atlas: wgpu::Texture,
     pub(crate) uber: variant::Uber,
-    pub(crate) lcd: variant::Lcd,
     pub(crate) pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
     pub(crate) pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
     pub(crate) kinds: Vec<RunKind>,
@@ -47,7 +53,6 @@ pub struct WarmRenderer {
     pub(crate) images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
     pub(crate) image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
     pub(crate) instances: rune_staging::GrowBuffer,
-    pub(crate) compact_glyphs: crate::draw::compact_glyph::CompactGlyphState,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) compact_glyphs_enabled: bool,
     pub(crate) count: u32,
@@ -84,6 +89,7 @@ impl Renderer {
         let WarmRenderer {
             effect_warm,
             first_frame_submitted,
+            #[cfg(feature = "media")]
             surfaces_building,
             pipeline,
             format,
@@ -100,6 +106,8 @@ impl Renderer {
             atlas,
             uber,
             lcd,
+            #[cfg(not(target_arch = "wasm32"))]
+            lcd_draining,
             pinned,
             pinned_extra,
             pinned_building,
@@ -114,6 +122,8 @@ impl Renderer {
             image_batches,
             instances,
             compact_glyphs,
+            #[cfg(not(target_arch = "wasm32"))]
+            compact_glyph_draining,
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
@@ -138,9 +148,12 @@ impl Renderer {
         Renderer {
             effect_warm,
             first_frame_submitted,
+            #[cfg(feature = "media")]
             surfaces: None,
+            #[cfg(feature = "media")]
             surface_importer: None,
             fade_stops: [0.0; 2],
+            #[cfg(feature = "media")]
             surfaces_building,
             pipeline,
             format,
@@ -157,6 +170,8 @@ impl Renderer {
             atlas,
             uber,
             lcd,
+            #[cfg(not(target_arch = "wasm32"))]
+            lcd_draining,
             pinned,
             pinned_extra,
             pinned_building,
@@ -171,6 +186,8 @@ impl Renderer {
             image_batches,
             instances,
             compact_glyphs,
+            #[cfg(not(target_arch = "wasm32"))]
+            compact_glyph_draining,
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
@@ -206,6 +223,7 @@ impl Renderer {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub fn clear_for_park(&mut self) {
         self.clear_images();
+        self.cancel_lcd_build();
         self.layers.clear_all();
         self.backdrops.clear();
         let dropped_blur = self.backdrop_blur.take();
@@ -232,15 +250,19 @@ impl Renderer {
     #[doc(hidden)]
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub fn into_warm(self) -> Option<WarmRenderer> {
+        #[cfg(feature = "media")]
         if self.surfaces.is_some() || self.surface_importer.is_some() {
             return None;
         }
         let Renderer {
             effect_warm,
             first_frame_submitted,
+            #[cfg(feature = "media")]
             surfaces: _,
+            #[cfg(feature = "media")]
             surface_importer: _,
             fade_stops: _,
+            #[cfg(feature = "media")]
             surfaces_building,
             pipeline,
             format,
@@ -257,6 +279,8 @@ impl Renderer {
             atlas,
             uber,
             lcd,
+            #[cfg(not(target_arch = "wasm32"))]
+            lcd_draining,
             pinned,
             pinned_extra,
             pinned_building,
@@ -271,6 +295,8 @@ impl Renderer {
             image_batches,
             instances,
             compact_glyphs,
+            #[cfg(not(target_arch = "wasm32"))]
+            compact_glyph_draining,
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
@@ -300,6 +326,7 @@ impl Renderer {
         Some(WarmRenderer {
             effect_warm,
             first_frame_submitted,
+            #[cfg(feature = "media")]
             surfaces_building,
             pipeline,
             format,
@@ -316,6 +343,8 @@ impl Renderer {
             atlas,
             uber,
             lcd,
+            #[cfg(not(target_arch = "wasm32"))]
+            lcd_draining,
             pinned,
             pinned_extra,
             pinned_building,
@@ -330,6 +359,8 @@ impl Renderer {
             image_batches,
             instances,
             compact_glyphs,
+            #[cfg(not(target_arch = "wasm32"))]
+            compact_glyph_draining,
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,

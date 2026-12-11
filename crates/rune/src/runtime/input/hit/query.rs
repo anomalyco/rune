@@ -147,7 +147,7 @@ impl RuntimeCore {
             self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
         } else { self.drawn_edges(i) };
         let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.tree.tables.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
-        let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s), false);
+        let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / s), false);
         let shown = intersect(r, c);
         contains(shown, x, y) && slant_contains(r, self.tree.nodes[i].vis.slant, x, y)
     }
@@ -178,7 +178,7 @@ impl RuntimeCore {
             self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
         } else { self.drawn_edges(i) };
         let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.tree.tables.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
-        let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s), false);
+        let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / s), false);
         let shown = intersect(r, c);
         if !(shown[0] < shown[2] && shown[1] < shown[3]) {
             return None;
@@ -188,7 +188,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn screen_clip_of_parent(&self, parent: Option<usize>) -> [f32; 4] {
-        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.turn_scratch)
+        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.inh_clips, &self.paint.inh_cold, &self.paint.turn_scratch)
     }
 
     /// Unmounted in this commit (an instant removal), though still listed until the next.
@@ -355,14 +355,14 @@ impl RuntimeCore {
             let cache = self.hit.disabled_cursor_cache.borrow();
             cache.stamp != Some(stamp)
                 || (!order.is_empty()
-                    && !cache.entries.iter().all(|&(k, i, _)| order.get(k as usize).copied() == Some(i as usize)))
+                    && !cache.entries.iter().all(|&(k, i, _)| order.get(k as usize).copied() == Some(i)))
         };
         if needs_rebuild {
             let mut cache = self.hit.disabled_cursor_cache.borrow_mut();
             cache.entries.clear();
             let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
             for k in 0..count {
-                let i = if order.is_empty() { k } else { order[k] };
+                let i = if order.is_empty() { k } else { order[k] as usize };
                 if self.tree.has_disabled && self.is_disabled_control(i) {
                     let wants_default = has_default && !self.disabled_cursor_suppressed(i);
                     let has_cursor = !wants_default
@@ -413,7 +413,7 @@ impl RuntimeCore {
             }
             if self.cursor_node_visible_at(i, x, y) {
                 if let Some(ht) = hit_target && !order.is_empty() {
-                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == ht));
+                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == ht));
                     if rank.is_some_and(|r| k <= r) {
                         break;
                     }
@@ -423,7 +423,7 @@ impl RuntimeCore {
                     && let Some(base) = base_hit
                     && !order.is_empty()
                 {
-                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == base));
+                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == base));
                     if rank.is_some_and(|r| k <= r) {
                         continue;
                     }

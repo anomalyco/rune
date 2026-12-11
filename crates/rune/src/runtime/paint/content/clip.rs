@@ -239,6 +239,33 @@ impl RuntimeCore {
         inside_rounded(ink, mask, radii)
     }
 
+    /// Whether text leaf `i`'s horizontal `truncate_fade` smoothstep ramp overlaps an active
+    /// ancestor soft fade with a different curve tag (linear or explicit stops).
+    pub(in crate::runtime) fn text_truncate_fade_mixed(
+        &self,
+        i: usize,
+        (r, r_exact): ([f32; 4], [f32; 4]),
+        sc: f32,
+        clip: [f32; 4],
+        fade: [f32; 4],
+        fade_origin: [f32; 4],
+    ) -> bool {
+        let Some(spec) = &self.tree.nodes[i].text() else { return false };
+        if !spec.truncate_fade { return false; }
+        let Some((text_clip, bounds, true)) = self.text_clip(i, (r, r_exact), sc, clip) else { return false };
+        let width = (spec.style.size * spec.cold.fade_em * sc * self.env.scale)
+            .min((bounds[2] - bounds[0]).max(0.0))
+            .clamp(0.0, 65504.0);
+        if width <= 0.0 { return false; }
+        let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
+        let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) {
+            [width, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, width, 0.0]
+        };
+        crate::runtime::paint::soft_edges::mixed_fade_overlap(fade, fade_origin, text_clip, bounds, own)
+    }
+
     /// Text-only clipping leaves the box's fill/border and descendants untouched, while clipping
     /// and fading every primitive emitted by the text leaf itself (glyphs, selection highlights,
     /// marks, decorations, inline images/icons, and carets).
@@ -599,7 +626,7 @@ pub(in crate::runtime::paint) fn apply_rounded_clip_to_instance(inst: &mut Insta
 /// that layer's `fade[3]`) once on composite.
 pub(in crate::runtime::paint) fn strip_layer_round_radii(
     instances: &mut [Instance],
-    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    surfaces: &mut [crate::render::PaintSurfaceDraw],
     (layer_clip, layer_radii): ([f32; 4], [f32; 4]),
 ) {
     if !(layer_clip[2] > layer_clip[0]
@@ -638,9 +665,12 @@ pub(in crate::runtime::paint) fn strip_layer_round_radii(
             strip(inst.rect, &mut inst.radii);
         }
     }
+    #[cfg(feature = "media")]
     for surface in surfaces {
         strip(surface.rect, &mut surface.radii);
     }
+    #[cfg(not(feature = "media"))]
+    let _ = surfaces;
 }
 
 /// Applies direct rounded-clip corners (skipping corners already enforced by each primitive's own
@@ -649,7 +679,7 @@ pub(in crate::runtime::paint) fn strip_layer_round_radii(
 #[inline]
 pub(in crate::runtime::paint) fn apply_node_rounded_clip(
     instances: &mut [Instance],
-    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    surfaces: &mut [crate::render::PaintSurfaceDraw],
     clip: [f32; 4],
     rounded: Option<([f32; 4], [f32; 4])>,
     layer_round: Option<([f32; 4], [f32; 4])>,
@@ -663,6 +693,7 @@ pub(in crate::runtime::paint) fn apply_node_rounded_clip(
             }
             apply_rounded_clip_to_instance(instance, radii);
         }
+        #[cfg(feature = "media")]
         for surface in surfaces {
             let [x, y, w, h] = surface.rect;
             let residual = if w > 0.0 && h > 0.0 {
@@ -674,6 +705,8 @@ pub(in crate::runtime::paint) fn apply_node_rounded_clip(
                 surface.fade[3] = crate::render::pack_clip_radii(clip, r);
             }
         }
+        #[cfg(not(feature = "media"))]
+        let _ = surfaces;
     } else if let Some(lr) = layer_round {
         strip_layer_round_radii(instances, surfaces, lr);
     }

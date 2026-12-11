@@ -12,6 +12,10 @@ pub const MAX_SHADER_UNIFORM_FLOATS: usize = 64;
 /// Maximum size in bytes of caller uniform data passed to a custom element shader (256 bytes).
 pub const MAX_SHADER_UNIFORM_BYTES: usize = MAX_SHADER_UNIFORM_FLOATS * 4;
 
+/// Maximum number of auxiliary `Pixels` texture inputs an `ElementShader` can bind
+/// (`t_tex0`..`t_tex3`, `@group(0) @binding(3..=6)`).
+pub const MAX_SHADER_TEXTURES: usize = 4;
+
 /// Content-addressed WGSL fragment shader specification for `ElementShader`.
 ///
 /// Construct once (for example from `include_str!("effect.wgsl")`) and clone cheaply across
@@ -125,6 +129,14 @@ pub const MAX_SHADER_PIPELINES: usize = 64;
 
 /// WGSL prelude prepended before every caller-supplied element fragment shader.
 pub const ELEMENT_SHADER_PRELUDE_WGSL: &str = r#"
+struct RuneShaderTex {
+    atlas_uv: vec4<f32>,
+    place_rect: vec4<f32>,
+    size: vec2<f32>,
+    flags: u32,
+    _pad: u32,
+};
+
 struct RuneShaderUniforms {
     size: vec2<f32>,
     pixel_size: vec2<f32>,
@@ -135,6 +147,7 @@ struct RuneShaderUniforms {
     param_count: u32,
     srgb_blend: u32,
     params: array<vec4<f32>, 16>,
+    tex: array<RuneShaderTex, 4>,
 };
 
 struct RuneShaderIn {
@@ -145,6 +158,10 @@ struct RuneShaderIn {
 @group(0) @binding(0) var t_src: texture_2d<f32>;
 @group(0) @binding(1) var s_src: sampler;
 @group(0) @binding(2) var<uniform> u_rune: RuneShaderUniforms;
+@group(0) @binding(3) var t_tex0: texture_2d<f32>;
+@group(0) @binding(4) var t_tex1: texture_2d<f32>;
+@group(0) @binding(5) var t_tex2: texture_2d<f32>;
+@group(0) @binding(6) var t_tex3: texture_2d<f32>;
 
 @vertex
 fn rune_vs_main(@builtin(vertex_index) vi: u32) -> RuneShaderIn {
@@ -207,6 +224,91 @@ fn rune_sample_srgb(uv: vec2<f32>) -> vec4<f32> {
     return rune_to_srgb(rune_sample(uv));
 }
 
+fn rune_p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.2249402 * c.r - 0.22494018 * c.g,
+        -0.042056955 * c.r + 1.042057 * c.g,
+        -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b,
+    );
+}
+
+fn rune_tex_convert(c: vec4<f32>, premultiplied: bool, display_p3: bool) -> vec4<f32> {
+    if (u_rune.srgb_blend != 0u) {
+        if (c.a <= 0.0) {
+            return vec4<f32>(0.0);
+        }
+        let lin = select(c.rgb, c.rgb / c.a, premultiplied && c.a < 1.0);
+        let srgb_lin = select(lin, rune_p3_to_srgb_linear(lin), display_p3);
+        return vec4<f32>(rune_linear_to_srgb(srgb_lin) * c.a, c.a);
+    }
+    if (premultiplied) {
+        return c;
+    }
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
+
+fn rune_tex_sample(tex: texture_2d<f32>, slot: RuneShaderTex, uv: vec2<f32>) -> vec4<f32> {
+    if (slot.atlas_uv.z <= 0.0 || slot.atlas_uv.w <= 0.0 || slot.place_rect.z <= 0.0 || slot.place_rect.w <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let local_px = uv * u_rune.pixel_size - slot.place_rect.xy;
+    if (local_px.x < 0.0 || local_px.y < 0.0 || local_px.x > slot.place_rect.z || local_px.y > slot.place_rect.w) {
+        return vec4<f32>(0.0);
+    }
+    let premultiplied = (slot.flags & 1u) != 0u;
+    let nearest = (slot.flags & 4u) != 0u;
+    let display_p3 = (slot.flags & 8u) != 0u;
+    let srgb_blend = u_rune.srgb_blend != 0u;
+    let lo = vec2<i32>(slot.atlas_uv.xy);
+    let hi = max(lo + vec2<i32>(slot.atlas_uv.zw) - vec2<i32>(1), lo);
+    let uv_pos = local_px * slot.atlas_uv.zw / slot.place_rect.zw;
+    var c: vec4<f32>;
+    if (nearest) {
+        let t = clamp(lo + vec2<i32>(floor(uv_pos)), lo, hi);
+        c = rune_tex_convert(textureLoad(tex, t, 0), premultiplied, display_p3);
+    } else if (premultiplied && !srgb_blend) {
+        let tex_dim = vec2<f32>(textureDimensions(tex, 0));
+        let lo_f = vec2<f32>(lo);
+        let hi_f = vec2<f32>(hi);
+        let sample_uv = clamp(lo_f + uv_pos, lo_f + vec2<f32>(0.5), hi_f + vec2<f32>(0.5)) / tex_dim;
+        c = textureSampleLevel(tex, s_src, sample_uv, 0.0);
+    } else {
+        let local = uv_pos - vec2<f32>(0.5);
+        let base = floor(local);
+        let f = local - base;
+        let t0 = clamp(lo + vec2<i32>(base), lo, hi);
+        let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
+        let c00 = rune_tex_convert(textureLoad(tex, t0, 0), premultiplied, display_p3);
+        let c10 = rune_tex_convert(textureLoad(tex, vec2<i32>(t1.x, t0.y), 0), premultiplied, display_p3);
+        let c01 = rune_tex_convert(textureLoad(tex, vec2<i32>(t0.x, t1.y), 0), premultiplied, display_p3);
+        let c11 = rune_tex_convert(textureLoad(tex, t1, 0), premultiplied, display_p3);
+        c = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    }
+    if (display_p3 && !srgb_blend) {
+        c = vec4<f32>(rune_p3_to_srgb_linear(c.rgb), c.a);
+    }
+    return c;
+}
+
+fn rune_tex0(uv: vec2<f32>) -> vec4<f32> { return rune_tex_sample(t_tex0, u_rune.tex[0], uv); }
+fn rune_tex1(uv: vec2<f32>) -> vec4<f32> { return rune_tex_sample(t_tex1, u_rune.tex[1], uv); }
+fn rune_tex2(uv: vec2<f32>) -> vec4<f32> { return rune_tex_sample(t_tex2, u_rune.tex[2], uv); }
+fn rune_tex3(uv: vec2<f32>) -> vec4<f32> { return rune_tex_sample(t_tex3, u_rune.tex[3], uv); }
+
+fn rune_tex0_srgb(uv: vec2<f32>) -> vec4<f32> { return rune_to_srgb(rune_tex0(uv)); }
+fn rune_tex1_srgb(uv: vec2<f32>) -> vec4<f32> { return rune_to_srgb(rune_tex1(uv)); }
+fn rune_tex2_srgb(uv: vec2<f32>) -> vec4<f32> { return rune_to_srgb(rune_tex2(uv)); }
+fn rune_tex3_srgb(uv: vec2<f32>) -> vec4<f32> { return rune_to_srgb(rune_tex3(uv)); }
+
+fn rune_tex0_size() -> vec2<f32> { return u_rune.tex[0].size; }
+fn rune_tex1_size() -> vec2<f32> { return u_rune.tex[1].size; }
+fn rune_tex2_size() -> vec2<f32> { return u_rune.tex[2].size; }
+fn rune_tex3_size() -> vec2<f32> { return u_rune.tex[3].size; }
+
+fn rune_tex_size(index: u32) -> vec2<f32> {
+    return u_rune.tex[min(index, 3u)].size;
+}
+
 fn rune_param(index: u32) -> f32 {
     let clamped = min(index, 63u);
     let v = u_rune.params[clamped >> 2u];
@@ -217,6 +319,18 @@ fn rune_param(index: u32) -> f32 {
     return v.w;
 }
 "#;
+
+/// Uniform buffer ABI for one auxiliary texture slot, matching `RuneShaderTex` in
+/// [`ELEMENT_SHADER_PRELUDE_WGSL`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct ShaderTexUniform {
+    pub atlas_uv: [f32; 4],
+    pub place_rect: [f32; 4],
+    pub size: [f32; 2],
+    pub flags: u32,
+    pub _pad: u32,
+}
 
 /// Uniform buffer ABI matching `RuneShaderUniforms` in [`ELEMENT_SHADER_PRELUDE_WGSL`].
 #[repr(C)]
@@ -231,10 +345,16 @@ pub struct UniformBlock {
     pub param_count: u32,
     pub srgb_blend: u32,
     pub params: [[f32; 4]; 16],
+    pub tex: [ShaderTexUniform; MAX_SHADER_TEXTURES],
 }
 
 const _: () = {
-    assert!(size_of::<UniformBlock>() == 304);
+    assert!(size_of::<ShaderTexUniform>() == 48);
+    assert!(offset_of!(ShaderTexUniform, atlas_uv) == 0);
+    assert!(offset_of!(ShaderTexUniform, place_rect) == 16);
+    assert!(offset_of!(ShaderTexUniform, size) == 32);
+    assert!(offset_of!(ShaderTexUniform, flags) == 40);
+    assert!(size_of::<UniformBlock>() == 496);
     assert!(offset_of!(UniformBlock, size) == 0);
     assert!(offset_of!(UniformBlock, pixel_size) == 8);
     assert!(offset_of!(UniformBlock, layer_offset) == 16);
@@ -242,8 +362,45 @@ const _: () = {
     assert!(offset_of!(UniformBlock, scale) == 32);
     assert!(offset_of!(UniformBlock, time) == 36);
     assert!(offset_of!(UniformBlock, param_count) == 40);
+    assert!(offset_of!(UniformBlock, srgb_blend) == 44);
     assert!(offset_of!(UniformBlock, params) == 48);
+    assert!(offset_of!(UniformBlock, tex) == 304);
 };
+
+/// What Rune draws for an `El::shader` layer while its GPU pipeline is compiling
+/// asynchronously (on a native background worker thread or a WebGPU async error scope).
+///
+/// Defaults to [`Self::Unshaded`], which draws the element and its subtree without the shader
+/// until compilation settles. Reveal-style shaders that mount the element masked or cut away can
+/// opt into [`Self::Hidden`] so the unmasked element never flashes on screen during first compile.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShaderPending {
+    /// Draw the element and its subtree unshaded while its shader pipeline compiles (default).
+    #[default]
+    Unshaded = 0,
+    /// Skip drawing the layer and its subtree while its shader pipeline compiles. Once
+    /// compilation settles, the worker wakes the window so the shaded element renders on the next
+    /// frame. If compilation fails, the layer still falls back to drawing unshaded.
+    Hidden = 1,
+}
+
+/// Resolved per-frame auxiliary `Pixels` texture slot on [`ElementShaderDraw`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElementShaderTexture {
+    /// Image atlas page index in `Renderer::images` (`None` when unbound or empty).
+    pub page: Option<u32>,
+    /// Atlas sub-rect in texels `[origin_x, origin_y, width, height]`.
+    pub atlas_uv: [f32; 4],
+    /// Placed rect in element-local device pixels `[offset_x, offset_y, width, height]`.
+    pub place_rect: [f32; 4],
+    /// Source image pixel dimensions `[width, height]`.
+    pub size: [f32; 2],
+    /// Sampling and color-space bitmask matching `KIND_IMAGE`.
+    pub flags: u32,
+    /// Content revision tag (`(pixels_id, generation_and_frame)`) hashed into `state_hash`.
+    pub content_tag: (u64, u64),
+}
 
 /// Resolved per-frame draw descriptor emitted by `RuntimeCore` for one `El::shader` layer.
 #[derive(Clone, Debug)]
@@ -264,8 +421,12 @@ pub struct ElementShaderDraw {
     pub params: [[f32; 4]; 16],
     /// Active `f32` scalar count (`0..=64`).
     pub param_count: u32,
-    /// Bitwise hash of shader identity and all resolved uniform inputs, packed into the
-    /// `Kind::Layer` marker's `uv` field so `Damage::plan` detects uniform/time updates.
+    /// Pending-compile behavior while the pipeline compiles asynchronously.
+    pub pending: ShaderPending,
+    /// Resolved auxiliary `Pixels` texture slots (`t_tex0`..`t_tex3`).
+    pub textures: [ElementShaderTexture; MAX_SHADER_TEXTURES],
+    /// Bitwise hash of shader identity and all resolved uniform/texture inputs, packed into the
+    /// `Kind::Layer` marker's `uv` field so `Damage::plan` detects uniform/time/texture updates.
     pub state_hash: u64,
 }
 
@@ -281,6 +442,8 @@ impl ElementShaderDraw {
         params: [[f32; 4]; 16],
         param_count: u32,
     ) -> Self {
+        let pending = ShaderPending::Unshaded;
+        let textures = [ElementShaderTexture::default(); MAX_SHADER_TEXTURES];
         let state_hash = hash_draw_state(
             spec.content_hash(),
             logical_size,
@@ -289,6 +452,8 @@ impl ElementShaderDraw {
             time,
             &params,
             param_count,
+            pending,
+            &textures,
         );
         Self {
             layer_instance,
@@ -299,8 +464,45 @@ impl ElementShaderDraw {
             time,
             params,
             param_count,
+            pending,
+            textures,
             state_hash,
         }
+    }
+
+    /// Sets how this layer behaves while its shader pipeline is compiling asynchronously,
+    /// updating `state_hash` so damage and frame-equality checks observe changes.
+    pub fn with_pending(mut self, pending: ShaderPending) -> Self {
+        self.pending = pending;
+        self.state_hash = hash_draw_state(
+            self.spec.content_hash(),
+            self.logical_size,
+            self.element_rect,
+            self.scale,
+            self.time,
+            &self.params,
+            self.param_count,
+            self.pending,
+            &self.textures,
+        );
+        self
+    }
+
+    /// Attaches resolved auxiliary `Pixels` texture slots and refreshes `state_hash`.
+    pub fn with_textures(mut self, textures: [ElementShaderTexture; MAX_SHADER_TEXTURES]) -> Self {
+        self.textures = textures;
+        self.state_hash = hash_draw_state(
+            self.spec.content_hash(),
+            self.logical_size,
+            self.element_rect,
+            self.scale,
+            self.time,
+            &self.params,
+            self.param_count,
+            self.pending,
+            &self.textures,
+        );
+        self
     }
 
     /// Translates the element rect in device pixels (used by isolated subtree captures and
@@ -317,10 +519,35 @@ impl ElementShaderDraw {
             self.time,
             &self.params,
             self.param_count,
+            self.pending,
+            &self.textures,
         );
     }
 
     pub fn uniform_block(&self, layer_rect: [f32; 4], srgb_blend: bool) -> UniformBlock {
+        self.uniform_block_with_bound(layer_rect, srgb_blend, (1u8 << MAX_SHADER_TEXTURES) - 1)
+    }
+
+    pub fn uniform_block_with_bound(
+        &self,
+        layer_rect: [f32; 4],
+        srgb_blend: bool,
+        bound_mask: u8,
+    ) -> UniformBlock {
+        let tex = std::array::from_fn(|i| {
+            let slot = self.textures[i];
+            if slot.page.is_some() && (bound_mask & (1u8 << i)) != 0 {
+                ShaderTexUniform {
+                    atlas_uv: slot.atlas_uv,
+                    place_rect: slot.place_rect,
+                    size: slot.size,
+                    flags: slot.flags,
+                    _pad: 0,
+                }
+            } else {
+                ShaderTexUniform::default()
+            }
+        });
         UniformBlock {
             size: self.logical_size,
             pixel_size: [self.element_rect[2].max(1.0), self.element_rect[3].max(1.0)],
@@ -334,10 +561,12 @@ impl ElementShaderDraw {
             param_count: self.param_count,
             srgb_blend: u32::from(srgb_blend),
             params: self.params,
+            tex,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hash_draw_state(
     spec_hash: u64,
     logical_size: [f32; 2],
@@ -346,6 +575,8 @@ fn hash_draw_state(
     time: f32,
     params: &[[f32; 4]; 16],
     param_count: u32,
+    pending: ShaderPending,
+    textures: &[ElementShaderTexture; MAX_SHADER_TEXTURES],
 ) -> u64 {
     use std::hash::Hasher;
     let mut h = rune_motion::Fx::default();
@@ -355,29 +586,42 @@ fn hash_draw_state(
     h.write_u32(scale.to_bits());
     h.write_u32(time.to_bits());
     h.write_u32(param_count);
+    h.write_u8(pending as u8);
     let active_vecs = (param_count as usize).div_ceil(4).min(16);
     for v in &params[..active_vecs] {
         for lane in v {
             h.write_u32(lane.to_bits());
         }
     }
+    for t in textures {
+        h.write_u32(t.page.unwrap_or(u32::MAX));
+        if t.page.is_some() {
+            for v in t.atlas_uv { h.write_u32(v.to_bits()); }
+            for v in t.place_rect { h.write_u32(v.to_bits()); }
+            for v in t.size { h.write_u32(v.to_bits()); }
+            h.write_u32(t.flags);
+            h.write_u64(t.content_tag.0);
+            h.write_u64(t.content_tag.1);
+        }
+    }
     h.finish()
 }
 
 pub fn build_base(device: &wgpu::Device) -> super::super::pipelines::cache::ElementShaderBase {
+    let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
     let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("element shader inputs"),
         entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
+            tex_entry(0),
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -394,6 +638,10 @@ pub fn build_base(device: &wgpu::Device) -> super::super::pipelines::cache::Elem
                 },
                 count: None,
             },
+            tex_entry(3),
+            tex_entry(4),
+            tex_entry(5),
+            tex_entry(6),
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -410,7 +658,23 @@ pub fn build_base(device: &wgpu::Device) -> super::super::pipelines::cache::Elem
         address_mode_w: wgpu::AddressMode::ClampToEdge,
         ..Default::default()
     });
-    super::super::pipelines::cache::ElementShaderBase { bind_layout, pipeline_layout, sampler }
+    let empty_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("element shader empty texture"),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let empty_view = empty_texture.create_view(&Default::default());
+    super::super::pipelines::cache::ElementShaderBase {
+        bind_layout,
+        pipeline_layout,
+        sampler,
+        empty_view,
+    }
 }
 
 pub fn build_pipeline(
@@ -423,35 +687,37 @@ pub fn build_pipeline(
     full.push_str(ELEMENT_SHADER_PRELUDE_WGSL);
     full.push('\n');
     full.push_str(spec.source());
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("element shader"),
-        source: wgpu::ShaderSource::Wgsl(full.into()),
-    });
-    let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("element shader"),
-        layout: Some(pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("rune_vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some(spec.entry_point()),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: pipeline_cache.as_deref(),
+    let pipeline = crate::dxbc::release_vulkan_ir_after(|| {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("element shader"),
+            source: wgpu::ShaderSource::Wgsl(full.into()),
+        });
+        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("element shader"),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("rune_vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(spec.entry_point()),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: pipeline_cache.as_deref(),
+        })
     });
     super::super::pipelines::cache::note_pipeline_compiled(device);
     pipeline

@@ -151,7 +151,7 @@ pub fn source() -> String {
 /// Lazily compiled per-`(format, blend)` composite pipelines for general 2×3 affine layers.
 pub struct AffinePipelines {
     layout: wgpu::PipelineLayout,
-    shader: Option<wgpu::ShaderModule>,
+    shader: Option<crate::dxbc::TrackedShader>,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
 }
 
@@ -165,7 +165,6 @@ impl AffinePipelines {
         Self { layout, shader: None, entries: Vec::new() }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.shader = None;
     }
@@ -179,39 +178,29 @@ impl AffinePipelines {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
-        let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
+        let shader = self.shader.get_or_insert_with(|| {
             let wgsl = source();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("affine layer composite"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("affine layer composite"), &wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("affine layer composite"),
-            layout: Some(&self.layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-            },
-            primitive: super::super::metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
+        let pipeline = shader.create_render_pipeline(
+            device,
+            &crate::dxbc::RenderPipelineSpec {
+                label: Some("affine layer composite"),
+                layout: Some(&self.layout),
+                vertex_entry: Some("vs"),
+                vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+                primitive: super::super::metallib::uber_primitive(),
+                fragment_entry: Some("fs"),
+                fragment_constants: &[],
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(super::super::blend_mode_state(blend)),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_deref(),
-        });
+                cache: pipeline_cache.as_deref(),
+            },
+        );
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.entries.push((format, blend, pipeline));
     }
@@ -263,7 +252,13 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
-        let cache = self.layers.affine.get_or_insert_with(|| AffinePipelines::new(device, &self.bind_layout));
+        #[cfg(not(target_arch = "wasm32"))]
+        let warmed = if self.layers.affine.is_none() { self.harvest_warmed_affine() } else { None };
+        #[cfg(target_arch = "wasm32")]
+        let warmed: Option<AffinePipelines> = None;
+        let cache = self.layers.affine.get_or_insert_with(|| {
+            warmed.unwrap_or_else(|| AffinePipelines::new(device, &self.bind_layout))
+        });
         for &mode in &modes {
             cache.ensure(device, main_fmt, mode);
             cache.ensure(device, layer_fmt, mode);

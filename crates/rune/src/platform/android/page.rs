@@ -52,6 +52,8 @@ pub(super) trait AndroidPage {
     fn keep_running(&self) -> bool;
     fn start_visible(&self) -> bool;
     fn transparent(&self) -> bool;
+    fn exclude_from_capture(&self) -> bool;
+    fn set_exclude_from_capture(&mut self, exclude: bool);
     fn handle(&self) -> &WindowHandle;
     fn connect_shared(&mut self, wake: Waker);
     fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker);
@@ -78,6 +80,11 @@ pub(super) trait AndroidPage {
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
     fn run_on_close(&mut self, env: StackEnv, wake: &Waker);
+    fn trim_memory(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool;
     #[allow(clippy::too_many_arguments)]
     fn touch(
         &mut self,
@@ -121,7 +128,7 @@ pub(super) trait AndroidPage {
     fn ime_window(&self) -> &ImeWindow;
     #[cfg(target_os = "android")]
     fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     fn finish_composition(&mut self);
     #[cfg(target_os = "android")]
     fn sample_editor(&mut self) -> (EditorSnapshot, WindowSync);
@@ -193,6 +200,14 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     fn transparent(&self) -> bool {
         self.transparent
+    }
+
+    fn exclude_from_capture(&self) -> bool {
+        self.exclude_from_capture
+    }
+
+    fn set_exclude_from_capture(&mut self, exclude: bool) {
+        self.exclude_from_capture = exclude;
     }
 
     fn handle(&self) -> &WindowHandle {
@@ -320,6 +335,18 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             #[cfg(not(target_os = "android"))]
             crate::clipboard::flush_memory(rt.core_mut());
         }
+    }
+
+    fn trim_memory(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        self.trim_memory_inner(
+            #[cfg(target_os = "android")]
+            gpu,
+            action,
+        )
     }
 
     fn touch(
@@ -467,7 +494,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         took
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     fn finish_composition(&mut self) {
         if let Some(rt) = &mut self.rt {
             rt.core_mut().finish_composition();

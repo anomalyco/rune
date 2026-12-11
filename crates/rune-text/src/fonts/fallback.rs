@@ -113,6 +113,52 @@ pub(crate) fn is_math_alphanumeric(ch: char) -> bool {
         | 0x212F..=0x2131 | 0x2133..=0x2134 | 0x2145..=0x2149)
 }
 
+/// Formal mathematical operators and delimiters that primary UI fonts either omit or draw at
+/// mismatched optical scales (such as `⊕`/`⊗`, set/logic operators `∀ ∃ ∈ ∉ ∩ ∪ ⊂ ⊆`, and
+/// mathematical brackets `⌈ ⌉ ⌊ ⌋ ⟨ ⟩`), routed to the math font family (`Route::Math`) so
+/// formulas never mix `Segoe UI Symbol` beside `Inter`.
+///
+/// Common prose comparison/arithmetic operators covered cleanly by primary UI faces (`−`, `∙`,
+/// `√`, `∞`, `≈`, `≠`, `≤`, `≥`, `∑`, `∏`, `∂`, `∆`, `∫`) are excluded so ordinary labels
+/// (`"threshold ≥ 95%"`) stay on the primary font without loading system math fallbacks.
+pub(crate) fn is_math_operator(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x2200..=0x22FF
+            | 0x2308..=0x230B
+            | 0x27C0..=0x27EF
+            | 0x2980..=0x29FF
+            | 0x2A00..=0x2AFF
+    ) && !matches!(
+        cp,
+        0x2202 | 0x2206 | 0x220F | 0x2211 | 0x2212 | 0x2219 | 0x221A | 0x221E
+            | 0x222B | 0x2248 | 0x2260 | 0x2264 | 0x2265
+    )
+}
+
+/// Any character routed to `Route::Math` (math alphanumerics or formal math operators).
+pub(crate) fn is_math_symbol(ch: char) -> bool {
+    is_math_alphanumeric(ch) || is_math_operator(ch)
+}
+
+/// Standalone non-connecting symbol whose adjacent glyphs must keep a visible ink gap
+/// (mathematical operators, arrows, technical/keyboard symbols, misc symbols, dingbats, and
+/// enclosing keycap sequences such as `1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}`).
+/// Excludes box-drawing (`U+2500..=U+257F`), block elements (`U+2580..=U+259F`), and Braille
+/// (`U+2800..=U+28FF`) which intentionally join edge-to-edge.
+pub(crate) fn is_collision_guarded_symbol(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x20E3
+            | 0x2190..=0x21FF
+            | 0x2200..=0x22FF
+            | 0x2300..=0x23FF
+            | 0x2600..=0x27FF
+            | 0x2900..=0x2AFF
+    )
+}
+
 /// Dedicated keyboard modifier and key-symbol glyphs
 /// (`⌘ ⇧ ⌥ ⌃ ⏎ ↩ ↵ ⌫ ⌦ ⎋ ⇥ ⇤ ⇪ ⇞ ⇟ ⌤ ⌧ ⏏`).
 ///
@@ -232,7 +278,7 @@ pub(crate) fn routes_into(text: &str, out: &mut Vec<(Range<usize>, Route)>) {
                 continue;
             }
             for (j, ch) in g.char_indices() {
-                if is_math_alphanumeric(ch) {
+                if is_math_symbol(ch) {
                     push(start + j..start + j + ch.len_utf8(), Route::Math);
                 }
             }

@@ -591,9 +591,21 @@ fn acquire_checked_with_timeout_cause<T>(
             // panicking in wgpu's default error handler.
             Err(Missed::Outdated) if reconfigures > 0 => {
                 if let Err(error) = reconfigure() {
-                    eprintln!("rune: a surface refused its configuration: {error}");
+                    let msg = format!("a surface refused its configuration: {error}");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                        meter.name(),
+                        &msg,
+                    );
                     return Err(Missed::Unconfigured);
                 }
+                rune_core::diagnostic::reset_code_for_window(
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    meter.name(),
+                );
                 meter.configured();
                 reconfigures -= 1;
                 #[cfg(feature = "frame-profile")]
@@ -602,11 +614,23 @@ fn acquire_checked_with_timeout_cause<T>(
             Err(Missed::Outdated) => {
                 return Err(match reconfigure() {
                     Ok(()) => {
+                        rune_core::diagnostic::reset_code_for_window(
+                            rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                            meter.name(),
+                        );
                         meter.configured();
                         Missed::Outdated
                     }
                     Err(error) => {
-                        eprintln!("rune: a surface refused its configuration: {error}");
+                        let msg = format!("a surface refused its configuration: {error}");
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                            meter.name(),
+                            &msg,
+                        );
                         Missed::Unconfigured
                     }
                 });
@@ -615,6 +639,15 @@ fn acquire_checked_with_timeout_cause<T>(
         }
     }
 }
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    )
+))]
+pub(crate) use crate::window::host::draw::settle_pace::UnpacedPresent;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "pacing_tests.rs"]

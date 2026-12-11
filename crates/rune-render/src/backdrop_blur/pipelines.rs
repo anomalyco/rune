@@ -30,10 +30,7 @@ pub(super) const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
 };
 
 fn composite_from_wgsl(device: &wgpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
-    crate::dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("backdrop blur composite"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    }))
+    crate::dxbc::Shaders::from_wgsl(device, Some("backdrop blur composite"), wgsl)
 }
 
 fn make_composite_shaders(device: &wgpu::Device) -> (crate::dxbc::Shaders, bool) {
@@ -139,11 +136,13 @@ impl WarmedBackdropBlur {
                 let precompiled = None;
                 #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
                 let (down, up) = precompiled.unwrap_or_else(|| {
-                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("backdrop blur"),
-                        source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
-                    });
-                    (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
+                    crate::dxbc::release_vulkan_ir_after(|| {
+                        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("backdrop blur"),
+                            source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
+                        });
+                        (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
+                    })
                 });
                 let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("backdrop blur"),
@@ -193,7 +192,6 @@ impl WarmedBackdropBlur {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.composite = None;
     }
@@ -257,8 +255,8 @@ impl WarmedBackdropBlur {
         let make_one = |shaders: &crate::dxbc::Shaders, label: &'static str, blend: wgpu::BlendState| {
             crate::pipelines::fullscreen::fullscreen_pipeline(
                 device,
-                crate::pipelines::fullscreen::FullscreenPipeline::new(
-                    label, composite_layout, &shaders.vertex, &shaders.fragment, format,
+                crate::pipelines::fullscreen::FullscreenPipeline::shaders(
+                    label, composite_layout, shaders, format,
                 )
                 .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
                 .blend(blend),

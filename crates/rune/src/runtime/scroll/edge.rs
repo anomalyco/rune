@@ -205,21 +205,29 @@ impl RuntimeCore {
         let raw_bottom = cold.anchor_to[1] + (top + shift + height - cold.anchor[1]) * inh.scale;
         let bottom = if !inh.snap_off() && !n.vis_flags.no_pixel_snap() && inh.turn == 0 && p.transform.rotate == 0.0 && presented_rotate_y(&self.scene, n) == 0.0 && !n.vis.has_layer_affine() && (inh.scale - 1.0).abs() <= 1e-5 {
             // Snap to the same device-pixel edge the stuck header box itself draws at (`pixel_snap::snap`),
-            // applying the header's sticky shift so `rigid[1]` cancels the viewport scroll offset.
+            // rebasing `rigid[1]` to the viewport's pre-scroll rigid offset while pinned to the edge
+            // so `round(edge + h)` matches `apply_sticky_inh_active` even for non-flush headers.
             let mut rigid = inh.rigid;
-            rigid[1] += shift;
+            if pushed {
+                rigid[1] += shift;
+            } else {
+                rigid[1] = self.sticky_pinned_base_y(viewport).0;
+            }
             let exact = [0.0, grid(raw_top, s) * s, 0.0, grid(raw_bottom, s) * s];
             paint::pixel_snap::snap(exact, [0.0; 4], rigid.map(|v| v * s), None, |_, c| c).0[3]
         } else {
             raw_bottom * s
         };
-        if pushed && bottom <= inh.paint_clip[1].max(inh.clip[1]) { return; }
+        let (inh_clip, mut inh_paint_clip) = self.paint.inh_clips_of(&inh);
+        if pushed && bottom <= inh_paint_clip[1].max(inh_clip[1]) { return; }
         cold.paint_fade[1] = w;
         cold.paint_fade_origin[1] = if w == 0.0 { NO_CLIP[1] } else { bottom - o * paint::soft_edges::fade_extent(w) };
+        self.scroll.sticky_bands.push((section, inh_paint_clip[1]));
+        inh_paint_clip[1] = inh_paint_clip[1].max(bottom);
+        let new_clip_id = self.paint.store_inh_clips(inh.clip_id, inh_clip, inh_paint_clip, &mut cold);
         let new_cold = self.paint.store_inh_cold(inh.cold, cold);
         let inh = &mut self.paint.inh_scratch[section];
-        self.scroll.sticky_bands.push((section, inh.paint_clip[1]));
-        inh.paint_clip[1] = inh.paint_clip[1].max(bottom);
+        inh.clip_id = new_clip_id;
         inh.cold = new_cold;
     }
 }
@@ -402,23 +410,35 @@ mod tests {
                 // Section A's inherited paint state must clip at hdr-a's bottom with no fade ramp.
                 let sec_a_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-a")).unwrap();
                 let sec_a_inh = rt.core().paint.inh_scratch[sec_a_idx];
+                let sec_a_pclip = rt.core().paint.inh_paint_clip_of(&sec_a_inh);
                 let sec_a_cold = rt.core().paint.inh_cold_of(&sec_a_inh);
                 assert!(
-                    (sec_a_inh.paint_clip[1] - expected_bottom * scale).abs() <= 0.5,
+                    (sec_a_pclip[1] - expected_bottom * scale).abs() <= 0.5,
                     "scale {scale} y={scroll_y}: sec-a paint_clip[1]={} expected {}",
-                    sec_a_inh.paint_clip[1],
+                    sec_a_pclip[1],
                     expected_bottom * scale,
                 );
                 assert_eq!(sec_a_cold.paint_fade[1], 0.0, "scale {scale} y={scroll_y}: no fade ramp during push-off");
 
-                // Every section-A row sits above hdr-a's bottom edge during push-off, so none may
-                // paint behind the pushed header (all are clipped out at expected_bottom * scale).
-                assert_eq!(
-                    rt.core().instances.iter().filter(|i| is_green(i)).count(),
-                    0,
-                    "scale {scale} y={scroll_y}: section-a row bled behind pushed header bottom {}",
-                    expected_bottom * scale,
-                );
+                // Every section-A row sits above hdr-a's bottom edge during push-off. A boundary
+                // row inside the 2px cull margin may still emit, so assert exact integer-snapped
+                // clipping with zero visible overlap below `expected_bottom * scale`.
+                for g in rt.core().instances.iter().filter(|i| is_green(i)) {
+                    assert_eq!(
+                        g.clip[1],
+                        expected_bottom * scale,
+                        "scale {scale} y={scroll_y}: section-a row clip must match pushed header bottom: rect={:?} clip={:?}",
+                        g.rect,
+                        g.clip,
+                    );
+                    assert!(
+                        g.rect[1] + g.rect[3] <= g.clip[1],
+                        "scale {scale} y={scroll_y}: section-a row bled behind pushed header bottom {}: rect={:?} clip={:?}",
+                        expected_bottom * scale,
+                        g.rect,
+                        g.clip,
+                    );
+                }
 
                 // Both the pushed-off header (in [0, expected_bottom]) and the incoming header
                 // (in [expected_bottom, expected_bottom + 28]) stay unclipped at viewport top 0

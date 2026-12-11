@@ -4,6 +4,21 @@
 use super::*;
 use crate::text::FontSmoothing;
 
+impl state::PaintState {
+    /// Requested wide-color drawable depth (`App::wide_color_depth` / `Tx::set_wide_color_depth`).
+    #[inline]
+    pub(in crate::runtime) fn wide_color_depth(&self) -> crate::WideColorDepth {
+        self.wide_color_depth
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) -> bool {
+        let changed = self.wide_color_depth != depth;
+        self.wide_color_depth = depth;
+        changed
+    }
+}
+
 impl RuntimeCore {
     /// Enable or disable gamma-space (sRGB) blending for translucent fills, shadows, blurs,
     /// images and video, as `App::srgb_blend` does for a window. On by default: every colour
@@ -19,6 +34,19 @@ impl RuntimeCore {
 
     pub fn srgb_blend(&self) -> bool {
         self.paint.srgb_blend()
+    }
+
+    /// Sets the requested wide-color drawable depth (`App::wide_color_depth` /
+    /// `Tx::set_wide_color_depth`).
+    pub fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) {
+        if self.paint.set_wide_color_depth(depth) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Currently requested wide-color drawable depth (defaults to [`crate::WideColorDepth::Float16`]).
+    pub fn wide_color_depth(&self) -> crate::WideColorDepth {
+        self.paint.wide_color_depth()
     }
 
     /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
@@ -94,7 +122,11 @@ impl RuntimeCore {
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
-        self.tree.fade_stops
+        if self.tree.has_fade_stops {
+            self.tree.fade_stops
+        } else {
+            self.motion.flight_clips().fade_stops().unwrap_or([0.0; 2])
+        }
     }
 
     /// Rasterise and place glyphs in `mode` from the next frame, as `App::font_smoothing` does

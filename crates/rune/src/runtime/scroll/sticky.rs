@@ -288,7 +288,7 @@ impl RuntimeCore {
         widths[slot] = width;
         origins[slot] = origin;
         let inh = &self.paint.inh_scratch[i];
-        let active_clip = if paint { inh.paint_clip } else { inh.clip };
+        let active_clip = if paint { self.paint.inh_paint_clip_of(inh) } else { self.paint.inh_clip_of(inh) };
         let r = self.paint.drawn[i].map(|v| v * self.env.scale);
         let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
         if let Some(clip) = n.vis.clip && self.clip_fade_active(i) {

@@ -87,7 +87,7 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
         labelled: n.label.as_deref().is_some_and(|l| !l.trim().is_empty()),
         keyed: n.key.is_some(),
         has_text: text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted),
-        image: n.vis.pixels.is_some() || n.vis.surface.is_some(),
+        image: n.vis.pixels.is_some() || n.vis.has_surface(),
     };
     // A control the keyboard reaches, declares custom accessibility actions, is an explicit
     // `role("group")` with a role description, or clips/scrolls as an AccessKit proxy viewport
@@ -224,6 +224,19 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
             if !long_field {
                 view.input_scroll(&n.path).map(f32::to_bits).hash(&mut h);
             }
+            input.spellcheck.hash(&mut h);
+            if input.spellcheck && !long_field {
+                input.spellcheck_skip.hash(&mut h);
+                crate::spell::revision().hash(&mut h);
+                if e.focused {
+                    view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
+                }
+                if !e.is_plain() {
+                    for (r, _) in e.pills() {
+                        (r.start, r.end).hash(&mut h);
+                    }
+                }
+            }
         }
         (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(&mut h);
     }
@@ -263,7 +276,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     w.scrolled.hash(&mut h);
     view.scale().to_bits().hash(&mut h);
     view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);
-    (n.vis.pixels.is_some(), n.vis.surface.is_some()).hash(&mut h);
+    (n.vis.pixels.is_some(), n.vis.has_surface()).hash(&mut h);
     // A grid's rows, each kept while unchanged.
     if let Some(g) = n.vis.grid.as_deref() {
         g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(&mut h));

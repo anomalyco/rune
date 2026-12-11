@@ -21,7 +21,7 @@ impl FrameHost for WindowFrame<'_> {
         let owed = false;
         if covered && !owed {
             // A covered window's clips stop presenting on their layers, as they stop being pulled.
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "media"))]
             if let Some(w) = self.host.win.as_mut() {
                 let native = &mut w.native;
                 native.video_layers.release(native.mode.handover());
@@ -36,7 +36,15 @@ impl FrameHost for WindowFrame<'_> {
         }
         // A missed frame's retry, or the timer pacing unpaced motion: input waits for it, and
         // `new_events` runs due timers meanwhile.
-        if !self.resizing && l.backing_off(crate::time::now()) {
+        let gate_now = crate::time::now();
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))]
+        {
+            self.state.gate_now = Some(gate_now);
+        }
+        if !self.resizing && l.backing_off(gate_now) {
             return Gate::Skip;
         }
         // A device that died (a driver reset, a GPU removed, a resume from Modern Standby) and a
@@ -57,7 +65,7 @@ impl FrameHost for WindowFrame<'_> {
             .map_or(0., |l| self.host.corner_radius(l));
         // A clip's layer began or stopped showing: the UI's swap chain composites premultiplied
         // only while one does (`video_layer`), made again before this frame draws.
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if let Some(premultiplied) = self
             .host
             .win
@@ -68,8 +76,14 @@ impl FrameHost for WindowFrame<'_> {
             if let Some(w) = self.host.win.as_mut() {
                 w.native.video_layers.alpha_failed(premultiplied);
             }
-            eprintln!(
-                "rune: the window's swap chain couldn't change its alpha for a clip's layer: {error}"
+            let msg = format!("the window's swap chain couldn't change its alpha for a clip's layer: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                Some(self.host.native_handle.key()),
+                &msg,
             );
         }
         // The swap chain still holds a frame the compositor hasn't shown: this one draws when it
@@ -82,6 +96,7 @@ impl FrameHost for WindowFrame<'_> {
             && let Some(surface) = l.surface.as_ref()
             && l.native.slot.take_surface(surface) == slot::Take::Later
         {
+            l.note_settle_pace_compositor_wait(gate_now);
             return Gate::Skip;
         }
         let Some(l) = self.host.win.as_mut() else {
@@ -280,7 +295,9 @@ impl FrameHost for WindowFrame<'_> {
         } else {
             Err(crate::present::PoseRejectReason::NoArmedLayer)
         };
-        let srgb_matches = renderer.srgb_blend() == self.host.app.rt().srgb_blend();
+        let srgb_matches = renderer.srgb_blend() == self.host.app.rt().srgb_blend()
+            && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
+                && crate::window::is_wide_color_config(&l.config));
         let compositor_draws_own = self.host.app.compositor_draws_own();
         self.state.frame_decision = crate::window::surface::decide_frame_path(
             loop_gate,
@@ -306,6 +323,11 @@ impl FrameHost for WindowFrame<'_> {
                 compositor_draws_own || !srgb_matches,
             );
         }
+        let external_wake = !untouched
+            || app_wake_pending
+            || self.resizing
+            || self.host.win.as_ref().is_some_and(|l| !l.timer_frame.is_idle());
+        self.note_settle_pace_begin(external_wake);
         self.select_quiet_or_draw(tracing, untouched, app_wake_pending, native_blocking, window_frame_pending, frame_moving, urgent_admitted)
     }
 
@@ -346,10 +368,11 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn needs_reblend(&self) -> bool {
-        self.host
-            .gpu
-            .as_ref()
-            .is_some_and(|(_, renderer)| renderer.srgb_blend() != self.host.app.rt().srgb_blend())
+        let rt = self.host.app.rt();
+        let srgb = self.host.gpu.as_ref().is_some_and(|(_, renderer)| renderer.srgb_blend() != rt.srgb_blend());
+        let depth = self.host.wide_color_depth != rt.wide_color_depth()
+            && self.host.win.as_ref().is_some_and(|l| crate::window::is_wide_color_config(&l.config));
+        srgb || depth
     }
 
     fn reblend(&mut self) -> bool {
@@ -580,6 +603,16 @@ impl FrameHost for WindowFrame<'_> {
         drawable: wgpu::SurfaceTexture,
         info: &mut StepInfo,
     ) -> RenderPrep<PreparedWindowFrame> {
+        #[cfg(target_os = "windows")]
+        {
+            let prep = self.prepare_render_inner(drawable, info);
+            if matches!(prep, RenderPrep::Abort) {
+                self.state.frame_scope.end();
+                self.flush_deferred_win32_ime();
+            }
+            prep
+        }
+        #[cfg(not(target_os = "windows"))]
         self.prepare_render_inner(drawable, info)
     }
 
@@ -597,5 +630,7 @@ impl FrameHost for WindowFrame<'_> {
 
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         self.settle_window_frame(submitted, info);
+        #[cfg(target_os = "windows")]
+        self.flush_deferred_win32_ime();
     }
 }

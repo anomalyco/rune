@@ -140,12 +140,15 @@ impl TextSystem {
         wake
     }
 
-    /// What a write needs, copied: the Windfoil masks the atlas holds (their bytes, or their
-    /// fills for those the GPU filled), the outline records those read, the fonts, and the
-    /// masks offered, kept after these.
+    /// What a write needs, copied: the Windfoil masks the atlas holds (their bytes, their GPU
+    /// fills, or lightweight descriptors for settled `Residency::GpuMask` glyphs reconstructed off
+    /// the UI thread), the outline records those fills read, the fonts, and the masks offered,
+    /// kept after these.
     pub(super) fn mask_snapshot(&self, stamp: u64) -> Snapshot {
         let mut items = Vec::new();
         let mut fills = Vec::new();
+        let mut gpu_coords: FxHashMap<(u64, u32, u64), Box<[i16]>> = FxHashMap::default();
+        let mut apple_pipeline = None;
         for (key, residency) in self.atlas.map.iter() {
             if key.apple() & (glyph_emit::WINDFOIL_KEY | glyph_emit::DIRECT_WRITE_KEY) != glyph_emit::WINDFOIL_KEY || !self.masks.fonts.contains_key(&key.font) { continue; }
             match *residency {
@@ -162,8 +165,21 @@ impl TextSystem {
                 }
                 Residency::GpuMask(g) => {
                     let (w, h) = (u32::from(g.w), u32::from(g.h));
-                    let Some(bytes) = self.reconstruct_gpu_mask(key, g) else { continue };
-                    items.push((*key, Item::Bytes(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, bytes)));
+                    if !self.outline_coords.is_empty() {
+                        let ck = (key.font, key.index(), key.coords);
+                        if let std::collections::hash_map::Entry::Vacant(slot) = gpu_coords.entry(ck)
+                            && let Some(c) = self.outline_coords.get(&ck)
+                        {
+                            slot.insert(c.clone());
+                        }
+                    }
+                    if apple_pipeline.is_none()
+                        && key.skew() == 0
+                        && crate::raster::windfoil::gpu_mask_needs_cg_hint(key.apple())
+                    {
+                        apple_pipeline = Some(self.apple.pipeline());
+                    }
+                    items.push((*key, Item::GpuMask(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false })));
                 }
             }
         }
@@ -216,6 +232,17 @@ impl TextSystem {
             (None, Some(OutlineRebuild { records, hints, coords }))
         };
         let fonts = self.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect();
-        Snapshot { stamp, items, icons, fills, store, rebuild, fonts, earlier: self.masks.offered.clone() }
+        Snapshot {
+            stamp,
+            items,
+            icons,
+            fills,
+            store,
+            rebuild,
+            gpu_coords,
+            apple_pipeline,
+            fonts,
+            earlier: self.masks.offered.clone(),
+        }
     }
 }

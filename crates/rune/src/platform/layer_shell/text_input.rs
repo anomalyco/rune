@@ -79,6 +79,9 @@ impl State {
     /// `Ime::Enabled`/`Disabled` transition to the runtime.
     pub(super) fn sync_text_input(&mut self, step: ImeStep) -> (bool, Option<crate::Ime>) {
         if self.text_input.is_none() {
+            if step.cancel {
+                self.reset_compose();
+            }
             return (false, None);
         }
         let mut sent = false;
@@ -115,6 +118,7 @@ impl State {
 
     /// Drops text-input protocol state when the connection died or proxies are tearing down.
     pub(super) fn reset_text_input_gone(&mut self) {
-        let _ = text_input::step(&mut self.text_input_state, Event::Gone);
+        let effects = text_input::step(&mut self.text_input_state, Event::Gone);
+        debug_assert!(effects.is_empty());
     }
 }

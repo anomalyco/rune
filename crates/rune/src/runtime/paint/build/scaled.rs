@@ -109,16 +109,16 @@ impl IsolatedScaleMode {
         is_flight: bool,
         pinh: &Inh,
         raw_own_sc: f32,
-    ) -> (crate::el::ScreenScale, f32, f32, ScaleMotion) {
+    ) -> (crate::el::ScreenScale, pose::ScreenFit, f32, f32, ScaleMotion) {
         let units = n.vis.resolve_screen_units(inherited);
         let (motion_in, target_ratio) = match self {
             Self::LiveNative => (pinh.scale_motion, 1.0),
             Self::Scaled { ratio, .. } => (ScaleMotion::Still, ratio),
         };
-        let (_, own_sc, sc, motion) = pose::resolve_screen_text_scale_at(
-            n, units, is_flight, pinh.scale, raw_own_sc, motion_in, target_ratio,
+        let (fit, own_sc, sc, motion) = pose::resolve_screen_scale_at(
+            n, units, is_flight, pinh.scale, raw_own_sc, motion_in, ScaleMotion::Still, target_ratio,
         );
-        (units, own_sc, sc, motion)
+        (units, fit, own_sc, sc, motion)
     }
 
     pub(super) fn validate_subtree_dims(self, w_f: f32, h_f: f32, key: &str) -> Result<(u32, u32), String> {
@@ -150,7 +150,8 @@ pub(super) enum WalkScope<'a> {
 struct ScaledGuard<'a> {
     core: &'a mut RuntimeCore,
     instances: Vec<Instance>,
-    surfaces: Vec<crate::native_surface::SurfaceDraw>,
+    selection_rect_indices: Vec<usize>,
+    surfaces: Vec<crate::render::PaintSurfaceDraw>,
     marks: Vec<u32>,
     text_quads: quads::TextQuads,
     text_rows: HashMap<NodeId, (f32, f32)>,
@@ -168,6 +169,7 @@ struct ScaledGuard<'a> {
 impl<'a> ScaledGuard<'a> {
     fn enter(core: &'a mut RuntimeCore, order: &[usize]) -> Self {
         let instances = std::mem::take(&mut core.instances);
+        let selection_rect_indices = std::mem::take(&mut core.paint.selection_rect_indices);
         let surfaces = std::mem::take(&mut core.surfaces);
         let marks = std::mem::take(&mut core.marks);
         let text_quads = std::mem::replace(&mut core.paint.text_quads, quads::TextQuads::new());
@@ -199,6 +201,7 @@ impl<'a> ScaledGuard<'a> {
         Self {
             core,
             instances,
+            selection_rect_indices,
             surfaces,
             marks,
             text_quads,
@@ -220,6 +223,7 @@ impl<'a> ScaledGuard<'a> {
 impl Drop for ScaledGuard<'_> {
     fn drop(&mut self) {
         self.core.instances = std::mem::take(&mut self.instances);
+        self.core.paint.selection_rect_indices = std::mem::take(&mut self.selection_rect_indices);
         self.core.surfaces = std::mem::take(&mut self.surfaces);
         self.core.marks = std::mem::take(&mut self.marks);
         self.core.paint.text_quads = std::mem::replace(&mut self.text_quads, quads::TextQuads::new());
@@ -259,6 +263,7 @@ impl RuntimeCore {
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
             layer_scroll_fade_blurs: Vec::new(),
+            layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
         }
     }
@@ -293,13 +298,14 @@ impl RuntimeCore {
                 layer_masks: self.paint.layer_masks.clone(),
                 layer_motion_blurs: self.paint.layer_motion_blurs.clone(),
                 layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
+                layer_drop_shadows: self.paint.layer_drop_shadows.clone(),
                 backdrop_filters: self.paint.backdrop_filters.clone(),
                 ..self.empty_scaled_paint_parts(size, scale)
             }));
         }
 
         let order: Vec<usize> = if !self.paint.layer_paint_order.is_empty() {
-            self.paint.layer_paint_order.clone()
+            self.paint.layer_paint_order.iter().map(|&idx| idx as usize).collect()
         } else {
             (0..self.tree.nodes.len()).collect()
         };
@@ -357,6 +363,7 @@ impl RuntimeCore {
             layer_masks: out.layer_masks,
             layer_motion_blurs: out.layer_motion_blurs,
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+            layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
         }))
     }

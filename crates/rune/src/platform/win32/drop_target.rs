@@ -25,6 +25,7 @@ mod text;
 #[cfg(all(test, not(target_os = "windows")))]
 use crate::platform::win32_drop_target_session as session;
 
+#[cfg(all(test, not(target_os = "windows")))]
 pub(crate) use ole::{OleApartment, run_com_drop_guarded};
 
 #[cfg(target_os = "windows")]

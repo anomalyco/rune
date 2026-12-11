@@ -50,6 +50,9 @@ pub(in crate::syntax) struct Lexers {
     /// Tracks disjoint lexer memory (`whole` linear memory + `extra_bytes` + `last` + `single_line`);
     /// each `SyntaxSession` owns its own `procwatch::Lease` on [`SYNTAX_GAUGE`].
     pub(in crate::syntax) gauge: procwatch::Lease,
+    /// Last observed [`rune_highlights::web_ready_generation`]; a bump drops stale fallback
+    /// `Lang::AUTO` streams and single-line caches so dedicated lexers take over immediately.
+    web_gen: u64,
 }
 
 impl Default for Lexers {
@@ -60,11 +63,25 @@ impl Default for Lexers {
             last: Vec::new(),
             single_line: None,
             gauge: procwatch::Lease::empty(&SYNTAX_GAUGE),
+            web_gen: rune_highlights::web_ready_generation(),
         }
     }
 }
 
 impl Lexers {
+    #[inline]
+    fn sync_web_generation(&mut self) {
+        let ready_gen = rune_highlights::web_ready_generation();
+        if ready_gen != self.web_gen {
+            self.web_gen = ready_gen;
+            self.whole.shrink_idle();
+            self.streams.clear();
+            self.last.clear();
+            self.single_line = None;
+            self.sync_gauge();
+        }
+    }
+
     fn find_stream(&mut self, lang: Lang, code: &str) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, s) in self.streams.iter_mut().enumerate() {
@@ -162,6 +179,7 @@ impl Lexers {
     }
 
     pub(in crate::syntax) fn highlights_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
+        self.sync_web_generation();
         // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
         if let Some(i) = self.find_stream(lang, code) {
             self.streams[i].update_continuing(code);
@@ -198,6 +216,7 @@ impl Lexers {
     /// Highlights a live, still-growing code prefix through [`CachedStream`] without inserting
     /// superseded prefixes into [`crate::syntax::CACHE`].
     pub(in crate::syntax) fn highlights_streaming_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
+        self.sync_web_generation();
         if let Some(i) = self.find_stream(lang, code) {
             self.streams[i].update_continuing(code);
             let out = self.streams[i].rc();
@@ -258,6 +277,7 @@ impl Lexers {
     }
 
     fn with_multiline_stream<T>(&mut self, lang: Lang, code: &str, f: impl FnOnce(&mut CachedStream) -> T) -> Option<T> {
+        self.sync_web_generation();
         if let Some(i) = self.find_stream(lang, code) {
             self.streams[i].update_continuing(code);
             let out = f(&mut self.streams[i]);
@@ -376,6 +396,7 @@ impl Lexers {
 /// `LEXERS.streams`.
 pub(crate) fn lex_uncached(lang: Lang, code: &str) -> Vec<(Range<usize>, Token)> {
     LEXERS.with_borrow_mut(|l| {
+        l.sync_web_generation();
         let tokens = l.whole.highlight(lang, code);
         l.sync_gauge();
         tokens

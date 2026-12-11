@@ -106,7 +106,9 @@ pub fn pill_chips_with_images(
     icons: &mut Vec<PillIcon>,
     images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
 ) {
-    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
+    let mut keyed = Vec::new();
+    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(&mut keyed));
+    images.extend(keyed.into_iter().map(|(pixels, px, at, _)| (pixels, px, at)));
 }
 
 /// Like [`pill_chips_with_images`], restricted to visual lines inside `lines`.
@@ -122,7 +124,7 @@ pub fn pill_chips_with_images_in_lines(
     bg: Color,
     out: &mut Vec<PaintedDeco>,
     icons: &mut Vec<PillIcon>,
-    images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
+    images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2], u32)>,
 ) {
     pill_chips_into(layout, lines, pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
 }
@@ -286,7 +288,7 @@ fn pill_chips_into(
     bg: Color,
     out: &mut Vec<PaintedDeco>,
     mut push_icon: impl FnMut(PillIcon),
-    mut images: Option<&mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>>,
+    mut images: Option<&mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2], u32)>>,
 ) {
     if pills.is_empty() || lines.is_empty() {
         return;
@@ -305,7 +307,7 @@ fn pill_chips_into(
                 let at = [ix.round(), ((g.top + g.bot - px) * 0.5).round()];
                 if let Some(pixels) = &pill.image {
                     if let Some(images) = images.as_deref_mut() {
-                        images.push((pixels.clone(), px, at));
+                        images.push((pixels.clone(), px, at, pill.start));
                     }
                 } else if let Some(icon) = pill.icon {
                     push_icon(PillIcon {

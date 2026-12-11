@@ -2,7 +2,7 @@
 //! actively revealing text node.
 
 use super::*;
-use crate::runtime::motion::reveal_phase::RevealPhase;
+use crate::runtime::motion::reveal_phase::{FadingUnit, RevealPhase};
 use crate::{
     Color, Cx, Direction, El, Env, Family, Ime, Link, LinkPaint, PillStyle, RevealUnit, Runtime,
     ScrollFade, ScrollSpec, SelectionStyle, Span, TextEdit, TextHighlight, TextStyle, col, rich,
@@ -319,8 +319,9 @@ fn exact_end_equals_first_boundary_and_continuing_grapheme_match_uncached() {
             id,
             RevealPhase::Fading {
                 shown: 10,
-                words: vec![(5, now + 0.02), (6, now + 0.04)],
-                fade: 0.18,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(b"alpha
+beta"),
+                words: vec![FadingUnit::new(5, now + 0.02, 0.18), FadingUnit::new(6, now + 0.04, 0.18)],
             },
         );
         rt.paint.keep.off_once = true;
@@ -343,8 +344,9 @@ fn exact_end_equals_first_boundary_and_continuing_grapheme_match_uncached() {
             id,
             RevealPhase::Fading {
                 shown: 10,
-                words: vec![(4, now2), (6, now2 + 0.04)],
-                fade: 0.18,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(b"alpha
+beta"),
+                words: vec![FadingUnit::new(4, now2, 0.18), FadingUnit::new(6, now2 + 0.04, 0.18)],
             },
         );
         rt.paint.keep.off_once = true;
@@ -797,8 +799,11 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
             id,
             RevealPhase::Fading {
                 shown: 24,
-                words: vec![(19, now)],
-                fade: 0.20,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(
+                    &b"settled input line
+second line"[..24],
+                ),
+                words: vec![FadingUnit::new(19, now, 0.20)],
             },
         );
         rt.paint.keep.off_once = true;
@@ -924,4 +929,76 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
             "variant={variant:?} must match uncached bit-for-bit"
         );
     }
+}
+
+/// Painting a plain single-line `text_input` (`TextFlags::INPUT_PLAIN_CONTENT`,
+/// `TextLayout::Single`, `piece.end == usize::MAX`) reads `text_str = spec.display_str(...)` for
+/// `piece_bytes` (the `INPUT_PLAIN_CONTENT` panic path; `is_settled_reveal_piece` already requires
+/// `n.input.is_none()`), and a non-input `.reveal(...)` sibling fades normally alongside it.
+#[test]
+fn plain_text_input_paints_without_input_plain_content_panic() {
+    #[derive(Clone)]
+    struct Doc {
+        plain: TextEdit,
+        revealed_input: TextEdit,
+        revealed_text: String,
+    }
+    fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
+        col()
+            .w(300.0)
+            .h(180.0)
+            .child(
+                text_input(&s.plain, TextStyle::new(14.0, 400.0))
+                    .key("plain")
+                    .w_full()
+                    .single_line(),
+            )
+            .child(
+                text_input(&s.revealed_input, TextStyle::new(14.0, 400.0))
+                    .key("revealed_input")
+                    .w_full()
+                    .single_line()
+                    .reveal(0.20),
+            )
+            .child(
+                text(s.revealed_text.clone())
+                    .key("revealed_text")
+                    .w_full()
+                    .font(TextStyle::new(14.0, 400.0))
+                    .reveal(0.20),
+            )
+    }
+
+    let init = Doc {
+        plain: TextEdit::new("Search settings"),
+        revealed_input: TextEdit::new("Appearance"),
+        revealed_text: "Theme".to_owned(),
+    };
+    let mut rt = Runtime::new(init, view, (320.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    for key in ["plain", "revealed_input"] {
+        let node = rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node `{key}`"));
+        assert!(node.text().expect("TextSpec").is_input_plain_content());
+        assert!(matches!(
+            node.text_layout(),
+            Some(crate::text::TextLayout::Single(_))
+        ));
+    }
+    assert!(rt.stats.glyphs > 0);
+
+    rt.update(|s, _| {
+        s.revealed_input.text.push_str(" theme");
+        s.revealed_text.push_str(" preview");
+    });
+    rt.paint.keep.off_once = true;
+    rt.frame(1.0 / 120.0);
+    let rev_id = node_id_by_key(&rt, "revealed_text");
+    assert!(rt.motion.reveal_fading(rev_id));
+    assert!(rt.stats.glyphs > 0);
 }

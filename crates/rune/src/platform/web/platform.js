@@ -805,6 +805,9 @@ export function viewport(canvas, callback, embedded) {
     const largest = document.createElement('div');
     largest.style.cssText = 'position:fixed;top:0;left:0;width:0;height:100lvh;visibility:hidden;pointer-events:none';
     document.body.append(largest);
+    // Cached `100lvh` height refreshed by ResizeObserver so visualViewport scroll/resize events
+    // never force a synchronous layout via `largest.offsetHeight`.
+    let largestHeight = largest.offsetHeight || 0;
     // Full-window canvases keep their layout-viewport CSS box (`position:fixed;inset:0;width:100%;height:100%`)
     // instead of shrinking to `window.visualViewport`: iOS Safari and Chrome on Android (since
     // Chrome 108's default `interactive-widget=resizes-visual`) resize only the visual viewport
@@ -824,7 +827,7 @@ export function viewport(canvas, callback, embedded) {
             if (bottom > top) visual = [top, bottom, layoutH];
         }
         return {
-            h: largest.offsetHeight || innerHeight,
+            h: largestHeight || innerHeight,
             insets: embedded ? [0, 0, 0, 0] : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat),
             visual,
         };
@@ -837,6 +840,11 @@ export function viewport(canvas, callback, embedded) {
         textScale();
         if (disposed) return;
         callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
+    };
+    const onWindowResize = () => {
+        if (disposed) return;
+        largestHeight = largest.offsetHeight || 0;
+        update();
     };
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const reduced = () => callback(JSON.stringify({ kind: 'motion', reduced: motion.matches }));
@@ -889,16 +897,18 @@ export function viewport(canvas, callback, embedded) {
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
     const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
-    const visibility = () => {
+    const emitVisibility = (visible, focused = document.hasFocus()) => {
         if (disposed) return;
-        if (!document.hidden) {
+        if (visible) {
             checkDpr();
             if (disposed) return;
             textScale();
         }
         if (disposed) return;
-        callback(JSON.stringify({ kind: 'visibility', visible: !document.hidden, focused: document.hasFocus() }));
+        callback(JSON.stringify({ kind: 'visibility', visible, focused }));
     };
+    const visibility = () => emitVisibility(!document.hidden);
+    const hidePage = () => emitVisibility(false, false);
     const readDpr = () => {
         const dpr = window.devicePixelRatio;
         return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
@@ -939,12 +949,30 @@ export function viewport(canvas, callback, embedded) {
     watchDpr(lastDpr);
     window.visualViewport?.addEventListener('resize', update);
     window.visualViewport?.addEventListener('scroll', update);
-    window.addEventListener('resize', update);
+    window.addEventListener('resize', onWindowResize);
     // The safe area can change with no resize (Safari settles nv() after a rotation's resize;
     // a Home Screen app's status bar): the probe's padding is the insets, so its border box follows
     // them (its content box is always empty, which is what an observer watches by default).
     const insets = new ResizeObserver(update);
     insets.observe(probe, { box: 'border-box' });
+    const largestObserver = new ResizeObserver((entries) => {
+        if (disposed) return;
+        let next = largestHeight;
+        const entry = entries && entries[entries.length - 1];
+        const box = entry?.borderBoxSize;
+        const blockSize = Array.isArray(box) ? box[0]?.blockSize : box?.blockSize;
+        if (typeof blockSize === 'number' && Number.isFinite(blockSize) && blockSize > 0) {
+            next = Math.round(blockSize);
+        } else if (typeof entry?.contentRect?.height === 'number' && Number.isFinite(entry.contentRect.height) && entry.contentRect.height > 0) {
+            next = Math.round(entry.contentRect.height);
+        } else {
+            next = largest.offsetHeight || 0;
+        }
+        if (next === largestHeight) return;
+        largestHeight = next;
+        update();
+    });
+    largestObserver.observe(largest, { box: 'border-box' });
     const textScaleObserver = new ResizeObserver(textScale);
     textScaleObserver.observe(textScaleProbe, { box: 'border-box' });
     let dprObserver = null;
@@ -967,6 +995,10 @@ export function viewport(canvas, callback, embedded) {
     window.addEventListener('blur', focus);
     window.addEventListener('languagechange', languageChange);
     document.addEventListener('visibilitychange', visibility);
+    document.addEventListener('freeze', hidePage);
+    document.addEventListener('resume', visibility);
+    window.addEventListener('pagehide', hidePage);
+    window.addEventListener('pageshow', visibility);
     // Mount is called while Rust is installing the shell; enter it once after installation with a
     // single snapshot instead of six separate callbacks.
     queueMicrotask(() => {
@@ -995,8 +1027,9 @@ export function viewport(canvas, callback, embedded) {
         dprObserver = null;
         window.visualViewport?.removeEventListener('resize', update);
         window.visualViewport?.removeEventListener('scroll', update);
-        window.removeEventListener('resize', update);
+        window.removeEventListener('resize', onWindowResize);
         insets.disconnect();
+        largestObserver.disconnect();
         textScaleObserver.disconnect();
         motion.removeEventListener('change', reduced);
         transparency.removeEventListener('change', reducedTransparency);
@@ -1008,6 +1041,10 @@ export function viewport(canvas, callback, embedded) {
         window.removeEventListener('blur', focus);
         window.removeEventListener('languagechange', languageChange);
         document.removeEventListener('visibilitychange', visibility);
+        document.removeEventListener('freeze', hidePage);
+        document.removeEventListener('resume', visibility);
+        window.removeEventListener('pagehide', hidePage);
+        window.removeEventListener('pageshow', visibility);
         probe.remove();
         largest.remove();
         textScaleProbe.remove();

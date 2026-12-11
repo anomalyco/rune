@@ -752,3 +752,96 @@ fn gross_under_and_over_estimation_converge_to_exact_measured_row() {
         );
     }
 }
+
+#[test]
+fn cancel_viewport_already_visible_reveal_and_caret_follow_preserve_sibling_holds_and_coast() {
+    use crate::el::{ScrollSpec, col, el, row, text_input};
+    use crate::runtime::scroll::mode::{Hand, ScrollMode};
+    use crate::runtime::{Env, Runtime};
+    use crate::{Cx, El, Key, KeyEvent, TextEdit, TextStyle};
+
+    let mut reqs = Requests::default();
+    let anchor = |v: &str| Keep {
+        path: "item".into(),
+        viewport: v.into(),
+        was: 5.0,
+        virtual_row: None,
+        hold: None,
+        fallbacks: Vec::new(),
+        explicit: true,
+    };
+    reqs.step(Event::Arrive(Request::Capture(anchor("left"))));
+    reqs.step(Event::Arrive(Request::Capture(anchor("right"))));
+    reqs.step(Event::CancelViewport { viewport: "right" });
+    let remaining: Vec<&str> = reqs.keeps().map(|k| k.viewport.as_str()).collect();
+    assert_eq!(remaining, vec!["left"]);
+
+    struct Dual {
+        edit: TextEdit,
+        lead_h: f32,
+    }
+    fn dual_view(s: &Dual, _: &mut Cx<Dual>) -> El {
+        let left = col()
+            .key("left")
+            .size(160.0, 120.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().key("l_lead").size(160.0, s.lead_h).motion(crate::Spring::new(0.4, 0.0)))
+            .children((1..12).map(|k| el().key(format!("l{k}")).size(160.0, 40.0)));
+        let right = col()
+            .key("right")
+            .size(160.0, 120.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().key("r0").size(160.0, s.lead_h).motion(crate::Spring::new(0.4, 0.0)))
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("editor")
+                    .w_full()
+                    .on_edit(|s: &mut Dual| &mut s.edit),
+            )
+            .child(el().key("r_tail").size(160.0, 400.0));
+        row().size(320.0, 120.0).child(left).child(right)
+    }
+
+    let mut edit = TextEdit::new("hello");
+    edit.focused = true;
+    let mut rt = Runtime::new(Dual { edit, lead_h: 40.0 }, dual_view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Start an in-flight subtree resize in both viewports so `finish_keeps` retains active holds.
+    rt.update(|s, _| s.lead_h = 64.0);
+    rt.frame(1.0 / 120.0);
+
+    let left_idx = rt.core().scroll_viewport("left").unwrap();
+    let left_id = rt.tree.nodes[left_idx].id;
+    let left_path = rt.tree.nodes[left_idx].path.to_string();
+    let right_idx = rt.core().scroll_viewport("right").unwrap();
+    let right_path = rt.tree.nodes[right_idx].path.to_string();
+
+    {
+        let st = rt.scroll.scrolls.get_mut(&left_id).unwrap();
+        st.offset = 80.0;
+        st.mode = ScrollMode::Momentum { v: 240.0, hand: Hand::default() };
+    }
+    rt.scroll.requests.step(Event::Arrive(Request::Capture(anchor(&left_path))));
+    rt.scroll.requests.step(Event::Arrive(Request::Capture(anchor(&right_path))));
+
+    rt.update(|_, tx| {
+        tx.scroll_center_unless_visible_in("left", "l3");
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        matches!(rt.scroll.scrolls[&left_id].mode, ScrollMode::Momentum { v, .. } if v > 200.0),
+        "already-visible unless_visible reveal must not halt active momentum coast: {:?}",
+        rt.scroll.scrolls[&left_id].mode
+    );
+    assert_eq!(rt.scroll.requests.keeps().count(), 2, "already-visible reveal must not drop holds");
+
+    rt.key(KeyEvent { key: Key::Text("!".into()), mods: crate::Mods::default() });
+    rt.frame(1.0 / 120.0);
+    let kept_viewports: Vec<&str> = rt.scroll.requests.keeps().map(|k| k.viewport.as_str()).collect();
+    assert_eq!(
+        kept_viewports,
+        vec![left_path.as_str()],
+        "caret-follow in right viewport must preserve left viewport's hold"
+    );
+}

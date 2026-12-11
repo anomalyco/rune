@@ -34,7 +34,7 @@ pub use homography::{
 pub use instance::{
     Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
     KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
-    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, NO_CLIP, OpacityFields, STOP_FADE_BIAS,
+    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LAYER_FADE_STOPS_PARAM, NO_CLIP, OpacityFields, STOP_FADE_BIAS,
     effect_mark, f16_bits_to_f32, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
     unpack_fade, unpack_u64_f32, word,
 };

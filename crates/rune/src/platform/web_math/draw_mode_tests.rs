@@ -126,7 +126,7 @@ impl DevDraw {
         webgl_restoring: bool,
     ) -> bool {
         // handover.rs + cpu_canvas.rs literal boolean expression
-        let is_cpu_first = start == WebStart::CpuFirst;
+        let is_cpu_first = start.is_cpu_first();
         let cpu_not_failed = matches!(self, Self::Cpu { failed: false });
         let is_cpu_or_context_lost = matches!(self, Self::Cpu { .. } | Self::ContextLost);
         (presented || cpu_blocked_on_gpu)
@@ -290,7 +290,7 @@ fn assert_queries_match(mode: WebDrawMode, dev: DevDraw, ctx: &str) {
     assert_eq!(mode.can_recover_webgpu(), dev.can_recover_webgpu(), "can_recover_webgpu mismatch: {ctx}");
     for presented in [false, true] {
         for cpu_blocked in [false, true] {
-            for start in [WebStart::CpuFirst, WebStart::CpuOnly, WebStart::GpuFirst] {
+            for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu, WebStart::CpuOnly, WebStart::GpuFirst] {
                 for restoring in [false, true] {
                     let expected = dev.can_take_pending_gpu(presented, cpu_blocked, start, restoring);
                     assert_eq!(
@@ -469,6 +469,7 @@ fn apply_dev_host(draw: &mut DevDraw, webgl_restoring: &mut bool, start: WebStar
 fn exhaustive_host_lifecycle_walk_matches_dev_across_all_starts() {
     let starts = [
         (WebStart::CpuFirst, WebDrawMode::start_cpu(WebStart::CpuFirst), DevDraw::start_cpu(WebStart::CpuFirst)),
+        (WebStart::CpuFirstGpu, WebDrawMode::start_cpu(WebStart::CpuFirstGpu), DevDraw::start_cpu(WebStart::CpuFirstGpu)),
         (WebStart::CpuOnly, WebDrawMode::start_cpu(WebStart::CpuOnly), DevDraw::start_cpu(WebStart::CpuOnly)),
         (WebStart::GpuFirst, WebDrawMode::Gpu, DevDraw::Gpu),
     ];
@@ -505,8 +506,9 @@ fn exhaustive_host_lifecycle_walk_matches_dev_across_all_starts() {
 
 #[test]
 fn every_cpu_fallback_and_startup_path_records_its_own_named_reason() {
-    // Initial start modes: CpuFirst awaits GPU; CpuOnly stays on CPU without marking a failure.
+    // Initial start modes: CpuFirst/CpuFirstGpu await GPU; CpuOnly stays on CPU without failure.
     assert_eq!(CpuReason::for_start(WebStart::CpuFirst), CpuReason::PendingGpu);
+    assert_eq!(CpuReason::for_start(WebStart::CpuFirstGpu), CpuReason::PendingGpu);
     assert_eq!(CpuReason::for_start(WebStart::CpuOnly), CpuReason::CpuOnly);
     assert_eq!(CpuReason::for_start(WebStart::GpuFirst), CpuReason::PendingGpu);
     for reason in ALL_CPU_REASONS {
@@ -514,14 +516,17 @@ fn every_cpu_fallback_and_startup_path_records_its_own_named_reason() {
         assert_eq!(reason.allows_webgl_restore(), reason != CpuReason::PendingGpu);
     }
 
-    // Initial GPU acquisition failure: PendingGpu -> InitFailed with GpuFallbackStage::Init.
-    let mut mode = WebDrawMode::start_cpu(WebStart::CpuFirst);
-    let eff: Vec<_> = mode.step(WebDrawEvent::PendingGpuFailed { restoring: false }).into_iter().collect();
-    assert_eq!(mode, WebDrawMode::Cpu(CpuReason::InitFailed));
-    assert_eq!(eff, [
-        WebDrawEffect::SetCpuReason(CpuReason::InitFailed),
-        WebDrawEffect::NotifyFallback(GpuFallbackStage::Init),
-    ]);
+    // Initial GPU acquisition failure: PendingGpu -> InitFailed with GpuFallbackStage::Init
+    // for both CpuFirst (Auto) and CpuFirstGpu (Gpu), staying alive gracefully on CPU canvas.
+    for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu] {
+        let mut mode = WebDrawMode::start_cpu(start);
+        let eff: Vec<_> = mode.step(WebDrawEvent::PendingGpuFailed { restoring: false }).into_iter().collect();
+        assert_eq!(mode, WebDrawMode::Cpu(CpuReason::InitFailed));
+        assert_eq!(eff, [
+            WebDrawEffect::SetCpuReason(CpuReason::InitFailed),
+            WebDrawEffect::NotifyFallback(GpuFallbackStage::Init),
+        ]);
+    }
 
     // Normal CPU-first startup -> HandingOver -> Gpu -> WebGL2 loss -> WebGlLost.
     let mut mode = WebDrawMode::start_cpu(WebStart::CpuFirst);

@@ -341,7 +341,7 @@ impl Host {
         self.reset_frame_hold();
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
-        self.app.rt_mut().keys_lost();
+        self.app.keys_lost();
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]

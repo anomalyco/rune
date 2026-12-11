@@ -54,9 +54,11 @@ pub(in crate::window) enum GpuJob {
     /// at normal priority now (`RAISE_AFTER`). `latest`: the last CPU frame's instances, which the
     /// thread draws once before it reports (`warm_frame`). `animating`: the last CPU frame moved
     /// something. `ready`: since when the GPU has waited for a frame that doesn't (`gpu_ready`).
-    /// `urgent`: started or escalated by a `NeedsGpu` frame (bypasses `QUIET_WAIT` and allows
-    /// software adapters).
-    Building { slot: Arc<Mutex<Option<PrepareOutcome>>>, latest: Arc<Mutex<Vec<crate::render::Instance>>>, thread: std::thread::JoinHandle<()>, since: Instant, raised: bool, tries: u8, animating: bool, ready: Option<Instant>, urgent: bool },
+    /// `urgent`: started or escalated by a frame waiting for the GPU (bypasses `QUIET_WAIT`).
+    /// `allow_software`: whether a software adapter (WARP) may be accepted if hardware fails;
+    /// false for automatic idle and cosmetic-only hardware probes, true for hard `NeedsGpu`
+    /// escalation or explicit adapter overrides.
+    Building { slot: Arc<Mutex<Option<PrepareOutcome>>>, latest: Arc<Mutex<Vec<crate::render::Instance>>>, thread: std::thread::JoinHandle<()>, since: Instant, raised: bool, tries: u8, animating: bool, ready: Option<Instant>, urgent: bool, allow_software: bool },
     /// It failed `TRIES` times: the window stays on the CPU.
     Failed,
 }
@@ -225,6 +227,7 @@ pub(crate) const fn vrr_alpha_mode(
 /// back to `Opaque` after `OPAQUE_AFTER`: true for transparent windows (whose swap-chain alpha
 /// mode is fixed by window transparency) and NVIDIA DirectComposition surfaces (`vrr_guard`),
 /// whenever the configured surface actually composites `PreMultiplied`.
+#[cfg(any(feature = "media", test))]
 pub(crate) const fn hold_premultiplied(
     transparent: bool,
     vendor: u32,

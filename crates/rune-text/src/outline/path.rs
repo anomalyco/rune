@@ -98,6 +98,13 @@ impl Paths {
         }
     }
 
+    /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
+    /// outline-glyph instances without calling [`Self::step`].
+    pub(crate) fn keep_moving(&mut self, node: u64) {
+        self.last.remove(&node);
+        self.now.insert(node, RasterPath::Moving);
+    }
+
     /// Steps `node`'s path once a frame; later asks in the same frame get the same path and no
     /// effects.
     pub(crate) fn step(&mut self, node: u64, frame: Frame) -> (RasterPath, Effects<PathEffect>) {

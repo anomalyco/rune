@@ -20,8 +20,9 @@ use std::collections::HashMap;
 
 use super::bin::{Bins, Layer, Show};
 use super::blend::{self, q};
+use super::image_stamps::ImageStamps;
 use super::raster::{self, Exec};
-use super::{Scene, Target, damage};
+use super::{Scene, Target};
 use crate::render::{Instance, Kind};
 use crate::text::FontSmoothing;
 
@@ -157,10 +158,32 @@ impl LayerCache {
             .find(|e| e.key == r.key && e.generation == r.generation)
     }
 
-    /// Whether `cache_ref` is still resident (guards `CpuPainter::recoloured` after trimming).
+    /// Whether `cache_ref` is still resident (guards `CpuPainter::localized_patch` after trimming).
     #[inline]
     pub(super) fn contains(&self, r: CacheRef) -> bool {
         self.get(r).is_some()
+    }
+
+    /// Advances `frame_stamp` and refreshes `last_used` for every active `cache_ref` in `layers`
+    /// when a localized geometry patch commits without running [`Self::plan_and_rasterize`], so
+    /// unshown cached layers continue aging toward [`Self::trim_unused`] eviction.
+    #[inline]
+    pub(super) fn touch_active(&mut self, layers: &[Layer]) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.frame_stamp = self.frame_stamp.wrapping_add(1);
+        let stamp = self.frame_stamp;
+        for l in layers {
+            let Some(r) = l.cache_ref else { continue };
+            if let Some(e) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.key == r.key && e.generation == r.generation)
+            {
+                e.last_used = stamp;
+            }
+        }
     }
 
     /// Reports the currently retained `(node_id, signature)` entries into `out` so `RuntimeCore`
@@ -273,6 +296,7 @@ impl LayerCache {
         &mut self,
         scene: &Scene<'_>,
         layers: &mut [Layer],
+        stamps: &mut ImageStamps,
         wide: &dyn Exec,
     ) {
         if !layers.iter().any(|l| l.cache.is_some()) {
@@ -301,7 +325,7 @@ impl LayerCache {
             let has_children = (l.begin as usize) + 1 < (l.end as usize);
             let begin = &scene.instances[l.begin as usize];
             if let Some(idx) = self.entries.iter().position(|e| e.key == key) {
-                if is_valid(&self.entries[idx], scene, l, begin, flags, has_children) {
+                if is_valid(&self.entries[idx], scene, l, begin, flags, has_children, stamps) {
                     let e = &mut self.entries[idx];
                     e.last_used = stamp;
                     l.cache_ref = Some(CacheRef {
@@ -339,7 +363,7 @@ impl LayerCache {
             // A duplicate key earlier in the same frame may have just populated `key`.
             let begin = &scene.instances[l.begin as usize];
             if let Some(idx) = self.entries.iter().position(|e| e.key == key)
-                && is_valid(&self.entries[idx], scene, l, begin, flags, has_children)
+                && is_valid(&self.entries[idx], scene, l, begin, flags, has_children, stamps)
             {
                 let e = &mut self.entries[idx];
                 e.last_used = stamp;
@@ -375,7 +399,7 @@ impl LayerCache {
                 continue;
             }
             let has_glyphs = inner.iter().any(|i| i.kind() == Some(Kind::Glyph));
-            let image_hash = inner_image_hash(scene, inner);
+            let image_hash = inner_image_hash(scene, inner, stamps);
             let d = [-l.edges[0] as f32, -l.edges[1] as f32];
             let moved: Vec<Instance> = inner
                 .iter()
@@ -498,6 +522,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
         || begin.params[3] == super::super::LAYER_MASK_PARAM
         || begin.params[3] == super::super::LAYER_MOTION_BLUR_PARAM
         || begin.params[3] == super::super::LAYER_SCROLL_FADE_BLUR_PARAM
+        || begin.params[3] == super::super::LAYER_DROP_SHADOW_PARAM
         || begin.is_affine_layer()
         || begin.is_perspective_layer()
         || begin.border[1] != 0.0
@@ -512,6 +537,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
                 || inst.params[3] == super::super::LAYER_MASK_PARAM
                 || inst.params[3] == super::super::LAYER_MOTION_BLUR_PARAM
                 || inst.params[3] == super::super::LAYER_SCROLL_FADE_BLUR_PARAM
+                || inst.params[3] == super::super::LAYER_DROP_SHADOW_PARAM
                 || inst.is_affine_layer()
                 || inst.is_perspective_layer()
                 || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
@@ -528,6 +554,7 @@ fn is_valid(
     begin: &Instance,
     flags: CacheFlags,
     has_children: bool,
+    stamps: &mut ImageStamps,
 ) -> bool {
     if !has_children {
         // Elided `El::cache()` scope from `RuntimeCore`: baked pixels stay valid across
@@ -543,7 +570,7 @@ fn is_valid(
     }
     if let Some(want_hash) = entry.image_hash {
         let inner = &scene.instances[l.begin as usize + 1..l.end as usize];
-        if inner_image_hash(scene, inner) != Some(want_hash) {
+        if inner_image_hash(scene, inner, stamps) != Some(want_hash) {
             return false;
         }
     }
@@ -553,13 +580,13 @@ fn is_valid(
         && (SCALE_RATIO_MIN..=SCALE_RATIO_MAX).contains(&ry)
 }
 
-fn inner_image_hash(scene: &Scene<'_>, inner: &[Instance]) -> Option<u64> {
+fn inner_image_hash(scene: &Scene<'_>, inner: &[Instance], stamps: &mut ImageStamps) -> Option<u64> {
     let mut found = false;
     let mut h = 0x9e37_79b9_7f4a_7c15u64;
     for inst in inner {
         if inst.kind() == Some(Kind::Image) {
             found = true;
-            h = damage::image(scene, inst, h);
+            h = stamps.hash_image_with_sampling(scene, inst, h);
         }
     }
     found.then_some(h)

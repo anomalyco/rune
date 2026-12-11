@@ -1,0 +1,429 @@
+//! Monospace cell quantization: aligns East Asian Wide / Fullwidth clusters to exact
+//! `2 × cell_advance` and halfwidth / narrow clusters to exact `1 × cell_advance` in monospace
+//! styles and inline monospace spans, centering each glyph cleanly inside its quantized cell.
+
+use std::ops::Range;
+
+use icu_properties::CodePointMapData;
+use icu_properties::props::{EastAsianWidth, GeneralCategory, Script};
+use parley::Layout;
+use rune_core::tok::{Family, TextStyle};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, MetadataProvider, Tag};
+
+use crate::raster::synthetic_bold;
+use crate::{Ink, Span, SpanFamily, SpanStyle, TextSystem};
+
+use super::shape::is_zero_width_format_control;
+use super::shape_styles::SpanLetterSpacings;
+use super::span_map::SpanMap;
+
+/// Bits 0..=20 of `Ink(u32)` hold the 1-based layout-affecting span ordinal (up to 2,097,151).
+pub(crate) const INK_SPAN_MASK: u32 = 0x001F_FFFF;
+
+/// Bits 21..=30 of `Ink(u32)` hold the signed horizontal centering shift for quantized monospace
+/// runs, encoded in sign-magnitude 1/512 em units (`0` = no shift).
+const SHIFT_BIT_POS: u32 = 21;
+const SHIFT_MAG_MASK: u32 = 0x01FF;
+const SHIFT_NEG_BIT: u32 = 0x0200;
+pub(crate) const MONO_SHIFT_MASK: u32 = 0x7FE0_0000;
+const SHIFT_SCALE: f32 = 512.0;
+
+const _: () = assert!(INK_SPAN_MASK & MONO_SHIFT_MASK == 0);
+const _: () = assert!((INK_SPAN_MASK | MONO_SHIFT_MASK) & synthetic_bold::SYNTHETIC_BOLD == 0);
+const _: () = assert!(INK_SPAN_MASK | MONO_SHIFT_MASK | synthetic_bold::SYNTHETIC_BOLD == u32::MAX);
+
+/// Per-range letter-spacing and centering-brush overrides produced by monospace cell quantization.
+#[derive(Default)]
+pub(crate) struct MonoQuant {
+    pub(crate) spacings: Vec<(Range<usize>, f32)>,
+    pub(crate) brushes: Vec<(Range<usize>, u32)>,
+}
+
+impl MonoQuant {
+    pub(crate) const EMPTY: Self = Self { spacings: Vec::new(), brushes: Vec::new() };
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.spacings.is_empty() && self.brushes.is_empty()
+    }
+}
+
+/// Extracts the 1-based layout-span ordinal from an `Ink` brush value, stripping flag and shift
+/// bits.
+#[inline]
+pub(crate) const fn ink_span_index(brush: u32) -> u32 {
+    brush & INK_SPAN_MASK
+}
+
+/// Encodes a horizontal centering shift `shift_px` (device px) relative to `font_size_px` into
+/// bits 21..=30 of `Ink(u32)`. Zero, tiny, or non-finite values encode as `0`.
+#[inline]
+pub(crate) fn encode_center_shift(shift_px: f32, font_size_px: f32) -> u32 {
+    if !shift_px.is_finite() || !font_size_px.is_finite() || font_size_px <= 0.0 {
+        return 0;
+    }
+    let units = ((shift_px / font_size_px) * SHIFT_SCALE).round();
+    if units == 0.0 {
+        return 0;
+    }
+    let mag = (units.abs().min(SHIFT_MAG_MASK as f32)) as u32;
+    if mag == 0 {
+        return 0;
+    }
+    let field = if units < 0.0 { SHIFT_NEG_BIT | mag } else { mag };
+    field << SHIFT_BIT_POS
+}
+
+/// Decodes the horizontal centering shift in device pixels for a glyph run with `brush` and
+/// `font_size_px`. Non-quantized runs fast-path to `0.0` in a single mask test.
+#[inline]
+pub(crate) fn center_shift_px(brush: u32, font_size_px: f32) -> f32 {
+    let field = (brush & MONO_SHIFT_MASK) >> SHIFT_BIT_POS;
+    if field == 0 {
+        return 0.0;
+    }
+    let mag = (field & SHIFT_MAG_MASK) as f32;
+    let signed = if field & SHIFT_NEG_BIT != 0 { -mag } else { mag };
+    (signed / SHIFT_SCALE) * font_size_px
+}
+
+#[inline]
+fn is_pua(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+#[inline]
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+#[inline]
+fn is_cjk_or_hangul_script(script: Script) -> bool {
+    matches!(
+        script,
+        Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo
+    )
+}
+
+#[inline]
+fn is_cell_quantizable_script(script: Script) -> bool {
+    matches!(
+        script,
+        Script::Common | Script::Inherited | Script::Latin | Script::Greek | Script::Cyrillic | Script::Braille
+    )
+}
+
+/// Target monospace cell count (`1` or `2`) for a non-ASCII cluster, or `None` when the cluster
+/// should keep its natural shaped advance (ASCII, zero-width controls, combining-only clusters,
+/// PUA icons, or cursive/complex non-East-Asian scripts).
+pub(crate) fn cluster_cell_count(cluster: &str) -> Option<u8> {
+    if cluster.is_ascii() {
+        return None;
+    }
+    let first = cluster.chars().find(|&c| {
+        !c.is_control()
+            && !is_zero_width_format_control(c)
+            && !matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+    })?;
+    let gc = CodePointMapData::<GeneralCategory>::new().get(first);
+    if matches!(
+        gc,
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::NonspacingMark
+            | GeneralCategory::EnclosingMark
+    ) {
+        return None;
+    }
+    // Skip PUA icons and Arabic Tatweel (U+0640, Script::Common, Joining_Type=C) so cursive
+    // shaping runs stay unbroken.
+    if is_pua(first) || first == '\u{0640}' {
+        return None;
+    }
+    if is_regional_indicator(first) {
+        let count = cluster.chars().filter(|&c| is_regional_indicator(c)).count();
+        return Some(if count >= 2 { 2 } else { 1 });
+    }
+    let has_vs16 = cluster.contains('\u{FE0F}');
+    let has_vs15 = cluster.contains('\u{FE0E}');
+    let eaw = CodePointMapData::<EastAsianWidth>::new().get(first);
+    match eaw {
+        EastAsianWidth::Wide | EastAsianWidth::Fullwidth => {
+            if has_vs15 {
+                let script = CodePointMapData::<Script>::new().get(first);
+                if !is_cjk_or_hangul_script(script) {
+                    return Some(1);
+                }
+            }
+            Some(2)
+        }
+        EastAsianWidth::Halfwidth => Some(1),
+        EastAsianWidth::Narrow => Some(if has_vs16 { 2 } else { 1 }),
+        EastAsianWidth::Ambiguous | EastAsianWidth::Neutral => {
+            if has_vs16 {
+                return Some(2);
+            }
+            if matches!(first, '\u{2500}'..='\u{259F}' | '\u{2800}'..='\u{28FF}') {
+                return Some(1);
+            }
+            let script = CodePointMapData::<Script>::new().get(first);
+            if is_cell_quantizable_script(script) {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Monospace column count (`0`, `1`, or `2`) contributed by one grapheme before a tab stop.
+pub(crate) fn tab_grapheme_columns(grapheme: &str) -> u32 {
+    if grapheme.is_ascii() {
+        return 1;
+    }
+    match cluster_cell_count(grapheme) {
+        Some(n) => u32::from(n),
+        None => {
+            if grapheme.chars().all(|c| c.is_control() || is_zero_width_format_control(c)) {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn mono_of_span_family(fam: &SpanFamily) -> Option<Family> {
+    match fam {
+        SpanFamily::Mono => Some(Family::Mono),
+        SpanFamily::SystemMono => Some(Family::SystemMono),
+        SpanFamily::Sans | SpanFamily::Named(_) => None,
+    }
+}
+
+fn push_spacing(out: &mut Vec<(Range<usize>, f32)>, range: Range<usize>, ls: f32) {
+    match out.last_mut() {
+        Some((last, v)) if last.end == range.start && (*v - ls).abs() <= 1e-5 => last.end = range.end,
+        _ => out.push((range, ls)),
+    }
+}
+
+fn push_brush(out: &mut Vec<(Range<usize>, u32)>, range: Range<usize>, brush: u32) {
+    match out.last_mut() {
+        Some((last, v)) if last.end == range.start && *v == brush => last.end = range.end,
+        _ => out.push((range, brush)),
+    }
+}
+
+impl TextSystem {
+    /// Device-pixel advance of one ASCII cell in `family` (`Family::Mono` or `Family::SystemMono`)
+    /// at `font_px = size_pt * scale`, `weight`, and `italic`, measured directly from the primary
+    /// monospace face without touching layout caches or shaping scratch buffers.
+    fn primary_mono_cell_px(
+        &mut self,
+        family: Family,
+        font_px: f32,
+        weight: f32,
+        italic: bool,
+    ) -> Option<f32> {
+        let font = self.primary_font(family, weight, italic)?;
+        let face = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+        let charmap = face.charmap();
+        let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| charmap.map(c))?;
+        let vars = font.synthesis.variation_settings();
+        let adv = if vars.is_empty() {
+            face.glyph_metrics(Size::new(font_px), LocationRef::default()).advance_width(gid)?
+        } else {
+            let loc = face
+                .axes()
+                .location(vars.iter().map(|&(tag, val)| (Tag::from_be_bytes(tag.to_be_bytes()), val)));
+            face.glyph_metrics(Size::new(font_px), LocationRef::new(loc.coords())).advance_width(gid)?
+        };
+        (adv.is_finite() && adv > 0.0).then_some(adv)
+    }
+
+    /// Computes per-range `LetterSpacing` and centering-brush overrides so non-ASCII monospace
+    /// clusters advance by exact `2 × cell_advance` (East Asian Wide / Fullwidth) or
+    /// `1 × cell_advance` (halfwidth / narrow) with each glyph centered inside its quantized cell.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mono_cell_quantization(
+        &mut self,
+        layout: &Layout<Ink>,
+        text: &str,
+        spans: &[Span],
+        flat_styles: &[SpanStyle],
+        style: TextStyle,
+        scale: f32,
+        mono_style: bool,
+        mono_spans: &SpanMap<()>,
+        base_spacing: f32,
+        given_map: &SpanMap<(f32, f32)>,
+        span_ls: &SpanLetterSpacings,
+        exact: &[(Range<usize>, f32)],
+        bold: &[(Range<usize>, u32)],
+    ) -> MonoQuant {
+        if !(scale.is_finite() && scale > 0.0) {
+            return MonoQuant::default();
+        }
+        let has_family_override = flat_styles.iter().any(|s| s.span_family().is_some());
+        let family_map = if has_family_override {
+            let len = text.len();
+            let mut entries: Vec<(Range<usize>, Option<Family>)> = Vec::new();
+            if mono_style {
+                entries.push((0..len, Some(style.family)));
+            }
+            for s in spans {
+                if s.mono && s.start < s.end {
+                    let r = (s.start as usize).min(len)..(s.end as usize).min(len);
+                    if !r.is_empty() {
+                        entries.push((r, Some(Family::Mono)));
+                    }
+                }
+            }
+            for s in flat_styles {
+                if let Some(fam) = s.span_family() {
+                    let r = (s.start() as usize).min(len)..(s.end() as usize).min(len);
+                    if !r.is_empty() {
+                        entries.push((r, mono_of_span_family(fam)));
+                    }
+                }
+            }
+            Some(SpanMap::new(entries))
+        } else {
+            None
+        };
+        let mono_family_at = |at: usize| -> Option<Family> {
+            if let Some(map) = &family_map {
+                map.get(at).flatten()
+            } else if mono_style {
+                Some(style.family)
+            } else {
+                mono_spans.get(at).map(|()| Family::Mono)
+            }
+        };
+
+        let exact_map = if exact.is_empty() {
+            SpanMap::empty()
+        } else {
+            SpanMap::new(exact.iter().map(|(r, v)| (r.clone(), *v)))
+        };
+        let bold_map = if bold.is_empty() {
+            SpanMap::empty()
+        } else {
+            SpanMap::new(bold.iter().map(|(r, _)| (r.clone(), ())))
+        };
+        let has_span_weight = spans.iter().any(|s| s.start < s.end && s.weight.is_some());
+        let has_span_italic = !style.italic && spans.iter().any(|s| s.start < s.end && s.italic);
+        let mut weight_map: Option<SpanMap<f32>> = None;
+        let mut italic_map: Option<SpanMap<()>> = None;
+        let mut cell_cache: Vec<((Family, u32, u32, bool), Option<f32>)> = Vec::new();
+        let mut out = MonoQuant::default();
+
+        for line in layout.lines() {
+            for run in line.runs() {
+                let font_px = run.font_size();
+                if crate::is_hidden_size(font_px) || !(font_px.is_finite() && font_px > 0.0) {
+                    continue;
+                }
+                let run_range = run.text_range();
+                let Some(run_text) = text.get(run_range) else { continue };
+                if run_text.is_ascii() {
+                    continue;
+                }
+                for cl in run.clusters() {
+                    if cl.is_hard_line_break()
+                        || cl.is_space_or_nbsp()
+                        || cl.is_ligature_start()
+                        || cl.is_ligature_continuation()
+                    {
+                        continue;
+                    }
+                    let range = cl.text_range();
+                    let Some(cluster_str) = text.get(range.clone()) else { continue };
+                    let Some(cells) = cluster_cell_count(cluster_str) else { continue };
+                    let actual_px = cl.advance();
+                    if !(actual_px.is_finite() && actual_px > 0.0) {
+                        continue;
+                    }
+                    let at = range.start;
+                    let Some(mono_family) = mono_family_at(at) else { continue };
+                    let weight = if has_span_weight {
+                        let map = weight_map.get_or_insert_with(|| {
+                            SpanMap::new(spans.iter().filter_map(|s| {
+                                (s.start < s.end)
+                                    .then(|| {
+                                        s.weight.map(|w| {
+                                            ((s.start as usize).min(text.len())..(s.end as usize).min(text.len()), w)
+                                        })
+                                    })
+                                    .flatten()
+                            }))
+                        });
+                        map.get(at).unwrap_or(style.weight)
+                    } else {
+                        style.weight
+                    };
+                    let italic = if has_span_italic {
+                        let map = italic_map.get_or_insert_with(|| {
+                            SpanMap::new(
+                                spans
+                                    .iter()
+                                    .filter(|s| s.start < s.end && s.italic)
+                                    .map(|s| ((s.start as usize).min(text.len())..(s.end as usize).min(text.len()), ())),
+                            )
+                        });
+                        map.get(at).is_some()
+                    } else {
+                        style.italic
+                    };
+
+                    let cell_key = (mono_family, font_px.to_bits(), weight.to_bits(), italic);
+                    let font_cell_px = match cell_cache.iter().find(|&&(k, _)| k == cell_key) {
+                        Some(&(_, v)) => v,
+                        None => {
+                            let v = self.primary_mono_cell_px(mono_family, font_px, weight, italic);
+                            cell_cache.push((cell_key, v));
+                            v
+                        }
+                    };
+                    let Some(font_cell_px) = font_cell_px else { continue };
+
+                    let user_tracking_pt = span_ls.override_at(at).unwrap_or(style.tracking);
+                    let cell_px = font_cell_px + user_tracking_pt * scale;
+                    if !(cell_px.is_finite() && cell_px > 0.0) {
+                        continue;
+                    }
+                    let target_px = f32::from(cells) * cell_px;
+                    let delta_px = target_px - actual_px;
+                    if delta_px.abs() <= 1e-3 {
+                        continue;
+                    }
+
+                    let base_ls = span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0));
+                    let non_bold_ls = exact_map.get(at).unwrap_or(base_ls);
+                    let is_bold = bold_map.get(at).is_some();
+                    let cur_ls_pt = if is_bold { non_bold_ls + synthetic_bold::ADVANCE } else { non_bold_ls };
+                    let new_ls_pt = cur_ls_pt + delta_px / scale;
+                    push_spacing(&mut out.spacings, range.clone(), new_ls_pt);
+
+                    // Visual glyph width excluding extra letter-spacing (preserving synthetic-bold
+                    // widening when active) so the glyph centers cleanly inside `target_px`.
+                    let visual_px = actual_px - non_bold_ls * scale;
+                    let shift_px = (target_px - visual_px) * 0.5;
+                    let shift_bits = encode_center_shift(shift_px, font_px);
+                    if shift_bits != 0 {
+                        let base_brush = cl.style().brush.0 & !MONO_SHIFT_MASK;
+                        push_brush(&mut out.brushes, range, base_brush | shift_bits);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+#[path = "mono_cells_tests.rs"]
+mod tests;

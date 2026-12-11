@@ -130,16 +130,23 @@ impl tracks::MotionState {
                 .and_then(|p| built.get(&tree.nodes[p].id).copied())
                 .and_then(|k| paint.inh_scratch.get(k))
                 .copied();
-            let from_clip = self.flight_clips.drawn(from).unwrap_or_else(|| {
-                if self.launches.flying(from) {
-                    crate::render::NO_CLIP
-                } else {
-                    flight_clip::clip_px_to_pt(
-                        screen_clip_of(from_parent_built, &paint.inh_scratch, &paint.turn_scratch),
-                        scale,
-                    )
-                }
-            });
+            let (from_seen, from_override_stops, from_clip_stops) =
+                self.flight_clips.drawn_with_stops(from).unwrap_or_else(|| {
+                    let seen = if self.launches.flying(from) {
+                        flight_clip::Seen::UNCLIPPED
+                    } else {
+                        flight_clip::seen_of(from_parent_built, paint, scale)
+                    };
+                    (seen, None, None)
+                });
+            let from_stops = if flight_clip::has_stop_fade(from_seen.fade) {
+                from_override_stops
+                    .or_else(|| tree.has_fade_stops.then_some(tree.fade_stops))
+                    .or(from_clip_stops)
+                    .or_else(|| self.flight_clips.fade_stops())
+            } else {
+                None
+            };
             let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
             let flight_anim: Anim = nodes[i]
                 .matched_motion
@@ -235,7 +242,7 @@ impl tracks::MotionState {
             let unclipped = tx.cold().is_some_and(|cold| cold.unclipped_flights) && !in_place;
             self.launches.unclip(to, unclipped);
             if !in_place && !unclipped {
-                self.flight_clips.set(to, from_clip);
+                self.flight_clips.set(to, from_seen, from_stops);
             } else {
                 self.flight_clips.remove(to);
             }
@@ -259,7 +266,7 @@ impl tracks::MotionState {
         let (Some(spec), Some(laid), Some(r)) = (&n.text(), &n.text_layout(), paint.drawn.get(i)) else { return };
         if spec.redacted || spec.display_str(n.input.as_deref()).is_empty() { return; }
         let (rect, origin) = text_extent(tables.node_inset(n), spec, laid.view(), *r, scale);
-        let clip = screen_clip_of(n.parent(), &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
+        let clip = screen_clip_of(n.parent(), &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch).map(|v| v / scale);
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),
             (rect.x + rect.w).min(clip[2]).min(viewport.0), (rect.y + rect.h).min(clip[3]).min(viewport.1)];
         if rect.w <= 0.0 || clip[2] <= clip[0] || clip[3] <= clip[1] { return; }
@@ -328,7 +335,7 @@ impl tracks::MotionState {
             let (Some(spec), Some(laid), Some(r)) = (&nodes[j].text(), &nodes[j].text_layout(), paint.drawn.get(j)) else { return None };
             if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
             let (_, origin) = text_extent(tables.node_inset(&nodes[j]), spec, laid.view(), *r, scale);
-            let raw_clip = screen_clip_of(nodes[j].parent(), &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
+            let raw_clip = screen_clip_of(nodes[j].parent(), &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch).map(|v| v / scale);
             let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
             let from_clip = has_clip.then_some([
                 raw_clip[0].max(0.0),

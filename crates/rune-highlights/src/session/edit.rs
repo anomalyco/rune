@@ -33,6 +33,7 @@ impl HighlightSession {
     ///
     /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
     pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
+        self.maybe_upgrade_web_engine();
         if let Engine::Compact(doc) = &self.engine {
             if !has_effective_edits(doc, edits)? {
                 return Ok(unchanged_report(self.revision, doc.line_count(), None));
@@ -49,6 +50,30 @@ impl HighlightSession {
             Engine::Evicted => Err(EditError::Evicted),
             Engine::Faulted => Err(EditError::Faulted),
             Engine::Compact(_) => unreachable!("compact engine re-hydrated above"),
+            Engine::Auto(doc) => {
+                let prev_lc = doc.line_count();
+                if edits.is_empty() {
+                    return Ok(unchanged_report(self.revision, prev_lc, doc.pending_cursor()));
+                }
+                let changes = doc.apply_edits(edits)?;
+                if changes.is_empty() {
+                    return Ok(unchanged_report(
+                        self.revision,
+                        doc.line_count(),
+                        doc.pending_cursor(),
+                    ));
+                }
+                self.revision = self.revision.saturating_add(1);
+                Ok(EditReport {
+                    revision: self.revision,
+                    changed: true,
+                    previous_line_count: prev_lc,
+                    line_count: doc.line_count(),
+                    pending: doc.is_pending(),
+                    next_pending_line: doc.next_pending_line(),
+                    line_changes: changes,
+                })
+            }
             Engine::Plain(doc) => {
                 let prev_lc = doc.lines.len();
                 if edits.is_empty() {
@@ -273,6 +298,7 @@ impl HighlightSession {
         let mut start_loc = None;
         let mut end_loc = None;
         match &mut self.engine {
+            Engine::Auto(doc) => doc.locate_byte_pair(start, end),
             Engine::Plain(doc) => {
                 for (idx, l) in doc.lines.iter().enumerate() {
                     if start_loc.is_none()
@@ -357,12 +383,12 @@ fn unchanged_report(
 }
 
 #[derive(Clone, Copy)]
-enum ByteLoc {
+pub(super) enum ByteLoc {
     InLine(LineBytePos),
     MidCrlf { line: usize, line_byte_len: usize },
 }
 
-fn check_byte_in_line(
+pub(super) fn check_byte_in_line(
     line: usize,
     line_start: usize,
     line_text: &str,
@@ -472,7 +498,7 @@ pub(super) fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<
 
 /// Appends `gap` then `tail` to a merged edit's text. A still-borrowed text becomes one exact-size
 /// `concat` (a single allocation) rather than `to_mut`'s copy followed by regrowth.
-fn append_merged(text: &mut Cow<'_, str>, gap: &str, tail: &str) {
+pub(super) fn append_merged(text: &mut Cow<'_, str>, gap: &str, tail: &str) {
     if let Cow::Borrowed(head) = *text {
         *text = Cow::Owned([head, gap, tail].concat());
         return;

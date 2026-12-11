@@ -496,3 +496,60 @@ fn shrink_wrapped_inline_code_at_2x_scale_stays_single_line_without_overflow() {
         }
     }
 }
+
+/// Regression: when an inline code chip wraps across two lines in an RTL paragraph followed by a
+/// period (`` `dir_rtl = true`. ``), line 2's pill background suppresses left-side pad so it never
+/// paints over the trailing `.` sitting opposite `CodePad`.
+#[test]
+fn wrapped_rtl_inline_code_pill_does_not_paint_over_trailing_period() {
+    struct RtlWrap { w: f32 }
+    const RTL_SRC: &str = "مرحبا بالعالم و `dir_rtl = true`.";
+    const PAD: f32 = 6.0;
+
+    fn rtl_view(s: &RtlWrap, _: &mut Cx<RtlWrap>) -> El {
+        let style = MarkdownStyle::neutral(false)
+            .body_font(TextStyle::new(14.0, 400.0).lh(22.0))
+            .inline_code_bg(CODE_BG)
+            .inline_code_pad(PAD);
+        col()
+            .w_full()
+            .h_full()
+            .items_start()
+            .child(col().key("box").w(s.w).child(Markdown::new(RTL_SRC).render(&style).key("md")))
+    }
+
+    let mut rt = Runtime::new(RtlWrap { w: 480.0 }, rtl_view, (520.0, 200.0), Env::new(false, 1.0));
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let single_w = find_key(&rt, "md").rect[2];
+
+    // Shrink column width until the inline code chip wraps onto two visual lines.
+    let mut found = None;
+    let mut w = single_w.min(360.0);
+    let mut t = 1.0 / 60.0;
+    while w >= 60.0 {
+        rt.update(|s, _| s.w = w);
+        rt.frame(t);
+        t += 1.0 / 60.0;
+        let mut chips = chip_rects(&rt, 1.0);
+        chips.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        if chips.len() == 2 && (chips[1][1] - chips[0][1]) > 8.0 {
+            found = Some((w, chips[0], chips[1]));
+            break;
+        }
+        w -= 4.0;
+    }
+    let (wrap_w, chip0, chip1) = found.expect("RTL inline code chip should wrap onto 2 lines");
+    let line2_glyphs = glyph_quads_in(&rt, 0.0, wrap_w + 20.0, chip1[1] - 4.0, chip1[1] + chip1[3] + 4.0, 1.0);
+    assert!(line2_glyphs.len() >= 5, "expected '.' + 'true' glyphs on line 2: {line2_glyphs:?}");
+    let dot = line2_glyphs[0];
+    let last_code = *line2_glyphs.last().unwrap();
+    assert!(
+        chip1[0] >= dot[0] + dot[2] - 0.5,
+        "wrapped RTL line 2 pill painted over trailing '.': chip0={chip0:?} chip1={chip1:?} dot={dot:?}"
+    );
+    assert!(
+        chip1[0] + chip1[2] >= last_code[0] + last_code[2] + PAD * 0.5,
+        "wrapped RTL line 2 pill lost right-side CodePad padding: chip1={chip1:?} last_code={last_code:?}"
+    );
+}

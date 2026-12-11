@@ -12,9 +12,9 @@ use super::{AnimatedDecode, BUDGET, Motion, eager_frame_bytes, fits_eager_budget
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::Mip;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::mips::mip_chain_eager;
-use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain};
-use crate::{Decoded, ImageError, ImageLimits, MipChain, icc, scaled_dimensions};
+use crate::mips::{build_mip0, mip_chain_eager};
+use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain_with_options};
+use crate::{ColorGamut, Decoded, ImageError, ImageLimits, MipChain, icc, scaled_dimensions};
 
 /// Which animated format `bytes` sniff as for Rust decoding. A web build hands GIF and WebP to
 /// the browser (WebCodecs `ImageDecoder` when available, falling back to `createImageBitmap`).
@@ -100,7 +100,7 @@ fn decode_frame_chain(
     let (w, h) = (buffer.width(), buffer.height());
     let max_source_side = if max_px.is_some() { limits.max_source_side() } else { limits.max_side() };
     let (w, h, raw) = maybe_downsample_rgba_with_max_source(w, h, buffer.into_raw(), max_px, max_source_side)?;
-    Ok(mip_chain(w, h, &raw)?.mips)
+    Ok(mip_chain_with_options(w, h, &raw, None, ColorGamut::Srgb, limits.mips())?.mips)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -116,6 +116,10 @@ pub(crate) fn decode_frame_mips(
     let (w, h) = (buffer.width(), buffer.height());
     let max_source_side = if max_px.is_some() { limits.max_source_side() } else { limits.max_side() };
     let (w, h, raw) = maybe_downsample_rgba_with_max_source(w, h, buffer.into_raw(), max_px, max_source_side)?;
+    if !limits.mips() {
+        let (mip0, _) = build_mip0(w, h, &raw)?;
+        return Ok(vec![mip0]);
+    }
     mip_chain_eager(w, h, &raw)
 }
 
@@ -219,6 +223,7 @@ pub(crate) fn decode_with_limits(
         };
         return AnimatedDecode::Done(Ok(Decoded {
             mips: first,
+            blocks: None,
             motion: None,
             intrinsic: None,
             gamut,
@@ -257,6 +262,7 @@ pub(crate) fn decode_with_limits(
             let stream = StreamMotion::new(kind, Arc::clone(bytes), max_px, limits, transform, ends, plays);
             return AnimatedDecode::Done(Ok(Decoded {
                 mips: first,
+                blocks: None,
                 motion: Some(Box::new(Motion::Stream(stream))),
                 intrinsic: None,
                 gamut,
@@ -297,6 +303,7 @@ pub(crate) fn decode_with_limits(
                 let stream = StreamMotion::new(kind, Arc::clone(bytes), max_px, limits, transform, ends, plays);
                 return AnimatedDecode::Done(Ok(Decoded {
                     mips: first,
+                    blocks: None,
                     motion: Some(Box::new(Motion::Stream(stream))),
                     intrinsic: None,
                     gamut,
@@ -324,6 +331,7 @@ pub(crate) fn decode_with_limits(
     let first = chains.next().expect("two frames or more");
     AnimatedDecode::Done(Ok(Decoded {
         mips: first,
+        blocks: None,
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, plays))),
         intrinsic: None,
         gamut,
@@ -333,7 +341,7 @@ pub(crate) fn decode_with_limits(
 /// The first frame alone, for an animation too large to hold.
 fn still(chains: Vec<MipChain>, gamut: crate::ColorGamut) -> Result<Decoded, ImageError> {
     let first = chains.into_iter().next().ok_or_else(|| ImageError("animation has no frames".into()))?;
-    Ok(Decoded { mips: first, motion: None, intrinsic: None, gamut })
+    Ok(Decoded { mips: first, blocks: None, motion: None, intrinsic: None, gamut })
 }
 
 fn finite(count: image::metadata::LoopCount) -> Option<u32> {

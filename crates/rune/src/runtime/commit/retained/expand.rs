@@ -75,7 +75,7 @@ impl Measurement<'_> {
         // re-expands this container or pushes a duplicate child. `Built::placeholder` and
         // `expand_memo` already cloned cached memo elements before reaching here, so `MemoCache`
         // keeps its original descriptor intact for future warm hits.
-        if let Some(spec) = el.cold.get_mut_if_some().and_then(|c| c.retained.take()) {
+        if let Some(spec) = el.cold.rare_get_mut_if_some().and_then(|r| r.retained.take()) {
             let had_static_children = !el.children.is_empty();
             let had_on_path = el.cold.get().is_some_and(|c| c.on_path.is_some());
             let mut sub_cx = self.fresh_cx();

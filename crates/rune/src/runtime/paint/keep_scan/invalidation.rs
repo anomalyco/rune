@@ -1,6 +1,6 @@
 //! Marks nodes affected by focus, link interaction, or lifted painting.
 
-use super::{NodeId, PaintKeep, RuntimeCore};
+use super::{NodeId, PaintKeep, RuntimeCore, SCAN_LIFTED_EXCL, SCAN_MOVED};
 
 /// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
 pub(in crate::runtime::paint::keep) fn sync_focus_stamp(
@@ -39,11 +39,11 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
         return;
     }
     let n = tree.nodes.len();
-    let mark_path = |path: &str, moved_at: &mut [bool]| {
+    let mark_path = |path: &str, scan_flags: &mut [u8]| {
         if let Some(f) = tree.index_of_path(path) {
             let mut cur = Some(f);
             while let Some(a) = cur {
-                moved_at[a] = true;
+                scan_flags[a] |= SCAN_MOVED;
                 cur = tree.nodes[a].parent();
             }
             // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
@@ -55,7 +55,7 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
                 if tree.nodes[j].focus.get().is_some_and(|fc| {
                     fc.fill.is_some() || fc.border.is_some() || fc.ring.is_some()
                 }) {
-                    moved_at[j] = true;
+                    scan_flags[j] |= SCAN_MOVED;
                 }
             }
             return;
@@ -68,7 +68,7 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
             if let Some(a) = tree.index_of_path(prefix) {
                 let mut cur = Some(a);
                 while let Some(p) = cur {
-                    moved_at[p] = true;
+                    scan_flags[p] |= SCAN_MOVED;
                     cur = tree.nodes[p].parent();
                 }
                 break;
@@ -77,12 +77,12 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
     };
     if path_changed || flags_changed {
         if let Some(prev) = k.prev_focus.as_deref() {
-            mark_path(prev, &mut k.moved_at);
+            mark_path(prev, &mut k.scan_flags);
         }
         if let Some(cur) = cur_focus
             && k.prev_focus.as_deref() != Some(cur)
         {
-            mark_path(cur, &mut k.moved_at);
+            mark_path(cur, &mut k.scan_flags);
         }
     }
     if ring_changed {
@@ -90,7 +90,7 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
             if let Some(&i) = tree.node_index.get(&id)
                 && i < n
             {
-                k.moved_at[i] = true;
+                k.scan_flags[i] |= SCAN_MOVED;
             }
         }
     }
@@ -101,7 +101,7 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
         let new_seg = cur_focus.and_then(|p| p.rsplit('/').next());
         let check_group = old_kb || new_kb;
         for (i, node) in tree.nodes.iter().enumerate() {
-            if k.moved_at[i] {
+            if (k.scan_flags[i] & SCAN_MOVED) != 0 {
                 continue;
             }
             if let Some(fc) = node.focus.get()
@@ -111,7 +111,7 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
                 let was = (fc.ring_always || old_kb) && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
                 let now = (fc.ring_always || new_kb) && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
                 if was != now {
-                    k.moved_at[i] = true;
+                    k.scan_flags[i] |= SCAN_MOVED;
                     continue;
                 }
             }
@@ -122,7 +122,7 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
                 && crate::runtime::motion::props::group_focused(old_kb, old_focus, node)
                     != crate::runtime::motion::props::group_focused(new_kb, cur_focus, node)
             {
-                k.moved_at[i] = true;
+                k.scan_flags[i] |= SCAN_MOVED;
             }
         }
     }
@@ -134,31 +134,30 @@ pub(in crate::runtime::paint::keep) fn mark_focus_dirty(
 pub(in crate::runtime::paint::keep) fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 2]) {
     let n = tree.nodes.len();
     for id in k.prev_link_nodes.into_iter().chain(cur_links).flatten() {
-        if let Some(&i) = tree.node_index.get(&id) && i < n { k.moved_at[i] = true; }
+        if let Some(&i) = tree.node_index.get(&id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
     }
     k.prev_link_nodes = cur_links;
 }
 
-/// Marks every raised or lifted-anchor subtree and its ancestor chain in `k.lifted_excl` so
+/// Marks every raised or lifted-anchor subtree and its ancestor chain in `SCAN_LIFTED_EXCL` so
 /// Pass-0 siblings with no lifted descendants record and copy cleanly.
 pub(in crate::runtime::paint::keep) fn prepare_lifted(rt: &mut RuntimeCore, tree_order: bool) {
     let nodes = &rt.tree.nodes;
     let n = nodes.len();
     let lifted_anchors = &rt.paint.lifted_anchors;
     let is_lifted_root = |i: usize| {
-        nodes[i].vis_flags.raise() || (tree_order && lifted_anchors.binary_search(&i).is_ok())
+        nodes[i].vis_flags.raise()
+            || (tree_order && u32::try_from(i).is_ok_and(|idx| lifted_anchors.binary_search(&idx).is_ok()))
     };
     let k = &mut rt.paint.keep;
-    k.lifted_excl.clear();
-    k.lifted_excl.resize(n, false);
     for i in 0..n {
-        if is_lifted_root(i) || nodes[i].parent().is_some_and(|p| k.lifted_excl[p]) {
-            k.lifted_excl[i] = true;
+        if is_lifted_root(i) || nodes[i].parent().is_some_and(|p| (k.scan_flags[p] & SCAN_LIFTED_EXCL) != 0) {
+            k.scan_flags[i] |= SCAN_LIFTED_EXCL;
         }
     }
     for i in (0..n).rev() {
-        if k.lifted_excl[i] && let Some(p) = nodes[i].parent() {
-            k.lifted_excl[p] = true;
+        if (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0 && let Some(p) = nodes[i].parent() {
+            k.scan_flags[p] |= SCAN_LIFTED_EXCL;
         }
     }
 }

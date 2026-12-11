@@ -45,7 +45,21 @@ pub(super) fn pipeline(device: &wgpu::Device, make: impl FnOnce(&wgpu::ShaderMod
     let refused = pollster::block_on(internal.pop()).or(pollster::block_on(validation.pop()));
     let Some(error) = refused else { return Some(made) };
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| eprintln!("rune: the precompiled video shader was refused ({error}); compiling WGSL"));
+    let mut diag = None;
+    SAID.call_once(|| {
+        let msg = format!("the precompiled video shader was refused ({error}); compiling WGSL");
+        eprintln!("rune: {msg}");
+        diag = Some(msg);
+    });
+    if let Some(msg) = diag {
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+            None,
+            &msg,
+        );
+    }
     None
 }
 
@@ -53,7 +67,8 @@ pub(super) fn pipeline(device: &wgpu::Device, make: impl FnOnce(&wgpu::ShaderMod
 /// once when it wasn't.
 fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FRESH.get_or_init(|| {
+    let mut diag = None;
+    let is_fresh = *FRESH.get_or_init(|| {
         let mut hasher = blake3::Hasher::new();
         for (i, part) in super::pipeline::WGSL.split("\r\n").enumerate() {
             if i > 0 {
@@ -64,8 +79,20 @@ fn fresh() -> bool {
         let now = hasher.finalize().to_hex();
         let fresh = !VERTEX.is_empty() && !FRAGMENT.is_empty() && now.as_str() == VIDEO_DXBC_WGSL_BLAKE3;
         if !fresh {
-            eprintln!("rune: the precompiled DX12 video shader was built from other WGSL (blake3 {VIDEO_DXBC_WGSL_BLAKE3}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+            let msg = format!("the precompiled DX12 video shader was built from other WGSL (blake3 {VIDEO_DXBC_WGSL_BLAKE3}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+            eprintln!("rune: {msg}");
+            diag = Some(msg);
         }
         fresh
-    })
+    });
+    if let Some(msg) = diag {
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+            None,
+            &msg,
+        );
+    }
+    is_fresh
 }

@@ -31,7 +31,6 @@ struct LaunchConfig {
     prewarm: bool,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     opens_at_launch: bool,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     cpu_first: crate::CpuFirst,
     #[cfg(not(target_arch = "wasm32"))]
     service_messages: Vec<String>,
@@ -54,7 +53,7 @@ impl LaunchConfig {
     }
 
     #[cfg(any(test, not(target_os = "android")))]
-    fn for_windows(options: crate::RunOptions) -> Self {
+    fn for_windows(options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Self {
         let opens_at_launch = !options.accessory;
         Self {
             accessory: options.accessory,
@@ -62,7 +61,7 @@ impl LaunchConfig {
             single_instance_dbus: true,
             prewarm: opens_at_launch,
             opens_at_launch,
-            cpu_first: crate::CpuFirst::Auto,
+            cpu_first,
             #[cfg(not(target_arch = "wasm32"))]
             service_messages: Vec::new(),
         }
@@ -82,17 +81,17 @@ pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, config)
 }
 
-pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions) -> Result<(), String> {
+pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
         if args.inspect_socket.is_some() {
             return Err("--inspect-socket is not supported on Android".to_owned());
         }
-        let _ = options;
+        let _ = (options, cpu_first);
         return crate::platform::android::run_windows(factory);
     }
     #[cfg(not(target_os = "android"))]
-    run_configured(factory, args, LaunchConfig::for_windows(options))
+    run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first))
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
@@ -207,7 +206,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     #[cfg(not(target_os = "macos"))]
     let prewarm = config.prewarm;
     if prewarm {
-        crate::render::prewarm_gpu();
+        crate::render::prewarm_gpu_for(config.cpu_first);
     }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();

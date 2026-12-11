@@ -523,3 +523,86 @@ fn macos_request_permission_requests_alert_and_badge_and_maps_result() {
         assert_eq!(SEEN_OPTIONS.load(Ordering::SeqCst), mac::auth_options(false));
     }
 }
+
+#[test]
+fn pending_generations_remove_cancels_inflight_post() {
+    let mut pending = dispatch::PendingGenerations::default();
+    let seq_a = pending.post("notif-a");
+    let seq_b = pending.post("notif-b");
+    assert!(pending.is_current("notif-a", seq_a));
+    assert!(pending.is_current("notif-b", seq_b));
+
+    pending.remove("notif-a");
+    assert!(!pending.is_current("notif-a", seq_a));
+    assert!(!pending.complete("notif-a", seq_a));
+    assert!(pending.is_current("notif-b", seq_b));
+    assert!(pending.complete("notif-b", seq_b));
+    assert_eq!(pending.len(), 0);
+}
+
+#[test]
+fn pending_generations_newer_post_supersedes_earlier_for_same_id() {
+    let mut pending = dispatch::PendingGenerations::default();
+    let seq1 = pending.post("notif-1");
+    let seq2 = pending.post("notif-1");
+    assert_ne!(seq1, seq2);
+    assert!(!pending.is_current("notif-1", seq1));
+    assert!(pending.is_current("notif-1", seq2));
+
+    // Stale callback #1 is rejected without disturbing #2.
+    assert!(!pending.complete("notif-1", seq1));
+    assert!(pending.is_current("notif-1", seq2));
+    // Newer callback #2 is admitted once and then cleared.
+    assert!(pending.complete("notif-1", seq2));
+    assert!(!pending.is_current("notif-1", seq2));
+    assert!(!pending.complete("notif-1", seq2));
+    assert_eq!(pending.len(), 0);
+}
+
+#[test]
+fn pending_generations_post_after_remove_allows_new_while_old_stays_cancelled() {
+    let mut pending = dispatch::PendingGenerations::default();
+    let seq1 = pending.post("notif-repost");
+    pending.remove("notif-repost");
+    let seq3 = pending.post("notif-repost");
+
+    assert_ne!(seq1, seq3);
+    assert!(!pending.is_current("notif-repost", seq1));
+    assert!(!pending.complete("notif-repost", seq1));
+    assert!(pending.is_current("notif-repost", seq3));
+    assert!(pending.complete("notif-repost", seq3));
+    assert_eq!(pending.len(), 0);
+}
+
+#[test]
+fn pending_generations_stays_bounded_under_many_unique_and_repeated_ids() {
+    let mut pending = dispatch::PendingGenerations::default();
+    let total = dispatch::PENDING_GENERATIONS_MAX * 8;
+    let mut seqs = Vec::with_capacity(total);
+    for i in 0..total {
+        let id = format!("unique-{i}");
+        let seq = pending.post(&id);
+        seqs.push((id, seq));
+        assert!(pending.len() <= dispatch::PENDING_GENERATIONS_MAX);
+    }
+    assert_eq!(pending.len(), dispatch::PENDING_GENERATIONS_MAX);
+
+    let evicted = total - dispatch::PENDING_GENERATIONS_MAX;
+    for (id, seq) in &seqs[..evicted] {
+        assert!(!pending.is_current(id, *seq), "evicted generation {id} must not be current");
+    }
+    for (id, seq) in &seqs[evicted..] {
+        assert!(pending.is_current(id, *seq), "recent generation {id} must stay current");
+    }
+
+    // Repeated posts for a single ID never grow the tracker past one entry.
+    let mut single = dispatch::PendingGenerations::new(4);
+    let mut last = 0;
+    for _ in 0..2048 {
+        last = single.post("same-id");
+        assert_eq!(single.len(), 1);
+    }
+    assert!(single.is_current("same-id", last));
+    assert!(single.complete("same-id", last));
+    assert_eq!(single.len(), 0);
+}

@@ -11,7 +11,10 @@ impl WindowHandle {
     /// On Windows, calls `SetWindowDisplayAffinity` with `WDA_EXCLUDEFROMCAPTURE` (`true`) or
     /// `WDA_NONE` (`false`). On macOS, sets `NSWindow.sharingType` to `NSWindowSharingNone`
     /// (`true`) or `NSWindowSharingReadOnly` (`false`), or updates a nonactivating panel's
-    /// presence state (applied while shown). Ignored on Linux and web.
+    /// presence state (applied while shown). On Android, adds or clears
+    /// `WindowManager.LayoutParams.FLAG_SECURE` on the hosting `Activity` window and updates
+    /// `RuneView`'s `SurfaceView.setSecure` flag live without recreating the `Activity` (active
+    /// while any visible in-activity page requests it). Ignored on Linux, iOS, and web.
     ///
     /// Safe to call from any thread; requests made before the window starts apply once it does.
     /// Capture exclusion is native best effort, not a security boundary; on macOS, capture

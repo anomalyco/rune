@@ -43,9 +43,12 @@ pub(super) enum Hold {
     Free,
     /// The last pass held hover: moving layout carried an element whose hover would change.
     Held,
-    /// The pointer moved, pressed or a hand scrolled while layout moved: hover follows the
-    /// pointer until the motion settles.
-    Released,
+    /// The pointer moved, pressed or a hand glide scrolled while layout moved: hover follows the
+    /// pointer until the motion settles or a hand scroll step re-arms the hold.
+    /// `this_frame` stays true through the frame that released the hold so an already-running
+    /// coast or notch ease paints the moved pointer's hover on that frame before re-arming on
+    /// the next frame while the pointer is still again.
+    Released { this_frame: bool },
 }
 
 impl capture::PointerState {
@@ -66,10 +69,18 @@ impl capture::PointerState {
     /// through the layout moving now, until it settles.
     #[inline]
     pub(in crate::runtime::input) fn release_hover_hold(&mut self, layout_moving: impl FnOnce() -> bool) {
+        let was_released = self.hover_hold.released();
         let before = self.hover_hold.hold;
-        let moving = !self.hover_hold.released() && layout_moving();
+        let moving = !was_released && layout_moving();
         self.hover_hold.release(moving);
-        if self.hover_hold.hold != before { self.hover_dirty = true; }
+        if self.hover_hold.hold != before && !was_released { self.hover_dirty = true; }
+    }
+
+    /// Ends the current frame for `HoverHold` so a release on this frame allows subsequent coast
+    /// or notch-ease frames to re-arm while the pointer stays still.
+    #[inline]
+    pub(in crate::runtime) fn hover_hold_frame_ends(&mut self) {
+        self.hover_hold.finish_frame();
     }
 
     /// Removes a pruned node from hover tracking; returns true if its leave must still be queued.
@@ -95,21 +106,37 @@ impl HoverHold {
     pub(in crate::runtime) fn held(&self) -> bool { self.hold == Hold::Held }
 
     /// Hover follows the pointer until layout settles.
-    pub(in crate::runtime) fn released(&self) -> bool { self.hold == Hold::Released }
+    pub(in crate::runtime) fn released(&self) -> bool { matches!(self.hold, Hold::Released { .. }) }
+
+    /// Released on an earlier frame, so a coast or notch-ease step while the pointer stays still
+    /// may re-arm the hold.
+    pub(super) fn released_before_frame(&self) -> bool {
+        matches!(self.hold, Hold::Released { this_frame: false })
+    }
 
     /// Notes whether this pass held hover. Released, nothing holds it.
     pub(super) fn set_held(&mut self, held: bool) {
-        if self.hold != Hold::Released { self.hold = if held { Hold::Held } else { Hold::Free }; }
+        if !self.released() { self.hold = if held { Hold::Held } else { Hold::Free }; }
     }
 
     /// The hand moved: with layout `moving`, hover follows the pointer until it settles.
     pub(super) fn release(&mut self, moving: bool) {
-        if self.hold != Hold::Released { self.hold = if moving { Hold::Released } else { Hold::Free }; }
+        match self.hold {
+            Hold::Released { .. } => self.hold = Hold::Released { this_frame: true },
+            _ => self.hold = if moving { Hold::Released { this_frame: true } } else { Hold::Free },
+        }
     }
 
     /// Layout settled: a released hold may hold again.
     pub(super) fn settled(&mut self) {
-        if self.hold == Hold::Released { self.hold = Hold::Free; }
+        if self.released() { self.hold = Hold::Free; }
+    }
+
+    /// Ends the frame that released the hold so a subsequent coast or notch-ease frame can re-arm.
+    pub(super) fn finish_frame(&mut self) {
+        if let Hold::Released { this_frame } = &mut self.hold {
+            *this_frame = false;
+        }
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
@@ -254,6 +281,90 @@ impl RuntimeCore {
             && !self.pointer.press.is_held()
             && !self.pointer.long_press.has_active_drag()
             && !self.edit.selectable.phase.dragging()
+    }
+
+    /// Topmost live, allowed wheel/hover surface at `(x, y)` (skipping `El::hover_passes_below`
+    /// layers and respecting modal occlusion), used to verify a scrolling viewport carries what
+    /// the pointer hovers rather than sitting behind an overlapping foreground layer.
+    fn hover_scroll_chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() {
+            return None;
+        }
+        self.find_wheel_hit_at(x, y, |id, r| {
+            if !self.hit_contains(id, r, x, y) {
+                return None;
+            }
+            let i = *self.tree.node_index.get(&id)?;
+            (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.nodes[i].focus.hover_below)
+                .then_some(i)
+        })
+    }
+
+    /// Whether viewport `id` carries the topmost hit-tested surface under the pointer (walking
+    /// non-`El::above` ancestors from `hover_scroll_chain_start` so an overlapping foreground
+    /// viewport or overlay occludes a background latched viewport).
+    fn pointer_under_scroll_viewport(&self, id: NodeId) -> bool {
+        if self.pointer.left() {
+            return false;
+        }
+        let Some((x, y)) = self.pointer.pos else {
+            return false;
+        };
+        let Some(&vi) = self.tree.node_index.get(&id) else {
+            return false;
+        };
+        if self.subtree_exiting(vi) || !self.allowed(vi) {
+            return false;
+        }
+        let Some(start) = self.hover_scroll_chain_start(x, y) else {
+            return false;
+        };
+        let mut cur = Some(start);
+        while let Some(k) = cur {
+            if k == vi {
+                return true;
+            }
+            let n = &self.tree.nodes[k];
+            if n.above.is_some() {
+                break;
+            }
+            cur = n.parent();
+        }
+        false
+    }
+
+    /// Records a hand-scroll input step on viewport `id` at `now`: arms its `HAND_HOLD` settle
+    /// timer and, when a prior pointer move had released `HoverHold` while `id` carries the
+    /// topmost hit-tested surface under the pointer, re-arms the hold so rows carried by this and
+    /// later steps wait to enter.
+    pub(in crate::runtime) fn note_hand_scroll_step(&mut self, id: NodeId, now: f64) {
+        self.note_hand_scroll_motion(id, now, false);
+    }
+
+    /// Records a per-frame hand-scroll coast or notch-ease step on viewport `id` at `now`: arms
+    /// its `HAND_HOLD` settle timer and, once the pointer stays still on a frame after the one
+    /// that released `HoverHold`, re-arms the hold when `id` carries the topmost hit-tested
+    /// surface under the pointer.
+    pub(in crate::runtime) fn note_hand_scroll_frame(&mut self, id: NodeId, now: f64) {
+        self.note_hand_scroll_motion(id, now, true);
+    }
+
+    fn note_hand_scroll_motion(&mut self, id: NodeId, now: f64, defer_release_frame: bool) {
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.hand_moved(now);
+        }
+        let can_rearm = if defer_release_frame {
+            self.pointer.hover_hold.released_before_frame()
+        } else {
+            self.pointer.hover_hold.released()
+        };
+        if !can_rearm {
+            return;
+        }
+        if self.pointer_under_scroll_viewport(id) {
+            self.pointer.hover_hold.settled();
+            self.pointer.hover_dirty = true;
+        }
     }
 
     /// Element `i` sits inside a viewport carried by a hand scroll at `self.clock`.

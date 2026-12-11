@@ -9,6 +9,8 @@ mod query;
 mod set;
 mod sync;
 
+pub(in crate::runtime) use query::is_menu_modal_node;
+
 /// Groups whose items stack vertically: only Up and Down move between them.
 const VERTICAL_ROLES: [&str; 4] = ["menu", "listbox", "list", "tree"];
 
@@ -109,6 +111,10 @@ pub(in crate::runtime) struct ActiveModal {
 pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) layers: Vec<ActiveModal>,
     pub(in crate::runtime) members: Box<[bool]>,
+    /// Nodes blocked by the topmost active non-menu modal scope beneath an open menu modal
+    /// (e.g. the frontmost dialog under an open menu), so `blocked_only_by_menu_modal` keeps
+    /// what is behind that dialog out without letting shadowed rear dialogs block the front one.
+    pub(in crate::runtime) outer_non_menu_blocked: Option<Box<[bool]>>,
     pub(in crate::runtime) has_window_modal: bool,
     /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
     pub(in crate::runtime) nodes_gen: u64,
@@ -548,7 +554,7 @@ impl ModalScope {
     fn build(
         nodes: &[Node],
         nodes_gen: u64,
-        paint_order: &[usize],
+        paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
@@ -559,7 +565,7 @@ impl ModalScope {
         nodes: &[Node],
         nodes_gen: u64,
         candidates: impl Iterator<Item = usize>,
-        paint_order: &[usize],
+        paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
@@ -573,7 +579,7 @@ impl ModalScope {
         if all.is_empty() { return None; }
         let paint_ranks: Vec<(usize, usize)> = if all.len() >= 2 && !paint_order.is_empty() {
             all.iter()
-                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p == idx).unwrap_or(idx)))
+                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p as usize == idx).unwrap_or(idx)))
                 .collect()
         } else {
             Vec::new()
@@ -582,21 +588,7 @@ impl ModalScope {
             paint_ranks.iter().find(|&&(k, _)| k == idx).map_or(idx, |&(_, pos)| pos)
         };
         let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
-        // Per host container, the last (topmost) mounted modal wins; process hosts outermost-first
-        // (ascending DFS pre-order index) so enclosing whole-window or outer-host modals take
-        // precedence over nested or occluded hosts.
-        let mut by_host: Vec<(usize, usize)> = Vec::new();
-        for &(m, h) in &all {
-            let Some(h) = h else { continue };
-            if let Some(slot) = by_host.iter_mut().find(|(eh, _)| *eh == h) {
-                if modal_beats(nodes, m, slot.1, &paint_pos, &is_exiting, &is_unmounted) {
-                    slot.1 = m;
-                }
-            } else {
-                by_host.push((h, m));
-            }
-        }
-        by_host.sort_unstable_by_key(|&(h, _)| h);
+        let by_host = query::resolve_modals_by_host(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
         let mut layers = Vec::with_capacity(usize::from(window_modal.is_some()) + by_host.len());
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
             let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
@@ -634,7 +626,21 @@ impl ModalScope {
                 geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
             });
         }
-        Some(Self { layers, members: members.into_boxed_slice(), has_window_modal, nodes_gen })
+        let outer_non_menu_blocked = query::outer_non_menu_blocked(
+            nodes,
+            &all,
+            &layers,
+            &paint_pos,
+            &is_exiting,
+            &is_unmounted,
+        );
+        Some(Self {
+            layers,
+            members: members.into_boxed_slice(),
+            outer_non_menu_blocked,
+            has_window_modal,
+            nodes_gen,
+        })
     }
 }
 

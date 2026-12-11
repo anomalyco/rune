@@ -122,7 +122,7 @@ impl RuntimeCore {
             return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale), false);
+        let clip = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale), false);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let shown = intersect(intersect(edges, clip), window);
         // An element with no width or height of its own (an anchor) is shown when its line is.

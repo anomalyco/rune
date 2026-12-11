@@ -248,56 +248,101 @@ fn mapped_files(chars: &[char], locale: Option<&str>, whole_family: bool) -> Vec
         for &c in chars {
             text.extend_from_slice(c.encode_utf16(&mut unit));
         }
-        let len = text.len() as u32;
-        let source: IDWriteTextAnalysisSource = Source { text, len, locale: locale_name(locale) }.into();
-        let mut out: Vec<PathBuf> = Vec::new();
-        let mut at = 0;
-        while at < len {
-            let (mut mapped, mut font, mut scale) = (0u32, None, 0f32);
-            // SAFETY: `source` lives across the call; the mapped font is read for its file only.
-            // A regular face: the file is what's loaded, and its family brings its own weights.
-            let ok = unsafe {
-                dw.fallback.MapCharacters(
-                    &source,
-                    at,
-                    len - at,
-                    None::<&IDWriteFontCollection>,
-                    PCWSTR::null(),
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    &mut mapped,
-                    &mut font,
-                    &mut scale,
-                )
-            };
-            if ok.is_err() || mapped == 0 {
-                break;
-            }
-            // SAFETY: as above.
-            let path = font.as_ref().and_then(|f| f.cast::<IDWriteFont3>().ok()).and_then(|f| unsafe { f.GetFontFaceReference() }.ok()).and_then(|r| unsafe { path_of(&r) });
-            if let Some(path) = path
-                && !out.contains(&path)
-            {
-                out.push(path);
-            }
-            // SAFETY: the mapped font's family and its face references, read only.
-            if whole_family && let Some(family) = font.and_then(|f| unsafe { f.GetFontFamily() }.ok()).and_then(|f| f.cast::<IDWriteFontFamily1>().ok()) {
-                // SAFETY: `family` is a valid `IDWriteFontFamily1` returned by DirectWrite.
-                for i in 0..unsafe { family.GetFontCount() } {
-                    // SAFETY: `i` is below `family.GetFontCount()`, and `path_of` reads only the
-                    // reference key owned by `r`'s font file.
-                    if let Some(path) = unsafe { family.GetFontFaceReference(i) }.ok().and_then(|r| unsafe { path_of(&r) })
-                        && !out.contains(&path)
-                    {
-                        out.push(path);
-                    }
+        let (mut out, had_unmapped) = mapped_files_for_locale(dw, &text, locale_name(locale), whole_family);
+        if !out.is_empty() && !had_unmapped {
+            return out;
+        }
+        for retry in super::script_fallbacks::fallback_retry_locales(chars, locale) {
+            let (retry_files, retry_unmapped) =
+                mapped_files_for_locale(dw, &text, locale_name(Some(retry)), whole_family);
+            for path in retry_files {
+                if !out.contains(&path) {
+                    out.push(path);
                 }
             }
-            at += mapped;
+            if !out.is_empty() && !retry_unmapped {
+                break;
+            }
         }
         out
     })
+}
+
+fn mapped_files_for_locale(
+    dw: &DirectWrite,
+    text: &[u16],
+    locale: Vec<u16>,
+    whole_family: bool,
+) -> (Vec<PathBuf>, bool) {
+    let len = text.len() as u32;
+    let source: IDWriteTextAnalysisSource = Source { text: text.to_vec(), len, locale }.into();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut had_unmapped = false;
+    let mut at = 0;
+    while at < len {
+        let (mut mapped, mut font, mut scale) = (0u32, None, 0f32);
+        // SAFETY: `source` lives across the call; the mapped font is read for its file only.
+        // A regular face: the file is what's loaded, and its family brings its own weights.
+        let ok = unsafe {
+            dw.fallback.MapCharacters(
+                &source,
+                at,
+                len - at,
+                None::<&IDWriteFontCollection>,
+                PCWSTR::null(),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                &mut mapped,
+                &mut font,
+                &mut scale,
+            )
+        };
+        if ok.is_err() || mapped == 0 {
+            had_unmapped = true;
+            break;
+        }
+        // SAFETY: as above.
+        let path = font
+            .as_ref()
+            .and_then(|f| f.cast::<IDWriteFont3>().ok())
+            .and_then(|f| unsafe { f.GetFontFaceReference() }.ok())
+            .and_then(|r| unsafe { path_of(&r) });
+        if let Some(path) = path {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        } else {
+            had_unmapped = true;
+        }
+        // SAFETY: the mapped font's family and its localized name / face references, read only.
+        let family = font
+            .and_then(|f| unsafe { f.GetFontFamily() }.ok())
+            .and_then(|f| f.cast::<IDWriteFontFamily1>().ok());
+        // Preserve DirectWrite's `scale` out-parameter for undersized system fallback fonts
+        // (e.g. `Microsoft Himalaya` for Tibetan) so shaping renders them at full optical size.
+        if let Some(effective_scale) = crate::fonts::optical_scale::sanitize_scale(scale)
+            && let Some(ref fam) = family
+            // SAFETY: `fam` is a valid `IDWriteFontFamily1` returned by DirectWrite.
+            && let Some(name) = unsafe { localized_family_name(fam) }
+        {
+            crate::fonts::optical_scale::record_family_scale(&name, effective_scale);
+        }
+        if whole_family && let Some(family) = family {
+            // SAFETY: `family` is a valid `IDWriteFontFamily1` returned by DirectWrite.
+            for i in 0..unsafe { family.GetFontCount() } {
+                // SAFETY: `i` is below `family.GetFontCount()`, and `path_of` reads only the
+                // reference key owned by `r`'s font file.
+                if let Some(path) = unsafe { family.GetFontFaceReference(i) }.ok().and_then(|r| unsafe { path_of(&r) })
+                    && !out.contains(&path)
+                {
+                    out.push(path);
+                }
+            }
+        }
+        at += mapped;
+    }
+    (out, had_unmapped)
 }
 
 /// The local file behind a face; None for a font that isn't a file on this machine.
@@ -320,6 +365,9 @@ unsafe fn path_of(face: &IDWriteFontFaceReference) -> Option<PathBuf> {
 /// falling through to the default CJK face (Yu Gothic).
 fn locale_name(locale: Option<&str>) -> Vec<u16> {
     if let Some(tag) = locale {
+        if tag.is_empty() {
+            return vec![0];
+        }
         let tag = if tag.eq_ignore_ascii_case("zh") { "zh-CN" } else { tag };
         return tag.encode_utf16().chain([0]).collect();
     }
@@ -386,5 +434,102 @@ impl IDWriteTextAnalysisSource_Impl for Source_Impl {
         // SAFETY: as above.
         unsafe { *len = self.len.saturating_sub(at) };
         substitution.write(None)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use parley::PositionedLayoutItem;
+    use parley::fontique::Language;
+    use rune_core::tok::TextStyle;
+
+    use super::{fallback_family_files, locale_name};
+    use crate::TextSystem;
+
+    #[test]
+    fn empty_locale_tag_encodes_invariant_nul_without_user_default() {
+        assert_eq!(locale_name(Some("")), vec![0u16]);
+    }
+
+    #[test]
+    fn pa_arab_pk_resolves_local_arabic_font_with_zero_tofu() {
+        let files = fallback_family_files(&['گ', 'ھ', 'ر', 'ں'], Some("pa-Arab-PK"));
+        assert!(!files.is_empty(), "pa-Arab-PK must fall back to a local Arabic font on Windows");
+
+        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
+        ts.set_language(Language::parse("pa-Arab-PK").ok());
+        let sample = "گھر سیشن لبھو نواں";
+        let layout = ts.layout_rich(sample, &[], TextStyle::new(13.0, 400.0), 1.5, None);
+        let mut count = 0usize;
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                for g in gr.glyphs() {
+                    assert_ne!(g.id, 0, "unexpected .notdef (tofu) in Shahmukhi Punjabi {sample:?}");
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 0, "expected shaped Punjabi glyphs");
+    }
+
+    #[test]
+    fn tibetan_dz_resolves_fallback_and_preserves_map_characters_scale() {
+        let files = fallback_family_files(&['\u{0F40}', '\u{0F56}'], Some("dz"));
+        assert!(!files.is_empty(), "dz Tibetan must resolve a local fallback font on Windows");
+        assert!(
+            files.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains("himalaya")),
+            "expected Microsoft Himalaya for Windows dz Tibetan fallback, got {files:?}"
+        );
+        let factor = crate::fonts::optical_scale::scale_for_family("Microsoft Himalaya")
+            .expect("Microsoft Himalaya fallback must record DirectWrite MapCharacters scale");
+        assert!(
+            factor > 1.0,
+            "expected Microsoft Himalaya MapCharacters scale > 1.0, got {factor}"
+        );
+
+        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
+        ts.set_language(Language::parse("dz").ok());
+        let sample = "Latin \u{0F40}\u{0F56}\u{0F7C}\u{0F51}";
+        let base_pt = 13.0;
+        let dpi_scale = 1.5;
+        let layout = ts.layout_rich(sample, &[], TextStyle::new(base_pt, 400.0), dpi_scale, None);
+        let mut saw_tibetan = false;
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let run = gr.run();
+                if sample[run.text_range()].contains('\u{0F40}') {
+                    saw_tibetan = true;
+                    assert!(
+                        (run.font_size() - base_pt * dpi_scale * factor).abs() < 0.05,
+                        "expected Tibetan fallback run to apply recorded {factor}x scale: got {}",
+                        run.font_size()
+                    );
+                }
+            }
+        }
+        assert!(saw_tibetan, "expected shaped Tibetan fallback run");
+
+        // Explicitly choosing Microsoft Himalaya must NOT apply the fallback optical scale.
+        let tibetan = "\u{0F40}\u{0F56}\u{0F7C}\u{0F51}";
+        let explicit_style = TextStyle::new(base_pt, 400.0)
+            .family(rune_core::tok::Family::Named("Microsoft Himalaya"));
+        let explicit_layout = ts.layout_rich(tibetan, &[], explicit_style, dpi_scale, None);
+        let mut saw_explicit = false;
+        for line in explicit_layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let run = gr.run();
+                if tibetan[run.text_range()].contains('\u{0F40}') {
+                    saw_explicit = true;
+                    assert!(
+                        (run.font_size() - base_pt * dpi_scale).abs() < 0.05,
+                        "explicit Microsoft Himalaya run must stay unscaled: got {}",
+                        run.font_size()
+                    );
+                }
+            }
+        }
+        assert!(saw_explicit, "expected shaped explicit Microsoft Himalaya run");
     }
 }

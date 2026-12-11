@@ -10,7 +10,7 @@ use super::super::*;
 impl RuntimeCore {
     pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) {
         let primitives::NodePaint {
-            i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
+            i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
             radii, w, h, sc, o, effective_opacity, m, clip, hit_clip,
             vp, pressed, press_to, loop_value, effect_emitted, cover, scale_motion,
             scale_lands_at_one, snap_rest, default_ring, turn_index, direct_shape_turn,
@@ -114,8 +114,8 @@ impl RuntimeCore {
                 }
             }
             c.a > 0.0
-        }) || (!focus_flat && self.motion.retreating_shadows_of(node_id).iter().any(|&(slot, sh)| {
-            self.color(node_id, P_SHADOWS[slot as usize], sh.color).a > 0.0
+        }) || (!focus_flat && self.motion.retreating_shadows_of(node_id).iter().any(|rs| {
+            self.color(node_id, P_SHADOWS[rs.slot as usize], rs.shadow.color).a > 0.0
         }));
         let slant = self.tree.nodes[i].vis.slant;
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
@@ -148,7 +148,7 @@ impl RuntimeCore {
 
         let has_grad = n.vis.gradient.is_some();
         let has_radial = n.vis.radial.is_some();
-        let has_surface = n.vis.surface.is_some();
+        let has_surface = n.vis.has_surface();
         let layered = has_grad || has_radial || has_surface;
 
         if layered {
@@ -183,8 +183,11 @@ impl RuntimeCore {
                 };
                 self.paint.snapshot_warn(feat, key_arc.as_deref());
             }
+            #[cfg(feature = "media")]
             if let Some((surface, _)) = &self.tree.nodes[i].vis.surface {
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker()) {
+                let drawn_px = primitives::drawn_pixel_size(w, h);
+                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
+                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
                     let wait = pulled
                         .due
                         .map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
@@ -201,6 +204,8 @@ impl RuntimeCore {
                 }
                 self.paint.snapshot_warn("native_surface", key_arc.as_deref());
             }
+            #[cfg(not(feature = "media"))]
+            let _ = (now, video_clock, video_signature);
             let ov = overlay.map(|c| c * o);
             if has_area && ov[3] > 0.0005
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
@@ -374,9 +379,10 @@ impl RuntimeCore {
             let eo = sr.exact_off(steady);
             [eo[0] + contain_shift[0], eo[1] + contain_shift[1]]
         } else if snaps && !snap_disabled && moving_to_one {
+            let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
             let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
                 let (rg, st) = (rigid[a], steady[a]);
-                ((rg + 0.5).floor() - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
+                (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
             });
             core::array::from_fn(|a| {
                 let q = pixel_snap::quantize_px(r_exact[a] - rigid[a]) + rigid[a];
@@ -454,7 +460,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
             let web_inset = if border_visible { padding_px } else { [0.0; 4] };
             self.record_web_image(
-                i, r, radii, web_inset, effective_opacity, pinh.clip, content_clip, turn_index,
+                i, r, radii, web_inset, effective_opacity, pinh_clip, content_clip, turn_index,
             );
             self.paint.snapshot_warn("web_image", key_arc.as_deref());
         }
@@ -485,8 +491,8 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let has_wrap = n.vis.pixels_wrap.is_some();
         let pixels_tint = n.vis.pixels_tint;
-        let rect_px = if has_wrap {
-            [r[0], r[1], size[0], size[1]]
+        let (rect_px, crop) = if has_wrap {
+            ([r[0], r[1], size[0], size[1]], [0.0, 0.0, 1.0, 1.0])
         } else {
             let snap_u = if snaps && !has_cover {
                 (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0)
@@ -505,7 +511,7 @@ impl RuntimeCore {
             if crop[2] <= crop[0] || crop[3] <= crop[1] {
                 return;
             }
-            rect
+            (rect, crop)
         };
         if rect_px[2] <= 0.0 || rect_px[3] <= 0.0 {
             return;
@@ -527,6 +533,7 @@ impl RuntimeCore {
             rect: xywh_pt(rect_px, inv_s),
             size_px,
             rgba8,
+            crop,
             tint,
         });
         if wrap_alpha {
@@ -604,6 +611,11 @@ impl RuntimeCore {
             let cx = rect[0] + rect[2] * 0.5;
             rec.push(PaintCommand::PushTransform([-1.0, 0.0, 0.0, 1.0, 2.0 * cx, 0.0]));
         }
+        // `PushTransform(MirrorX)` wraps the icon outside its local rotation: since
+        // `MirrorX * R(-turn) == R(turn) * MirrorX`, negate `rotation` when mirrored so
+        // snapshot consumers match GPU `paint_leaf_icon` (which mirrors first via
+        // `Facing::Mirrored` and rotates second by `turn`).
+        let rotation = if mirror && rotation != 0.0 { -rotation } else { rotation };
         rec.push(PaintCommand::Icon {
             element_index: Some(i),
             rect,

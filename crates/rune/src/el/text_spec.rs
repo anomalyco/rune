@@ -287,6 +287,10 @@ impl TextSpec {
         let single_line = input.is_some_and(|i| i.single_line);
         let mut out = self.as_text_input_for(self.display_str(input), scale, input.is_some() && !single_line);
         if single_line { out.by_paragraph = false; }
+        out.masked_display = match input {
+            Some(inp) => inp.edit.is_masked(),
+            None => self.redacted && !self.cold.secure_revealed && self.cold.secure_concealed,
+        };
         out
     }
 
@@ -297,13 +301,12 @@ impl TextSpec {
 
     /// Borrowed read-only layout inputs for auxiliary text (such as a field's placeholder) whose
     /// bytes differ from this spec's shape-keyed content. Leaves `shape_key` unset without
-    /// consulting [`Self::shape_key_for`], drops content-indexed spans, clears `redacted`, and
-    /// applies `style`.
+    /// consulting [`Self::shape_key_for`], drops content-indexed spans, preserves `redacted` with
+    /// `masked_display = false`, and applies `style`.
     pub(crate) fn as_text_input_unkeyed<'a>(&'a self, content: &'a str, style: TextStyle) -> crate::text::TextInput<'a> {
         let mut out = self.as_text_input_with_key(content, None, false);
         out.spans = &[];
         out.style = style;
-        out.redacted = false;
         out
     }
 
@@ -331,6 +334,7 @@ impl TextSpec {
             pretty: self.pretty(),
             total_fit: self.total_fit(),
             redacted: self.redacted,
+            masked_display: false,
             by_line: self.by_line,
             by_paragraph: self.by_paragraph_for(content, input),
             dir: self.dir(),

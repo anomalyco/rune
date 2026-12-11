@@ -7,9 +7,12 @@ use crate::{Anim, Curve, Direction, El, Env, Spring, col, el, memo, text};
 fn elements_and_nodes_stay_small() {
     let (el, node) = (std::mem::size_of::<El>(), std::mem::size_of::<Node>());
     eprintln!(
-        "SIZES El={el} Node={node} NodeCold={} NodeRare={} TextSpec={} TextCold={} TextStyle={} TextDir={} Visual={} CompactStyle={} PaintRec={}",
+        "SIZES El={el} Node={node} NodeCold={} NodeRare={} Handlers={} VisualCold={} ElCold={} TextSpec={} TextCold={} TextStyle={} TextDir={} Visual={} CompactStyle={} PaintRec={}",
         std::mem::size_of::<super::types::NodeCold>(),
         std::mem::size_of::<super::types::NodeRare>(),
+        std::mem::size_of::<crate::el::Handlers>(),
+        std::mem::size_of::<crate::el::VisualCold>(),
+        std::mem::size_of::<crate::el::ElCold>(),
         std::mem::size_of::<crate::el::TextSpec>(),
         std::mem::size_of::<crate::el::TextCold>(),
         std::mem::size_of::<crate::TextStyle>(),
@@ -25,6 +28,9 @@ fn elements_and_nodes_stay_small() {
         assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must stay packed at 32 bytes");
         assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle must stay packed at 48 bytes");
         assert!(std::mem::size_of::<super::types::NodeCold>() <= 160, "NodeCold must stay compact (<= 160 bytes)");
+        assert!(std::mem::size_of::<crate::el::Handlers>() <= 128, "Handlers must stay compact (<= 128 bytes)");
+        assert!(std::mem::size_of::<crate::el::VisualCold>() <= 128, "VisualCold must stay compact (<= 128 bytes)");
+        assert!(std::mem::size_of::<crate::el::ElCold>() <= 160, "ElCold must stay compact (<= 160 bytes)");
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
         assert!(std::mem::size_of::<super::paint::keep::PaintRec>() <= 64, "PaintRec must stay packed to <= 64 bytes");
     }
@@ -381,5 +387,164 @@ fn packed_visual_el_and_node_cold_slots_preserve_parity_and_allocation_disciplin
         let m_expanded_node = find(&rt, "m-expanded");
         assert_eq!(m_expanded_node.help.as_deref(), Some("expanded-tip"));
         assert_eq!(find(&rt, "x-text").text_spec().unwrap().content.as_str(), "x");
+    }
+}
+
+#[test]
+fn cold_rare_tails_stay_unallocated_for_hot_builders_and_guard_clearers() {
+    use crate::{Align, Color, Cursor, ScrollSpec, Side};
+
+    let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    let blue = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+
+    // 1. Handlers: hot press/cursor/press_scale stay in Handlers without allocating HandlersRare,
+    // and non-modal clearers neither allocate HandlersRare nor CoW-clone shared Handlers.
+    let btn = el()
+        .on_press(|_: &mut ()| {})
+        .cursor(Cursor::Pointer)
+        .press_scale(0.98)
+        .press_offset(0.0, 1.0);
+    let shared_btn = btn.clone();
+    let non_modal = btn.modal_click_outside(true).modal_wheel_outside(true);
+    assert!(
+        crate::cold::Cold::ptr_eq(&shared_btn.handlers, &non_modal.handlers),
+        "non-modal modifiers must not CoW-clone shared Handlers"
+    );
+    let h = non_modal.handlers.get().expect("on_press allocates Handlers");
+    assert!(h.rare.is_empty(), "hot press/cursor/press_scale must not allocate HandlersRare");
+    let dbl = non_modal.on_double_press(|_: &mut ()| {});
+    assert!(!dbl.handlers.get().unwrap().rare.is_empty(), "rare handler allocates HandlersRare");
+
+    // 2. VisualCold: clip_rounded/group_opacity/hover_fill/press_fill stay in VisualCold without
+    // allocating VisualRare, and clearers / no-op default setters keep VisualRare unallocated.
+    let hot_vis = el()
+        .clip_rounded(8.0)
+        .group_opacity(0.5, 1.0)
+        .hover_fill(red)
+        .press_fill(blue)
+        .border(1.0, red)
+        .clear_mask()
+        .clear_motion_blur()
+        .pixel_snap_offset(true)
+        .blur(0.0)
+        .backdrop_blur(0.0)
+        .rotate(0.0)
+        .hover_scale(1.0)
+        .dim(1.0)
+        .layer_opacity(1.0)
+        .enter_delay(0.0)
+        .exit_delay(0.0);
+    assert!(!hot_vis.vis.cold.is_empty());
+    assert!(hot_vis.vis.cold.rare_get().is_none(), "hot visual fields and clearers must not allocate VisualRare");
+    let rare_vis = hot_vis.backdrop_blur(4.0);
+    assert!(rare_vis.vis.cold.rare_get().is_some(), "backdrop_blur allocates VisualRare");
+
+    // 3. ElCold: plain help and scroll each stay in ElCold without allocating ElRare (except
+    // debug-only scroll_source recording), and no-op rare modifiers keep ElRare unallocated.
+    let help_only = el()
+        .label("help-btn")
+        .help("tip")
+        .help_anchor("")
+        .aspect_fit(0.0)
+        .anchored_margin(4.0);
+    assert!(!help_only.cold.is_empty());
+    assert!(help_only.cold.rare_get().is_none(), "plain label/help and unanchored margin must not allocate ElRare");
+
+    let scroll_only = el()
+        .scroll(ScrollSpec::stick_bottom())
+        .anchored_margin(4.0);
+    assert!(!scroll_only.cold.is_empty());
+    #[cfg(debug_assertions)]
+    assert!(
+        scroll_only.cold.rare_get().is_some_and(|r| r.scroll_source.is_some()),
+        "debug scroll records caller location in ElRare::scroll_source"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(scroll_only.cold.rare_get().is_none(), "plain scroll and unanchored margin must not allocate ElRare");
+    let rare_cold = help_only.anchored("host", Side::Bottom, Align::Start, 4.0);
+    assert!(rare_cold.cold.rare_get().is_some(), "anchored allocates ElRare");
+}
+
+#[test]
+fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_content() {
+    struct S {
+        show_middle: bool,
+    }
+    fn view(s: &S, _: &mut crate::Cx<S>) -> El {
+        let mut root = col().key("root").w_full().h_full();
+        if s.show_middle {
+            for i in 0..450usize {
+                root = root.child(el().key(format!("mid-{i}")).size(20.0, 2.0));
+            }
+        }
+        for i in 0..1100usize {
+            root = root.child(el().key(format!("tail-{i}")).size(24.0, 3.0));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(S { show_middle: true }, view, (240.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.commit.layout.live_count(), 1551);
+    let cap_peak = rt.commit.layout.storage_stats().slot_capacity;
+
+    // Drop 450 interior rows ahead of 1100 live tail rows: 450/1551 > 25% interior dead holes
+    // (>= 256) while capacity <= 2 * 1101. End-of-commit compaction compacts slots and remaps
+    // every live Node::taffy while node_idx is in sync with tree.nodes.
+    rt.update(|s, tx| {
+        s.show_middle = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.layout.live_count(), 1101);
+
+    if rt.commit.layout.supports_subtree_layout() {
+        let cap_after = rt.commit.layout.storage_stats().slot_capacity;
+        assert!(
+            cap_after <= 1101 + 1101 / 4 && cap_after < cap_peak,
+            "commit must compact >25% interior layout holes: peak={cap_peak} after={cap_after}"
+        );
+    }
+
+    let probes = ["root", "tail-0", "tail-500", "tail-1099"];
+    let before: Vec<_> = probes
+        .iter()
+        .map(|k| {
+            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(*k)).unwrap();
+            assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle must remain valid");
+            (*k, n.id, rt.commit.layout.box_layout(n.taffy))
+        })
+        .collect();
+
+    // Regression: `measure_content()` on a mutated view state followed by `rest()` and a
+    // follow-up frame must never invalidate any present node's `taffy` handle.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rt.state.show_middle = true;
+        let _ = rt.measure_content();
+        rt.state.show_middle = false;
+    }
+    rt.rest();
+    for n in &rt.tree.nodes[..rt.commit.memo.present_len] {
+        assert!(
+            rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(),
+            "present node {:?} taffy handle must stay valid after measure_content() + rest()",
+            n.key.as_deref()
+        );
+    }
+
+    rt.set_viewport((320.0, 400.0), 1.0);
+    rt.frame(2.0 / 60.0);
+    for (k, id, expected_box) in before {
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+        assert_eq!(n.id, id);
+        assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle stays valid");
+        let got = rt.commit.layout.box_layout(n.taffy);
+        if k == "root" {
+            assert_eq!(got.w, 320.0);
+            assert_eq!(got.h, expected_box.h);
+        } else {
+            assert_eq!(got, expected_box, "{k} layout box must stay exact after relayout");
+        }
     }
 }

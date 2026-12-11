@@ -285,8 +285,10 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
         "spliced shape instances must match ordinary paint bit-for-bit"
     );
 
-    // 2. Real `loop_step`: splices in place, bumps `paint_count` for missed-drawable safety,
-    //    skips full `build()` (`build_gen` unchanged), and matches ordinary paint byte-for-byte.
+    // 2. Real `loop_step`: splices in place, preserves `paint_count` so `arm_loop_inline` stays
+    //    matched with `held_paint` (missed-drawable safety is preserved by keeping spliced shape
+    //    ranges in subsequent `patched` lists until the next full paint), skips full `build()`
+    //    (`build_gen` unchanged), and matches ordinary paint byte-for-byte.
     let (mut fast, rev_f, extra_f, builds_f) = make();
     let (mut ordinary, rev_o, _, _) = make();
     fast.core_mut().wall_start = Some(crate::time::now());
@@ -306,8 +308,8 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
     );
     assert_eq!(
         fast.core().paint_count(),
-        paints0 + 1,
-        "shape splice must bump paint_id for missed-drawable safety"
+        paints0,
+        "shape splice must preserve paint_id so arm_loop_inline keeps matching held_paint"
     );
     assert!(
         !fast.core().has_dirty_versioned_shape(),
@@ -341,9 +343,18 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
             .any(|q| q.params[1] == KIND_GLYPH)
     );
 
-    // A subsequent clean spinner tick does NOT bump `paint_count`.
-    assert!(fast.core_mut().loop_step(DT).is_ok());
-    assert_eq!(fast.core().paint_count(), paints0 + 1);
+    // A subsequent clean spinner tick keeps `paint_count` unchanged AND still includes the
+    // previously spliced shape indices in `patched` so a missed drawable on the splice frame
+    // still uploads them on the next tick.
+    let next_patched = fast
+        .core_mut()
+        .loop_step(DT)
+        .expect("clean spinner tick after shape splice");
+    assert_eq!(fast.core().paint_count(), paints0);
+    assert_eq!(
+        next_patched, patched,
+        "sticky spliced shape range must stay in patched until next full paint"
+    );
 
     // 3. Length-changing rev bump declines atomically without evicting `ShapeBuilder`'s rev-1 cache.
     let instances_before = fast.core().instances.clone();
@@ -374,9 +385,338 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
         "Hold pass after declined splice must still hit rev-1 ShapeBuilder cache"
     );
     fast.frame(DT);
+    let post_build_patched = fast
+        .core_mut()
+        .loop_step(DT)
+        .expect("loop_step resumes after full paint");
+    assert_eq!(
+        post_build_patched.len(),
+        1,
+        "full paint must clear sticky spliced shape ranges so clean ticks patch only the spinner"
+    );
+}
+
+#[test]
+fn quiet_zero_shift_shape_splice_with_active_loop_avoids_double_build_and_keeps_loop_step() {
+    const DT: f64 = 1.0 / 60.0;
+    struct QuietLoopState {
+        rev: Rc<Cell<u64>>,
+    }
+    fn view(s: &QuietLoopState, _: &mut Cx<QuietLoopState>) -> El {
+        let rev_c = Rc::clone(&s.rev);
+        col()
+            .size(200.0, 100.0)
+            .child(
+                icon(&TEST_SPINNER, 16.0)
+                    .key("spin")
+                    .color(Color::WHITE)
+                    .looping(rune_motion::LoopSpec::rotation(1.0)),
+            )
+            .child(el().key("chart").size(160.0, 40.0).shape_with_rev(
+                Rc::clone(&s.rev),
+                move |[_w, h], _, sh| {
+                    let r = rev_c.get() as f32;
+                    sh.rect([0.0, 4.0, 12.0 + r * 6.0, h - 8.0], BAR_A)
+                        .rect([40.0, 8.0, 10.0 + r * 4.0, h - 12.0], BAR_B)
+                },
+            ))
+    }
+
+    let make = || {
+        let rev = Rc::new(Cell::new(0u64));
+        let mut rt = Runtime::new(
+            QuietLoopState {
+                rev: Rc::clone(&rev),
+            },
+            view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        (rt, rev)
+    };
+
+    let (mut rt, rev) = make();
+    let (mut reference, rev_ref) = make();
+    rt.core_mut().wall_start = Some(crate::time::now());
+
+    // Simulate a fallback quiet draw in Hold mode with an active spinner + dirty fixed-arity chart.
+    rev.set(1);
+    rev_ref.set(1);
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| {
+            r.frame(0.1);
+        },
+    );
+    let build_gen_after_hold = rt.core().tree.build_gen;
+    assert!(rt.core().has_dirty_versioned_shape());
+
+    // Quiet promotion must splice in place without running a second full `self.build()`,
+    // matching a fresh Live pass byte-for-byte while preserving `CyclePaint` slots for `loop_step`.
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(
-        fast.core_mut().loop_step(DT).is_ok(),
-        "loop_step resumes after full paint"
+        rt.core().last_repaint_spliced(),
+        "zero-shift dirty passive shape beside active loop must splice in place"
+    );
+    assert_eq!(
+        rt.core().tree.build_gen,
+        build_gen_after_hold,
+        "quiet promotion must not run a second full build"
+    );
+
+    reference.core_mut().set_loop_check_clock(rt.core().clock);
+    reference.frame(0.1);
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&rt.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&reference.core().instances),
+        "quiet spliced instances must match full Live paint bit-for-bit"
+    );
+    assert!(
+        rt.core_mut().loop_step(DT).is_ok(),
+        "CyclePaint loop slots must stay intact for loop_step immediately after quiet splice"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
+    use crate::render::{Gpu, KeptDraw, OFFSCREEN_FORMAT, Renderer};
+
+    const DT: f64 = 1.0 / 60.0;
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+
+    struct ArmShapeState {
+        rev: Rc<Cell<u64>>,
+    }
+    fn view(s: &ArmShapeState, _: &mut Cx<ArmShapeState>) -> El {
+        let rev_c = Rc::clone(&s.rev);
+        col()
+            .size(128.0, 64.0)
+            .fill(Color {
+                r: 0.08,
+                g: 0.1,
+                b: 0.14,
+                a: 1.0,
+            })
+            .child(
+                icon(&TEST_SPINNER, 16.0)
+                    .key("spin")
+                    .color(Color::WHITE)
+                    .looping(rune_motion::LoopSpec::rotation(1.0)),
+            )
+            .child(el().key("chart").size(120.0, 36.0).shape_with_rev(
+                Rc::clone(&s.rev),
+                move |[_w, h], _, sh| {
+                    let r = rev_c.get() as f32;
+                    sh.rect([4.0, 4.0, 20.0 + r * 14.0, h - 8.0], BAR_A)
+                        .rect([60.0, 8.0, 14.0 + r * 8.0, h - 12.0], BAR_B)
+                },
+            ))
+    }
+
+    let size = (128u32, 64u32);
+    let rev = Rc::new(Cell::new(0u64));
+    let mut rt = Runtime::new(
+        ArmShapeState {
+            rev: Rc::clone(&rev),
+        },
+        view,
+        (size.0 as f32, size.1 as f32),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.core_mut().wall_start = Some(crate::time::now());
+    rt.frame(0.0);
+
+    let render_whole = |rev_val: u64, clocks: &[f64], expected: &[Instance]| -> Vec<u8> {
+        let mut ref_rt = Runtime::new(
+            ArmShapeState {
+                rev: Rc::new(Cell::new(rev_val)),
+            },
+            view,
+            (size.0 as f32, size.1 as f32),
+            Env::new(true, 1.0),
+        );
+        ref_rt.set_system_reduced_motion(false);
+        ref_rt.frame(0.0);
+        for &clk in clocks {
+            ref_rt.core_mut().set_loop_check_clock(clk);
+            ref_rt.frame(DT);
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(expected),
+            bytemuck::cast_slice::<Instance, u8>(&ref_rt.core().instances),
+            "loop_step instances must match independent reference runtime bit-for-bit"
+        );
+        let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shape-splice-whole"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage,
+            view_formats: &[],
+        });
+        let tv = tex.create_view(&Default::default());
+        let rb =
+            rune_staging::Readback::new(&gpu.device, "shape-splice-whole-rb", size.0, size.1, 4);
+        let clear = ref_rt.clear_color();
+        fresh.set_fade_stops(ref_rt.fade_stops());
+        fresh.prepare_ui(
+            &gpu.device,
+            &gpu.queue,
+            &mut ref_rt.text.atlas,
+            &ref_rt.instances,
+            size,
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        fresh.draw_timed(&mut enc, &tv, clear, None);
+        rb.copy_from(&mut enc, &tex);
+        fresh.submit(&gpu.queue, enc);
+        rb.read(&gpu.device)
+    };
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let draw = |renderer: &mut Renderer,
+                rt: &mut Runtime<ArmShapeState>,
+                looped: Option<&Vec<u32>>|
+     -> (Vec<u8>, Result<KeptDraw, &'static str>) {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shape-splice-loop"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage,
+            view_formats: &[],
+        });
+        let tv = tex.create_view(&Default::default());
+        let rb =
+            rune_staging::Readback::new(&gpu.device, "shape-splice-loop-rb", size.0, size.1, 4);
+        let clear = rt.clear_color();
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.next_instances(rt.core().paint_count(), looped.cloned(), &rt.instances);
+        let mut is_armed = false;
+        if let Some(p) = looped {
+            let armed = renderer.core.arm_loop_inline(
+                &gpu.device,
+                &gpu.queue,
+                rt.core().paint_count(),
+                &rt.instances,
+                p,
+                clear,
+                size,
+                OFFSCREEN_FORMAT,
+                true,
+            );
+            assert!(
+                armed.is_ok(),
+                "arm_loop_inline must stay matched to held_paint: {armed:?}"
+            );
+            is_armed = true;
+        }
+        renderer.prepare_ui(
+            &gpu.device,
+            &gpu.queue,
+            &mut rt.text.atlas,
+            &rt.instances,
+            size,
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        if !(is_armed && renderer.draw_armed(&mut enc, &tv)) {
+            renderer.draw_timed(&mut enc, &tv, clear, None);
+        }
+        let drawn = renderer.damage_drawn();
+        rb.copy_from(&mut enc, &tex);
+        renderer.submit(&gpu.queue, enc);
+        (rb.read(&gpu.device), drawn)
+    };
+
+    // Frame 1: ordinary draw seeds `held_paint` and `held_instances` with rev-0 bars.
+    let (_, d1) = draw(&mut renderer, &mut rt, None);
+    assert!(d1.is_err());
+
+    // Frames 2-4: prime the retained damage target through direct -> catch-up -> Partial so the
+    // missed-drawable recovery below exercises the retained `KeptDraw::Partial` path.
+    let mut clocks = Vec::new();
+    for step in 1..=3 {
+        let p = rt.core_mut().loop_step(DT).expect("prime loop_step");
+        clocks.push(rt.core().clock);
+        let (_, d) = draw(&mut renderer, &mut rt, Some(&p));
+        if step <= 2 {
+            assert_eq!(d, Ok(KeptDraw::Whole));
+        } else {
+            assert_eq!(d, Ok(KeptDraw::Partial));
+        }
+    }
+
+    // Frame 5 (missed drawable): splice rev-1 bars in `loop_step`, then drop the drawable.
+    rev.set(1);
+    let _missed = rt
+        .core_mut()
+        .loop_step(DT)
+        .expect("rev-1 shape splice in loop_step");
+    clocks.push(rt.core().clock);
+
+    // Frame 6: clean spinner tick (no new rev bump) still carries sticky spliced shape range, so
+    // `arm_loop_inline` stays matched to `held_paint` and recovers on retained `KeptDraw::Partial`.
+    let p6 = rt
+        .core_mut()
+        .loop_step(DT)
+        .expect("clean spinner tick after missed splice");
+    clocks.push(rt.core().clock);
+    let (px6, d6) = draw(&mut renderer, &mut rt, Some(&p6));
+    assert_eq!(
+        d6,
+        Ok(KeptDraw::Partial),
+        "missed-drawable recovery must stay on retained KeptDraw::Partial"
+    );
+    assert_eq!(
+        px6,
+        render_whole(1, &clocks, &rt.core().instances),
+        "missed-drawable rev-1 splice must recover pixel-identically"
+    );
+
+    // Frame 7: live rev-2 splice draws directly on retained `KeptDraw::Partial`.
+    rev.set(2);
+    let p7 = rt
+        .core_mut()
+        .loop_step(DT)
+        .expect("live rev-2 shape splice in loop_step");
+    clocks.push(rt.core().clock);
+    let (px7, d7) = draw(&mut renderer, &mut rt, Some(&p7));
+    assert_eq!(
+        d7,
+        Ok(KeptDraw::Partial),
+        "live rev-2 shape splice must stay on retained KeptDraw::Partial"
+    );
+    assert_eq!(
+        px7,
+        render_whole(2, &clocks, &rt.core().instances),
+        "live rev-2 shape splice must match fresh render pixel-identically"
     );
 }
 

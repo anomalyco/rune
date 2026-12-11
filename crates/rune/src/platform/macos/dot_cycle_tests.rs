@@ -11,10 +11,13 @@ use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGColor;
 use objc2_foundation::NSString;
 use rune_motion::NodeId;
 
-use super::{ANIMATION_KEY, DotCycleLayers, HOST_Z_POSITION, phase_begin_time};
+use super::{
+    ANIMATION_KEY, DotCycleLayers, HOST_Z_POSITION, phase_begin_time, set_layer_srgb_color,
+};
 use crate::runtime::HostDotCycleDraw;
 use crate::system_material::PresentFlag;
 use crate::{Color, Cycle, DotCycle, DotCycleDot};
@@ -353,4 +356,30 @@ fn host_keeps_top_down_coordinates_for_flipped_and_unflipped_roots() {
         let d0_in_root: CGRect = msg_send![dot_ptrs[0], convertRect: d0_bounds, toLayer: &*unflipped_root];
         assert_approx(d0_in_root.origin.y, 13.0, "post-flip dot0 top y");
     }
+}
+
+/// Verifies `set_layer_srgb_color` sends typed `CGColor` (`^{CGColor=}`) rather than `*const c_void`
+/// (`^v`) to both `-[NSColor CGColor]` and `-[CALayer setBackgroundColor:]`, satisfying `objc2`'s
+/// strict debug message-encoding checks without `relax-void-encoding`.
+#[test]
+fn set_layer_srgb_color_uses_typed_cgcolor_encoding() {
+    crate::testing::on_main();
+}
+
+fn set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main(_mtm: objc2::MainThreadMarker) {
+    let layer_cls = AnyClass::get(c"CALayer").expect("QuartzCore CALayer");
+    // SAFETY: standalone off-screen `CALayer` owned and mutated solely by this test on the main
+    // thread.
+    let layer: Retained<AnyObject> = unsafe { msg_send![layer_cls, new] };
+    // SAFETY: `layer` is a live main-thread `CALayer` owned by this test; `backgroundColor`
+    // returns a borrowed `CGColorRef` (`^{CGColor=}`).
+    unsafe {
+        set_layer_srgb_color(&layer, Color { r: 0.2, g: 0.5, b: 0.8, a: 0.9 });
+        let bg: *const CGColor = msg_send![&*layer, backgroundColor];
+        assert!(!bg.is_null(), "CALayer.backgroundColor must be set via typed CGColor");
+    }
+}
+
+crate::testing::register_main_thread_tests! {
+    set_layer_srgb_color_uses_typed_cgcolor_encoding => set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main,
 }

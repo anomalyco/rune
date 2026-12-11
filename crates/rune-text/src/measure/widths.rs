@@ -41,7 +41,7 @@ pub fn measure_lines_with(
         return Vec::new();
     }
     with_text(|t| {
-        if t.has_measurer() {
+        if t.has_measurer() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
             let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
             if let Some(m) = t.try_measure_custom(
                 text, style, width, wrap, options.alignment(),
@@ -109,7 +109,11 @@ pub fn measure_styled(
     options: RichLayoutOptions,
 ) -> (f32, f32) {
     with_text(|t| {
-        if t.has_measurer() && spans.is_empty() && span_styles.is_empty() {
+        if t.has_measurer()
+            && spans.is_empty()
+            && span_styles.is_empty()
+            && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl)
+        {
             let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
             if let Some(m) = t.try_measure_custom(
                 text, style, width, wrap, options.alignment(),

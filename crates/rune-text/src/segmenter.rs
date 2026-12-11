@@ -143,7 +143,10 @@ pub fn word_starts_for_lengths(text: &str, lengths: &[u8]) -> Vec<u8> {
             byte_pos += usize::from(lengths[char_idx]);
             char_idx += 1;
         }
-        if byte_pos == w && char_idx < lengths.len() && char_idx < 256 {
+        if char_idx >= 256 {
+            break;
+        }
+        if byte_pos == w && char_idx < lengths.len() {
             out.push(char_idx as u8);
         }
     }
@@ -413,6 +416,7 @@ pub(crate) mod win32_state {
 
     impl ComplexLang {
         pub(crate) const COUNT: usize = 5;
+        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         pub(crate) const ALL: [Self; Self::COUNT] = [
             Self::Th,
             Self::Lo,

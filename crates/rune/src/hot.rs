@@ -403,12 +403,14 @@ fn headless_core(
                 target = Offscreen::with_format(&gpu.device, w, h, format);
             }
             renderer.upload_images(&gpu.device, &gpu.queue, &mut core.images);
+            #[cfg(feature = "media")]
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
             renderer.set_fade_stops(core.fade_stops());
             renderer.set_element_shaders(core.element_shaders());
             renderer.set_layer_masks(core.layer_masks());
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
+            renderer.set_layer_drop_shadows(core.layer_drop_shadows());
             renderer.set_backdrop_filters(core.backdrop_filters());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());

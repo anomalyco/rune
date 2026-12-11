@@ -7,6 +7,12 @@ use serde_json::Value;
 
 use crate::{DisplayTarget, windows::PlaceRequest};
 
+#[cold]
+#[inline(never)]
+fn script_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VirtualDisplay { pub id: u32, pub frame: [f64; 4], pub scale: f64, pub primary: bool }
 
@@ -37,11 +43,11 @@ impl VirtualDesktop {
                 let frame = d["frame"].as_array().filter(|f| f.len() == 4)
                     .and_then(|f| Some([f[0].as_f64()?, f[1].as_f64()?, f[2].as_f64()?, f[3].as_f64()?]))
                     .filter(|f| f[2] > 0.0 && f[3] > 0.0)
-                    .ok_or_else(|| format!("script: display {i} needs \"frame\": [x, y, width, height]"))?;
+                    .ok_or_else(|| script_err(format_args!("script: display {i} needs \"frame\": [x, y, width, height]")))?;
                 let scale = match &d["scale"] {
                     Value::Null => scale,
                     s => s.as_f64().filter(|s| s.is_finite() && *s > 0.0)
-                        .ok_or_else(|| format!("script: display {i} \"scale\" must be a number above 0"))?,
+                        .ok_or_else(|| script_err(format_args!("script: display {i} \"scale\" must be a number above 0")))?,
                 };
                 Ok(VirtualDisplay {
                     id: d["id"].as_u64().map_or(i as u32 + 1, |id| id as u32), frame, scale,

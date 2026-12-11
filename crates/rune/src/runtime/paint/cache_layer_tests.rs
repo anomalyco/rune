@@ -654,11 +654,11 @@ fn cached_material_clipped_out_with_shadow_is_not_listed_on_paint_or_elide_and_r
     assert!(rt.paint.windows_material_draws().is_empty());
 }
 
-/// A loop reduced motion holds, dropped by an element inside `El::cache()`, eases to rest in the
-/// cached picture too: the cache paints live until the held pose stops moving, then keeps a
-/// raster of the resting pose. Each frame's raster is marked resident, as a renderer does.
+/// A loop reduced motion holds, dropped by an element inside `El::cache()`, comes to rest in the
+/// cached picture too: the commit's frame paints it at rest, and the cache keeps that raster.
+/// Each frame's raster is marked resident, as a renderer does.
 #[test]
-fn a_held_loop_dropped_inside_a_cache_eases_to_rest_in_the_cached_picture() {
+fn a_held_loop_dropped_inside_a_cache_rests_in_the_cached_picture() {
     use rune_motion::LoopSpec;
     const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
     type S = (u8, bool);
@@ -706,7 +706,7 @@ fn a_held_loop_dropped_inside_a_cache_eases_to_rest_in_the_cached_picture() {
                 painted += 1;
             }
         }
-        assert!(painted >= 5, "kind {kind}: the cache paints live while the held pose eases ({painted} frames)");
+        assert!(painted >= 1, "kind {kind}: the commit's frame repaints the cache");
         assert_eq!(shown, rest, "kind {kind}: the cached picture ends at the resting pose");
         assert_eq!(frame(&mut rt, 1.0 / 60.0), None, "kind {kind}: rested, the cache reuses its raster again");
         assert_eq!(rt.paint_keep_mismatches(), 0);

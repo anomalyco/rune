@@ -175,7 +175,7 @@ pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node]
 /// repaints them clean.
 pub(in crate::runtime) fn land_shadow_fades(
     scene: &mut Scene,
-    retreating: &mut HashMap<NodeId, Vec<(u8, crate::el::Shadow)>>,
+    retreating: &mut HashMap<NodeId, Vec<super::tracks::RetreatingShadow>>,
     node_index: &NodeIndex,
 ) -> Vec<NodeId> {
     if retreating.is_empty() {
@@ -184,16 +184,16 @@ pub(in crate::runtime) fn land_shadow_fades(
     let mut changed = Vec::new();
     retreating.retain(|&id, list| {
         if !node_index.contains_key(&id) {
-            for &(slot, _) in list.iter() {
-                let k = slot as usize;
+            for rs in list.iter() {
+                let k = rs.slot as usize;
                 scene.store_mut().remove(id, P_SHADOWS[k]);
                 scene.store_mut().remove(id, P_SHADOW_GEO[k]);
             }
             return false;
         }
         let before = list.len();
-        list.retain(|&(slot, _)| {
-            let k = slot as usize;
+        list.retain(|rs| {
+            let k = rs.slot as usize;
             if scene.store().is_animating(id, P_SHADOWS[k]) {
                 true
             } else {

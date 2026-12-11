@@ -233,9 +233,9 @@ impl RuntimeCore {
             return;
         };
         self.paint.keep.cycles.begin_retained_capture();
-        if open_child_clip && let Some(inh) = self.paint.inh_scratch.get_mut(node_index) {
-            inh.clip = NO_CLIP;
-            inh.paint_clip = NO_CLIP;
+        if open_child_clip && let Some(mut inh) = self.paint.inh_scratch.get(node_index).copied() {
+            self.paint.set_inh_clips(&mut inh, crate::runtime::paint::inh::CLIP_DEFAULT, NO_CLIP, NO_CLIP);
+            self.paint.inh_scratch[node_index] = inh;
         }
     }
 
@@ -370,7 +370,7 @@ impl RuntimeCore {
             let parent_clip = node
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
-                .map_or(NO_CLIP, |inh| inh.paint_clip);
+                .map_or(NO_CLIP, |inh| self.paint.inh_paint_clip_of(inh));
             let eff_px = intersect(rect_px, parent_clip);
             if eff_px[2] > eff_px[0] && eff_px[3] > eff_px[1] {
                 tracker.note_unpainted_px(eff_px);

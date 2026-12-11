@@ -114,6 +114,7 @@ impl OverlayCore {
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_shaders: Vec::new(),
             terminal_loss: crate::render::loss_latch::TerminalLoss::new(
                 crate::GpuLossPolicy::Recover,
                 None,
@@ -122,6 +123,7 @@ impl OverlayCore {
             frame_latency: None,
             wide_color: false,
             wide_color_blend: crate::WideColorBlend::Linear,
+            wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,

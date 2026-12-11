@@ -77,6 +77,14 @@ impl Host {
         {
             renderer.release_damage_copy();
         }
+        let prewarm = self.app.rt().take_prewarm_shaders();
+        if !prewarm.is_empty() {
+            let changed = rune_render::element_shader::merge_prewarm_specs(&mut self.prewarm_shaders, prewarm.iter().cloned());
+            if let Some((gpu, renderer)) = &mut self.gpu {
+                if changed { renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned()); }
+                for spec in &prewarm { renderer.prewarm_shader(&gpu.device, spec); }
+            }
+        }
         if !self.app.rt().has_pending_gpu_resource_reads() {
             return;
         }

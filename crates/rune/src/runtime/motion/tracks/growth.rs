@@ -40,6 +40,8 @@ impl RuntimeCore {
         // Frame time, stepped in whole substeps and the rest (`growth::substeps`).
         let steps = crate::growth::substeps(dt);
         let now = self.t;
+        let time_scaled = self.motion.time_scaled();
+        let win_scale = f64::from(self.time_scale.max(0.0));
         let mut moving = false;
         let mut placed = false;
         let (mut restored, mut gave) = (Vec::new(), Vec::new());
@@ -51,22 +53,24 @@ impl RuntimeCore {
                 continue;
             };
             let n_rows = stack.order.len();
-            let mut st_growing = !stack.pending_heights.is_empty();
-            // A row holding before its space closes draws nothing new, but the clock must stay
-            // awake through the hold: its own step starts the collapse when the hold expires.
-            let mut st_moving = st_growing || !stack.closing.is_empty();
+            let mut st_growing = false;
+            // A row holding before its space closes or waiting out a width hold draws nothing
+            // new, but the clock must stay awake through the hold: its own step starts once the
+            // hold expires.
+            let mut st_moving = !stack.closing.is_empty();
             let (in_runs, run_grown) =
                 MotionState::step_growth_runs(stack, &mut self.motion.grows, steps, spec);
             stack.grown += run_grown;
             let last_waiting_zero = stack.order.iter().rposition(|rid| {
                 !stack.closing.contains_key(rid)
-                    && self
-                        .motion
-                        .grows
-                        .get(rid)
-                        .is_some_and(|g| g.h <= 1e-4 && g.target > 0.0)
+                    && self.motion.grows.get(rid).is_some_and(|g| {
+                        g.h <= 1e-4
+                            && (g.target > 0.0
+                                || stack.pending_heights.get(rid).is_some_and(|&h| h > 0.0))
+                    })
             });
             let mut paced_unrevealed_above = false;
+            let mut held_row_above = false;
             for (k, id) in stack.order.iter().enumerate() {
                 let is_closing = stack.closing.contains_key(id);
                 let has_waiting_successor = last_waiting_zero.is_some_and(|last| last > k);
@@ -74,9 +78,10 @@ impl RuntimeCore {
                     continue;
                 };
                 let h0 = g.h;
-                let run_row = in_runs.iter().find(|&&(rid, _)| rid == *id).copied();
+                let run_row = in_runs.iter().find(|r| r.id == *id).copied();
                 let in_run = run_row.is_some();
-                let started_zero = run_row.map_or(h0 <= 1e-4, |(_, z)| z);
+                let started_zero = run_row.map_or(h0 <= 1e-4, |r| r.started_zero);
+                let run_held = run_row.is_some_and(|r| r.held);
                 if let Some(&at) = stack.closing.get(id)
                     && now >= at
                 {
@@ -89,27 +94,69 @@ impl RuntimeCore {
                 // A newly mounted row starting from zero height waits behind any superseded
                 // streaming row above it that is still revealing its lower lines, keeping one
                 // causal top-to-bottom reveal front instead of opening below half-clipped text.
-                let hold_behind_paced = !in_run
-                    && !is_closing
-                    && paced_unrevealed_above
-                    && h0 <= 1e-4
-                    && g.target > 0.0;
+                // Any row below that held row (including a held grouped fold run) also holds
+                // downward retargets (such as a live tail shrinking its bottom rhythm for the
+                // incoming row) until the held row releases, preventing the stack from contracting
+                // and reversing scroll ahead of the opening.
+                let pending_target = stack.pending_heights.get(id).copied();
+                let mut held_zero = !is_closing
+                    && (run_held
+                        || (!in_run
+                            && paced_unrevealed_above
+                            && h0 <= 1e-4
+                            && (g.target > 0.0 || pending_target.is_some_and(|h| h > 0.0))));
+                let mut hold_behind_paced = !is_closing
+                    && (run_held
+                        || (!in_run
+                            && (held_zero || (held_row_above && g.target < h0 - 1e-4))));
                 // A row above the tail (the last row) carries it.
                 let carrying = k + 2 == n_rows;
                 let superseded = !g.streaming && has_waiting_successor;
                 g.set_superseded(superseded);
+                if !in_run
+                    && !hold_behind_paced
+                    && !g.moving()
+                    && g.paced()
+                    && let Some(prev) = g.rested_at
+                {
+                    let node_k = if time_scaled {
+                        self.scene.store().node_time_scale(*id).max(0.0)
+                    } else {
+                        1.0
+                    };
+                    let k = win_scale * f64::from(node_k);
+                    let unstepped = ((self.clock - prev).max(0.0) * k - f64::from(dt * node_k)).max(0.0) as f32;
+                    g.advance_rest(unstepped);
+                }
                 let mut left = dt.min(1.0);
-                for step in steps.filter(|_| !in_run && !hold_behind_paced) {
-                    if !stack.pending_heights.is_empty() {
-                        let at = now - f64::from(left);
-                        if !stack.width_hold.defers(at)
-                            && let Some(height) = stack.pending_heights.remove(id)
-                        {
-                            g.retarget(height);
+                if !in_run && (!hold_behind_paced || pending_target.is_some()) {
+                    for step in steps {
+                        if !stack.pending_heights.is_empty() {
+                            let at = now - f64::from(left);
+                            if !stack.width_hold.defers(at)
+                                && let Some(height) = stack.pending_heights.remove(id)
+                            {
+                                g.retarget(height);
+                            }
                         }
+                        let step_held_zero = !is_closing
+                            && paced_unrevealed_above
+                            && g.h <= 1e-4
+                            && g.target > 0.0;
+                        let step_hold = !is_closing
+                            && (step_held_zero || (held_row_above && g.target < g.h - 1e-4));
+                        held_zero |= step_held_zero;
+                        hold_behind_paced = step_hold;
+                        if step_hold {
+                            if !stack.pending_heights.contains_key(id) {
+                                break;
+                            }
+                            left -= step;
+                            continue;
+                        }
+                        g.step_by(step, spec.spring, &spec.edge, carrying, superseded);
+                        left -= step;
                     }
-                    g.step_by(step, spec.spring, &spec.edge, carrying, superseded);
-                    left -= step;
                 }
                 // A row nobody saw last frame draws no feather: it has none to ease, and grows one
                 // again as it comes into view. Skip rows just starting from zero height.
@@ -132,6 +179,7 @@ impl RuntimeCore {
                     gave.push((*id, (h0 - g.h) * share));
                 }
                 let now_moving = g.moving();
+                g.rested_at = (!now_moving && g.paced()).then_some(self.clock);
                 if !now_moving {
                     g.give = None;
                 }
@@ -145,14 +193,18 @@ impl RuntimeCore {
                         .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
                 }
                 g.was_moving = now_moving;
+                if held_zero {
+                    held_row_above = true;
+                }
                 if !is_closing && !g.streaming && g.paced() && g.h + 1.0 < g.target {
                     paced_unrevealed_above = true;
                 }
                 stack.grown += (g.h - h0).max(0.0);
-                st_growing |= g.target > g.h + 1.0 / 128.0;
+                st_growing |= stack.row_growing(id, g);
                 st_moving |= now_moving || hold_behind_paced || (g.h - h0).abs() > 1e-5;
                 st_moving |= stack.slides.step(*id, g, spec.spring, steps);
             }
+            st_moving |= !stack.pending_heights.is_empty();
             stack.order.retain(|id| {
                 let keep = !stack.closing.contains_key(id)
                     || self

@@ -12,6 +12,13 @@ impl Renderer {
         BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format()).ensure_composite(device, self.format);
     }
 
+    /// Makes and drops the 24 B compact gray-glyph pipeline from WGSL against this renderer's
+    /// group 0 bind layout, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph(&self, device: &wgpu::Device) {
+        drop(super::draw::compact_glyph::pipeline::compile_wgsl_now(device, &self.bind_layout, self.format));
+    }
+
     /// Makes, times and drops what a first backdrop blur, layer blur, video frame and transparent
     /// window build, in milliseconds each.
     #[doc(hidden)]
@@ -21,12 +28,14 @@ impl Renderer {
             f();
             start.elapsed().as_secs_f64() * 1e3
         }
-        vec![
+        let mut out = vec![
             ("backdrop_blur", ms(|| BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format()).ensure_composite(device, self.format))),
             ("layer_blur", ms(|| drop(layer_blur::Pipeline::new(device, self.layer_format())))),
-            ("video", ms(|| drop(rune_media::native_surface::SurfaceRenderer::new(device, self.format)))),
-            ("alpha", ms(|| drop(AlphaSurface::new(device, self.format, (16, 16))))),
-        ]
+        ];
+        #[cfg(feature = "media")]
+        out.push(("video", ms(|| drop(rune_media::native_surface::SurfaceRenderer::new(device, self.format)))));
+        out.push(("alpha", ms(|| drop(AlphaSurface::new(device, self.format, (16, 16))))));
+        out
     }
 }
 

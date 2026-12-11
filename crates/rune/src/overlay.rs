@@ -221,6 +221,7 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn inherit_trackpad_momentum(&mut self, on: bool);
     fn inherit_in_window_popup_menus(&mut self, enabled: bool);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
+    fn inherit_prewarm_shaders(&mut self, specs: &[crate::ShaderSpec]);
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn opens_at_launch(&self) -> bool;
@@ -238,6 +239,8 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn trackpad_momentum(&self) -> bool;
     #[cfg(test)]
     fn in_window_popup_menus(&self) -> bool;
+    #[cfg(test)]
+    fn prewarm_shaders(&self) -> &[crate::ShaderSpec];
     #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>>;
 }
@@ -452,6 +455,8 @@ pub(in crate::overlay) struct OverlayCore {
     pointer_owner: pointer_inject::PointerOwnership,
     /// The effect pipelines this overlay's renderer compiles ahead of their first use.
     prewarm_effects: crate::PrewarmEffects,
+    /// Custom element shaders this overlay's renderer compiles ahead of their first use.
+    pub(in crate::overlay) prewarm_shaders: Vec<crate::ShaderSpec>,
     /// The terminal GPU-loss latch shared with the owning `App` under `GpuLossPolicy::Terminal`,
     /// this overlay's wake hook on it, and whether a frame's `SurfaceTexture` is alive.
     terminal_loss: crate::render::loss_latch::TerminalLoss,
@@ -461,6 +466,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wide_color: bool,
     /// `OverlaySpec::wide_color_blend`, read when the surface is made.
     pub(in crate::overlay) wide_color_blend: crate::WideColorBlend,
+    /// `OverlaySpec::wide_color_depth`, read when the surface is made.
+    pub(in crate::overlay) wide_color_depth: crate::WideColorDepth,
     /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
     /// `OverlaySpec::keyboard_dispatch`.

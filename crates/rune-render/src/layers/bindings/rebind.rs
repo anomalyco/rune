@@ -35,7 +35,6 @@ impl Renderer {
     /// Refreshes active layer composites (root, nested parent-slab, tiled, and scroll-fade-blur)
     /// after an out-of-frame atlas/outline shrink so a subsequent `layers_kept` or loop-only frame
     /// never draws a nested layer with a cleared `composite_parent` or stale texture binding.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn rebind_active_composites(&mut self, device: &wgpu::Device) {
         let slab_gen = self.layers.slabs.generation();
         for index in 0..self.layers.plan.len() {
@@ -43,20 +42,32 @@ impl Renderer {
             let parent = self.layer_target(self.layers.plan[index].parent);
             let parent_target = parent.and_then(|p| self.layers.targets.get(p).and_then(Option::as_ref));
             let parent_key = parent_target.map(|p| (p.identity, p.slab_slot.index()));
+            let want_state = if self.layers.plan[index].fade_stops.is_some() && t.composite_globals.is_some() {
+                CompositeGlobalsState::Custom
+            } else {
+                CompositeGlobalsState::Main
+            };
             if t.composite_parent == parent_key
                 && (parent_key.is_none() || t.composite_slab_gen == slab_gen)
+                && t.composite_globals_state == want_state
             {
                 continue;
             }
             let parent_proj = parent_key.and_then(|(_, slot)| self.layers.slabs.projection_binding(slot));
+            let globals_buf = if want_state == CompositeGlobalsState::Custom {
+                t.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
+            } else {
+                &self.globals
+            };
             let composite = slab::bind_group(
-                device, &self.bind_layout, &self.globals, self.uber.outlines(),
+                device, &self.bind_layout, globals_buf, self.uber.outlines(),
                 &self.atlas, &t.texture, &self.image_sampler, parent_proj,
             );
             if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
                 t.composite = composite;
                 t.composite_parent = parent_key;
                 t.composite_slab_gen = slab_gen;
+                t.composite_globals_state = want_state;
             }
         }
         if !self.layers.tiled.active.is_empty() {
@@ -68,7 +79,6 @@ impl Renderer {
     /// Drops stale texture views held by warm spare layer targets after an atlas/outline shrink
     /// during `trim_unused`, without changing `t.binding` or `layers.binds`, so the old oversized
     /// texture is released immediately rather than pinned by parked spares.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn rebind_spare_targets_for_shrink(&mut self, device: &wgpu::Device) {
         let layers = &mut self.layers;
         let (layout, globals, outlines, atlas, sampler, slabs) = (
@@ -81,6 +91,7 @@ impl Renderer {
             );
             t.composite = Self::bind_group(device, layout, globals, outlines, atlas, &t.texture, sampler, None);
             t.composite_parent = Some((0, 0));
+            t.composite_globals_state = CompositeGlobalsState::Main;
             t.clear_bound_pages();
         }
     }
@@ -89,7 +100,6 @@ impl Renderer {
     /// scratch and shrinks oversized GPU slabs (4× hysteresis with 2× headroom), uploading
     /// surviving slab bytes and rebinding targets so the old slab buffers free immediately and
     /// an immediate `draw()` without another `prepare()` renders accurately.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_layer_slabs(&mut self) {
         if !self.layers.has_any_targets() {
             self.layers.slabs.clear();
@@ -144,6 +154,7 @@ impl Renderer {
                 );
                 t.composite_parent = Some((0, 0));
                 t.composite_slab_gen = slab_gen;
+                t.composite_globals_state = CompositeGlobalsState::Main;
             }
             t.clear_bound_pages();
             t.slab_gen = slab_gen;
@@ -192,9 +203,10 @@ impl Renderer {
                 if t.images.len() <= page {
                     t.images.resize_with(page + 1, || None);
                 }
-                t.images[page] = Some(slab::bind_group(
+                let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
+                t.images[page] = Some(slab::image_bind_group_mip(
                     device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler,
-                    slabs.projection_binding(t.slab_slot.index()),
+                    slabs.projection_binding(t.slab_slot.index()), mip,
                 ));
                 t.bound_images.push((page, ver));
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -219,6 +231,15 @@ impl Renderer {
             }
             debug_assert!(t.images.len() <= self.images.len());
             debug_assert!(t.glyphs.len() <= self.atlas_pages.len());
+        }
+        if let Some(cache) = layers.element_shaders.as_ref() {
+            let staging = self.uploads.staging.as_ref();
+            let pending_shaders = &layers.pending_shaders;
+            for t in layers.targets.iter_mut().flatten() {
+                if let Some(sh) = &mut t.shader {
+                    sh.sync_image_bindings(device, cache, staging, pending_shaders, &self.images, pb);
+                }
+            }
         }
         #[cfg(any(test, feature = "test-hooks"))]
         { layers.page_binds += page_binds; }

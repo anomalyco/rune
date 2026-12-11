@@ -791,3 +791,107 @@ fn settled_at_base_tracks_retire_and_idle_out_buffer_shrinks_to_256() {
     assert!(!scene.frame_at(8.0).animating);
     assert_eq!(scene.presented(sample_id).unwrap().rect, Rect::new(32.0, 0.0, 240.0, 8.0));
 }
+
+#[test]
+fn shrink_to_live_bounds_active_out_capacity_and_compacts_at_one_point_five_x() {
+    // 1. Active loop on a 1,500-node scene shrinks Scene::out and paint_changed to <= 256 while
+    // preserving unread changed entries and running animations.
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.insert(root, NodeSpec::new(Rect::new(0.0, 0.0, 1000.0, 800.0)), Mount::Initial);
+    for i in 0..1500u64 {
+        scene.insert(
+            NodeId(10 + i),
+            NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 200.0, 4.0)).parent(root),
+            Mount::Initial,
+        );
+    }
+    scene.frame_at(0.0);
+    assert!(scene.out.capacity() >= 1500);
+    assert!(scene.paint_changed.capacity() >= 1500);
+
+    let active_node = NodeId(10);
+    scene.animate(active_node, prop::OPACITY, 0.25, Spring::new(1.0, 0.0));
+    let mid = scene.frame_at(0.05);
+    assert!(mid.animating);
+    assert!(scene.store.is_animating_any());
+    assert_eq!(scene.out.len(), 1);
+    let unread = scene.changed().to_vec();
+
+    scene.shrink_to_live();
+    assert!(scene.store.is_animating_any(), "active spring stays running");
+    assert_eq!(scene.changed(), unread.as_slice(), "unread changed entry preserved");
+    assert!(
+        scene.out.capacity() <= 256,
+        "active Scene::out must shrink to <= 256: {}",
+        scene.out.capacity()
+    );
+    assert!(
+        scene.paint_changed.capacity() <= 256,
+        "active Scene::paint_changed must shrink to <= 256: {}",
+        scene.paint_changed.capacity()
+    );
+
+    // 2. With dead slots present, nodes_sparse compacts in the (1.5x, 2.0x] window even while
+    // free.capacity() <= 64, stays pointer-idempotent on a second call, and does NOT thrash
+    // when growing by 1 node with zero dead slots.
+    let mut sparse = Scene::new();
+    for i in 0..185u64 {
+        sparse.insert(
+            NodeId(1 + i),
+            NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)),
+            Mount::Initial,
+        );
+    }
+    sparse.frame_at(0.0);
+    for i in 150..185u64 {
+        sparse.unmount(NodeId(1 + i));
+    }
+    sparse.frame_at(0.1);
+    assert_eq!(sparse.len(), 150);
+    assert!(sparse.free.capacity() <= 64, "free list stays <= 64 so 1.5x vector check drives compaction");
+    assert!(
+        sparse.nodes.capacity() > 150 + 150 / 2 && sparse.nodes.capacity() <= 150 * 2,
+        "capacity {} must lie strictly inside (1.5x, 2.0x] of 150 live nodes",
+        sparse.nodes.capacity()
+    );
+
+    sparse.shrink_to_live();
+    assert_eq!(sparse.nodes.capacity(), 150, "dead slots compacted at 1.5x threshold");
+    let ptr_once = sparse.nodes.as_ptr();
+    let bytes_once = sparse.estimated_bytes();
+    sparse.shrink_to_live();
+    assert_eq!(sparse.nodes.as_ptr(), ptr_once, "second shrink_to_live must not reallocate");
+    assert_eq!(sparse.estimated_bytes(), bytes_once, "second shrink_to_live is idempotent");
+
+    // Adding 1 node with zero dead slots doubles capacity (<= 2x) and must not trigger compaction.
+    sparse.insert(NodeId(9999), NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 4.0)), Mount::Initial);
+    sparse.frame_at(0.2);
+    assert_eq!(sparse.len(), 151);
+    assert_eq!(sparse.nodes.len(), 151);
+    let ptr_grown = sparse.nodes.as_ptr();
+    sparse.shrink_to_live();
+    assert_eq!(sparse.nodes.as_ptr(), ptr_grown, "zero-dead-slot growth within 2x must not re-compact");
+
+    // 3. Hashbrown load-boundary idempotency (live = 113 has index.capacity() == 224 > 113 * 1.5).
+    let mut boundary = Scene::new();
+    for i in 0..150u64 {
+        boundary.insert(
+            NodeId(1 + i),
+            NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)),
+            Mount::Initial,
+        );
+    }
+    boundary.frame_at(0.0);
+    for i in 113..150u64 {
+        boundary.unmount(NodeId(1 + i));
+    }
+    boundary.frame_at(0.1);
+    boundary.shrink_to_live();
+    assert_eq!(boundary.nodes.capacity(), 113);
+    let boundary_ptr = boundary.nodes.as_ptr();
+    let boundary_bytes = boundary.estimated_bytes();
+    boundary.shrink_to_live();
+    assert_eq!(boundary.nodes.as_ptr(), boundary_ptr, "live=113 boundary must stay pointer-idempotent");
+    assert_eq!(boundary.estimated_bytes(), boundary_bytes);
+}

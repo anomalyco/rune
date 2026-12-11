@@ -827,7 +827,7 @@ fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
         std::slice::from_ref(&shader),
         std::slice::from_ref(&mask),
         std::slice::from_ref(&mb),
-        std::slice::from_ref(&sfb),
+        std::slice::from_ref(&sfb), &[],
         std::slice::from_ref(&bf),
     );
     let exempt_ptr_before = renderer.core.layers.pending_scroll_fade_blurs[0].exempt_ranges.as_ptr();
@@ -837,7 +837,7 @@ fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
         std::slice::from_ref(&shader),
         std::slice::from_ref(&mask),
         std::slice::from_ref(&mb),
-        std::slice::from_ref(&sfb),
+        std::slice::from_ref(&sfb), &[],
         std::slice::from_ref(&bf),
     );
     assert_eq!(
@@ -848,7 +848,7 @@ fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
 
     // Mutating any slice propagates immediately.
     let mask2 = LayerMaskDraw::new(2, [0.0, 0.0, 64.0, 64.0], 1.0, &[(0.0, 0.0), (1.0, 1.0)]);
-    renderer.core.sync_effect_slices(&[], &[mask2.clone()], &[], &[], &[]);
+    renderer.core.sync_effect_slices(&[], &[mask2.clone()], &[], &[], &[], &[]);
     assert!(renderer.core.layers.pending_shaders.is_empty());
     assert_eq!(renderer.core.layers.pending_masks, vec![mask2]);
     assert!(renderer.core.layers.pending_motion_blurs.is_empty());

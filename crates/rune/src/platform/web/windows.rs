@@ -133,6 +133,53 @@ impl WebWindows {
 
     /// Releases every per-window GPU `Renderer` (on GPU loss, fallback to CPU, or teardown) and
     /// hands each live window's glyph/image atlases back to the CPU painter.
+    /// Releases retained CPU painter caches and scratch buffers on every live in-canvas
+    /// window/overlay slot when the browser tab is hidden.
+    pub(super) fn give_back_cpu(&mut self) {
+        let mut resident = std::collections::HashMap::new();
+        let mut dropped_active = false;
+        for slot in self.cpu.iter_mut().flatten() {
+            dropped_active |= slot.painter.give_back(true, &mut resident);
+        }
+        if dropped_active {
+            self.manager.for_each_rt_mut(|rt| {
+                rt.text.atlas.resident_caches.clear();
+                rt.invalidate();
+            });
+        }
+    }
+
+    /// Releases retained GPU layer targets, image pages, backdrops, shaders, and upload staging
+    /// chunks on every live in-canvas window/overlay slot when the browser tab is hidden.
+    pub(super) fn give_back_gpu(&mut self) {
+        if !self.gpu.iter().any(Option::is_some) {
+            return;
+        }
+        let gpu_slots = &mut self.gpu;
+        self.manager.for_each_slot_rt_mut(|idx, rt| {
+            let Some(slot) = gpu_slots.get_mut(idx).and_then(Option::as_mut) else {
+                return;
+            };
+            let had_images = !rt.images.pages.is_empty();
+            let caches_before = rt.text.atlas.resident_caches.len();
+            let tiles_before = rt.text.atlas.resident_cache_tiles.len();
+            rt.drop_images();
+            rt.rest();
+            slot.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+            let _ = slot.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+            slot.renderer.trim_uploads();
+            let atlas = &mut rt.text.atlas;
+            let resident = &atlas.resident_caches;
+            atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+            let evicted = atlas.resident_caches.len() != caches_before
+                || atlas.resident_cache_tiles.len() != tiles_before;
+            if had_images || evicted {
+                rt.invalidate();
+            }
+        });
+        self.staged = Vec::new();
+    }
+
     pub(super) fn release_gpu(&mut self) {
         self.gpu.clear();
         self.manager.for_each_rt_mut(|rt| {
@@ -214,8 +261,14 @@ impl WebWindows {
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
                     }
                     Err(err) => {
-                        web_sys::console::warn_1(
-                            &format!("rune: failed to build renderer for in-canvas window: {err}").into(),
+                        let msg = format!("failed to build renderer for in-canvas window: {err}");
+                        web_sys::console::warn_1(&format!("rune: {msg}").into());
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                            rt.window_key(),
+                            &msg,
                         );
                         return;
                     }
@@ -238,6 +291,7 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+            slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);

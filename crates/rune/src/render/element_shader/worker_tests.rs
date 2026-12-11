@@ -3,9 +3,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
+use std::time::Duration;
 
 use super::super::pipelines::cache::{self as pipeline_cache, ElementShaderPipelineKey};
-use super::worker::{EnqueueStatus, Priority, WaitOutcome, WorkerCore};
+use super::worker::{DEFAULT_IDLE_TIMEOUT, EnqueueStatus, Priority, WaitOutcome, WorkerCore};
 use crate::color::srgb_decode;
 use crate::live::Wake;
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
@@ -599,5 +600,192 @@ fn gpu_renderer_drop_cancels_and_joins_element_shader_worker_before_gpu_drop() {
 
     assert!(exited.load(Ordering::Acquire), "Renderer::drop must join element_shader_worker before returning");
     assert_eq!(starts.load(Ordering::Acquire), 1, "queued s2 must be cancelled and never start compiling");
+    drop(gpu);
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = crate::time::now() + timeout;
+    while !pred() {
+        if crate::time::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+#[test]
+fn worker_exits_after_idle_and_respawns_on_subsequent_compile_request() {
+    assert!(DEFAULT_IDLE_TIMEOUT > Duration::ZERO);
+    let (wake, wakes, wake_rx) = counting_wake();
+    let mut worker: WorkerCore<u64, std::thread::ThreadId> =
+        WorkerCore::with_idle_timeout(Duration::from_millis(25));
+    assert!(!worker.has_live_thread());
+
+    let tid_of = |_: ElementShaderPipelineKey, _: &u64, _: &AtomicBool| Ok(std::thread::current().id());
+    assert_eq!(worker.enqueue(key(1), Priority::Demand, Some(Arc::clone(&wake)), 1, tid_of), EnqueueStatus::Pending);
+    wake_rx.recv_timeout(Duration::from_secs(2)).expect("first compile wakes");
+    assert!(wake.take_visible());
+    worker.wait_all();
+    let tid1 = worker.drain_completed()[0].outcome.as_ref().copied().expect("first compile ok");
+    assert!(wait_until(Duration::from_secs(2), || !worker.has_live_thread()), "idle worker must exit");
+
+    assert_eq!(worker.enqueue(key(2), Priority::Demand, Some(Arc::clone(&wake)), 2, tid_of), EnqueueStatus::Pending);
+    wake_rx.recv_timeout(Duration::from_secs(2)).expect("respawned compile wakes");
+    worker.wait_all();
+    let tid2 = worker.drain_completed()[0].outcome.as_ref().copied().expect("respawned compile ok");
+    assert_ne!(tid1, tid2, "subsequent request after idle exit must spawn a fresh worker thread");
+    assert_eq!(wakes.load(Ordering::Acquire), 2);
+    assert!(wait_until(Duration::from_secs(2), || !worker.has_live_thread()), "respawned worker must exit");
+}
+
+struct ExitGate {
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<mpsc::Receiver<()>>,
+    finished: Arc<AtomicBool>,
+}
+
+impl ExitGate {
+    fn new() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>, Arc<AtomicBool>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let gate = Self {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+            finished: Arc::clone(&finished),
+        };
+        (gate, entered_rx, release_tx, finished)
+    }
+    fn touch(&self) {}
+}
+
+impl Drop for ExitGate {
+    fn drop(&mut self) {
+        if let Some(tx) = self.entered.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            tx.send(()).ok();
+        }
+        self.release.lock().unwrap_or_else(|e| e.into_inner()).recv().ok();
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn worker_concurrent_submission_race_during_idle_exit_never_drops_job() {
+    let (gate, exiting_rx, release_tx, _finished) = ExitGate::new();
+    let mut worker: WorkerCore<u64, u64> = WorkerCore::with_idle_timeout(Duration::ZERO);
+    assert_eq!(
+        worker.enqueue(key(1), Priority::Demand, None, 1, move |k, _, _| {
+            gate.touch();
+            Ok(k.content_hash)
+        }),
+        EnqueueStatus::Pending,
+    );
+    // Worker 1 cleared live_worker_id under state and paused in compile's drop before
+    // WorkerExitGuard decrements active_workers.
+    exiting_rx.recv_timeout(Duration::from_secs(2)).expect("worker 1 entered idle exit");
+
+    let (job2_entered_tx, job2_entered_rx) = mpsc::channel();
+    let job2_entered_tx = Mutex::new(job2_entered_tx);
+    let (job2_release_tx, job2_release_rx) = mpsc::channel();
+    let job2_release_rx = Mutex::new(job2_release_rx);
+    assert_eq!(
+        worker.enqueue(key(2), Priority::Demand, None, 2, move |k, _, _| {
+            job2_entered_tx.lock().unwrap_or_else(|e| e.into_inner()).send(()).ok();
+            job2_release_rx.lock().unwrap_or_else(|e| e.into_inner()).recv().ok();
+            Ok(k.content_hash)
+        }),
+        EnqueueStatus::Pending,
+    );
+    job2_entered_rx.recv_timeout(Duration::from_secs(2)).expect("worker 2 started key 2");
+
+    // Let worker 1 finish WorkerExitGuard::drop while worker 2 still owns in_flight key 2.
+    release_tx.send(()).expect("release worker 1");
+    assert!(wait_until(Duration::from_secs(2), || {
+        worker.shared.state.lock().unwrap_or_else(|e| e.into_inner()).active_workers == 1
+    }));
+    job2_release_tx.send(()).expect("release worker 2");
+    worker.wait_all();
+
+    let mut done: Vec<(u64, Result<u64, String>)> =
+        worker.drain_completed().into_iter().map(|j| (j.key.content_hash, j.outcome)).collect();
+    done.sort_by_key(|(h, _)| *h);
+    assert_eq!(done, vec![(1, Ok(1)), (2, Ok(2))]);
+    assert!(wait_until(Duration::from_secs(2), || !worker.has_live_thread()));
+
+    // Stress repeated submissions across the idle-timeout expiry boundary.
+    let mut boundary: WorkerCore<u64, u64> = WorkerCore::with_idle_timeout(Duration::from_millis(1));
+    for h in 100..130u64 {
+        assert_eq!(
+            boundary.enqueue(key(h), Priority::Demand, None, h, |k, _, _| Ok(k.content_hash)),
+            EnqueueStatus::Pending,
+        );
+        boundary.wait_all();
+        let batch = boundary.drain_completed();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].outcome.as_ref().ok(), Some(&h));
+        if h % 2 == 0 { std::thread::sleep(Duration::from_millis(1)); } else { std::thread::yield_now(); }
+    }
+    assert!(wait_until(Duration::from_secs(2), || !boundary.has_live_thread()));
+}
+
+#[test]
+fn worker_drop_clean_after_idle_exit_and_during_idle_exit() {
+    let mut idle_worker: WorkerCore<u64, u64> =
+        WorkerCore::with_idle_timeout(Duration::from_millis(15));
+    assert_eq!(
+        idle_worker.enqueue(key(1), Priority::Demand, None, 1, |k, _, _| Ok(k.content_hash)),
+        EnqueueStatus::Pending,
+    );
+    idle_worker.wait_all();
+    assert!(wait_until(Duration::from_secs(2), || !idle_worker.has_live_thread()));
+    drop(idle_worker);
+
+    let (gate, entered_rx, release_tx, finished) = ExitGate::new();
+    let mut worker: WorkerCore<u64, u64> = WorkerCore::with_idle_timeout(Duration::ZERO);
+    assert_eq!(
+        worker.enqueue(key(2), Priority::Demand, None, 2, move |k, _, _| {
+            gate.touch();
+            Ok(k.content_hash)
+        }),
+        EnqueueStatus::Pending,
+    );
+    entered_rx.recv_timeout(Duration::from_secs(2)).expect("worker entered idle exit");
+
+    let (dropping_tx, dropping_rx) = mpsc::channel();
+    let releaser = std::thread::spawn(move || {
+        dropping_rx.recv_timeout(Duration::from_secs(2)).ok();
+        std::thread::sleep(Duration::from_millis(20));
+        release_tx.send(()).ok();
+    });
+    dropping_tx.send(()).ok();
+    drop(worker);
+
+    assert!(finished.load(Ordering::Acquire), "Drop must join idle-exiting worker cleanup");
+    releaser.join().ok();
+}
+
+#[test]
+fn gpu_renderer_worker_idle_exits_respawns_and_drops_cleanly() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.element_shader_worker.set_idle_timeout(Duration::from_millis(25));
+    assert!(!renderer.element_shader_worker.has_live_thread());
+
+    let s1 = ShaderSpec::new(format!("// idle-exit-1\n{INVERT_WGSL}"));
+    let s2 = ShaderSpec::new(format!("// idle-exit-2\n{TINT_RED_WGSL}"));
+
+    renderer.prewarm_shader(&gpu.device, &s1);
+    renderer.wait_element_shaders();
+    assert!(wait_until(Duration::from_secs(2), || !renderer.element_shader_worker.has_live_thread()));
+
+    renderer.prewarm_shader(&gpu.device, &s2);
+    renderer.wait_element_shaders();
+    assert!(wait_until(Duration::from_secs(2), || !renderer.element_shader_worker.has_live_thread()));
+
+    let cache = renderer.layers.element_shaders.as_ref().expect("shader cache initialized");
+    assert!(cache.pipeline(s1.content_hash()).is_some(), "first shader must be cached");
+    assert!(cache.pipeline(s2.content_hash()).is_some(), "respawned shader must be cached");
+    drop(renderer);
     drop(gpu);
 }

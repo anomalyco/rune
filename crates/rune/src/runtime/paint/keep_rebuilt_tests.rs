@@ -187,11 +187,11 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
 
     for k in ["toolbar", "btn_save", "btn_icon", "btn_label", "thumb", "trunc_title", "status", "status_text"] {
         let i = idx_of(&strict, k);
-        assert!(strict.core().paint.keep.clean[i], "rebuilt unchanged node {k:?} must be clean");
+        assert!(strict.core().paint.keep.scan_flag(i, SCAN_CLEAN), "rebuilt unchanged node {k:?} must be clean");
     }
-    assert!(!strict.core().paint.keep.clean[idx_of(&strict, "badge_shape")], "freshly allocated Shape must repaint");
-    assert!(!strict.core().paint.keep.clean[idx_of(&strict, "counter_text")], "changed counter_text must repaint");
-    assert!(!strict.core().paint.keep.clean[idx_of(&strict, "body")], "parent of changed node must repaint");
+    assert!(!strict.core().paint.keep.scan_flag(idx_of(&strict, "badge_shape"), SCAN_CLEAN), "freshly allocated Shape must repaint");
+    assert!(!strict.core().paint.keep.scan_flag(idx_of(&strict, "counter_text"), SCAN_CLEAN), "changed counter_text must repaint");
+    assert!(!strict.core().paint.keep.scan_flag(idx_of(&strict, "body"), SCAN_CLEAN), "parent of changed node must repaint");
 
     let toolbar_i = idx_of(&strict, "toolbar");
     let toolbar_len = strict.core().paint.keep.end[toolbar_i] as usize - toolbar_i;
@@ -408,12 +408,12 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
         assert_paint_matches(&copy, &fresh, label);
         if strict.core().paint.keep.on {
             assert!(
-                !strict.core().paint.keep.clean[idx_of(&strict, changed_key)],
+                !strict.core().paint.keep.scan_flag(idx_of(&strict, changed_key), SCAN_CLEAN),
                 "{label}: changed node {changed_key:?} must repaint",
             );
             if expect_anchor_clean {
                 assert!(
-                    strict.core().paint.keep.clean[idx_of(&strict, "steady_anchor")],
+                    strict.core().paint.keep.scan_flag(idx_of(&strict, "steady_anchor"), SCAN_CLEAN),
                     "{label}: untouched steady_anchor must stay clean",
                 );
             }
@@ -597,7 +597,7 @@ fn scoped_focus_invalidation_keeps_unrelated_subtrees_and_repaints_all_focus_dep
         fresh.frame(dt);
         let side_i = idx_of(strict, "sidebar");
         assert!(strict.core().paint.keep.on, "{label}: PaintKeep must stay enabled across focus change");
-        assert!(strict.core().paint.keep.clean[side_i], "{label}: unrelated sidebar subtree must stay clean");
+        assert!(strict.core().paint.keep.scan_flag(side_i, SCAN_CLEAN), "{label}: unrelated sidebar subtree must stay clean");
         #[cfg(debug_assertions)]
         assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: strict check mismatch");
         assert_paint_matches(copy, fresh, label);

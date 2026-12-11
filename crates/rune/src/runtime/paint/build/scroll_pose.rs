@@ -152,6 +152,7 @@ pub(super) struct ScrollPoseY {
 pub(super) fn resolve_scroll_pose_y(
     scene: &rune_motion::Scene,
     id: rune_motion::NodeId,
+    exact_override: Option<rune_motion::Rect>,
     r_exact: [f32; 4],
     raw_edges_px: [f32; 4],
     dxy: [f32; 2],
@@ -196,8 +197,11 @@ pub(super) fn resolve_scroll_pose_y(
     if !want_scroll && !want_off {
         return fallback();
     }
-    let Some(exact) = scene.exact_rect(id) else { return fallback() };
-    let y0_raw = scene.exact_y_f64(id).unwrap_or_else(|| f64::from(exact.y));
+    let Some(exact) = exact_override.or_else(|| scene.exact_rect(id)) else { return fallback() };
+    let y0_raw = exact_override
+        .map(|r| f64::from(r.y))
+        .or_else(|| scene.exact_y_f64(id))
+        .unwrap_or_else(|| f64::from(exact.y));
     let h_raw = if row_h >= 0.0 { f64::from(row_h) } else { f64::from(exact.h) };
     if !want_scroll {
         if !unscaled {
@@ -344,4 +348,104 @@ pub(super) fn paint_exact_rect(
         (px[1], px[3]) = (u0 + rigid_px_y, u1 + rigid_px_y);
     }
     px
+}
+
+impl RuntimeCore {
+    /// Updates inherited continuous rigid-translation glide state (`next_cold.rigid_corr` /
+    /// `next_cold.rigid_gliding`) for scroll viewports and growth stacks so all descendants
+    /// share one uniform sub-pixel shift while moving and ease smoothly onto `round(rigid)` at rest.
+    pub(super) fn step_node_rigid_glide(
+        &mut self,
+        i: usize,
+        pcold: &InhCold,
+        next_cold: &mut InhCold,
+        next_rigid: [f32; 2],
+        s: f32,
+    ) {
+        let n = &self.tree.nodes[i];
+        let is_scroll = n.scroll.is_some() || n.scroll_axes.x();
+        let is_growth = n.growth.is_some();
+        if !is_scroll && !is_growth {
+            return;
+        }
+        let id = n.id;
+        let raw = [
+            pixel_snap::quantize_px(next_rigid[0] * s),
+            quantize_rigid_y(
+                next_rigid[1],
+                next_cold.scroll_rigid_err,
+                next_cold.snap_phase,
+                next_cold.snap_phase_err,
+                s,
+            ),
+        ];
+        if is_scroll
+            && let Some(st) = self.scroll.scrolls.get(&id)
+        {
+            let stack_moving = self.motion.has_active_growth
+                && self.scroll_stack(i).is_some_and(|ci| {
+                    self.motion.stacks.get(&self.tree.nodes[ci].id).is_some_and(|stack| {
+                        stack.moving || stack.growing || stack.slides.shifts().next().is_some()
+                    })
+                });
+            let touch_y = self
+                .pointer
+                .touch_scroll()
+                .is_some_and(|ts| ts.id() == id && !ts.horizontal());
+            let touch_x = self
+                .pointer
+                .touch_scroll()
+                .is_some_and(|ts| ts.id() == id && ts.horizontal());
+            let y_driven = n.scroll.is_some()
+                && (matches!(
+                    st.mode,
+                    scroll_mode::ScrollMode::Wheel { .. }
+                        | scroll_mode::ScrollMode::Glide { .. }
+                        | scroll_mode::ScrollMode::Momentum { .. }
+                ) || (st.pinned() && stack_moving)
+                    || st.slack.height() != 0.0
+                    || touch_y);
+            let x_driven = n.scroll_axes.x()
+                && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
+            let hand_y = st.mode.hand().scrolling || st.mode.hand().direct;
+            let reflow_only_y = !y_driven
+                && !hand_y
+                && !stack_moving
+                && self.scene.store().active_len() == 0;
+            let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
+            let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                id,
+                raw,
+                [x_driven, y_driven],
+                [false, reflow_only_y],
+                !fingers_held,
+            );
+            for a in 0..2 {
+                if gliding[a] {
+                    next_cold.rigid_corr[a] = corr[a];
+                    next_cold.rigid_gliding[a] = true;
+                } else if !pcold.rigid_gliding[a] {
+                    next_cold.rigid_corr[a] = 0.0;
+                    next_cold.rigid_gliding[a] = false;
+                }
+            }
+        }
+        if is_growth && !next_cold.rigid_gliding[1] {
+            let stack_moving = self.motion.has_active_growth
+                && self.motion.stacks.get(&id).is_some_and(|stack| {
+                    stack.moving || stack.growing || stack.slides.shifts().next().is_some()
+                });
+            let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                id,
+                raw,
+                [false, stack_moving],
+                [false, false],
+                true,
+            );
+            if gliding[1] {
+                next_cold.rigid_corr[1] = corr[1];
+                next_cold.rigid_gliding[1] = true;
+            }
+        }
+    }
 }

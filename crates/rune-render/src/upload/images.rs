@@ -1,13 +1,10 @@
 //! Image-atlas GPU uploads, page pruning, and oversized GPU instance-buffer shrinking.
 
 use rune_image::pixels::ImageAtlas;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::Instance;
-use crate::{Renderer, pipelines};
+use crate::{Instance, Renderer, pipelines};
 
 /// Minimum byte floor when shrinking `Renderer::instances` (256 instances = 32 KiB, matching
 /// initial capacity).
-#[cfg(not(target_arch = "wasm32"))]
 const INSTANCE_BUFFER_MIN_BYTES: u64 = 256 * std::mem::size_of::<Instance>() as u64;
 
 impl Renderer {
@@ -35,6 +32,8 @@ impl Renderer {
         let staging = self.uploads.staging(device, queue);
         if staging.lost() != self.uploads.lost.1 {
             self.uploads.lost.1 = staging.lost();
+            self.uploads.block_images.textures.clear();
+            self.uploads.block_images.keys.clear();
             images.invalidate();
         }
         let mut dropped_or_replaced = false;
@@ -46,11 +45,13 @@ impl Renderer {
             }
         }
         self.images.resize_with(images.pages.len(), || None);
+        self.uploads.block_images.mip_levels.resize(images.pages.len(), 0);
+        self.uploads.block_images.keys.resize(images.pages.len(), None);
         self.layers.resize_image_versions(images.pages.len());
         for index in 0..images.pages.len() {
-            let (active, width, height) = {
+            let (active, width, height, block_meta) = {
                 let page = &images.pages[index];
-                (page.is_active(), page.width, page.height)
+                (page.is_active(), page.width, page.height, page.block_meta())
             };
             // A page past the device's largest texture (placed before this renderer said its limit)
             // draws nothing rather than failing validation.
@@ -61,10 +62,23 @@ impl Renderer {
                     self.layers.bump_image_page_content(index);
                     dropped_or_replaced = true;
                 }
+                self.uploads.block_images.mip_levels[index] = 0;
+                self.uploads.block_images.keys[index] = None;
                 images.clear_page_uploads(index);
                 continue;
             }
-            let recreated = self.images[index].as_ref().is_none_or(|(t, _)| t.width() != width || t.height() != height);
+            if let Some(meta) = block_meta {
+                self.upload_block_page(device, queue, images, index, meta, &mut dropped_or_replaced);
+                continue;
+            }
+            if self.uploads.block_images.keys[index].take().is_some() {
+                let prev = self.images[index].take();
+                dropped_or_replaced |= prev.is_some();
+                self.uploads.block_images.mip_levels[index] = 0;
+            }
+            let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
+                t.width() != width || t.height() != height || t.format() != wgpu::TextureFormat::Rgba8UnormSrgb
+            });
             let mut force_full = recreated;
             if recreated {
                 let prev = self.images[index].take();
@@ -74,13 +88,15 @@ impl Renderer {
                     && let Some((old, _)) = &prev
                     && old.width() == width
                     && height > old.height()
+                    && old.format() == wgpu::TextureFormat::Rgba8UnormSrgb
                     && images.can_copy_rows_on_grow(index)
                 {
                     staging.copy_texture_rows(old, &texture, old.height());
                     force_full = false;
                 }
-                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
+                let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((texture, bind));
+                self.uploads.block_images.mip_levels[index] = 0;
                 self.layers.bump_image_version(index);
             }
             let texture = &self.images[index].as_ref().unwrap().0;
@@ -90,10 +106,12 @@ impl Renderer {
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             });
             if recreated || uploaded {
+                self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
             }
         }
+        self.prune_block_textures(images);
         if !retain_cpu { images.release_cpu_pages(); }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
         self.refresh_layer_bindings(device);
@@ -101,30 +119,35 @@ impl Renderer {
 
     /// Returns a live `wgpu::Device` handle safe to use during `trim_unused` / `give_back`
     /// (returning `None` when attached host hooks report device loss or terminal failure).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn live_device_for_trim(&self) -> Option<wgpu::Device> {
-        if self.is_host_lost_or_terminal_failed() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_host_lost_or_terminal_failed() {
+                return None;
+            }
+            if let Some(hooks) = &self.host_hooks {
+                let mut out = None;
+                hooks.with_live_device_for_trim(&mut |device| out = Some(device.clone()));
+                return out;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.host_hooks.as_ref().is_some_and(|h| h.is_lost()) {
             return None;
         }
-        if let Some(hooks) = &self.host_hooks {
-            let mut out = None;
-            hooks.with_live_device_for_trim(&mut |device| out = Some(device.clone()));
-            out
-        } else {
-            self.uploads.device.clone()
-        }
+        self.uploads.device.clone()
     }
 
     /// Recreates `self.instances` at a smaller power-of-two byte size when its capacity is at
     /// least 4x `used_bytes.max(INSTANCE_BUFFER_MIN_BYTES)`, forgetting the upload baseline,
     /// cached loop units, and any armed retained pose so the next `prepare` repopulates cleanly.
-    #[cfg(not(target_arch = "wasm32"))]
     fn shrink_instance_buffer_if_oversized(&mut self, used_bytes: u64) -> bool {
         let Some(device) = self.live_device_for_trim() else { return false };
         let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
         let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
         if wide_shrunk || compact_shrunk {
             self.forget_instances();
+            #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
             self.disarm_pose();
         }
@@ -135,27 +158,27 @@ impl Renderer {
     /// clears drawn instance counts/batches, and shrinks an oversized GPU instance buffer back to
     /// its floor. Returns whether any texture was held. The next `upload_images` recreates
     /// textures for pages still present in `ImageAtlas`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
         self.count = 0;
-        if self.compact_glyphs.reset_to_inactive() {
-            self.forget_instances();
-        }
+        self.reset_compact_glyphs_to_inactive();
         self.image_batches.clear();
         self.effects.clear();
         let shrunk = self.shrink_instance_buffer_if_oversized(0);
-        let had_slots = !self.images.is_empty();
+        let had_slots = !self.images.is_empty() || !self.uploads.block_images.textures.is_empty();
         if had_slots || had {
             self.images.clear();
+            self.uploads.block_images.mip_levels.clear();
+            self.uploads.block_images.keys.clear();
+            self.uploads.block_images.textures.clear();
             self.layers.clear_images();
             if had { self.layers.bump_image_content_gen(); }
         }
-        #[cfg(feature = "alloc-sites")]
+        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         if had_slots || had || shrunk {
             self.report_pools();
         }
-        #[cfg(not(feature = "alloc-sites"))]
+        #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
         let _ = shrunk;
         had
     }
@@ -165,7 +188,6 @@ impl Renderer {
     /// instance buffer (4x hysteresis). Releases layer image bind groups only for dropped slots so
     /// unaffected targets stay bound and no freed texture is held. Returns whether any GPU image
     /// texture was dropped.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn prune_images(&mut self, images: &ImageAtlas) -> bool {
         // Trim quiet CPU compact-glyph delta shadows independently of live GPU device availability.
         self.trim_compact_glyph_cpu_shadow(Some(rune_core::time::now()));
@@ -176,27 +198,38 @@ impl Renderer {
         if changed {
             dropped = self.images[images.pages.len()..].iter().any(Option::is_some);
             self.images.truncate(images.pages.len());
+            self.uploads.block_images.mip_levels.truncate(images.pages.len());
+            self.uploads.block_images.keys.truncate(images.pages.len());
             self.layers.resize_image_versions(images.pages.len());
         }
         for (index, (slot, page)) in self.images.iter_mut().zip(&images.pages).enumerate() {
-            if (!page.is_active()
-                || slot.as_ref().is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height))
-                && slot.take().is_some()
-            {
+            let mismatch = if let Some(meta) = page.block_meta() {
+                !page.is_active()
+                    || self.uploads.block_images.keys.get(index).copied().flatten()
+                        != Some((meta.source_id, meta.mip_level, meta.generation))
+            } else {
+                !page.is_active()
+                    || self.uploads.block_images.keys.get(index).copied().flatten().is_some()
+                    || slot.as_ref().is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height)
+            };
+            if mismatch && slot.take().is_some() {
+                if let Some(m) = self.uploads.block_images.mip_levels.get_mut(index) { *m = 0; }
+                if let Some(k) = self.uploads.block_images.keys.get_mut(index) { *k = None; }
                 self.layers.clear_image_version(index);
                 dropped = true;
                 changed = true;
             }
         }
+        self.prune_block_textures(images);
         if changed {
             self.layers.prune_stale_image_bindings();
             self.layers.bump_image_content_gen();
         }
-        #[cfg(feature = "alloc-sites")]
+        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         if changed || shrunk {
             self.report_pools();
         }
-        #[cfg(not(feature = "alloc-sites"))]
+        #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
         let _ = shrunk;
         dropped
     }
@@ -208,14 +241,17 @@ impl Renderer {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn image_texture_count(&self) -> usize {
-        self.images.iter().flatten().count()
+        let mut count = 0usize;
+        self.for_each_unique_image_texture(|_, _| count += 1);
+        count
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn image_texture_bytes(&self) -> u64 {
-        self.images.iter().flatten().map(|(t, _)| {
-            u64::from(t.width()) * u64::from(t.height())
-                * u64::from(t.format().block_copy_size(None).unwrap_or(4))
-        }).sum()
+        let mut total = 0u64;
+        self.for_each_unique_image_texture(|_, t| {
+            total += crate::residency::texture_logical_bytes(t);
+        });
+        total
     }
 }

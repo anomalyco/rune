@@ -159,7 +159,7 @@ impl RuntimeCore {
             if reports.is_empty() { break; }
             let mut changed = false;
             for (path, range) in reports {
-                changed |= self.run_action(app, Action::VisibleRows(path, range), None, &mut scratch_tx).ran;
+                changed |= self.run_action(app, Action::VisibleRows(path, range), None, None, &mut scratch_tx).ran;
             }
             if !changed || !self.layout_feedback_open() { break; }
             self.count_layout_echo(true, false);
@@ -170,7 +170,9 @@ impl RuntimeCore {
             } else {
                 tx.commit
             };
-            let mut follow_tx = Tx { commit, unprompted: tx.unprompted, ..Tx::default() };
+            let preserve_scroll_slack = tx.preserve_scroll_slack
+                || (commit == Commit::Instant && commits0 > 0 && !tx.commit.lands() && tx.commit != Commit::Instant);
+            let mut follow_tx = Tx { commit, preserve_scroll_slack, unprompted: tx.unprompted, ..Tx::default() };
             self.commit.set_state_unchanged(false);
             self.commit_for(app, &follow_tx, CommitWhy::LAYOUT);
             self.apply_keeps(app);

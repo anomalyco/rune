@@ -217,6 +217,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn set_layer_drop_shadows(&mut self, shadows: &[LayerDropShadowDraw]) {
+        self.core.set_layer_drop_shadows(shadows);
+    }
+
+    #[inline]
     pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
         self.core.set_backdrop_filters(filters);
     }
@@ -502,7 +507,6 @@ impl Renderer {
         self.core.clear_layer_cache_tags();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn give_back(
         &mut self,
@@ -520,7 +524,6 @@ impl Renderer {
         rune_render::RendererCore::clear_dx12_shader_cache(device)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn drop_shader_modules(&mut self) {
@@ -534,7 +537,7 @@ impl Renderer {
         self.core.release_pipeline_cache();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trim_unused(
         &mut self,
@@ -544,13 +547,12 @@ impl Renderer {
         self.core.trim_unused(resident, images);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn trim_uploads(&self) {
         self.core.trim_uploads();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn has_oversized_uploads_in_flight(&self) -> bool {
         self.core.has_oversized_uploads_in_flight()

@@ -810,3 +810,15 @@ fn reduced_motion_lands_a_finite_slide_unless_it_is_essential() {
     landed.finish();
     assert_eq!(landed.offset(0.25, true), Some([2.0, 0.0]), "an explicit settle still lands it");
 }
+
+#[test]
+fn set_enabled_snap_lands_amplitude_immediately_without_cooling_tail() {
+    let mut track = LoopTrack::new(LoopSpec::scale(1.0, 0.0, 0.8, 1.2), 0.0);
+    assert!(track.active(0.25));
+    track.set_enabled(false, 0.25, true);
+    assert!(!track.active(0.25), "snapped disable must settle amplitude to 0 immediately");
+    assert_eq!(track.scale(0.25, false), Some(1.0));
+
+    track.set_enabled(true, 0.30, true);
+    assert!(track.active(0.30), "snapped re-enable must restore amplitude to 1 immediately");
+}

@@ -159,7 +159,7 @@ fn pixels_update_size_change_clear_and_reload_repaint_cleanly() {
         (y * page.width as usize + x) * 4
     };
     let img_page = copy.core().instances.iter().filter(|q| q.params[1] == KIND_IMAGE).nth(1).unwrap().params[0] as usize;
-    assert_eq!(&copy.core().images.pages[img_page].data[slot_off..slot_off + 4], &[0, 255, 0, 255]);
+    assert_eq!(&copy.core().images.pages[img_page].data()[slot_off..slot_off + 4], &[0, 255, 0, 255]);
 
     // Next frame copies the whole panel again.
     step(&mut strict, &mut copy, &mut fresh, "copy resumes after same-size update");

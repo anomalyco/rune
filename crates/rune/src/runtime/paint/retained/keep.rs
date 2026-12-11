@@ -77,6 +77,17 @@ impl RetainedKeepState {
         self.node_unpainted = false;
     }
 
+    /// Clears current-frame retained keep buffers before a same-frame retry pass without touching
+    /// `prev_*`.
+    pub(in crate::runtime::paint) fn clear_cur(&mut self) {
+        self.cur_slots.clear();
+        self.cur_hits.clear();
+        self.cur_wheel.clear();
+        self.cur_help.clear();
+        self.cur_overlay.clear();
+        self.node_unpainted = false;
+    }
+
     /// Marks that the node currently being painted omitted lines or imagery in an active scrollable
     /// retained capture so it repaints next frame and keeps `PaintedCoverage` exact.
     #[inline]

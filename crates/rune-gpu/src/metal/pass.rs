@@ -20,7 +20,7 @@ use super::binding::{BoundGroup, StageSlots, StoreCache, recycle_pass_keep};
 use super::compute::PassBindings;
 use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
-use super::pipeline::{PipelineRaw, vertex_slot};
+use super::pipeline::{CompactColorTargets, PipelineRaw, vertex_slot};
 use super::query;
 use super::resource::BufferRaw;
 use super::store::Store;
@@ -156,6 +156,7 @@ pub(crate) struct MetalPass {
     /// `None` when any attachment/query set was invalid or Metal returned `nil` for the encoder.
     raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
     context: PassContext,
+    compact_xr: CompactColorTargets,
     keep: Keep,
     pipeline: Option<Arc<PipelineRaw>>,
     pipeline_invalid: bool,
@@ -184,18 +185,19 @@ pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, PassContext::default(), Keep::default(), None)
+        Self::new(rec, None, PassContext::default(), [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS], Keep::default(), None)
     }
 
     fn new(
         rec: Arc<Mutex<Rec>>,
         raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
         context: PassContext,
+        compact_xr: CompactColorTargets,
         keep: Keep,
         occlusion: Option<Box<OcclusionTracker>>,
     ) -> Self {
         MetalPass {
-            rec, raw, context, keep, pipeline: None, pipeline_invalid: false,
+            rec, raw, context, compact_xr, keep, pipeline: None, pipeline_invalid: false,
             raster: RasterState::default(), bindings: PassBindings::new(),
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0, vertex_invalid: 0,
             bind_state: PassBindState::default(), occlusion,
@@ -416,7 +418,7 @@ impl MetalPass {
     pub(super) fn set_pipeline_raw(&mut self, next: &Arc<PipelineRaw>) {
         if self.raw.is_none() { return }
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
-        let Some(state) = &next.state else {
+        let Some(state) = next.state_for_target(|| self.rec.lock().shared_arc(), self.compact_xr) else {
             self.pipeline_invalid = true;
             if let Some(prev) = self.pipeline.take() { self.reset_pipeline_hw(&prev); }
             return;
@@ -435,7 +437,7 @@ impl MetalPass {
             enc.setDepthStencilState(Some(ds));
             enc.setDepthBias_slopeScale_clamp(bias.constant as f32, bias.slope_scale, bias.clamp);
         }
-        enc.setRenderPipelineState(state);
+        enc.setRenderPipelineState(&state);
         let diff = self.raster.transition(RasterState {
             cull: next.cull,
             winding: next.winding,

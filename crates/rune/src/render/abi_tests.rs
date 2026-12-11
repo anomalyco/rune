@@ -794,7 +794,7 @@ fn shader_consts_and_clip_radii_invariants() {
     assert_eq!(sc::IMAGE_FLAG_PREMULTIPLIED, 1);
     assert_eq!(sc::IMAGE_FLAG_TINT, 2);
     assert_eq!(sc::IMAGE_FLAG_NEAREST, 4);
-    assert_eq!(sc::IMAGE_FLAG_DISPLAY_P3, 8);
+    assert_eq!((sc::IMAGE_FLAG_DISPLAY_P3, sc::IMAGE_FLAG_LINEAR, sc::IMAGE_FLAG_BT2020), (8, 16, 32));
     assert_eq!(sc::IMAGE_WRAP_EXTEND, 2);
     assert_eq!(sc::IMAGE_WRAP_REPEAT, 3);
     assert_eq!(sc::IMAGE_WRAP_MIRROR, 4);

@@ -761,8 +761,9 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
             "crates/rune/Cargo.toml default must keep `{opt_in}` opt-in: {rune_default}"
         );
     }
-    assert!(rune.contains("audio-decode = [\"rune-media/audio-decode\"]"));
-    assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media/ogg-audio\"]"));
+    assert!(rune.contains("media = [\"dep:rune-media\", \"rune-render/media\"]"));
+    assert!(rune.contains("audio-decode = [\"media\", \"rune-media?/audio-decode\"]"));
+    assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media?/ogg-audio\"]"));
     assert!(rune.contains("woff2 = [\"rune-text/woff2\"]"));
 
     let media = include_str!("../../../rune-media/Cargo.toml").replace("\r\n", "\n");

@@ -6,9 +6,11 @@ use rune::machine::Effects;
 use rune::time::Instant;
 
 use crate::ui::lifecycle::{CaptureLease, PanelEffect, PanelEvent, PanelLifecycle, step_lifecycle};
-use crate::ui::observer::{PerfProcessFeed, SelfDraw, WakeSlot};
+use crate::ui::observer::{
+    PerfProcessFeed, SelfDraw, WakeSlot, active_budget_ms, extract_published_host_spans,
+};
 use crate::ui::ring::{CeilEvent, base_ceil_for_budget, step_ceil};
-use crate::ui::snapshot::{dur_ms, project_snapshot_with_origin};
+use crate::ui::snapshot::project_snapshot_with_origin;
 use crate::{Capture, Control};
 
 use super::{PanelPollOutcome, PerfPanelState};
@@ -87,11 +89,11 @@ impl PerfPanelState {
     /// Releases the [`crate::SamplingLease`] immediately on [`Control::Freeze`] and re-acquires it on
     /// [`Control::Resume`] / [`Control::Arm`] while visible.
     pub fn control(&mut self, cmd: Control, at: Instant, feed: &PerfProcessFeed) {
-        let (capture_after, next_fp) = {
+        let (capture_after, next_fp, next_spans) = {
             let mut core = self.observer.core.borrow_mut();
             core.monitor.control(cmd, at);
             if cmd == Control::Clear {
-                let base = base_ceil_for_budget(dur_ms(core.config.work_budget) as f32);
+                let base = base_ceil_for_budget(active_budget_ms(&core));
                 core.live_ring.clear();
                 step_ceil(&mut core.ceil_state, CeilEvent::Clear { base_ceil: base });
             }
@@ -100,9 +102,11 @@ impl PerfPanelState {
             }
             core.raw_gen = core.raw_gen.wrapping_add(1);
             let snap = core.monitor.snapshot(at);
-            (snap.capture(), snap.fast_paths().map(Rc::new))
+            let spans = extract_published_host_spans(&core.monitor, at).map(Rc::new);
+            (snap.capture(), snap.fast_paths().map(Rc::new), spans)
         };
         self.fast_paths = next_fp;
+        self.host_spans = next_spans;
         let entering_frozen = capture_after == Capture::Frozen
             && matches!(
                 self.lifecycle,
@@ -218,7 +222,7 @@ impl PerfPanelState {
                         } => retained_process.clone(),
                         _ => feed.metrics(),
                     };
-                    let (snap, next_fp, raw_gen) = {
+                    let (snap, next_fp, next_spans, raw_gen) = {
                         let core = self.observer.core.borrow();
                         let s = project_snapshot_with_origin(
                             &core.monitor,
@@ -229,7 +233,8 @@ impl PerfPanelState {
                             process,
                         );
                         let fp = core.monitor.snapshot(now).fast_paths().map(Rc::new);
-                        (Rc::new(s), fp, core.raw_gen)
+                        let spans = extract_published_host_spans(&core.monitor, now).map(Rc::new);
+                        (Rc::new(s), fp, spans, core.raw_gen)
                     };
                     let unchanged_settle = only_settle
                         && matches!(
@@ -243,6 +248,7 @@ impl PerfPanelState {
                         step_lifecycle(&mut self.lifecycle, PanelEvent::SettleNoChange)
                     } else {
                         self.fast_paths = next_fp;
+                        self.host_spans = next_spans;
                         self.observer.flush_live_chart_pace(now);
                         outcome.changed = true;
                         step_lifecycle(

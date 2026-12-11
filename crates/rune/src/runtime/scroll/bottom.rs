@@ -52,7 +52,20 @@ const WAITED: SlackPhase = SlackPhase::Held { grew_at: f64::NEG_INFINITY };
 impl Slack {
     pub(in crate::runtime) fn height(&self) -> f32 { self.track.h }
 
-    pub(in crate::runtime) fn moving(&self) -> bool { self.track.h != 0.0 || self.stepped }
+    pub(in crate::runtime) fn moving(&self) -> bool {
+        (self.track.h != 0.0 && matches!(self.phase, SlackPhase::Closing)) || self.stepped
+    }
+
+    /// Animation-time instant (`self.t`) when a resting `SlackPhase::Held` wait expires and
+    /// transitions to `SlackPhase::Closing`, if any.
+    pub(in crate::runtime) fn hold_wake_at(&self) -> Option<f64> {
+        match self.phase {
+            SlackPhase::Held { grew_at } if self.track.h > 0.0 && grew_at.is_finite() => {
+                Some(grew_at + SLACK_WAIT)
+            }
+            _ => None,
+        }
+    }
 
     /// No slack, in a window of this size.
     pub(in crate::runtime) fn landed(window: (f32, f32)) -> Slack { Slack { window, ..Slack::default() } }
@@ -106,7 +119,7 @@ impl Slack {
                 self.phase = SlackPhase::Held { grew_at: now };
                 self.track.v = 0.0;
             }
-            if let SlackPhase::Held { grew_at } = self.phase && now - grew_at >= SLACK_WAIT {
+            if let SlackPhase::Held { grew_at } = self.phase && now + 1e-6 >= grew_at + SLACK_WAIT {
                 self.phase = SlackPhase::Closing;
                 self.track.age = 0.0;
                 self.track.v = 0.0;
@@ -128,6 +141,14 @@ impl Slack {
 }
 
 impl ScrollState {
+    /// Lands any active bottom slack when an explicit programmatic target moves off `self.max`.
+    #[inline]
+    pub(in crate::runtime) fn drop_slack_away_from_end(&mut self, to: f64) {
+        if to < self.max - 1e-6 {
+            self.slack = Slack::landed(self.slack.window);
+        }
+    }
+
     /// Folds the slack into `self.offset` as far as the content reaches, so the rows stay where
     /// they are drawn while a hand or an app moves them, instead of the slack closing under
     /// them. Room held past the end stays as slack: a reader inside it still shows the bottom.
@@ -312,7 +333,10 @@ impl RuntimeCore {
             .reduce(f64::max)?;
         let short = f64::from(n.target[3]) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
-        let end = st.collapse_tail_end(st.laid()).unwrap_or(f64::INFINITY);
+        let stack_growing = st.laid().is_some() && self.viewport_growing(i);
+        let end = st
+            .collapse_tail_end(st.laid(), stack_growing)
+            .unwrap_or(f64::INFINITY);
         if st.held && (short <= 0.5 || lag - short >= -0.5) {
             Some(self.scroll_overflow(i).min(end) + lag)
         } else if st.max > 0.0 {
@@ -378,10 +402,57 @@ impl RuntimeCore {
         Some(f64::from((top - self.tree.nodes[c].target[1]) - (bottom - self.tree.nodes[i].target[3])))
     }
 
+    /// Earliest animation-time instant (`self.t`) when any live, visible, pinned `stick_bottom`
+    /// viewport's `SlackPhase::Held` wait expires and starts closing.
+    pub(in crate::runtime) fn slack_hold_wake_at(&self) -> Option<f64> {
+        if !self.frame.live.visible() || self.reduced_motion || self.time_scale <= 0.0 {
+            return None;
+        }
+        let touch = self.pointer.touch_scroll();
+        let mut earliest: Option<f64> = None;
+        for (&id, st) in &self.scroll.scrolls {
+            if !st.pinned() || st.slack.moving() {
+                continue;
+            }
+            let Some(at) = st.slack.hold_wake_at().filter(|&at| at > self.t) else {
+                continue;
+            };
+            let Some(&i) = self.tree.node_index.get(&id) else {
+                continue;
+            };
+            let n = &self.tree.nodes[i];
+            let Some(sp) = n.scroll else { continue };
+            if !sp.stick_bottom
+                || !n.scroll_axes.y()
+                || n.hidden()
+                || self.subtree_exiting(i)
+                || n.instant_changes()
+            {
+                continue;
+            }
+            if !matches!(
+                scroll_touch::TouchScroll::hold_for(touch, id, false),
+                scroll_touch::TouchHold::None
+            ) {
+                continue;
+            }
+            let Some(c) = self.scroll_content(i) else { continue };
+            if self.tree.nodes[c].instant_changes()
+                || self.tree.nodes[c].growth.is_none()
+                || !self.motion.stacks.contains_key(&self.tree.nodes[c].id)
+                || self.scene.presented(id).is_none()
+            {
+                continue;
+            }
+            earliest = Some(earliest.map_or(at, |prev| prev.min(at)));
+        }
+        earliest
+    }
+
     /// Steps stick-to-bottom viewport `i`'s `Slack` after its offset. Returns whether any is left.
     pub(in crate::runtime) fn step_slack(&mut self, i: usize, dt: f32) -> bool {
         let id = self.tree.nodes[i].id;
-        if self.scroll.scrolls.get(&id).is_some_and(|st| !st.pinned() && !st.slack.moving()) {
+        if self.scroll.scrolls.get(&id).is_some_and(|st| !st.pinned() && st.slack.height() == 0.0 && !st.slack.moving()) {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.slack.edges = None;
                 st.slack.follow = false;
@@ -391,7 +462,10 @@ impl RuntimeCore {
         // `Tx::follow_edge` ends once the viewport's frame rests, even off its layout (under a
         // moved ancestor), or once its edges reach their layout.
         let frame_moving = self.scene.store().is_animating(id, prop::FRAME);
-        let Some(c) = self.scroll_content(i) else { return false };
+        let Some(c) = self.scroll_content(i) else {
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.slack = Slack::landed(st.slack.window); }
+            return false;
+        };
         let instant = self.reduced_motion || self.tree.nodes[i].instant_changes() || self.tree.nodes[c].instant_changes();
         let stack = self.tree.nodes[c].growth.as_deref().copied().and_then(|spec| Some((spec, self.motion.stacks.get_mut(&self.tree.nodes[c].id)?)));
         let view = self.scene.presented(id).map(|p| p.rect.edges());

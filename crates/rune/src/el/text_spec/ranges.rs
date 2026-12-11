@@ -157,6 +157,9 @@ impl TextSpec {
         }
         self.content = content;
         self.set_input_plain_content(false);
+        if let Some(cold) = self.cold.get_mut_if_some() {
+            cold.secure_concealed = false;
+        }
         self.clear_shape();
     }
 
@@ -561,6 +564,7 @@ impl TextSpec {
                 rare.line_height_mode = crate::text::LineHeightMode::Relative;
             }
         }
+        self.cold.secure_concealed = true;
         self.wrap = false;
         self.set_wrap_anywhere(false);
         self.max_lines = 0;

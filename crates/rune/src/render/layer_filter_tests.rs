@@ -226,6 +226,7 @@ fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn filtered_video_and_image_page_match_primitive_source() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};

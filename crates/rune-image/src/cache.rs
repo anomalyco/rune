@@ -14,7 +14,9 @@ use crate::decode::{INLINE_RGBA_PIXELS, Job, JobTarget, decode_later};
 use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
 use crate::image::{Image, Input};
 use crate::pixels::Pixels;
-use crate::{DecodeFailure, ImageError, ImageId, ImageLimits, State, MAX_SIDE};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use crate::Decoded;
+use crate::{DecodeFailure, ImageError, ImageId, ImageLimits, ReloadSpec, State, MAX_SIDE};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::from_url;
 
@@ -245,10 +247,22 @@ impl ImageCache {
         {
             let input = Input::Rgba(width, height, bytes);
             if u64::from(width) * u64::from(height) <= INLINE_RGBA_PIXELS {
-                if let Some(Ok(decoded)) = input.decode_caught(&|| true)
-                    && target.store_mips_if_current(ticket, Arc::new(decoded))
-                {
-                    (self.waker)();
+                match input.decode_caught(&|| true) {
+                    Some(Ok(decoded)) => {
+                        if target.store_mips_if_current(ticket, Arc::new(decoded)) {
+                            (self.waker)();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Image,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                            None,
+                            format!("inline pixel update failed and was dropped: {}", err.error),
+                        );
+                    }
+                    None => {}
                 }
                 return Ok(());
             }
@@ -265,11 +279,22 @@ impl ImageCache {
             let weak = target.downgrade();
             let wake = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let Some(Ok(decoded)) = from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await else {
-                    return;
-                };
-                if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
-                    wake();
+                match from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await {
+                    Some(Ok(decoded)) => {
+                        if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
+                            wake();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Image,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                            None,
+                            format!("web pixel update failed and was dropped: {err}"),
+                        );
+                    }
+                    None => {}
                 }
             });
         }
@@ -323,6 +348,21 @@ impl ImageCache {
         // microseconds, less than handing it to a decoder, and the view that asked for it draws it
         // in the same frame rather than a placeholder first. Decode and finish outside `entries`
         // so the cache lock is never held during mip generation, `Image::finish`, or waking.
+        if let Input::Blocks(_) = &input {
+            drop(entries);
+            let image = Image::new(Arc::new(State::new(id, Pixels::from_url(None, srcset))));
+            if let Some(decoded) = input.decode(&|| true) {
+                image.finish(decoded);
+            }
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+                return Image::new(state);
+            }
+            entries.insert(id, Arc::downgrade(image.state()));
+            drop(entries);
+            (self.waker)();
+            return image;
+        }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if let Input::Rgba(w, h, _) = &input
             && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS
@@ -344,14 +384,20 @@ impl ImageCache {
         let url: Option<Arc<str>> = match &input {
             Input::Url(url, _) => Some(url.as_str().into()),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Input::UrlLimited(limited) => Some(limited.0.as_str().into()),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Input::UrlScaled(scaled) => Some(scaled.0.as_str().into()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::File(path, _) => Some(path.to_string_lossy().into()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Input::FileLimited(limited) => Some(limited.0.to_string_lossy().into()),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileScaled(scaled) => Some(scaled.0.to_string_lossy().into()),
             _ => None,
         };
-        let image = Image::new(Arc::new(State::new(id, Pixels::from_url(url, srcset))));
+        let reload = crate::gpu_only::ReloadInput::from_input(&input)
+            .map(|input| ReloadSpec { input, waker: self.waker.clone() });
+        let image = Image::new(Arc::new(State::new_with_reload(id, Pixels::from_url(url, srcset), reload)));
         entries.insert(id, Arc::downgrade(image.state()));
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -369,57 +415,69 @@ impl ImageCache {
             wasm_bindgen_futures::spawn_local(async move {
                 let alive = || wanted(&weak);
                 if !alive() { return; }
-                let decoded = match input {
-                    Input::Url(url, px) => match from_url::fetch_and_land_in_slices(&url, px, &weak, &alive).await {
-                        Some(res) => res.map_err(DecodeFailure::from),
-                        None => return,
-                    },
-                    Input::UrlScaled(scaled) => {
-                        let (url, max_px, limits) = *scaled;
-                        match from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &weak, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    Input::Encoded(bytes) if browser_decodes(&bytes) => {
-                        match decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
-                        let limits = *limits;
-                        let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
-                        match decode_encoded_in_browser(&bytes, limits, None, allow_anim, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
-                        match decode_encoded_in_browser(&bytes, ImageLimits::new(), Some(max_px), false, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
-                        let limits = *limits;
-                        let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
-                        match decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, &alive).await {
-                            Some(res) => res.map_err(DecodeFailure::from),
-                            None => return,
-                        }
-                    }
-                    input => match input.decode(&alive) {
-                        Some(res) => res,
-                        None => return,
-                    },
-                };
+                let Some(decoded) = decode_input_web(input, &weak, &alive).await else { return };
                 let Some(state) = weak.upgrade() else { return };
                 Image::new(state).finish(decoded);
                 wake();
             });
         }
         image
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) async fn decode_input_web(
+    input: Input,
+    weak: &Weak<State>,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, DecodeFailure>> {
+    match input {
+        Input::Url(url, px) => from_url::fetch_and_land_in_slices(&url, px, weak, alive)
+            .await
+            .map(|res| res.map_err(DecodeFailure::from)),
+        Input::UrlLimited(limited) => {
+            let (url, px, limits) = *limited;
+            from_url::fetch_and_land_with_limits_in_slices(&url, px, limits, weak, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::UrlScaled(scaled) => {
+            let (url, max_px, limits) = *scaled;
+            from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, weak, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::Encoded(bytes) if browser_decodes(&bytes) => {
+            decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
+            let limits = *limits;
+            let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
+            decode_encoded_in_browser(&bytes, limits, None, allow_anim, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
+            decode_encoded_in_browser(&bytes, ImageLimits::new(), Some(max_px), false, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
+            let limits = *limits;
+            let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
+            decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        #[cfg(not(feature = "svg"))]
+        Input::Svg(bytes, px) => {
+            from_url::decode_svg_in_browser("svg", &bytes, px, ImageLimits::new(), alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        input => input.decode(alive),
     }
 }
 

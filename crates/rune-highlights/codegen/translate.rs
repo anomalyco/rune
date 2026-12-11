@@ -63,7 +63,7 @@ pub fn translate(wasm: &[u8]) -> Result<String, String> {
         }
         out.push_str("        _ => trap(),\n    }\n}\n\n");
     }
-    out.push_str("}\n\npub use generated::Wasm;\n");
+    out.push_str("}\n\npub(crate) use generated::Wasm;\n");
     Ok(out)
 }
 

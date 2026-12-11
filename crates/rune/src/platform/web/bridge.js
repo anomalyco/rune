@@ -1,5 +1,9 @@
 // Browser text services and semantic DOM accessibility mirror.
 const coarse = () => matchMedia('(pointer: coarse)').matches;
+const MAX_TOUCH_TIMESTAMPS = 64;
+const TOUCH_RING_MASK = MAX_TOUCH_TIMESTAMPS - 1;
+// 10 W3C Pointer Events Level 3 telemetry lanes + raw pointerId + timeStamp.
+const TOUCH_SAMPLE_STRIDE = 12;
 export function isMac() { return /Mac|iP/.test(globalThis.navigator?.platform ?? ''); }
 
 // Encodes `navigator.userAgentData.platform`, `navigator.platform`, `navigator.userAgent`, and
@@ -436,7 +440,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         fullScreen: false,
-        touchTimestamps: [], pointerMoveTelemetry: [], lastPointerTelemetry: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
+        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
@@ -474,15 +478,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const ownsTarget = target => ownsBridgeTarget(h, target);
     const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
     const syncMods = event => {
-        const bits = (event.shiftKey ? 1 : 0)
+        const basic = (event.shiftKey ? 1 : 0)
             | (event.ctrlKey ? 2 : 0)
             | (event.altKey ? 4 : 0)
-            | (event.metaKey ? 8 : 0)
-            | (modState(event, 'CapsLock') ? 16 : 0)
-            | (modState(event, 'NumLock') ? 32 : 0)
-            | (modState(event, 'ScrollLock') ? 64 : 0)
-            | (modState(event, 'AltGraph') ? 128 : 0)
-            | (modState(event, 'Hyper') ? 256 : 0);
+            | (event.metaKey ? 8 : 0);
+        const lockBits = event.pointerType === 'touch'
+            ? (h.modBits & ~15)
+            : (modState(event, 'CapsLock') ? 16 : 0)
+                | (modState(event, 'NumLock') ? 32 : 0)
+                | (modState(event, 'ScrollLock') ? 64 : 0)
+                | (modState(event, 'AltGraph') ? 128 : 0)
+                | (modState(event, 'Hyper') ? 256 : 0);
+        const bits = basic | lockBits;
         if (bits === h.modBits) return;
         h.modBits = bits;
         send({
@@ -501,17 +508,25 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // Capture hardware PointerEvent.timeStamp before winit's canvas listeners drop it, so Rune
     // gets real event times for pan velocity, fling hold, and long-press delay compensation
     // without patching vendored winit.
-    const MAX_TOUCH_TIMESTAMPS = 64;
-    const packPointerTelemetry = (item, fallback) => {
+    const writePointerTelemetry = (buf, off, item, fallback) => {
         const pt = item.pointerType || fallback.pointerType || 'mouse';
         const kind = pt === 'touch' ? 1 : pt === 'pen' ? 2 : 0;
         const rawId = typeof item.pointerId === 'number' ? item.pointerId : fallback.pointerId;
         const id = typeof rawId === 'number' && Number.isFinite(rawId) && rawId >= 0 ? rawId : 0;
         if (kind === 0) {
-            return [0, id, Number.NaN, 0, 0, 0, Number.NaN, Number.NaN, Number.NaN, 0];
+            buf[off] = 0;
+            buf[off + 1] = id;
+            buf[off + 2] = Number.NaN;
+            buf[off + 3] = 0;
+            buf[off + 4] = 0;
+            buf[off + 5] = 0;
+            buf[off + 6] = Number.NaN;
+            buf[off + 7] = Number.NaN;
+            buf[off + 8] = Number.NaN;
+            buf[off + 9] = 0;
+            return;
         }
         const rawP = typeof item.pressure === 'number' ? item.pressure : fallback.pressure;
-        const pressure = typeof rawP === 'number' && Number.isFinite(rawP) ? rawP : Number.NaN;
         const rawTx = typeof item.tiltX === 'number' ? item.tiltX : fallback.tiltX;
         const rawTy = typeof item.tiltY === 'number' ? item.tiltY : fallback.tiltY;
         const rawTw = typeof item.twist === 'number' ? item.twist : fallback.twist;
@@ -522,19 +537,36 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const btns = typeof item.buttons === 'number' ? item.buttons : (typeof fallback.buttons === 'number' ? fallback.buttons : 0);
         const eraser = btn === 5 || (btns & 32) !== 0;
         const barrel = kind === 2 && (btn === 2 || (btns & 2) !== 0);
-        const flags = (eraser ? 1 : 0) | (barrel ? 2 : 0);
-        return [
-            kind,
-            id,
-            pressure,
-            typeof rawTx === 'number' && Number.isFinite(rawTx) ? rawTx : 0,
-            typeof rawTy === 'number' && Number.isFinite(rawTy) ? rawTy : 0,
-            typeof rawTw === 'number' && Number.isFinite(rawTw) ? rawTw : 0,
-            typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : Number.NaN,
-            typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : Number.NaN,
-            kind === 2 && typeof rawTp === 'number' && Number.isFinite(rawTp) && rawTp !== 0 ? rawTp : Number.NaN,
-            flags,
-        ];
+        buf[off] = kind;
+        buf[off + 1] = id;
+        buf[off + 2] = typeof rawP === 'number' && Number.isFinite(rawP) ? rawP : Number.NaN;
+        buf[off + 3] = typeof rawTx === 'number' && Number.isFinite(rawTx) ? rawTx : 0;
+        buf[off + 4] = typeof rawTy === 'number' && Number.isFinite(rawTy) ? rawTy : 0;
+        buf[off + 5] = typeof rawTw === 'number' && Number.isFinite(rawTw) ? rawTw : 0;
+        buf[off + 6] = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : Number.NaN;
+        buf[off + 7] = typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : Number.NaN;
+        buf[off + 8] = kind === 2 && typeof rawTp === 'number' && Number.isFinite(rawTp) && rawTp !== 0 ? rawTp : Number.NaN;
+        buf[off + 9] = (eraser ? 1 : 0) | (barrel ? 2 : 0);
+    };
+    const packPointerTelemetry = (item, fallback) => {
+        const out = new Array(10);
+        writePointerTelemetry(out, 0, item, fallback);
+        return out;
+    };
+    const pushTouchSample = (item, fallback) => {
+        let slot;
+        if (h.touchLen < MAX_TOUCH_TIMESTAMPS) {
+            slot = (h.touchHead + h.touchLen) & TOUCH_RING_MASK;
+            h.touchLen++;
+        } else {
+            slot = h.touchHead;
+            h.touchHead = (h.touchHead + 1) & TOUCH_RING_MASK;
+        }
+        const base = slot * TOUCH_SAMPLE_STRIDE;
+        const ring = h.touchRing;
+        writePointerTelemetry(ring, base, item, fallback);
+        ring[base + 10] = typeof fallback.pointerId === 'number' ? fallback.pointerId : Number.NaN;
+        ring[base + 11] = typeof item.timeStamp === 'number' ? item.timeStamp : Number.NaN;
     };
     const recordTouchTimestamp = (isMove, event) => {
         if (event.target !== canvas) return;
@@ -557,10 +589,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // winit routes chorded pointermove (button !== -1) as a button press, not a touch move.
         if (isMove && typeof event.button === 'number' && event.button !== -1) return;
         const coalesced = isMove && typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
-        const items = coalesced && coalesced.length > 0 ? coalesced : [event];
-        for (const item of items) {
-            h.touchTimestamps.push({ id: event.pointerId, ts: item.timeStamp, tel: packPointerTelemetry(item, event) });
-            if (h.touchTimestamps.length > MAX_TOUCH_TIMESTAMPS) h.touchTimestamps.shift();
+        if (coalesced && coalesced.length > 0) {
+            for (let i = 0; i < coalesced.length; i++) {
+                pushTouchSample(coalesced[i], event);
+            }
+        } else {
+            pushTouchSample(event, event);
         }
     };
     const clearPointerEndTimer = pid => {
@@ -4059,15 +4093,37 @@ export function takeTouchTimestamp(h, id) {
 // Pops the oldest captured touch sample for `id`, writing its 10-lane W3C Pointer Events Level 3
 // telemetry vector into `out` (when provided) and returning the clamped timestamp (or NaN).
 export function takeTouchTelemetry(h, id, out) {
-    const idx = h.touchTimestamps.findIndex(entry => entry.id === id);
-    if (idx < 0) {
+    const len = h.touchLen;
+    const ring = h.touchRing;
+    let match = -1;
+    for (let k = 0; k < len; k++) {
+        const slot = (h.touchHead + k) & TOUCH_RING_MASK;
+        if (ring[slot * TOUCH_SAMPLE_STRIDE + 10] === id) {
+            match = k;
+            break;
+        }
+    }
+    if (match < 0) {
         writeTelemetryOut(null, out);
         return Number.NaN;
     }
-    const [entry] = h.touchTimestamps.splice(idx, 1);
-    writeTelemetryOut(entry.tel || null, out);
-    const ts = entry.ts;
-    if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return Number.NaN;
+    const slot = (h.touchHead + match) & TOUCH_RING_MASK;
+    const base = slot * TOUCH_SAMPLE_STRIDE;
+    if (out && out.length >= 10) {
+        for (let i = 0; i < 10; i++) out[i] = ring[base + i];
+    }
+    const ts = ring[base + 11];
+    if (match === 0) {
+        h.touchHead = (h.touchHead + 1) & TOUCH_RING_MASK;
+    } else {
+        for (let k = match; k + 1 < len; k++) {
+            const dst = ((h.touchHead + k) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
+            const src = ((h.touchHead + k + 1) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
+            ring.copyWithin(dst, src, src + TOUCH_SAMPLE_STRIDE);
+        }
+    }
+    h.touchLen = len - 1;
+    if (!Number.isFinite(ts) || ts <= 0) return Number.NaN;
     const now = performance.now();
     return Number.isFinite(now) && now > 0 ? Math.min(ts, now) : ts;
 }
@@ -4866,7 +4922,8 @@ export function destroy(h) {
     disarmMenu(h);
     h.pendingLinkDrag = null;
     h.a11yTouchId = null;
-    h.touchTimestamps.length = 0;
+    h.touchHead = 0;
+    h.touchLen = 0;
     h.pointerMoveTelemetry.length = 0;
     h.lastPointerTelemetry = null;
     h.activeTouchId = null;

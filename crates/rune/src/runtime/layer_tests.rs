@@ -232,6 +232,7 @@ fn dissolve_samples_sequence_opacity_before_selecting_scopes() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn dissolve_adds_direct_primitives_and_native_surfaces_then_clamps_before_opacity() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
@@ -374,6 +375,7 @@ fn single_leaf_groups_keep_the_direct_path_and_springs_stay_live() {
     assert_eq!(rt.stats.commits, commits);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn clipped_single_draw_fades_do_not_allocate_targets() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
@@ -443,6 +445,7 @@ fn opacity_motion_samples_group_alpha_until_the_terminal_frame() {
     assert_eq!(rt.stats.commits, commits);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn isolated_layers_preserve_image_video_and_list_order() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};

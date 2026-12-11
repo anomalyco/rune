@@ -489,7 +489,7 @@ fn send(lines: usize) -> Sent {
     enter(&mut rt);
     let mut ys: Vec<Vec<f32>> = shown.iter().map(|k| vec![before[k][1]]).collect();
     let (mut grew_until, mut frames) = (0, 0);
-    while frames < 600 && (frames < 2 || rt.animating) {
+    while frames < 600 && (frames < 2 || rt.animating || rt.wake_deadline().is_some()) {
         rt.frame(1.0 / 120.0);
         frames += 1;
         if growing(&rt) { grew_until = frames; }
@@ -773,7 +773,7 @@ fn a_send_on_reflow_motion_never_dips() {
         s.rows += 1;
     });
     let mut ys = vec![before];
-    while ys.len() < 400 && (ys.len() < 3 || rt.animating) {
+    while ys.len() < 400 && (ys.len() < 3 || rt.animating || rt.wake_deadline().is_some()) {
         rt.frame(1.0 / 120.0);
         ys.push(rects(&rt)["r38"][1]);
     }
@@ -788,7 +788,7 @@ fn a_send_on_reflow_motion_never_dips() {
         s.rows += 1;
     });
     let mut ys = vec![before];
-    while ys.len() < 400 && (ys.len() < 3 || rt.animating) {
+    while ys.len() < 400 && (ys.len() < 3 || rt.animating || rt.wake_deadline().is_some()) {
         rt.frame(1.0 / 120.0);
         ys.push(rects(&rt)["r38"][1]);
     }
@@ -809,7 +809,7 @@ fn split_frames_and_drawn_layout_follow_slack_to_rest() {
     enter(&mut rt);
     let mut ys = vec![y0];
     let mut frames = 0;
-    while frames < 360 && (frames < 2 || rt.animating) {
+    while frames < 360 && (frames < 2 || rt.animating || rt.wake_deadline().is_some()) {
         rt.frame_split(0.5 / 120.0, 0.5 / 120.0);
         frames += 1;
         let r0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap();

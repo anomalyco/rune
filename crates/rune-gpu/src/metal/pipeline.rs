@@ -3,9 +3,10 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use objc2::rc::Retained;
+use parking_lot::Mutex;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError};
 #[cfg(debug_assertions)]
@@ -21,7 +22,7 @@ use wgpu::naga;
 
 use super::cache::PipelineCache;
 use super::derive::{self, Use};
-use super::format::{try_pixel_format, try_vertex_format};
+use super::format::{compact_pixel_format, try_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw, PipelineLayout};
 use super::resource::{Live, compare};
 use super::shader::{CompileError, CompileErrorKind, Stage, compile};
@@ -36,10 +37,85 @@ pub(crate) struct RenderPipeline {
     pub(super) raw: Arc<PipelineRaw>,
 }
 
+/// Per-color-attachment-slot compact wide-color pixel format overrides for a Metal render pass.
+pub(super) type CompactColorTargets =
+    [Option<crate::CompactWideColorFormat>; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+
+/// Borrowed or retained handle to a compiled `MTLRenderPipelineState`, avoiding retain/release
+/// traffic on the common non-XR and single-slot-0 XR paths while supporting arbitrary MRT caching.
+pub(super) enum PipelineStateRef<'a> {
+    Borrowed(&'a ProtocolObject<dyn MTLRenderPipelineState>),
+    Owned(Obj<dyn MTLRenderPipelineState>),
+}
+
+impl std::ops::Deref for PipelineStateRef<'_> {
+    type Target = ProtocolObject<dyn MTLRenderPipelineState>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(state) => state,
+            Self::Owned(state) => state,
+        }
+    }
+}
+
+/// Lazily compiles and caches per-slot 4-byte `BGR10_XR` / `BGR10_XR_sRGB` Metal pipeline states
+/// for pipelines that target `wgpu::TextureFormat::Rgba16Float` on `Apple3+` devices.
+#[derive(Debug)]
+struct XrSpecializer {
+    descriptor: Mutex<Retained<MTLRenderPipelineDescriptor>>,
+    /// Bit `i` is set when color attachment `i` targeted `wgpu::TextureFormat::Rgba16Float`.
+    rgba16f_mask: u8,
+    /// Fast lock-free cache for `[Some(Bgr10Xr), None, ...]` (only slot 0 is XR).
+    slot0_bgr10_xr: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Fast lock-free cache for `[Some(Bgr10XrSrgb), None, ...]` (only slot 0 is XR).
+    slot0_bgr10_xr_srgb: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Cache for arbitrary per-slot MRT combinations (e.g. slot 1 XR or multiple XR slots).
+    other: Mutex<Vec<(CompactColorTargets, Option<Obj<dyn MTLRenderPipelineState>>)>>,
+}
+
+impl XrSpecializer {
+    fn new(descriptor: Retained<MTLRenderPipelineDescriptor>, rgba16f_mask: u8) -> Self {
+        Self {
+            descriptor: Mutex::new(descriptor),
+            rgba16f_mask,
+            slot0_bgr10_xr: OnceLock::new(),
+            slot0_bgr10_xr_srgb: OnceLock::new(),
+            other: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn compile(&self, shared: &Shared, key: CompactColorTargets) -> Option<Obj<dyn MTLRenderPipelineState>> {
+        let desc = self.descriptor.lock();
+        for (i, slot_xr) in key.iter().enumerate() {
+            if (self.rgba16f_mask & (1u8 << i)) != 0 {
+                // SAFETY: `i` was validated `< fragment.targets.len() <= max_targets <= 8` at creation.
+                let attachment = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+                let mtl_fmt = match slot_xr {
+                    Some(compact) => compact_pixel_format(*compact),
+                    None => MTLPixelFormat::RGBA16Float,
+                };
+                attachment.setPixelFormat(mtl_fmt);
+            }
+        }
+        shared
+            .device
+            .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::empty(),
+                None,
+            )
+            .ok()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PipelineRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope.
     pub(super) state: Option<Obj<dyn MTLRenderPipelineState>>,
+    /// Present only for valid pipelines targeting `Rgba16Float` on `Apple3+` devices.
+    xr: Option<Box<XrSpecializer>>,
     pub(super) depth_stencil: Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>,
     pub(super) layout: Arc<LayoutRaw>,
     pub(super) primitive: MTLPrimitiveType,
@@ -56,6 +132,63 @@ pub(crate) struct PipelineRaw {
     _live: Option<Live>,
 }
 send_sync!(PipelineRaw);
+
+impl PipelineRaw {
+    /// Returns the `MTLRenderPipelineState` matching per-slot `compact_targets`: the base `state`
+    /// when no `Rgba16Float` target slot binds a compact XR attachment, or a lazily compiled and
+    /// cached per-slot `BGR10_XR` / `BGR10_XR_sRGB` specialization that rewrites only the exact
+    /// `Rgba16Float` slots bound to XR targets while keeping FP16 offscreen slots as `RGBA16Float`.
+    pub(super) fn state_for_target<'a>(
+        &'a self,
+        shared: impl FnOnce() -> Arc<Shared>,
+        compact_targets: CompactColorTargets,
+    ) -> Option<PipelineStateRef<'a>> {
+        if compact_targets == [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS] {
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
+        }
+        let Some(xr) = self.xr.as_deref() else {
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
+        };
+        let mut key = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+        let mut any = false;
+        for (i, slot_xr) in compact_targets.iter().copied().enumerate() {
+            if (xr.rgba16f_mask & (1u8 << i)) != 0 && slot_xr.is_some() {
+                key[i] = slot_xr;
+                any = true;
+            }
+        }
+        if !any {
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
+        }
+        if key[1..].iter().all(Option::is_none)
+            && let Some(compact) = key[0]
+        {
+            let slot = match compact {
+                crate::CompactWideColorFormat::Bgr10Xr => &xr.slot0_bgr10_xr,
+                crate::CompactWideColorFormat::Bgr10XrSrgb => &xr.slot0_bgr10_xr_srgb,
+            };
+            if let Some(cached) = slot.get() {
+                return cached.as_deref().map(PipelineStateRef::Borrowed);
+            }
+            let shared = shared();
+            return slot
+                .get_or_init(|| xr.compile(&shared, key))
+                .as_deref()
+                .map(PipelineStateRef::Borrowed);
+        }
+        if let Some((_, cached)) = xr.other.lock().iter().find(|(k, _)| *k == key) {
+            return cached.clone().map(PipelineStateRef::Owned);
+        }
+        let shared = shared();
+        let compiled = xr.compile(&shared, key);
+        let mut other = xr.other.lock();
+        if let Some((_, cached)) = other.iter().find(|(k, _)| *k == key) {
+            return cached.clone().map(PipelineStateRef::Owned);
+        }
+        other.push((key, compiled.clone()));
+        compiled.map(PipelineStateRef::Owned)
+    }
+}
 
 pub(super) fn vertex_slot(index: u32) -> usize { MAX_BUFFERS - 1 - index as usize }
 
@@ -267,7 +400,7 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
     let vertex_use = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
     let fragment_use = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
     let max_targets = shared.max_color_attachments;
-    type Built = (Obj<dyn MTLRenderPipelineState>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(naga::ResourceBinding, u32)>; 2]);
+    type Built = (Obj<dyn MTLRenderPipelineState>, Option<Box<XrSpecializer>>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(naga::ResourceBinding, u32)>; 2]);
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let built = resolve_or_derive_layout(shared, desc.layout, [Some(vertex_use), fragment_use].into_iter().flatten()).and_then(|layout| {
         let Some(layout) = layout else { return Ok(None) };
@@ -294,6 +427,7 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
             };
             let mut sized = [Vec::new(), Vec::new()];
             let used_builtin = compile_stages(&mut sized)?;
+            let mut rgba16f_mask = 0u8;
             if let Some(fragment) = &desc.fragment {
                 if fragment.targets.len() > max_targets {
                     return Err(CompileError::validation(super::unsupported_message(format_args!("more than {max_targets} color targets"))));
@@ -302,6 +436,9 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
                     // SAFETY: `i < fragment.targets.len() <= max_targets <= 8`, within Metal's color attachment array.
                     let attachment = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
                     let Some(target) = target else { attachment.setPixelFormat(MTLPixelFormat::Invalid); continue };
+                    if target.format == wgpu::TextureFormat::Rgba16Float && i < 8 {
+                        rgba16f_mask |= 1u8 << i;
+                    }
                     attachment.setPixelFormat(attachment_format(target.format, "color")?);
                     attachment.setWriteMask(write_mask(target.write_mask));
                     if let Some(blend) = target.blend {
@@ -343,15 +480,25 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
                 |options| shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None),
                 || compile_stages(&mut sized).map(|_| ()),
             )?;
-            Ok((state, depth_stencil, sized))
+            let xr = if shared.supports_bgr10_xr && rgba16f_mask != 0 {
+                if desc.cache.is_some()
+                    && objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
+                {
+                    d.setBinaryArchives(None);
+                }
+                Some(Box::new(XrSpecializer::new(d, rgba16f_mask)))
+            } else {
+                None
+            };
+            Ok((state, xr, depth_stencil, sized))
         })().map(|built| Some((built, layout)))
     });
-    let ((state, depth_stencil, sized), layout) = match built {
-        Ok(Some(((state, depth_stencil, sized), layout))) => ((Some(state), depth_stencil, sized), layout),
-        Ok(None) => ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty()),
+    let ((state, xr, depth_stencil, sized), layout) = match built {
+        Ok(Some(((state, xr, depth_stencil, sized), layout))) => ((Some(state), xr, depth_stencil, sized), layout),
+        Ok(None) => ((None, None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty()),
         Err(error) => {
             report_pipeline_error(shared, label, error);
-            ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
+            ((None, None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
         }
     };
     let mut color_buf = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
@@ -380,6 +527,7 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
     let _live = state.is_some().then(|| Live::new(&shared.render_pipelines));
     let raw = PipelineRaw {
         state,
+        xr,
         depth_stencil,
         layout,
         primitive,

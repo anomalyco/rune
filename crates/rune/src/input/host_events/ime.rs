@@ -2,32 +2,28 @@
 //! across desktop windows (`window::host`), window-backed overlays (`overlay`), and Wayland
 //! layer-shell overlays.
 
-use std::ops::Range;
-
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::Ime as WIme;
 use winit::window::Window;
 
 use crate::edit::Ime;
 use crate::input::dead_key;
 use crate::runtime::RuntimeCore;
 
-/// Translates a host-neutral IME event (with any reconversion selection range) into the runtime.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime_core(rt: &mut RuntimeCore, select: Option<Range<usize>>, ime: Ime) {
-    // A reconversion the input method confirmed comes first: the composition it starts replaces
-    // that range.
-    if let Some(range) = select {
-        rt.ime(Ime::Select(range));
-    }
-    rt.ime(ime);
-}
+mod events;
+#[allow(unused_imports)]
+pub(crate) use events::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum ImeAllowed {
     #[default]
     Disabled,
+    /// Windows-only: OS `HIMC` (`IACE_DEFAULT`) stays associated across non-secure internal
+    /// focus hops while no editable field is focused and the active keyboard layout does not use
+    /// an IME, avoiding a synchronous `msctf.dll` detach/reattach ALPC stall on the next
+    /// keystroke. No text or cursor area is published; `secure_focus`, window blur, or an active
+    /// IME/CJK layout immediately transitions to `Disabled`.
+    Parked,
     Enabled {
         sent: Option<([f32; 4], f32)>,
     },
@@ -86,6 +82,19 @@ impl Default for ImeSync {
     }
 }
 
+/// Inputs driving one [`ImeSync::step_input`] transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct ImeStepInput {
+    pub(crate) reset: bool,
+    pub(crate) area: Option<[f32; 4]>,
+    pub(crate) purpose: crate::ImePurpose,
+    pub(crate) secure_focus: bool,
+    pub(crate) focused: bool,
+    pub(crate) scale: f32,
+    pub(crate) keep_warm: bool,
+}
+
 /// Native window IME calls needed for one frame or focus sync.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -130,6 +139,40 @@ impl ImeSync {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn is_enabled(self) -> bool {
         matches!(self.allowed, ImeAllowed::Enabled { .. })
+    }
+
+    /// Whether the host OS window currently has IME context association enabled (`Enabled` or
+    /// Windows-only `Parked`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn is_os_associated(self) -> bool {
+        matches!(
+            self.allowed,
+            ImeAllowed::Parked | ImeAllowed::Enabled { .. }
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_parked(self) -> bool {
+        matches!(self.allowed, ImeAllowed::Parked)
+    }
+
+    /// Transitions `Disabled -> Parked` when Windows pre-associates the default `HIMC` in an
+    /// idle post-frame turn before any editable field has focused.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn park_from_disabled(&mut self) {
+        if matches!(self.allowed, ImeAllowed::Disabled) {
+            self.allowed = ImeAllowed::Parked;
+        }
+    }
+
+    /// Transitions `Parked -> Disabled` when `WM_INPUTLANGCHANGE` natively detached `HIMC`
+    /// (`IACE_CHILDREN`) for a CJK/IME layout while unfocused, so a text field focused before the
+    /// wake paint still emits `SetAllowed(true)` and re-attaches native IME cleanly.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn note_os_detached(&mut self) {
+        if matches!(self.allowed, ImeAllowed::Parked) {
+            self.allowed = ImeAllowed::Disabled;
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -191,7 +234,7 @@ impl ImeSync {
     }
 
     /// Advances host IME state for one sync and returns the window calls to issue.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         reset: bool,
@@ -201,33 +244,65 @@ impl ImeSync {
         focused: bool,
         scale: f32,
     ) -> ImeStep {
+        self.step_input(ImeStepInput {
+            reset,
+            area,
+            purpose,
+            secure_focus,
+            focused,
+            scale,
+            keep_warm: false,
+        })
+    }
+
+    /// Advances host IME state with an optional `keep_warm` policy (used on Windows for
+    /// non-IME keyboard layouts): keeps an already-associated OS `HIMC` in `ImeAllowed::Parked`
+    /// across non-secure internal focus hops while `focused && !secure_focus`, and immediately
+    /// detaches to `ImeAllowed::Disabled` on `secure_focus`, blur, or `!keep_warm`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn step_input(&mut self, input: ImeStepInput) -> ImeStep {
         let was_enabled = self.is_enabled();
-        let allowed = area.is_some() && !secure_focus && focused;
-        let active_reset = reset && (was_enabled || allowed);
-        let changed = active_reset || allowed != was_enabled;
-        let reset_dk = reset || changed || !focused;
+        let was_associated = self.is_os_associated();
+        let want_enabled = input.area.is_some() && !input.secure_focus && input.focused;
+        let want_parked = !want_enabled
+            && input.keep_warm
+            && !input.secure_focus
+            && input.focused
+            && was_associated;
+        let want_associated = want_enabled || want_parked;
+        let active_reset = input.reset && (was_enabled || (want_enabled && !was_associated));
+        let os_changed = (active_reset && want_enabled) || want_associated != was_associated;
+        let mode_changed = want_enabled != was_enabled || os_changed;
+        let reset_dk = input.reset || mode_changed || !input.focused;
         let cancel_dk = reset_dk && matches!(self.dead_key, dead_key::State::Pending);
         if reset_dk {
             self.dead_key.reset();
         }
-        if active_reset || !allowed {
+        if active_reset || !want_enabled {
             self.set_composing(false);
         }
-        let set_allowed = changed.then(|| {
-            self.allowed = if allowed {
+        let set_allowed = if os_changed {
+            self.allowed = if want_enabled {
                 ImeAllowed::Enabled { sent: None }
             } else {
                 ImeAllowed::Disabled
             };
-            allowed
+            Some(want_associated)
+        } else {
+            if want_parked {
+                self.allowed = ImeAllowed::Parked;
+            } else if want_enabled && !was_enabled {
+                self.allowed = ImeAllowed::Enabled { sent: None };
+            }
+            None
+        };
+        let set_purpose = (want_enabled && self.purpose != Some(input.purpose)).then(|| {
+            self.purpose = Some(input.purpose);
+            input.purpose
         });
-        let set_purpose = (allowed && self.purpose != Some(purpose)).then(|| {
-            self.purpose = Some(purpose);
-            purpose
-        });
-        let cursor_area = match (&mut self.allowed, area) {
-            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => {
-                *sent = Some((a, scale));
+        let cursor_area = match (&mut self.allowed, input.area) {
+            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, input.scale)) => {
+                *sent = Some((a, input.scale));
                 Some(a)
             }
             _ => None,
@@ -269,142 +344,6 @@ pub(crate) fn reset_dead_keys_on_pointer_press(
     let (_window, _focused) = (window, focused);
 }
 
-/// Whether a winit `Ime` event should consume a pending platform replacement/reconversion range.
-/// Empty preedits (such as the clearing `Preedit("", None)` queued before `Commit` on macOS) and
-/// `Enabled`/`Disabled` leave the pending range for the non-empty `Preedit` or `Commit` that
-/// replaces text.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn should_take_select(ime: &WIme) -> bool {
-    matches!(ime, WIme::Preedit(s, _) | WIme::Commit(s) if !s.is_empty())
-}
-
-/// Routes a host-neutral IME event into `rt`, returning whether the host must wake/redraw or
-/// resend its cursor area.
-///
-/// Drops idle no-op repeats without queueing `Action::Ime` or requesting a redraw:
-/// - empty `Ime::Preedit("", _)` and empty `Ime::Commit("")` while no composition is active or
-///   queued (such as Wayland `zwp_text_input_v3::done` acknowledgements while idle), and
-/// - steady repeated `Ime::Enabled` / `Ime::Disabled` notifications that neither flip the tracked
-///   platform IME state nor close an open composition.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime_event_core(
-    rt: &mut RuntimeCore,
-    has_on_ime: bool,
-    ime_state: &mut ImeSync,
-    select: Option<Range<usize>>,
-    event: Ime,
-) -> ImeOutcome {
-    let composing = ime_state.composing() || rt.has_active_or_queued_ime_composition();
-    match &event {
-        Ime::Preedit(s, ..) | Ime::Commit(s) if s.is_empty() && select.is_none() => {
-            if !composing {
-                ime_state.set_composing(false);
-                return ImeOutcome::default();
-            }
-            ime_state.reset_dead_key();
-            ime_state.note_ime(&event);
-            ime_core(rt, None, event);
-            ImeOutcome {
-                redraw: true,
-                sync_area: false,
-            }
-        }
-        Ime::Preedit(..) | Ime::Commit(_) | Ime::Select(_) => {
-            ime_state.reset_dead_key();
-            ime_state.platform = PlatformIme::Enabled;
-            ime_state.note_ime(&event);
-            ime_core(rt, select, event);
-            ImeOutcome {
-                redraw: true,
-                sync_area: false,
-            }
-        }
-        Ime::Enabled => {
-            let changed = ime_state.platform != PlatformIme::Enabled;
-            ime_state.platform = PlatformIme::Enabled;
-            if !changed {
-                return ImeOutcome::default();
-            }
-            ime_state.reset_dead_key();
-            ime_state.invalidate_area();
-            if has_on_ime {
-                ime_core(rt, None, event);
-                ImeOutcome {
-                    redraw: true,
-                    sync_area: false,
-                }
-            } else {
-                ImeOutcome {
-                    redraw: false,
-                    sync_area: ime_state.is_enabled(),
-                }
-            }
-        }
-        Ime::Disabled => {
-            let changed = ime_state.platform != PlatformIme::Disabled;
-            ime_state.platform = PlatformIme::Disabled;
-            if changed {
-                ime_state.reset_dead_key();
-                ime_state.invalidate_area();
-            }
-            if composing || (changed && has_on_ime) {
-                ime_state.reset_dead_key();
-                ime_state.note_ime(&event);
-                ime_core(rt, None, event);
-                ImeOutcome {
-                    redraw: true,
-                    sync_area: false,
-                }
-            } else {
-                ime_state.set_composing(false);
-                ImeOutcome::default()
-            }
-        }
-    }
-}
-
-/// Translates a winit `Ime` event (plus any native reconversion range and clauses) into the
-/// runtime, returning whether the host must wake/redraw or resend its cursor area.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime(
-    rt: &mut RuntimeCore,
-    has_on_ime: bool,
-    window: &Window,
-    ime_state: &mut ImeSync,
-    ime: WIme,
-) -> ImeOutcome {
-    #[cfg(all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ))]
-    let is_text_event = matches!(ime, WIme::Preedit(..) | WIme::Commit(_));
-    let select = should_take_select(&ime)
-        .then(|| crate::platform::ime::take_select(window))
-        .flatten();
-    let event = match ime {
-        WIme::Preedit(s, cur) => {
-            let clauses = crate::platform::ime::take_clauses(window, &s);
-            Ime::Preedit(s, cur, clauses)
-        }
-        WIme::Commit(s) => Ime::Commit(s),
-        WIme::Enabled => Ime::Enabled,
-        WIme::Disabled => Ime::Disabled,
-    };
-    let outcome = ime_event_core(rt, has_on_ime, ime_state, select, event);
-    #[cfg(all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ))]
-    if outcome.redraw && is_text_event {
-        window.reset_dead_keys();
-    }
-    outcome
-}
-
 /// Returns the current IME cursor area converted to window points.
 pub(crate) fn ime_area_window(rt: &RuntimeCore) -> Option<[f32; 4]> {
     rt.ime_area.map(|a| rt.to_window(a))
@@ -418,11 +357,46 @@ pub(crate) fn ime_sync_state(rt: &mut RuntimeCore) -> (bool, Option<[f32; 4]>) {
 }
 
 /// Computes the IME sync step for `rt` and advances `ime_state`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn ime_sync_step(
     rt: &mut RuntimeCore,
     ime_state: &mut ImeSync,
     focused: bool,
+) -> ImeStep {
+    ime_sync_step_inner(rt, ime_state, focused, false, false)
+}
+
+/// Computes the IME sync step for `rt` with explicit `keep_warm` policy and advances `ime_state`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn ime_sync_step_with(
+    rt: &mut RuntimeCore,
+    ime_state: &mut ImeSync,
+    focused: bool,
+    keep_warm: bool,
+) -> ImeStep {
+    ime_sync_step_inner(rt, ime_state, focused, keep_warm, false)
+}
+
+/// Computes the IME sync step for `rt` and advances `ime_state`, also accounting for native
+/// host-side XKB compose state (such as Wayland layer-shell's `xkb::compose::State`) that tracks
+/// dead keys outside `winit::event::KeyEvent`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn ime_sync_step_with_compose(
+    rt: &mut RuntimeCore,
+    ime_state: &mut ImeSync,
+    focused: bool,
+    native_compose_active: bool,
+) -> ImeStep {
+    ime_sync_step_inner(rt, ime_state, focused, false, native_compose_active)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn ime_sync_step_inner(
+    rt: &mut RuntimeCore,
+    ime_state: &mut ImeSync,
+    focused: bool,
+    keep_warm: bool,
+    native_compose_active: bool,
 ) -> ImeStep {
     let (mut reset, area) = ime_sync_state(rt);
     let pointer_pressed = std::mem::take(&mut rt.edit.dead_key_reset);
@@ -430,28 +404,36 @@ pub(crate) fn ime_sync_step(
     let focus_moved = ime_state
         .replace_focus_gen(focus_gen)
         .is_some_and(|prev| prev != focus_gen);
-    let had_pending_dead_key =
-        (focus_moved || pointer_pressed) && matches!(ime_state.dead_key, dead_key::State::Pending);
+    let had_pending_dead_key = ((focus_moved || pointer_pressed)
+        && matches!(ime_state.dead_key, dead_key::State::Pending))
+        || ((focus_moved || pointer_pressed || !focused) && native_compose_active);
     if focus_moved {
-        reset |= ime_state.composing() || had_pending_dead_key;
+        reset |= ime_state.composing() || rt.edit.ime_empty_preedit;
+        rt.edit.ime_empty_preedit = false;
         ime_state.reset_dead_key();
     } else if pointer_pressed {
         ime_state.reset_dead_key();
     }
-    let mut step = ime_state.step(
+    let mut step = ime_state.step_input(ImeStepInput {
         reset,
         area,
-        rt.edit.ime_purpose,
-        rt.has_secure_focus(),
+        purpose: rt.edit.ime_purpose,
+        secure_focus: rt.has_secure_focus(),
         focused,
-        rt.window_scale(),
-    );
+        scale: rt.window_scale(),
+        keep_warm,
+    });
     if had_pending_dead_key {
         step.cancel = true;
     }
+    if step.cancel || step.set_allowed.is_some() {
+        rt.edit.ime_empty_preedit = false;
+    }
     ime_state.set_composing(
         ime_state.is_enabled()
-            && (rt.focused_preedit().is_some() || rt.edit.app_preedit().is_some()),
+            && (rt.focused_preedit().is_some()
+                || rt.edit.app_preedit().is_some()
+                || rt.edit.ime_empty_preedit),
     );
     step
 }
@@ -525,6 +507,60 @@ pub(crate) fn ime_ops(was_enabled: bool, step: ImeStep) -> crate::machine::Effec
     ops
 }
 
+/// Whether a Win32 `HKL` belongs to a CJK primary language (`LANG_CHINESE = 0x04`,
+/// `LANG_JAPANESE = 0x11`, `LANG_KOREAN = 0x12`), where Windows 10/11 TSF IMEs run without
+/// setting the legacy `ImmIsIME` flag.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn windows_hkl_is_cjk(hkl: usize) -> bool {
+    const LANG_CHINESE: u16 = 0x04;
+    const LANG_JAPANESE: u16 = 0x11;
+    const LANG_KOREAN: u16 = 0x12;
+    let primary = (hkl as u16) & 0x03ff;
+    matches!(primary, LANG_CHINESE | LANG_JAPANESE | LANG_KOREAN)
+}
+
+/// Whether the calling thread's active Win32 keyboard layout uses an IMM32 or CJK TSF IME that
+/// intercepts non-text keys via `TranslateMessage` (`VK_PROCESSKEY`) whenever an `HIMC` is
+/// associated.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn windows_active_layout_uses_ime() -> bool {
+    use windows_sys::Win32::UI::Input::Ime::ImmIsIME;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active `HKL`.
+    let hkl = unsafe { GetKeyboardLayout(0) };
+    // SAFETY: `ImmIsIME` accepts any `HKL` returned by `GetKeyboardLayout`.
+    if unsafe { ImmIsIME(hkl) } != 0 {
+        return true;
+    }
+    windows_hkl_is_cjk(hkl.addr())
+}
+
+/// Pre-installs the Windows `RUNI` IME subclass and, when the window is focused, non-secure, and
+/// using a non-IME keyboard layout, pre-associates the Win32 `HIMC` (`ImeAllowed::Parked`)
+/// during an idle post-frame turn so the first keystroke avoids the `msctf.dll` activation stall.
+#[cfg(target_os = "windows")]
+pub(crate) fn prewarm_win32_ime(window: &Window, rt: &RuntimeCore, ime_state: &mut ImeSync) {
+    // Only park `HIMC` when the `RUNI` subclass is active so unfocused IME suppression and
+    // `WM_INPUTLANGCHANGE` layout-switch detachment are guaranteed.
+    if !crate::platform::ime::install(window) {
+        return;
+    }
+    if crate::platform::ime::take_os_detached(window) {
+        ime_state.note_os_detached();
+        window.set_ime_allowed(false);
+    }
+    if ime_state.is_os_associated()
+        || !window.has_focus()
+        || rt.has_secure_focus()
+        || windows_active_layout_uses_ime()
+    {
+        return;
+    }
+    ime_state.park_from_disabled();
+    window.set_ime_allowed(true);
+}
+
 /// Synchronizes a window's OS IME allowance, cursor area, and published text with the runtime.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn sync_ime(
@@ -533,11 +569,41 @@ pub(crate) fn sync_ime(
     ime_state: &mut ImeSync,
     focused: bool,
 ) {
-    let was_enabled = ime_state.is_enabled();
-    let step = ime_sync_step(rt, ime_state, focused);
+    #[cfg(target_os = "windows")]
+    if crate::platform::ime::take_os_detached(window) {
+        ime_state.note_os_detached();
+        window.set_ime_allowed(false);
+    }
+    let was_associated = ime_state.is_os_associated();
+    // Only query the Win32 keyboard layout when keeping an already-associated `HIMC` parked is
+    // eligible (`was_associated && focused && rt.ime_area.is_none() && !secure`).
+    #[cfg(target_os = "windows")]
+    let keep_warm = was_associated
+        && focused
+        && rt.ime_area.is_none()
+        && !rt.has_secure_focus()
+        && crate::platform::ime::install(window)
+        && !windows_active_layout_uses_ime();
+    #[cfg(not(target_os = "windows"))]
+    let keep_warm = false;
+    let step = ime_sync_step_with(rt, ime_state, focused, keep_warm);
     let ime_allowed = ime_state.is_enabled();
+    // On Windows, `window.set_ime_allowed(true)` synchronously invokes
+    // `ImmAssociateContextEx(hwnd, 0, IACE_DEFAULT)`, which can immediately dispatch
+    // `WM_IME_SETCONTEXT`, `WM_IME_NOTIFY`, and `WM_IME_REQUEST` (`IMR_QUERYCHARPOSITION`,
+    // `IMR_DOCUMENTFEED`) to the `RUNI` subclass before returning. Publish `cursor_area` (which
+    // marks `text_focused(hwnd) == true`) and `ime_text` BEFORE `set_ime_allowed(true)` so those
+    // synchronous messages see the focused text field and valid caret geometry, while still
+    // calling `window.set_ime_cursor_area(...)` AFTER `set_ime_allowed(true)` once `HIMC` is live.
+    if ime_allowed && let Some(a) = step.cursor_area {
+        crate::platform::ime::sync_cursor_area(window, Some((a, window.scale_factor())));
+    }
+    #[cfg(target_os = "windows")]
+    if ime_allowed {
+        crate::platform::ime::sync(window, rt.ime_text());
+    }
     let mut cursor_area = None;
-    for op in ime_ops(was_enabled, step) {
+    for op in ime_ops(was_associated, step) {
         match op {
             ImeOp::Cancel => crate::platform::ime::cancel(window),
             ImeOp::SetAllowed(allowed) => window.set_ime_allowed(allowed),
@@ -553,14 +619,24 @@ pub(crate) fn sync_ime(
             window.set_option_as_alt(want);
         }
     }
+    #[cfg(not(target_os = "windows"))]
     crate::platform::ime::sync(window, if ime_allowed { rt.ime_text() } else { None });
     if !ime_allowed {
+        #[cfg(target_os = "windows")]
+        crate::platform::ime::sync(window, None);
         crate::platform::ime::sync_cursor_area(window, None);
     } else if let Some(a) = cursor_area {
-        crate::platform::ime::sync_cursor_area(window, Some((a, window.scale_factor())));
         window.set_ime_cursor_area(
             LogicalPosition::new(a[0] as f64, a[1] as f64),
             LogicalSize::new(a[2] as f64, a[3] as f64),
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ime_win32_tests.rs"]
+mod win32_tests;
+
+#[cfg(test)]
+#[path = "ime_linux_tests.rs"]
+mod linux_tests;

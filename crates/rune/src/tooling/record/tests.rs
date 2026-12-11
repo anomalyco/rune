@@ -1,5 +1,5 @@
 use super::*;
-use crate::native_surface::{ColorGamut, ColorInfo, Matrix, Transfer};
+use crate::image::{ColorGamut, ColorInfo, Matrix, Transfer};
 use crate::tooling::CaptureEncode;
 
 fn f32_to_f16_bits(value: f32) -> u16 {

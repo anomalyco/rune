@@ -401,6 +401,13 @@ impl Host {
                         w.native.background_color.reset();
                     }
                     eprintln!("rune: could not switch transparency for {key}: {}", err.message);
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                        Some(key.as_str()),
+                        format!("could not switch transparency: {}", err.message),
+                    );
                     configure_ok = false;
                 } else {
                     w.config.alpha_mode = next_config.alpha_mode;
@@ -426,6 +433,13 @@ impl Host {
         };
         if transparent && !actual_transparent {
             eprintln!("transparency unavailable for {key}; using an opaque window");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                Some(key.as_str()),
+                "transparency unavailable; using an opaque window",
+            );
         }
         self.options.transparent = transparent;
         self.app.rt_mut().set_transparent(actual_transparent);
@@ -507,7 +521,7 @@ impl Host {
         }
         // Clear held physical keys so a key pressed on the old window cannot stick, without
         // disturbing in-view element keyboard focus (`kbd.focus`).
-        self.app.rt_mut().keys_lost();
+        self.app.keys_lost();
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
         }

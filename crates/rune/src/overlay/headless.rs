@@ -423,7 +423,7 @@ impl HeadlessOverlay {
                 }
                 PresenceEffect::InputStopped => {
                     self.host.core.presence = Presence::Hidden { release_at: None };
-                    app_ref.rt_mut().keys_lost();
+                    app_ref.keys_lost();
                     app_ref.driver(|rt, app| {
                         rt.cancel_popups(app);
                         rt.cancel_file_dialogs(app);
@@ -459,7 +459,7 @@ impl HeadlessOverlay {
         let _closed = self.host.app.close_after_presented();
         let app_ref: &mut dyn OverlayApp = &mut *self.host.app;
         if was_drawing {
-            app_ref.rt_mut().keys_lost();
+            app_ref.keys_lost();
             app_ref.rt_mut().cancel_pointer();
             app_ref.driver(|rt, app| {
                 rt.cancel_popups(app);
@@ -684,6 +684,7 @@ pub(crate) fn overlay_defaults_from_app<S: 'static>(app: &crate::app::App<S>) ->
         app.prewarm_effects,
         app.gpu_loss_latch.clone(),
     )
+    .with_prewarm_shaders(app.prewarm_shaders.clone())
 }
 
 /// Draws `rt`'s UI into `target`, wrapping the frame in an isolated `Kind::Layer` group when
@@ -710,6 +711,7 @@ pub(crate) fn draw_ui_faded(
         renderer.set_layer_masks(&[]);
         renderer.set_layer_motion_blurs(&[]);
         renderer.set_layer_scroll_fade_blurs(&[]);
+        renderer.set_layer_drop_shadows(&[]);
         renderer.set_backdrop_filters(&[]);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &[], size);
         renderer.draw(encoder, target, clear);
@@ -747,6 +749,12 @@ pub(crate) fn draw_ui_faded(
     } else {
         let shifted: Vec<_> = rt.layer_scroll_fade_blurs().iter().cloned().map(|mut m| { m.shift_instances_from(0, 1); m }).collect();
         renderer.set_layer_scroll_fade_blurs(&shifted);
+    }
+    if rt.layer_drop_shadows().is_empty() {
+        renderer.set_layer_drop_shadows(&[]);
+    } else {
+        let shifted: Vec<_> = rt.layer_drop_shadows().iter().cloned().map(|mut d| { d.shift_instances_from(0, 1); d }).collect();
+        renderer.set_layer_drop_shadows(&shifted);
     }
     if rt.backdrop_filters().is_empty() {
         renderer.set_backdrop_filters(&[]);

@@ -28,13 +28,15 @@ fn observe_and_touch(
     state: &mut ComposerState,
     instances: &[Instance],
     marks: &[u32],
+    #[cfg(feature = "media")]
     surfaces: &[crate::native_surface::SurfaceDraw],
     atlas: &mut crate::text::Atlas,
     images: &mut crate::pixels::ImageAtlas,
 ) {
     state.instance_count = instances.len();
     state.mark_hits = marks.iter().filter(|&&m| m == 7 || m == 9).count();
-    state.surface_count = surfaces.len();
+    #[cfg(feature = "media")]
+    { state.surface_count = surfaces.len(); }
     atlas.invalidate();
     state.atlas_pages = atlas.page_count();
     images.set_animated_images_paused(true);
@@ -52,11 +54,12 @@ fn paint_buffers_mut_exposes_disjoint_render_buffers() {
     rt.track_marks = true;
     rt.frame(0.0);
 
-    let (inst_ptr, inst_len, marks_ptr, marks_len, surfaces_ptr, surfaces_len) = {
+    let (inst_ptr, inst_len, marks_ptr, marks_len) = {
         let paint = rt.paint_buffers_mut();
         assert!(!paint.instances.is_empty());
         assert_eq!(paint.marks.len(), paint.instances.len());
         assert!(paint.marks.contains(&7));
+        #[cfg(feature = "media")]
         assert!(paint.surfaces.is_empty());
         paint.atlas.invalidate();
         assert!(paint.atlas.page_count() >= 1);
@@ -67,8 +70,6 @@ fn paint_buffers_mut_exposes_disjoint_render_buffers() {
             paint.instances.len(),
             paint.marks.as_ptr(),
             paint.marks.len(),
-            paint.surfaces.as_ptr(),
-            paint.surfaces.len(),
         )
     };
 
@@ -76,8 +77,15 @@ fn paint_buffers_mut_exposes_disjoint_render_buffers() {
     assert_eq!(inst_len, rt.instances.len());
     assert_eq!(marks_ptr, rt.marks.as_ptr());
     assert_eq!(marks_len, rt.marks.len());
-    assert_eq!(surfaces_ptr, rt.surfaces.as_ptr());
-    assert_eq!(surfaces_len, rt.surfaces.len());
+    #[cfg(feature = "media")]
+    {
+        let (surfaces_ptr, surfaces_len) = {
+            let paint = rt.paint_buffers_mut();
+            (paint.surfaces.as_ptr(), paint.surfaces.len())
+        };
+        assert_eq!(surfaces_ptr, rt.surfaces.as_ptr());
+        assert_eq!(surfaces_len, rt.surfaces.len());
+    }
     assert!(rt.images.animated_images_paused());
 }
 
@@ -98,6 +106,7 @@ fn split_state_and_paint_mut_allows_simultaneous_state_and_buffer_borrows() {
             state,
             paint.instances,
             paint.marks,
+            #[cfg(feature = "media")]
             paint.surfaces,
             paint.atlas,
             paint.images,
@@ -186,7 +195,9 @@ fn runtime_core_paint_buffers_mut_matches_runtime() {
             paint.instances.len(),
             paint.marks.as_ptr(),
             paint.marks.len(),
+            #[cfg(feature = "media")]
             paint.surfaces.as_ptr(),
+            #[cfg(feature = "media")]
             paint.surfaces.len(),
         )
     };
@@ -198,7 +209,9 @@ fn runtime_core_paint_buffers_mut_matches_runtime() {
             paint.instances.len(),
             paint.marks.as_ptr(),
             paint.marks.len(),
+            #[cfg(feature = "media")]
             paint.surfaces.as_ptr(),
+            #[cfg(feature = "media")]
             paint.surfaces.len(),
         )
     };
@@ -220,6 +233,7 @@ fn compositor_frame_prepare_and_split_compile() {
                 state.instance_count = paint.instances.len();
                 state.mark_hits = paint.marks.len();
                 f.ui.upload_images(f.device, f.queue, paint.images);
+                #[cfg(feature = "media")]
                 f.ui.prepare_surfaces(f.device, f.queue, paint.surfaces, f.size);
                 f.ui.prepare(f.device, f.queue, paint.atlas, paint.instances, f.size);
                 paint.instances.to_vec()
@@ -239,6 +253,7 @@ fn readonly_paint_getters_match_fields_and_runtime_core() {
     struct RawSlices {
         instances: (*const Instance, usize),
         marks: (*const u32, usize),
+        #[cfg(feature = "media")]
         surfaces: (*const crate::native_surface::SurfaceDraw, usize),
     }
 
@@ -246,6 +261,7 @@ fn readonly_paint_getters_match_fields_and_runtime_core() {
         RawSlices {
             instances: (rt.instances().as_ptr(), rt.instances().len()),
             marks: (rt.marks().as_ptr(), rt.marks().len()),
+            #[cfg(feature = "media")]
             surfaces: (rt.surfaces().as_ptr(), rt.surfaces().len()),
         }
     }
@@ -263,6 +279,7 @@ fn readonly_paint_getters_match_fields_and_runtime_core() {
         rt.marks().is_empty(),
         "marks stay empty while track_marks is false"
     );
+    #[cfg(feature = "media")]
     assert!(rt.surfaces().is_empty());
 
     rt.track_marks = true;
@@ -275,12 +292,14 @@ fn readonly_paint_getters_match_fields_and_runtime_core() {
         RawSlices {
             instances: (core.instances().as_ptr(), core.instances().len()),
             marks: (core.marks().as_ptr(), core.marks().len()),
+            #[cfg(feature = "media")]
             surfaces: (core.surfaces().as_ptr(), core.surfaces().len()),
         }
     };
     let via_fields = RawSlices {
         instances: (rt.instances.as_ptr(), rt.instances.len()),
         marks: (rt.marks.as_ptr(), rt.marks.len()),
+        #[cfg(feature = "media")]
         surfaces: (rt.surfaces.as_ptr(), rt.surfaces.len()),
     };
 

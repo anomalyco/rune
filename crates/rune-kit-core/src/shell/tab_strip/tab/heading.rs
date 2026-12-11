@@ -54,11 +54,17 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
     if let Some(field) = editor {
         return row().key("title").grow(1.0).shrink().min_w(0.0).mr(SLOT_END).child(field);
     }
-    // A title runs in its own direction (`tab-nav.tsx`'s `dir="auto"`). When placed inside a
-    // fading row (`wrap` or `hovered`) the row itself carries `Direction::Auto` so `label`
-    // inherits it and the row's logical end fade (`clip_fade_linear(0, 0, FADE, 0)`) always
-    // lands at the end of the title's own text, whether the strip runs LTR or RTL.
-    let label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
+    // Keep the title container in the strip's own direction so its end fade always lands on the
+    // trailing close/status edge (left in RTL, right in LTR) rather than colliding with the
+    // leading avatar, while isolating the title text so mixed LTR/RTL runs keep their own order.
+    let label = text(title.to_owned())
+        .key("label")
+        .font(font)
+        .color(ink)
+        .grow(1.0)
+        .shrink()
+        .a11y_hidden()
+        .isolate(0..title.len(), rune::Direction::Auto);
     let fade = k.text_size(FADE);
     let compact = at.density == TabDensity::Compact && has_slot;
     let open = at.density == TabDensity::Compact && !has_slot;
@@ -69,32 +75,46 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
         let margin = if has_slot { room } else { PLAIN_END };
         if title_hides_on_hover(at, has_slot, room, k) {
             if emphasized {
-                let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+                let label = text(title.to_owned())
+                    .key("label")
+                    .font(font)
+                    .color(c.text_faint)
+                    .grow(1.0)
+                    .shrink()
+                    .a11y_hidden()
+                    .isolate(0..title.len(), rune::Direction::Auto);
                 return row().key("title").grow(1.0).shrink().min_w(0.0).child(hidden(label.truncate_fade_width(0.0).opacity(0.0)).instant_changes());
             }
-            let rest = label.dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
+            let rest = label.truncate_fade_width(fade / font.size);
             return row().key("title").grow(1.0).shrink().min_w(0.0).mr(PLAIN_END).child(hidden(rest.group_opacity(1.0, 0.0)));
         }
-        let fitted = label.dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
+        let fitted = label.truncate_fade_width(fade / font.size);
         return row().key("title").grow(1.0).shrink().min_w(0.0).mr(margin).child(fitted);
     }
     // A compact tab hides its title while the status or close slot would cover it.
     if compact && emphasized {
         // Hidden in place and in the rest colour, so nothing about it animates unseen.
-        let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+        let label = text(title.to_owned())
+            .key("label")
+            .font(font)
+            .color(c.text_faint)
+            .grow(1.0)
+            .shrink()
+            .a11y_hidden()
+            .isolate(0..title.len(), rune::Direction::Auto);
         return row().key("title").grow(1.0).shrink().min_w(0.0).child(hidden(label.truncate_fade_width(0.0).opacity(0.0)).instant_changes());
     }
     let wrap = row().key("title").grow(1.0).shrink().min_w(0.0);
     let clipped = |label: El| label.truncate_fade_width(0.0);
     if emphasized {
-        // `mr(room)` is mirrored by the tab's flow (staying clear of the slot), while `wrap`'s
-        // own `Direction::Auto` makes `clip_fade_linear` fade at the title's logical end.
-        return wrap.mr(if open { end } else { room }).dir(rune::Direction::Auto).clip_fade_linear(0.0, 0.0, fade, 0.0).child(clipped(label));
+        // X-only linear fade preserves tall diacritics (Myanmar, Khmer, Thai) vertically, and
+        // inheriting the strip's direction mirrors the fade onto the trailing close/status edge.
+        return wrap.mr(if open { end } else { room }).clip_fade_x_linear(0.0, fade).child(clipped(label));
     }
     // At rest it fades only an overflowing title, 4 points from a horizontal tab's end. A compact
     // tab's hover hides it; a wider tab's hover shows it faded clear of the slot instead, in the
     // same place.
-    let rest = label.clone().dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
+    let rest = label.clone().truncate_fade_width(fade / font.size);
     if compact {
         return wrap.mr(end).child(hidden(rest.group_opacity(1.0, 0.0)));
     }
@@ -106,8 +126,7 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
         row()
             .key("hovered")
             .pin(Some(0.0), Some(0.0), Some(SLOT_END + slot_side(k)), Some(0.0))
-            .dir(rune::Direction::Auto)
-            .clip_fade_linear(0.0, 0.0, fade, 0.0)
+            .clip_fade_x_linear(0.0, fade)
             .group_opacity(0.0, 1.0)
             .child(clipped(label)),
     );

@@ -38,6 +38,26 @@ pub(crate) fn crop_rect(
     Ok([x0, y0, x1 - x0, y1 - y0])
 }
 
+/// Zero bias of Apple's 10-bit extended-range XR10 channel encoding (`BGR10_XR` / `BGR10_XR_sRGB`).
+pub(crate) const XR10_BIAS: f32 = 384.0;
+
+/// Scale denominator of Apple's 10-bit extended-range XR10 channel encoding:
+/// `encoded = (raw - 384) / 510`, covering `[-0.752941, 1.25098]` (up to `1.252941` at `1023`).
+pub(crate) const XR10_SCALE: f32 = 510.0;
+
+/// Decodes one 10-bit XR10 channel (`0..=1023`) to its extended-sRGB gamma-encoded float value.
+#[inline]
+pub(crate) fn decode_xr10_channel(raw_10bit: u32) -> f32 {
+    ((raw_10bit & 0x3ff) as f32 - XR10_BIAS) / XR10_SCALE
+}
+
+/// Encodes an extended-sRGB float value into a 10-bit XR10 code (`0..=1023`), for unit tests.
+#[cfg(test)]
+#[inline]
+pub(crate) fn encode_xr10_channel(encoded: f32) -> u32 {
+    (encoded * XR10_SCALE + XR10_BIAS).round().clamp(0.0, 1023.0) as u32
+}
+
 /// Bytes per pixel for formats Rune can decode during frame capture.
 pub(crate) fn bytes_per_pixel(format: wgpu::TextureFormat) -> Option<u32> {
     match format {
@@ -89,6 +109,83 @@ fn checked_region_layout(
         .checked_mul(bpp)
         .ok_or_else(|| CaptureError::Failed("capture offset overflow".into()))?;
     Ok((pixel_count, src_row_span, x_off))
+}
+
+fn checked_region_layout_bpp(
+    region: [u32; 4],
+    bpp: usize,
+) -> Result<(usize, usize, usize), CaptureError> {
+    let [rx, _, rw, rh] = region;
+    if rw == 0 || rh == 0 {
+        return Err(CaptureError::EmptyRect);
+    }
+    let pixel_count = (rw as usize)
+        .checked_mul(rh as usize)
+        .ok_or_else(|| CaptureError::Failed("capture buffer size overflow".into()))?;
+    let src_row_span = (rw as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| CaptureError::Failed("capture row size overflow".into()))?;
+    let x_off = (rx as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| CaptureError::Failed("capture offset overflow".into()))?;
+    Ok((pixel_count, src_row_span, x_off))
+}
+
+/// Decodes `region` from an opaque 4-byte Metal `BGR10_XR` / `BGR10_XR_sRGB` readback buffer
+/// (packed little-endian `B[0..10] | G[10..20] | R[20..30]`, extended-sRGB encoded) to tightly
+/// packed straight sRGB RGBA8 bytes with opaque alpha (`255`).
+pub(crate) fn decode_region_bgr10_xr_to_straight_rgba(
+    src: &[u8],
+    row_bytes: usize,
+    region: [u32; 4],
+) -> Result<Vec<u8>, CaptureError> {
+    let (pixel_count, src_row_span, x_off) = checked_region_layout_bpp(region, 4)?;
+    let [_, ry, _, rh] = region;
+    let out_len = pixel_count
+        .checked_mul(4)
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| CaptureError::Failed("capture buffer size overflow".into()))?;
+    let mut out = Vec::with_capacity(out_len);
+    for row in 0..rh as usize {
+        let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
+        for px in slice.as_chunks::<4>().0 {
+            let v = u32::from_le_bytes(*px);
+            let to_u8 = |ch: u32| (decode_xr10_channel(ch).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.extend_from_slice(&[to_u8(v >> 20), to_u8(v >> 10), to_u8(v), 255]);
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes `region` from an opaque 4-byte Metal `BGR10_XR` / `BGR10_XR_sRGB` readback buffer
+/// (packed little-endian `B[0..10] | G[10..20] | R[20..30]`, extended-sRGB encoded) to tightly
+/// packed unclamped linear extended-sRGB `[r, g, b, 1.0]` pixels via sign-preserving
+/// [`crate::color::extended_srgb_decode`].
+pub(crate) fn decode_region_bgr10_xr_to_straight_linear(
+    src: &[u8],
+    row_bytes: usize,
+    region: [u32; 4],
+) -> Result<Vec<[f32; 4]>, CaptureError> {
+    let (pixel_count, src_row_span, x_off) = checked_region_layout_bpp(region, 4)?;
+    let [_, ry, _, rh] = region;
+    if pixel_count
+        .checked_mul(std::mem::size_of::<[f32; 4]>())
+        .is_none_or(|b| b > isize::MAX as usize)
+    {
+        return Err(CaptureError::Failed("capture buffer size overflow".into()));
+    }
+    let mut out = Vec::with_capacity(pixel_count);
+    for row in 0..rh as usize {
+        let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
+        for px in slice.as_chunks::<4>().0 {
+            let v = u32::from_le_bytes(*px);
+            let b = crate::color::extended_srgb_decode(decode_xr10_channel(v));
+            let g = crate::color::extended_srgb_decode(decode_xr10_channel(v >> 10));
+            let r = crate::color::extended_srgb_decode(decode_xr10_channel(v >> 20));
+            out.push([r, g, b, 1.0]);
+        }
+    }
+    Ok(out)
 }
 
 /// Extracts `region` (`[x, y, w, h]` in pixels, relative to `src`) from a premultiplied frame
@@ -303,3 +400,7 @@ pub(crate) fn decode_region_to_straight_linear_with(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "decode_tests.rs"]
+mod tests;

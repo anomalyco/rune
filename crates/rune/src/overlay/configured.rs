@@ -32,7 +32,7 @@ impl<T: 'static> OverlaySpec<T> {
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
             wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, vsync: true,
+            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
             on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
@@ -40,6 +40,7 @@ impl<T: 'static> OverlaySpec<T> {
             outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             wayland_surface: WaylandSurface::Layer,
+            prewarm_shaders: None,
             scenes: &[],
         }
     }
@@ -141,6 +142,10 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`App::wide_color_blend`](crate::App::wide_color_blend). Defaults to
         /// [`WideColorBlend::Linear`](crate::WideColorBlend::Linear).
         wide_color_blend(blend: crate::WideColorBlend) => wide_color_blend;
+        /// Drawable storage format when [`Self::wide_color`] is enabled, like
+        /// [`App::wide_color_depth`](crate::App::wide_color_depth). Defaults to
+        /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16).
+        wide_color_depth(depth: crate::WideColorDepth) => wide_color_depth;
         /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
         /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on iOS, Android, and the web.
         ///
@@ -516,9 +521,12 @@ impl<T: 'static> OverlaySpec<T> {
         /// values set an explicit distance; zero, negative, or non-finite values restore the
         /// platform default for this overlay even if the app sets a custom distance.
         wheel_line(points: f32) => wheel_line = Some(crate::app::normalize_wheel_line(points));
-        /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables; clamped
-        /// to `1..=2`; steady default `2` across all refresh rates, with explicit `.frame_latency(1)`
-        /// opt-in for auxiliary overlays). Ignored on Windows, Linux, web.
+        /// Cap the swap chain's frame latency on macOS and desktop Unix/Linux (`1` = 2 drawables /
+        /// swapchain images, `2` = 3; clamped to `1..=2`; steady default `2` across all refresh
+        /// rates, with explicit `.frame_latency(1)` opt-in for auxiliary or rarely-presenting
+        /// overlays). On Wayland layer-shell overlays with vsync enabled, explicit
+        /// `.frame_latency(1)` pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan
+        /// drivers keep the minimum swapchain image count. Ignored on Windows, mobile, and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
@@ -592,6 +600,19 @@ impl<T: 'static> OverlaySpec<T> {
     pub fn outside(mut self, namespace: impl Into<String>, on_press: fn(&mut T, crate::PointerButton, &mut crate::Tx)) -> Self {
         self.outside_namespace = Some(namespace.into());
         self.on_outside_press = Some(on_press);
+        self
+    }
+
+    /// Registers custom [`ShaderSpec`](crate::ShaderSpec)s for this overlay to compile on a
+    /// background thread ahead of their first use, overriding any list inherited from
+    /// [`App::prewarm_shaders`](crate::App::prewarm_shaders).
+    ///
+    /// Deduplicates by [`ShaderSpec::content_hash`](crate::ShaderSpec::content_hash). When paired
+    /// with [`OverlayOptions::prewarm`](crate::OverlayOptions::prewarm), warming begins right
+    /// after the hidden startup prewarm frame so the overlay's first visible frame hits the
+    /// compiled pipeline immediately. Ignored on `wasm32`.
+    pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }
 }

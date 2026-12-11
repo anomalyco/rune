@@ -31,10 +31,10 @@
 //! Pierre's Highlights ([`rune_highlights`]), 80 hand-written lexers translated to Rust at
 //! build time, under the same names and aliases (see [`known`]): C, C++, C#, Java, Kotlin, Go,
 //! Rust, Swift, Python, Ruby, PHP, Lua, shell, PowerShell, SQL, the web languages and their
-//! frameworks, data and config formats, Dockerfiles and Makefiles, and more. [`lang_for_path`]
-//! names a file's language as Desktop's diffs and file views do. Anything else, and code with
-//! no language, stays plain: a fence without a language is as often program output or prose as
-//! code, so guessing would colour text that isn't code.
+//! frameworks, data and config formats, Dockerfiles and Makefiles, and more. Unrecognized
+//! non-empty code tags and code file extensions (`.blood`, `.mojo`, `.odin`, `.lean`, `.prisma`,
+//! `.cue`, `.nu`, `.v`, ...) fall back to `"auto"` (`Lang::AUTO`), while bare fences and explicit
+//! plain/data tags (`text`, `plain`, `log`, `csv`, ...) stay plain.
 //!
 //! **Kinds.** Each lexer token (a Zed capture name such as `keyword.control`) maps to the
 //! [`Syntax`] kind whose colour Desktop's theme gives it ([`kind`]), so a theme that colours
@@ -78,7 +78,7 @@ pub use paths::lang_for_path;
 pub use rune_highlights::{
     EditError, EditReport, HighlightSession, LEXER_DIGEST, LineBytePos, LineChange, LineEnding,
     LineStatus, LineTokens, SessionConfig, SessionEdit, SessionPhase, SessionStamp, StepBudget,
-    StepResult, Utf16Pos,
+    StepResult, Utf16Pos, set_web_highlights_url, set_web_waker, web_ready_generation,
 };
 #[cfg(feature = "syntax")]
 pub use session::{LineHighlights, SyntaxSession, SyntaxSessionPool};
@@ -159,14 +159,16 @@ const MAX_SOURCE: usize = 128 * 1024;
 pub(crate) const MAX_TOKENS: usize = 32 * 1024;
 
 /// Whether the built-in highlighter colours `lang`, a fence's language name or alias
-/// (case-insensitive): `rust`/`rs`, `ts`/`typescript`, `c++`/`cpp`, `c#`/`cs`, `kotlin`/`kt`,
-/// `rb`, `php`, `lua`, `sh`/`bash`/`zsh`, `ps1`, `dockerfile`, `makefile`, `yml` and the rest
-/// of Highlights' 211 names. Not `text` or `plain`. Returns `false` when the `syntax` feature is
-/// disabled.
+/// (case-insensitive): Highlights' 80 dedicated lexers (`rust`/`rs`, `ts`/`typescript`,
+/// `c++`/`cpp`, `kotlin`/`kt`, `sh`/`bash`/`zsh`, `dockerfile`, `makefile`, `yml`, ...) plus any
+/// other non-plain code tag via [`Lang::AUTO`] (`blood`, `mojo`, `odin`, `lean`, `prisma`, ...).
+/// Empty tags and explicit plain/data tags (`text`, `txt`, `plain`, `plaintext`, `log`, `csv`,
+/// `tsv`, `raw`, `none`, `output`, `ansi`) return `false`. Returns `false` when the `syntax`
+/// feature is disabled.
 pub fn known(lang: &str) -> bool {
     #[cfg(feature = "syntax")]
     {
-        Lang::from_name(lang).is_some_and(|l| l != Lang::PLAIN)
+        Lang::from_name_or_auto(lang) != Lang::PLAIN
     }
     #[cfg(not(feature = "syntax"))]
     {
@@ -179,7 +181,7 @@ pub fn known(lang: &str) -> bool {
 /// without inserting into [`CACHE`], `LEXERS.last`, or streaming sessions.
 #[cfg(feature = "syntax")]
 pub(crate) fn lex_builtin_uncached(lang: Option<&str>, code: &str) -> Vec<(Range<usize>, Token)> {
-    let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
+    let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
         return Vec::new();
     };
     let code = coloured_prefix(code);
@@ -194,7 +196,7 @@ pub(crate) fn lex_builtin_uncached(lang: Option<&str>, code: &str) -> Vec<(Range
 fn builtin_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     #[cfg(feature = "syntax")]
     {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
+        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
         if code.is_empty() {
             return Rc::from([]);
         }
@@ -432,6 +434,29 @@ pub(crate) fn hash_of(v: impl Hash) -> u64 {
     h.finish()
 }
 
+/// Monotonic web generation of the built-in `rune-highlights` module (`0` on native targets or
+/// when the `syntax` feature is disabled).
+#[inline]
+pub(crate) fn builtin_web_generation() -> u64 {
+    #[cfg(feature = "syntax")]
+    {
+        rune_highlights::web_ready_generation()
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        0
+    }
+}
+
+/// Mixes [`builtin_web_generation`] into a cache highlighter id so entries computed while
+/// `highlights.wasm` is still loading (`Lang::AUTO` fallback) miss cleanly once ready, with zero
+/// extra hashing on native targets (`ready_gen == 0`).
+#[inline]
+pub(crate) fn cache_id_with_web_gen(id: u64) -> u64 {
+    let ready_gen = builtin_web_generation();
+    if ready_gen == 0 { id } else { hash_of((id, ready_gen)) }
+}
+
 #[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_stats() -> (usize, usize) {
     CACHE.with_borrow(|c| (c.keys().count(), c.bytes()))
@@ -445,19 +470,21 @@ pub(crate) fn shared_span_cache_stats() -> (usize, usize, usize) {
 #[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
     let code = coloured_prefix(code);
-    let key = hash_of((0u64, lang, code));
+    let cache_id = cache_id_with_web_gen(0u64);
+    let key = hash_of((cache_id, lang, code));
     CACHE.with_borrow(|c| {
-        c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && e.src.as_str() == code)
+        c.peek(&key).is_some_and(|e| e.id == cache_id && e.lang.as_deref() == lang && e.src.as_str() == code)
     })
 }
 
 #[cfg(test)]
 pub(crate) fn cached_src(id: u64, lang: Option<&str>, code: &str) -> Option<Rc<SharedSource>> {
     let code = coloured_prefix(code);
-    let key = hash_of((id, lang, code));
+    let cache_id = cache_id_with_web_gen(id);
+    let key = hash_of((cache_id, lang, code));
     CACHE.with_borrow(|c| {
         c.peek(&key)
-            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.src.as_str() == code)
+            .filter(|e| e.id == cache_id && e.lang.as_deref() == lang && e.src.as_str() == code)
             .map(|e| Rc::clone(&e.src))
     })
 }
@@ -472,11 +499,12 @@ pub(crate) fn shared_span_cached_src(
 ) -> Option<Rc<SharedSource>> {
     let code = coloured_prefix(code);
     let theme_hash = hash_of(*theme);
-    let key = hash_of((id, lang, theme_hash, offset, code));
+    let cache_id = cache_id_with_web_gen(id);
+    let key = hash_of((cache_id, lang, theme_hash, offset, code));
     SHARED_SPAN_CACHE.with_borrow(|c| {
         c.peek(&key)
             .filter(|e| {
-                e.id == id
+                e.id == cache_id
                     && e.lang.as_deref() == lang
                     && e.theme_hash == theme_hash
                     && e.offset == offset

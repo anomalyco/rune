@@ -104,6 +104,7 @@ impl OverlayCore {
             self.gpu = None;
             self.renderer = None;
             app.release_compositor_gpu();
+            super::clear_detached_render_tier(app.rt_mut());
         }
         // The overlay's own device was already the best for its surface, translucent or not; a
         // device shared from another overlay must composite this one's translucent pixels.
@@ -126,17 +127,20 @@ impl OverlayCore {
             #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             { false }
         };
+        let prewarm_shaders = self.prewarm_shaders.clone();
         let params = crate::window::SurfaceParams {
             srgb_blend,
             frame_callback_paced,
             wide_color: self.wide_color,
             wide_color_blend: self.wide_color_blend,
+            wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
             frame_latency: backing.window().map_or_else(
                 || crate::window::frame_latency(self.frame_latency),
                 |w| crate::window::window_frame_latency(self.frame_latency, w),
             ),
             prewarm_effects: self.prewarm_effects,
+            prewarm_shaders: &prewarm_shaders,
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let layer_scale = match &backing {
@@ -234,6 +238,7 @@ impl OverlayCore {
                                 self.gpu = None;
                                 self.renderer = None;
                                 app.release_compositor_gpu();
+                                super::clear_detached_render_tier(app.rt_mut());
                             }
                             self.fail(app, err.message);
                             return None;
@@ -246,6 +251,7 @@ impl OverlayCore {
                         self.gpu = None;
                         self.renderer = None;
                         app.release_compositor_gpu();
+                        super::clear_detached_render_tier(app.rt_mut());
                         if pool_holds {
                             *self.gpu_pool.borrow_mut() = Weak::default();
                         }
@@ -281,6 +287,7 @@ impl OverlayCore {
                     self.gpu = None;
                     self.renderer = None;
                     app.release_compositor_gpu();
+                    super::clear_detached_render_tier(app.rt_mut());
                 }
                 let made = Gpu::for_surface_setup_with_latch(
                     self.terminal_loss.latch(),
@@ -318,7 +325,15 @@ impl OverlayCore {
         let gpu = self.gpu.clone()?;
         let rt = app.rt_mut();
         if opaque_fallback {
-            eprintln!("transparency unavailable for overlay {}; drawing it opaque", self.name);
+            let msg = format!("transparency unavailable for overlay {}; drawing it opaque", self.name);
+            eprintln!("{msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                Some(self.name),
+                &msg,
+            );
         }
         let info = gpu.adapter.get_info();
         *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format!("{:?} on {} ({:?}), {:?}, {:?}", info.backend, info.name, info.device_type, config.alpha_mode, config.format));
@@ -339,7 +354,7 @@ impl OverlayCore {
         // other straight-alpha surfaces get the conversion pass.
         let alpha = crate::window::alpha_pass(&gpu, true, &config, target_format);
         rt.transparent = true;
-        rt.set_renderer_kind(crate::RendererKind::Gpu);
+        super::apply_attached_gpu_renderer(rt, &info);
         rt.set_viewport(self.at.size, scale);
         let os_drag = match &backing {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -375,7 +390,15 @@ impl OverlayCore {
         };
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         if let Some(h) = &handover && let Err(error) = h.commit() {
-            eprintln!("rune: overlay {} DirectComposition commit failed: {error}", self.name);
+            let msg = format!("overlay {} DirectComposition commit failed: {error}", self.name);
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::OverlayPresentFailed,
+                Some(self.name),
+                &msg,
+            );
         }
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         let present_damage = crate::window::damage::overlay_present_damage(

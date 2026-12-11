@@ -286,7 +286,7 @@ impl RuntimeCore {
         let mut blocked_descendant: Option<usize> = None;
         let mut group: Option<usize> = None;
         for k in (0..count).rev() {
-            let i = if order.is_empty() { k } else { order[k] };
+            let i = if order.is_empty() { k } else { order[k] as usize };
             let n = &self.tree.nodes[i];
             let wants_check = n.selection_group()
                 || n.focus.preserve_on_press.selection

@@ -275,7 +275,7 @@ impl RuntimeCore {
         let n_nodes = self.tree.nodes.len();
         let order = self.paint.layer_paint_order();
         let count = if order.is_empty() { n_nodes } else { order.len() };
-        let at = |k: usize| if order.is_empty() { k } else { order[k] };
+        let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
         let Some(target_pos) = (0..count).find(|&k| at(k) == target_idx) else {
             return Vec::new();
         };
@@ -654,7 +654,7 @@ impl RuntimeCore {
                 min_a = max_a;
             }
         }
-        if n.vis.surface.is_some()
+        if n.vis.has_surface()
             || cold.is_some_and(|c| c.web_image.is_some() || c.shader.is_some() || c.mask.is_some() || c.motion_blur.is_some() || c.grid.is_some() || !c.blend_mode.is_normal())
             || n.vis.effect.is_some()
         {

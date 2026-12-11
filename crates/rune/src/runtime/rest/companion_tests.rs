@@ -5,7 +5,6 @@ use crate::{Cx, El, Env, Runtime, el};
 
 #[test]
 fn runtime_slot_with_trim_and_thread_trim_hooks_isolate_and_soft_trim() {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[derive(Default)]
     struct ProbeSlot {
         tag: u64,
@@ -84,7 +83,6 @@ fn runtime_slot_with_trim_and_thread_trim_hooks_isolate_and_soft_trim() {
         assert_eq!(weak_a.upgrade().unwrap().borrow().tag, 1);
         assert_eq!(weak_b.upgrade().unwrap().borrow().tag, 22);
 
-        #[cfg(not(target_arch = "wasm32"))]
         {
             // Active trim_unused on rt_b invokes ONLY rt_b's trim callback + thread trim hooks.
             rt_b.core_mut().trim_unused();
@@ -219,7 +217,6 @@ fn thread_trim_hooks_guard_reentrancy_so_each_hook_runs_once() {
     .unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn trim_unused_releases_spare_nodes_after_zero_commit_window_and_keeps_warm_during_commits() {
     use crate::{Color, LoopSpec, col, text};
@@ -329,4 +326,33 @@ fn trim_unused_releases_spare_nodes_after_zero_commit_window_and_keeps_warm_duri
     assert!(!rt.instances.is_empty());
     rt.core_mut().trim_unused();
     assert!(rt.tree.spare_nodes.capacity() >= live_nodes);
+}
+
+#[test]
+fn drop_hidden_masks_clears_cached_text_quads_and_repaints_cleanly() {
+    use crate::{Color, TextStyle, col, text};
+
+    fn text_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(320.0, 120.0)
+            .child(
+                text("Hidden tab glyph mask release")
+                    .key("label")
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(Color::WHITE),
+            )
+    }
+
+    let mut rt = Runtime::new((), text_view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_ne!(rt.paint.text_quads.len(), 0);
+
+    rt.core_mut().drop_hidden_masks();
+    assert_eq!(rt.paint.text_quads.len(), 0);
+    assert_eq!(rt.paint.gradient_glyphs.len(), 0);
+
+    rt.core_mut().invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.instances.is_empty());
 }

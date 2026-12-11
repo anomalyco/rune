@@ -442,7 +442,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     /// at completion, invokes `done`, and lingers until claimed or expired. If cancelled at any
     /// point before completion, skips `frame`, `done`, and linger wait, drops any local payload,
     /// and exits promptly.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn warm_then<H: SlotHandle<T, C>>(
         handle: H,
         linger: Duration,
@@ -463,7 +463,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         )
     }
 
-    /// Requirement-aware variant of [`Self::warm_then`]: when `hardware_only` is true and `make`
+    /// Requirement-aware variant of `Self::warm_then`: when `hardware_only` is true and `make`
     /// returns [`BuildOutcome::NoHardwareAdapter`], invokes `done(WarmOutcome::NoHardwareAdapter)`
     /// without poisoning concurrent or subsequent `hardware_only == false` requests on this slot.
     #[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]

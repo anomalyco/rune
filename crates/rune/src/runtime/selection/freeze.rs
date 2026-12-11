@@ -448,15 +448,15 @@ impl RuntimeCore {
         let mut dirty_commit = false;
         let mut dirty_live = false;
         for (path, entry) in released {
-            let mounted = self
-                .tree
-                .find_path(&path, |i| !self.subtree_exiting(i))
-                .is_some();
-            if !mounted {
+            let Some(i) = self.tree.find_path(&path, |i| !self.subtree_exiting(i)) else {
                 continue;
-            }
+            };
             if entry.suppressed_commit() {
                 dirty_commit = true;
+                let id = self.tree.nodes[i].id;
+                if !self.edit.selectable.unfroze_ids.contains(&id) {
+                    self.edit.selectable.unfroze_ids.push(id);
+                }
             }
             if entry.suppressed_live() {
                 dirty_live = true;

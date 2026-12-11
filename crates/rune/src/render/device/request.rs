@@ -136,7 +136,7 @@ impl Gpu {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
         // new device on that adapter is the removed one again.
-        crate::native_surface::release_removed_device();
+        #[cfg(feature = "media")] crate::native_surface::release_removed_device();
         let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only) {
             Ok(pick) => pick,
             Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
@@ -171,7 +171,7 @@ impl Gpu {
         let mut event = match Self::device_on(&adapter, wanted) {
             Ok((device, queue)) => {
                 crate::marks::mark("gpu.device");
-                crate::native_surface::note_device(&device, draws_surfaces);
+                #[cfg(feature = "media")] crate::native_surface::note_device(&device, draws_surfaces);
                 return Ok(Gpu::made(instance, adapter, device, queue, draws_surfaces));
             }
             Err(error) => Event::Failed { kind: Failure::DeviceCreate, error },
@@ -211,7 +211,7 @@ impl Gpu {
                             );
                             eprintln!("rune: {msg}");
                             pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
-                            crate::native_surface::note_device(&device, draws_surfaces);
+                            #[cfg(feature = "media")] crate::native_surface::note_device(&device, draws_surfaces);
                             return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
                         Err(error) => {
@@ -310,18 +310,34 @@ impl Gpu {
         crate::gpu::limits::apply(Self::required_device_limits_baseline(adapter_limits, max_immediate_size), adapter_limits, required_features)
     }
 
+    /// Baseline `max_buffer_size` cap for browser WebGPU (256 MiB, the WebGPU core default):
+    /// prevents mobile Safari / Android WebGPU `requestDevice` rejections on large adapter buffer
+    /// caps while letting apps raise it via `App::gpu_limits` / `set_gpu_limits`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    const WEBGPU_BASELINE_MAX_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
+
     #[cfg(test)]
     pub(crate) fn webgpu_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
         Self::webgpu_required_limits_for(adapter_limits, wgpu::Features::empty())
     }
 
-    /// Chooses `wgpu::Limits` for a browser WebGPU adapter, applying any `set_gpu_limits` modifier.
+    /// Chooses `wgpu::Limits` for a browser WebGPU adapter: adopts adapter resolution and
+    /// alignment, clamps remaining limits with `or_worse_values_from(adapter_limits)` (matching
+    /// native `required_device_limits_baseline`), caps baseline `max_buffer_size` to 256 MiB
+    /// (keeping `max_storage_buffer_binding_size <= max_buffer_size`) so mobile Safari and
+    /// Android WebGPU adapters never fail `requestDevice`, and applies any `set_gpu_limits`
+    /// modifier.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn webgpu_required_limits_for(adapter_limits: &wgpu::Limits, required_features: wgpu::Features) -> wgpu::Limits {
+        let max_buffer_size = adapter_limits.max_buffer_size.min(Self::WEBGPU_BASELINE_MAX_BUFFER_SIZE);
+        let max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size.min(max_buffer_size);
         let base = wgpu::Limits {
-            max_buffer_size: adapter_limits.max_buffer_size,
-            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-            ..wgpu::Limits::default().using_resolution(adapter_limits.clone())
+            max_buffer_size,
+            max_storage_buffer_binding_size,
+            ..wgpu::Limits::default()
+                .using_resolution(adapter_limits.clone())
+                .using_alignment(adapter_limits.clone())
+                .or_worse_values_from(adapter_limits)
         };
         crate::gpu::limits::apply(base, adapter_limits, required_features)
     }
@@ -347,7 +363,12 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     fn device_on(adapter: &wgpu::Adapter, wanted: wgpu::Features) -> Result<(wgpu::Device, wgpu::Queue), String> {
         // Dual-source blending is for subpixel text (`FontSmoothing::WindfoilRgb`, `ClearType`).
-        let optional_features = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::DUAL_SOURCE_BLENDING | wanted | crate::gpu::backend::free_features(adapter);
+        let optional_features = wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::DUAL_SOURCE_BLENDING
+            | wgpu::Features::TEXTURE_COMPRESSION_BC
+            | wgpu::Features::TEXTURE_COMPRESSION_ASTC
+            | wanted
+            | crate::gpu::backend::free_features(adapter);
         // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
@@ -382,7 +403,7 @@ impl Gpu {
         policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
     ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native_surface::release_removed_device();
+        #[cfg(feature = "media")] crate::native_surface::release_removed_device();
         let pick = crate::gpu::pick::pick_quiet(instance, surface, false)
             .map_err(|message| SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message })?;
         let policy = policy_override.unwrap_or_else(|| pick.policy());
@@ -414,7 +435,7 @@ impl Gpu {
     ) -> Result<wgpu::Adapter, SurfaceSetupError> {
         let pick = {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            crate::native_surface::release_removed_device();
+            #[cfg(feature = "media")] crate::native_surface::release_removed_device();
             crate::gpu::pick::pick_software_quiet(instance, surface)
         };
         let pick = pick

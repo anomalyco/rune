@@ -74,6 +74,10 @@ pub(crate) struct TextInputState {
     pub(crate) ime_purpose: crate::ImePurpose,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
+    /// The platform opened an active IME composition before its first non-empty preedit string
+    /// (for example X11 `ImeEvent::Start` -> `Ime::Preedit("", Some((0, 0)))`), so a focus move
+    /// or blur still resets the input method instead of carrying composition into the next field.
+    pub(crate) ime_empty_preedit: bool,
     /// A pointer press landed since the last host IME sync, so XKB/host dead-key tracking clears
     /// pending accents even when keyboard focus stayed on the same target.
     pub(crate) dead_key_reset: bool,
@@ -152,6 +156,7 @@ impl TextInputState {
             ime_option_as_alt: crate::OptionAsAlt::None,
             ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
+            ime_empty_preedit: false,
             dead_key_reset: false,
             field_tap: false,
             spell_watch: None,
@@ -282,6 +287,11 @@ impl TextInputState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn shift(&self) -> bool {
+        self.selectable.shift
+    }
+
+    #[inline]
     pub(in crate::runtime) fn bump_touch_selection_rev(&mut self) {
         self.touch_selection_rev = self.touch_selection_rev.wrapping_add(1);
     }
@@ -380,6 +390,40 @@ impl RuntimeCore {
         self.caret_browse_node_rect(nodes, i, byte, affinity)
     }
 
+    /// Drops `keep_on_screen` and pending reveal requests only on scroll viewports enclosing the
+    /// focused editor or caret-browse target, preserving holds on sibling viewports.
+    pub(in crate::runtime) fn drop_caret_scroll_holds(&mut self) {
+        if self.scroll.requests.is_empty() {
+            return;
+        }
+        let target_idx = self
+            .caret_browse_focus_in(&self.tree.nodes)
+            .map(|(fi, _, _)| fi)
+            .or_else(|| self.focused_index())
+            .or_else(|| self.selectable_focus_mounted().map(|(fi, _, _)| fi));
+        if let Some(i) = target_idx {
+            let mut cur = Some(i);
+            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
+                cur = Some(v);
+                if self.tree.nodes[v].scroll.is_some() {
+                    self.scroll.requests.step(requests::Event::CancelViewport {
+                        viewport: &self.tree.nodes[v].path,
+                    });
+                }
+            }
+            return;
+        }
+        if let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p)) {
+            for (vl_path, v) in &self.commit.virtuals {
+                if element_path::in_scope(&path, Some(vl_path)) {
+                    self.scroll.requests.step(requests::Event::CancelViewport {
+                        viewport: &v.scroll_path,
+                    });
+                }
+            }
+        }
+    }
+
     /// After an edit (or focus gain with `El::reveal_caret_on_focus(true)`), scrolls the focused
     /// field's enclosing scroll viewports on each axis just far enough to show the caret line, as
     /// a browser does for a textarea, leaving each viewport's `El::scroll_margin` like CSS
@@ -457,6 +501,7 @@ impl RuntimeCore {
                     (st.x.offset - before).abs() > 1e-6
                 } else {
                     let before = st.offset;
+                    st.drop_slack_away_from_end(target);
                     st.offset = target;
                     st.land(stick);
                     let m = (st.offset - before).abs() > 1e-6;

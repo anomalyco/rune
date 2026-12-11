@@ -17,7 +17,7 @@ use super::WebDrawKind;
 /// fallback cause that placed the page on the CPU canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CpuReason {
-    /// Initial `CpuFirst::Auto` startup: painting on CPU until WebGPU/WebGL2 takes over.
+    /// Initial `CpuFirst::Auto` / `CpuFirst::Gpu` startup: painting on CPU until WebGPU/WebGL2 takes over.
     PendingGpu,
     /// Configured `CpuFirst::Only` (`RUNE_CPU_FIRST=only`): stays on CPU and never asks for GPU.
     CpuOnly,
@@ -43,7 +43,7 @@ impl CpuReason {
     pub(crate) const fn for_start(start: WebStart) -> Self {
         match start {
             WebStart::CpuOnly => Self::CpuOnly,
-            WebStart::CpuFirst | WebStart::GpuFirst => Self::PendingGpu,
+            WebStart::CpuFirst | WebStart::CpuFirstGpu | WebStart::GpuFirst => Self::PendingGpu,
         }
     }
 
@@ -56,7 +56,7 @@ impl CpuReason {
         }
     }
 
-    /// Whether this CPU canvas is still awaiting initial `CpuFirst::Auto` GPU hand-over.
+    /// Whether this CPU canvas is still awaiting initial `CpuFirst::Auto` / `CpuFirst::Gpu` GPU hand-over.
     pub(crate) const fn awaits_initial_gpu(self) -> bool {
         matches!(self, Self::PendingGpu)
     }
@@ -192,7 +192,7 @@ impl WebDrawMode {
         start: WebStart,
         webgl_restoring: bool,
     ) -> bool {
-        let initial_takeover = matches!(start, WebStart::CpuFirst)
+        let initial_takeover = start.is_cpu_first()
             && matches!(self, Self::Cpu(reason) if reason.awaits_initial_gpu());
         let webgl_restore = webgl_restoring
             && matches!(self, Self::Cpu(_) | Self::ContextLost);

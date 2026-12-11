@@ -39,8 +39,8 @@ pub struct Uploads {
     /// Made on the first upload, which brings the queue.
     pub staging: Option<Staging>,
     /// Device cached on first upload so standalone renderers without an attached host `GpuHandle`
-    /// can still recreate an oversized instance buffer on `trim_unused` / `give_back`.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// (and `wasm32` renderers where `wgpu::Device` is `!Send`) can still recreate an oversized
+    /// instance buffer on `trim_unused` / `give_back`.
     pub device: Option<wgpu::Device>,
     /// A compositor's `Frame::write_buffer`s, recorded into the frame's encoder as they come and
     /// sealed when it's submitted. Apart from `staging`, whose `submit` would seal them early.
@@ -86,10 +86,8 @@ pub struct Uploads {
     /// populated glyph pages; cleared when `Atlas::resets()` advances.
     pub atlas_external_rows: Vec<u32>,
     /// Last-seen live row counts (`atlas.page_rows(p)`) per glyph atlas page for rest/trim shrink.
-    #[cfg(not(target_arch = "wasm32"))]
     pub atlas_used_rows: Vec<u32>,
     /// Last-seen `OutlineStore::rows()` count for idle GPU outline texture shrink.
-    #[cfg(not(target_arch = "wasm32"))]
     pub outline_used_rows: u32,
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
     /// reused across frames (bounded by [`RECT_GATHER_MAX`]).
@@ -109,6 +107,13 @@ pub struct Uploads {
     pub globals_writes: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub batch_runs: u64,
+    #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
+    pub surface_format_compiles: u64,
+    /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
+    pub(crate) block_images: compressed::BlockImageState,
+    /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub disable_plain_image_view: bool,
 }
 
 /// Rust-heap breakdown gauge tracking GPU upload baseline, staging scratch, and occlusion buffers.
@@ -118,7 +123,6 @@ impl Default for Uploads {
     fn default() -> Uploads {
         Uploads {
             staging: None,
-            #[cfg(not(target_arch = "wasm32"))]
             device: None,
             frame_writes: None,
             baseline: Baseline::Empty,
@@ -139,9 +143,7 @@ impl Default for Uploads {
             strict_prefix_check: false,
             patched: false,
             atlas_external_rows: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             atlas_used_rows: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             outline_used_rows: 0,
             atlas_rect: Vec::new(),
             lists: Vec::new(),
@@ -154,6 +156,11 @@ impl Default for Uploads {
             globals_writes: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             batch_runs: 0,
+            #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
+            surface_format_compiles: 0,
+            block_images: compressed::BlockImageState::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            disable_plain_image_view: false,
         }
     }
 }
@@ -203,7 +210,6 @@ impl Uploads {
     }
 
     pub fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
-        #[cfg(not(target_arch = "wasm32"))]
         if self.device.is_none() {
             self.device = Some(device.clone());
         }
@@ -226,7 +232,6 @@ impl Uploads {
     }
 
     /// Frees the gathered glyph atlas rectangle and `prepare_lists` scratch (`Renderer::give_back(true)`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn give_back_rect(&mut self) {
         self.atlas_rect = Vec::new();
         self.lists = Vec::new();
@@ -236,11 +241,15 @@ impl Uploads {
         self.sync_gauge();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn clear_transient_scratch(&mut self) {
         self.atlas_rect = Vec::new();
         if self.lists.is_empty() {
             self.lists = Vec::new();
+        } else {
+            let target = self.lists.len();
+            if self.lists.capacity() > target.saturating_add(target >> 1) {
+                self.lists.shrink_to(target.saturating_add(target >> 2));
+            }
         }
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
@@ -248,7 +257,6 @@ impl Uploads {
         self.sync_gauge();
     }
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_idle(&mut self) {
         self.shadow_stamp = None;
         if !self.baseline.demote_to_hashes() {
@@ -260,7 +268,6 @@ impl Uploads {
     /// after `SHADOW_QUIET_AFTER` without a UI upload, trims active shadow/digest slack down to
     /// warm headroom (or frees empty capacity), releases transient promotion/rect scratch
     /// unconditionally, and syncs `rune.render.uploads`. Returns `true` when demoted.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_unused_shadow(&mut self, now: rune_core::time::Instant) -> bool {
         let demoted = self.baseline.demote_if_quiet(now);
         if demoted {
@@ -271,7 +278,6 @@ impl Uploads {
         self.clear_transient_scratch();
         demoted
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn give_back_instances(&mut self) {
         self.forget_instances();
         self.sync_gauge();
@@ -305,13 +311,12 @@ impl Uploads {
             _ => 0,
         }
     }
-    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn promoted_capacity(&self) -> usize {
         self.promoted.capacity()
     }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn trim(&self) {
         if let Some(staging) = &self.staging {
             staging.trim();
@@ -322,7 +327,6 @@ impl Uploads {
     }
 
     /// Frees retained oversized staging chunks and trims idle normal chunks to the warm floor.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_oversized(&self) {
         if let Some(staging) = &self.staging {
             staging.trim_oversized();
@@ -333,7 +337,6 @@ impl Uploads {
     }
 
     /// Whether any recyclable oversized staging chunks are in flight on the GPU.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn has_oversized_in_flight(&self) -> bool {
         self.staging
             .as_ref()
@@ -388,6 +391,6 @@ impl Uploads {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "shadow_trim_tests.rs"]
 mod shadow_trim_tests;

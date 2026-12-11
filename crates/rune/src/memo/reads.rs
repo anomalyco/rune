@@ -6,10 +6,24 @@ use std::rc::Rc;
 
 use crate::runtime::layout_read::{
     LayoutRects, SELECTION, Same, anchor_key, boxes_moved, field_selection_key,
-    field_selection_of, moved, note_read, scoped_key, seen_placement, seen_rect, size, window_key,
+    field_selection_of, moved, note_read, seen_placement, seen_rect,
 };
 
 use super::SCOPES;
+
+mod api;
+mod dep_scratch;
+
+pub(crate) use api::{
+    read_anchor_placement, read_caret, read_edr_headroom, read_field_selection,
+    read_keyboard_resizes_viewport, read_layout, read_layout_with, read_popup_open, read_selection,
+    read_unoccluded_viewport_size, read_visible_viewport, read_window_size,
+};
+pub use api::{
+    anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
+    window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+};
+pub(super) use dep_scratch::{DepScratch, trim_dep_scratch_pool};
 
 /// A `Cx` read made while a memo built, with what it returned.
 #[derive(Clone)]
@@ -162,181 +176,6 @@ pub(crate) struct Replayed {
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }
 
-/// Records a `Cx::window_size` read for the memo building, if any.
-pub(crate) fn read_window_size(size: (f32, f32)) {
-    record(|| Read::WindowSize(size));
-}
-
-/// Records a `Cx::visible_viewport` read for the memo building, if any.
-pub(crate) fn read_visible_viewport(rect: [f32; 4]) {
-    record(|| Read::VisibleViewport(rect));
-}
-
-/// Records a `Cx::unoccluded_viewport_size` read for the memo building, if any.
-pub(crate) fn read_unoccluded_viewport_size(size: (f32, f32)) {
-    record(|| Read::UnoccludedViewportSize(size));
-}
-
-/// Records a `Cx::keyboard_resizes_viewport` read for the memo building, if any.
-pub(crate) fn read_keyboard_resizes_viewport(resizes: bool) {
-    record(|| Read::KeyboardResizesViewport(resizes));
-}
-
-/// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
-/// building, if any.
-pub(crate) fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {
-    record(|| Read::PopupOpen(Rc::clone(flag), open));
-}
-
-/// Records a `Cx::edr_headroom` read for the memo building, if any.
-pub(crate) fn read_edr_headroom(cell: &Rc<Cell<crate::EdrHeadroom>>, value: crate::EdrHeadroom) {
-    record(|| Read::EdrHeadroom(Rc::clone(cell), value));
-}
-
-/// Records a `Cx::caret` read for the memo building, if any.
-pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
-    record(|| Read::Caret(key.to_owned(), rect));
-}
-
-/// Records a `Cx::layout` read for the memo building, if any.
-pub(crate) fn read_layout(key: &str, rect: Option<[f32; 4]>) {
-    record(|| Read::Layout(key.to_owned(), rect));
-}
-
-/// Records a `Cx::selection_rects` read for the memo building, if any.
-pub(crate) fn read_selection(boxes: &Rc<[[f32; 4]]>) {
-    record(|| Read::Selection(boxes.clone()));
-}
-
-/// Records a `Cx::field_selection_rects` read for the memo building, if any.
-pub(crate) fn read_field_selection(key: &str, boxes: &Rc<[[f32; 4]]>) {
-    record(|| Read::FieldSelection(key.to_owned(), boxes.clone()));
-}
-
-/// Records a `Cx::layout_with` read for the memo building, if any.
-pub(crate) fn read_layout_with(key: &str, same: &Same, rect: Option<[f32; 4]>) {
-    record(|| Read::LayoutWith(key.to_owned(), same.clone(), rect));
-}
-
-/// Records a `Cx::anchor_placement` read for the memo building, if any.
-pub(crate) fn read_anchor_placement(key: &str, placement: Option<(crate::Side, crate::Align)>) {
-    record(|| Read::AnchorPlacement(key.to_owned(), placement));
-}
-
-/// [`Cx::layout`](crate::Cx::layout) for a component that builds inside a view without taking
-/// [`Cx`](crate::Cx); `None` outside a view build.
-pub fn layout(key: &str) -> Option<[f32; 4]> {
-    read_outside_cx(key, |rect| Read::Layout(key.to_owned(), rect)).flatten()
-}
-
-/// [`Cx::layout_with`](crate::Cx::layout_with) for a component that builds inside a view
-/// without taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn layout_with<T: PartialEq + 'static>(key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
-    let mut value = None;
-    let found = read_outside_cx(key, |rect| {
-        value = rect.map(&f);
-        let same = Same::new(f);
-        Read::LayoutWith(key.to_owned(), same, rect)
-    });
-    found.and(value)
-}
-
-/// [`Cx::layout_size`](crate::Cx::layout_size) for a component that builds inside a view
-/// without taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn layout_size(key: &str) -> Option<[f32; 2]> {
-    layout_with(key, size)
-}
-
-/// [`Cx::window_layout`](crate::Cx::window_layout) for a component that builds inside a view
-/// without taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn window_layout(key: &str) -> Option<[f32; 4]> {
-    layout(&window_key(key))
-}
-
-/// [`Cx::window_layout_with`](crate::Cx::window_layout_with) for a component that builds
-/// inside a view without taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn window_layout_with<T: PartialEq + 'static>(key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
-    layout_with(&window_key(key), f)
-}
-
-/// [`Cx::layout_in`](crate::Cx::layout_in) for a component that builds inside a view without
-/// taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn layout_in(scope: &str, key: &str) -> Option<[f32; 4]> {
-    layout(&scoped_key(scope, key))
-}
-
-/// [`Cx::layout_in_with`](crate::Cx::layout_in_with) for a component that builds inside a view
-/// without taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn layout_in_with<T: PartialEq + 'static>(scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
-    layout_with(&scoped_key(scope, key), f)
-}
-
-/// [`Cx::layout_size_in`](crate::Cx::layout_size_in) for a component that builds inside a view
-/// without taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn layout_size_in(scope: &str, key: &str) -> Option<[f32; 2]> {
-    layout_with(&scoped_key(scope, key), size)
-}
-
-/// [`Cx::window_layout_in`](crate::Cx::window_layout_in) for a component that builds inside a
-/// view without taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn window_layout_in(scope: &str, key: &str) -> Option<[f32; 4]> {
-    layout(&window_key(&scoped_key(scope, key)))
-}
-
-/// [`Cx::window_layout_in_with`](crate::Cx::window_layout_in_with) for a component that builds
-/// inside a view without taking [`Cx`](crate::Cx); `None` outside a view build.
-pub fn window_layout_in_with<T: PartialEq + 'static>(scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
-    layout_with(&window_key(&scoped_key(scope, key)), f)
-}
-
-/// [`Cx::anchor_placement`](crate::Cx::anchor_placement) for a component that builds inside a
-/// view without taking [`Cx`](crate::Cx); `None` outside a view build.
-///
-/// ```no_run
-/// use rune::{Side, memo};
-/// let side = memo::anchor_placement("parent-menu").map_or(Side::Right, |(s, _)| s);
-/// ```
-pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
-    SCOPES.with_borrow_mut(|scopes| {
-        let s = scopes.last_mut()?;
-        let placement = seen_placement(&s.seen.layout, key);
-        if s.verifying { return placement; }
-        note_read(&mut s.replayed.layout, &anchor_key(key), None);
-        if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[], &[]);
-        }
-        placement
-    })
-}
-
-/// A layout read of `key` made without a `Cx`, counted toward the view and the memo building,
-/// if any: `read` turns the rect the view sees into its record. The rect, or `None` outside a
-/// view build.
-fn read_outside_cx(key: &str, read: impl FnOnce(Option<[f32; 4]>) -> Read) -> Option<Option<[f32; 4]>> {
-    SCOPES.with_borrow_mut(|scopes| {
-        let s = scopes.last_mut()?;
-        let rect = seen_rect(&s.seen.layout, key);
-        let made = read(rect);
-        if s.verifying { return Some(rect); }
-        let same = match &made { Read::LayoutWith(_, same, _) => Some(same.clone()), _ => None };
-        note_read(&mut s.replayed.layout, key, same);
-        if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[made], &[], &[], &[]);
-        }
-        Some(rect)
-    })
-}
-
-fn record(read: impl FnOnce() -> Read) {
-    SCOPES.with_borrow_mut(|scopes| {
-        if let Some(s) = scopes.last_mut().filter(|s| !s.verifying)
-            && !s.reads.is_empty()
-        {
-            note_reads(&mut s.reads, &[read()], &[], &[], &[]);
-        }
-    });
-}
-
 /// What a build read, as a region's reads: its [`Tracked`](crate::Tracked) values, pull-validated
 /// [`Selector`](crate::Selector) outputs, layout rects and caret, and those of the memos it built
 /// or reused.
@@ -351,133 +190,6 @@ pub(crate) struct Reads {
 impl std::fmt::Debug for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Reads({})", self.cx.len() + self.states.len() + self.deps.len())
-    }
-}
-
-const INLINE_DEP_CAP: usize = 8;
-const POOLED_DEP_CAP: usize = 64;
-const MAX_POOLED_DEP_VECS: usize = 4;
-
-thread_local! {
-    static DEP_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<crate::tracked::RecordedDep>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Drops any pooled overflow validation buffers when a window enters idle rest.
-pub(super) fn trim_dep_scratch_pool() {
-    DEP_SCRATCH_POOL
-        .try_with(|pool| {
-            if let Ok(mut pool) = pool.try_borrow_mut() {
-                pool.clear();
-                pool.shrink_to_fit();
-            }
-        })
-        .ok();
-}
-
-fn take_pooled_dep_vec(needed: usize) -> Vec<crate::tracked::RecordedDep> {
-    let mut vec = DEP_SCRATCH_POOL
-        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    vec.clear();
-    if vec.capacity() < needed {
-        vec.reserve(needed);
-    }
-    vec
-}
-
-/// Zero-allocation scratch buffer for pull-validating [`Selector`](crate::Selector) dependencies
-/// outside the `SCOPES` borrow.
-///
-/// Starts as `Empty` (a single tag write on the fast path), holds up to `INLINE_DEP_CAP` edges
-/// inline on the stack with zero heap allocations, and spills into a bounded thread-local pool
-/// (at most `MAX_POOLED_DEP_VECS` buffers capped at `POOLED_DEP_CAP` entries each) for larger
-/// dependency lists. Dropping immediately clears every `Weak` edge and returns pooled storage,
-/// even during unwinding.
-pub(super) enum DepScratch {
-    Empty,
-    Inline {
-        buf: [Option<crate::tracked::RecordedDep>; INLINE_DEP_CAP],
-        len: usize,
-    },
-    Heap(Vec<crate::tracked::RecordedDep>),
-}
-
-impl DepScratch {
-    #[inline]
-    pub(super) fn extend_from_slice(&mut self, slice: &[crate::tracked::RecordedDep]) {
-        if slice.is_empty() {
-            return;
-        }
-        match self {
-            Self::Empty if slice.len() <= INLINE_DEP_CAP => {
-                let mut buf = [const { None }; INLINE_DEP_CAP];
-                for (slot, dep) in buf.iter_mut().zip(slice.iter()) {
-                    *slot = Some(dep.clone());
-                }
-                *self = Self::Inline { buf, len: slice.len() };
-            }
-            Self::Empty => {
-                let mut vec = take_pooled_dep_vec(slice.len());
-                vec.extend_from_slice(slice);
-                *self = Self::Heap(vec);
-            }
-            Self::Inline { buf, len } if *len + slice.len() <= INLINE_DEP_CAP => {
-                for dep in slice {
-                    buf[*len] = Some(dep.clone());
-                    *len += 1;
-                }
-            }
-            Self::Inline { buf, len } => {
-                let needed = *len + slice.len();
-                let mut vec = take_pooled_dep_vec(needed);
-                for slot in &mut buf[..*len] {
-                    if let Some(dep) = slot.take() {
-                        vec.push(dep);
-                    }
-                }
-                vec.extend_from_slice(slice);
-                *self = Self::Heap(vec);
-            }
-            Self::Heap(vec) => vec.extend_from_slice(slice),
-        }
-    }
-
-    /// Pull-validates dependencies strictly in first-read order, returning the first mismatch
-    /// `(selector_id, recorded_rev)` if any.
-    pub(super) fn find_missed(&self) -> Option<(u64, u64)> {
-        match self {
-            Self::Empty => None,
-            Self::Inline { buf, len } => buf[..*len]
-                .iter()
-                .flatten()
-                .find(|d| !d.holds())
-                .map(|d| (d.id(), d.rev())),
-            Self::Heap(vec) => vec.iter().find(|d| !d.holds()).map(|d| (d.id(), d.rev())),
-        }
-    }
-}
-
-impl Drop for DepScratch {
-    fn drop(&mut self) {
-        if let Self::Heap(vec) = self {
-            vec.clear();
-            let cap = vec.capacity();
-            if cap > 0 && cap <= POOLED_DEP_CAP {
-                let recycled = std::mem::take(vec);
-                DEP_SCRATCH_POOL
-                    .try_with(|pool| {
-                        if let Ok(mut pool) = pool.try_borrow_mut()
-                            && pool.len() < MAX_POOLED_DEP_VECS
-                        {
-                            pool.push(recycled);
-                        }
-                    })
-                    .ok();
-            }
-        }
     }
 }
 
@@ -552,6 +264,43 @@ impl Reads {
         for read in &self.deferred { read.replay_cx(replayed); }
     }
 
+    /// Releases doubling slack on sealed read vectors and owned key strings before storing them
+    /// in a cached memo or retained-region entry.
+    pub(super) fn shrink_to_fit(&mut self) {
+        if self.cx.capacity() > self.cx.len() {
+            self.cx.shrink_to_fit();
+        }
+        if self.states.capacity() > self.states.len() {
+            self.states.shrink_to_fit();
+        }
+        if self.deps.capacity() > self.deps.len() {
+            self.deps.shrink_to_fit();
+        }
+        if self.deferred.capacity() > self.deferred.len() {
+            self.deferred.shrink_to_fit();
+        }
+        for read in &mut self.cx {
+            match read {
+                Read::Caret(k, _)
+                | Read::Layout(k, _)
+                | Read::LayoutWith(k, _, _)
+                | Read::AnchorPlacement(k, _)
+                | Read::FieldSelection(k, _) => {
+                    if k.capacity() > k.len() {
+                        k.shrink_to_fit();
+                    }
+                }
+                Read::Selection(_)
+                | Read::WindowSize(_)
+                | Read::VisibleViewport(_)
+                | Read::UnoccludedViewportSize(_)
+                | Read::KeyboardResizesViewport(_)
+                | Read::PopupOpen(..)
+                | Read::EdrHeadroom(..) => {}
+            }
+        }
+    }
+
     /// Counts the reads as made again, as a reused memo's are: what was built from them is
     /// used again without being built.
     pub(crate) fn replay(&self) {
@@ -573,10 +322,15 @@ fn end_recording(
     deps: Vec<crate::tracked::RecordedDep>,
 ) -> Reads {
     let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
-    reads.states.extend(states);
+    if !states.is_empty() {
+        reads.states.extend(states);
+    }
     dedup_states(&mut reads.states);
-    reads.deps.extend(deps);
+    if !deps.is_empty() {
+        reads.deps.extend(deps);
+    }
     dedup_deps(&mut reads.deps);
+    reads.shrink_to_fit();
     SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) { note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deps, &reads.deferred) });
     reads
 }

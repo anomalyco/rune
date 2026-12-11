@@ -221,6 +221,7 @@ pub struct Table {
 /// Markdown source as an element. See the module docs for cost and keys.
 pub struct Markdown {
     src: MarkdownSource,
+    key: Option<String>,
     stream_key: Option<StreamSourceKey>,
     style: Option<MarkdownStyle>,
     block_keys: Vec<(usize, String)>,
@@ -306,7 +307,7 @@ macro_rules! markdown_setters {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: MarkdownSource::Owned(src.into()), stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None, inline_text: None, inline_text_key: None,
+        Markdown { src: MarkdownSource::Owned(src.into()), key: None, stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None, inline_text: None, inline_text_key: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -334,6 +335,14 @@ impl Markdown {
     /// ```
     pub fn highlights(mut self, highlights: impl IntoIterator<Item = impl HighlightItem>) -> Self {
         self.highlights = highlights.into_iter().map(HighlightItem::into_ranges).collect();
+        self
+    }
+    /// Stable element and document key for this Markdown view (also applied as the returned
+    /// root element's [`El::key`]). Pass an explicit key (or [`StreamSourceKey`] /
+    /// [`Self::block_keys`]) when a streaming justified document should preserve its greedy tail
+    /// breaks across `streaming(true) -> streaming(false)`.
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
         self
     }
     /// Default key (`"md-mark-{index}"`) for the `index`-th highlight in [`Self::highlights`]
@@ -575,11 +584,19 @@ impl Markdown {
 
     pub(super) fn render_inner(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>) -> El {
         let reveal_caret = self.reveal_caret.take();
+        let root_key = self.key.take();
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
         let has_math = |s: &str| {
             #[cfg(feature = "math")] { crate::math::may_have_math(s) }
             #[cfg(not(feature = "math"))] { let _ = s; false }
         };
+        let doc_id = render::greedy_doc_id(
+            root_key.as_deref(),
+            self.stream_key,
+            &self.block_keys,
+            self.dialect,
+            self.input_transform.as_ref(),
+        );
         let can_cache = !self.streaming && self.stream_key.is_none()
             && self.on_link.is_none() && self.on_link_secondary.is_none() && self.on_link_hover.is_none()
             && self.link_look.is_none() && self.link_help.is_none() && self.link_ring.is_none()
@@ -591,21 +608,35 @@ impl Markdown {
             && self.trailing_last_line.is_none()
             && !(cfg!(feature = "mermaid") && src_ref.contains("mermaid"))
             && !has_math(src_ref);
+        let settled_greedy_tail = !self.streaming
+            && self.justify
+            && self.reveal_lines.is_none()
+            && render::has_streamed_greedy_doc(doc_id);
         let root = if can_cache {
             let h = rune::memo::digest(&(
-                src_ref, style, &self.block_keys, &self.highlights, self.reveal.to_bits(),
-                self.reveal_unit, self.dialect,
-                [self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify],
-                self.reveal_lines.map(f32::to_bits), self.missing_image, self.tentative,
+                (
+                    src_ref, style, root_key.as_deref(), &self.block_keys, &self.highlights,
+                    self.reveal.to_bits(), self.reveal_unit, self.dialect,
+                ),
+                (
+                    [
+                        self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable,
+                        self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify,
+                        settled_greedy_tail,
+                    ],
+                    if settled_greedy_tail { doc_id } else { None },
+                    self.reveal_lines.map(f32::to_bits), self.missing_image, self.tentative,
+                ),
             ));
-            rune::memo::cached(h, || self.render_uncached(style, borrowed_src))
+            rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, settled_greedy_tail))
         } else {
-            self.render_uncached(style, borrowed_src)
+            self.render_uncached(style, borrowed_src, doc_id, settled_greedy_tail)
         };
+        let root = if let Some(k) = root_key { root.key(k) } else { root };
         if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
     }
 
-    fn render_uncached(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>) -> El {
+    fn render_uncached(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>, doc_id: Option<u64>, settled_greedy_tail: bool) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
@@ -649,12 +680,16 @@ impl Markdown {
             frame: self.code_frame.clone(), frame_key: self.code_frame_key,
             wrap: self.code_wrap.clone(), wrap_key: self.code_wrap_key, wrap_default: self.wrap_code,
         });
+        if blocks.is_empty() && (self.streaming || settled_greedy_tail) {
+            render::clear_streamed_greedy_doc(doc_id);
+        }
         let r = Renderer {
             trailing_last_line: RefCell::new(self.trailing_last_line.take()),
             cfg: &self, src: src_ref, s: style, sources,
             next_source: Cell::new(0), next_diff: Cell::new(0),
             tasks, next_task: Cell::new(0),
-            current_block_key: RefCell::new("b0".into()), code_frame, flow: Cell::default(),
+            current_block_key: RefCell::new("b0".into()), current_top_block: Cell::new(0),
+            doc_id, code_frame, flow: Cell::default(), settled_greedy_tail,
         };
         let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
         // The document reads the way its first words do; until any arrive, the way it was asked.
@@ -679,6 +714,8 @@ mod hard_breaks_tests;
 mod html_as_text_tests;
 #[cfg(test)]
 mod inline_code_features_tests;
+#[cfg(test)]
+mod justify_stream_tests;
 #[cfg(test)]
 mod justify_tests;
 #[cfg(test)]

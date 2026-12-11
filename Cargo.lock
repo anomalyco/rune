@@ -4558,8 +4558,13 @@ dependencies = [
 name = "rune-highlights"
 version = "0.0.1"
 dependencies = [
+ "js-sys",
+ "rustc-hash 2.1.3",
  "unicode-ident",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasmparser 0.245.1",
+ "web-sys",
 ]
 
 [[package]]
@@ -4576,6 +4581,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "rune-core",
  "serde_json",
+ "wasm-bindgen",
  "web-sys",
  "windows",
  "windows-registry",
@@ -4903,6 +4909,7 @@ dependencies = [
  "fontique",
  "icu_properties",
  "icu_segmenter",
+ "js-sys",
  "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -4921,6 +4928,7 @@ dependencies = [
  "skrifa",
  "unicode-segmentation",
  "wasm-bindgen",
+ "web-sys",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",

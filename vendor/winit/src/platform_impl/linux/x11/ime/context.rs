@@ -184,6 +184,7 @@ pub struct ImeContext {
     pub(crate) ic: ffi::XIC,
     pub(crate) ic_spot: ffi::XPoint,
     pub(crate) allowed: bool,
+    has_preedit_style: bool,
     // Since the data is passed shared between X11 XIM callbacks, but couldn't be directly free
     // from there we keep the pointer to automatically deallocate it.
     _client_data: Box<ImeContextClientData>,
@@ -232,6 +233,7 @@ impl ImeContext {
             ic,
             ic_spot: ffi::XPoint { x: 0, y: 0 },
             allowed,
+            has_preedit_style: allowed,
             _client_data: unsafe { Box::from_raw(client_data) },
         };
 
@@ -339,6 +341,24 @@ impl ImeContext {
 
     pub fn is_allowed(&self) -> bool {
         self.allowed
+    }
+
+    pub(crate) fn has_preedit_style(&self) -> bool {
+        self.has_preedit_style
+    }
+
+    pub(crate) fn set_allowed(&mut self, allowed: bool) {
+        self.allowed = allowed;
+    }
+
+    pub(crate) fn reset(&self, xconn: &Arc<XConnection>) -> Result<(), XError> {
+        unsafe {
+            let committed = (xconn.xlib.Xutf8ResetIC)(self.ic);
+            if !committed.is_null() {
+                (xconn.xlib.XFree)(committed.cast());
+            }
+        }
+        xconn.check_errors()
     }
 
     // Set the spot for preedit text. Setting spot isn't working with libX11 when preedit callbacks

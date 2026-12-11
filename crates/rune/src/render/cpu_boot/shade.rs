@@ -4,11 +4,16 @@
 
 mod clip;
 mod image;
+mod image_sample;
 mod shadow;
 
 pub(super) use clip::Clip;
+#[cfg(test)]
 pub(super) use image::image;
-pub(super) use shadow::{SHADOW_INSIDE, shadow_cov, shadow_row};
+pub(super) use image_sample::{
+    ImageRow, PreparedImage, is_span_opaque, swizzle_opaque_rgba_to_bgra,
+};
+pub(super) use shadow::{SHADOW_INSIDE, inset_shadow_row, shadow_cov, shadow_row};
 
 use crate::render::instance::shader_consts;
 use crate::render::{CONTINUOUS_K, Instance, Kind};
@@ -315,7 +320,7 @@ fn border_over(
 }
 
 /// `box_cov`.
-fn box_cov(p: [f32; 2], half: [f32; 2], radii: [f32; 4]) -> f32 {
+pub(super) fn box_cov(p: [f32; 2], half: [f32; 2], radii: [f32; 4]) -> f32 {
     let r = if p[0] > 0.0 {
         if p[1] > 0.0 { radii[2] } else { radii[1] }
     } else if p[1] > 0.0 {
@@ -484,6 +489,9 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
             let d = sd_rounded(q, half, i.radii);
             let bw = i.params[0];
             let ring = clamp01(0.5 - d / (soft * 2.0)) - clamp01(0.5 - (d + bw) / (soft * 2.0));
+            if ring == 0.0 {
+                return [0.0; 4];
+            }
             let (s, total) = ring_arc(
                 [p[0] - i.rect[0], p[1] - i.rect[1]],
                 [i.rect[2], i.rect[3]],

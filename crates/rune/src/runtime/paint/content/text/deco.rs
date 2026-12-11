@@ -16,7 +16,7 @@ fn inline_image_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: boo
     };
     let (x, y) = (at[0] + (drawn[0] - dw) * 0.5, at[1] + (drawn[1] - dh) * 0.5);
     if resting {
-        [on_grid(x, 0.0), on_grid(y, 0.0), dw, dh]
+        [on_grid(x, 0.0, 0.0), on_grid(y, 0.0, 0.0), dw, dh]
     } else {
         [x, y, dw, dh]
     }
@@ -28,6 +28,9 @@ fn place_inline_image(
     pixels: &crate::pixels::Pixels, rect: [f32; 4], radii: [f32; 4], o: f32, now: f64,
     clip: [f32; 4], fade: [f32; 4], shown: [f32; 2], shown_x: [f32; 2], inline_image_wake: &mut Option<f64>,
 ) {
+    if o <= 0.0 {
+        return;
+    }
     let visible = shown_x[1] > shown_x[0] && shown[1] > shown[0]
         && rect[2] > 0.0 && rect[3] > 0.0
         && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
@@ -108,6 +111,7 @@ impl RuntimeCore {
                 let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
                 let from = self.paint.deco_scratch.len();
                 let icons_from = self.paint.pill_icons_scratch.len();
+                let images_from = self.paint.pill_images_scratch.len();
                 // Elided text draws its decorations and pills over the drawn string's offsets.
                 let pills_here = has_pills.then(|| piece.pills(&spec.cold.pills));
                 let drawn_pills = pills_here.as_deref().and_then(|ph| n.elided.map(|e| e.pills(ph)));
@@ -153,6 +157,9 @@ impl RuntimeCore {
                     }
                     for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
                         pi.start = piece.content(pi.start as usize) as u32;
+                    }
+                    for img in &mut self.paint.pill_images_scratch[images_from..] {
+                        img.3 = piece.content(img.3 as usize) as u32;
                     }
                 }
                 if !pills.is_empty() {
@@ -417,7 +424,7 @@ impl RuntimeCore {
         self.paint.pill_icons_scratch.clear();
         let mut inline_image_wake: Option<f64> = None;
         let mut pill_images = std::mem::take(&mut self.paint.pill_images_scratch);
-        for (pixels, px, at) in pill_images.drain(..) {
+        for (pixels, px, at, img_byte) in pill_images.drain(..) {
             let at = [
                 base_rest[0] + (at[0] - base_d_origin[0]) * tk + glide[0],
                 base_rest[1] + (at[1] - base_d_origin[1]) * tk + glide[1],
@@ -429,7 +436,8 @@ impl RuntimeCore {
                 continue;
             }
             let rect = inline_image_rect(at, [drawn, drawn], [w as f32, h as f32], resting_image);
-            place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, &pixels, rect, [0.0; 4], o, now, clip, fade, shown, shown_x, &mut inline_image_wake);
+            let img_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(img_byte, deco_time));
+            place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, &pixels, rect, [0.0; 4], img_o, now, clip, fade, shown, shown_x, &mut inline_image_wake);
         }
         self.paint.pill_images_scratch = pill_images;
         for idx in 0..self.paint.bare_all_scratch.len() {
@@ -452,7 +460,8 @@ impl RuntimeCore {
                 if w > 0 && h > 0 {
                     let rect = inline_image_rect(at, drawn, [w as f32, h as f32], resting_image);
                     let radii = [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4];
-                    place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, pixels, rect, radii, o, now, clip, fade, shown, shown_x, &mut inline_image_wake);
+                    let bare_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, deco_time));
+                    place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, pixels, rect, radii, bare_o, now, clip, fade, shown, shown_x, &mut inline_image_wake);
                     continue;
                 }
                 self.paint.fast.had_unkeepable_image = true;

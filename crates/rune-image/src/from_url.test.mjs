@@ -6,6 +6,7 @@ import {
     closeAnimatedDecoder,
     decodeAnimatedFrame,
     decodeImage,
+    decodeSvg,
     fetchBytes,
     fetchBytesStrict,
     openAnimatedDecoder,
@@ -646,4 +647,167 @@ test('fetchBytesStrict enforces redirect: error and rejects redirected responses
         );
         assert.equal(seenInits[2]?.redirect, 'error');
     });
+});
+
+test('decodeSvg rasterizes SVG via isolated Image + Canvas 2D, enforces natural dims/timeout, falls back from null OffscreenCanvas 2D, and revokes URLs', async () => {
+    const { FakeOffscreenCanvas, clearCalls, drawCalls } = makeFakeCanvasEnv();
+    const createdBlobs = [];
+    const revokedUrls = [];
+    const clearedSrcs = [];
+    const rgba = new Uint8Array(4 * 2 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+        rgba[i] = 32;
+        rgba[i + 1] = 96;
+        rgba[i + 2] = 160;
+        rgba[i + 3] = 255;
+    }
+
+    let nextUrlId = 0;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = (blob) => {
+        createdBlobs.push(blob);
+        return `blob:fake-svg-${++nextUrlId}`;
+    };
+    URL.revokeObjectURL = (u) => {
+        revokedUrls.push(u);
+    };
+
+    let mode = 'ok';
+    let fakeNatW = 8;
+    let fakeNatH = 4;
+    let fakeRgba = rgba;
+    class FakeImage {
+        set src(value) {
+            this._src = value;
+            if (value === '') {
+                clearedSrcs.push(true);
+                return;
+            }
+            this.naturalWidth = fakeNatW;
+            this.naturalHeight = fakeNatH;
+            this.rgba = fakeRgba;
+            this.tag = 'svg-img';
+            if (mode === 'hang') return;
+            queueMicrotask(() => {
+                if (mode === 'error') this.onerror?.(new Error('bad svg'));
+                else this.onload?.();
+            });
+        }
+        get src() {
+            return this._src;
+        }
+    }
+
+    try {
+        await withGlobals({ OffscreenCanvas: FakeOffscreenCanvas, Image: FakeImage }, async () => {
+            const svgText = '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>';
+            const wasmView = new TextEncoder().encode(svgText);
+            const promise = decodeSvg(wasmView, 4, 2, 4096);
+            // Simulate wasm linear memory mutation immediately after synchronous entry.
+            wasmView.fill(0);
+
+            const [w, h, out] = await promise;
+            assert.equal(w, 4);
+            assert.equal(h, 2);
+            assert.deepEqual([...out], [...rgba]);
+            assert.equal(createdBlobs.length, 1);
+            assert.equal(createdBlobs[0].type, 'image/svg+xml;charset=utf-8');
+            assert.equal(await createdBlobs[0].text(), svgText);
+            assert.deepEqual(revokedUrls, ['blob:fake-svg-1']);
+            assert.equal(clearedSrcs.length, 1);
+            assert.deepEqual(clearCalls, [[0, 0, 4, 2]]);
+            assert.deepEqual(drawCalls, [{ x: 0, y: 0, w: 4, h: 2, tag: 'svg-img' }]);
+
+            // decodeImage with explicit resizeWidth/resizeHeight routes to decodeSvg.
+            const [w2, h2] = await decodeImage(new TextEncoder().encode(svgText), 'image/svg+xml', 4096, 4096, 0, 4, 2);
+            assert.equal(w2, 4);
+            assert.equal(h2, 2);
+
+            // decodeImage with resizeWidth == 0 && resizeHeight == 0 preserves natural aspect ratio
+            // (both unclamped and clamped by maxRasterPx).
+            fakeNatW = 8;
+            fakeNatH = 4;
+            fakeRgba = new Uint8Array(8 * 4 * 4).fill(77);
+            const [nw1, nh1] = await decodeImage(new TextEncoder().encode(svgText), 'image/svg+xml', 4096, 4096, 0, 0, 0);
+            assert.equal(nw1, 8);
+            assert.equal(nh1, 4);
+            fakeRgba = rgba;
+            const [nw2, nh2] = await decodeImage(new TextEncoder().encode(svgText), 'image/svg+xml', 4096, 4096, 4, 0, 0);
+            assert.equal(nw2, 4);
+            assert.equal(nh2, 2);
+
+            // Zero natural dimensions fail cleanly and revoke object URL.
+            fakeNatW = 0;
+            fakeNatH = 0;
+            await assert.rejects(() => decodeSvg(new Uint8Array([60, 115]), 4, 2, 4096), /zero natural dimensions/);
+            fakeNatW = 8;
+            fakeNatH = 4;
+
+            // Failed SVG load still revokes the object URL and clears img.src.
+            mode = 'error';
+            await assert.rejects(() => decodeSvg(new Uint8Array([60, 115]), 4, 2, 4096), /SVG failed to decode/);
+
+            // Stalled SVG load times out cleanly and revokes the object URL.
+            mode = 'hang';
+            await assert.rejects(
+                () => decodeSvg(new Uint8Array([60, 115]), 4, 2, 4096, 25),
+                (err) => err.name === 'TimeoutError' && /timed out/.test(err.message),
+            );
+            mode = 'ok';
+            assert.equal(revokedUrls.length, createdBlobs.length);
+            assert.equal(clearedSrcs.length, createdBlobs.length);
+
+            // Sub-pixel (< 1 after trunc), oversized, and invalid maxSide reject before creating a Blob URL.
+            const beforeRejects = createdBlobs.length;
+            await assert.rejects(() => decodeSvg(new Uint8Array([60]), 5000, 2, 4096), /over 4096 pixels/);
+            await assert.rejects(() => decodeSvg(new Uint8Array([60]), 0.5, 2, 4096), /invalid SVG target dimensions/);
+            await assert.rejects(() => decodeSvg(new Uint8Array([60]), 4, 2, 0), /invalid SVG maxSide/);
+            await assert.rejects(() => decodeSvg(new Uint8Array([60]), 4, 2, Number.NaN), /invalid SVG maxSide/);
+            assert.equal(createdBlobs.length, beforeRejects);
+        });
+
+        // Safari 16.4-16.6: OffscreenCanvas exists but getContext('2d') returns null -> fall back to document canvas.
+        let domCanvasUsed = 0;
+        class Null2dOffscreenCanvas {
+            constructor(width, height) {
+                this.width = width;
+                this.height = height;
+            }
+            getContext() {
+                return null;
+            }
+        }
+        const fakeDocument = {
+            createElement(tag) {
+                assert.equal(tag, 'canvas');
+                domCanvasUsed += 1;
+                return {
+                    width: 0,
+                    height: 0,
+                    getContext(kind) {
+                        assert.equal(kind, '2d');
+                        const inner = new FakeOffscreenCanvas(this.width, this.height);
+                        return inner.getContext(kind);
+                    },
+                };
+            },
+        };
+        await withGlobals(
+            { OffscreenCanvas: Null2dOffscreenCanvas, document: fakeDocument, Image: FakeImage },
+            async () => {
+                fakeNatW = 4;
+                fakeNatH = 2;
+                fakeRgba = rgba;
+                const [w, h, out] = await decodeSvg(new Uint8Array([60, 115]), 4, 2, 4096);
+                assert.equal(w, 4);
+                assert.equal(h, 2);
+                assert.deepEqual([...out], [...rgba]);
+                assert.equal(domCanvasUsed, 1);
+            },
+        );
+    } finally {
+        URL.createObjectURL = origCreateObjectURL;
+        URL.revokeObjectURL = origRevokeObjectURL;
+    }
 });

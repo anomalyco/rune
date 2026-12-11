@@ -50,7 +50,7 @@ fn eager_decoded(colors: &[[u8; 4]], ends: Vec<f64>, gamut: ColorGamut) -> Decod
         .map(|rgba| mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips);
     let first = chains.next().unwrap();
     Decoded {
-        mips: first,
+        mips: first, blocks: None,
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, None))),
         intrinsic: None,
         gamut,
@@ -60,7 +60,7 @@ fn eager_decoded(colors: &[[u8; 4]], ends: Vec<f64>, gamut: ColorGamut) -> Decod
 fn pixel_at(atlas: &ImageAtlas, placed: Placed) -> [u8; 4] {
     let page = &atlas.pages[placed.page];
     let off = ((placed.rect[1] * page.width + placed.rect[0]) * 4) as usize;
-    [page.data[off], page.data[off + 1], page.data[off + 2], page.data[off + 3]]
+    [page.data()[off], page.data()[off + 1], page.data()[off + 2], page.data()[off + 3]]
 }
 
 fn encode_solid_gif(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {

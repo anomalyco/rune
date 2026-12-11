@@ -97,7 +97,7 @@ fn chained_overlays_mounted_before_their_anchors_resolve_and_paint_in_order() {
     assert_eq!(rt.presented("outer").unwrap().0, [154.0, 74.0, 80.0, 30.0]);
     let order = rt.paint.layer_paint_order();
     let idx = |k: &str| rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
-    let pos = |k: &str| order.iter().position(|&n| n == idx(k)).unwrap();
+    let pos = |k: &str| order.iter().position(|&n| n as usize == idx(k)).unwrap();
     assert!(pos("root-trigger") < pos("inner"), "inner must paint after root-trigger");
     assert!(pos("inner") < pos("outer"), "outer must paint after inner");
 }
@@ -179,7 +179,7 @@ fn anchored_backdrop_keeps_origin_lifts_below_surface_and_respects_scoped_modals
     // Forward-mounted backdrop lifts above its later anchor, yet stays below its anchored surface.
     let order = rt.paint.layer_paint_order();
     let idx = |k: &str| rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
-    let pos = |k: &str| order.iter().position(|&n| n == idx(k)).unwrap();
+    let pos = |k: &str| order.iter().position(|&n| n as usize == idx(k)).unwrap();
     assert!(pos("zoom-trig") < pos("pop-backdrop"));
     assert!(pos("pop-backdrop") < pos("pop-surface"));
 

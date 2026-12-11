@@ -195,6 +195,7 @@ const STALE: Duration = Duration::from_secs(2);
 /// Counts one surface's frames, rolls them into per-second rates and publishes them.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SurfaceMeter {
+    name: String,
     totals: SurfaceCounts,
     /// `totals` when the current one-second window began.
     base: SurfaceCounts,
@@ -259,6 +260,7 @@ impl SurfaceMeter {
         // Reuses the shared stats' existing `name` buffer (a renamed or re-created meter).
         name.clone_into(&mut rune_core::sync::lock_unpoisoned(&shared).name);
         Self {
+            name: name.to_owned(),
             totals: SurfaceCounts::default(),
             base: SurfaceCounts::default(),
             started: rune_core::time::now(),
@@ -267,6 +269,12 @@ impl SurfaceMeter {
             spin: Spin::Calm,
             shared,
         }
+    }
+
+    /// Window key or overlay name associated with this surface meter, if non-empty.
+    #[doc(hidden)]
+    pub fn name(&self) -> Option<&str> {
+        (!self.name.is_empty()).then_some(self.name.as_str())
     }
 
     pub fn shared(&self) -> Arc<Mutex<SurfaceStats>> {
@@ -387,6 +395,13 @@ fn emit_spin_warning(seconds: u32, stats: &SurfaceStats) -> String {
         SummaryDisplay(stats)
     );
     eprintln!("{warning}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::SurfaceSpinDetected,
+        (!stats.name.is_empty()).then_some(stats.name.as_str()),
+        &warning,
+    );
     warning
 }
 

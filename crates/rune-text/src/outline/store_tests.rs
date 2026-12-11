@@ -603,3 +603,40 @@ fn active_soft_ceiling_signals_gpu_compaction_without_evicting_cpu_stores() {
     assert!(!store.exceeds_active_soft_rows());
     assert_eq!(store.glyph_entries(), 0);
 }
+
+#[test]
+fn support_masks_only_queues_fills_without_drawing_outlines() {
+    use crate::outline::Emit;
+    use crate::{FontSmoothing, TextStyle, TextSystem};
+
+    assert!(Support::Untried.draws_outlines());
+    assert!(!Support::Untried.queues_fills());
+    assert!(!Support::MasksOnly.draws_outlines());
+    assert!(Support::MasksOnly.queues_fills());
+    assert!(Support::Drawn.draws_outlines());
+    assert!(Support::Drawn.queues_fills());
+    assert!(!Support::Unavailable.draws_outlines());
+    assert!(!Support::Unavailable.queues_fills());
+
+    for mode in [FontSmoothing::Windfoil, FontSmoothing::WindfoilChromium] {
+        let mut ts = TextSystem::default();
+        ts.set_font_smoothing(mode);
+        ts.atlas.outlines.set_support(Support::MasksOnly);
+        assert!(!ts.draws_outlines(), "{mode:?} under MasksOnly must not draw outlines");
+        assert_eq!(ts.moving_emit(), Emit::Atlas, "{mode:?} moving_emit must stay Emit::Atlas");
+        assert!(ts.begin_text(1, true).is_empty(), "{mode:?} moving begin_text must not request PlaceMasks");
+        assert_eq!(ts.emit(), Emit::Atlas, "{mode:?} moving begin_text must emit Emit::Atlas");
+
+        let layout = ts.layout_rich("Cached CPU Windfoil", &[], TextStyle::new(15.0, 400.0), 1.0, None);
+        let mut quads = Vec::new();
+        ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+        assert!(!quads.is_empty());
+        assert!(quads.iter().all(|q| q.outline.is_none()), "{mode:?} under MasksOnly must emit atlas quads");
+        assert!(ts.atlas.has_pending_fills(), "{mode:?} under MasksOnly must queue fills for batch fill_masks");
+
+        // Switching to GPU `Support::Drawn` restores per-pixel outline emission for moving text.
+        ts.atlas.outlines.set_support(Support::Drawn);
+        assert!(ts.draws_outlines(), "{mode:?} under Drawn must draw outlines");
+        assert_eq!(ts.moving_emit(), Emit::Outline);
+    }
+}

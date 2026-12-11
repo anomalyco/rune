@@ -381,7 +381,7 @@ impl TextSystem {
         self.register_symbol_family_ids(added);
     }
 
-    pub(super) fn register_symbol_family_ids(&mut self, ids: Vec<FamilyId>) {
+    pub(in crate::fonts) fn register_symbol_family_ids(&mut self, ids: Vec<FamilyId>) {
         for id in ids {
             let Some(name) = self.font_cx.collection.family_name(id).map(intern) else { continue };
             // A family's tables are read only until the colour emoji family is known.

@@ -202,8 +202,9 @@ impl Pick {
 }
 
 /// Whether an idle hand-over leaves a software GPU (`wgpu::DeviceType::Cpu`) alone: under
-/// `CpuFirst::Auto` with the adapter Rune's own choice. A named adapter (`Policy::Pinned`) is
-/// what was asked for, and `Only` starts no idle hand-over at all.
+/// `CpuFirst::Auto` with the adapter Rune's own choice. `CpuFirst::Gpu` always hands over to
+/// software adapters once ready, a named adapter (`Policy::Pinned`) is what was asked for, and
+/// `Only` starts no idle hand-over at all.
 pub(super) fn defers_software(mode: CpuFirst, policy: Policy) -> bool {
     mode == CpuFirst::Auto && policy == Policy::Automatic
 }
@@ -364,7 +365,26 @@ impl Host {
         defers_software(self.effective_cpu_first(), crate::gpu::pick::env_policy())
     }
 
-    /// A frame needs what only the GPU draws: the GPU starts now if it hasn't, software or not.
+    /// A cosmetic-only `NeedsGpu` frame arrived while no GPU decision is settled yet: start a
+    /// hardware-only probe (`defer = true`) if `Waiting` (respecting retry backoff mid-session),
+    /// and leave an in-flight `Building` probe untouched so hardware GPUs still promote while
+    /// software adapters defer cleanly into `GpuJob::SoftwareDeferred`.
+    pub(super) fn start_gpu_probe_hardware_only(&mut self, first_frame_ready: bool) {
+        if self.poll_gpu_loss() { return; }
+        let now = crate::time::now();
+        let should_start = self.win.as_ref().is_some_and(|w| {
+            matches!(
+                w.native.mode,
+                SurfaceMode::Cpu { job: GpuJob::Waiting { retry_at, .. }, .. }
+                    if !first_frame_ready || retry_at.is_none_or(|at| at <= now)
+            )
+        });
+        if should_start {
+            self.start_gpu(self.idle_defers_software());
+        }
+    }
+
+    /// A frame needs hard GPU content: the GPU starts now if it hasn't, software or not.
     /// A window left on the CPU by a software GPU starts again; a thread at work keeps the GPU it
     /// finds.
     pub(super) fn start_gpu_for_needs_gpu(&mut self) {
@@ -471,8 +491,14 @@ impl Host {
                     if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
                         *job = GpuJob::SoftwareDeferred;
                     }
+                    if self.app.rt_mut().set_render_tier(Some(crate::RenderTier::SoftwareCpu)) {
+                        w.request_redraw();
+                    }
                     crate::marks::mark("gpu.window.software_deferred");
                     if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") { eprintln!("rune: the GPU is a software one: the window stays on the CPU renderer until a frame needs the GPU"); }
+                    if !w.first_frame.ready() {
+                        w.request_redraw();
+                    }
                     return;
                 }
                 PickEffect::RestartForWarmFrame => {
@@ -512,9 +538,13 @@ impl Host {
                 return self.fail_surface("the GPU device was lost before handover".into(), tries);
             }
         }
-        let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| crate::gpu::pick::is_software_info(&gpu.adapter.get_info()));
-        if on_software && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
-        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
+        if gpu_tier == Some(crate::RenderTier::SoftwareGpu) && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
+        {
+            let rt = self.app.rt_mut();
+            rt.set_renderer_kind(crate::RendererKind::Gpu);
+            rt.set_render_tier(gpu_tier);
+        }
         self.wayland_backdrop_ready();
         self.sync_window_backdrop(false);
         crate::marks::mark("gpu.window.attached");
@@ -534,7 +564,15 @@ impl Host {
         }
         let Some(w) = self.win.as_mut() else { return };
         if w.native.mode.switch_back(GpuJob::Waiting { tries, retry_at: None }) { return self.fail_gpu(why, tries); }
-        eprintln!("rune: the window's GPU surface couldn't be made; it is tried again (the compositor takes no CPU frame once a GPU surface was tried): {why}");
+        let msg = format!("the window's GPU surface couldn't be made; it is tried again (the compositor takes no CPU frame once a GPU surface was tried): {why}");
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+            Some(self.native_handle.key()),
+            &msg,
+        );
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         w.surface = None;
@@ -548,6 +586,7 @@ impl Host {
         crate::window::host::create::evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
         drop(old_gpu);
+        crate::window::host::create::apply_reattach_failure_render_tier(self.app.rt_mut(), false);
         w.request_redraw();
     }
 
@@ -562,19 +601,26 @@ impl Host {
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, why);
             return;
         }
-        eprintln!("rune: the window stays on the CPU renderer for now (try {tries} of {TRIES}): {why}");
+        let msg = format!("the window stays on the CPU renderer for now (try {tries} of {TRIES}): {why}");
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+            Some(self.native_handle.key()),
+            &msg,
+        );
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
+        let permanently_failed = tries >= TRIES;
         let Some(w) = self.win.as_mut() else { return };
         if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
-            *job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
+            *job = if !permanently_failed { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
         }
-        // A window whose frames only the GPU draws never showed one, and now never will: it's
-        // given up, as one whose surface can't be made is.
-        if tries >= TRIES && !w.first_frame.ready() {
-            self.give_up_surface("the window needs a GPU to draw, and none could be made".into());
-            return;
-        }
+        // If `tries >= TRIES` while `!w.first_frame.ready()`, the redraw requested below lets
+        // `draw_cpu` paint degraded frame 1 when allowed, or call `give_up_surface` if frame 1
+        // requires unavailable GPU-only content (such as `NativeSurface` or a non-degradable
+        // blocker).
         // Whatever the try made of a surface and device goes; the display kept the CPU's frame.
         // If `reattach` already ran `rebuild_renderer_core` before a lost-device `switch_back`,
         // restore CPU glyph fills and invalidate both atlases so the CPU painter keeps drawing
@@ -590,7 +636,11 @@ impl Host {
         self.app.release_compositor_gpu();
         drop(old_gpu);
         crate::window::cpu_takes_atlases_back(self.app.rt_mut());
-        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+        {
+            let rt = self.app.rt_mut();
+            rt.set_renderer_kind(crate::RendererKind::Cpu);
+            crate::window::host::create::apply_reattach_failure_render_tier(rt, permanently_failed);
+        }
         w.request_redraw();
     }
 

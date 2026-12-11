@@ -143,7 +143,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
     }
     let crate::el::TextCold {
         rare, selection, copy_prefix, span_radius, text_indent, fade_em,
-        copy_breaks, align_y, mono_tab_columns, link_cursor, secure_revealed,
+        copy_breaks, align_y, mono_tab_columns, link_cursor, secure_revealed, secure_concealed,
     } = &**b;
     a.selection == *selection
         && a.copy_prefix == *copy_prefix
@@ -155,6 +155,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.mono_tab_columns == *mono_tab_columns
         && a.link_cursor == *link_cursor
         && a.secure_revealed == *secure_revealed
+        && a.secure_concealed == *secure_concealed
         && same_text_rare(&a.rare, rare)
 }
 

@@ -386,9 +386,12 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     );
 
     // Interactive focus + typing + focus sync after external mutation.
+    // Let the key edit `s.edit` before bumping `s.ver`; marking the tree dirty before the key
+    // runs triggers the pre-key routed commit and caches `ver = 2` with the pre-key text.
     rt.update(|_, tx| tx.focus("f", false));
     rt.frame(1.0 / 60.0);
     rt.key(KeyEvent::from(Key::Text("!".into())));
+    rt.frame(1.0 / 60.0);
     rt.update(|s, _| s.ver += 1);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.edit.text, "initial\nsecond updated!");
@@ -579,13 +582,15 @@ fn as_text_input_unkeyed_skips_shape_key_check_for_placeholder_text() {
     assert_eq!(spec.shape(), keyed);
     assert_eq!(spec.as_text_input_with(inp, 1.0).shape_key, keyed.map(|(_, k)| k));
 
-    // Secure empty text_input also produces an unredacted, unkeyed placeholder input.
+    // Secure empty text_input preserves redacted=true (and masked_display=false) so custom
+    // measurers stay bypassed and Parley shaping stays uncached.
     let sec_el = text_input(&TextEdit::new("").secure(), base_style);
     let sec_spec = sec_el.text.as_deref().expect("secure input text spec");
     assert!(sec_spec.redacted);
     let sec_pl = sec_spec.as_text_input_unkeyed("Password", pl_style);
     assert_eq!(sec_pl.content, "Password");
     assert!(sec_pl.shape_key.is_none());
-    assert!(!sec_pl.redacted);
+    assert!(sec_pl.redacted);
+    assert!(!sec_pl.masked_display);
     assert_eq!(sec_pl.style, pl_style);
 }

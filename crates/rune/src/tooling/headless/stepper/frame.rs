@@ -183,6 +183,7 @@ impl<S: 'static> HeadlessStepper<S> {
                 self.renderer.set_element_shaders(rt_core.element_shaders());
                 self.renderer.set_layer_masks(rt_core.layer_masks());
                 self.renderer.set_layer_motion_blurs(rt_core.layer_motion_blurs());
+                self.renderer.set_layer_drop_shadows(rt_core.layer_drop_shadows());
                 self.renderer.set_backdrop_filters(rt_core.backdrop_filters());
                 self.renderer.prepare_ui(
                     &self.gpu.device,

@@ -80,6 +80,41 @@ impl CgColorSpaceKey {
     }
 }
 
+/// Resolves whether a native Metal `Surface::configure` with compact wide-color requested uses a
+/// 4-byte `BGR10_XR*` drawable format and what CoreGraphics color space must tag its layer.
+///
+/// Active only for opaque (`Opaque` or `Auto`, which resolves to `Opaque` on Metal) `Rgba16Float`
+/// surfaces on `Apple3+` GPUs configured with `ExtendedSrgbLinear` (`BGR10_XR_sRGB`) or
+/// `ExtendedSrgb` (`BGR10_XR`). Both store extended-sRGB gamma-encoded values in memory, so the
+/// layer's color space is always `kCGColorSpaceExtendedSRGB`. Transparent windows, non-Apple3
+/// GPUs, SDR formats, and PQ/HLG spaces return `None` and keep `RGBA16Float`.
+pub(crate) const fn resolve_compact_wide_color(
+    compact: bool,
+    supports_bgr10_xr: bool,
+    format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    color_space: wgpu::SurfaceColorSpace,
+) -> Option<(crate::CompactWideColorFormat, CgColorSpaceKey)> {
+    if !compact
+        || !supports_bgr10_xr
+        || !matches!(format, wgpu::TextureFormat::Rgba16Float)
+        || !matches!(alpha_mode, wgpu::CompositeAlphaMode::Opaque | wgpu::CompositeAlphaMode::Auto)
+    {
+        return None;
+    }
+    match color_space {
+        wgpu::SurfaceColorSpace::ExtendedSrgbLinear => Some((
+            crate::CompactWideColorFormat::Bgr10XrSrgb,
+            CgColorSpaceKey::ExtendedSrgb,
+        )),
+        wgpu::SurfaceColorSpace::ExtendedSrgb => Some((
+            crate::CompactWideColorFormat::Bgr10Xr,
+            CgColorSpaceKey::ExtendedSrgb,
+        )),
+        _ => None,
+    }
+}
+
 /// Action `MetalSurface::configure` takes on `CAMetalLayer.colorspace`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ColorSpaceAction {

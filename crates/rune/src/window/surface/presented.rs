@@ -76,11 +76,20 @@ fn same_element_shader(
         && a.state_hash == b.state_hash
         && a.spec.content_hash() == b.spec.content_hash()
         && a.param_count == b.param_count
+        && a.pending == b.pending
         && a.logical_size.map(canon_f32_bits) == b.logical_size.map(canon_f32_bits)
         && a.element_rect.map(canon_f32_bits) == b.element_rect.map(canon_f32_bits)
         && canon_f32_bits(a.scale) == canon_f32_bits(b.scale)
         && canon_f32_bits(a.time) == canon_f32_bits(b.time)
         && a.params.iter().zip(&b.params).all(|(x, y)| x.map(canon_f32_bits) == y.map(canon_f32_bits))
+        && a.textures.iter().zip(&b.textures).all(|(x, y)| {
+            x.page == y.page
+                && x.flags == y.flags
+                && x.content_tag == y.content_tag
+                && x.atlas_uv.map(canon_f32_bits) == y.atlas_uv.map(canon_f32_bits)
+                && x.place_rect.map(canon_f32_bits) == y.place_rect.map(canon_f32_bits)
+                && x.size.map(canon_f32_bits) == y.size.map(canon_f32_bits)
+        })
 }
 
 /// Conservative, fail-closed runtime guard for resting producer-only app invalidations
@@ -124,6 +133,7 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && rt.element_shaders().is_empty()
         && rt.layer_masks().is_empty()
         && rt.layer_motion_blurs().is_empty()
+        && rt.layer_drop_shadows().is_empty()
         && rt.backdrop_filters().is_empty()
         && rt.images.pages.iter().all(|p| p.dirty.is_none())
         && rt.images.all_shown_current()
@@ -147,6 +157,7 @@ pub(crate) struct Presented {
     digest_cache: std::cell::Cell<Option<(DigestKey, [u64; 2])>>,
     #[cfg(test)]
     digest_computations: std::cell::Cell<u64>,
+    #[cfg(feature = "media")]
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
     materials: Vec<crate::system_material::MaterialDraw>,
     native_views: Vec<crate::native_view::NativeViewStamp>,
@@ -154,6 +165,7 @@ pub(crate) struct Presented {
     element_shaders: Vec<crate::render::ElementShaderDraw>,
     layer_masks: Vec<crate::render::LayerMaskDraw>,
     layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
+    layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
     backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     clear: [f32; 4],
     fade_stops: [u32; 2],
@@ -262,6 +274,7 @@ impl Presented {
             p.instances_len = 0;
             p.instances_digest = [0; 2];
             p.digest_cache.set(None);
+            #[cfg(feature = "media")]
             p.surfaces.clear();
             p.materials.clear();
             p.native_views.clear();
@@ -269,6 +282,7 @@ impl Presented {
             p.element_shaders.clear();
             p.layer_masks.clear();
             p.layer_motion_blurs.clear();
+            p.layer_drop_shadows.clear();
             p.backdrop_filters.clear();
         }
     }
@@ -424,6 +438,7 @@ impl Presented {
             digest_cache: std::cell::Cell::new(None),
             #[cfg(test)]
             digest_computations: std::cell::Cell::new(0),
+            #[cfg(feature = "media")]
             surfaces: Vec::new(),
             materials: Vec::new(),
             native_views: Vec::new(),
@@ -431,6 +446,7 @@ impl Presented {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
+            layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
             clear,
             fade_stops,
@@ -452,6 +468,7 @@ impl Presented {
         });
         p.valid = resting;
         p.shown = true;
+        #[cfg(feature = "media")]
         p.surfaces.clear();
         p.materials.clear();
         p.native_views.clear();
@@ -459,6 +476,7 @@ impl Presented {
         p.element_shaders.clear();
         p.layer_masks.clear();
         p.layer_motion_blurs.clear();
+        p.layer_drop_shadows.clear();
         p.backdrop_filters.clear();
         if composed {
             p.instances_len = 0;
@@ -467,6 +485,7 @@ impl Presented {
         } else {
             p.instances_len = rt.instances.len();
             p.instances_digest = p.digest_for(rt);
+            #[cfg(feature = "media")]
             p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
             p.materials.extend_from_slice(rt.system_materials());
             p.native_views.extend(rt.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
@@ -474,6 +493,7 @@ impl Presented {
             p.element_shaders.extend_from_slice(rt.element_shaders());
             p.layer_masks.extend_from_slice(rt.layer_masks());
             p.layer_motion_blurs.extend_from_slice(rt.layer_motion_blurs());
+            p.layer_drop_shadows.extend_from_slice(rt.layer_drop_shadows());
             p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
         }
         p.clear = clear;
@@ -639,12 +659,20 @@ impl Presented {
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
             && self.native_views.len() == rt.native_views().len()
             && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
-            && self.surfaces.len() == rt.surfaces.len()
-            && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
+            && {
+                #[cfg(feature = "media")]
+                {
+                    self.surfaces.len() == rt.surfaces.len()
+                        && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
+                }
+                #[cfg(not(feature = "media"))]
+                { true }
+            }
             && self.element_shaders.len() == rt.element_shaders().len()
             && self.element_shaders.iter().zip(rt.element_shaders()).all(|(shown, draw)| same_element_shader(shown, draw))
             && self.layer_masks.as_slice() == rt.layer_masks()
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
+            && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
             && self.backdrop_filters.as_slice() == rt.backdrop_filters()
             && self.atlas_rasterized == atlas.rasterized()
             && self.atlas_resets == atlas.resets()
@@ -659,7 +687,7 @@ impl Presented {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 #[path = "presented_tests.rs"]
 mod tests;
 #[cfg(test)]

@@ -90,6 +90,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         field_menu: None,
         field_menu_disabled: false,
         spellcheck: false,
+        spellcheck_skip: Vec::new(),
         reveal_caret_on_focus: false,
         select_all_on_focus: false,
         read_only: false,
@@ -403,6 +404,9 @@ impl El {
             self.sync_input_rich();
         } else if let Some(text) = &mut self.text {
             text.cold.secure_revealed = revealed;
+            if revealed {
+                text.cold.secure_concealed = false;
+            }
         }
         self
     }

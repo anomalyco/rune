@@ -66,7 +66,7 @@ fn simulate_handover(
     mode: crate::window::CpuFirst,
     policy: crate::gpu::fallback::Policy,
     needs_gpu_event: Option<(bool /* first_frame_ready */, crate::render::cpu_boot::NeedsGpu)>,
-) -> (FakeCounters, &'static str, Option<super::NeedsGpuFrameAction>) {
+) -> (FakeCounters, &'static str, Option<super::NeedsGpuPolicy>) {
     use crate::gpu::pick::{WARP_DEVICE_ID, WARP_VENDOR_ID, has_hardware_dxgi_in};
 
     let dxgi_list: Vec<(u32, u32, bool)> = match env {
@@ -95,7 +95,7 @@ fn simulate_handover(
             super::IdleHandover::DeferSoftware => {
                 job_state = "software_deferred";
             }
-            super::IdleHandover::Start { defer_software } => {
+            super::IdleHandover::Start { defer_software, .. } => {
                 counters.d3d12_devices += 1;
                 if super::should_defer_prepared_adapter(defer_software, picked_device_type) {
                     job_state = "software_deferred";
@@ -109,120 +109,227 @@ fn simulate_handover(
         }
     }
 
-    let mut frame_action = None;
-    if let Some((first_frame_ready, reason)) = needs_gpu_event {
-        frame_action = Some(super::needs_gpu_frame_action(first_frame_ready, false, reason));
-        if job_state != "handed" {
-            // Urgent NeedsGpu handover always allows software adapters (defer_software = false).
-            counters.d3d12_devices += 1;
-            assert!(!super::should_defer_prepared_adapter(false, picked_device_type));
-            counters.swapchains += 1;
-            counters.shader_compiles += 1;
-            counters.committed = true;
-            job_state = "handed";
+    let mut frame_policy = None;
+    if let Some((first_frame_ready, reason)) = needs_gpu_event
+        && job_state != "handed"
+    {
+        let gpu_state = match job_state {
+            "software_deferred" => super::CpuGpuState::SoftwareDeferred,
+            _ => super::CpuGpuState::Waiting,
+        };
+        let decision = super::win32_needs_gpu_decision(
+            mode,
+            policy,
+            gpu_state,
+            first_frame_ready,
+            reason,
+            || Some(has_hardware_dxgi_in(&dxgi_list)),
+        );
+        if decision.defer_software_now {
+            job_state = "software_deferred";
+        }
+        frame_policy = Some(decision.policy);
+        match decision.policy.escalation {
+            super::NeedsGpuEscalation::StayOnCpu | super::NeedsGpuEscalation::GpuUnavailable => {}
+            super::NeedsGpuEscalation::ProbeHardwareOnly => {
+                counters.d3d12_devices += 1;
+                if super::should_defer_prepared_adapter(true, picked_device_type) {
+                    job_state = "software_deferred";
+                    // Frame 1 redraws after SoftwareDeferred settles and paints degraded on CPU.
+                    if !first_frame_ready {
+                        let retry = super::win32_needs_gpu_decision(
+                            mode,
+                            policy,
+                            super::CpuGpuState::SoftwareDeferred,
+                            false,
+                            reason,
+                            || Some(has_hardware_dxgi_in(&dxgi_list)),
+                        );
+                        frame_policy = Some(retry.policy);
+                    }
+                } else {
+                    counters.swapchains += 1;
+                    counters.shader_compiles += 1;
+                    counters.committed = true;
+                    job_state = "handed";
+                }
+            }
+            super::NeedsGpuEscalation::EscalateAllowSoftware => {
+                counters.d3d12_devices += 1;
+                assert!(!super::should_defer_prepared_adapter(false, picked_device_type));
+                counters.swapchains += 1;
+                counters.shader_compiles += 1;
+                counters.committed = true;
+                job_state = "handed";
+            }
         }
     }
 
-    (counters, job_state, frame_action)
+    (counters, job_state, frame_policy)
 }
 
 #[test]
 fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_identical() {
+    use super::{NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
     use crate::gpu::fallback::Policy;
     use crate::render::cpu_boot::NeedsGpu;
     use crate::window::CpuFirst;
 
+    let cosmetic = [
+        NeedsGpu::LayerBlur,
+        NeedsGpu::LayerMotionBlur,
+        NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::BackdropBlur,
+    ];
+    let hard_degradable = [
+        NeedsGpu::NativeSurface,
+        NeedsGpu::LayerMask,
+        NeedsGpu::ElementShader,
+        NeedsGpu::Effect,
+        NeedsGpu::LinearBlend,
+    ];
+
     // 1. Software-only & headless 0x1414:0x008C under Auto + Automatic:
-    // plain frames create 0 D3D12 devices, 0 swapchains, and 0 shader compiles, parking in
-    // SoftwareDeferred with no retry timer until NeedsGpu arrives.
+    // plain and cosmetic-only frames (frame 1 AND mid-session) create 0 D3D12 devices,
+    // 0 swapchains, and 0 shader compiles, staying in SoftwareDeferred on degraded CpuPainter.
     for env in [AdapterEnv::SoftwareOnly, AdapterEnv::HeadlessWarp0x1414] {
-        let (c, state, action) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, None);
+        let (c, state, policy) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, None);
         assert_eq!(state, "software_deferred", "{env:?}");
         assert_eq!(c, FakeCounters::default(), "{env:?} must do zero GPU work on plain frames");
-        assert_eq!(action, None);
+        assert_eq!(policy, None);
 
-        // Mid-session degradable NeedsGpu (LayerBlur, TurnedLayer, BackdropBlur, Effect,
-        // NativeSurface, LinearBlend): paints degraded live and hands over to WARP.
-        for reason in [
-            NeedsGpu::LayerBlur,
-            NeedsGpu::ElementShader,
-            NeedsGpu::TurnedLayer,
-            NeedsGpu::BackdropBlur,
-            NeedsGpu::Effect,
-            NeedsGpu::NativeSurface,
-            NeedsGpu::LinearBlend,
-        ] {
-            let (c, state, action) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((true, reason)));
-            assert_eq!(state, "handed", "{env:?} {reason:?}");
-            assert_eq!(action, Some(super::NeedsGpuFrameAction::PaintDegraded), "{env:?} {reason:?}");
-            assert_eq!(c.d3d12_devices, 1);
-            assert_eq!(c.swapchains, 1);
-            assert_eq!(c.shader_compiles, 1);
-            assert!(c.committed);
+        for reason in cosmetic {
+            for ready in [false, true] {
+                let (c, state, p) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((ready, reason)));
+                assert_eq!(state, "software_deferred", "{env:?} {reason:?} ready={ready}");
+                assert_eq!(c, FakeCounters::default(), "{env:?} {reason:?} ready={ready} must do zero GPU work");
+                assert_eq!(
+                    p,
+                    Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu }),
+                    "{env:?} {reason:?} ready={ready}",
+                );
+            }
         }
 
-        // Mid-session non-degradable NeedsGpu (SlugText, OutlineGlyph, UnknownKind, Target):
-        // holds previous frame and hands over to WARP.
+        // Hard degradable blockers (NativeSurface, LayerMask, ElementShader, Effect, LinearBlend):
+        // mid-session paints degraded live while handing over to WARP; frame 1 waits for WARP.
+        for reason in hard_degradable {
+            let (c, state, p) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((true, reason)));
+            assert_eq!(state, "handed", "{env:?} {reason:?}");
+            assert_eq!(
+                p,
+                Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
+            );
+            assert_eq!((c.d3d12_devices, c.swapchains, c.shader_compiles, c.committed), (1, 1, 1, true));
+
+            let (c1, s1, p1) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((false, reason)));
+            assert_eq!(s1, "handed", "{env:?} frame1 {reason:?}");
+            assert_eq!(
+                p1,
+                Some(NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
+            );
+            assert!(c1.committed);
+        }
+
+        // Non-degradable hard blockers keep previous frame mid-session and hand over to WARP.
         for reason in [NeedsGpu::SlugText, NeedsGpu::OutlineGlyph, NeedsGpu::UnknownKind, NeedsGpu::Target] {
-            let (c, state, action) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((true, reason)));
+            let (c, state, p) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((true, reason)));
             assert_eq!(state, "handed", "{env:?} {reason:?}");
-            assert_eq!(action, Some(super::NeedsGpuFrameAction::KeepPreviousFrame), "{env:?} {reason:?}");
+            assert_eq!(
+                p,
+                Some(NeedsGpuPolicy { paint: NeedsGpuPaint::KeepPreviousFrame, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
+            );
             assert!(c.committed);
         }
-
-        // First-frame NeedsGpu: never paints degraded (stays cloaked until GPU draws frame 1).
-        let (c, state, action) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((false, NeedsGpu::LayerBlur)));
-        assert_eq!(state, "handed");
-        assert_eq!(action, Some(super::NeedsGpuFrameAction::WaitForGpu));
-        assert!(c.committed);
     }
 
-    // 2. Non-D3D12 virtual adapter falling through to WARP during idle: belt-and-suspenders
-    // aborts before configuring a swapchain or compiling shaders, and parks in SoftwareDeferred.
+    // 2. Non-D3D12 virtual adapter falling through to WARP during idle or frame-1 cosmetic probe:
+    // aborts before swapchain/shaders, parks in SoftwareDeferred, and paints cosmetic degraded.
     let (c, state, _) = simulate_handover(AdapterEnv::NonD3d12Fallback, CpuFirst::Auto, Policy::Automatic, None);
     assert_eq!(state, "software_deferred");
-    assert_eq!(c.swapchains, 0);
-    assert_eq!(c.shader_compiles, 0);
-    assert!(!c.committed);
+    assert_eq!((c.swapchains, c.shader_compiles, c.committed), (0, 0, false));
+    let (c_f1, s_f1, p_f1) = simulate_handover(
+        AdapterEnv::NonD3d12Fallback,
+        CpuFirst::Auto,
+        Policy::Automatic,
+        Some((false, NeedsGpu::LayerBlur)),
+    );
+    assert_eq!(s_f1, "software_deferred");
+    assert_eq!((c_f1.swapchains, c_f1.shader_compiles, c_f1.committed), (0, 0, false));
+    assert_eq!(
+        p_f1,
+        Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu }),
+    );
 
-    // 3. Hardware GPUs (IntegratedGpu, DiscreteGpu, VirtualGpu): bit-identical immediate idle handover.
+    // 3. Hardware GPUs: bit-identical promotion on plain frames AND frame-1 cosmetic blockers.
     for dt in [wgpu::DeviceType::IntegratedGpu, wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::VirtualGpu] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             let (c, state, _) = simulate_handover(AdapterEnv::Hardware(dt), CpuFirst::Auto, policy, None);
             assert_eq!(state, "handed", "{dt:?} {policy:?}");
-            assert_eq!(c.d3d12_devices, 1);
-            assert_eq!(c.swapchains, 1);
-            assert_eq!(c.shader_compiles, 1);
-            assert!(c.committed);
+            assert_eq!((c.d3d12_devices, c.swapchains, c.shader_compiles, c.committed), (1, 1, 1, true));
         }
+        let (c_cos, s_cos, _) = simulate_handover(
+            AdapterEnv::Hardware(dt),
+            CpuFirst::Auto,
+            Policy::Automatic,
+            Some((false, NeedsGpu::TurnedLayer)),
+        );
+        assert_eq!(s_cos, "handed", "hardware {dt:?} frame-1 cosmetic must still promote");
+        assert!(c_cos.committed);
     }
 
-    // 4. Pinned adapter (WGPU_ADAPTER_NAME) and CpuFirst::Off: bit-identical immediate handover
-    // even on software-only machines.
+    // 4. Pinned adapter (WGPU_ADAPTER_NAME), CpuFirst::Gpu, and CpuFirst::Off:
+    // hand over even on WARP (and CpuFirst::Gpu still opens on CPU first and survives GPU failure).
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(CpuFirst::Gpu.gpu_owed(true));
+    assert_eq!(
+        CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, true, NeedsGpu::LayerBlur),
+        NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
+    );
     for env in [AdapterEnv::SoftwareOnly, AdapterEnv::HeadlessWarp0x1414, AdapterEnv::NonD3d12Fallback] {
         let (c_pin, s_pin, _) = simulate_handover(env, CpuFirst::Auto, Policy::Pinned, None);
         assert_eq!(s_pin, "handed", "pinned {env:?}");
         assert!(c_pin.committed);
 
+        let (c_gpu, s_gpu, _) = simulate_handover(env, CpuFirst::Gpu, Policy::Automatic, None);
+        assert_eq!(s_gpu, "handed", "gpu {env:?}");
+        assert!(c_gpu.committed);
+
         let (c_off, s_off, _) = simulate_handover(env, CpuFirst::Off, Policy::Automatic, None);
         assert_eq!(s_off, "handed", "off {env:?}");
         assert!(c_off.committed);
     }
+    let (c_gpu_hw, s_gpu_hw, _) = simulate_handover(AdapterEnv::Hardware(wgpu::DeviceType::DiscreteGpu), CpuFirst::Gpu, Policy::Automatic, None);
+    assert_eq!(s_gpu_hw, "handed");
+    assert!(c_gpu_hw.committed);
 
-    // 5. CpuFirst::Only: stays on CPU at idle with zero GPU work, hands over on NeedsGpu with
-    // non-freezing mid-session degraded paint.
+    // 5. CpuFirst::Only: stays on CPU with 0 GPU work for plain and cosmetic frames (frame 1 and
+    // mid-session), and still hands over for hard content (NativeSurface, LayerMask, ElementShader).
     let (c_only, s_only, _) = simulate_handover(AdapterEnv::Hardware(wgpu::DeviceType::DiscreteGpu), CpuFirst::Only, Policy::Automatic, None);
     assert_eq!(s_only, "waiting");
     assert_eq!(c_only, FakeCounters::default());
-    let (c_only_ng, s_only_ng, a_only_ng) = simulate_handover(
-        AdapterEnv::SoftwareOnly,
-        CpuFirst::Only,
-        Policy::Automatic,
-        Some((true, NeedsGpu::TurnedLayer)),
-    );
-    assert_eq!(s_only_ng, "handed");
-    assert_eq!(a_only_ng, Some(super::NeedsGpuFrameAction::PaintDegraded));
-    assert!(c_only_ng.committed);
+    for reason in [NeedsGpu::TurnedLayer, NeedsGpu::LayerBlur] {
+        for ready in [false, true] {
+            let (c_ng, s_ng, p_ng) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Automatic, Some((ready, reason)));
+            assert_eq!(s_ng, "waiting", "Only {reason:?} ready={ready}");
+            assert_eq!(c_ng, FakeCounters::default(), "Only {reason:?} ready={ready} must do zero GPU work");
+            assert_eq!(
+                p_ng,
+                Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu }),
+            );
+        }
+    }
+    for hard in [NeedsGpu::NativeSurface, NeedsGpu::LayerMask, NeedsGpu::ElementShader] {
+        let (c_hard, s_hard, p_hard) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Automatic, Some((true, hard)));
+        assert_eq!(s_hard, "handed", "Only hard {hard:?}");
+        assert_eq!(
+            p_hard,
+            Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
+        );
+        assert!(c_hard.committed);
+    }
 }
 
 #[test]
@@ -250,9 +357,11 @@ fn urgent_needs_gpu_handover_bypasses_quiet_wait_and_skips_degraded_drift() {
 
 #[test]
 fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots() {
-    use super::{CpuLastFrame, NeedsGpuFrameAction, needs_gpu_frame_action, should_count_drift};
+    use super::{CpuGpuState, CpuLastFrame, NeedsGpuPaint, should_count_drift, win32_needs_gpu_decision};
+    use crate::gpu::fallback::Policy;
     use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
     use crate::render::{Instance, KIND_EFFECT, KIND_RECT, NO_CLIP};
+    use crate::window::CpuFirst;
 
     let all_reasons = [
         NeedsGpu::LinearBlend,
@@ -260,6 +369,10 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         NeedsGpu::SlugText,
         NeedsGpu::LayerBlur,
         NeedsGpu::ElementShader,
+        NeedsGpu::LayerMask,
+        NeedsGpu::LayerMotionBlur,
+        NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -272,36 +385,69 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         NeedsGpu::NativeSurface,
         NeedsGpu::LayerBlur,
         NeedsGpu::ElementShader,
+        NeedsGpu::LayerMask,
+        NeedsGpu::LayerMotionBlur,
+        NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::LayerDropShadow,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
     ];
+    let paint_action = |first_frame_ready: bool, state: CpuGpuState, reason: NeedsGpu| {
+        win32_needs_gpu_decision(CpuFirst::Auto, Policy::Automatic, state, first_frame_ready, reason, || Some(true))
+            .policy
+            .paint
+    };
 
-    // Before frame 1 is ready, every NeedsGpu stays cloaked whether handing over or not.
+    // Before frame 1 is ready on hardware-capable / HandingOver, every NeedsGpu stays cloaked.
     for reason in all_reasons {
-        assert_eq!(needs_gpu_frame_action(false, false, reason), NeedsGpuFrameAction::WaitForGpu, "{reason:?}");
-        assert_eq!(needs_gpu_frame_action(false, true, reason), NeedsGpuFrameAction::WaitForGpu, "{reason:?}");
+        assert_eq!(paint_action(false, CpuGpuState::Waiting, reason), NeedsGpuPaint::WaitForGpu, "{reason:?}");
+        assert_eq!(paint_action(false, CpuGpuState::HandingOver, reason), NeedsGpuPaint::WaitForGpu, "{reason:?}");
     }
 
     // While handing over (SurfaceMode::HandingOver), every NeedsGpu keeps the previous CPU frame
     // instead of painting degraded output before the GPU commits.
     for reason in all_reasons {
         assert_eq!(
-            needs_gpu_frame_action(true, true, reason),
-            NeedsGpuFrameAction::KeepPreviousFrame,
-            "handing_over=true {reason:?}"
+            paint_action(true, CpuGpuState::HandingOver, reason),
+            NeedsGpuPaint::KeepPreviousFrame,
+            "HandingOver {reason:?}"
         );
     }
 
-    // While still on the CPU (SurfaceMode::Cpu, including after fail_gpu), degradable features
-    // paint degraded live so the window does not freeze while the GPU builds.
+    // While still on the CPU (Waiting/Building), degradable features paint degraded live
+    // mid-session so the window does not freeze while the GPU builds.
     for reason in degradable_reasons {
         assert_eq!(
-            needs_gpu_frame_action(true, false, reason),
-            NeedsGpuFrameAction::PaintDegraded,
-            "handing_over=false {reason:?}"
+            paint_action(true, CpuGpuState::Building, reason),
+            NeedsGpuPaint::PaintDegraded,
+            "Building {reason:?}"
         );
     }
+
+    // Once GPU startup permanently failed, NativeSurface must never paint blank degraded silently.
+    let ns_f1 = win32_needs_gpu_decision(
+        CpuFirst::Auto,
+        Policy::Automatic,
+        CpuGpuState::Failed,
+        false,
+        NeedsGpu::NativeSurface,
+        || Some(false),
+    );
+    assert!(!ns_f1.defer_software_now);
+    assert_eq!(ns_f1.policy.paint, NeedsGpuPaint::Unavailable);
+    assert_eq!(ns_f1.policy.escalation, super::NeedsGpuEscalation::GpuUnavailable);
+    let ns_mid = win32_needs_gpu_decision(
+        CpuFirst::Auto,
+        Policy::Automatic,
+        CpuGpuState::Failed,
+        true,
+        NeedsGpu::NativeSurface,
+        || Some(false),
+    );
+    assert!(!ns_mid.defer_software_now);
+    assert_eq!(ns_mid.policy.paint, NeedsGpuPaint::KeepPreviousFrame);
+    assert_eq!(ns_mid.policy.escalation, super::NeedsGpuEscalation::GpuUnavailable);
 
     // End-to-end CpuPainter check: frame 1 paints solid content, frame 2 swaps to a compositor
     // effect slot during handover. Holding the previous frame keeps frame 1's pixels intact
@@ -341,13 +487,13 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
     let scene2 = Scene::new(&frame2, &atlas, &images, size, clear).compositor(true);
     let err = painter.paint(&scene2, &mut Target::new(&mut buf, size.0, size.1)).unwrap_err();
     assert_eq!(err, NeedsGpu::Effect);
-    assert_eq!(needs_gpu_frame_action(true, true, err), NeedsGpuFrameAction::KeepPreviousFrame);
+    assert_eq!(paint_action(true, CpuGpuState::HandingOver, err), NeedsGpuPaint::KeepPreviousFrame);
     // Buffer still holds frame 1's red pixels (not cleared to blank black) and skips drift count.
     assert_eq!(&buf[0..4], &[0, 0, 255, 255]);
     assert!(!should_count_drift(true, CpuLastFrame::Held));
 
-    // If handover fails back to SurfaceMode::Cpu (handing_over = false), degraded paint resumes.
-    assert_eq!(needs_gpu_frame_action(true, false, err), NeedsGpuFrameAction::PaintDegraded);
+    // If handover fails back to SurfaceMode::Cpu (Building/Failed), degraded paint resumes.
+    assert_eq!(paint_action(true, CpuGpuState::Building, err), NeedsGpuPaint::PaintDegraded);
     painter
         .paint(&scene2.degraded(true), &mut Target::new(&mut buf, size.0, size.1))
         .expect("degraded fallback paints after handover fallback");
@@ -429,8 +575,12 @@ fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
         assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
     }
 
+    // CpuFirst::Gpu opens on CPU when pool is empty, and reuses even a live WARP pool GPU.
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+
     // Transparent windows and overlays always open on GPU regardless of mode/policy/pool.
-    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only, CpuFirst::Off] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             for pool in [None, Some(Cpu), Some(DiscreteGpu)] {
                 assert!(!mode.opens_on_cpu_with_pool(policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");

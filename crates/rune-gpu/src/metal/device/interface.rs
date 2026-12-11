@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use wgpu::custom::*;
 
 use super::super::cache::PipelineCache;
-use super::super::encode::{MetalEncoder, zero_shared_texture, zero_texture};
+use super::super::encode::{MetalEncoder, zero_texture};
 use super::super::info;
 use super::super::layout::{BindGroup, BindGroupLayout, PipelineLayout};
 use super::super::resource::{Live, MetalBuffer, MetalSampler, MetalTexture};
@@ -64,7 +64,9 @@ impl DeviceInterface for MetalDevice {
             return DispatchTexture::custom(texture);
         }
         if raw.is_shared() {
-            zero_shared_texture(&raw);
+            // Shared textures start uninitialized in `lazy_init` and zero per subresource on the
+            // CPU on first read or partial write, avoiding an eager pass at creation and never
+            // opening a blit command encoder (#3806, #6101).
         } else if raw.is_lazy() {
             // Single-aspect 2D Private RENDER_ATTACHMENT textures clear lazily via render passes.
         } else if raw.format.is_depth_stencil_format()

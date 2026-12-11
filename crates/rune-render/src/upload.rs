@@ -13,6 +13,7 @@ use rune_staging::Staging;
 use super::*;
 
 pub mod block_hash;
+mod compressed;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;
@@ -48,6 +49,16 @@ fn pack((w, h): (u32, u32)) -> u64 {
 }
 
 impl Renderer {
+    /// Test-only: forces `Globals.pad.x = 0.0` so shaders stay on the non-plain-view fallback path
+    /// (matching `wgpu::Backend::Gl` / WebGL2 where `DownlevelFlags::VIEW_FORMATS` is absent).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_plain_image_view_disabled(&mut self, disabled: bool) {
+        if self.uploads.disable_plain_image_view != disabled {
+            self.uploads.disable_plain_image_view = disabled;
+            self.uploads.srgb = None;
+        }
+    }
+
     /// Records pending uploads into `encoder`, ahead of the renderer's commands in it, and the
     /// atlas fills staged after them.
     pub fn flush_uploads(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -59,11 +70,14 @@ impl Renderer {
         }
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         self.encode_fills(encoder);
-        if let Some(s) = &self.surfaces {
-            s.encode_waits(encoder);
-        }
-        if let Some(i) = &self.surface_importer {
-            i.encode_waits(encoder);
+        #[cfg(feature = "media")]
+        {
+            if let Some(s) = &self.surfaces {
+                s.encode_waits(encoder);
+            }
+            if let Some(i) = &self.surface_importer {
+                i.encode_waits(encoder);
+            }
         }
     }
 
@@ -438,6 +452,9 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
+        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`) into their atlas pages strictly before
+        // glyph atlas page uploads so touched pages are dirty and reach the GPU on this frame.
+        atlas.flush_cpu_only_fills();
         let (mut atlas_mutated, mut glyph_dropped_or_replaced, mut atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
         // The first page's texture grows with what its shelves hold and its pending explicit rows.
@@ -579,7 +596,6 @@ impl Renderer {
             }
             atlas_mutated |= wrote;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.sync_atlas_used_rows(atlas);
         if !retain_cpu {
             atlas.release_cpu_pages();
@@ -662,7 +678,20 @@ impl Renderer {
             }
         }
         if self.uploads.srgb.replace(mode) != Some(mode) {
-            let flags: [f32; 4] = [
+            #[cfg(any(test, feature = "test-hooks"))]
+            let plain_enabled = !self.uploads.disable_plain_image_view
+                && crate::pipelines::descriptors::supports_plain_image_view(device);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+            const _: () = {
+                assert!(
+                    std::mem::offset_of!(Globals, pad) + 8
+                        == std::mem::offset_of!(Globals, flags)
+                );
+            };
+            let tail: [f32; 6] = [
+                plain_enabled as u8 as f32,
+                0.0,
                 self.srgb_blend as u8 as f32,
                 byte_source as u8 as f32,
                 self.fade_stops[0],
@@ -670,8 +699,8 @@ impl Renderer {
             ];
             staging.write_buffer(
                 &self.globals,
-                std::mem::offset_of!(Globals, flags) as u64,
-                bytemuck::cast_slice(&flags),
+                std::mem::offset_of!(Globals, pad) as u64,
+                bytemuck::cast_slice(&tail),
             );
             #[cfg(any(test, feature = "test-hooks"))]
             {
@@ -693,9 +722,12 @@ impl Renderer {
             }
         }
         let occ_before = self.uploads.occlusion.heap_bytes();
+        #[cfg(feature = "media")]
         self.uploads
             .occlusion
             .ensure(instances, self.surfaces.as_ref());
+        #[cfg(not(feature = "media"))]
+        self.uploads.occlusion.ensure(instances);
         if self.uploads.occlusion.heap_bytes() != occ_before {
             self.uploads.sync_gauge();
         }
@@ -720,6 +752,7 @@ impl Renderer {
             if atlas_changed || self.layers.binding_generation() != bindings_before {
                 self.refresh_layer_bindings(device);
             }
+            #[cfg(feature = "media")]
             if self.surfaces.is_some() {
                 self.position_layer_surfaces(queue);
             }

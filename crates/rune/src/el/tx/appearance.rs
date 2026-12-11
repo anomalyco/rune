@@ -14,6 +14,16 @@ impl Tx {
         self.cold_mut().srgb_blend = Some(enabled);
     }
 
+    /// Switch this window's wide-color drawable depth between
+    /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16) (8 bytes/px, full EDR/HDR) and
+    /// [`WideColorDepth::Compact`](crate::WideColorDepth::Compact) (4 bytes/px `BGR10_XR*` on
+    /// opaque native Metal `Apple3+` windows) from the next frame, reconfiguring the surface
+    /// before acquiring the next drawable so no undefined frame is ever presented. No-op when the
+    /// window is already in `depth`, is not wide-color, is transparent, or runs off native Metal.
+    pub fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) {
+        self.cold_mut().wide_color_depth = Some(depth);
+    }
+
     /// Pause (`true`) or resume (`false`) every animated image (`GIF`, `WebP`, `APNG`) drawn in
     /// this window, without rebuilding the view or attaching per-image
     /// [`AnimationControl`](crate::AnimationControl) handles.

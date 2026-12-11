@@ -446,7 +446,7 @@ fn sixty_hud_updates_allocate_nothing_and_keep_the_same_slot() {
     let mut rt = Runtime::new(pixels.clone(), view, (112.0, 64.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let slot = rt.images.place(&pixels, [224.0, 128.0]).unwrap();
-    let page = rt.images.pages[0].data.as_ptr();
+    let page = rt.images.pages[0].data().as_ptr();
     let buffers: Vec<_> = (0..60).map(|n| vec![n; 224 * 128 * 4]).collect();
     let mut stable = true;
     let before = allocs();
@@ -457,7 +457,7 @@ fn sixty_hud_updates_allocate_nothing_and_keep_the_same_slot() {
     }
     assert_eq!(allocs() - before, 0);
     assert!(stable && !slot.premultiplied, "streaming never selects a mip");
-    assert_eq!(rt.images.pages[0].data.as_ptr(), page);
+    assert_eq!(rt.images.pages[0].data().as_ptr(), page);
 }
 
 #[test]
@@ -472,7 +472,7 @@ fn sixty_replace_and_with_rgba_updates_allocate_nothing() {
     let mut rt = Runtime::new(pixels.clone(), view, (112.0, 64.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let slot = rt.images.place(&pixels, [224.0, 128.0]).unwrap();
-    let page = rt.images.pages[0].data.as_ptr();
+    let page = rt.images.pages[0].data().as_ptr();
     let mut stable = true;
     let mut last_byte = 0u8;
     let before = allocs();
@@ -490,7 +490,7 @@ fn sixty_replace_and_with_rgba_updates_allocate_nothing() {
     assert_eq!(allocs() - before, 0);
     assert_eq!(last_byte, 61);
     assert!(stable && !slot.premultiplied);
-    assert_eq!(rt.images.pages[0].data.as_ptr(), page);
+    assert_eq!(rt.images.pages[0].data().as_ptr(), page);
 }
 
 #[test]

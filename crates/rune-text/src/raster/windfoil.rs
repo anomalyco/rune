@@ -38,10 +38,20 @@ enum Found {
 }
 
 impl TextSystem {
-    /// Whether moving text draws from its outlines: in a mode drawn from them, unless the
-    /// renderer has said it can't.
-    pub(crate) fn draws_outlines(&self) -> bool {
-        self.smoothing.look().is_some() && self.atlas.outlines.support() != outline::Support::Unavailable
+    /// Whether moving text draws from its outlines: in a mode drawn from them, when the active
+    /// renderer can evaluate per-pixel outlines (`Support::Untried` or `Support::Drawn`).
+    #[doc(hidden)]
+    pub fn draws_outlines(&self) -> bool {
+        self.smoothing.look().is_some() && self.atlas.outlines.support().draws_outlines()
+    }
+
+    /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
+    /// outline-glyph instances without re-running [`Self::begin_text`].
+    #[doc(hidden)]
+    pub fn keep_outline_moving(&mut self, node: u64) {
+        if self.draws_outlines() {
+            self.paths.keep_moving(node);
+        }
     }
 
     /// Whether pens sit on quarter pixels (Skia's) rather than CoreGraphics' steps.
@@ -145,7 +155,11 @@ impl TextSystem {
     }
 
     /// [`Self::push_glyph`] from the glyph's outline, on the pen its atlas mask would sit at.
-    /// None for a glyph outlines can't draw, which takes the atlas.
+    /// While translating (`self.glide != [0.0, 0.0]`), shifts both `o.pen` and the quad `rect`
+    /// continuously by exact unquantized `f32` `self.glide` (bypassing `GLIDE_PHASES` quarter-
+    /// pixel quantization) so Windfoil evaluates exact analytic coverage (`outline.wgsl`) and
+    /// stays translation-invariant across frames. None for a glyph outlines can't draw, which
+    /// takes the atlas.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_outline(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
         let ppem = face.size * k;
@@ -155,15 +169,25 @@ impl TextSystem {
             Found::Elsewhere => return None,
         };
         let quarters = self.quarter_pens();
-        let ([fx, fy], [subpx, subpy]) = glyph_emit::place(at, ppem, self.glide, quarters);
+        let (rx, r_subpx) = if quarters { windows::glyph_x(at[0]) } else { coretext_match::glyph_x(at[0], ppem) };
         let (radius, hint, _) = self.outline_look(face, coords, ppem, ink, tt_hinted);
-        let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), subpx);
-        let shift_y = subpy as f32 / GLIDE_PHASES as f32;
+        let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), r_subpx);
         let mut o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn() };
-        // The quad of the atlas mask it lands on, so nothing that reads quads sees it change.
+        // The quad of the atlas mask it lands on, shifted continuously by `self.glide` while
+        // translating so `rect` and `pen` stay exact and translation-invariant across frames.
         let [left, top, w, h] = mask_box(&o, g.bbox);
-        o.pen = [fx + nudge + phase_x, fy + shift_y];
-        out.push(GlyphQuad { rect: [fx + nudge + left, fy + top, w, h], uv: [0.0; 2], ink, byte, color: 0, outline: Some(o), lcd: false });
+        let base_x = rx + nudge;
+        let base_y = at[1].round();
+        o.pen = [base_x + phase_x + self.glide[0], base_y + self.glide[1]];
+        out.push(GlyphQuad {
+            rect: [base_x + left + self.glide[0], base_y + top + self.glide[1], w, h],
+            uv: [0.0; 2],
+            ink,
+            byte,
+            color: 0,
+            outline: Some(o),
+            lcd: false,
+        });
         Some(Placed::Other)
     }
 
@@ -190,20 +214,27 @@ impl TextSystem {
         let lcd = self.smoothing.lcd();
         let bgr = lcd && self.subpixel_order().is_bgr();
         let (texels, fill) = if lcd {
-            (3, Fill { pen: [fill.pen[0] * 3.0, fill.pen[1]], coverage: 3, ..fill })
+            let coverage = if bgr {
+                crate::atlas::fill::COVERAGE_LCD_BGR
+            } else {
+                crate::atlas::fill::COVERAGE_LCD_RGB
+            };
+            (3, Fill { pen: [fill.pen[0] * 3.0, fill.pen[1]], coverage, ..fill })
         } else {
             (1, fill)
         };
-        if self.atlas.outlines.support() == outline::Support::Drawn && !bgr {
-            // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3).
+        let support = self.atlas.outlines.support();
+        if support == outline::Support::MasksOnly || (support.queues_fills() && !bgr) {
+            // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3 RGB;
+            // coverage 5 BGR under CPU `MasksOnly` so parallel `fill_masks` swaps R/B off-thread).
             return Some(match self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill) {
                 Some(mask) => Rasterized::Placed(mask),
                 None => Rasterized::Unplaced,
             });
         }
-        // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. BGR
-        // subpixel masks also fill here so their outer R/B subpixel coverages are swapped before
-        // upload while keeping the shared GPU/CPU `lcd_mask` shader unchanged.
+        // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. Under
+        // GPU `Support::Drawn`, BGR subpixel masks fill here (`COVERAGE_LCD_BGR` swaps R/B inside
+        // `outline::fill_mask`) so the shared GPU/CPU `lcd_mask` shader stays unchanged.
         let raw_w = w as u32 * texels;
         let mut coverage = Vec::with_capacity((raw_w * h as u32) as usize);
         if self.atlas.outlines.has_cpu_record(fill.record, fill.hint) {
@@ -214,9 +245,6 @@ impl TextSystem {
             outline::fill_mask(&local_store, &local_fill, [0, 0], raw_w, h as u32, &mut coverage);
         } else {
             return None;
-        }
-        if bgr {
-            crate::raster::subpixel::swap_lcd_bgr(&mut coverage);
         }
         Some(match self.atlas.put(raw_w, h as u32, &coverage, (left + nudge) as i32, -top as i32) {
             Some(mask) => {
@@ -258,95 +286,23 @@ impl TextSystem {
     /// a settled `Residency::GpuMask(g)` entry whose `OutlineStore` record was already released,
     /// using the retained font blob (`masks.fonts`) and variation coordinates (`outline_coords`).
     pub(crate) fn reconstruct_gpu_mask(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph) -> Option<Vec<u8>> {
-        let smoothing = smoothing_from_key_tag(key.apple())?;
-        let look = smoothing.look()?;
         let blob = self.mask_font_blob(key.font)?;
-        let index = key.index();
-        let glyph = key.glyph();
-        let skew = key.skew();
-        let font_ref = skrifa::FontRef::from_index(blob.as_ref(), index).ok()?;
-        let kind = face_kind(&font_ref);
-        if kind == FaceKind::Color {
-            return None;
-        }
-        let ppem = f32::from_bits(key.size);
         let coords: &[i16] = self
             .outline_coords
-            .get(&(key.font, index, key.coords))
+            .get(&(key.font, key.index(), key.coords))
             .map_or(&[], |c| c.as_ref());
-        let hinting = if look.hint == coretext_match::OutlineHint::Auto {
-            outline::Hinting::Auto(ppem)
-        } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
-            outline::Hinting::TrueType(ppem)
-        } else if cfg!(not(target_os = "macos"))
-            && look.hint == coretext_match::OutlineHint::DirectWrite
-            && kind == FaceKind::Hinted
-            && gasp_grid_fits(&font_ref, ppem)
-        {
-            outline::Hinting::Vertical(ppem)
-        } else {
-            outline::Hinting::None
-        };
-        let tt_hinted = matches!(hinting, outline::Hinting::TrueType(_));
-        let built = outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)?;
-        let (bbox, upem) = (built.bbox, built.upem);
-        let mut store = outline::OutlineStore::default();
-        let okey = outline::Key {
-            font: key.font,
-            index,
-            glyph,
-            coords: key.coords,
-            skew,
-            hinted: hinting.key(),
-        };
-        let record = match store.glyph(okey, || Some(built)) {
-            outline::Found::Outline(og) => og.record,
-            _ => return None,
-        };
-        let dilated = f64::from(f32::from_bits(key.dilation));
-        let base_dilate = if smoothing == FontSmoothing::Windfoil && tt_hinted {
-            dilated * (CJK_WEIGHT / outline::TEXT_WEIGHT)
-        } else {
-            dilated
-        };
-        let bold = if key.bold() { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
-        let radius = base_dilate + bold;
-        let hint_rec = if skew != 0 || tt_hinted || look.hint != coretext_match::OutlineHint::CoreGraphics {
-            0
-        } else {
-            self.apple
-                .hint_readonly(&font_ref, (key.font, index, key.coords), coords, ppem as f64, radius)
-                .map_or(0, |t| store.hint(t.values))
-        };
-        let (phase_x, _) = pen_phase(tt_hinted || look.whole_pens, key.subpx());
-        let shift_y = key.subpy() as f32 / GLIDE_PHASES as f32;
-        let o = Outline {
-            pen: [phase_x, 0.0],
-            scale: ppem / upem,
-            zoom: 1.0,
-            record,
-            hint: hint_rec,
-            radius: radius as f32,
-            coverage: look.coverage as u32,
-        };
-        let [left, top, _, _] = mask_box(&o, bbox);
-        let mut fill = Fill {
-            record,
-            hint: hint_rec,
-            scale: o.scale,
-            radius: o.radius,
-            pen: [phase_x - left, shift_y - top],
-            coverage: o.coverage,
-        };
-        if g.lcd {
-            fill.pen[0] *= 3.0;
-            fill.coverage = 3;
-        }
-        let (raw_w, h) = (u32::from(g.w), u32::from(g.h));
-        let need = (raw_w as usize).checked_mul(h as usize)?;
-        let mut bytes = Vec::with_capacity(need);
-        outline::fill_mask(&store, &fill, [0, 0], raw_w, h, &mut bytes);
-        (bytes.len() == need).then_some(bytes)
+        let mut scratch = GpuMaskScratch::unbounded();
+        reconstruct_gpu_mask_inner(
+            &mut scratch,
+            key,
+            u32::from(g.w),
+            u32::from(g.h),
+            g.lcd,
+            blob.as_ref(),
+            coords,
+            CgHintSource::Live(&self.apple),
+        )
+        .then_some(scratch.bytes)
     }
 
     /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
@@ -413,15 +369,313 @@ impl TextSystem {
     /// The coverage function the shader integrates for this mode's glyphs (`outline.wgsl`).
     fn coverage_fn(&self) -> u32 {
         let cov = self.smoothing.look().map_or(0, |l| l.coverage as u32);
-        // `outline.wgsl`'s `outline_rgb` (mode 2) hardcodes RGB offsets (-1/3, 0, +1/3); on BGR
-        // displays draw grayscale box coverage while scaling so moving text never flashes inverted
-        // fringes, then land on BGR-swapped atlas masks at rest.
+        // `outline.wgsl`'s `outline_rgb` supports RGB (mode 2: -1/3, 0, +1/3) and BGR
+        // (mode 4: +1/3, 0, -1/3), keeping moving outline glyphs matched with BGR atlas masks.
         if cov == coretext_match::Coverage::Rgb as u32 && self.subpixel_order().is_bgr() {
-            coretext_match::Coverage::Box as u32
+            coretext_match::Coverage::Bgr as u32
         } else {
             cov
         }
     }
+}
+
+/// Reusable scratch state for batch `Residency::GpuMask` reconstruction on the mask-cache worker
+/// thread: shares one bounded [`outline::OutlineStore`], one coverage `Vec<u8>`, and small
+/// per-face caches across all reconstructed masks.
+pub(crate) struct GpuMaskScratch {
+    store: outline::OutlineStore,
+    face_kinds: FxHashMap<(u64, u32), FaceKind>,
+    hint_metrics: FxHashMap<(u64, u32, u64), Option<super::macos::smoothing::HintMetrics>>,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl GpuMaskScratch {
+    /// Full-capacity (`MAX_ROWS = 2048`) one-shot scratch used by `TextSystem::reconstruct_gpu_mask`.
+    fn unbounded() -> Self {
+        Self {
+            store: outline::OutlineStore::default(),
+            face_kinds: FxHashMap::default(),
+            hint_metrics: FxHashMap::default(),
+            bytes: Vec::new(),
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn with_max_rows(rows: u32) -> Self {
+        let mut scratch = Self::default();
+        scratch.store.limit_rows(rows);
+        scratch
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn store_generation(&self) -> u64 {
+        self.store.generation()
+    }
+}
+
+impl Default for GpuMaskScratch {
+    fn default() -> Self {
+        let mut store = outline::OutlineStore::default();
+        // Cap scratch texels at 64 rows (1 MiB) and reset in place via `begin_frame(false)` if
+        // filled (falling back to a one-shot full-capacity store for any single complex outline).
+        store.limit_rows(64);
+        Self {
+            store,
+            face_kinds: FxHashMap::default(),
+            hint_metrics: FxHashMap::default(),
+            bytes: Vec::new(),
+        }
+    }
+}
+
+/// Whether a Windfoil `GlyphKey::apple` tag uses CoreGraphics' small-size y autohint.
+pub(crate) fn gpu_mask_needs_cg_hint(tag: u8) -> bool {
+    smoothing_from_key_tag(tag)
+        .and_then(FontSmoothing::look)
+        .is_some_and(|l| l.hint == coretext_match::OutlineHint::CoreGraphics)
+}
+
+enum CgHintSource<'a> {
+    Live(&'a super::macos::smoothing::Smoothing),
+    OffThread(Option<ApplePipeline>),
+}
+
+/// Reconstructs raw `raw_w × h` coverage bytes (`raw_w` = 3× pixel width when `lcd`) for a
+/// settled `Residency::GpuMask` entry into `scratch.bytes`, reusing `scratch.store`,
+/// `scratch.bytes`, and per-face metadata caches across calls.
+///
+/// Returns `true` when `scratch.bytes` holds the exact `raw_w * h` mask bytes; returns `false`
+/// when the glyph cannot be reconstructed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconstruct_gpu_mask_with_scratch(
+    scratch: &mut GpuMaskScratch,
+    key: &GlyphKey,
+    raw_w: u32,
+    h: u32,
+    lcd: bool,
+    blob: &[u8],
+    coords: &[i16],
+    apple_pipeline: Option<ApplePipeline>,
+) -> bool {
+    reconstruct_gpu_mask_inner(
+        scratch,
+        key,
+        raw_w,
+        h,
+        lcd,
+        blob,
+        coords,
+        CgHintSource::OffThread(apple_pipeline),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_gpu_mask_inner(
+    scratch: &mut GpuMaskScratch,
+    key: &GlyphKey,
+    raw_w: u32,
+    h: u32,
+    lcd: bool,
+    blob: &[u8],
+    coords: &[i16],
+    cg_hint: CgHintSource<'_>,
+) -> bool {
+    let Some(smoothing) = smoothing_from_key_tag(key.apple()) else {
+        return false;
+    };
+    let Some(look) = smoothing.look() else {
+        return false;
+    };
+    let Some(need) = (raw_w as usize).checked_mul(h as usize) else {
+        return false;
+    };
+    let index = key.index();
+    let glyph = key.glyph();
+    let skew = key.skew();
+    let Ok(font_ref) = skrifa::FontRef::from_index(blob, index) else {
+        return false;
+    };
+    let kind = *scratch
+        .face_kinds
+        .entry((key.font, index))
+        .or_insert_with(|| face_kind(&font_ref));
+    if kind == FaceKind::Color {
+        return false;
+    }
+    let ppem = f32::from_bits(key.size);
+    let hinting = if look.hint == coretext_match::OutlineHint::Auto {
+        outline::Hinting::Auto(ppem)
+    } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
+        outline::Hinting::TrueType(ppem)
+    } else if cfg!(not(target_os = "macos"))
+        && look.hint == coretext_match::OutlineHint::DirectWrite
+        && kind == FaceKind::Hinted
+        && gasp_grid_fits(&font_ref, ppem)
+    {
+        outline::Hinting::Vertical(ppem)
+    } else {
+        outline::Hinting::None
+    };
+    let tt_hinted = matches!(hinting, outline::Hinting::TrueType(_));
+    let dilated = f64::from(f32::from_bits(key.dilation));
+    let base_dilate = if smoothing == FontSmoothing::Windfoil && tt_hinted {
+        dilated * (CJK_WEIGHT / outline::TEXT_WEIGHT)
+    } else {
+        dilated
+    };
+    let bold = if key.bold() {
+        f64::from(synthetic_bold::stroke(ppem)) / 2.0
+    } else {
+        0.0
+    };
+    let radius = base_dilate + bold;
+    let hint_values = if skew != 0 || tt_hinted || look.hint != coretext_match::OutlineHint::CoreGraphics {
+        None
+    } else {
+        match cg_hint {
+            CgHintSource::Live(apple) => apple
+                .hint_readonly(&font_ref, (key.font, index, key.coords), coords, f64::from(ppem), radius)
+                .map(|t| t.values),
+            CgHintSource::OffThread(Some(pipeline)) => {
+                let ppem_f64 = f64::from(ppem);
+                if pipeline.hint && super::macos::smoothing::hint_eligible(ppem_f64) {
+                    let metrics = *scratch
+                        .hint_metrics
+                        .entry((key.font, index, key.coords))
+                        .or_insert_with(|| super::macos::smoothing::truetype_metrics(&font_ref, coords));
+                    metrics.and_then(|m| {
+                        super::macos::smoothing::autohint(
+                            m,
+                            ppem_f64,
+                            if pipeline.dilate { radius } else { 0.0 },
+                        )
+                        .map(|t| t.values)
+                    })
+                } else {
+                    None
+                }
+            }
+            CgHintSource::OffThread(None) => None,
+        }
+    };
+    let okey = outline::Key {
+        font: key.font,
+        index,
+        glyph,
+        coords: key.coords,
+        skew,
+        hinted: hinting.key(),
+    };
+    let hint_need = if hint_values.is_some() { 3 } else { 0 };
+    let remaining = scratch.store.remaining_texels();
+    let mut saved_built = None;
+    let first_og = match scratch.store.glyph(okey, || {
+        let built = outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)?;
+        if built.texels.len().saturating_add(hint_need) > remaining {
+            saved_built = Some(built.clone());
+        }
+        Some(built)
+    }) {
+        outline::Found::Outline(og) => Some(og),
+        outline::Found::Empty => return false,
+        outline::Found::Full => None,
+    };
+    let mut fallback_store: Option<outline::OutlineStore> = None;
+    let resolved = if let Some(og) = first_og {
+        match hint_values {
+            None => Some((og, 0)),
+            Some(values) => {
+                let h_rec = scratch.store.hint(values);
+                (h_rec != 0).then_some((og, h_rec))
+            }
+        }
+    } else {
+        None
+    };
+    let (og, hint_rec) = if let Some(pair) = resolved {
+        pair
+    } else {
+        // Either the outline or its 3-texel hint overflowed `scratch.store`. Reset in place
+        // (preserving its allocated buffer) so `scratch.store` stays clean (`full = false`) for
+        // subsequent glyphs, then fit into the reset store or a one-shot full-capacity fallback.
+        scratch.store.begin_frame(false);
+        let Some(built) = saved_built
+            .take()
+            .or_else(|| outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting))
+        else {
+            return false;
+        };
+        if built.texels.len().saturating_add(hint_need) <= scratch.store.remaining_texels() {
+            let outline::Found::Outline(og) = scratch.store.glyph(okey, || Some(built)) else {
+                scratch.store.begin_frame(false);
+                return false;
+            };
+            let h_rec = match hint_values {
+                None => 0,
+                Some(values) => {
+                    let h = scratch.store.hint(values);
+                    if h == 0 {
+                        scratch.store.begin_frame(false);
+                        return false;
+                    }
+                    h
+                }
+            };
+            (og, h_rec)
+        } else {
+            // Single complex glyph (plus optional hint) exceeds the steady row cap: reconstruct
+            // once in a full-capacity `OutlineStore::default()` without polluting `scratch.store`.
+            let mut full = outline::OutlineStore::default();
+            let outline::Found::Outline(og) = full.glyph(okey, || Some(built)) else {
+                return false;
+            };
+            let h_rec = match hint_values {
+                None => 0,
+                Some(values) => {
+                    let h = full.hint(values);
+                    if h == 0 {
+                        return false;
+                    }
+                    h
+                }
+            };
+            fallback_store = Some(full);
+            (og, h_rec)
+        }
+    };
+    let store = fallback_store.as_ref().unwrap_or(&scratch.store);
+    let (phase_x, _) = pen_phase(tt_hinted || look.whole_pens, key.subpx());
+    let shift_y = key.subpy() as f32 / GLIDE_PHASES as f32;
+    let o = Outline {
+        pen: [phase_x, 0.0],
+        scale: ppem / og.upem,
+        zoom: 1.0,
+        record: og.record,
+        hint: hint_rec,
+        radius: radius as f32,
+        coverage: look.coverage as u32,
+    };
+    let [left, top, _, _] = mask_box(&o, og.bbox);
+    let mut fill = Fill {
+        record: og.record,
+        hint: hint_rec,
+        scale: o.scale,
+        radius: o.radius,
+        pen: [phase_x - left, shift_y - top],
+        coverage: o.coverage,
+    };
+    if lcd {
+        fill.pen[0] *= 3.0;
+        fill.coverage = if key.apple() & crate::atlas::glyph_emit::SUBPIXEL_BGR_KEY != 0 {
+            crate::atlas::fill::COVERAGE_LCD_BGR
+        } else {
+            crate::atlas::fill::COVERAGE_LCD_RGB
+        };
+    }
+    scratch.bytes.clear();
+    scratch.bytes.reserve(need);
+    outline::fill_mask(store, &fill, [0, 0], raw_w, h, &mut scratch.bytes);
+    scratch.bytes.len() == need
 }
 
 /// Recovers the Windfoil [`FontSmoothing`] mode from `GlyphKey::apple`.

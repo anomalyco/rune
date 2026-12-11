@@ -5,10 +5,10 @@ use crate::ui::layout_full::{BOTTOM_AUTO_TAPE_HEIGHT, RIGHT_AUTO_TAPE_WIDTH, rig
 /// Docked presentation layout of [`super::PerfPanel`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PerfLayout {
-    /// Chromeless `46 pt` horizontal seismograph strip (default on open).
+    /// Chromeless `36 pt` horizontal telemetry strip (default on open).
     #[default]
     BottomTape,
-    /// Expanded `224 pt` 3-column bottom instrument deck.
+    /// Expanded `166 pt` 3-column Budget Waterfall bottom deck.
     BottomFull,
     /// Chromeless `52 pt` vertical seismograph wall strip.
     RightTape,

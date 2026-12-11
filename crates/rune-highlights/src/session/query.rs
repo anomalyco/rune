@@ -16,9 +16,11 @@ impl HighlightSession {
     /// session is [`SessionPhase::Evicted`](super::SessionPhase::Evicted) or
     /// [`SessionPhase::Faulted`](super::SessionPhase::Faulted)).
     pub fn line_status(&mut self, line: usize) -> Option<LineStatus> {
+        self.maybe_upgrade_web_engine();
         let max_bytes = self.config.max_line_bytes;
         match &mut self.engine {
             Engine::Plain(doc) => (line < doc.lines.len()).then_some(LineStatus::Plain),
+            Engine::Auto(doc) => doc.line_status(line, max_bytes),
             Engine::Live { wasm, line_count, pending, .. } => {
                 if line >= *line_count {
                     return None;
@@ -55,10 +57,12 @@ impl HighlightSession {
         line: usize,
         out: &mut Vec<(Range<usize>, Token)>,
     ) -> Option<LineStatus> {
+        self.maybe_upgrade_web_engine();
         out.clear();
         let max_bytes = self.config.max_line_bytes;
         match &mut self.engine {
             Engine::Plain(doc) => (line < doc.lines.len()).then_some(LineStatus::Plain),
+            Engine::Auto(doc) => doc.line_tokens_into(line, max_bytes, out),
             Engine::Live { wasm, line_count, pending, .. } => {
                 if line >= *line_count {
                     return None;
@@ -116,10 +120,13 @@ impl HighlightSession {
     /// [`LineStatus::Ready`] line in that range. Lines that are `Pending` or `Plain` contribute
     /// no runs while preserving exact byte offsets for subsequent lines.
     pub fn doc_tokens_in_lines(&mut self, lines: Range<usize>) -> Vec<(Range<usize>, Token)> {
+        self.maybe_upgrade_web_engine();
         let lc = self.line_count();
         let start = lines.start.min(lc);
         let end = lines.end.min(lc).max(start);
-        if start == end || !matches!(self.engine, Engine::Live { .. } | Engine::Compact(_)) {
+        if start == end
+            || !matches!(self.engine, Engine::Auto(_) | Engine::Live { .. } | Engine::Compact(_))
+        {
             return Vec::new();
         }
         let mut offset = self.line_byte_offset(start).unwrap_or(0);
@@ -141,6 +148,7 @@ impl HighlightSession {
     pub fn line_text(&mut self, line: usize) -> Option<&str> {
         match &mut self.engine {
             Engine::Plain(doc) => doc.line_str(line),
+            Engine::Auto(doc) => doc.line_str(line),
             Engine::Live { wasm, line_count, .. } => {
                 if line >= *line_count {
                     return None;
@@ -156,6 +164,7 @@ impl HighlightSession {
     pub fn line_ending(&mut self, line: usize) -> Option<LineEnding> {
         match &mut self.engine {
             Engine::Plain(doc) => doc.lines.get(line).map(|l| l.ending),
+            Engine::Auto(doc) => doc.line_ending(line),
             Engine::Live { wasm, line_count, .. } => {
                 if line >= *line_count {
                     return None;
@@ -171,6 +180,7 @@ impl HighlightSession {
     pub fn line_byte_len(&mut self, line: usize) -> Option<usize> {
         match &mut self.engine {
             Engine::Plain(doc) => doc.lines.get(line).map(|l| l.end - l.start),
+            Engine::Auto(doc) => doc.line_byte_len(line),
             Engine::Live { wasm, line_count, .. } => {
                 if line >= *line_count {
                     return None;
@@ -192,6 +202,7 @@ impl HighlightSession {
                     s.chars().map(char::len_utf16).sum()
                 }
             }),
+            Engine::Auto(doc) => doc.line_utf16_len(line),
             Engine::Live { wasm, line_count, .. } => {
                 if line >= *line_count {
                     return None;
@@ -211,6 +222,7 @@ impl HighlightSession {
     pub fn line_byte_offset(&mut self, line: usize) -> Option<usize> {
         match &mut self.engine {
             Engine::Plain(doc) => doc.lines.get(line).map(|l| l.start),
+            Engine::Auto(doc) => doc.line_byte_offset(line),
             Engine::Live { wasm, line_count, .. } => {
                 if line >= *line_count {
                     return None;
@@ -240,6 +252,15 @@ impl HighlightSession {
                     .line_str(pos.line)
                     .ok_or(EditError::LineOutOfBounds { line: pos.line, line_count: lc })?;
                 let unit = checked_byte_to_utf16(pos.line, s, None, pos.byte)?;
+                Ok(Utf16Pos::new(pos.line, unit))
+            }
+            Engine::Auto(doc) => {
+                let lc = doc.line_count();
+                let s = doc
+                    .line_str(pos.line)
+                    .ok_or(EditError::LineOutOfBounds { line: pos.line, line_count: lc })?;
+                let known = doc.known_ascii_len(pos.line);
+                let unit = checked_byte_to_utf16(pos.line, s, known, pos.byte)?;
                 Ok(Utf16Pos::new(pos.line, unit))
             }
             Engine::Live { wasm, line_count, .. } => {
@@ -278,6 +299,15 @@ impl HighlightSession {
                 let byte = checked_utf16_to_byte(pos.line, s, None, pos.unit)?;
                 Ok(LineBytePos::new(pos.line, byte))
             }
+            Engine::Auto(doc) => {
+                let lc = doc.line_count();
+                let s = doc
+                    .line_str(pos.line)
+                    .ok_or(EditError::LineOutOfBounds { line: pos.line, line_count: lc })?;
+                let known = doc.known_ascii_len(pos.line);
+                let byte = checked_utf16_to_byte(pos.line, s, known, pos.unit)?;
+                Ok(LineBytePos::new(pos.line, byte))
+            }
             Engine::Live { wasm, line_count, .. } => {
                 let lc = *line_count;
                 if pos.line >= lc {
@@ -305,6 +335,7 @@ impl HighlightSession {
     pub fn text(&mut self) -> String {
         match &mut self.engine {
             Engine::Plain(doc) => doc.text.clone(),
+            Engine::Auto(doc) => doc.text(),
             Engine::Live { wasm, line_count, byte_len, .. } => {
                 let mut out = String::with_capacity(*byte_len);
                 for line in 0..*line_count {

@@ -4,9 +4,9 @@ use core::fmt::Display;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use fixed_decimal::Decimal;
 use rune_core::{Tracked, TrackedToken};
 
+use crate::Decimal;
 use crate::catalog::{Catalog, Key, LocaleInfo, PluralKey};
 use crate::format::{Formats, PluralCategory};
 

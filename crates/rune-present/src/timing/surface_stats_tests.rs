@@ -221,3 +221,36 @@ fn surface_meter_and_read_tolerate_poisoned_shared_mutex() {
     assert_eq!(snap.totals.presents, 1);
     assert_eq!(snap.per_second.presents, 1);
 }
+
+#[test]
+fn spin_warning_emits_surface_spin_detected_diagnostic_with_window_name() {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            rune_core::sync::lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+
+    let mut meter = SurfaceMeter::new("spin-win", Arc::default());
+    let start = meter.started;
+    for second in 1..=2 {
+        for _ in 0..1000 {
+            meter.redraw(false);
+            meter.presented();
+        }
+        let warned = meter.tick(start + Duration::from_secs(second));
+        assert_eq!(warned.is_some(), second == 2);
+    }
+
+    let list = rune_core::sync::lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Surface);
+    assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+    assert_eq!(list[0].code(), DiagnosticCode::SurfaceSpinDetected);
+    assert_eq!(list[0].window(), Some("spin-win"));
+    assert!(list[0].message().contains("surface has spun"));
+}

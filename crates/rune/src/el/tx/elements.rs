@@ -161,4 +161,25 @@ impl Tx {
     pub fn release_damage_copy(&mut self) {
         self.cold_mut().release_damage_copy = true;
     }
+
+    /// Schedules a custom [`ShaderSpec`](crate::ShaderSpec) for immediate off-thread pipeline
+    /// compilation on this window's or overlay's GPU renderer so it is ready in the shared device
+    /// cache before first display.
+    ///
+    /// Deduplicated by content hash and remembered across renderer re-attachment (such as hidden
+    /// overlays that release their GPU). Ignored on `wasm32`.
+    pub fn prewarm_shader(&mut self, spec: impl Into<crate::ShaderSpec>) {
+        self.prewarm_shader_inner(spec.into());
+    }
+
+    fn prewarm_shader_inner(&mut self, spec: crate::ShaderSpec) {
+        self.cold_mut().prewarm_shaders.push(spec);
+    }
+
+    /// Schedules custom [`ShaderSpec`](crate::ShaderSpec)s for immediate off-thread pipeline
+    /// compilation on this window's or overlay's GPU renderer, like [`Self::prewarm_shader`].
+    /// Ignored on `wasm32`.
+    pub fn prewarm_shaders(&mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) {
+        self.cold_mut().prewarm_shaders.extend(specs);
+    }
 }

@@ -1,0 +1,349 @@
+//! Span-accelerated CPU rasterization for `Kind::Shadow` (with cutout-hole skipping and flat
+//! exterior rows) and blurred `Kind::Inset` (`params[2] >= INSET_SHARP_SIGMA`).
+//!
+//! Every skip and flat span is gated by an exact pixel-centre proof so output bytes match
+//! per-pixel `shade::boxes` evaluation bit for bit.
+
+use super::Painter;
+use super::segments::{centres, row_segments};
+use super::super::bin::{Solid, TILE_W, intersect};
+use super::super::shade::{self, Clip};
+use crate::render::instance::shader_consts;
+use crate::render::{Instance, corner_extent};
+
+/// Conservative ULP margin so float rounding in `p - center` never admits a boundary pixel of an
+/// AA ring into a skipped or fast-filled interior span.
+#[inline]
+pub(super) fn ulp_pad(edges: [f32; 4]) -> f32 {
+    let max_c = edges[0].abs().max(edges[1].abs()).max(edges[2].abs()).max(edges[3].abs());
+    (max_c * 1e-5).max(1e-3)
+}
+
+/// Guards asymmetric continuous (`r < 0`) corner pairs across the vertical midline, where
+/// `Solid::span` selects lower corners at exact `y == mid_y` while `sd_rounded` selects upper
+/// corners. Taking the larger corner reach on each side keeps the `Solid` span strictly inside
+/// the true interior on every row.
+#[inline]
+pub(super) fn safe_solid_radii(radii: [f32; 4], edges: [f32; 4]) -> [f32; 4] {
+    if radii.iter().any(|&r| r < 0.0) && (radii[0] != radii[3] || radii[1] != radii[2]) {
+        let m = ((edges[2] - edges[0]) * 0.5).min((edges[3] - edges[1]) * 0.5);
+        let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
+        let pick = |a: f32, b: f32| if reach(a) >= reach(b) { a } else { b };
+        let l = pick(radii[0], radii[3]);
+        let r = pick(radii[1], radii[2]);
+        [l, r, r, l]
+    } else {
+        radii
+    }
+}
+
+/// Pixel column range `[fa, fb)` within `x0..x1` where clip is whole and
+/// `|((x + 0.5) - origin) - sub_offset| <= reach` holds for every pixel centre in `fa..fb`.
+#[inline]
+fn flat_bounds(
+    reach: f32,
+    origin: f32,
+    sub_offset: f32,
+    whole: (f32, f32),
+    x0: u32,
+    x1: u32,
+) -> (u32, u32) {
+    let shift = origin + sub_offset;
+    if !reach.is_finite() || !shift.is_finite() || reach < 0.0 || x0 >= x1 {
+        return (x1, x1);
+    }
+    let (mut fa, mut fb) = centres(intersect((shift - reach, shift + reach), whole), x0, x1);
+    let ok = |x: u32| {
+        let px = x as f32 + 0.5;
+        (whole.0..=whole.1).contains(&px) && ((px - origin) - sub_offset).abs() <= reach
+    };
+    while fa < fb && !ok(fa) {
+        fa += 1;
+    }
+    while fb > fa && !ok(fb - 1) {
+        fb -= 1;
+    }
+    if fa < fb { (fa, fb) } else { (x1, x1) }
+}
+
+/// Whether a constant premultiplied colour leaves the current target unchanged (exact zero at any
+/// depth, or at most half an 8-bit step at target depth 0, matching `Painter::put`).
+#[inline]
+fn can_skip_flat(depth: usize, c: [f32; 4]) -> bool {
+    c == [0.0; 4] || (depth == 0 && c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5)
+}
+
+/// Cutout hole geometry for `KIND_SHADOW` (`i.uv[2] > 0.0`): pixels strictly inside `interior`
+/// have provable hole factor `0.0` (skipped), and pixels strictly outside `outer` have provable
+/// hole factor `1.0` (allowing flat spans and skipping `sd_rounded`).
+struct ShadowHole {
+    interior: Solid,
+    outer: [f32; 4],
+}
+
+impl ShadowHole {
+    fn of(i: &Instance) -> Option<Self> {
+        if !(i.uv[2] > 0.0 && i.uv[3] > 0.0) {
+            return None;
+        }
+        let (hx0, hy0) = (i.rect[0] + i.uv[0], i.rect[1] + i.uv[1]);
+        let (hx1, hy1) = (hx0 + i.uv[2], hy0 + i.uv[3]);
+        let edges = [hx0, hy0, hx1, hy1];
+        if !edges.iter().all(|v| v.is_finite()) || !i.radii[3].is_finite() {
+            return None;
+        }
+        let pad = ulp_pad(edges);
+        // Apple's continuous corner polynomial `g(u)` exceeds `1.0` near `u = ±1` by
+        // `sum(CONTINUOUS_POLY) - 1.0`, so `sd_continuous < 0.5` extends outside the nominal
+        // hole edges by up to `e * overshoot`. Pad all four exterior bounds by that margin so
+        // AA rows and columns near the tangent join always run the exact hole shader.
+        let continuous_margin = if i.radii[3] < 0.0 {
+            let m = (i.uv[2] * 0.5).min(i.uv[3] * 0.5);
+            let e = corner_extent(-(-i.radii[3]).min(m));
+            let [c0, c1, c2, c3] = shader_consts::CONTINUOUS_POLY;
+            let overshoot = (c0 + c1 + c2 + c3 - 1.0).max(0.0);
+            e * overshoot + e * 1e-4
+        } else {
+            0.0
+        };
+        let outer_pad = 0.5 + pad + continuous_margin;
+        if !outer_pad.is_finite() {
+            return None;
+        }
+        Some(Self {
+            interior: Solid { edges, radii: [i.radii[3]; 4], inset: 0.5 + pad },
+            outer: [hx0 - outer_pad, hy0 - outer_pad, hx1 + outer_pad, hy1 + outer_pad],
+        })
+    }
+}
+
+impl Painter<'_, '_> {
+    /// A `KIND_SHADOW`, its y samples taken once a row and each column's sum once for every row
+    /// that samples the same (all but the rows near its corners), so a pixel costs a blend.
+    /// When a cutout hole (`uv[2] > 0`) is present, hole interiors strictly beyond the AA ring
+    /// are skipped and flat spans still run on hole-exterior rows and segments.
+    pub(super) fn shadow(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
+        let has_hole = i.uv[2] > 0.0;
+        let hole = if has_hole { ShadowHole::of(i) } else { None };
+        let mut key = None;
+        let mut sums = [f32::NAN; TILE_W as usize];
+        let cx = i.rect[0] + i.rect[2] * 0.5;
+        let segs = self.segments(r, None, clip);
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            if seg.vis.is_empty() {
+                continue;
+            }
+            let py = y as f32 + 0.5;
+            let (whole, vis) = (seg.whole, &seg.vis);
+            let row = shade::shadow_row(i, py);
+            if row.is_zero_row() {
+                continue;
+            }
+            if key != Some(row.key()) {
+                key = Some(row.key());
+                sums = [f32::NAN; TILE_W as usize];
+            }
+            // Cutout hole intervals on this row:
+            // - `ha..hb`: strictly inside the hole beyond its AA ring (hole factor == 0, skip).
+            // - outside `oa..ob`: strictly outside the hole's AA ring (hole factor == 1).
+            let (ha, hb, oa, ob) = match &hole {
+                Some(h) if py >= h.outer[1] && py <= h.outer[3] => {
+                    let (ha, hb) = centres(h.interior.span(py), r[0], r[2]);
+                    let (oa, ob) = centres((h.outer[0], h.outer[2]), r[0], r[2]);
+                    let (oa, ob) = if ob > oa {
+                        (oa.saturating_sub(1).max(r[0]), ob.saturating_add(1).min(r[2]))
+                    } else {
+                        (r[2], r[2])
+                    };
+                    (ha, hb, oa, ob)
+                }
+                Some(_) => (r[2], r[2], r[2], r[2]),
+                None if has_hole => (r[2], r[2], r[0], r[2]),
+                None => (r[2], r[2], r[2], r[2]),
+            };
+            let (fa, fb, flat) = match row.flat() {
+                Some((reach, cov)) => {
+                    let (fa, fb) = flat_bounds(reach, cx, 0.0, whole, r[0], r[2]);
+                    (fa, fb, i.fill.map(|v| v * cov))
+                }
+                None => (r[2], r[2], [0.0; 4]),
+            };
+            // Split the flat span around `oa..ob` so only provably hole-free runs fast-fill.
+            let (f1a, f1b, f2a, f2b) = if fb > fa {
+                if ob > oa {
+                    (fa, fb.min(oa), fa.max(ob), fb)
+                } else {
+                    (fa, fb, r[2], r[2])
+                }
+            } else {
+                (r[2], r[2], r[2], r[2])
+            };
+            if !can_skip_flat(self.depth, flat) {
+                for (va, vb) in vis.iter() {
+                    if f1b > f1a {
+                        self.put_span(f1a.max(va), f1b.min(vb), y, flat);
+                    }
+                    if f2b > f2a {
+                        self.put_span(f2a.max(va), f2b.min(vb), y, flat);
+                    }
+                }
+            }
+            for (va, vb) in vis.iter() {
+                for x in va..vb {
+                    if (f1a..f1b).contains(&x) || (f2a..f2b).contains(&x) || (ha..hb).contains(&x) {
+                        continue;
+                    }
+                    let px = x as f32 + 0.5;
+                    let dx = px - cx;
+                    let cov = if row.inside(dx) {
+                        shade::SHADOW_INSIDE
+                    } else if row.is_zero(dx) {
+                        continue;
+                    } else {
+                        let s = &mut sums[(x - self.tile[0]) as usize];
+                        if s.is_nan() {
+                            *s = row.sum(dx);
+                        }
+                        *s
+                    };
+                    let c = if (oa..ob).contains(&x) {
+                        shade::shadow_cov(i, &row, px, cov)
+                    } else {
+                        i.fill.map(|v| v * cov)
+                    };
+                    if c == [0.0; 4] {
+                        continue;
+                    }
+                    let a = if (whole.0..=whole.1).contains(&px) { 1.0 } else { clip.alpha([px, py]) };
+                    self.stats.shaded_px += 1;
+                    if a > 0.0 {
+                        self.put(x, y, c.map(|v| v * a));
+                    }
+                }
+            }
+        }
+        self.segs = segs;
+    }
+
+    /// A blurred `KIND_INSET` (`i.params[2] >= INSET_SHARP_SIGMA`): reuses `ShadowRow` with the
+    /// spread-adjusted inner box, skips provably invisible lit interiors at depth 0, fast-fills
+    /// constant-coverage spans (flat middle/interior and zero-`lit` exterior rows) where the
+    /// outer box and clip are whole, and caches per-column erf sums across straight-side rows.
+    /// Sharp insets (`params[2] < INSET_SHARP_SIGMA`) never enter this method.
+    pub(super) fn inset_blurred(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
+        let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
+        let center = [i.rect[0] + half[0], i.rect[1] + half[1]];
+        let outer_solid = {
+            let edges = [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]];
+            (i.rect[2] > 0.0
+                && i.rect[3] > 0.0
+                && edges.iter().all(|v| v.is_finite())
+                && i.radii.iter().all(|v| v.is_finite()))
+            .then(|| Solid {
+                edges,
+                radii: safe_solid_radii(i.radii, edges),
+                inset: 0.5 + ulp_pad(edges),
+            })
+        };
+        let mut key = None;
+        let mut sums = [f32::NAN; TILE_W as usize];
+        let segs = self.segments(r, outer_solid, clip);
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            if seg.vis.is_empty() {
+                continue;
+            }
+            let py = y as f32 + 0.5;
+            let qy = py - center[1];
+            let (whole, (ia, ib), vis) = (seg.whole, seg.solid, &seg.vis);
+            let row = shade::inset_shadow_row(i, py);
+            if row.is_zero_row() {
+                // `lit == 0.0` across the entire row, so `1 - clamp01(lit) == 1.0`:
+                // pixels inside `ia..ib` (`outer box_cov == 1` and `clip == 1`) have constant
+                // colour `i.fill`; only outer/clip edge pixels need `box_cov`.
+                let skip_fill = can_skip_flat(self.depth, i.fill);
+                for (va, vb) in vis.iter() {
+                    let mid_a = ia.max(va);
+                    let mid_b = ib.min(vb);
+                    if !skip_fill && mid_b > mid_a {
+                        self.put_span(mid_a, mid_b, y, i.fill);
+                    }
+                    for x in (va..ia.clamp(va, vb)).chain(ib.clamp(va, vb)..vb) {
+                        let px = x as f32 + 0.5;
+                        let outer = shade::box_cov([px - center[0], qy], half, i.radii);
+                        if outer == 0.0 {
+                            continue;
+                        }
+                        let c = i.fill.map(|v| v * outer);
+                        if c == [0.0; 4] {
+                            continue;
+                        }
+                        let a = if (whole.0..=whole.1).contains(&px) { 1.0 } else { clip.alpha([px, py]) };
+                        self.stats.shaded_px += 1;
+                        if a > 0.0 {
+                            self.put(x, y, c.map(|v| v * a));
+                        }
+                    }
+                }
+                continue;
+            }
+            if key != Some(row.key()) {
+                key = Some(row.key());
+                sums = [f32::NAN; TILE_W as usize];
+            }
+            // Constant-`lit` span inside `ia..ib` (where both `outer box_cov == 1` and `clip == 1`).
+            let (sa, sb, flat) = match row.flat() {
+                Some((reach, lit_cov)) if ib > ia => {
+                    let (fa, fb) = flat_bounds(reach, center[0], i.uv[0], whole, ia, ib);
+                    let inv = 1.0 - lit_cov.clamp(0.0, 1.0);
+                    (fa, fb, i.fill.map(|v| v * inv))
+                }
+                _ => (r[2], r[2], [0.0; 4]),
+            };
+            if sb > sa && !can_skip_flat(self.depth, flat) {
+                for (va, vb) in vis.iter() {
+                    self.put_span(sa.max(va), sb.min(vb), y, flat);
+                }
+            }
+            for (va, vb) in vis.iter() {
+                for x in va..vb {
+                    if (sa..sb).contains(&x) {
+                        continue;
+                    }
+                    let px = x as f32 + 0.5;
+                    let qx = px - center[0];
+                    let outer = if (ia..ib).contains(&x) {
+                        1.0
+                    } else {
+                        let o = shade::box_cov([qx, qy], half, i.radii);
+                        if o == 0.0 {
+                            continue;
+                        }
+                        o
+                    };
+                    let dx = qx - i.uv[0];
+                    let lit = if row.inside(dx) {
+                        shade::SHADOW_INSIDE
+                    } else if row.is_zero(dx) {
+                        0.0
+                    } else {
+                        let s = &mut sums[(x - self.tile[0]) as usize];
+                        if s.is_nan() {
+                            *s = row.sum(dx);
+                        }
+                        *s
+                    };
+                    let c = i.fill.map(|v| v * (outer * (1.0 - lit.clamp(0.0, 1.0))));
+                    if c == [0.0; 4] {
+                        continue;
+                    }
+                    let a = if (whole.0..=whole.1).contains(&px) { 1.0 } else { clip.alpha([px, py]) };
+                    self.stats.shaded_px += 1;
+                    if a > 0.0 {
+                        self.put(x, y, c.map(|v| v * a));
+                    }
+                }
+            }
+        }
+        self.segs = segs;
+    }
+}

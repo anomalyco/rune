@@ -117,29 +117,54 @@ impl ApplicationHandler<Wake> for Browser {
             app.cpu_first.resolve(asked.as_deref()).web_start(self.document, self.embedded)
         };
         if self.start != Start::GpuFirst { canvas.style().set_property("opacity", "0").ok(); }
-        // The fonts download while the GPU starts; the CPU's first frame needs only them.
-        let fonts: Vec<_> = app.font_urls.iter().map(|url| (url.clone(), platform::fetch_bytes(url))).collect();
+        // The fonts download while the GPU starts; the CPU's first frame needs only them. When no
+        // font URLs were requested, mark fonts ready synchronously to avoid an extra microtask and
+        // `Wake::Start` event-loop turn before Frame 1.
+        let fonts_empty = app.font_urls.is_empty();
+        let fonts = (!fonts_empty)
+            .then(|| app.font_urls.iter().map(|url| (url.clone(), platform::fetch_bytes(url))).collect::<Vec<_>>());
         self.window = Some(window);
-        let (slot, proxy) = (self.fonts.clone(), self.proxy.clone());
-        wasm_bindgen_futures::spawn_local(async move {
-            let mut loaded = Vec::new();
-            for (url, font) in fonts {
-                match wasm_bindgen_futures::JsFuture::from(font).await {
-                    Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec())),
-                    Err(e) => web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e),
+        if let Some(fonts) = fonts {
+            let (slot, proxy) = (self.fonts.clone(), self.proxy.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut loaded = Vec::new();
+                for (url, font) in fonts {
+                    match wasm_bindgen_futures::JsFuture::from(font).await {
+                        Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec(), None)),
+                        Err(e) => {
+                            web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
+                            rune_core::diagnostic::emit(
+                                rune_core::diagnostic::DiagnosticSubsystem::Image,
+                                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                                rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+                                None,
+                                format!("font {url} did not load: {e:?}"),
+                            );
+                        }
+                    }
                 }
-            }
-            *slot.borrow_mut() = Some(loaded);
-            proxy.send_event(Wake::Start).ok();
-        });
+                *slot.borrow_mut() = Some(loaded);
+                proxy.send_event(Wake::Start).ok();
+            });
+        } else {
+            *self.fonts.borrow_mut() = Some(Vec::new());
+        }
         // A page that starts on the CPU asks for the GPU once its first frame is presented
         // (`gpu_startup`): asked at once, the browser's GPU process makes the adapter and
         // compiles the renderer's pipelines while the first frame waits on it to show.
         if let Some(adopted) = self.app.as_mut().and_then(|a| a.gpu.take()) {
             *self.pending.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
-            self.proxy.send_event(Wake::Ready).ok();
+            if !fonts_empty {
+                self.proxy.send_event(Wake::Ready).ok();
+            }
         } else if self.start == Start::GpuFirst {
             self.ask_gpu();
+        }
+        if fonts_empty {
+            self.start_app(event_loop);
+            if event_loop.exiting() {
+                return;
+            }
         }
         self.islands.drain_queued(event_loop, &self.proxy, &mut self.shared_webgpu);
     }
@@ -152,6 +177,7 @@ impl ApplicationHandler<Wake> for Browser {
             Wake::Islands => {
                 self.islands.drain_queued(event_loop, &self.proxy, &mut self.shared_webgpu);
                 self.islands.try_start_ready(&self.proxy, &mut self.shared_webgpu);
+                self.islands.drain_lost_devices(&mut self.shared_webgpu);
                 self.islands.process_controls(&self.proxy);
                 if self.islands.should_exit_loop() { event_loop.exit(); }
                 return;
@@ -184,7 +210,13 @@ impl ApplicationHandler<Wake> for Browser {
             }
             _ => {}
         }
-        if self.shared.quitting.load(Ordering::Acquire) { self.retire_primary_or_end(event_loop); return; }
+        if self.shared.quitting.load(Ordering::Acquire) {
+            self.retire_primary_or_end(event_loop);
+            if !event_loop.exiting() {
+                self.islands.drain_lost_devices(&mut self.shared_webgpu);
+            }
+            return;
+        }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
         if self.terminal.failed() {
             if matches!(event, Wake::App) {
@@ -305,6 +337,7 @@ impl ApplicationHandler<Wake> for Browser {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         if self.islands.has_window(window_id) {
+            self.islands.drain_lost_devices(&mut self.shared_webgpu);
             self.islands.window_event(window_id, event, &self.proxy);
             if self.islands.should_exit_loop() { event_loop.exit(); }
             return;
@@ -412,8 +445,7 @@ impl ApplicationHandler<Wake> for Browser {
         self.islands.close_all();
         let running = self.running.borrow_mut().take();
         if let Some(r) = running { r.close(); }
-        let warmed = self.warmed.borrow_mut().take();
-        drop(warmed);
+        self.warmed.borrow_mut().take();
         let pending = self.pending.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
             drop(ready.renderer);

@@ -213,7 +213,7 @@ fn held_loops_beside_an_essential_spinner_leave_it_stepping_loop_only() {
 }
 
 #[test]
-fn a_held_loop_cooling_beside_an_essential_spinner_takes_ordinary_frames_until_it_rests() {
+fn a_held_loop_its_element_drops_lands_at_rest_and_leaves_the_spinner_stepping() {
     for (label, key, drop_loop) in [
         ("scale", "pulse", (|s: &mut Mixed| s.pulse = false) as fn(&mut Mixed)),
         ("slide", "bar", |s: &mut Mixed| s.slide = false),
@@ -226,39 +226,18 @@ fn a_held_loop_cooling_beside_an_essential_spinner_takes_ordinary_frames_until_i
         }
         let held = el_rect(&rt, key);
 
-        // The node stays and drops its loop: the track cools from its held pose to rest, which a
-        // step can't draw. Every frame of the cool-down is an ordinary one.
+        // The node stays and drops its loop. Reduced motion lands a held track's envelope in the
+        // commit, so the commit's frame draws it at rest and the next wake steps loop-only again.
         rt.update(move |s, _| drop_loop(s));
         let dt = until_wake(&rt);
         rt.frame(dt);
-        let mut cooling = Vec::new();
-        let mut poses = vec![el_rect(&rt, key)];
-        loop {
+        let rest = el_rect(&rt, key);
+        assert_ne!(rest, held, "{label}: it left its held pose in the commit's frame");
+        for step in 0..8 {
             let dt = until_wake(&rt);
-            match rt.core_mut().loop_step_checked(dt) {
-                Err(CHECKED) => break,
-                Err(why) => cooling.push(why),
-                Ok(_) => panic!("{label}: a checked step never applies"),
-            }
-            rt.frame(dt);
-            assert_eq!(rt.core_mut().loop_checked(), None, "{label}: a refused step is never compared");
-            poses.push(el_rect(&rt, key));
-            assert!(cooling.len() < 120, "{label}: the cool-down never ended: {cooling:?}");
+            checked_step(&mut rt, dt, &format!("{label}: after the drop, step {step}"));
+            assert_eq!(el_rect(&rt, key), rest, "{label}: at rest it holds");
         }
-        assert_eq!(cooling.first(), Some(&"a held loop still settling"), "{label}: {cooling:?}");
-        assert!(cooling.len() >= 3, "{label}: the cool-down spans several ordinary frames: {cooling:?}");
-        assert!(poses.windows(2).any(|w| w[0] != w[1]), "{label}: the held pose moved while it cooled: {poses:?}");
-        assert_ne!(*poses.last().unwrap(), held, "{label}: it cooled to rest");
-
-        // Rested, the step that was just checked matches, and so does every one after it.
-        let dt = until_wake(&rt);
-        rt.frame(dt);
-        assert_eq!(rt.core_mut().loop_checked(), Some((0, 0.0)), "{label}: first step after the cool-down");
-        for step in 0..6 {
-            let dt = until_wake(&rt);
-            checked_step(&mut rt, dt, &format!("{label}: after the cool-down, step {step}"));
-        }
-        assert_eq!(el_rect(&rt, key), *poses.last().unwrap(), "{label}: at rest it holds");
     }
 }
 
@@ -488,7 +467,7 @@ fn essential_changes_nothing_while_motion_is_not_reduced() {
 }
 
 #[test]
-fn the_web_tick_waits_out_a_held_loop_cooling_beside_an_essential_dot_cycle() {
+fn the_web_tick_carries_on_beside_held_loops_and_after_one_is_dropped() {
     let mut rt = Runtime::new(Mixed { pulse: true, slide: true }, mixed_view, (200.0, 160.0), Env::new(true, 1.0));
     rt.core_mut().frame.set_test_clock(crate::ManualClock::new(120.0));
     let seek = |rt: &mut Runtime<Mixed>, to: f64| rt.core_mut().frame.test_clock_mut().unwrap().seek(to);
@@ -504,31 +483,21 @@ fn the_web_tick_waits_out_a_held_loop_cooling_beside_an_essential_dot_cycle() {
     assert_eq!(rt.core().paint_count(), paint0);
     assert_ne!(dot_alphas(&rt), before);
 
-    // The pulse drops its loop and cools: the tick refuses, and ordinary frames draw the cool-down.
+    // The pulse drops its loop: the commit's ordinary frame draws it at rest, and ticks carry on.
+    let held = el_rect(&rt, "pulse");
     rt.update(|s, _| s.pulse = false);
     let due = rt.wake_deadline().expect("a wake is armed");
     seek(&mut rt, due + 0.001);
     rt.frame(DT);
-    let mut poses = vec![el_rect(&rt, "pulse")];
-    let mut refused = 0;
-    loop {
-        let due = rt.wake_deadline().expect("a wake is armed");
-        seek(&mut rt, due + 0.001);
-        if rt.core_mut().paint_cycle_tick() { break; }
-        refused += 1;
-        rt.frame(DT);
-        poses.push(el_rect(&rt, "pulse"));
-        assert!(refused < 120, "the tick never resumed");
-    }
-    assert!(refused >= 3, "the cool-down spans several ordinary frames ({refused})");
-    assert!(poses.windows(2).any(|w| w[0] != w[1]), "the held pose moved while it cooled: {poses:?}");
-    // Rested, ticks carry on and the pulse holds.
     let rested = el_rect(&rt, "pulse");
+    assert_ne!(rested, held, "the dropped loop left its held pose in the commit's frame");
+    let paint1 = rt.core().paint_count();
     for tick in 0..4 {
         let due = rt.wake_deadline().expect("a wake is armed");
         seek(&mut rt, due + 0.001);
-        assert!(rt.core_mut().paint_cycle_tick(), "tick {tick} after the cool-down");
+        assert!(rt.core_mut().paint_cycle_tick(), "tick {tick} after the drop");
     }
+    assert_eq!(rt.core().paint_count(), paint1);
     assert_eq!(el_rect(&rt, "pulse"), rested);
 }
 
@@ -579,6 +548,7 @@ enum HeldKind {
 struct Settle {
     kind: HeldKind,
     looping: bool,
+    essential: bool,
     spinner: bool,
     fade: bool,
 }
@@ -588,8 +558,8 @@ fn settle_view(s: &Settle, cx: &mut Cx<Settle>) -> El {
     let mut held = el().key("held").size(20.0, 8.0).fill(Color::WHITE);
     if s.looping {
         held = match s.kind {
-            HeldKind::Scale => held.looping(LoopSpec::scale(1.0, 0.0, 0.5, 1.0)),
-            HeldKind::Slide => held.looping(LoopSpec::slide(1.4, [0.0, 0.0], [2.0, 0.0])),
+            HeldKind::Scale => held.looping(LoopSpec::scale(1.0, 0.0, 0.5, 1.0).essential(s.essential)),
+            HeldKind::Slide => held.looping(LoopSpec::slide(1.4, [0.0, 0.0], [2.0, 0.0]).essential(s.essential)),
             HeldKind::FiniteSlide => held.looping(LoopSpec::slide(0.5, [0.0, 0.0], [3.0, 0.0])).loop_times(2),
             HeldKind::ClippedSlide => held.looping(LoopSpec::slide(1.4, [2.0, 0.0], [10.0, 0.0])),
         };
@@ -605,50 +575,67 @@ fn near(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 #[test]
-fn a_held_loop_its_element_drops_eases_to_rest_on_frames_of_its_own() {
+fn a_held_loop_its_element_drops_lands_at_rest_and_an_essential_one_eases_there() {
     for kind in [HeldKind::Scale, HeldKind::Slide, HeldKind::FiniteSlide, HeldKind::ClippedSlide] {
         // No spinner; a spinner Rune paints and wakes for; a spinner Core Animation draws, which
-        // arms no wake at all. The cool-down may lean on none of them.
+        // arms no wake at all. Coming to rest may lean on none of them.
         for (spinner, native) in [(false, false), (true, false), (true, true)] {
             let label = format!("{kind:?} spinner={spinner} native={native}");
-            let make = |looping: bool| {
-                let mut rt = Runtime::new(Settle { kind, looping, spinner, fade: false }, settle_view, (200.0, 120.0), Env::new(true, 1.0));
+            let make = |looping: bool, essential: bool| {
+                let mut rt = Runtime::new(Settle { kind, looping, essential, spinner, fade: false }, settle_view, (200.0, 120.0), Env::new(true, 1.0));
                 rt.core_mut().paint.set_native_dot_cycles(native);
                 rt
             };
-            let mut rested = make(false);
+            let mut rested = make(false, false);
             rested.frame(0.0);
             let rest = el_rect(&rested, "held");
+            let quiet = !spinner || native;
 
-            let mut rt = make(true);
+            // Held: the commit that drops the loop lands it, and its frame draws it at rest.
+            let mut rt = make(true, false);
             assert!(!rt.frame(0.0), "{label}: held, nothing asks for display frames");
             if native { assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "{label}: the spinner is offloaded"); }
-            let quiet = !spinner || native;
             if quiet { assert_eq!(rt.wake_deadline(), None, "{label}: nothing wakes the window"); }
             let held = el_rect(&rt, "held");
             assert!(!near(held, rest), "{label}: the held pose is not the resting one: {held:?}");
-
             rt.update(|s, _| s.looping = false);
-            let mut poses = vec![held];
-            while rt.frame(1.0 / 60.0) {
-                poses.push(el_rect(&rt, "held"));
-                assert!(poses.len() < 120, "{label}: it never rested: {poses:?}");
+            let mut frames = 0;
+            let mut asked = rt.frame(1.0 / 60.0);
+            assert!(near(el_rect(&rt, "held"), rest), "{label}: at rest in the commit's frame: {:?}", el_rect(&rt, "held"));
+            assert!(rt.instances.iter().any(|q| q.params[1] == KIND_RECT && near(q.rect, rest)), "{label}: and drawn there");
+            while asked {
+                asked = rt.frame(1.0 / 60.0);
+                frames += 1;
+                assert!(frames < 60, "{label}: it never stopped asking for frames");
             }
-            poses.push(el_rect(&rt, "held"));
-            let moved = poses.windows(2).filter(|w| !near(w[0], w[1])).count();
-            assert!(moved >= 5, "{label}: it eases to rest over frames it asks for ({moved} moves): {poses:?}");
-            assert!(near(*poses.last().unwrap(), rest), "{label}: it rests where an element without the loop sits: {poses:?}");
-            assert!(rt.instances.iter().any(|q| q.params[1] == KIND_RECT && near(q.rect, rest)), "{label}: and is drawn there");
             if quiet { assert_eq!(rt.wake_deadline(), None, "{label}: rested, nothing wakes the window"); }
-            assert!(!rt.frame(0.5));
             assert!(near(el_rect(&rt, "held"), rest), "{label}: it stays at rest");
+
+            // Essential: reduced motion doesn't hold it, so dropped it eases to rest as it does
+            // without reduced motion, on frames it asks for.
+            if kind == HeldKind::Scale || kind == HeldKind::Slide {
+                let mut rt = make(true, true);
+                assert!(rt.frame(0.0), "{label}: essential, it runs");
+                rt.frame(0.25);
+                rt.update(|s, _| s.looping = false);
+                let mut poses = vec![el_rect(&rt, "held")];
+                while rt.frame(1.0 / 60.0) {
+                    poses.push(el_rect(&rt, "held"));
+                    assert!(poses.len() < 120, "{label}: the essential loop never rested: {poses:?}");
+                }
+                poses.push(el_rect(&rt, "held"));
+                let moved = poses.windows(2).filter(|w| !near(w[0], w[1])).count();
+                assert!(moved >= 5, "{label}: an essential loop eases to rest ({moved} moves): {poses:?}");
+                let last = *poses.last().unwrap();
+                assert!(last.iter().zip(&rest).all(|(a, b)| (a - b).abs() < 0.05), "{label}: and ends at rest: {last:?}");
+            }
         }
     }
 }
 
 #[test]
 fn an_essential_spinner_waits_out_an_opacity_fade_under_reduced_motion() {
-    let start = Settle { kind: HeldKind::Scale, looping: false, spinner: true, fade: false };
+    let start = Settle { kind: HeldKind::Scale, looping: false, essential: false, spinner: true, fade: false };
     let mut rt = Runtime::new(start, settle_view, (200.0, 120.0), Env::new(true, 1.0));
     assert!(!rt.frame(0.0));
     for step in 0..3 {
@@ -710,7 +697,7 @@ fn record_audit(cell: &'static str) -> crate::motion_gate::Recording {
     match cell {
         // Essential indicators run beside held loops, and nothing else moves.
         "steady" => run.play(2.0),
-        // Held loops dropped by elements that stay: they cool to rest beside the running ones.
+        // Held loops dropped by elements that stay: reduced motion lands them at rest at once.
         "drop-held" => {
             run.play(0.4);
             run.act("drop the held pulse", |rt| rt.update(|s, _| s.pulse = false));
@@ -743,6 +730,10 @@ fn essential_loops_motion_gate() {
             AllowRow::new("loop-jump", "skeleton", "essential-loops/toggle", "reduced motion turning on holds a loop that isn't essential").max(1),
             AllowRow::new("loop-jump", "pulse", "essential-loops/toggle", "reduced motion turning on holds a loop that isn't essential").max(1),
             AllowRow::new("loop-jump", "track/bar", "essential-loops/toggle", "reduced motion turning on holds a loop that isn't essential").max(1),
+            // Dropping a held loop lands it at rest in the commit's frame: under reduced motion its
+            // envelope snaps (four edges of the scaled box, one of the slid bar).
+            AllowRow::new("jump", "pulse", "essential-loops/drop-held", "reduced motion lands a dropped held loop at rest at once").max(4),
+            AllowRow::new("jump", "track/bar", "essential-loops/drop-held", "reduced motion lands a dropped held loop at rest at once").max(1),
         ],
     );
 }

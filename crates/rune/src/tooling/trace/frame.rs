@@ -208,12 +208,18 @@ impl Trace {
         }
         let (edges, position_error) = rt.scene.sampling_error();
         let retarget = rt.scene.store_mut().take_retarget_audit();
-        line["quality"] = json!({
-            "cpu_ms": cpu_ms, "scene_edges": edges, "position_error_px": position_error,
+        let decode_ms = rt.paint.take_video_decode_ms();
+        let ui_cpu_ms = (cpu_ms - decode_ms).max(0.0);
+        let mut quality = json!({
+            "cpu_ms": ui_cpu_ms, "scene_edges": edges, "position_error_px": position_error,
             "retarget_lanes": retarget.lanes, "velocity_error_pt_s": retarget.max_velocity_error,
             "animating": rt.animating,
             "why": crate::runtime::AnimSource::names(if rt.animating { rt.anim_sources() } else { 0 }),
         });
+        if decode_ms > 0.0 {
+            quality["decode_ms"] = json!(decode_ms);
+        }
+        line["quality"] = quality;
         // What the motion store spent this frame on, by traced element id (or path when untraced).
         let touched = rt.touched_tracks();
         if !touched.is_empty() {
@@ -288,3 +294,7 @@ impl Trace {
         writeln!(self.out, "{line}").ok();
     }
 }
+
+#[cfg(test)]
+#[path = "frame_tests.rs"]
+mod tests;

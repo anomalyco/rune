@@ -37,12 +37,13 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ## Trim Cadence, Memo Retention & Staging
 
 - **Three-tier trim cadence (`crates/rune/src/window/state/rest.rs`):**
-  - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims (including 4x-hysteresis `ImageAtlas` shelf shrink, movable high-`y` slot compaction, 2x-hysteresis active `Uploads` shadow shrink, unconditional `promoted` scratch release, and 4x-hysteresis `Renderer::instances` shrink), drops `wgpu::ShaderModule`s and DX12 `shader_cache`, demotes quiet `>= 2 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and clears `loop_units`, while preserving warm-switch caches and `VkPipelineCache`.
+  - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims (including 4x-hysteresis `ImageAtlas` shelf shrink, movable high-`y` slot compaction, `> 1.15x -> 1.0625x` active `Uploads` shadow shrink, unconditional `promoted` scratch release, and 4x-hysteresis `Renderer::instances` shrink), demotes quiet `>= 1 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and compact-glyph CPU shadows and clears `loop_units`, while preserving warm-switch caches, `wgpu::ShaderModule`s, DX12 `shader_cache`, and `VkPipelineCache`.
   - `GiveBackUnused` (`REST_AFTER = 10 s` idle / `PRESSED_AFTER = 1 s` low-mem): evicts cold caches, flushes and releases `wgpu::PipelineCache`, runs `App::on_rest`, and shrinks swap and scratch buffers.
   - `GiveBackAll` / `release_hidden`: drops GPU targets and CPU backing while preserving IDs, focus, scroll and timers.
 - **Launch prewarm (`crates/rune/src/window/event_loop.rs`, `crates/rune/src/app/run.rs`):**
   - `opens_at_launch()` skips `prewarm_gpu()` on windowless launches (`discard_prewarm()` handles headless runs).
   - `RunOptions { accessory: true }` suppresses macOS foreground warm-launch; a windowed accessory app still prewarms the GPU.
+  - `run_windows_with_cpu_first` / `try_run_windows_with_cpu_first` thread a macOS `CpuFirst` prewarm hint through `prewarm::start_for` so `CpuFirst::Only` skips Metal `prewarm_gpu()` and `CpuFirst::Off` matches `RUNE_CPU_FIRST=off`.
 - **`PaintKeep` buffers (`crates/rune/src/runtime/paint/keep.rs`):**
   - Gate verification buffers behind `#[cfg(debug_assertions)]`.
   - Call `reserve(len)` (never `capacity()`) in `keep_swap`.
@@ -78,7 +79,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 
 - **Default suballocation range:** `GpuMemoryPolicy::MemoryUsage` defaults `GpuOnly` suballocation blocks to `4..8 MiB` (`MEMORY_USAGE_BLOCK_SIZE` in `crates/rune-gpu/src/memory.rs`); `Performance` and `Manual` intentionally support other block sizes.
 - **Deferred partial damage:** Defer allocating the full-window `"last frame"` damage texture until 2 consecutive matching partial frames (`crates/rune/src/render/damaged/retained.rs`).
-- **Shader module teardown:** Drop `wgpu::ShaderModule`s on `trim_unused()` and `give_back()`, never inside `take_pinned()`/`wait_pinned()` (which would force startup `effect_warm` to recompile the uber shader).
+- **Shader module teardown:** Drop `wgpu::ShaderModule`s on idle `give_back()`, `clear_for_park()`, and post-startup settle (keeping them warm across active `trim_unused()` so sustained rendering never re-enters synchronous shader compilation), and never inside `take_pinned()`/`wait_pinned()` (which would force startup `effect_warm` to recompile the uber shader).
 - **Locks, workers & occlusion skips:** Drop GPU/COM handles outside mutexes, join background compiler/cache workers on `Drop` ahead of `wgpu::Device`, and keep `changes_layer_structure` / `Occlusion::rebuild` skip paths intact.
 
 ### Metal (Apple Silicon)
@@ -93,7 +94,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ### DX12 (Windows)
 
 - **Host-visible buffers:** Keep `CpuToGpu`/`GpuToCpu` buffers committed via `CreateCommittedResource` (off `gpu-allocator` suballocator blocks to avoid reverse-scan pinning and excess WDDM shadow commit).
-- **Heaps & shader cache:** Clamp the D3D12 sampler heap to 2,048 descriptors, and clear `dx12::Device::shader_cache` on `trim_unused()` and `give_back()`.
+- **Heaps & shader cache:** Clamp the D3D12 sampler heap to 2,048 descriptors, and clear `dx12::Device::shader_cache` on idle `give_back()`, `clear_for_park()`, and post-startup settle (keeping it warm across active `trim_unused()`).
 - **Command lists & allocators:**
   - Allocate `ID3D12GraphicsCommandList`s lazily (NVIDIA charges ~192 KiB per `Reset()` even on empty lists).
   - Clear `dx12::Queue::temp_lists` immediately after submit so cloned refs do not pin recreated allocators.
@@ -140,6 +141,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 
 ## Telemetry & Residency Ledger
 
+- **Process memory pairing (`rune-perf-monitor` UI):** Keep `PrimaryMemoryKind::Rss` as the non-Apple, non-Windows primary and derive Linux `Shared` only from a valid sample (`RSS − RssAnon`, omitted when `RssAnon > RSS`), surfacing it as an approximate row, tooltip segment and text-summary field at tier >= 4 (full panel height), matching Windows `Shared WS`, while macOS `Footprint` and Windows `Private WS` output stay unchanged.
 - **`procwatch::Gauge::heap` vs `Gauge::new`:** Report every Rust-heap engine cache with `procwatch::Gauge::heap` + `Lease` — never `Gauge::new` for Rust-heap bytes (`Gauge::new` is for external/off-heap allocations and is subtracted by `Snapshot::unaccounted()`).
 - **Heap accounting discipline:**
   - Count Rust heap only (never OS mmaps or GPU VRAM) and deduplicate shared `Arc`/`Rc` allocations once.

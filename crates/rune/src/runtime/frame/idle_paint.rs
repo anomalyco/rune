@@ -31,6 +31,7 @@ pub(in crate::runtime) struct IdlePaintStamp {
     outlines_gen: u64,
     icon_swap_id: u64,
     image_max_side: u32,
+    image_layout_gen: u64,
     active_shape_hash: u64,
     caret_blink_stamp: u64,
     state_hash: u64,
@@ -57,13 +58,16 @@ impl RuntimeCore {
         // keeping the armed wake intact across skipped quiet frames.
         let loop_wake_ok = match self.motion.loop_wake() {
             None => true,
-            Some((due, _)) => {
+            Some((due, at)) => {
                 self.clock < due
-                    && self
+                    && (self
                         .edit
                         .caret_blink
                         .due()
                         .is_some_and(|(_, blink_due)| (due - blink_due).abs() < 1e-6)
+                        || self
+                            .slack_hold_wake_at()
+                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
             }
         };
         self.tree.built
@@ -236,6 +240,7 @@ impl RuntimeCore {
             outlines_gen: self.text.atlas.outlines.generation(),
             icon_swap_id: crate::text::icon::swap_id() as u64,
             image_max_side: crate::pixels::max_side(),
+            image_layout_gen: self.images.layout_gen(),
             active_shape_hash,
             caret_blink_stamp: bh.finish(),
             state_hash: h.finish(),

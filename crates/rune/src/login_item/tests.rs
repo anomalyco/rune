@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use super::linux::{
     autostart_dir_from_env, autostart_exe_from_env, desktop_filename, disable_in_dir,
     enable_in_dir, escape_desktop_string, format_desktop_entry, format_exec_arg,
-    format_exec_line, parse_desktop_entry_status, status_in_dir,
+    format_exec_line, legacy_desktop_filename, parse_desktop_entry_status,
+    status_in_dir,
 };
 use super::macos::{
     LAUNCH_AGENTS_REL_DIR, MacosServiceTarget, SM_ERROR_OPERATION_NOT_PERMITTED, SM_STATUS_ENABLED,
@@ -192,7 +193,10 @@ fn windows_registry_state_and_hresult_classification() {
 #[test]
 fn linux_xdg_autostart_dir_and_desktop_escaping() {
     assert_eq!(desktop_filename("dev.rune.app"), "dev.rune.app.desktop");
-    assert_eq!(desktop_filename("dev.rune.app.desktop"), "dev.rune.app.desktop");
+    assert_eq!(desktop_filename("opencode-rune"), "opencode-rune.desktop");
+    assert_eq!(desktop_filename("ai.opencode.desktop"), "ai.opencode.desktop.desktop");
+    assert_eq!(desktop_filename("org.telegram.desktop"), "org.telegram.desktop.desktop");
+    assert_eq!(desktop_filename("dev.rune.app.desktop"), "dev.rune.app.desktop.desktop");
 
     let abs_xdg = PathBuf::from(if cfg!(windows) { r"C:\xdg-config" } else { "/tmp/xdg-config" });
     let abs_home = PathBuf::from(if cfg!(windows) { r"C:\user-home" } else { "/home/tester" });
@@ -268,21 +272,173 @@ fn linux_desktop_entry_parse_and_temp_dir_round_trip() {
     std::fs::remove_dir_all(&temp_dir).ok();
 
     let id = "dev.rune.test-app";
-    assert_eq!(status_in_dir(&temp_dir, id), LoginItemStatus::Disabled);
+    assert_eq!(status_in_dir(&temp_dir, id, None, &[]), LoginItemStatus::Disabled);
     assert_eq!(
         enable_in_dir(&temp_dir, id, "Rune Test", "/opt/Rune Test/app", &["--minimized".into()]),
         Ok(LoginItemStatus::Enabled)
     );
-    assert_eq!(status_in_dir(&temp_dir, id), LoginItemStatus::Enabled);
+    assert_eq!(status_in_dir(&temp_dir, id, None, &[]), LoginItemStatus::Enabled);
     let written = std::fs::read_to_string(temp_dir.join("dev.rune.test-app.desktop")).unwrap();
     assert!(written.contains("Name=Rune Test\n"));
     assert!(written.contains("Exec=\"/opt/Rune Test/app\" --minimized\n"));
+    assert!(written.contains("X-Rune-AppId=dev.rune.test-app\n"));
 
-    assert_eq!(disable_in_dir(&temp_dir, id), Ok(LoginItemStatus::Disabled));
-    assert_eq!(status_in_dir(&temp_dir, id), LoginItemStatus::Disabled);
+    assert_eq!(disable_in_dir(&temp_dir, id, None, &[]), Ok(LoginItemStatus::Disabled));
+    assert_eq!(status_in_dir(&temp_dir, id, None, &[]), LoginItemStatus::Disabled);
     assert!(!temp_dir.join("dev.rune.test-app.desktop").exists());
     // Idempotent second disable.
-    assert_eq!(disable_in_dir(&temp_dir, id), Ok(LoginItemStatus::Disabled));
+    assert_eq!(disable_in_dir(&temp_dir, id, None, &[]), Ok(LoginItemStatus::Disabled));
+
+    std::fs::remove_dir_all(&temp_dir).ok();
+}
+
+#[test]
+fn linux_desktop_entry_round_trip_preserves_trailing_desktop_segment() {
+    let opts = LoginItemOptions::new().app_id("ai.opencode.desktop");
+    assert_eq!(resolve_app_id(&opts), Ok("ai.opencode.desktop".to_owned()));
+    assert_eq!(legacy_desktop_filename("ai.opencode.desktop"), Some("ai.opencode.desktop"));
+    assert_eq!(legacy_desktop_filename("opencode-rune"), None);
+    assert_eq!(legacy_desktop_filename(".desktop"), None);
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rune-login-item-rdns-test-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("main").replace(':', "_")
+    ));
+    std::fs::remove_dir_all(&temp_dir).ok();
+
+    let id = "ai.opencode.desktop";
+    let exe = "/usr/bin/opencode";
+    let args = ["--hidden".to_owned()];
+    assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &args), LoginItemStatus::Disabled);
+    // Disabling before the autostart directory exists stays idempotent and creates nothing.
+    assert_eq!(disable_in_dir(&temp_dir, id, Some(exe), &args), Ok(LoginItemStatus::Disabled));
+    assert!(!temp_dir.exists());
+    assert_eq!(enable_in_dir(&temp_dir, id, "OpenCode", exe, &args), Ok(LoginItemStatus::Enabled));
+    assert!(temp_dir.join("ai.opencode.desktop.desktop").is_file());
+    assert!(!temp_dir.join("ai.opencode.desktop").exists());
+    assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &args), LoginItemStatus::Enabled);
+    assert_eq!(status_in_dir(&temp_dir, "ai.opencode", Some(exe), &[]), LoginItemStatus::Disabled);
+
+    let written = std::fs::read_to_string(temp_dir.join("ai.opencode.desktop.desktop")).unwrap();
+    assert!(written.contains("Name=OpenCode\n"));
+    assert!(written.contains("Exec=/usr/bin/opencode --hidden\n"));
+    assert!(written.contains("X-Rune-AppId=ai.opencode.desktop\n"));
+
+    assert_eq!(disable_in_dir(&temp_dir, id, Some(exe), &args), Ok(LoginItemStatus::Disabled));
+    assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &args), LoginItemStatus::Disabled);
+    assert!(!temp_dir.join("ai.opencode.desktop.desktop").exists());
+
+    std::fs::remove_dir_all(&temp_dir).ok();
+}
+
+#[test]
+fn linux_legacy_desktop_suffix_upgrade_migrates_own_entry_and_protects_distinct_app() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rune-login-item-legacy-test-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("main").replace(':', "_")
+    ));
+    std::fs::remove_dir_all(&temp_dir).ok();
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let id = "ai.opencode.desktop";
+    let exe = "/opt/My App/opencode";
+    let args = ["--hidden".to_owned()];
+    let legacy_path = temp_dir.join("ai.opencode.desktop");
+    let new_path = temp_dir.join("ai.opencode.desktop.desktop");
+
+    // 1. Pre-fix legacy file (no X-Rune-AppId, exact Exec= match): status/enable/disable handle it.
+    let legacy_contents = format_desktop_entry("OpenCode", exe, &args);
+    std::fs::write(&legacy_path, &legacy_contents).unwrap();
+    assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &args), LoginItemStatus::Enabled);
+    assert_eq!(status_in_dir(&temp_dir, id, None, &args), LoginItemStatus::Disabled);
+    // Unexpected extra/different flags on an untagged entry must NOT match (protects sibling profile).
+    assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &[]), LoginItemStatus::Disabled);
+
+    // Enabling writes the new `<app-id>.desktop` file and removes the legacy file (no duplicates).
+    assert_eq!(enable_in_dir(&temp_dir, id, "OpenCode", exe, &args), Ok(LoginItemStatus::Enabled));
+    assert!(new_path.is_file());
+    assert!(!legacy_path.exists());
+    assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &args), LoginItemStatus::Enabled);
+
+    // Disabling removes both new and matching legacy entries cleanly.
+    std::fs::write(&legacy_path, &legacy_contents).unwrap();
+    assert_eq!(disable_in_dir(&temp_dir, id, Some(exe), &args), Ok(LoginItemStatus::Disabled));
+    assert!(!new_path.exists());
+    assert!(!legacy_path.exists());
+
+    // Hidden matching legacy entry reports Disabled rather than Enabled.
+    std::fs::write(&legacy_path, format!("{legacy_contents}Hidden=true\n")).unwrap();
+    assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &args), LoginItemStatus::Disabled);
+    assert_eq!(disable_in_dir(&temp_dir, id, Some(exe), &args), Ok(LoginItemStatus::Disabled));
+    assert!(!legacy_path.exists());
+
+    // Explicit X-Rune-AppId=<app_id> on a legacy file matches even without matching exe/args.
+    std::fs::write(&legacy_path, format!("{legacy_contents}X-Rune-AppId={id}\n")).unwrap();
+    assert_eq!(status_in_dir(&temp_dir, id, None, &[]), LoginItemStatus::Enabled);
+    assert_eq!(disable_in_dir(&temp_dir, id, None, &[]), Ok(LoginItemStatus::Disabled));
+    assert!(!legacy_path.exists());
+
+    // Exact Exec= matching distinguishes Desktop Entry `%f` field codes from literal `%%f` args.
+    let literal_pct_args = ["%f".to_owned()];
+    let field_code_entry =
+        format!("[Desktop Entry]\nType=Application\nName=FieldCode\nExec=\"{exe}\" %f\n");
+    std::fs::write(&legacy_path, &field_code_entry).unwrap();
+    assert_eq!(
+        status_in_dir(&temp_dir, id, Some(exe), &literal_pct_args),
+        LoginItemStatus::Disabled
+    );
+    assert_eq!(
+        disable_in_dir(&temp_dir, id, Some(exe), &literal_pct_args),
+        Ok(LoginItemStatus::Disabled)
+    );
+    assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), field_code_entry);
+    let escaped_pct_entry = format_desktop_entry("OpenCode", exe, &literal_pct_args);
+    std::fs::write(&legacy_path, &escaped_pct_entry).unwrap();
+    assert_eq!(
+        status_in_dir(&temp_dir, id, Some(exe), &literal_pct_args),
+        LoginItemStatus::Enabled
+    );
+    assert_eq!(
+        disable_in_dir(&temp_dir, id, Some(exe), &literal_pct_args),
+        Ok(LoginItemStatus::Disabled)
+    );
+    assert!(!legacy_path.exists());
+
+    // 2. Untagged `ai.opencode` entry (different exe OR different args) is never touched.
+    for other_contents in [
+        format_desktop_entry("Other App", "/usr/bin/other-app", &[]),
+        format_desktop_entry("Other Profile", exe, &["--profile=cli".into()]),
+    ] {
+        std::fs::write(&legacy_path, &other_contents).unwrap();
+        assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &[]), LoginItemStatus::Disabled);
+        assert_eq!(
+            enable_in_dir(&temp_dir, id, "OpenCode", exe, &[]),
+            Ok(LoginItemStatus::Enabled)
+        );
+        assert!(new_path.is_file());
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), other_contents);
+        assert_eq!(disable_in_dir(&temp_dir, id, Some(exe), &[]), Ok(LoginItemStatus::Disabled));
+        assert!(!new_path.exists());
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), other_contents);
+    }
+
+    // 3. Distinct `ai.opencode` entry tagged with `X-Rune-AppId=ai.opencode` is never touched even
+    // if it shares the same executable path and arguments.
+    assert_eq!(
+        enable_in_dir(&temp_dir, "ai.opencode", "OpenCode Base", exe, &[]),
+        Ok(LoginItemStatus::Enabled)
+    );
+    let tagged_other = std::fs::read_to_string(&legacy_path).unwrap();
+    assert!(tagged_other.contains("X-Rune-AppId=ai.opencode\n"));
+    assert_eq!(status_in_dir(&temp_dir, id, Some(exe), &[]), LoginItemStatus::Disabled);
+    assert_eq!(enable_in_dir(&temp_dir, id, "OpenCode", exe, &[]), Ok(LoginItemStatus::Enabled));
+    assert!(new_path.is_file());
+    assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), tagged_other);
+    assert_eq!(disable_in_dir(&temp_dir, id, Some(exe), &[]), Ok(LoginItemStatus::Disabled));
+    assert!(!new_path.exists());
+    assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), tagged_other);
 
     std::fs::remove_dir_all(&temp_dir).ok();
 }

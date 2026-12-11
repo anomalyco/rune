@@ -74,11 +74,17 @@ impl Host {
                 w.loop_frame.touched();
             }
         }
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. })
+            && let Some(w) = &self.win
+        {
+            w.invalidate_display_hz();
+        }
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. })
             && let Some(w) = &mut self.win
         {
-            let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::DisplayChanged);
+            w.on_settle_pace_display_changed();
+            for _effect in w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::DisplayChanged) {}
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if self.wayland {
                 crate::platform::wayland::pointer::note_window_output_changed(&w.window);

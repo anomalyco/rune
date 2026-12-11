@@ -7,8 +7,22 @@ use crate::window::WebStart;
 
 use super::draw_mode::WebDrawMode;
 
-/// Clamped dirty rectangle and its tight row-aligned byte slice inside the `canvas_w x canvas_h`
-/// BGRA framebuffer.
+/// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip held by
+/// `CpuCanvas`. At `1290 px` width (3x phone viewport), `1290 * 256 * 4 = 1.26 MiB` instead of
+/// `13.76 MiB` for a full `1290 x 2796` viewport `ImageData`.
+pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
+
+/// Reusable strip `ImageData` height for a canvas of height `canvas_h`: `min(canvas_h, 256)`.
+pub(crate) const fn cpu_strip_height(canvas_h: u32) -> u32 {
+    if canvas_h < CPU_IMAGE_STRIP_MAX_ROWS {
+        canvas_h
+    } else {
+        CPU_IMAGE_STRIP_MAX_ROWS
+    }
+}
+
+/// Clamped dirty rectangle (or horizontal strip of one) and its tight row-aligned byte slice inside
+/// the `canvas_w x canvas_h` BGRA framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirtyRectUpload {
     pub x0: u32,
@@ -42,6 +56,64 @@ pub(crate) fn dirty_rect_row_slice(
     let byte_start = (y0 as usize).checked_mul(row_bytes)?;
     let byte_end = (y1 as usize).checked_mul(row_bytes)?;
     Some(DirtyRectUpload { x0, y0, rw, rh, byte_start, byte_end })
+}
+
+/// Zero-allocation iterator yielding consecutive horizontal strips of height `<= max_strip_rows`
+/// covering a clamped dirty rectangle.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirtyRectStrips {
+    x0: u32,
+    y_cur: u32,
+    y_end: u32,
+    rw: u32,
+    row_bytes: usize,
+    max_strip_rows: u32,
+}
+
+impl Iterator for DirtyRectStrips {
+    type Item = DirtyRectUpload;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.y_cur >= self.y_end {
+            return None;
+        }
+        let rh = (self.y_end - self.y_cur).min(self.max_strip_rows);
+        let y0 = self.y_cur;
+        let next_y = y0 + rh;
+        self.y_cur = next_y;
+        Some(DirtyRectUpload {
+            x0: self.x0,
+            y0,
+            rw: self.rw,
+            rh,
+            byte_start: (y0 as usize) * self.row_bytes,
+            byte_end: (next_y as usize) * self.row_bytes,
+        })
+    }
+}
+
+/// Clamps `rect` (`[x0, y0, x1, y1)`) to `(canvas_w, canvas_h)` and splits it into horizontal
+/// strips of at most `max_strip_rows` rows so uploads fit inside the bounded reusable `ImageData`.
+pub(crate) fn dirty_rect_strip_slices(
+    canvas_w: u32,
+    canvas_h: u32,
+    rect: [u32; 4],
+    max_strip_rows: u32,
+) -> DirtyRectStrips {
+    if max_strip_rows == 0 {
+        return DirtyRectStrips { x0: 0, y_cur: 0, y_end: 0, rw: 0, row_bytes: 0, max_strip_rows: 0 };
+    }
+    let Some(upload) = dirty_rect_row_slice(canvas_w, canvas_h, rect) else {
+        return DirtyRectStrips { x0: 0, y_cur: 0, y_end: 0, rw: 0, row_bytes: 0, max_strip_rows };
+    };
+    DirtyRectStrips {
+        x0: upload.x0,
+        y_cur: upload.y0,
+        y_end: upload.y0 + upload.rh,
+        rw: upload.rw,
+        row_bytes: (canvas_w as usize) * 4,
+        max_strip_rows,
+    }
 }
 
 /// How the web CPU 2D canvas responds when an exact `CpuPainter::paint` fails with `NeedsGpu`.
@@ -79,6 +151,7 @@ impl NeedsGpuLogMask {
             NeedsGpu::LayerMask => 1 << 11,
             NeedsGpu::LayerMotionBlur => 1 << 12,
             NeedsGpu::ScrollFadeBlur => 1 << 13,
+            NeedsGpu::LayerDropShadow => 1 << 14,
             NeedsGpu::TurnedLayer => 1 << 4,
             NeedsGpu::BackdropBlur => 1 << 5,
             NeedsGpu::Effect => 1 << 6,

@@ -309,62 +309,6 @@ fn export_formats_valid_json_and_generic_default_title() {
 
 // ---- GPU shapes & headless UI rendering ---------------------------------------------------------
 
-#[test]
-fn charts_build_for_all_kinds_themes_and_edge_sizes() {
-    let base = rune::time::now();
-    let mut feed = PerfProcessFeed::manual();
-    assert!(feed.push_sample(mem_sample(base, 120, 60)));
-    assert!(feed.push_sample(mem_sample(at_ms(base, 1_000), 124, 62)));
-    assert!(feed.push_sample(mem_sample(at_ms(base, 2_000), 122, 61)));
-    feed.record_rest_reclaim(at_ms(base, 1_500), 124 * 1024 * 1024, 120 * 1024 * 1024);
-
-    let mut panel = PerfPanelState::default();
-    let _out = panel.show(&mut feed, base, 0.0);
-    push_drawn_with_stage(&panel, at_ms(base, 10), 1, FrameStage::Layout, 2.5);
-    push_drawn_with_stage(&panel, at_ms(base, 20), 2, FrameStage::Paint, 9.2);
-    let _out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
-    let snap = panel.snapshot().unwrap();
-
-    let kinds = [
-        PerfChartKind::Histogram,
-        PerfChartKind::Alloc,
-        PerfChartKind::TapeH,
-        PerfChartKind::TapeV,
-        PerfChartKind::StageRing,
-        PerfChartKind::MemorySpark,
-        PerfChartKind::MemorySparkMini,
-    ];
-    for theme in [PerfTheme::dark(), PerfTheme::light()] {
-        for kind in kinds {
-            assert!(
-                build_shape(kind, &snap, &theme, [0.0, 0.0], 1.0, &ChartOpts::default()).is_empty()
-            );
-            assert!(
-                build_shape(
-                    kind,
-                    &snap,
-                    &theme,
-                    [f32::NAN, 40.0],
-                    2.0,
-                    &ChartOpts::default()
-                )
-                .is_empty()
-            );
-            let sh = build_shape(
-                kind,
-                &snap,
-                &theme,
-                [240.0, 80.0],
-                2.0,
-                &ChartOpts::default(),
-            );
-            if kind != PerfChartKind::Alloc {
-                assert!(!sh.is_empty(), "{kind:?} should emit geometry");
-            }
-        }
-    }
-}
-
 struct Harness {
     panel: PerfPanelState,
     actions: Vec<PerfAction>,
@@ -542,8 +486,8 @@ fn headless_runtime_auto_collapses_small_viewports_and_caps_bottom_full_height()
     let elems = rt.elements();
     assert!((elem_by_key(&elems, "perf-bottom-card").target[3] - BOTTOM_TAPE_HEIGHT).abs() < 0.5);
 
-    // 420x360 Settings popout: BottomFull stays expanded and caps to floor(360 * 0.48) = 172 pt.
-    rt.state.viewport_override = Some([420.0, 360.0]);
+    // 420x340 Settings popout: BottomFull stays expanded and caps to floor(340 * 0.48) = 163 pt.
+    rt.state.viewport_override = Some([420.0, 340.0]);
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert!(rt.find("perf-bottom-full").is_some());
@@ -551,12 +495,19 @@ fn headless_runtime_auto_collapses_small_viewports_and_caps_bottom_full_height()
     let elems = rt.elements();
     let card = elem_by_key(&elems, "perf-bottom-card");
     assert!(
-        (card.target[3] - 172.0).abs() < 0.5,
-        "expected target height 172.0, got {} (rect {})",
+        (card.target[3] - 163.0).abs() < 0.5,
+        "expected target height 163.0, got {} (rect {})",
         card.target[3],
         card.rect[3]
     );
     assert!((card.radius - CARD_CORNER_RADIUS).abs() < 1e-3);
+
+    // 420x360: floor(360 * 0.48) = 172 pt clamps to BOTTOM_FULL_HEIGHT (166 pt).
+    rt.state.viewport_override = Some([420.0, 360.0]);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let elems = rt.elements();
+    assert!((elem_by_key(&elems, "perf-bottom-card").target[3] - BOTTOM_FULL_HEIGHT).abs() < 0.5);
 
     // With auto_compact disabled at height = 300 pt, BottomFull hits the 156 pt floor.
     rt.state.auto_compact = false;
@@ -564,9 +515,11 @@ fn headless_runtime_auto_collapses_small_viewports_and_caps_bottom_full_height()
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     let elems = rt.elements();
-    assert!((elem_by_key(&elems, "perf-bottom-card").target[3] - BOTTOM_FULL_MIN_HEIGHT).abs() < 0.5);
+    assert!(
+        (elem_by_key(&elems, "perf-bottom-card").target[3] - BOTTOM_FULL_MIN_HEIGHT).abs() < 0.5
+    );
 
-    // Unspecified height (0.0) keeps the default 224 pt height.
+    // Unspecified height (0.0) keeps the default 166 pt height.
     rt.state.auto_compact = true;
     rt.state.viewport_override = Some([1_000.0, 0.0]);
     rt.invalidate();
@@ -636,9 +589,14 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
     );
     rt.frame(0.0);
 
-    // BottomTape: 10 pt corner radius, close shortcut tooltip, rich memory tooltip.
+    // BottomTape: 8 pt corner radius, 36 pt chart-free height, close shortcut tooltip, rich memory tooltip.
     let elems = rt.elements();
-    assert!((elem_by_key(&elems, "perf-bottom-card").radius - 10.0).abs() < 1e-3);
+    assert!((elem_by_key(&elems, "perf-bottom-card").radius - CARD_CORNER_RADIUS).abs() < 1e-3);
+    assert!((elem_by_key(&elems, "perf-bottom-card").target[3] - BOTTOM_TAPE_HEIGHT).abs() < 0.5);
+    assert!(
+        rt.find("bt-tray").is_none(),
+        "BottomTape must be chart-free"
+    );
     assert_eq!(
         elem_by_key(&elems, "perf-bottom-close").help.as_deref(),
         Some("Hide performance monitor (Ctrl+Shift+F3)")
@@ -662,42 +620,43 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
         Some("Hide performance monitor")
     );
 
-    // BottomFull & RightFull keep "Heap live" rendered alongside 3 custom PerfByteGauge rows,
-    // reclaim the 18 pt allocation-footer reserve into the histogram tray, and restore the
-    // leading "Cache" label + right-aligned text_chrome hit rates in Stages.
+    // BottomFull (166 pt) & RightFull render Budget Waterfall, p50/p95/p99.5, neutral GPU chip,
+    // domain-pure Heap/Native/GPU/Alloc vitals (folding custom gauges into GPU tooltip), and Memo/Paint/App footer.
     for layout in [PerfLayout::BottomFull, PerfLayout::RightFull] {
+        let prefix = if layout == PerfLayout::BottomFull {
+            "bf"
+        } else {
+            "rf"
+        };
         rt.state.panel.set_layout(layout);
         rt.invalidate();
         rt.frame(1.0 / 60.0);
         let elems = rt.elements();
         let texts: Vec<String> = elems.iter().filter_map(|e| e.text.clone()).collect();
+        for expected in [
+            "Heap", "Native", "GPU", "Alloc", "p50", "p95", "p99.5", "Memo", "Paint", "App",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "missing {expected:?} in {layout:?}: {texts:?}"
+            );
+        }
+        let gfx_tip = elem_by_key(&elems, &format!("{prefix}-v-gfx"))
+            .help
+            .as_deref()
+            .expect("gfx vitals tooltip");
         assert!(
-            texts.iter().any(|t| t == "Heap live"),
-            "missing Heap live row in {layout:?}: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t == "host.cache_a"),
-            "missing custom gauge row in {layout:?}"
+            gfx_tip.contains("host.cache_a"),
+            "custom gauges must fold into gfx tooltip in {layout:?}: {gfx_tip:?}"
         );
         if layout == PerfLayout::BottomFull {
-            // inner_h = 204, unstacked plot_h = 204 - 75 = 129, tray_h = 135 (exact fit).
             let tray = elem_by_key(&elems, "bf-hist-tray");
             assert!(
-                (tray.target[3] - 135.0).abs() < 0.5,
-                "expected reclaimed bf-hist-tray height 135, got {}",
+                (tray.target[3] - 104.0).abs() < 0.5,
+                "expected bf-hist-tray height 104, got {}",
                 tray.target[3]
             );
         } else {
-            // RightFull shows inline cache footer with leading "Cache" and right-aligned values.
-            assert!(texts.iter().any(|t| t == "Cache"), "missing Cache footer label");
-            let cache_row = elem_by_key(&elems, "rf-caches");
-            let app_item = elem_by_key(&elems, "rf-ca");
-            let row_right = cache_row.target[0] + cache_row.target[2];
-            let app_right = app_item.target[0] + app_item.target[2];
-            assert!(
-                (row_right - app_right).abs() < 1.5,
-                "expected right-aligned cache footer (row_right={row_right}, app_right={app_right})"
-            );
             let rf_cm_idx = elems
                 .iter()
                 .position(|e| e.key.as_deref() == Some("rf-cm"))
@@ -710,24 +669,23 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
             assert_eq!(val_el.text_color, Some(PerfTheme::dark().text_chrome));
             assert!((val_el.text_style.as_ref().unwrap().size - 11.0).abs() < 1e-3);
             assert!((val_el.text_style.as_ref().unwrap().weight - 500.0).abs() < 1e-3);
-            // inner_h = 652, frame_h = floor(652 * 0.37) = 241, plot_h = 241 - 99 = 142, tray_h = 148.
             let tray = elem_by_key(&elems, "rf-hist-tray");
             assert!(
-                (tray.target[3] - 148.0).abs() < 0.5,
-                "expected reclaimed rf-hist-tray height 148, got {}",
+                (tray.target[3] - 72.0).abs() < 0.5,
+                "expected rf-hist-tray height 72, got {}",
                 tray.target[3]
             );
         }
         #[cfg(target_os = "windows")]
-        for win_label in ["RSS", "Shared WS", "Commit", "Heap live"] {
+        for win_label in ["RSS", "Rest"] {
             assert!(
                 texts.iter().any(|t| t == win_label),
-                "missing Windows row {win_label:?} in {layout:?}: {texts:?}"
+                "missing Windows footer label {win_label:?} in {layout:?}: {texts:?}"
             );
         }
     }
 
-    // RightTape: 10 pt radius, rich rt-mem tooltip, and RTL chevron mirroring.
+    // RightTape: 8 pt radius, rich rt-mem tooltip, and RTL chevron mirroring.
     rt.state.panel.set_layout(PerfLayout::RightTape);
     rt.state.rtl = false;
     rt.invalidate();
@@ -767,7 +725,9 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
         );
         if layout == PerfLayout::RightTape && !rtl {
             let elems = dir_rt.elements();
-            assert!((elem_by_key(&elems, "perf-right-card").radius - 10.0).abs() < 1e-3);
+            assert!(
+                (elem_by_key(&elems, "perf-right-card").radius - CARD_CORNER_RADIUS).abs() < 1e-3
+            );
             let rt_tip = elem_by_key(&elems, "rt-mem")
                 .help
                 .as_deref()
@@ -780,45 +740,6 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
     }
 
     rt.state.panel.close();
-}
-
-#[test]
-fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
-    let base = launch_origin();
-    let mut feed = PerfProcessFeed::manual().with_origin(base);
-    let mut panel = PerfPanelState::default()
-        .with_origin(base)
-        .with_layout(PerfLayout::BottomFull);
-    let _out = panel.show(&mut feed, base, 0.0);
-    let obs = panel.observer();
-    let gen_cell = obs.drawn_gen();
-    let start_gen = gen_cell.get();
-
-    // 18 frames at 4 ms intervals (~250 Hz over 68 ms): paced at 7 ms (bumps every 8 ms -> 9 total),
-    // while 60 Hz (16.7 ms) and 120 Hz ProMotion (8.33 ms) advance 1:1 without beat judder.
-    for i in 0..18u64 {
-        obs.observe_encoded_parts_for_test(at_ms(base, i * 4), i + 1, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
-    }
-    assert_eq!(panel.live_ring_bars().len(), 18);
-    assert_eq!(gen_cell.get() - start_gen, 9, "250 Hz burst must coalesce to 7 ms pacing");
-
-    // Ceiling step-up bumps drawn_gen immediately even inside the 7 ms pacing window (2 ms after t=64 ms).
-    let before_spike = gen_cell.get();
-    obs.observe_encoded_parts_for_test(at_ms(base, 66), 19, FrameOutcome::Drawn, Some(24.0), Some(2.0), None, None);
-    assert!(panel.ceil_ms() > 8.0);
-    assert_eq!(gen_cell.get(), before_spike + 1, "ceiling step-up must bypass pacing");
-
-    // Trailing frame inside the 7 ms window buffers in Pending, then flushes on Publish.
-    obs.observe_encoded_parts_for_test(at_ms(base, 68), 20, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
-    assert_eq!(gen_cell.get(), before_spike + 1);
-    let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
-    assert!(pub_out.changed);
-    assert_eq!(gen_cell.get(), before_spike + 2, "snapshot publish must flush buffered trailing bars");
-
-    // Control::Clear resets pacing and bumps drawn_gen immediately.
-    panel.control(Control::Clear, at_ms(base, 410), &feed);
-    assert_eq!(gen_cell.get(), before_spike + 3);
-    panel.close();
 }
 
 #[test]
@@ -890,7 +811,13 @@ fn steady_1hz_ticks_keep_memos_valid_and_chart_trays_layer_free() {
         );
 
         // Steady 1 Hz tick with identical formatted values: memos reuse with zero stale diffs.
-        push_drawn_with_stage(&rt.state.panel, at_ms(base, 1_400), 2, FrameStage::Paint, 3.0);
+        push_drawn_with_stage(
+            &rt.state.panel,
+            at_ms(base, 1_400),
+            2,
+            FrameStage::Paint,
+            3.0,
+        );
         let _out = rt
             .state
             .panel
@@ -901,7 +828,13 @@ fn steady_1hz_ticks_keep_memos_valid_and_chart_trays_layer_free() {
 
         // Subsequent tick with updated memory and stage values reflects the new text cleanly.
         assert!(feed.push_sample(mem_sample(at_ms(base, 2_500), 176, 80)));
-        push_drawn_with_stage(&rt.state.panel, at_ms(base, 2_600), 3, FrameStage::Layout, 4.2);
+        push_drawn_with_stage(
+            &rt.state.panel,
+            at_ms(base, 2_600),
+            3,
+            FrameStage::Layout,
+            4.2,
+        );
         let _out = rt
             .state
             .panel
@@ -921,19 +854,48 @@ fn memo_format_keys_match_binary64_tie_rounding_and_seeded_sparklines() {
     };
 
     let samples = [
-        None, Some(f64::NAN), Some(-0.0), Some(0.0), Some(0.04), Some(0.05),
-        Some(0.15), Some(0.24), Some(0.25), Some(0.35), Some(0.015), Some(1.25), Some(f64::MAX),
+        None,
+        Some(f64::NAN),
+        Some(-0.0),
+        Some(0.0),
+        Some(0.04),
+        Some(0.05),
+        Some(0.15),
+        Some(0.24),
+        Some(0.25),
+        Some(0.35),
+        Some(0.015),
+        Some(1.25),
+        Some(f64::MAX),
     ];
     for a in samples {
         for b in samples {
-            assert_eq!(format_1(a) == format_1(b), format_1_key(a) == format_1_key(b), "{a:?} vs {b:?}");
-            assert_eq!(format_2(a) == format_2(b), format_2_key(a) == format_2_key(b), "{a:?} vs {b:?}");
-            assert_eq!(format_alloc_mean(a) == format_alloc_mean(b), format_alloc_mean_key(a) == format_alloc_mean_key(b), "{a:?} vs {b:?}");
+            assert_eq!(
+                format_1(a) == format_1(b),
+                format_1_key(a) == format_1_key(b),
+                "{a:?} vs {b:?}"
+            );
+            assert_eq!(
+                format_2(a) == format_2(b),
+                format_2_key(a) == format_2_key(b),
+                "{a:?} vs {b:?}"
+            );
+            assert_eq!(
+                format_alloc_mean(a) == format_alloc_mean(b),
+                format_alloc_mean_key(a) == format_alloc_mean_key(b),
+                "{a:?} vs {b:?}"
+            );
         }
     }
     assert_ne!(format_bytes_mb_key(None), format_bytes_mb_key(Some(0)));
-    assert_eq!(format_bytes_mb_key(Some(140 << 20)), format_bytes_mb_key(Some((140 << 20) + 128)));
-    assert_eq!(format_cache_pct(CacheCounts::new(90, 10)).1, format_cache_pct_key(CacheCounts::new(90, 10)).1);
+    assert_eq!(
+        format_bytes_mb_key(Some(140 << 20)),
+        format_bytes_mb_key(Some((140 << 20) + 128))
+    );
+    assert_eq!(
+        format_cache_pct(CacheCounts::new(90, 10)).1,
+        format_cache_pct_key(CacheCounts::new(90, 10)).1
+    );
 
     // Step seeded snapshots across 0.04 -> 0.05, 0.15 -> 0.24, and an earlier-sample sparkline edit
     // under strict memo verification so any key/string mismatch would panic immediately.
@@ -943,14 +905,30 @@ fn memo_format_keys_match_binary64_tie_rounding_and_seeded_sparklines() {
         s.window.latency.mean_ms = Some(stage_ms);
         s.window.mean_stages = Some(StageBreakdown {
             group_ms: [
-                ("host", stage_ms), ("view", 0.0), ("layout", 0.0), ("text", 0.0),
-                ("paint", 0.0), ("encodeSubmit", 0.0), ("pacing", 0.0), ("other", 0.0),
+                ("host", stage_ms),
+                ("view", 0.0),
+                ("layout", 0.0),
+                ("text", 0.0),
+                ("paint", 0.0),
+                ("encodeSubmit", 0.0),
+                ("pacing", 0.0),
+                ("other", 0.0),
             ],
         });
         s.process.status = ProcessStatus::Available;
         s.process.samples = vec![
-            MemoryPoint { at_ms: 0.0, resident_bytes: Some(early_mb << 20), heap_live_bytes: Some(64 << 20), ..MemoryPoint::default() },
-            MemoryPoint { at_ms: 1_000.0, resident_bytes: Some(140 << 20), heap_live_bytes: Some(64 << 20), ..MemoryPoint::default() },
+            MemoryPoint {
+                at_ms: 0.0,
+                resident_bytes: Some(early_mb << 20),
+                heap_live_bytes: Some(64 << 20),
+                ..MemoryPoint::default()
+            },
+            MemoryPoint {
+                at_ms: 1_000.0,
+                resident_bytes: Some(140 << 20),
+                heap_live_bytes: Some(64 << 20),
+                ..MemoryPoint::default()
+            },
         ];
         std::rc::Rc::new(s)
     };
@@ -958,7 +936,13 @@ fn memo_format_keys_match_binary64_tie_rounding_and_seeded_sparklines() {
     let mut panel = PerfPanelState::default().with_layout(PerfLayout::BottomFull);
     panel.install_seeded(mk_snap(0.04, 0.04, 120));
     let mut rt = Runtime::new(
-        ParityHarness { panel, rtl: false, auto_compact: true, viewport_override: None, close_hint: None },
+        ParityHarness {
+            panel,
+            rtl: false,
+            auto_compact: true,
+            viewport_override: None,
+            close_hint: None,
+        },
         parity_view,
         (1_100.0, 680.0),
         Env::new(true, 1.0),
@@ -966,7 +950,9 @@ fn memo_format_keys_match_binary64_tie_rounding_and_seeded_sparklines() {
     rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
     rt.frame(0.0);
     for (in_ms, stg_ms, early_mb) in [(0.05, 0.05, 120), (0.15, 0.15, 120), (0.24, 0.24, 150)] {
-        rt.state.panel.install_seeded(mk_snap(in_ms, stg_ms, early_mb));
+        rt.state
+            .panel
+            .install_seeded(mk_snap(in_ms, stg_ms, early_mb));
         rt.invalidate();
         rt.frame(1.0 / 60.0);
         assert!(rt.stale_memo_reuses().is_empty());

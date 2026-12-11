@@ -260,6 +260,11 @@ impl KeyReleases {
     pub(in crate::runtime) fn lost(&mut self) {
         *self = Self::default();
     }
+
+    #[inline]
+    pub(in crate::runtime) fn has_held(&self) -> bool {
+        !self.held.is_empty() || !self.ime_keys.is_empty() || self.ime_unkeyed
+    }
 }
 
 impl RuntimeCore {

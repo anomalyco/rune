@@ -164,7 +164,7 @@ impl Renderer {
         format: wgpu::TextureFormat,
         range: Range<u32>,
     ) -> Range<u32> {
-        let has_active_surfaces = self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing());
+        let has_active_surfaces = self.has_active_surfaces();
         let tex = view.texture();
         let [vw, vh] = self.target_frame(None).1;
         let target = PassTarget {

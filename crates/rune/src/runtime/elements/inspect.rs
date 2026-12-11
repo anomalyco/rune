@@ -11,8 +11,10 @@ use taffy::style::{
     FlexDirection as TaffyFlexDirection, FlexWrap as TaffyFlexWrap, FlexboxContainerStyle,
 };
 
+#[cfg(feature = "media")]
+use super::super::HashMap;
 use super::super::{
-    Color, HashMap, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
+    Color, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
     group_paint_lit, over, paint, paint_tracks, premul, step_up, types,
 };
 
@@ -438,13 +440,14 @@ impl types::TreeState {
             let v = &n.vis;
             !parents[i] && n.text().is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none() && n.native_view.is_none()
                 && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
-                && v.shadows.is_empty() && v.surface.is_none() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
+                && v.shadows.is_empty() && !v.has_surface() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
                 && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
                 && v.hover().a == 0.0 && v.press().a == 0.0
         }).map(|(_, n)| n.path.as_str()).collect()
     }
 
     /// Video elements' playback state by element path, for `--tree`.
+    #[cfg(feature = "media")]
     pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
         self.nodes.iter()
             .filter_map(|n| Some((n.path.to_string(), n.vis.surface.as_ref()?.0.video()?.snapshot())))

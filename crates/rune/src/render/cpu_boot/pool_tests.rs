@@ -122,3 +122,22 @@ fn thread_spawn_failure_stops_spawning_and_joins_prior_workers_on_drop() {
     });
     assert_eq!(solo_ran.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn run_indexed_assigns_distinct_caller_and_worker_slots_without_extra_threads() {
+    let pool = Pool::new(2);
+    assert_eq!(pool.threads(), 2);
+    let mask = AtomicUsize::new(0);
+    pool.run_indexed(1, &|slot| {
+        assert!(slot < 2, "slot {slot} out of bounds for 2-thread pool");
+        mask.fetch_or(1usize << slot, Ordering::SeqCst);
+    });
+    assert_eq!(mask.load(Ordering::SeqCst), 0b11, "caller gets slot 0 and worker gets slot 1");
+
+    // Inline extra == 0 runs strictly on caller slot 0.
+    let solo_mask = AtomicUsize::new(0);
+    pool.run_indexed(0, &|slot| {
+        solo_mask.fetch_or(1usize << slot, Ordering::SeqCst);
+    });
+    assert_eq!(solo_mask.load(Ordering::SeqCst), 0b01);
+}

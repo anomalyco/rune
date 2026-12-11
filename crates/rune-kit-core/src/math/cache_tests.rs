@@ -295,3 +295,65 @@ fn math_gauge_tracks_ready_bitmap_bytes_across_insert_remove_and_clear() {
     assert_eq!(c.gauge_bytes(), 0);
     assert!(c.entries.contains_key(&key("pending")), "pending render preserved");
 }
+
+#[test]
+fn clear_failed_drops_only_failed_entries_and_keeps_lru_consistent() {
+    let mut c = MathCache::default();
+    c.insert(
+        key("ready"),
+        CacheEntry::Ready(RenderedMath {
+            id: 1,
+            pixels: Pixels::new(),
+            width_pt: 10.0,
+            height_pt: 10.0,
+            baseline_pt: 8.0,
+            margin_pt: 1.0,
+            byte_len: 512,
+        }),
+    );
+    c.insert(key("pending"), CacheEntry::Pending);
+    c.insert(key("failed-1"), CacheEntry::Failed);
+    c.insert(key("failed-2"), CacheEntry::Failed);
+
+    assert!(c.clear_failed());
+    assert!(!c.clear_failed());
+    assert!(c.entries.contains_key(&key("ready")));
+    assert!(c.entries.contains_key(&key("pending")));
+    assert!(!c.entries.contains_key(&key("failed-1")));
+    assert!(!c.entries.contains_key(&key("failed-2")));
+    assert_eq!(c.lru_keys().len(), c.entries.len());
+}
+
+#[test]
+fn base_url_epoch_invalidates_memoized_fallback_and_unseen_rows() {
+    const SRC_RECOVER: &str = "__test_base_url_epoch_recover__";
+
+    // Row built while assets were failed: no pending math recorded (`waiting` is empty).
+    collect("fallback-row-epoch", || ());
+    let v0 = version_with_epoch("fallback-row-epoch", 0);
+    assert_eq!(v0, 0);
+
+    // Bumping the base-URL epoch moves the row's version even though `waiting` is empty.
+    let v1 = version_with_epoch("fallback-row-epoch", 1);
+    let v2 = version_with_epoch("fallback-row-epoch", 2);
+    assert_ne!(v1, v0);
+    assert_ne!(v2, v1);
+
+    // Rows never collected yet still observe epoch transitions.
+    assert_eq!(version_with_epoch("unseen-row-epoch", 0), 0);
+    assert_ne!(version_with_epoch("unseen-row-epoch", 1), 0);
+
+    // After recovery rebuilds and records a pending render, completion advances the version again.
+    let seen = cache().lock().unwrap().finished.get(SRC_RECOVER);
+    collect("fallback-row-epoch", || {
+        COLLECTING.with_borrow_mut(|stack| {
+            stack.last_mut().unwrap().push((Arc::from(SRC_RECOVER), seen));
+        });
+    });
+    assert_eq!(version_with_epoch("fallback-row-epoch", 1), v1);
+    cache().lock().unwrap().finished.record(Arc::from(SRC_RECOVER));
+    let v_done = version_with_epoch("fallback-row-epoch", 1);
+    assert_ne!(v_done, v1);
+    assert_ne!(v_done, v0);
+    assert_ne!(v_done, v2);
+}

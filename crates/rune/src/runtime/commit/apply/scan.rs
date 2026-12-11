@@ -84,7 +84,7 @@ impl TreeScanSummary {
     }
 
     #[inline]
-    pub(super) fn mark_valid(&mut self, nodes_gen: u64, present_len: usize, total_len: usize, nodes_ptr: usize) {
+    pub(in crate::runtime) fn mark_valid(&mut self, nodes_gen: u64, present_len: usize, total_len: usize, nodes_ptr: usize) {
         self.valid = true;
         self.ready_for_apply = false;
         self.nodes_gen = nodes_gen;
@@ -452,9 +452,10 @@ pub(super) fn sync_scroll_viewports(
                 .take_while(|m| m.parent() >= Some(i))
                 .find(|m| m.parent() == Some(i) && m.cold.get().is_some_and(|c| c.growth.is_some()))
                 .is_some_and(|m| m.instant_changes());
-        // A window resize, a settle or an instant change lands the slack: the rows go
-        // straight to the bottom, not on a glide a moment later.
-        if tx.commit.lands() || tx.commit == Commit::Instant || instant_slack || e.slack.window != viewport {
+        // A window resize, a settle or an explicit instant change lands the slack: the rows go
+        // straight to the bottom, not on a glide a moment later. Internal bookkeeping instant
+        // passes (`preserve_scroll_slack`) leave active slack untouched.
+        if tx.commit.lands() || (tx.commit == Commit::Instant && !tx.preserve_scroll_slack) || instant_slack || e.slack.window != viewport {
             e.slack = scroll_bottom::Slack::landed(viewport);
         }
         if tx.follow_edge && sp.stick_bottom && !tx.commit.snaps() && !instant_slack {

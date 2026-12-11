@@ -6,8 +6,13 @@ use std::sync::Arc;
 use crate::color::Color;
 use crate::el::El;
 use crate::live::{Live, Source};
+use crate::pixels::Pixels;
+use crate::SurfaceFit;
 
-pub use rune_render::{MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderSpec};
+pub use rune_render::{
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending,
+    ShaderSpec,
+};
 
 #[derive(Clone)]
 enum LiveUniformSource {
@@ -259,6 +264,30 @@ impl ShaderUniforms {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ShaderTexture {
+    pixels: Pixels,
+    fit: Option<SurfaceFit>,
+}
+
+impl ShaderTexture {
+    #[inline]
+    pub(crate) fn pixels(&self) -> &Pixels {
+        &self.pixels
+    }
+
+    #[inline]
+    pub(crate) const fn fit(&self) -> Option<SurfaceFit> {
+        self.fit
+    }
+}
+
+impl PartialEq for ShaderTexture {
+    fn eq(&self, other: &Self) -> bool {
+        self.fit == other.fit && Arc::ptr_eq(&self.pixels.source, &other.pixels.source)
+    }
+}
+
 /// Custom WGSL fragment shader attachment for [`El::shader`].
 ///
 /// Isolates the element and its subtree into an offscreen premultiplied texture
@@ -271,7 +300,9 @@ impl ShaderUniforms {
 pub struct ElementShader {
     spec: ShaderSpec,
     uniforms: ShaderUniforms,
+    textures: Vec<ShaderTexture>,
     clock: bool,
+    pending: ShaderPending,
 }
 
 impl ElementShader {
@@ -280,8 +311,33 @@ impl ElementShader {
         Self {
             spec: spec.into(),
             uniforms: ShaderUniforms::new(),
+            textures: Vec::new(),
             clock: false,
+            pending: ShaderPending::Unshaded,
         }
+    }
+
+    /// Appends an auxiliary [`Pixels`] texture input bound to the next available shader slot
+    /// (`t_tex0`..`t_tex3`, up to [`MAX_SHADER_TEXTURES`]), stretched across the element's `0..1`
+    /// UV space like [`El::pixels`]. Slots pushed past capacity are ignored.
+    pub fn texture(mut self, pixels: &Pixels) -> Self {
+        if self.textures.len() < MAX_SHADER_TEXTURES {
+            self.textures.push(ShaderTexture { pixels: pixels.clone(), fit: None });
+        }
+        self
+    }
+
+    /// Appends an auxiliary [`Pixels`] texture input bound to the next available shader slot
+    /// (`t_tex0`..`t_tex3`, up to [`MAX_SHADER_TEXTURES`]), placed inside the element's rectangle
+    /// with `fit` matching [`El::pixels_fit`] (transparent outside the fitted box in
+    /// [`SurfaceFit::Fit`], cropped in [`SurfaceFit::Fill`], stretched in [`SurfaceFit::Stretch`])
+    /// and respecting the element's [`El::surface_anchor`], [`El::surface_unscaled`], and
+    /// [`El::image_filter`]. Slots pushed past capacity are ignored.
+    pub fn texture_fit(mut self, pixels: &Pixels, fit: SurfaceFit) -> Self {
+        if self.textures.len() < MAX_SHADER_TEXTURES {
+            self.textures.push(ShaderTexture { pixels: pixels.clone(), fit: Some(fit) });
+        }
+        self
     }
 
     /// Replaces the caller uniform parameters for this shader.
@@ -300,6 +356,22 @@ impl ElementShader {
     /// Shorthand for [`Self::clock(true)`](Self::clock).
     pub fn with_clock(self) -> Self {
         self.clock(true)
+    }
+
+    /// Controls what Rune draws for this element while its GPU shader pipeline is still compiling
+    /// asynchronously (defaults to [`ShaderPending::Unshaded`]).
+    ///
+    /// Pass [`ShaderPending::Hidden`] for reveal-style shaders that mount the element masked or
+    /// cut away so the full unmasked element never flashes on screen before the first compile
+    /// settles.
+    pub fn pending(mut self, pending: ShaderPending) -> Self {
+        self.pending = pending;
+        self
+    }
+
+    /// Shorthand for [`Self::pending(ShaderPending::Hidden)`](Self::pending).
+    pub fn hide_while_compiling(self) -> Self {
+        self.pending(ShaderPending::Hidden)
     }
 
     /// Appends one static `f32` uniform parameter.
@@ -374,14 +446,40 @@ impl ElementShader {
         self.clock
     }
 
+    /// What Rune draws while this shader's GPU pipeline compiles asynchronously.
+    #[inline]
+    pub const fn pending_mode(&self) -> ShaderPending {
+        self.pending
+    }
+
+    /// Number of auxiliary [`Pixels`] texture inputs bound to this shader (`0..=4`).
+    #[inline]
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
     /// Whether any uniform parameter is backed by a [`Live`] value.
     #[inline]
     pub fn has_live(&self) -> bool {
         self.uniforms.has_live()
     }
 
+    #[inline]
+    pub(crate) fn has_textures(&self) -> bool {
+        !self.textures.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn textures(&self) -> &[ShaderTexture] {
+        &self.textures
+    }
+
     pub(crate) fn live_sources(&self) -> impl Iterator<Item = &Arc<Source>> {
         self.uniforms.live_sources()
+    }
+
+    pub(crate) fn texture_sources(&self) -> impl Iterator<Item = &Arc<Source>> {
+        self.textures.iter().map(|t| &t.pixels.source)
     }
 }
 
@@ -397,10 +495,13 @@ impl El {
     /// - `@group(0) @binding(0) var t_src: texture_2d<f32>` (the element's isolated texture)
     /// - `@group(0) @binding(1) var s_src: sampler` (linear clamping sampler)
     /// - `@group(0) @binding(2) var<uniform> u_rune: RuneShaderUniforms` with `size`,
-    ///   `pixel_size`, `layer_offset`, `layer_size`, `scale`, `time`, `param_count`, and
-    ///   `params: array<vec4<f32>, 16>`
+    ///   `pixel_size`, `layer_offset`, `layer_size`, `scale`, `time`, `param_count`,
+    ///   `params: array<vec4<f32>, 16>`, and `tex: array<RuneShaderTex, 4>`
+    /// - `@group(0) @binding(3..=6) var t_tex0..t_tex3: texture_2d<f32>` (auxiliary `Pixels` slots)
     /// - `RuneShaderIn { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }`
     /// - Helpers: `rune_sample(uv)`, `rune_sample_srgb(uv)`, `rune_src_uv(uv)`,
+    ///   `rune_tex0(uv)`..`rune_tex3(uv)`, `rune_tex0_srgb(uv)`..`rune_tex3_srgb(uv)`,
+    ///   `rune_tex0_size()`..`rune_tex3_size()`, `rune_tex_size(index)`,
     ///   `rune_to_srgb(c)`, `rune_from_srgb(c)`, `rune_linear_to_srgb(rgb)`,
     ///   `rune_srgb_to_linear(rgb)`, and `rune_param(index)`.
     ///

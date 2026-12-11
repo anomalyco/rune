@@ -25,10 +25,19 @@ pub(in crate::runtime) struct CyclePaint {
     pub(super) slides: Vec<super::slide::Slide>,
     pub(super) slide_shown: Vec<([f32; 4], bool)>,
     pub(super) slide_glyphs: Vec<([f32; 4], bool)>,
+    pub(super) slide_glyph_outer: Vec<bool>,
     pub(super) slide_poses: Vec<super::slide::SlidePose>,
+    /// Composited instance ranges spliced in place by `apply_loop_shape_splices` since the last
+    /// full paint (`begin`) or `bump_paint`. Re-appended to `patched` on every subsequent
+    /// `loop_step` so a missed drawable never desyncs `held` vs `instances` while preserving
+    /// `held_paint` for `arm_loop_inline`.
+    pub(super) spliced_shape_ranges: Vec<std::ops::Range<u32>>,
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
     track_slots: Vec<fast::OpacityTrackSlot>,
     scrolls: Vec<scroll::ScrollSlot>,
+    scroll_base_inh_clips_len: usize,
+    scroll_base_inh_cold_len: usize,
+    scroll_base_sticky_frames_len: usize,
     pub(in crate::runtime::paint) caret_pulse: Option<CaretPulseSlot>,
     /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
     /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
@@ -36,6 +45,9 @@ pub(in crate::runtime) struct CyclePaint {
     /// True if any keyed `El::cycle` slot (or keyed descendant) has a non-unit opacity factor
     /// (`opacity_scale != 1.0`), so active `Rewind` falls back to avoid 1-ULP quantization drift.
     pub(super) has_inexact_rewind_cycle: bool,
+    /// True if a step spliced a passive `El::shape_with_rev` revision in place: the instances keep
+    /// the last paint's indices, but a retained texture still holds the old revision's pixels.
+    pub(super) shape_spliced: bool,
     pub(super) rewind_changed: Vec<usize>,
     pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
@@ -118,7 +130,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, backdrop_filter_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -180,9 +192,10 @@ struct Slot {
 }
 
 enum SlotKind {
-    /// Classic single plain-fill `KIND_RECT`: stores exact premultiplied `ink` so `ink * (v * scale)`
-    /// stays bit-identical to an ordinary paint.
-    Rect { at: usize, ink: [f32; 4], rect: [f32; 4] },
+    /// Classic single plain-fill `KIND_RECT`: stores translucent (`ink`) and opaque (`ink_opaque`)
+    /// `blend::flat_base` colors so `base * (v * scale)` stays bit-identical to an ordinary paint
+    /// across the `c.a * o < 1.0` threshold.
+    Rect { at: usize, ink: [f32; 4], ink_opaque: [f32; 4], rect: [f32; 4] },
     /// Isolated `KIND_LAYER` scope (`at..=end`): only `instances[at].fill[3]` varies with `v`.
     Layer { at: usize, end: usize, rect: [f32; 4] },
     /// Non-layer instances scaled directly (un-isolated leaf with text/icon/border/pixels, a
@@ -220,7 +233,7 @@ fn node_takes_input(m: &Node) -> bool {
 #[inline]
 fn node_blocks_cycle(m: &Node) -> bool {
     m.vis_flags.cache() || m.vis.effect.is_some() || m.vis.backdrop_blur > 0.0
-        || m.material.is_some() || m.native_view.is_some() || m.vis.surface.is_some() || m.vis.web_image.is_some()
+        || m.material.is_some() || m.native_view.is_some() || m.vis.has_surface() || m.vis.web_image.is_some()
         || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal())
 }
 
@@ -262,9 +275,10 @@ impl Slot {
     fn apply(&self, v: f32, instances: &mut [Instance]) {
         let a = v * self.scale;
         match &self.kind {
-            SlotKind::Rect { at, ink, .. } => {
+            SlotKind::Rect { at, ink, ink_opaque, .. } => {
                 let q = &mut instances[*at];
-                q.fill = ink.map(|c| c * a);
+                let base = if ink[3] * a < 1.0 { ink } else { ink_opaque };
+                q.fill = base.map(|c| c * a);
                 q.params[3] = a;
             }
             SlotKind::Layer { at, .. } => {
@@ -400,8 +414,25 @@ pub(in crate::runtime) struct IconSlot {
 
 impl CyclePaint {
     #[inline]
-    pub(in crate::runtime::paint) fn bump_paint(&mut self) {
+    pub(in crate::runtime) fn bump_paint(&mut self) {
         self.paint = self.paint.wrapping_add(1);
+        self.spliced_shape_ranges.clear();
+    }
+
+    /// Records a composited instance range spliced in place by `apply_loop_shape_splices` so
+    /// subsequent `loop_step` frames keep including it in `patched` (missed-drawable safe without
+    /// invalidating `held_paint`).
+    #[inline]
+    pub(in crate::runtime::paint) fn record_spliced_shape_range(&mut self, range: std::ops::Range<u32>) {
+        if !range.is_empty() && !self.spliced_shape_ranges.contains(&range) {
+            self.spliced_shape_ranges.push(range);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_bytes(&self) -> usize {
+        self.scrolls.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
+            + self.scrolls.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
@@ -413,7 +444,9 @@ impl CyclePaint {
         shrink_vec(&mut self.slides, 16);
         shrink_vec(&mut self.slide_shown, 64);
         shrink_vec(&mut self.slide_glyphs, 256);
+        shrink_vec(&mut self.slide_glyph_outer, 256);
         shrink_vec(&mut self.slide_poses, 16);
+        shrink_vec(&mut self.spliced_shape_ranges, 8);
         shrink_vec(&mut self.icons, 16);
         shrink_vec(&mut self.track_slots, 16);
         shrink_vec(&mut self.scrolls, 8);
@@ -436,10 +469,15 @@ impl CyclePaint {
         self.slides.clear();
         self.slide_shown.clear();
         self.slide_glyphs.clear();
+        self.slide_glyph_outer.clear();
         self.slide_poses.clear();
+        self.spliced_shape_ranges.clear();
         self.icons.clear();
         self.track_slots.clear();
         self.scrolls.clear();
+        self.scroll_base_inh_clips_len = 0;
+        self.scroll_base_inh_cold_len = 0;
+        self.scroll_base_sticky_frames_len = 0;
         self.caret_pulse = None;
         self.open = None;
         self.open_cycle = None;
@@ -448,6 +486,7 @@ impl CyclePaint {
         self.opened = (usize::MAX, 0);
         self.has_keyed_cycle = false;
         self.has_inexact_rewind_cycle = false;
+        self.shape_spliced = false;
         self.rewind_changed.clear();
         self.rewind_deltas.clear();
         self.mixed = false;
@@ -465,7 +504,7 @@ impl CyclePaint {
         node: usize,
         at: usize,
         curve: crate::Cycle,
-        (ink, scale, opacity_scale, paint_scale): ([f32; 4], f32, f32, f32),
+        (ink, ink_opaque, scale, opacity_scale, paint_scale): ([f32; 4], [f32; 4], f32, f32, f32),
         rect: [f32; 4],
         has_rewind_target: bool,
     ) {
@@ -479,7 +518,7 @@ impl CyclePaint {
             opacity_scale,
             hit_scale: opacity_scale,
             paint_scale: Some(paint_scale),
-            kind: SlotKind::Rect { at, ink, rect },
+            kind: SlotKind::Rect { at, ink, ink_opaque, rect },
             descendants: Vec::new(),
             has_rewind_target,
             rewind_exact,
@@ -613,6 +652,8 @@ impl CyclePaint {
     ) -> bool {
         self.slots.iter().any(|s| s.node == i)
             || self.dot_cycles.iter().any(|s| s.node == i)
+            || self.rotations.iter().any(|r| r.node == i || (r.at >= abs_start && r.at < abs_end))
+            || self.icons.iter().any(|ic| ic.at >= abs_start && ic.at < abs_end)
             || self.caret_pulse.as_ref().is_some_and(|cp| cp.node == i)
             || self.slides.iter().any(|sl| (i >= sl.window && i < sl.end) || (sl.instances.start < abs_end && abs_start < sl.instances.end))
             || self.track_slots.iter().any(|ts| i >= ts.node && i < ts.end)
@@ -627,10 +668,31 @@ impl CyclePaint {
         self.icons.push(slot);
     }
 
+    /// Stationary outer clip `[x0, y0, x1, y1]` when painting inside an open `SlideKind::Counter`
+    /// whose total recorded glyphs (including `piece_glyphs`) stays within
+    /// `COUNTER_SLIDE_MAX_GLYPHS`.
+    #[inline]
+    pub(in crate::runtime::paint) fn open_counter_outer_clip(&self, piece_glyphs: usize) -> Option<[f32; 4]> {
+        let k = self.open?;
+        let sl = &self.slides[k];
+        let recorded = sl.glyphs.end.saturating_sub(sl.glyphs.start);
+        if recorded.saturating_add(piece_glyphs) > super::slide::COUNTER_SLIDE_MAX_GLYPHS {
+            return None;
+        }
+        sl.counter_outer_clip()
+    }
+
     /// A glyph at `quad` (x0, y0, x1, y1), drawn or left out: a sliding window over it notes it.
     pub(in crate::runtime) fn glyph(&mut self, quad: [f32; 4], drawn: bool) {
+        self.glyph_with(quad, drawn, false);
+    }
+
+    /// Like [`Self::glyph`], noting whether `drawn` was culled against a `SlideKind::Counter`'s
+    /// stationary outer clip rather than its moving sheen window.
+    pub(in crate::runtime) fn glyph_with(&mut self, quad: [f32; 4], drawn: bool, outer_culled: bool) {
         if let Some(k) = self.open {
             self.slide_glyphs.push((quad, drawn));
+            self.slide_glyph_outer.push(outer_culled);
             self.slides[k].glyphs.end = self.slide_glyphs.len();
         }
     }

@@ -169,9 +169,7 @@ pub(super) enum FallbackJob {
     Cjk(Box<CjkJob>),
     MissingChars(Box<MissingCharsJob>),
     SystemMono,
-    InstalledFamily {
-        name: String,
-    },
+    InstalledFamily { name: String },
 }
 
 #[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
@@ -210,12 +208,8 @@ pub(super) enum FallbackResult {
         emoji: Option<Box<(String, Vec<PreloadedFont>)>>,
     },
     #[cfg(any(windows, target_vendor = "apple"))]
-    Emoji {
-        entries: Vec<PreloadedFont>,
-    },
-    Math {
-        entries: Vec<PreloadedFont>,
-    },
+    Emoji { entries: Vec<PreloadedFont> },
+    Math { entries: Vec<PreloadedFont> },
     Script {
         index: usize,
         entries: Vec<PreloadedFont>,
@@ -223,14 +217,8 @@ pub(super) enum FallbackResult {
     },
     Cjk(Box<CjkResult>),
     MissingChars(Box<MissingCharsResult>),
-    SystemMono {
-        preferred_family: Option<String>,
-        entries: Vec<PreloadedFont>,
-    },
-    InstalledFamily {
-        name: String,
-        entries: Vec<PreloadedFont>,
-    },
+    SystemMono { preferred_family: Option<String>, entries: Vec<PreloadedFont> },
+    InstalledFamily { name: String, entries: Vec<PreloadedFont> },
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -243,10 +231,7 @@ struct Inbox {
 
 impl Inbox {
     fn new() -> Self {
-        Self {
-            ready: AtomicBool::new(false),
-            results: Mutex::new(Vec::new()),
-        }
+        Self { ready: AtomicBool::new(false), results: Mutex::new(Vec::new()) }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -278,9 +263,13 @@ pub(super) struct AsyncFallbacks {
     inbox: Option<Arc<Inbox>>,
     /// One load state per [`FallbackSlot`], in its order.
     slots: [SlotLoadState; FallbackSlot::COUNT],
+    /// Bit `i` is set while an async `FallbackJob::Script` for `SCRIPT_FONTS[i]` is in flight.
+    scripts_pending: u64,
     #[cfg(not(windows))]
     #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub(super) emoji_wanted_with_symbols: bool,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fail_enqueue: bool,
 }
 
 impl AsyncFallbacks {
@@ -294,13 +283,9 @@ impl AsyncFallbacks {
     #[inline]
     pub(super) fn is_enabled(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
+        { false }
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.waker.is_some()
-        }
+        { self.waker.is_some() }
     }
 
     #[inline]
@@ -318,6 +303,29 @@ impl AsyncFallbacks {
         self.slots[slot.index()] == SlotLoadState::Pending
     }
 
+    /// Whether an async job for `SCRIPT_FONTS[index]` is currently in flight.
+    #[inline]
+    pub(super) fn is_script_pending(&self, index: usize) -> bool {
+        index < 64 && (self.scripts_pending & (1u64 << index)) != 0
+    }
+
+    /// Marks `SCRIPT_FONTS[index]` as having an async load in flight.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn mark_script_pending(&mut self, index: usize) {
+        if index < 64 {
+            self.scripts_pending |= 1u64 << index;
+        }
+    }
+
+    /// Clears the in-flight bit for `SCRIPT_FONTS[index]` once its result arrives.
+    #[inline]
+    pub(super) fn clear_script_pending(&mut self, index: usize) {
+        if index < 64 {
+            self.scripts_pending &= !(1u64 << index);
+        }
+    }
+
     /// Marks `slot` pending unless its load is already in flight or done, so a frame that runs
     /// again before the worker answers never enqueues the same job twice. True when the slot
     /// moved out of `Idle`, which is when the caller enqueues.
@@ -329,6 +337,51 @@ impl AsyncFallbacks {
         }
         self.slots[slot.index()] = SlotLoadState::Pending;
         true
+    }
+
+    /// Resets `slot` back to `Idle` if an async job failed to enqueue or completed while system
+    /// fonts were disabled.
+    #[inline]
+    pub(super) fn clear_pending(&mut self, slot: FallbackSlot) {
+        if self.slots[slot.index()] == SlotLoadState::Pending {
+            self.slots[slot.index()] = SlotLoadState::Idle;
+        }
+    }
+
+    /// Clears pending slot/script/Windows fast-path bits for a drained notification skipped while
+    /// system fonts are disabled, so no request stays stuck pending after re-enable.
+    pub(super) fn clear_pending_result(
+        &mut self,
+        result: &FallbackResult,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        windows_fast: &mut super::windows_fast_path::WindowsFastPathState,
+    ) {
+        match result {
+            #[cfg(not(windows))]
+            FallbackResult::Symbols { .. } => {
+                self.clear_pending(FallbackSlot::Symbols);
+                self.emoji_wanted_with_symbols = false;
+            }
+            #[cfg(any(windows, target_vendor = "apple"))]
+            FallbackResult::Emoji { .. } => self.clear_pending(FallbackSlot::Emoji),
+            FallbackResult::Math { .. } => self.clear_pending(FallbackSlot::Math),
+            FallbackResult::Script { index, mono_entries, .. } => {
+                self.clear_script_pending(*index);
+                if mono_entries.is_some() {
+                    self.clear_pending(FallbackSlot::MonoScripts);
+                }
+            }
+            FallbackResult::SystemMono { .. } => self.clear_pending(FallbackSlot::SystemMono),
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            FallbackResult::Cjk(res) => windows_fast.msyh.clear_pending(res.msyh_weights),
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            FallbackResult::MissingChars(res) => windows_fast
+                .segoe
+                .clear_pending(res.windows_segoe_styles, res.windows_text_symbols_checked),
+            #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+            FallbackResult::Cjk(_) | FallbackResult::MissingChars(_) => {}
+            FallbackResult::InstalledFamily { .. } => {}
+        }
     }
 
     /// Records that `slot`'s fonts arrived; true when its load had been in flight (so a frame
@@ -350,12 +403,10 @@ impl AsyncFallbacks {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn enqueue(&mut self, job: FallbackJob) -> bool {
-        if !system_fonts_enabled() {
-            return false;
-        }
-        let Some(waker) = self.waker.clone() else {
-            return false;
-        };
+        #[cfg(test)]
+        if self.fail_enqueue { return false; }
+        if !system_fonts_enabled() { return false; }
+        let Some(waker) = self.waker.clone() else { return false; };
         let inbox = Arc::downgrade(self.inbox.get_or_insert_with(|| Arc::new(Inbox::new())));
         dispatch_job(WorkItem { job, inbox, waker })
     }
@@ -382,20 +433,45 @@ static FALLBACK_WORKER: super::worker::OnDemandWorker<WorkItem> =
     super::worker::OnDemandWorker::new("rune-font-fallback");
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_work_item(item: WorkItem) {
-    if !system_fonts_enabled() {
-        return;
-    }
-    let result = run_job(item.job);
-    if let Some(inbox) = item.inbox.upgrade() {
+fn notify_inbox(inbox: &Weak<Inbox>, waker: &AsyncWaker, result: FallbackResult) {
+    if let Some(inbox) = inbox.upgrade() {
         inbox.push(result);
-        (item.waker)();
+        waker();
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn abort_work_item(item: WorkItem) {
+    notify_inbox(&item.inbox, &item.waker, super::dispatch::empty_fallback_result(&item.job));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_work_item(item: WorkItem) {
+    let WorkItem { job, inbox, waker } = item;
+    if !system_fonts_enabled() {
+        notify_inbox(&inbox, &waker, super::dispatch::empty_fallback_result(&job));
+        return;
+    }
+    struct PanicAbort<'a>(&'a Weak<Inbox>, &'a AsyncWaker, Option<FallbackResult>);
+    impl Drop for PanicAbort<'_> {
+        fn drop(&mut self) {
+            if let Some(res) = self.2.take() {
+                let _ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    notify_inbox(self.0, self.1, res);
+                }))
+                .is_ok();
+            }
+        }
+    }
+    let mut guard = PanicAbort(&inbox, &waker, Some(super::dispatch::empty_fallback_result(&job)));
+    let result = run_job(job);
+    guard.2 = None;
+    notify_inbox(&inbox, &waker, result);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn dispatch_job(item: WorkItem) -> bool {
-    FALLBACK_WORKER.enqueue(item, run_work_item)
+    FALLBACK_WORKER.enqueue(item, run_work_item, abort_work_item)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -449,9 +525,7 @@ fn run_job(job: FallbackJob) -> FallbackResult {
             locale,
             also_mono_scripts,
         } => {
-            let files = platform::fallback_family_files(&[sample], locale.as_deref())
-                .into_iter()
-                .take(16);
+            let files = super::dispatch::script_fallback_paths(index, sample, locale.as_deref());
             let entries = blobs::preload_paths(files);
             let mono_entries = also_mono_scripts.then(|| {
                 blobs::preload_paths(platform::family_files(fallback::MONO_SCRIPT_FAMILIES))
@@ -579,7 +653,17 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn follow_async_fallbacks(&mut self) -> bool {
         let results = self.fallbacks.async_load.drain_ready();
-        if results.is_empty() || !self.allows_system_fonts() {
+        if results.is_empty() {
+            return false;
+        }
+        if !self.allows_system_fonts() {
+            for result in &results {
+                self.fallbacks.async_load.clear_pending_result(
+                    result,
+                    #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                    &mut self.fallbacks.windows_fast,
+                );
+            }
             return false;
         }
         let mut changed = false;

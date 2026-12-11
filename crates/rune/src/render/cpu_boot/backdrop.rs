@@ -26,15 +26,66 @@ pub(super) fn bounds(i: &Instance, viewport: (u32, u32)) -> [i32; 4] {
     [x0 as i32, y0 as i32, x1 as i32, y1 as i32]
 }
 
+/// Maximum retained backing capacity per individual blur buffer (`cache` or pyramid `Level`):
+/// keeps normal modal/panel blurs zero-alloc while preventing oversized full-screen blurs from
+/// pinning tens of MiB across active frames or hidden surfaces.
+const MAX_RETAINED_BLUR_BUF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RETAINED_BLUR_TEXELS: usize =
+    MAX_RETAINED_BLUR_BUF_BYTES / std::mem::size_of::<[f32; 4]>();
+
 /// A level: `w × h` texels of premultiplied RGBA, as `Rgba16Float` keeps them.
+#[derive(Default)]
 struct Level {
     w: u32,
     h: u32,
     px: Vec<[f32; 4]>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_px: usize,
 }
 
 impl Level {
-    fn new(w: u32, h: u32) -> Level { Level { w, h, px: vec![[0.0; 4]; (w * h) as usize] } }
+    /// Resizes this level in place to `w × h` zeroed texels, reusing existing capacity.
+    fn prepare(&mut self, w: u32, h: u32) {
+        self.w = w;
+        self.h = h;
+        let len = (w as usize).saturating_mul(h as usize);
+        self.px.clear();
+        self.px.resize(len, [0.0; 4]);
+        self.peak_px = self.peak_px.max(len);
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    fn trim_unused(&mut self) {
+        self.w = 0;
+        self.h = 0;
+        let peak = self.peak_px;
+        self.peak_px = 0;
+        super::shrink_hysteresis(&mut self.px, peak);
+    }
+
+    fn release(&mut self) {
+        self.w = 0;
+        self.h = 0;
+        self.peak_px = 0;
+        super::clear_and_release(&mut self.px);
+    }
+
+    fn release_if_oversized(&mut self) {
+        if self.px.capacity() > MAX_RETAINED_BLUR_TEXELS {
+            self.release();
+        }
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        self.px.capacity() * std::mem::size_of::<[f32; 4]>()
+    }
 
     /// A linear-filtered sample at `uv`, clamped to the edge, as the pyramid's sampler takes it.
     fn sample(&self, uv: [f32; 2]) -> [f32; 4] {
@@ -109,114 +160,518 @@ fn rows(exec: &dyn Exec, out: &mut Level, y0: u32, y1: u32, row: &(dyn Fn(u32, &
 }
 
 /// A record's blurred result, level 0 of the up chain, and where it sits.
+#[derive(Default)]
 pub(super) struct Blurred {
     up: Level,
     place: [f32; 4],
 }
 
-/// Blurs the window's pixels under `rec`: `window(x, y)` reads premultiplied pixel `(x, y)` as
-/// the target holds it (including negative wide-gamut and `> 1.0` extended-range float channels).
-pub(super) fn blur(rec: &Record, viewport: (u32, u32), exec: &dyn Exec, window: impl Fn(u32, u32) -> [f32; 4] + Sync) -> Blurred {
-    let [pw, ph] = rec.size;
-    let extent = [pw as f32 * 2.0, ph as f32 * 2.0];
-    let v = [viewport.0 as f32, viewport.1 as f32];
-    let inside = [(rec.region[0] - rec.origin[0]) / extent[0], (rec.region[1] - rec.origin[1]) / extent[1],
-        (rec.region[2] - rec.origin[0]) / extent[0], (rec.region[3] - rec.origin[1]) / extent[1]];
-    let dims = |m: usize| ((pw >> m).max(1), (ph >> m).max(1));
-    let scissor = |m: usize| level_scissor(rec.region, rec.origin, rec.size, m);
-    let window_region = [rec.region[0] / v[0], rec.region[1] / v[1], rec.region[2] / v[0], rec.region[3] / v[1]];
-    let window_map = [extent[0] / v[0], extent[1] / v[1], rec.origin[0] / v[0], rec.origin[1] / v[1]];
-    // The region's pixels as floats, once: the first pass reads each a few dozen times. A
-    // bilinear read at the region's edge reaches one pixel past it.
-    let (cx0, cy0) = ((rec.region[0].floor() as u32).saturating_sub(1), (rec.region[1].floor() as u32).saturating_sub(1));
-    let (cx1, cy1) = (((rec.region[2].ceil() as u32) + 1).min(viewport.0), ((rec.region[3].ceil() as u32) + 1).min(viewport.1));
-    let cw = cx1 - cx0;
-    let cache: Vec<[f32; 4]> = (cy0..cy1).flat_map(|y| (cx0..cx1).map(move |x| (x, y))).map(|(x, y)| window(x, y)).collect();
-    let window = |x: u32, y: u32| if x >= cx0 && x < cx1 && y >= cy0 && y < cy1 { cache[((y - cy0) * cw + (x - cx0)) as usize] } else { window(x, y) };
-    // Every tap's place along x depends on the texel's x alone, and along y on its y: each
-    // pass takes them once a column and once a row (the same expressions as a tap would), then
-    // filters with them.
-    let mut down: Vec<Level> = Vec::with_capacity(rec.levels + 1);
-    for m in 0..=rec.levels {
-        let (w, h) = dims(m);
-        let mut out = Level::new(w, h);
-        let (sx0, sy0, sx1, sy1) = scissor(m);
-        let offsets = [-2.0f32, -1.0, 0.0, 1.0, 2.0];
-        if m == 0 {
-            let t = [1.0 / v[0], 1.0 / v[1]];
-            let xs: Vec<[Axis; 5]> = (sx0..sx1).map(|tx| {
-                let u = (tx as f32 + 0.5) / w as f32;
-                offsets.map(|o| axis((u * window_map[0] + window_map[2] + t[0] * o).clamp(window_region[0], window_region[2]), viewport.0))
-            }).collect();
-            let ys: Vec<[Axis; 5]> = (sy0..sy1).map(|ty| {
-                let u = (ty as f32 + 0.5) / h as f32;
-                offsets.map(|o| axis((u * window_map[1] + window_map[3] + t[1] * o).clamp(window_region[1], window_region[3]), viewport.1))
-            }).collect();
-            rows(exec, &mut out, sy0, sy1, &|ty, row| {
-                let ay = &ys[(ty - sy0) as usize];
-                for (tx, ax) in (sx0..sx1).zip(&xs) {
-                    row[tx as usize] = down13(|o| tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], window)).map(f16);
-                }
-            });
-        } else {
-            let src = &down[m - 1];
-            let t = [1.0 / src.w as f32, 1.0 / src.h as f32];
-            let xs: Vec<[Axis; 5]> = (sx0..sx1).map(|tx| {
-                let u = (tx as f32 + 0.5) / w as f32;
-                offsets.map(|o| axis((u + t[0] * o).clamp(inside[0], inside[2]), src.w))
-            }).collect();
-            let ys: Vec<[Axis; 5]> = (sy0..sy1).map(|ty| {
-                let u = (ty as f32 + 0.5) / h as f32;
-                offsets.map(|o| axis((u + t[1] * o).clamp(inside[1], inside[3]), src.h))
-            }).collect();
-            let texel = |x: u32, y: u32| src.px[(y * src.w + x) as usize];
-            rows(exec, &mut out, sy0, sy1, &|ty, row| {
-                let ay = &ys[(ty - sy0) as usize];
-                for (tx, ax) in (sx0..sx1).zip(&xs) {
-                    row[tx as usize] = down13(|o| tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], texel)).map(f16);
-                }
-            });
-        }
-        down.push(out);
+/// One retained backdrop-blur output slot in [`BlurScratch`].
+#[derive(Default)]
+pub(super) struct BlurredSlot {
+    valid: bool,
+    blurred: Blurred,
+}
+
+impl BlurredSlot {
+    #[inline]
+    pub(super) fn get(&self) -> Option<&Blurred> {
+        self.valid.then_some(&self.blurred)
     }
-    let mut coarse: Option<Level> = None;
-    for m in (0..rec.levels).rev() {
-        let (w, h) = dims(m);
-        let mut out = Level::new(w, h);
-        let src = coarse.as_ref().unwrap_or(&down[rec.levels]);
-        let fine = &down[m];
-        let weight = if m + 1 == rec.levels { rec.share } else { 1.0 };
-        let t = [1.0 / src.w as f32, 1.0 / src.h as f32];
-        let (sx0, sy0, sx1, sy1) = scissor(m);
-        // Per column: the coarse level's three taps (−t, 0, +t) and the fine level's one.
-        let xs: Vec<([Axis; 3], Axis)> = (sx0..sx1).map(|tx| {
-            let u = (tx as f32 + 0.5) / w as f32;
-            ([-t[0], 0.0, t[0]].map(|o| axis((u + o).clamp(inside[0], inside[2]), src.w)), axis(u.clamp(inside[0], inside[2]), fine.w))
-        }).collect();
-        let ys: Vec<([Axis; 3], Axis)> = (sy0..sy1).map(|ty| {
-            let u = (ty as f32 + 0.5) / h as f32;
-            ([-t[1], 0.0, t[1]].map(|o| axis((u + o).clamp(inside[1], inside[3]), src.h)), axis(u.clamp(inside[1], inside[3]), fine.h))
-        }).collect();
-        let coarse_texel = |x: u32, y: u32| src.px[(y * src.w + x) as usize];
-        let fine_texel = |x: u32, y: u32| fine.px[(y * fine.w + x) as usize];
-        rows(exec, &mut out, sy0, sy1, &|ty, row| {
-            let ay = &ys[(ty - sy0) as usize];
-            for (tx, ax) in (sx0..sx1).zip(&xs) {
-                // `s(dx, dy)`: the coarse level at offset (dx, dy) texels, each −1, 0 or 1.
-                let s = |dx: usize, dy: usize| tap(&ax.0[dx], &ay.0[dy], coarse_texel);
-                let add = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] { std::array::from_fn(|c| a[c] + b[c]) };
-                let scale = |a: [f32; 4], k: f32| a.map(|v| v * k);
-                // `fs_up`'s sums, in its order.
-                let mut c = scale(s(1, 1), shader_consts::BACKDROP_UP_CENTER_WEIGHT);
-                c = add(c, scale(add(add(add(s(2, 1), s(0, 1)), s(1, 2)), s(1, 0)), shader_consts::BACKDROP_UP_AXIAL_WEIGHT));
-                c = add(c, add(add(add(s(2, 2), s(0, 0)), s(2, 0)), s(0, 2)));
-                let c = c.map(|v| v / shader_consts::BACKDROP_UP_DIVISOR);
-                let f = tap(&ax.1, &ay.1, fine_texel);
-                row[tx as usize] = std::array::from_fn(|ch| f16(f[ch] * (1.0 - weight) + c[ch] * weight));
+}
+
+#[derive(Default)]
+struct UpAxes {
+    xs: Vec<([Axis; 3], Axis)>,
+    ys: Vec<([Axis; 3], Axis)>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_xs: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_ys: usize,
+}
+
+impl UpAxes {
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    fn trim_unused(&mut self) {
+        super::shrink_hysteresis(&mut self.xs, self.peak_xs);
+        super::shrink_hysteresis(&mut self.ys, self.peak_ys);
+        self.peak_xs = 0;
+        self.peak_ys = 0;
+    }
+
+    fn release_all(&mut self) {
+        super::clear_and_release(&mut self.xs);
+        super::clear_and_release(&mut self.ys);
+        self.peak_xs = 0;
+        self.peak_ys = 0;
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        (self.xs.capacity() + self.ys.capacity()) * std::mem::size_of::<([Axis; 3], Axis)>()
+    }
+}
+
+struct UpPassGeom {
+    w: u32,
+    h: u32,
+    scissor: (u32, u32, u32, u32),
+    inside: [f32; 4],
+    weight: f32,
+}
+
+fn run_up_pass(
+    exec: &dyn Exec,
+    src: &Level,
+    fine: &Level,
+    out: &mut Level,
+    axes: &mut UpAxes,
+    geom: UpPassGeom,
+) {
+    let UpPassGeom { w, h, scissor: (sx0, sy0, sx1, sy1), inside, weight } = geom;
+    out.prepare(w, h);
+    let t = [1.0 / src.w as f32, 1.0 / src.h as f32];
+    // Per column: the coarse level's three taps (−t, 0, +t) and the fine level's one.
+    axes.xs.clear();
+    axes.xs.extend((sx0..sx1).map(|tx| {
+        let u = (tx as f32 + 0.5) / w as f32;
+        (
+            [-t[0], 0.0, t[0]].map(|o| axis((u + o).clamp(inside[0], inside[2]), src.w)),
+            axis(u.clamp(inside[0], inside[2]), fine.w),
+        )
+    }));
+    axes.ys.clear();
+    axes.ys.extend((sy0..sy1).map(|ty| {
+        let u = (ty as f32 + 0.5) / h as f32;
+        (
+            [-t[1], 0.0, t[1]].map(|o| axis((u + o).clamp(inside[1], inside[3]), src.h)),
+            axis(u.clamp(inside[1], inside[3]), fine.h),
+        )
+    }));
+    axes.peak_xs = axes.peak_xs.max(axes.xs.len());
+    axes.peak_ys = axes.peak_ys.max(axes.ys.len());
+    let xs = &axes.xs;
+    let ys = &axes.ys;
+    let coarse_texel = |x: u32, y: u32| src.px[(y * src.w + x) as usize];
+    let fine_texel = |x: u32, y: u32| fine.px[(y * fine.w + x) as usize];
+    rows(exec, out, sy0, sy1, &|ty, row| {
+        let ay = &ys[(ty - sy0) as usize];
+        for (tx, ax) in (sx0..sx1).zip(xs) {
+            // `s(dx, dy)`: the coarse level at offset (dx, dy) texels, each −1, 0 or 1.
+            let s = |dx: usize, dy: usize| tap(&ax.0[dx], &ay.0[dy], coarse_texel);
+            let add =
+                |a: [f32; 4], b: [f32; 4]| -> [f32; 4] { std::array::from_fn(|c| a[c] + b[c]) };
+            let scale = |a: [f32; 4], k: f32| a.map(|v| v * k);
+            // `fs_up`'s sums, in its order.
+            let mut c = scale(s(1, 1), shader_consts::BACKDROP_UP_CENTER_WEIGHT);
+            c = add(
+                c,
+                scale(
+                    add(add(add(s(2, 1), s(0, 1)), s(1, 2)), s(1, 0)),
+                    shader_consts::BACKDROP_UP_AXIAL_WEIGHT,
+                ),
+            );
+            c = add(c, add(add(add(s(2, 2), s(0, 0)), s(2, 0)), s(0, 2)));
+            let c = c.map(|v| v / shader_consts::BACKDROP_UP_DIVISOR);
+            let f = tap(&ax.1, &ay.1, fine_texel);
+            row[tx as usize] =
+                std::array::from_fn(|ch| f16(f[ch] * (1.0 - weight) + c[ch] * weight));
+        }
+    });
+}
+
+/// Reusable backdrop-blur pyramid, pixel-cache, axis-tap, and output-slot buffers retained on
+/// [`CpuPainter`](super::CpuPainter) across dirty blur frames and released on trim/rest.
+#[derive(Default)]
+pub(super) struct BlurScratch {
+    results: Vec<BlurredSlot>,
+    cache: Vec<[f32; 4]>,
+    down: Vec<Level>,
+    up_a: Level,
+    up_b: Level,
+    down_xs: Vec<[Axis; 5]>,
+    down_ys: Vec<[Axis; 5]>,
+    up_axes: UpAxes,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    used_since_trim: bool,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_results: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_cache: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_down_levels: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_down_xs: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_down_ys: usize,
+}
+
+impl BlurScratch {
+    /// Marks all retained blur result slots invalid for the start of a new raster call without
+    /// releasing their capacity or marking the scratch active.
+    pub(super) fn begin_frame(&mut self) {
+        for slot in &mut self.results {
+            slot.valid = false;
+        }
+    }
+
+    #[inline]
+    pub(super) fn results(&self) -> &[BlurredSlot] {
+        &self.results
+    }
+
+    /// Blurs the window's pixels under `rec` into `self.results[slot_idx]`: `window(x, y)` reads
+    /// premultiplied pixel `(x, y)` as the target holds it (including negative wide-gamut and
+    /// `> 1.0` extended-range float channels).
+    pub(super) fn compute(
+        &mut self,
+        slot_idx: usize,
+        rec: &Record,
+        viewport: (u32, u32),
+        exec: &dyn Exec,
+        window: impl Fn(u32, u32) -> [f32; 4] + Sync,
+    ) {
+        self.used_since_trim = true;
+        let needed_slots = slot_idx + 1;
+        self.peak_results = self.peak_results.max(needed_slots);
+        if self.results.len() < needed_slots {
+            self.results.resize_with(needed_slots, BlurredSlot::default);
+        }
+
+        let [pw, ph] = rec.size;
+        let extent = [pw as f32 * 2.0, ph as f32 * 2.0];
+        let v = [viewport.0 as f32, viewport.1 as f32];
+        let inside = [
+            (rec.region[0] - rec.origin[0]) / extent[0],
+            (rec.region[1] - rec.origin[1]) / extent[1],
+            (rec.region[2] - rec.origin[0]) / extent[0],
+            (rec.region[3] - rec.origin[1]) / extent[1],
+        ];
+        let dims = |m: usize| ((pw >> m).max(1), (ph >> m).max(1));
+        let scissor = |m: usize| level_scissor(rec.region, rec.origin, rec.size, m);
+        let window_region = [
+            rec.region[0] / v[0],
+            rec.region[1] / v[1],
+            rec.region[2] / v[0],
+            rec.region[3] / v[1],
+        ];
+        let window_map = [
+            extent[0] / v[0],
+            extent[1] / v[1],
+            rec.origin[0] / v[0],
+            rec.origin[1] / v[1],
+        ];
+        // The region's pixels as floats, once: the first pass reads each a few dozen times. A
+        // bilinear read at the region's edge reaches one pixel past it.
+        let (cx0, cy0) = (
+            (rec.region[0].floor() as u32).saturating_sub(1),
+            (rec.region[1].floor() as u32).saturating_sub(1),
+        );
+        let (cx1, cy1) = (
+            ((rec.region[2].ceil() as u32) + 1).min(viewport.0),
+            ((rec.region[3].ceil() as u32) + 1).min(viewport.1),
+        );
+        let cw = cx1.saturating_sub(cx0);
+        let ch = cy1.saturating_sub(cy0);
+        self.cache.clear();
+        self.cache.reserve((cw as usize).saturating_mul(ch as usize));
+        for y in cy0..cy1 {
+            for x in cx0..cx1 {
+                self.cache.push(window(x, y));
             }
-        });
-        coarse = Some(out);
-    }    Blurred { up: coarse.unwrap_or_else(|| down.swap_remove(0)), place: [rec.origin[0], rec.origin[1], extent[0], extent[1]] }
+        }
+        self.peak_cache = self.peak_cache.max(self.cache.len());
+
+        if rec.levels > 0 {
+            let down_count = rec.levels + 1;
+            self.peak_down_levels = self.peak_down_levels.max(down_count);
+            if self.down.len() < down_count {
+                self.down.resize_with(down_count, Level::default);
+            }
+        }
+
+        // Every tap's place along x depends on the texel's x alone, and along y on its y: each
+        // pass takes them once a column and once a row (the same expressions as a tap would), then
+        // filters with them.
+        let offsets = [-2.0f32, -1.0, 0.0, 1.0, 2.0];
+        for m in 0..=rec.levels {
+            let (w, h) = dims(m);
+            let (sx0, sy0, sx1, sy1) = scissor(m);
+            if m == 0 {
+                let out = if rec.levels == 0 {
+                    &mut self.results[slot_idx].blurred.up
+                } else {
+                    &mut self.down[0]
+                };
+                out.prepare(w, h);
+                let t = [1.0 / v[0], 1.0 / v[1]];
+                self.down_xs.clear();
+                self.down_xs.extend((sx0..sx1).map(|tx| {
+                    let u = (tx as f32 + 0.5) / w as f32;
+                    offsets.map(|o| {
+                        axis(
+                            (u * window_map[0] + window_map[2] + t[0] * o)
+                                .clamp(window_region[0], window_region[2]),
+                            viewport.0,
+                        )
+                    })
+                }));
+                self.down_ys.clear();
+                self.down_ys.extend((sy0..sy1).map(|ty| {
+                    let u = (ty as f32 + 0.5) / h as f32;
+                    offsets.map(|o| {
+                        axis(
+                            (u * window_map[1] + window_map[3] + t[1] * o)
+                                .clamp(window_region[1], window_region[3]),
+                            viewport.1,
+                        )
+                    })
+                }));
+                self.peak_down_xs = self.peak_down_xs.max(self.down_xs.len());
+                self.peak_down_ys = self.peak_down_ys.max(self.down_ys.len());
+                let cache = &self.cache;
+                let cached_window = |x: u32, y: u32| {
+                    if x >= cx0 && x < cx1 && y >= cy0 && y < cy1 {
+                        cache[((y - cy0) * cw + (x - cx0)) as usize]
+                    } else {
+                        window(x, y)
+                    }
+                };
+                let xs = &self.down_xs;
+                let ys = &self.down_ys;
+                rows(exec, out, sy0, sy1, &|ty, row| {
+                    let ay = &ys[(ty - sy0) as usize];
+                    for (tx, ax) in (sx0..sx1).zip(xs) {
+                        row[tx as usize] = down13(|o| {
+                            tap(
+                                &ax[(o[0] + 2.0) as usize],
+                                &ay[(o[1] + 2.0) as usize],
+                                cached_window,
+                            )
+                        })
+                        .map(f16);
+                    }
+                });
+            } else {
+                let (prev_slice, rest) = self.down.split_at_mut(m);
+                let src = &prev_slice[m - 1];
+                let out = &mut rest[0];
+                out.prepare(w, h);
+                let t = [1.0 / src.w as f32, 1.0 / src.h as f32];
+                self.down_xs.clear();
+                self.down_xs.extend((sx0..sx1).map(|tx| {
+                    let u = (tx as f32 + 0.5) / w as f32;
+                    offsets.map(|o| axis((u + t[0] * o).clamp(inside[0], inside[2]), src.w))
+                }));
+                self.down_ys.clear();
+                self.down_ys.extend((sy0..sy1).map(|ty| {
+                    let u = (ty as f32 + 0.5) / h as f32;
+                    offsets.map(|o| axis((u + t[1] * o).clamp(inside[1], inside[3]), src.h))
+                }));
+                self.peak_down_xs = self.peak_down_xs.max(self.down_xs.len());
+                self.peak_down_ys = self.peak_down_ys.max(self.down_ys.len());
+                let xs = &self.down_xs;
+                let ys = &self.down_ys;
+                let texel = |x: u32, y: u32| src.px[(y * src.w + x) as usize];
+                rows(exec, out, sy0, sy1, &|ty, row| {
+                    let ay = &ys[(ty - sy0) as usize];
+                    for (tx, ax) in (sx0..sx1).zip(xs) {
+                        row[tx as usize] = down13(|o| {
+                            tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], texel)
+                        })
+                        .map(f16);
+                    }
+                });
+            }
+        }
+
+        if rec.levels == 0 {
+            let slot = &mut self.results[slot_idx];
+            slot.blurred.place = [rec.origin[0], rec.origin[1], extent[0], extent[1]];
+            slot.valid = true;
+            self.release_oversized_intermediates();
+            return;
+        }
+
+        let mut has_coarse = false;
+        let mut coarse_in_a = false;
+        for m in (0..rec.levels).rev() {
+            let (w, h) = dims(m);
+            let fine = &self.down[m];
+            let geom = UpPassGeom {
+                w,
+                h,
+                scissor: scissor(m),
+                inside,
+                weight: if m + 1 == rec.levels { rec.share } else { 1.0 },
+            };
+            if m == 0 {
+                let src = if !has_coarse {
+                    &self.down[rec.levels]
+                } else if coarse_in_a {
+                    &self.up_a
+                } else {
+                    &self.up_b
+                };
+                let out = &mut self.results[slot_idx].blurred.up;
+                run_up_pass(exec, src, fine, out, &mut self.up_axes, geom);
+            } else if !has_coarse {
+                has_coarse = true;
+                coarse_in_a = true;
+                run_up_pass(
+                    exec,
+                    &self.down[rec.levels],
+                    fine,
+                    &mut self.up_a,
+                    &mut self.up_axes,
+                    geom,
+                );
+            } else if coarse_in_a {
+                coarse_in_a = false;
+                run_up_pass(exec, &self.up_a, fine, &mut self.up_b, &mut self.up_axes, geom);
+            } else {
+                coarse_in_a = true;
+                run_up_pass(exec, &self.up_b, fine, &mut self.up_a, &mut self.up_axes, geom);
+            }
+        }
+        let slot = &mut self.results[slot_idx];
+        slot.blurred.place = [rec.origin[0], rec.origin[1], extent[0], extent[1]];
+        slot.valid = true;
+        self.release_oversized_intermediates();
+    }
+
+    /// Drops intermediate blur buffers (`cache`, `down`, `up_a`, `up_b`) whose backing exceeds
+    /// [`MAX_RETAINED_BLUR_BUF_BYTES`] immediately after a blur finishes.
+    fn release_oversized_intermediates(&mut self) {
+        if self.cache.capacity() > MAX_RETAINED_BLUR_TEXELS {
+            super::clear_and_release(&mut self.cache);
+            self.peak_cache = 0;
+        }
+        for lvl in &mut self.down {
+            lvl.release_if_oversized();
+        }
+        self.up_a.release_if_oversized();
+        self.up_b.release_if_oversized();
+    }
+
+    /// Finishes a raster call after all blur phases have composited, releasing any output slot
+    /// whose backing exceeds [`MAX_RETAINED_BLUR_BUF_BYTES`].
+    pub(super) fn end_frame(&mut self) {
+        for slot in &mut self.results {
+            if slot.blurred.up.px.capacity() > MAX_RETAINED_BLUR_TEXELS {
+                slot.valid = false;
+                slot.blurred.up.release();
+            }
+        }
+    }
+
+    /// Periodic soft trim during active drawing: drops all blur buffers when no blur ran since
+    /// the previous trim, otherwise shrinks post-burst slack using 2× hysteresis.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn trim_unused(&mut self) {
+        if !self.used_since_trim {
+            self.release_all();
+            return;
+        }
+        self.used_since_trim = false;
+        let peak_results = self.peak_results;
+        self.peak_results = 0;
+        self.results.truncate(peak_results);
+        if self.results.capacity() > peak_results.saturating_mul(2) {
+            self.results.shrink_to(peak_results);
+        }
+        for slot in &mut self.results {
+            slot.valid = false;
+            slot.blurred.up.trim_unused();
+        }
+        super::shrink_hysteresis(&mut self.cache, self.peak_cache);
+        self.peak_cache = 0;
+        let peak_down = self.peak_down_levels;
+        self.peak_down_levels = 0;
+        self.down.truncate(peak_down);
+        if self.down.capacity() > peak_down.saturating_mul(2) {
+            self.down.shrink_to(peak_down);
+        }
+        for lvl in &mut self.down {
+            lvl.trim_unused();
+        }
+        self.up_a.trim_unused();
+        self.up_b.trim_unused();
+        super::shrink_hysteresis(&mut self.down_xs, self.peak_down_xs);
+        super::shrink_hysteresis(&mut self.down_ys, self.peak_down_ys);
+        self.peak_down_xs = 0;
+        self.peak_down_ys = 0;
+        self.up_axes.trim_unused();
+    }
+
+    /// Releases every retained blur buffer to zero capacity on window rest or buffer forget.
+    pub(super) fn release_all(&mut self) {
+        for slot in &mut self.results {
+            slot.blurred.up.release();
+        }
+        super::clear_and_release(&mut self.results);
+        super::clear_and_release(&mut self.cache);
+        for lvl in &mut self.down {
+            lvl.release();
+        }
+        super::clear_and_release(&mut self.down);
+        self.up_a.release();
+        self.up_b.release();
+        super::clear_and_release(&mut self.down_xs);
+        super::clear_and_release(&mut self.down_ys);
+        self.up_axes.release_all();
+        self.used_since_trim = false;
+        self.peak_results = 0;
+        self.peak_cache = 0;
+        self.peak_down_levels = 0;
+        self.peak_down_xs = 0;
+        self.peak_down_ys = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        let results_px: usize = self.results.iter().map(|s| s.blurred.up.retained_bytes()).sum();
+        let down_px: usize = self.down.iter().map(Level::retained_bytes).sum();
+        self.results.capacity() * std::mem::size_of::<BlurredSlot>()
+            + results_px
+            + self.cache.capacity() * std::mem::size_of::<[f32; 4]>()
+            + self.down.capacity() * std::mem::size_of::<Level>()
+            + down_px
+            + self.up_a.retained_bytes()
+            + self.up_b.retained_bytes()
+            + (self.down_xs.capacity() + self.down_ys.capacity()) * std::mem::size_of::<[Axis; 5]>()
+            + self.up_axes.retained_bytes()
+    }
 }
 
 /// `fs_down`'s 13 taps, `s` sampling at a texel offset, summed in canonical shader order.
@@ -250,3 +705,7 @@ pub(super) fn composite(
     }
     (col, cov)
 }
+
+#[cfg(test)]
+#[path = "backdrop_tests.rs"]
+mod tests;

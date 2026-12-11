@@ -37,6 +37,7 @@ mod quiet;
 mod quiet_app;
 mod reacquire;
 mod settle;
+pub(in crate::window) mod settle_pace;
 #[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
@@ -376,6 +377,18 @@ struct FrameState {
     urgent_admitted: bool,
     quiet_origin: Option<crate::window::surface::QuietOrigin>,
     post_acquire_live_checked: bool,
+    #[cfg(any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    ))]
+    gate_now: Option<Instant>,
+    #[cfg(any(
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    ))]
+    external_wake: bool,
+    #[cfg(target_os = "windows")]
+    win32_ime: reacquire::DeferredIme,
 }
 
 struct WindowFrame<'a> {
@@ -459,13 +472,8 @@ impl WindowFrame<'_> {
             return false;
         };
         let ok = reblend_core(
-            surface,
-            gpu,
-            &mut l.config,
-            renderer,
-            &mut l.alpha,
-            self.host.app.rt_mut(),
-            Some(&mut self.host.meter),
+            surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(),
+            &mut self.host.wide_color_depth, Some(&mut self.host.meter),
         );
         if ok {
             l.bump_swap_generation();
@@ -574,7 +582,9 @@ impl WindowFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not reconfigure a Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not reconfigure a Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, Some(self.host.native_handle.key()), &msg);
                 l.surface_ok = false;
                 self.host
                     .meter
@@ -623,7 +633,9 @@ impl WindowFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not upgrade a Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not upgrade a Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, Some(self.host.native_handle.key()), &msg);
                 l.surface_ok = false;
                 false
             }
@@ -712,16 +724,13 @@ pub(super) fn quiet_adjusted_timing(
     }
 }
 
-/// The window's display refresh: its display link's on macOS, else the monitor's.
+/// The window's display refresh: its display link's on macOS, else a 1 s TTL-cached monitor query.
 pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     #[cfg(target_os = "macos")]
     if let Some(pacing) = &l.native.pacing {
         return Some(pacing.refresh_hz());
     }
-    l.window
-        .current_monitor()
-        .and_then(|m| m.refresh_rate_millihertz())
-        .map(|hz| hz as f64 / 1000.0)
+    l.cached_display_hz()
 }
 
 /// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer or resting producer-only app
@@ -779,3 +788,6 @@ mod quiet_compositor_tests;
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]
 mod skip_tests;
+#[cfg(test)]
+#[path = "draw/display_hz_tests.rs"]
+mod display_hz_tests;

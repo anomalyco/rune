@@ -419,10 +419,23 @@ fn report(device: &wgpu::Device, feature: Feature, why: &str) {
         Feature::LayerBlur => "layers draw unblurred",
     };
     #[cfg(target_arch = "wasm32")]
-    web_sys::console::error_1(&format!("rune: a pipeline the GPU refused ({why}) on {}; {fallback}", crate::host::web_device_summary(device)).into());
+    let msg = {
+        let msg = format!("a pipeline the GPU refused ({why}) on {}; {fallback}", crate::host::web_device_summary(device));
+        web_sys::console::error_1(&format!("rune: {msg}").into());
+        msg
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    let msg = {
         let _ = device;
-        eprintln!("rune: a pipeline the GPU refused ({why}); {fallback}");
-    }
+        let msg = format!("a pipeline the GPU refused ({why}); {fallback}");
+        eprintln!("rune: {msg}");
+        msg
+    };
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPipelineFallback,
+        None,
+        &msg,
+    );
 }

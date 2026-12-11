@@ -161,7 +161,7 @@ impl state::PaintState {
             let shape_start = instances.len();
             if let Some(shape) = &row.over {
                 let at = [rx0, ry0];
-                let rect_snap = paint::shape::RectSnap::Window { origin_pt: None, s, rigid: [0.0; 2] };
+                let rect_snap = paint::shape::RectSnap::Window { origin_pt: None, s, rigid: [0.0; 2], shift: [0.0; 2] };
                 push_shape(instances, shape, at, [s, s], s, s, rect_snap, None, o, srgb, clip, fade, None);
                 for op in &shape.ops {
                     if let Op::Rect { rect: [_, ry, _, rh], .. } | Op::RectGradient { rect: [_, ry, _, rh], .. } = *op {

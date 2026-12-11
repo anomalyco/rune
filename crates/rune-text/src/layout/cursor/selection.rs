@@ -46,6 +46,75 @@ pub(crate) fn for_each_pill_box_with_lookup(layout: &Layout<Ink>, line: &parley:
     }
 }
 
+/// Clamps vertical overlap between consecutive distinct visual line groups in `rects`.
+///
+/// Parley's `quantize = true` rounds `block_max_coord = (top + lh).round()` while advancing
+/// `line_y += lh` unrounded, so fractional line heights (`>= 0.5` fractional part, e.g. 34.5 px
+/// or 33.6 px) cause line `N`'s `block_max_coord` to overshoot line `N + 1`'s `block_min_coord`
+/// by 1 px. Negative half-leading or tall inline boxes can likewise push a line's highlight into
+/// its neighbour. Single-line selections and already-non-overlapping lines stay bit-identical.
+pub(crate) fn clamp_adjacent_line_overlaps_by(
+    rects: &mut [(parley::BoundingBox, usize)],
+    mut same_band: impl FnMut(usize, usize) -> bool,
+    mut seam: impl FnMut(usize, usize) -> Option<f64>,
+) {
+    if rects.len() < 2 {
+        return;
+    }
+    let mut prev_start = 0usize;
+    let mut prev_end = 1usize;
+    while prev_end < rects.len() && rects[prev_end].1 == rects[prev_start].1 {
+        prev_end += 1;
+    }
+    while prev_end < rects.len() {
+        let curr_start = prev_end;
+        let curr_li = rects[curr_start].1;
+        let mut curr_end = curr_start + 1;
+        while curr_end < rects.len() && rects[curr_end].1 == curr_li {
+            curr_end += 1;
+        }
+        let prev_li = rects[prev_start].1;
+        if curr_li > prev_li && same_band(prev_li, curr_li) {
+            let (mut prev_min_y0, mut prev_max_y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (bb, _) in &rects[prev_start..prev_end] {
+                prev_min_y0 = prev_min_y0.min(bb.y0);
+                prev_max_y1 = prev_max_y1.max(bb.y1);
+            }
+            let (mut curr_min_y0, mut curr_max_y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (bb, _) in &rects[curr_start..curr_end] {
+                curr_min_y0 = curr_min_y0.min(bb.y0);
+                curr_max_y1 = curr_max_y1.max(bb.y1);
+            }
+            if prev_max_y1 > curr_min_y0 {
+                let split = seam(prev_li, curr_li)
+                    .filter(|&y| y.is_finite() && y > prev_min_y0 && y < curr_max_y1)
+                    .unwrap_or_else(|| 0.5 * (prev_max_y1 + curr_min_y0));
+                for (bb, _) in &mut rects[prev_start..prev_end] {
+                    bb.y1 = bb.y1.min(split).max(bb.y0);
+                }
+                for (bb, _) in &mut rects[curr_start..curr_end] {
+                    bb.y0 = bb.y0.max(split).min(bb.y1);
+                }
+            }
+        }
+        prev_start = curr_start;
+        prev_end = curr_end;
+    }
+}
+
+/// Clamps vertical overlap between consecutive distinct lines of a single `layout`, preferring
+/// `curr_line.metrics().block_min_coord` as the seam.
+pub(crate) fn clamp_adjacent_line_overlaps(
+    layout: &Layout<Ink>,
+    rects: &mut [(parley::BoundingBox, usize)],
+) {
+    clamp_adjacent_line_overlaps_by(
+        rects,
+        |_, _| true,
+        |_, curr_li| layout.get(curr_li).map(|l| l.metrics().block_min_coord as f64),
+    );
+}
+
 /// Line boxes (`(BoundingBox, line_idx)`) covering bytes `a..b` of `layout`. When `pill_boxes`
 /// is true, a selected pill's leading and trailing chip boxes and replaced zero-advance
 /// `INLINE_BOX` items are included in the highlight; when false (highlights, underlines,
@@ -54,6 +123,12 @@ pub(crate) fn for_each_pill_box_with_lookup(layout: &Layout<Ink>, line: &parley:
 /// highlights and links cover the image instead of leaving a gap.
 #[doc(hidden)]
 pub fn range_boxes(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, usize)> {
+    let mut rects = range_boxes_unclamped(layout, a, b, pill_boxes);
+    clamp_adjacent_line_overlaps(layout, &mut rects);
+    rects
+}
+
+pub(crate) fn range_boxes_unclamped(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, usize)> {
     use parley::BreakReason;
     let n = layout.len();
     if a >= b || n == 0 { return Vec::new(); }

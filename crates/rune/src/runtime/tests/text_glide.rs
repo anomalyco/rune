@@ -34,6 +34,27 @@ fn ink_at(rt: &Runtime<Card>) -> [f32; 2] {
     let size = crate::text::ATLAS_SIZE as usize;
     let (mut sum, mut at) = (0.0f64, [0.0f64; 2]);
     for i in rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+        if i.radii[3] > 0.0 {
+            let z = i.radii[3];
+            let (rec, hint, radius) = (i.border[0] as u32, i.border[1] as u32, i.border[2]);
+            let hw = 0.5 / z;
+            let (x0, y0) = (i.rect[0].floor() as i32, i.rect[1].floor() as i32);
+            let (x1, y1) = ((i.rect[0] + i.rect[2]).ceil() as i32, (i.rect[1] + i.rect[3]).ceil() as i32);
+            for y in y0..y1 {
+                let py = y as f32 + 0.5;
+                for x in x0..x1 {
+                    let px = x as f32 + 0.5;
+                    let local = [(px - i.radii[0]) / z, (i.radii[1] - py) / z];
+                    let c = crate::text::outline::coverage(&atlas.outlines, rec, hint, local, i.radii[2], radius, hw) as f64;
+                    if c > 0.0 {
+                        sum += c;
+                        at[0] += c * px as f64;
+                        at[1] += c * py as f64;
+                    }
+                }
+            }
+            continue;
+        }
         let data = atlas.page_data(i.params[2] as usize).expect("an atlas page");
         let (u, v) = (i.uv[0] as usize, i.uv[1] as usize);
         for y in 0..i.rect[3] as usize {

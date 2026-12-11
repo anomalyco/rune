@@ -14,12 +14,15 @@ pub(in crate::runtime) use bitvec::BitVec;
 #[repr(C)]
 pub(crate) struct PaintState {
     pub(in crate::runtime) inh_scratch: Vec<Inh>,
+    /// Distinct per-frame `(clip, paint_clip)` pairs indexed by `Inh::clip_id` (1-based; 0 = `NO_CLIP`).
+    pub(in crate::runtime) inh_clips: Vec<([f32; 4], [f32; 4])>,
     /// Cold inherited paint fields indexed by `Inh::cold` (1-based; 0 = `InhCold::DEFAULT`).
     pub(in crate::runtime) inh_cold: Vec<InhCold>,
     /// Drawn rect per node (points, root space), for tools and hit tests.
     pub(crate) drawn: Vec<[f32; 4]>,
     /// Gamma-space (sRGB) blending for translucent fills, shadows and blurs (on by default).
     pub(in crate::runtime) srgb_blend: bool,
+    pub(in crate::runtime) wide_color_depth: crate::WideColorDepth,
     /// The shell shows native views for the first `max_native_materials` of `materials`; their
     /// elements skip their fill and cut their shadows out of their interior.
     pub(super) native_materials: bool,
@@ -36,6 +39,8 @@ pub(crate) struct PaintState {
     pub(super) windows_acrylic_materials: bool,
     /// A drawn video is playing or seeking: keep drawing frames.
     pub(super) videos_active: bool,
+    /// Wall milliseconds spent opening or decoding virtual-clock media during the current frame.
+    pub(in crate::runtime) video_decode_ms: f64,
     /// A visible `El::shader` opted into the runtime clock: keep drawing frames.
     pub(super) shader_clocks_active: bool,
     /// Custom `El::shader` passes emitted for this frame's `instances`.
@@ -44,7 +49,7 @@ pub(crate) struct PaintState {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
+    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
     pub(super) open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
@@ -86,7 +91,7 @@ pub(crate) struct PaintState {
     pub(super) seen: BitVec,
     /// Drawn videos' state generations; a change re-runs the view.
     pub(super) video_signature: u64,
-    pub(super) pixel_snap: pixel_snap::Glides,
+    pub(in crate::runtime) pixel_snap: pixel_snap::Glides,
     /// Last scale observation per node that has a scale or had one. See [`ScaleMotion`].
     pub(super) static_scales: HashMap<NodeId, ScaleSettle>,
     /// What the last paint painted, for subtrees that would paint it again (`paint_keep`).
@@ -106,19 +111,19 @@ pub(crate) struct PaintState {
     pub(super) row_lifts: Vec<(usize, f32)>,
     /// Only nonempty when retained exit nodes or matched flights make storage order differ
     /// from paint order.
-    pub(super) layer_paint_order: Vec<usize>,
+    pub(super) layer_paint_order: Vec<u32>,
     /// Bumped whenever `layer_paint_order` is recomputed or cleared, for `apply`'s skip guard.
     pub(super) layer_order_gen: u64,
     /// Sorted indices of anchored overlays lifted in `update_layer_paint_order` so they paint
     /// after (and above) a `.raise()` or flying subtree containing their anchor.
-    pub(super) lifted_anchors: Vec<usize>,
-    pub(super) order_first: Vec<usize>,
-    pub(super) order_next: Vec<usize>,
-    pub(super) order_ranks: Vec<((i32, u8), usize)>,
-    pub(super) order_lifted: Vec<usize>,
+    pub(super) lifted_anchors: Vec<u32>,
+    pub(super) order_first: Vec<u32>,
+    pub(super) order_next: Vec<u32>,
+    pub(super) order_ranks: Vec<((i32, u8), u32)>,
+    pub(super) order_lifted: Vec<u32>,
     pub(super) order_lifted_pos: Vec<u32>,
-    pub(super) order_base_rank: Vec<usize>,
-    pub(super) order_above: Vec<usize>,
+    pub(super) order_base_rank: Vec<u32>,
+    pub(super) order_above: Vec<u32>,
     /// Last resolved `(target_rect, zoom)` per anchored overlay node id, so an exiting overlay
     /// holds its position if its anchor unmounts mid-exit instead of snapping to `(0, 0)`.
     pub(in crate::runtime) last_anchor_targets: HashMap<NodeId, ([f32; 4], f32, [f32; 4])>,
@@ -130,12 +135,14 @@ pub(crate) struct PaintState {
     pub(super) deco_scratch: Vec<PaintedDeco>,
     pub(super) piece_spans_scratch: Vec<crate::text::Span>,
     pub(super) pill_icons_scratch: Vec<crate::text::PillIcon>,
-    pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
+    pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2], u32)>,
     pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
     pub(super) bare_all_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
     pub(super) pages_scratch: Vec<(u16, u32)>,
     pub(super) quad_inst_scratch: Vec<Instance>,
     pub(super) extra_carets_scratch: Vec<[f32; 4]>,
+    /// `Instance` indices of selection/mark highlight rects emitted in the current paint pass.
+    pub(in crate::runtime) selection_rect_indices: Vec<usize>,
     pub(super) layer_scratch: Vec<(usize, usize, usize)>,
     pub(in crate::runtime) cache_live_scratch: BitVec,
     pub(super) cache_check_scratch: BitVec,
@@ -212,20 +219,22 @@ impl PaintState {
         static INTERACTION_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.interaction");
         Self {
             inh_scratch: Vec::new(),
+            inh_clips: Vec::new(),
             inh_cold: Vec::new(),
             drawn: Vec::new(),
-            srgb_blend: true,
+            srgb_blend: true, wide_color_depth: crate::WideColorDepth::Float16,
             native_materials: false,
             native_dot_cycles: false,
             wayland_blur_materials: false,
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
             videos_active: false,
+            video_decode_ms: 0.0,
             shader_clocks_active: false,
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(), backdrop_filters: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(),
             open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
@@ -275,6 +284,7 @@ impl PaintState {
             pages_scratch: Vec::new(),
             quad_inst_scratch: Vec::new(),
             extra_carets_scratch: Vec::new(),
+            selection_rect_indices: Vec::new(),
             layer_scratch: Vec::new(),
             cache_live_scratch: BitVec::new(),
             cache_check_scratch: BitVec::new(),
@@ -310,125 +320,29 @@ impl PaintState {
         }
     }
 
-    /// Retained heap bytes of `PaintState`'s scratch vectors and auxiliary maps/sets (excluding
-    /// `keep`, `text_quads`, and `present`, which report separately).
-    pub(in crate::runtime) fn scratch_retained_bytes(&self) -> usize {
-        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
-        #[inline(always)] fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
-            m.capacity().saturating_mul(size_of::<(K, V)>() + 1)
-        }
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        let win_mat = vb(&self.windows_material_draws);
-        #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
-        let win_mat = 0;
-        let unresolved_str: usize = self.unresolved_anchor_warnings.iter().map(|(a, b)| a.capacity() + b.capacity()).sum();
-        let unresolved_tbl = self.unresolved_anchor_warnings.capacity().saturating_mul(size_of::<(String, String)>() + 1);
-        vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes()
-            + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
-            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs) + vb(&self.layer_scroll_fade_blurs) + vb(&self.backdrop_filters) + vb(&self.open_sfb_exempt)
-            + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
-            + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
-            + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks) + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
-            + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch) + vb(&self.piece_spans_scratch)
-            + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch) + vb(&self.bare_scratch) + vb(&self.bare_all_scratch)
-            + vb(&self.pages_scratch) + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.layer_scratch)
-            + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes() + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
-            + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views) + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
-            + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks) + vb(&self.icon_aprons) + vb(&self.pixel_probes)
-            + win_mat + self.paint_rank.as_ref().map_or(0, vb)
-            + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales) + mb(&self.last_anchor_targets)
-            + mb(&self.node_caches) + mb(&self.text_rows) + unresolved_tbl + unresolved_str
-    }
-
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn rest(
         &mut self,
         live_nodes: usize,
         live_inst: usize,
         live_hits: (usize, usize),
         live_marks: usize,
+        live_sticky_frames: usize,
         idle_rest: bool,
         tree: &types::TreeState,
     ) {
-        paint_keep::rest_paint_state(self, live_nodes, live_inst, live_hits, live_marks, idle_rest, tree);
+        paint_keep::rest_paint_state(
+            self,
+            live_nodes,
+            live_inst,
+            live_hits,
+            live_marks,
+            live_sticky_frames,
+            idle_rest,
+            tree,
+        );
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
-    }
-
-    /// Drops per-frame paint outputs, `PaintKeep` swap arenas, cached text/gradient quads,
-    /// GPU node cache entries, and scratch buffers when a closed window releases its GPU
-    /// (`RuntimeCore::release_hidden`).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(in crate::runtime) fn release_hidden(&mut self) {
-        self.keep.release_hidden();
-        self.text_quads.clear();
-        self.gradient_glyphs.clear();
-        self.fast.release_hidden();
-        self.inh_scratch = Vec::new();
-        self.inh_cold = Vec::new();
-        self.drawn = Vec::new();
-        self.element_shaders = Vec::new();
-        self.layer_masks = Vec::new();
-        self.layer_motion_blurs = Vec::new();
-        self.layer_scroll_fade_blurs = Vec::new(); self.backdrop_filters = Vec::new();
-        self.open_sfb_exempt = Vec::new();
-        self.row_dy = Vec::new();
-        self.row_h = Vec::new();
-        self.row_mask = Vec::new();
-        self.drawn_scale = Vec::new();
-        self.seen = BitVec::new();
-        self.turn_scratch = Vec::new();
-        self.unturned_drawn = Vec::new();
-        self.self_origin_delta = Vec::new();
-        self.offset_snap_now = Vec::new();
-        self.row_lifts = Vec::new();
-        self.layer_paint_order = Vec::new();
-        self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
-        self.lifted_anchors = Vec::new();
-        self.order_first = Vec::new();
-        self.order_next = Vec::new();
-        self.order_ranks = Vec::new();
-        self.order_lifted = Vec::new();
-        self.order_lifted_pos = Vec::new();
-        self.order_base_rank = Vec::new();
-        self.order_above = Vec::new();
-        self.dissolve_scratch = Vec::new();
-        self.glyph_scratch = Vec::new();
-        self.deco_scratch = Vec::new();
-        self.piece_spans_scratch = Vec::new();
-        self.pill_icons_scratch = Vec::new();
-        self.pill_images_scratch = Vec::new();
-        self.bare_scratch = Vec::new();
-        self.bare_all_scratch = Vec::new();
-        self.pages_scratch = Vec::new();
-        self.quad_inst_scratch = Vec::new();
-        self.extra_carets_scratch = Vec::new();
-        self.layer_scratch = Vec::new();
-        self.cache_live_scratch = BitVec::new();
-        self.cache_check_scratch = BitVec::new();
-        self.cache_paint_scratch = Vec::new();
-        self.cache_inside_scratch = BitVec::new();
-        self.icon_anim_clocks = Default::default();
-        self.edge_top = Default::default();
-        self.static_scales = Default::default();
-        self.last_anchor_targets = Default::default();
-        self.unresolved_anchor_warnings = Default::default();
-        self.node_caches = Default::default();
-        self.text_rows = Default::default();
-        self.materials = Vec::new();
-        self.web_images = Vec::new();
-        self.native_views = Vec::new();
-        self.ca_dot_candidates = Vec::new();
-        self.host_dot_cycles = Vec::new();
-        self.wayland_material_blurs = Vec::new();
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        {
-            self.windows_material_draws = Vec::new();
-        }
-        self.material_fallbacks = Vec::new();
-        self.paint_rank = None;
-        self.icon_aprons = Vec::new();
-        self.pixel_probes = Vec::new();
-        self.sync_paint_gauge(0, 0);
     }
 
     #[cfg(test)]
@@ -456,30 +370,6 @@ impl PaintState {
     #[inline]
     pub(crate) fn native_materials(&self) -> bool {
         self.native_materials
-    }
-
-    /// Resolves `h.cold` to its `InhCold` entry, or `&InhCold::DEFAULT` when `0`.
-    #[inline(always)]
-    pub(in crate::runtime) fn inh_cold_of(&self, h: &Inh) -> &InhCold {
-        match h.cold.checked_sub(1).and_then(|k| self.inh_cold.get(k as usize)) {
-            Some(c) => c,
-            None => &InhCold::DEFAULT,
-        }
-    }
-
-    /// Stores `cold` in `self.inh_cold` (1-based), returning `0` when equal to `InhCold::DEFAULT`
-    /// and reusing `parent_cold` when unchanged from the parent.
-    #[inline]
-    pub(in crate::runtime) fn store_inh_cold(&mut self, parent_cold: u32, cold: InhCold) -> u32 {
-        if cold == InhCold::DEFAULT {
-            return 0;
-        }
-        if parent_cold != 0 && self.inh_cold.get(parent_cold as usize - 1) == Some(&cold) {
-            return parent_cold;
-        }
-        let idx = self.inh_cold.len() as u32 + 1;
-        self.inh_cold.push(cold);
-        idx
     }
 
     /// Debug builds: total `PaintKeep` self-check mismatches observed (both unshifted and
@@ -560,6 +450,41 @@ impl PaintState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn truncate_selection_rects(&mut self, inst_len: usize) {
+        while self.selection_rect_indices.last().is_some_and(|&idx| idx >= inst_len) {
+            self.selection_rect_indices.pop();
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn shift_selection_rect_indices_from(&mut self, at: usize, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        for idx in self.selection_rect_indices.iter_mut().rev() {
+            if *idx < at {
+                break;
+            }
+            *idx += delta;
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn shift_selection_rect_indices_signed(&mut self, at: usize, delta: isize) {
+        if delta > 0 {
+            self.shift_selection_rect_indices_from(at, delta.unsigned_abs());
+        } else if delta < 0 {
+            let sub = delta.unsigned_abs();
+            for idx in self.selection_rect_indices.iter_mut().rev() {
+                if *idx < at {
+                    break;
+                }
+                *idx = idx.saturating_sub(sub);
+            }
+        }
+    }
+
+    #[inline]
     pub(in crate::runtime) fn clear_dot_cycles(&mut self) {
         self.ca_dot_candidates.clear();
         self.host_dot_cycles.clear();
@@ -599,6 +524,26 @@ impl PaintState {
         self.videos_active
     }
 
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn video_decode_ms(&self) -> f64 {
+        self.video_decode_ms
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn take_video_decode_ms(&mut self) -> f64 {
+        std::mem::take(&mut self.video_decode_ms)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn add_video_decode_ms(&mut self, ms: f64) {
+        if ms.is_finite() && ms > 0.0 {
+            self.video_decode_ms += ms;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_videos_active_for_test(&mut self, active: bool) {
         self.videos_active = active;
@@ -620,6 +565,8 @@ impl PaintState {
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { &self.layer_masks }
     pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { &self.layer_motion_blurs }
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { &self.layer_scroll_fade_blurs }
+    #[inline]
+    pub(crate) fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] { &self.layer_drop_shadows }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] { &self.backdrop_filters }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.

@@ -796,8 +796,8 @@ mod gpu_parity {
         let core = rt.core_mut();
         renderer.set_fade_stops(core.fade_stops());
         renderer.set_element_shaders(core.element_shaders());
-        renderer.set_layer_masks(core.layer_masks());
-        renderer.set_layer_motion_blurs(core.layer_motion_blurs());
+        renderer.set_layer_masks(core.layer_masks()); renderer.set_layer_motion_blurs(core.layer_motion_blurs());
+        renderer.set_layer_drop_shadows(core.layer_drop_shadows());
         assert!(renderer.arm_pose_ui(
             &gpu.device,
             &gpu.queue,

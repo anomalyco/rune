@@ -108,8 +108,8 @@ pub use effect_warm::PrewarmEffects;
 #[doc(hidden)]
 pub use frame_profile::report_pinned;
 pub use element_shader::{
-    ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderDraw, LAYER_SHADER_PARAM, MAX_SHADER_UNIFORM_BYTES,
-    MAX_SHADER_UNIFORM_FLOATS, ShaderSpec,
+    ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM,
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec,
 };
 #[doc(hidden)]
 pub use fill::FillDrift;
@@ -123,7 +123,7 @@ pub use instance::{
     ClipCurve, Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT,
     KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL,
     KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, LayerTransform, NO_CLIP,
-    STOP_FADE_BIAS, affine_bounds, effect_mark, end_layer, f16_bits_to_f32, homography_bounds_f64,
+    LAYER_FADE_STOPS_PARAM, STOP_FADE_BIAS, affine_bounds, effect_mark, end_layer, f16_bits_to_f32, homography_bounds_f64,
     homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3, mul_homography_3x3,
     pack_clip_radii, pack_fade, pack_u64_f32, perspective_approx_affine, perspective_bounds,
     shader_consts, unpack_clip_radii, unpack_fade, unpack_u64_f32, unturn_point_2x3,
@@ -131,16 +131,14 @@ pub use instance::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use instance::{LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, translate_homography_3x3};
-#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use instance::PaintSurfaceDraw;
+#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 pub use layers::isolated_surfaces;
+pub use layers::drop_shadow::{DropShadowEntry, LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS};
 pub use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS};
-pub use layers::motion_blur::{
-    LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw, MAX_MOTION_BLUR_RADIUS,
-};
-pub use layers::scroll_fade_blur::{
-    LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX,
-    ScrollFadeBlurEdge, ScrollFadeExemptRange,
-};
+pub use layers::motion_blur::{LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw, MAX_MOTION_BLUR_RADIUS};
+pub use layers::scroll_fade_blur::{LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX, ScrollFadeBlurEdge, ScrollFadeExemptRange};
 pub use layers::{LayerStats, MAX_CACHE_DIM, can_tile_cache_bounds, tiled_cache_resident};
 pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 pub use pass::blit::should_prefer_blit as should_prefer_backdrop_blit;
@@ -158,7 +156,7 @@ pub use pipelines::vulkan_cache::{
     set_android_vulkan_cache_dir, validate_cache_dir as validate_vulkan_cache_dir,
 };
 pub use pipelines::{choose_pipeline_cache, pipeline_cache_enabled};
-pub use renderer_kind::RendererKind;
+pub use renderer_kind::{RenderTier, RendererKind};
 pub use residency::{
     GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage, LedgerSummary,
     MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
@@ -273,9 +271,18 @@ macro_rules! def_renderer {
             $vis effect_warm: effect_warm::EffectWarm,
             $vis pinned_building: variant::PinnedState,
             $vis element_shader_worker: element_shader::CompileWorker,
+            $vis lcd: variant::Lcd,
+            #[cfg(not(target_arch = "wasm32"))]
+            $vis lcd_draining: draw::compact_glyph::WorkerDrain,
+            $vis compact_glyphs: draw::compact_glyph::CompactGlyphState,
+            #[cfg(not(target_arch = "wasm32"))]
+            $vis compact_glyph_draining: draw::compact_glyph::WorkerDrain,
             $vis first_frame_submitted: AtomicBool,
+            #[cfg(feature = "media")]
             $vis surfaces: Option<rune_media::native_surface::SurfaceRenderer>,
+            #[cfg(feature = "media")]
             $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
+            #[cfg(feature = "media")]
             $vis surfaces_building: Option<rune_media::native_surface::Building>,
             $vis pipeline: wgpu::RenderPipeline,
             $vis format: wgpu::TextureFormat,
@@ -291,7 +298,6 @@ macro_rules! def_renderer {
             $vis globals: wgpu::Buffer,
             $vis atlas: wgpu::Texture,
             $vis uber: variant::Uber,
-            $vis lcd: variant::Lcd,
             $vis pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
             $vis pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
             $vis kinds: Vec<RunKind>,
@@ -303,7 +309,6 @@ macro_rules! def_renderer {
             $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
-            $vis compact_glyphs: draw::compact_glyph::CompactGlyphState,
             #[cfg(any(test, feature = "test-hooks"))]
             $vis compact_glyphs_enabled: bool,
             $vis count: u32,
@@ -406,6 +411,7 @@ impl Renderer {
     pub fn set_srgb_blend(&mut self, enabled: bool) {
         let old_layer_fmt = self.layer_format();
         self.srgb_blend = enabled;
+        #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(enabled);
         }
@@ -448,9 +454,11 @@ impl Renderer {
     #[doc(hidden)]
     pub fn set_layer_scroll_fade_blurs(&mut self, blurs: &[LayerScrollFadeBlurDraw]) {
         self.layers.pending_scroll_fade_blurs.clear();
-        self.layers
-            .pending_scroll_fade_blurs
-            .extend_from_slice(blurs);
+        self.layers.pending_scroll_fade_blurs.extend_from_slice(blurs);
+    }
+    #[doc(hidden)]
+    pub fn set_layer_drop_shadows(&mut self, shadows: &[LayerDropShadowDraw]) {
+        self.layers.pending_drop_shadows.clear(); self.layers.pending_drop_shadows.extend_from_slice(shadows);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {

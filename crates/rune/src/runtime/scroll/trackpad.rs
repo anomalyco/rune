@@ -450,6 +450,7 @@ impl RuntimeCore {
                 };
                 if in_bounds {
                     *self.pointer.touch_scroll_mut() = None;
+                    self.paint.pixel_snap.settle_rigid(id);
                 }
             }
             Some((id, horizontal)) => {
@@ -464,6 +465,11 @@ impl RuntimeCore {
                         }
                     }
                     *self.pointer.touch_scroll_mut() = None;
+                    if self.reduced_motion || self.settled || !self.scroll.trackpad_momentum() {
+                        self.paint.pixel_snap.snap_rigid(id);
+                    } else {
+                        self.paint.pixel_snap.settle_rigid(id);
+                    }
                 }
                 if self.scroll.trackpad_state().panning() == Some((id, horizontal)) {
                     *self.scroll.trackpad_mut() = State::Idle;

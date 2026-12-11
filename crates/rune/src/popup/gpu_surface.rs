@@ -169,9 +169,11 @@ impl PopupGpuSurface {
             frame_callback_paced: opts.frame_callback_paced,
             wide_color: false,
             wide_color_blend: crate::WideColorBlend::Linear,
+            wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
             frame_latency: crate::window::frame_latency(None),
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_shaders: &[],
         };
         let wants_translucent = opts.translucent;
         let label = opts.surface_label;

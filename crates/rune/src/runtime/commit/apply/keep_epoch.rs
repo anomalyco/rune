@@ -53,10 +53,10 @@ fn same_node_rare(
     b: &crate::cold::Cold<crate::runtime::types::NodeRare>,
 ) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.input.is_none() && a.live.is_empty() && a.live_placeholder.is_none();
+        return a.input.is_none() && a.live.is_empty() && a.retired_size_frac == 0 && a.live_placeholder.is_none();
     }
     let crate::runtime::types::NodeRare {
-        custom_role, input, trace_name, trace_namespace, ride_bottom, live, run_layout,
+        custom_role, input, trace_name, trace_namespace, ride_bottom, live, retired_size_frac, run_layout,
         tabular_layout, live_text_seen, live_placeholder, looping, loop_times, frame_motion,
         opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant,
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
@@ -72,6 +72,8 @@ fn same_node_rare(
         && input.is_none()
         && a.live.is_empty()
         && live.is_empty()
+        && a.retired_size_frac == 0
+        && *retired_size_frac == 0
         && a.live_placeholder.is_none()
         && live_placeholder.is_none()
         && a.custom_role == *custom_role
@@ -130,7 +132,7 @@ fn same_node_cold(
 ) -> bool {
     if crate::runtime::types::NodeColdSlot::cold_ptr_eq(a, b) {
         return a.rare.get().is_none_or(|r| {
-            r.input.is_none() && r.live.is_empty() && r.live_placeholder.is_none()
+            r.input.is_none() && r.live.is_empty() && r.retired_size_frac == 0 && r.live_placeholder.is_none()
         });
     }
     let NodeCold {

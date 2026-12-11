@@ -67,20 +67,30 @@ fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> bool {
                 prev.group,
             ],
         )
-        || !f32_slice_bits_eq(&cur.clip, &prev.clip)
-        || !f32_slice_bits_eq(&cur.paint_clip, &prev.paint_clip)
         || !f32_slice_bits_eq(&cur.rigid, &prev.rigid)
+    {
+        return false;
+    }
+    let cur_clips = rt.paint.inh_clips_of(cur);
+    let prev_clips = k.prev_inh_clips_of(prev);
+    if !f32_slice_bits_eq(&cur_clips.0, &prev_clips.0)
+        || !f32_slice_bits_eq(&cur_clips.1, &prev_clips.1)
     {
         return false;
     }
     let cur_cold = rt.paint.inh_cold_of(cur);
     let prev_cold = prev_inh_cold_of(k, prev);
-    if cur_cold != prev_cold {
+    if !cur_cold.eq_sans_clip_spill(prev_cold) {
+        return false;
+    }
+    if cur_cold.snap_layer != 0 && !rt.paint.pixel_snap.layer_steady(cur_cold.snap_layer) {
         return false;
     }
     // Also compare bit-hashed `inh_keys` so signed-zero (`-0.0` vs `+0.0`) float fields in
     // `InhCold` match bit-for-bit.
-    if inh_keys(cur, cur_cold, cur.cold == 0) != inh_keys(prev, prev_cold, prev.cold == 0) {
+    if inh_keys(cur, cur_cold, cur_cold.is_default_sans_clip_spill(), cur_clips)
+        != inh_keys(prev, prev_cold, prev_cold.is_default_sans_clip_spill(), prev_clips)
+    {
         return false;
     }
     if rt.tree.has_sticky {
@@ -242,8 +252,7 @@ impl RuntimeCore {
             || k.recs.len() != n
             || k.shift.len() != n
             || k.old.len() != n
-            || k.clean.len() != n
-            || (k.has_lifted && k.lifted_excl.len() != n)
+            || k.scan_flags.len() != n
             || (tree_order && paint_order.len() != n)
         {
             return (0, 0, false);
@@ -261,6 +270,9 @@ impl RuntimeCore {
             custom_limit = custom_limit.min(d.layer_instance as usize);
         }
         for d in &self.paint.layer_scroll_fade_blurs {
+            custom_limit = custom_limit.min(d.layer_instance as usize);
+        }
+        for d in &self.paint.layer_drop_shadows {
             custom_limit = custom_limit.min(d.layer_instance as usize);
         }
         for d in &self.paint.backdrop_filters {
@@ -288,7 +300,7 @@ impl RuntimeCore {
             if k.has_lifted && is_lifted_root(i) {
                 break;
             }
-            if tree_order && paint_order[i] != i {
+            if tree_order && paint_order[i] as usize != i {
                 break;
             }
             let o_raw = k.old[i];
@@ -330,9 +342,9 @@ impl RuntimeCore {
                 custom_limit,
             ) && (!tree_order
                 || !has_non_lifted_reorder
-                || paint_order[i..end].iter().copied().eq(i..end));
+                || paint_order[i..end].iter().map(|&idx| idx as usize).eq(i..end));
             if keep_copy_ok {
-                debug_assert!(!tree_order || paint_order[i..end].iter().copied().eq(i..end));
+                debug_assert!(!tree_order || paint_order[i..end].iter().map(|&idx| idx as usize).eq(i..end));
                 if (now_shift.flags & shift::HAS_LAYER) != 0 {
                     prefix_has_layers = true;
                 }
@@ -348,7 +360,7 @@ impl RuntimeCore {
                 break;
             }
             if (k.has_lifted && is_lifted_root(i + 1))
-                || (tree_order && paint_order[i + 1] != i + 1)
+                || (tree_order && paint_order[i + 1] as usize != i + 1)
             {
                 break;
             }
@@ -444,8 +456,8 @@ impl RuntimeCore {
     ) -> bool {
         let k = &self.paint.keep;
         if end - i != was_end - o
-            || !k.clean[i]
-            || (k.has_lifted && k.lifted_excl[i])
+            || !k.scan_flag(i, SCAN_CLEAN)
+            || (k.has_lifted && k.scan_flag(i, SCAN_LIFTED_EXCL))
             || !now.keep
             || !was.keep
             || now.id != was.id

@@ -349,7 +349,7 @@ fn classify_node_flags(
         vc_scale = hs || gs;
         vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_radius.is_some() || vc.hover_brightness.is_some();
         vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
-        if vc.pixels.is_some() { bits |= F_LIVE_PIXELS; }
+        if vc.pixels.is_some() || vc.shader.as_ref().is_some_and(|s| s.has_textures()) { bits |= F_LIVE_PIXELS; }
         if vc.shape_builder.as_ref().is_some_and(|sb| sb.is_versioned()) {
             versioned_shape_nodes.push(node_idx);
         }
@@ -531,6 +531,7 @@ impl RuntimeCore {
         self.tree.has_paint_order = (bits & F_PAINT_ORDER) != 0;
         self.tree.has_above = (bits & F_ABOVE) != 0;
         self.tree.has_portal = !self.tree.input_indices.portal_roots.is_empty();
+        self.tree.has_fade_stops = fade_stops.is_some();
         self.tree.fade_stops = fade_stops.unwrap_or([0.0; 2]);
         (bits & F_LOOP) != 0
     }
@@ -607,6 +608,13 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn prune_exited(&mut self) {
+        let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let mut present_unchanged = self.commit.apply_scratch.prev_summary.matches(
+            self.tree.nodes_gen(),
+            old_present_len,
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        );
         // Fills last commit's spare buffer and keeps this one as the next spare: a few thousand
         // nodes would otherwise grow a fresh Vec, megabytes, on every frame a node exits.
         self.nodes_replaced();
@@ -620,13 +628,21 @@ impl RuntimeCore {
         self.tree.node_index.rebuild(old.len());
         for (old_idx, mut n) in old.drain(..).enumerate() {
             if !self.scene.contains(n.id) {
+                if old_idx < old_present_len {
+                    present_unchanged = false;
+                }
                 self.hover_pruned(&n);
                 self.motion.remove_reveal(n.id);
                 self.motion.retreating_shadows.remove(&n.id);
                 continue;
             }
-            n.set_parent(n.parent().and_then(|p| remap[p]));
+            let old_parent = n.parent();
+            let new_parent = old_parent.and_then(|p| remap[p]);
+            n.set_parent(new_parent);
             let idx = self.tree.nodes.len();
+            if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
+                present_unchanged = false;
+            }
             remap[old_idx] = Some(idx);
             self.tree.node_index.insert(n.id, idx);
             self.tree.nodes.push(n);
@@ -636,7 +652,18 @@ impl RuntimeCore {
         remap.clear();
         self.commit.apply_scratch.remap = remap;
         self.tree.prune_exit_slots();
-        self.prune_detached_tables(false);
+        if present_unchanged && self.commit.memo.present_len == old_present_len {
+            self.commit.apply_scratch.prev_summary.mark_valid(
+                self.tree.nodes_gen(),
+                old_present_len,
+                self.tree.nodes.len(),
+                self.tree.nodes.as_ptr() as usize,
+            );
+            self.prune_detached_tables_from_summary(false, old_present_len);
+        } else {
+            self.commit.apply_scratch.prev_summary.invalidate();
+            self.prune_detached_tables(false);
+        }
         if !self.paint.layer_paint_order().is_empty() || !self.tree.exit_slots.is_empty() || !self.motion.flying.is_empty() || self.tree.has_sticky || self.tree.has_raise || self.tree.has_paint_order || self.tree.has_above || self.tree.has_portal { self.update_layer_paint_order(); }
         self.refresh_modal_index();
         // A removed element's live sources (a `Pixels` stream) stop waking this window.

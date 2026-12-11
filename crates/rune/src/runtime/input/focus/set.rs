@@ -265,7 +265,8 @@ impl RuntimeCore {
         let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
-        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app));
+        let had_empty_preedit = moved && std::mem::take(&mut self.edit.ime_empty_preedit);
+        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app) || had_empty_preedit);
         // A field left mid-composition keeps what it showed, as a browser's does (Tab the input
         // method let through, a click on another control, `Tx::focus`).
         if had_composition && self.focused_input().is_some() {
@@ -408,16 +409,12 @@ impl RuntimeCore {
                     self.on_focus_moved_keymap();
                     self.cancel_pending_pastes();
                     self.ime_area = None;
-                    // Only ask the host to cancel/restart IME when leaving an active composition,
-                    // on Android (InputMethodManager caches the prior field's buffer), or on
-                    // Linux/Unix (Wayland `zwp_text_input_v3` requires disable/enable/commit on
-                    // field-to-field focus moves even when idle).
-                    if had_composition
-                        || cfg!(any(
-                            target_os = "android",
-                            all(unix, not(target_os = "macos"), not(target_os = "ios")),
-                        ))
-                    {
+                    // Only ask the host to cancel/restart IME when leaving an active composition
+                    // or on Android (InputMethodManager caches the prior field's buffer). On Linux
+                    // (Wayland `zwp_text_input_v3` and X11 XIM), toggling disable/enable on an
+                    // idle field-to-field focus move deactivates fcitx5 and resets the active
+                    // input method back to the default layout.
+                    if had_composition || cfg!(target_os = "android") {
                         self.edit.ime_reset = true;
                     }
                     self.edit.caret_blink.activity();

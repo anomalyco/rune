@@ -140,7 +140,7 @@ impl Renderer {
             && self.layers.plan_is_empty()
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
-            && self.surfaces.as_ref().is_none_or(|s| s.draws_nothing())
+            && !self.has_active_surfaces()
             && chrome::validate_live_chrome_quads(plan, &self.kinds)
     }
 
@@ -170,7 +170,7 @@ impl Renderer {
             && self.layers.plan_is_empty()
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
-            && self.surfaces.as_ref().is_none_or(|s| s.draws_nothing())
+            && !self.has_active_surfaces()
     }
 
     /// Uploads `[prefix, raw_retained_instances, suffix]` once into `self.instances`, batches once,
@@ -245,7 +245,7 @@ impl Renderer {
         if !self.layers.plan_is_empty()
             || !self.effects.is_empty()
             || self.has_backdrop_blur()
-            || self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing())
+            || self.has_active_surfaces()
         {
             self.disarm_pose();
             return false;

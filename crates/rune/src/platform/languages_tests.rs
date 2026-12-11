@@ -114,3 +114,91 @@ fn windows_preferred_languages_queries_profile_and_ui_apis() {
     assert_eq!(system_languages(), expected);
     assert_eq!(cached(), expected.as_slice());
 }
+
+#[test]
+fn android_per_app_and_system_locale_merging_deduplicates_preserving_order() {
+    assert_eq!(
+        parse_bcp47_tag_list(" de-DE , , en-US , de-DE "),
+        vec!["de-DE", "en-US"],
+    );
+    assert_eq!(
+        merge_bcp47_tag_lists("fr, en-US", "de-DE, en-US, fr, es-ES"),
+        vec!["fr", "en-US", "de-DE", "es-ES"],
+    );
+    assert_eq!(
+        merge_bcp47_tag_lists("", "de-DE, en-US"),
+        vec!["de-DE", "en-US"],
+    );
+    assert_eq!(
+        merge_bcp47_tag_lists("fr-FR", ""),
+        vec!["fr-FR"],
+    );
+}
+
+#[test]
+fn android_platform_languages_syncs_shared_store_and_runtime_cx_locale_live() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let _guard = ANDROID_LANGUAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_android_languages();
+
+    // Before first Android host sync, platform resolution falls back to POSIX vars.
+    assert_eq!(
+        android_platform_languages(|| vec!["en-GB".into()]),
+        vec!["en-GB"],
+    );
+
+    // Initial launch: device set to de-DE, en-US (no per-app override).
+    let initial = set_android_languages_from_tags("de-DE,en-US");
+    assert_eq!(initial, vec!["de-DE", "en-US"]);
+    assert_eq!(
+        android_platform_languages(|| vec!["fallback".into()]),
+        vec!["de-DE", "en-US"],
+    );
+    assert_eq!(
+        rune_core::languages::android_languages(),
+        Some(vec!["de-DE".into(), "en-US".into()]),
+    );
+
+    #[derive(Default)]
+    struct Seen {
+        langs: RefCell<Vec<String>>,
+        locale: RefCell<Option<String>>,
+    }
+
+    fn capture_view(s: &Rc<Seen>, cx: &mut crate::Cx<Rc<Seen>>) -> crate::El {
+        *s.langs.borrow_mut() = cx.system_languages().to_vec();
+        *s.locale.borrow_mut() = cx.locale().map(str::to_owned);
+        crate::col().size(200.0, 80.0)
+    }
+
+    let seen = Rc::new(Seen::default());
+    let mut rt = crate::Runtime::new(Rc::clone(&seen), capture_view, (200.0, 80.0), crate::Env::default());
+    rt.core_mut().sync_os_languages_with(|| android_platform_languages(Vec::new));
+    rt.frame(0.0);
+    assert_eq!(*seen.langs.borrow(), vec!["de-DE", "en-US"]);
+    assert_eq!(seen.locale.borrow().as_deref(), Some("de-DE"));
+
+    // Live per-app language change to fr (ahead of de-DE, en-US) without restart.
+    let per_app = set_android_languages_from_tags("fr,de-DE,en-US,fr");
+    assert_eq!(per_app, vec!["fr", "de-DE", "en-US"]);
+    assert_eq!(
+        rune_core::languages::android_languages(),
+        Some(vec!["fr".into(), "de-DE".into(), "en-US".into()]),
+    );
+    assert!(rt.core_mut().sync_os_languages_with(|| android_platform_languages(Vec::new)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*seen.langs.borrow(), vec!["fr", "de-DE", "en-US"]);
+    assert_eq!(seen.locale.borrow().as_deref(), Some("fr"));
+
+    // Clearing per-app language back to system default restores de-DE first.
+    let restored = set_android_languages_from_tags("de-DE,en-US");
+    assert_eq!(restored, vec!["de-DE", "en-US"]);
+    assert!(rt.core_mut().sync_os_languages_with(|| android_platform_languages(Vec::new)));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(*seen.langs.borrow(), vec!["de-DE", "en-US"]);
+    assert_eq!(seen.locale.borrow().as_deref(), Some("de-DE"));
+
+    clear_android_languages();
+}

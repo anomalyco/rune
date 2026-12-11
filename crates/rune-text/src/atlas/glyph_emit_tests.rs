@@ -134,3 +134,23 @@ fn set_ink_spans_overlap_path_scales_linearly() {
         "doubling overlapping ink spans should scale ~2x, not ~4x (s200={s200}, s400={s400})"
     );
 }
+
+#[test]
+fn place_and_atlas_quad_canonicalize_negative_zero_y() {
+    let glyph = AtlasGlyph::new(0, 1, 1, 8, 10, 0, 0, false);
+    for skia in [false, true] {
+        let ([fx_rest, fy_rest], sub_rest) = place([0.0, -0.25], 16.0, [0.0, 0.0], skia);
+        let ([fx_neg, fy_neg], sub_neg) = place([0.0, -0.25], 16.0, [0.0, -0.05], skia);
+        assert_eq!(fx_rest.to_bits(), fx_neg.to_bits());
+        assert_eq!(fy_rest.to_bits(), 0.0f32.to_bits());
+        assert_eq!(fy_neg.to_bits(), 0.0f32.to_bits());
+        assert_eq!(sub_rest, sub_neg);
+
+        let q_rest = atlas_quad(glyph, fx_rest, fy_rest, 0, 0);
+        let q_neg = atlas_quad(glyph, fx_neg, fy_neg, 0, 0);
+        assert_eq!(q_rest.rect.map(f32::to_bits), q_neg.rect.map(f32::to_bits));
+        assert_eq!(q_neg.rect[1].to_bits(), 0.0f32.to_bits());
+    }
+    let q_direct = atlas_quad(glyph, 0.0, -0.0, 0, 0);
+    assert_eq!(q_direct.rect[1].to_bits(), 0.0f32.to_bits());
+}

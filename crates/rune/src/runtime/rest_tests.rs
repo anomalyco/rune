@@ -471,7 +471,6 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops() {
     use crate::pixels::{Backing, Pixels};
@@ -753,11 +752,8 @@ fn runtime_rest_evicts_offscreen_text_quads_and_keeps_visible_text_warm() {
     assert!(quads_before >= 10, "expected top + scrolled paragraphs cached, got {quads_before}");
 
     // Active soft trim_unused() keeps off-screen mounted text quads warm while scrolling.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        rt.core_mut().trim_unused();
-        assert_eq!(rt.paint.text_quads.len(), quads_before);
-    }
+    rt.core_mut().trim_unused();
+    assert_eq!(rt.paint.text_quads.len(), quads_before);
 
     let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
 
@@ -826,7 +822,7 @@ fn runtime_rest_preserves_visible_glyph_cache_after_paint_keep_and_text_quads_fr
     // Trigger an unrelated visual change so glyph_cache.frame advances while every visible
     // paragraph is served from PaintKeep / TextQuads without calling GlyphCache.
     let flat_before_tick = rt.text.glyph_cache.flattened;
-    rt.update(|s, _| s.badge = true);
+    rt.update(|s, tx| { s.badge = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.text.glyph_cache.flattened, flat_before_tick,

@@ -80,7 +80,7 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn keys_lost(&mut self) {
-        self.core_mut().keys_lost();
+        self.with_scoped_driver(|core, app| core.keys_lost(app));
     }
 
     #[inline(always)]
@@ -134,6 +134,10 @@ impl<S: 'static> Runtime<S> {
     }
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
         self.core().layer_scroll_fade_blurs()
+    }
+    #[inline]
+    pub(crate) fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] {
+        self.core().layer_drop_shadows()
     }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.core().backdrop_filters()

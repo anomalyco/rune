@@ -86,8 +86,18 @@ impl El {
         self.handlers.key_layer_up = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
         self
     }
+    #[inline]
+    fn modal_mut(&mut self) -> Option<&mut ModalSpec> {
+        if !self.handlers.get().is_some_and(|h| h.rare.get().is_some_and(|r| r.modal.is_some())) {
+            return None;
+        }
+        self.handlers
+            .get_mut_if_some()
+            .and_then(|h| h.rare.get_mut_if_some())
+            .and_then(|r| r.modal.as_mut())
+    }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.outside = enabled; }
+        if let Some(m) = self.modal_mut() { m.outside = enabled; }
         self
     }
     /// Dismiss this modal on a non-momentum wheel event outside its scope and route that wheel
@@ -110,7 +120,7 @@ impl El {
     ///     .modal_wheel_outside(true);
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.wheel_outside = enabled; }
+        if let Some(m) = self.modal_mut() { m.wheel_outside = enabled; }
         self
     }
     /// Override whether a secondary press (right-click) outside this dismissible modal reposts
@@ -137,7 +147,7 @@ impl El {
     ///     .modal_secondary_repost(true);
     /// ```
     pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+        if let Some(m) = self.modal_mut() {
             m.secondary_repost = Some(repost);
         }
         self
@@ -149,7 +159,7 @@ impl El {
     /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
     /// back to whole-window isolation. Ignored on non-modals.
     pub fn modal_scope(mut self, host: impl Into<String>) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+        if let Some(m) = self.modal_mut() {
             let key = host.into();
             m.scope = (!key.is_empty()).then_some(key);
         }

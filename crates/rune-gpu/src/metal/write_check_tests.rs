@@ -10,6 +10,7 @@ use super::write_check::{
 fn rgba(layers: u32) -> Target {
     Target {
         format: TextureFormat::Rgba8Unorm,
+        compact_xr: false,
         dimension: TextureDimension::D2,
         size: Extent3d { width: 64, height: 32, depth_or_array_layers: layers },
         mips: 3,
@@ -482,7 +483,7 @@ fn spans_match_wgpu_types_copy_info() {
         let (bw, bh) = format.block_dimensions();
         let block = format.block_copy_size(None).unwrap();
         for dimension in [TextureDimension::D2, TextureDimension::D3] {
-            let target = Target { format, dimension, size: Extent3d { width: 64, height: 40, depth_or_array_layers: 6 }, mips: 1, samples: 1 };
+            let target = Target { format, compact_xr: false, dimension, size: Extent3d { width: 64, height: 40, depth_or_array_layers: 6 }, mips: 1, samples: 1 };
             for (w, h) in [(1, 1), (2, 3), (5, 1), (3, 8)] {
                 let dense = w * block;
                 for depth in 1..=3 {
@@ -656,4 +657,31 @@ fn texture_copies_match_wgpu_core() {
     assert_eq!(check_texture_copy(Place { aspect: TextureAspect::StencilOnly, ..at(0, 0, 0, 0) }, at(0, 0, 0, 1), false, size(4, 4, 1)), Err(WriteError::Aspect));
     assert_eq!(check_texture_copy(Place { usage: T::COPY_DST, ..at(0, 0, 0, 0) }, at(0, 0, 0, 1), false, size(4, 4, 1)), Err(WriteError::Usage));
     assert_eq!(check_texture_copy(at(0, 0, 0, 0), Place { usage: T::COPY_SRC | T::TEXTURE_BINDING, ..at(0, 0, 0, 1) }, false, size(4, 4, 1)), Err(WriteError::Usage));
+}
+
+#[test]
+fn compact_xr_texel_and_texture_copy_checks_use_four_bytes_per_pixel() {
+    let xr = Target {
+        format: TextureFormat::Rgba16Float,
+        compact_xr: true,
+        dimension: TextureDimension::D2,
+        size: Extent3d { width: 64, height: 4, depth_or_array_layers: 1 },
+        mips: 1,
+        samples: 1,
+    };
+    let f16 = Target { compact_xr: false, ..xr };
+    let place = |target| Place { target, usage: T::COPY_SRC | T::COPY_DST, mip: 0, aspect: TextureAspect::All, origin: Origin3d::ZERO };
+    // 64 px * 4 B/px = 256 bytes/row: valid for BGR10_XR*, rejected for 8 B/px Rgba16Float.
+    let buf = BufferSide { size: 1024, usage: B::COPY_DST };
+    let lay = layout(0, Some(256), None);
+    let span = check_texel_copy(place(xr), Direction::TextureToBuffer, buf, lay, size(64, 4, 1)).unwrap().unwrap();
+    assert_eq!(span.row(), 256);
+    assert_eq!(span.bytes(), 0..1024);
+    assert_eq!(
+        check_texel_copy(place(f16), Direction::TextureToBuffer, buf, lay, size(64, 4, 1)),
+        Err(WriteError::BytesPerRow),
+    );
+    // Copying directly between 4 B/px XR10 and 8 B/px Float16 is rejected cleanly.
+    assert_eq!(check_texture_copy(place(xr), place(f16), false, size(4, 4, 1)), Err(WriteError::Formats));
+    assert_eq!(check_texture_copy(place(xr), place(xr), false, size(4, 4, 1)), Ok(true));
 }

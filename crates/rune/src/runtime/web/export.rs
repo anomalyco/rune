@@ -169,6 +169,15 @@ impl RuntimeCore {
         true
     }
 
+    #[inline]
+    fn export_style(&self, i: usize) -> Style {
+        let mut style = self.commit.layout.style(self.tree.nodes[i].taffy).to_style();
+        if i == 0 && let Some(h) = self.commit.root_authored_height() {
+            style.size.height = h;
+        }
+        style
+    }
+
     /// Exports an inert layout-only spacer as a non-interactive `aria-hidden="true"` box carrying
     /// its authored layout and paint CSS so sibling flex/grid geometry matches the live frame.
     fn export_inert_spacer(
@@ -180,7 +189,7 @@ impl RuntimeCore {
     ) -> ExportNode {
         let n = &self.tree.nodes[i];
         let tag = if inline { "span" } else { "div" };
-        let style = self.commit.layout.style(n.taffy).to_style();
+        let style = self.export_style(i);
         let mut decls = css::layout(&style, root_box);
         let [x0, y0, x1, y1] = n.target;
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
@@ -272,7 +281,7 @@ impl RuntimeCore {
     fn export_input_placeholder(&self, i: usize, depth: usize, inline: bool, root_box: css::RootBox) -> ExportNode {
         let n = &self.tree.nodes[i];
         let tag = if inline { "span" } else { "div" };
-        let style = self.commit.layout.style(n.taffy).to_style();
+        let style = self.export_style(i);
         let mut decls = css::layout(&style, root_box);
         let fallback_h = if !matches!(root_box, css::RootBox::Child) {
             None
@@ -464,7 +473,7 @@ impl RuntimeCore {
         } else {
             Cow::Owned(attrs)
         };
-        let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), root_box);
+        let mut decls = css::layout(&self.export_style(i), root_box);
         let [x0, y0, x1, y1] = n.target;
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
         if let Some(spec) = n.text_spec().filter(|t| !t.redacted && !n.is_secure()) {
@@ -524,7 +533,7 @@ fn is_layout_only_node(n: &Node) -> bool {
                 && c.shape.is_none()
                 && c.shape_builder.is_none()
                 && c.icon.is_none()
-                && c.surface.is_none()
+                && !c.has_surface()
                 && c.grid.is_none()
                 && c.dot_cycle.is_none()
         })

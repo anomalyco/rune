@@ -324,9 +324,13 @@ impl XMotion {
                 curve.follow(*offset);
                 if curve.target() > max { curve.retarget(max, scale); }
                 if land_wheel { curve.advance(f64::INFINITY, false) } else { curve.advance(f64::from(dt), catch_up) }
-                *offset = scroll_wheel::on_grid_or_end(curve.value(), max, scale);
-                curve.applied(*offset);
                 let done = curve.done();
+                *offset = if done {
+                    scroll_wheel::on_grid_or_end(curve.value(), max, scale)
+                } else {
+                    curve.value().clamp(0.0, max)
+                };
+                curve.applied(*offset);
                 *self = if done { XMotion::Rest } else { XMotion::Wheel(curve) };
                 (!done, crate::ScrollSource::Direct, true)
             }

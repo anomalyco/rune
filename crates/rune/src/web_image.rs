@@ -117,7 +117,7 @@ impl El {
 
     fn set_web_image(mut self, url: String, fit: Option<crate::SurfaceFit>) -> Self {
         let valid = crate::open_url::check_image_url(&url).ok();
-        if valid.is_some() || !self.vis.cold.is_empty() {
+        if valid.is_some() || self.vis.cold.web_image.is_some() {
             let cold = self.vis.cold_mut();
             cold.web_image = valid.map(|u| Rc::new(WebImage { url: Arc::from(u), fit }));
             if cold.web_image.is_some() {

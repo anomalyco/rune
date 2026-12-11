@@ -1,7 +1,11 @@
 //! Async pipeline preparation on the web:
-//! - WebGPU (`pipelines.js`): a stand-in renderer is made while the device's pipeline creation is
-//!   diverted to `createRenderPipelineAsync`; the real one, made once those are in, finds them
-//!   compiled.
+//! - WebGPU (`pipelines.js`): Pass 1 diverts `createRenderPipeline` to `createRenderPipelineAsync`
+//!   under `without_pipeline_cache` (so stand-in pipelines never enter `DevicePipelineCache`) and
+//!   drops the discovery scaffold immediately before awaiting. Pass 2 replays the exact
+//!   `GPUShaderModule`s, layouts, and async-compiled `GPURenderPipeline`s into
+//!   `DevicePipelineCache` via `Renderer::try_new` and drops the warmup scaffold immediately, so
+//!   the real renderer (and shared-device islands) hit `DevicePipelineCache` with zero duplicate
+//!   WGSL->MSL compilation on Safari/WebKit and zero duplicate throwaway renderer retention.
 //! - WebGL2 (`KHR_parallel_shader_compile`): enables deferred linking on `wgpu_hal::gles::Device`,
 //!   constructs the real `Renderer` once (because `wgpu-hal::gles` keys `program_cache` on
 //!   monotonic `ShaderId`), turns deferred linking back off, polls `COMPLETION_STATUS_KHR` across
@@ -18,34 +22,96 @@ extern "C" {
     fn can_divert(device: &JsValue) -> bool;
     fn divert(device: &JsValue) -> JsValue;
     fn settle(diverted: &JsValue) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = beginReplay)]
+    fn begin_replay(diverted: &JsValue, pipelines: &JsValue) -> bool;
+    #[wasm_bindgen(js_name = replayMissed)]
+    fn replay_missed(diverted: &JsValue) -> bool;
+    #[wasm_bindgen(js_name = endReplay)]
+    fn end_replay(diverted: &JsValue);
 }
 
-/// Kept until the real renderer is made: the stand-in renderer and the compiled pipelines, which
-/// the browser's cache holds only while they live.
-pub(super) struct Warmed {
-    _renderer: Renderer,
-    _pipelines: JsValue,
+/// Marker returned by [`warm`] once async pipelines have been installed into
+/// `DevicePipelineCache`. Holds no duplicate `Renderer` or JS pipeline array: the compiled
+/// `wgpu::RenderPipeline`s and `GPUShaderModule`s live in `DevicePipelineCache` until the
+/// `wgpu::Device` is dropped or lost.
+pub(super) struct Warmed;
+
+struct HookGuard<'a> {
+    diverted: &'a JsValue,
+    active: bool,
+}
+
+impl Drop for HookGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            end_replay(self.diverted);
+        }
+    }
 }
 
 /// Whether this browser's WebGPU compiles pipelines asynchronously, so asking for the GPU early
 /// doesn't hold the page's frames.
 pub(super) fn browser_compiles_async() -> bool { compiles_async() }
 
-/// A renderer for `format` made with the device's pipeline creation diverted, once the browser
-/// has compiled every pipeline it asked for. None where it can't (WebGL2, no async compile).
+/// Resolves the render target format `gpu_side` will use for `surface` directly from
+/// `surface.get_capabilities(&gpu.adapter)`, requiring no measured canvas size so
+/// `Start::GpuFirst` pages and newly spawned islands can warm pipelines before `start_app`.
+pub(super) fn surface_render_format(
+    gpu: &crate::render::Gpu,
+    surface: &wgpu::Surface<'static>,
+    srgb_blend: bool,
+) -> Option<wgpu::TextureFormat> {
+    let caps = surface.get_capabilities(&gpu.adapter);
+    let preferred = *caps.formats.first()?;
+    let backend = gpu.adapter.get_info().backend;
+    Some(super::web_math::select_surface_formats(preferred, &caps.formats, backend, srgb_blend).render)
+}
+
+/// Compiles the renderer's WebGPU pipelines asynchronously for `format` and installs the exact
+/// compiled `GPUShaderModule`s, layouts, and `wgpu::RenderPipeline`s into `DevicePipelineCache`,
+/// dropping the temporary warmup scaffold immediately. Returns `None` when async compilation is
+/// unsupported or any async pipeline failed (leaving `DevicePipelineCache` untouched).
 pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Warmed> {
     let js: &JsValue = device.as_webgpu()?.as_ref();
     if !can_divert(js) { return None; }
     let diverted = divert(js);
-    // `divert` returns a throwaway unlabeled `rgba8unorm` stand-in pipeline for every
-    // `createRenderPipeline` call; bypass the per-device pipeline cache so those stand-ins
-    // cannot poison the real renderer (or shared-device web islands) built after `settle`.
-    let built = crate::render::without_pipeline_cache(|| Renderer::try_new(device, format));
-    // Always settle synchronously so `device.createRenderPipeline` is deleted even if `try_new` failed.
+    let mut divert_guard = HookGuard { diverted: &diverted, active: true };
+    // Pass 1 (diverted): discover every shader module and pipeline descriptor `Renderer::try_new`
+    // asks for while `divert` routes `createRenderPipeline` to `createRenderPipelineAsync` and
+    // returns a tiny stand-in. Bypass `DevicePipelineCache` during Pass 1 so stand-ins can never
+    // enter the cache.
+    let discovered = crate::render::without_pipeline_cache(|| Renderer::try_new(device, format));
+    // Always settle synchronously so temporary hooks on `device` are removed before awaiting.
     let settled = settle(&diverted);
-    let renderer = built.ok()?;
+    divert_guard.active = false;
+    drop(divert_guard);
+    // Drop the discovery scaffold (atlases, buffers, stand-in pipelines) immediately before awaiting.
+    let discovered = discovered.ok()?;
+    drop(discovered);
     let pipelines = wasm_bindgen_futures::JsFuture::from(settled).await.ok()?;
-    Some(Warmed { _renderer: renderer, _pipelines: pipelines })
+    // Pass 2 (replay): run `Renderer::try_new` with `DevicePipelineCache` enabled while
+    // `begin_replay` hands back the exact `GPUShaderModule`s, layouts, and async-compiled
+    // `GPURenderPipeline`s from Pass 1, then drop the warmup scaffold immediately so only the
+    // cached immutable shaders/layouts/pipelines remain in `DevicePipelineCache`.
+    if !begin_replay(&diverted, &pipelines) {
+        return None;
+    }
+    let replay_guard = HookGuard { diverted: &diverted, active: true };
+    let populated = Renderer::try_new(device, format);
+    let missed = replay_missed(&diverted);
+    drop(replay_guard);
+    if missed {
+        drop(populated);
+        // Never leave a stand-in or unvalidated pipeline in `DevicePipelineCache`: evict so the
+        // real `Renderer::try_new` builds and validates pipelines through error scopes cleanly.
+        if let Some(cache) = crate::render::pipelines::cache::for_device(device) {
+            cache.evict();
+        }
+        return None;
+    }
+    let populated = populated.ok()?;
+    drop(populated);
+    Some(Warmed)
 }
 
 /// Result of preparing a WebGL2 `Renderer` with `KHR_parallel_shader_compile`.
@@ -203,8 +269,14 @@ pub(super) async fn warm_webgl2(
                     });
                 }
                 GlLinkEffect::BuildClassic => {
-                    web_sys::console::warn_1(
-                        &"rune: WebGL2 rejected Windfoil shader; falling back to Classic".into(),
+                    let msg = "WebGL2 rejected Windfoil shader; falling back to Classic";
+                    web_sys::console::warn_1(&format!("rune: {msg}").into());
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ShaderTextFallback,
+                        None,
+                        msg,
                     );
                     renderer = None;
                     if quitting.load(Ordering::Acquire) {

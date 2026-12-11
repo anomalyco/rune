@@ -56,12 +56,19 @@ impl Renderer {
     #[inline]
     fn compact_synced_for(&self, allow_compact: bool) -> bool {
         let effective = allow_compact && self.compact_glyphs_allowed();
-        match self.compact_glyphs.active() {
-            None => true,
-            Some(cg) => {
+        match &self.compact_glyphs {
+            draw::compact_glyph::CompactGlyphState::Active(cg) => {
                 cg.sync.is_synced()
                     && (effective || (cg.plan.is_empty() && cg.wide_skipped.is_empty()))
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            draw::compact_glyph::CompactGlyphState::Building(_) => !effective,
+            #[cfg(not(target_arch = "wasm32"))]
+            draw::compact_glyph::CompactGlyphState::ActiveBuilding { gpu, .. } => {
+                !effective && gpu.plan.is_empty() && gpu.wide_skipped.is_empty()
+            }
+            draw::compact_glyph::CompactGlyphState::Inactive(_)
+            | draw::compact_glyph::CompactGlyphState::Unsupported => true,
         }
     }
 
@@ -104,7 +111,9 @@ impl Renderer {
 
         let inst_buf = self.instances.buffer();
         for (span, scan) in dirty_spans {
-            if new_skipped.is_empty() {
+            if new_skipped.is_empty()
+                || draw::compact_glyph::should_coalesce_wide_span(span, &new_skipped)
+            {
                 image_fast::write_promoted_classified(
                     inst_buf,
                     staging,
@@ -155,8 +164,8 @@ impl Renderer {
         }
         flushed_ranges.clear();
 
-        if outcome.latch_unsupported {
-            self.compact_glyphs = draw::compact_glyph::CompactGlyphState::Unsupported;
+        if let Some(event) = outcome.deferred_event {
+            self.apply_compact_lifecycle_deferred(event);
         } else if let Some(cg) = self.compact_glyphs.active_mut() {
             prev_skipped.clear();
             cg.wide_skipped = new_skipped;
@@ -233,16 +242,17 @@ impl Renderer {
                             })
                     }
                     None => {
-                        compact_allowed
-                            && patched.iter().any(|&slot| {
-                                let i = slot as usize;
-                                instances
-                                    .get(i)
-                                    .is_some_and(draw::compact_glyph::affects_compact_plan)
-                                    || held_slice
+                        !self.compact_synced_for(allow_compact)
+                            || (compact_allowed
+                                && patched.iter().any(|&slot| {
+                                    let i = slot as usize;
+                                    instances
                                         .get(i)
                                         .is_some_and(draw::compact_glyph::affects_compact_plan)
-                            })
+                                        || held_slice
+                                            .get(i)
+                                            .is_some_and(draw::compact_glyph::affects_compact_plan)
+                                }))
                     }
                 }
             };
@@ -256,17 +266,13 @@ impl Renderer {
             let diff = {
                 let Baseline::Shadow {
                     instances: held,
-                    #[cfg(not(target_arch = "wasm32"))]
                     last_used,
                     ..
                 } = &mut self.uploads.baseline
                 else {
                     unreachable!()
                 };
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    *last_used = rune_core::time::now();
-                }
+                *last_used = rune_core::time::now();
                 if touches_compact {
                     block_hash::write_patched_slots_with(
                         held,
@@ -431,16 +437,12 @@ impl Renderer {
                 Baseline::Shadow {
                     instances: held,
                     held_paint,
-                    #[cfg(not(target_arch = "wasm32"))]
                     last_used,
                 },
                 true,
             ) => {
                 *held_paint = next_paint;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    *last_used = rune_core::time::now();
-                }
+                *last_used = rune_core::time::now();
                 let prev_len = held.len();
                 shadow_prev_len = Some(prev_len);
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
@@ -688,7 +690,6 @@ impl Renderer {
     pub fn last_instances(&self) -> Option<&[Instance]> {
         self.uploads.shadow_instances()
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn held_instances(&self, paint: u64, len: usize) -> Option<&[Instance]> {
         match &self.uploads.baseline {
             Baseline::Shadow {

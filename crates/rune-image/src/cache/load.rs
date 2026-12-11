@@ -93,6 +93,19 @@ impl ImageCache {
     /// assert_eq!(first.wait(), Ok([16, 16]));
     /// # }
     /// ```
+    /// Registers a caller-supplied block-compressed mip chain (`ASTC` LDR or `BC7`) under a
+    /// 32-byte content `key` without opening a file or expanding blocks to RGBA.
+    ///
+    /// Validation completes synchronously without spawning a decoder worker, and a live cache hit
+    /// for `key` returns immediately in O(1).
+    pub fn blocks(&self, key: ImageId, blocks: crate::Blocks) -> Image {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-blocks\0");
+        hash.update(&key);
+        let id = *hash.finalize().as_bytes();
+        self.request_lazy(id, || Input::Blocks(Box::new(blocks)))
+    }
+
     pub fn load_keyed(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-keyed\0");
@@ -246,6 +259,43 @@ impl ImageCache {
         let input = Input::Url(path.to_string_lossy().into_owned(), px);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let input = Input::File(path, px);
+        self.request(*hash.finalize().as_bytes(), input)
+    }
+
+    /// Like [`ImageCache::file`], but enforces caller-supplied per-load [`ImageLimits`] (including
+    /// [`ImageLimits::with_mips`], [`ImageLimits::with_gpu_only`], and
+    /// [`ImageLimits::with_first_frame_only`]).
+    ///
+    /// Default limits share cache entries with [`ImageCache::file`]; custom limits derive a
+    /// distinct cache key so tighter or GPU-only loads never poison full-budget loads of the same
+    /// file.
+    pub fn file_with_limits(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        size_pt: f32,
+        scale: f32,
+        limits: ImageLimits,
+    ) -> Image {
+        if limits.is_default() {
+            return self.file_at(path.as_ref(), size_pt, scale);
+        }
+        self.file_limited(path.as_ref(), size_pt, scale, limits)
+    }
+
+    /// Non-generic body of [`ImageCache::file_with_limits`] for non-default `limits`.
+    fn file_limited(&self, path: &std::path::Path, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
+        let path = path.to_path_buf();
+        let px = icon_pixels(size_pt, scale);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-file-limited\0");
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(&[0]);
+        hash.update(&px.to_le_bytes());
+        hash_limits(&mut hash, limits);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let input = Input::UrlLimited(Box::new((path.to_string_lossy().into_owned(), px, limits)));
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let input = Input::FileLimited(Box::new((path, px, limits)));
         self.request(*hash.finalize().as_bytes(), input)
     }
 

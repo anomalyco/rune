@@ -82,7 +82,10 @@ impl Scene {
                     a.preserve_reduced_easing = false;
                     a
                 });
-            let acts = self.phase_step(b, PhaseEvent::FadeIn { entrance, fx_entrance });
+            // Reduce Motion's `FadeIn` plays only an opacity fade; strip blur and gate via the
+            // blur budget so `active_blurs` never exceeds `MAX_CONCURRENT_PRESENCE_BLURS`.
+            let allow_blur = !self.store.reduced_motion() && self.can_admit_presence_blur(Some(b));
+            let acts = self.phase_step(b, PhaseEvent::FadeIn { entrance, fx_entrance, allow_blur });
             self.apply(b, acts);
             return;
         }

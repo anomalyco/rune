@@ -270,6 +270,7 @@ pub(super) fn positioned_lines(pt: &PositionedText, tf: PositionedTransform) -> 
             word_starts: word_starts.chunk(idx).to_vec(),
             rtl: false,
             continues_line: chunk.continues_line,
+            spelling_error: false,
         });
     }
     Some(out)

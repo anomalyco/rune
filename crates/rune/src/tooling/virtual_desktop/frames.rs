@@ -110,7 +110,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let comp = Composite::try_new(&gpu, &backdrop, (wp, hp)).map_err(StartError::Headless)?;
     let mut writer = crate::tooling::record::Writer::new((wp, hp));
     if let Some(path) = &args.video {
-        let cfg = crate::tooling::record::VideoConfig::from_args(&args, false, crate::native_surface::ColorInfo::default());
+        let cfg = crate::tooling::record::VideoConfig::from_args(&args, false, crate::image::ColorInfo::default());
         writer.video(path, args.video_rate(), &cfg).map_err(StartError::Headless)?;
     }
     let target = Target::new(&gpu.device, wp, hp);
@@ -340,7 +340,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             let ort = ov.frame(real_t, step, app_dark);
             if !ort.instances.is_empty() {
                 ui.set_fade_stops(ort.fade_stops());
-                ui.set_element_shaders(ort.element_shaders()); ui.set_layer_masks(ort.layer_masks()); ui.set_layer_motion_blurs(ort.layer_motion_blurs()); ui.set_backdrop_filters(ort.backdrop_filters());
+                ui.set_element_shaders(ort.element_shaders()); ui.set_layer_masks(ort.layer_masks()); ui.set_layer_motion_blurs(ort.layer_motion_blurs()); ui.set_layer_drop_shadows(ort.layer_drop_shadows()); ui.set_backdrop_filters(ort.backdrop_filters());
                 ui.prepare_ui(&gpu.device, &gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                 ui.draw_over(&mut enc, &target.view);
             }

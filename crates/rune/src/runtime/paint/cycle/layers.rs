@@ -29,7 +29,7 @@ impl paint_state::PaintState {
     /// layer marker (`instances.len() < before`).
     pub(in crate::runtime::paint) fn end_paint_layer(
         &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw], marks: &mut Vec<u32>,
+        surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         start: usize, surface_start: usize,
     ) -> bool {
         let before = instances.len();
@@ -47,6 +47,9 @@ impl paint_state::PaintState {
                 true
             } else if p3 == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM {
                 if self.layer_scroll_fade_blurs.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_scroll_fade_blurs.pop(); }
+                true
+            } else if p3 == crate::render::LAYER_DROP_SHADOW_PARAM {
+                if self.layer_drop_shadows.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_drop_shadows.pop(); }
                 true
             } else {
                 false
@@ -67,6 +70,9 @@ impl paint_state::PaintState {
         let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
         let folded = instances.len() < before;
+        if folded {
+            self.shift_selection_rect_indices_signed(start + 1, -1);
+        }
         if is_cycle {
             self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
         } else if is_track {
@@ -93,7 +99,7 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.backdrop_filters.len() != oc.backdrop_filter_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.layer_drop_shadows.len() != oc.drop_shadow_start || self.backdrop_filters.len() != oc.backdrop_filter_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
@@ -205,7 +211,7 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(), surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(), shader_start: self.paint.element_shaders.len(),
             mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
-            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), rect: info.rect, disqualified: None,
+            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), drop_shadow_start: self.paint.layer_drop_shadows.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), rect: info.rect, disqualified: None,
         });
     }
 

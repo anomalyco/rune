@@ -44,6 +44,10 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.window_focus(app, focused));
     }
 
+    fn keys_lost(&mut self) {
+        self.driver(|rt, app| rt.keys_lost(app));
+    }
+
     fn set_live_visible(&mut self, visible: bool) {
         self.driver(|rt, app| rt.set_live_visible(app, visible));
     }

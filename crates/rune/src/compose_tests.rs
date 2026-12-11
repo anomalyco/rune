@@ -425,7 +425,7 @@ fn frame_effect_slots_before_prepare_match_draw_with_sites() {
     assert!(draw_sites[1].5, "faded slot draws inside isolated layer");
 }
 
-#[test]
+#[cfg(feature = "media")] #[test]
 fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adopt() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
     use crate::render::NO_CLIP;

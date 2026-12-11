@@ -1,14 +1,16 @@
 use std::f32::consts::{FRAC_PI_4, PI};
+#[cfg(feature = "media")]
 use std::sync::Arc;
 
 use rune::color::{hex, srgb_encode};
+#[cfg(feature = "media")]
 use rune::compose::{Compositor, Frame};
+#[cfg(feature = "media")]
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::render::{Gpu, KIND_RADIAL, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
-use rune::{
-    App, AppSpec, Color, Cx, El, Env, Image, ImageCache,
-    NativeSurface, Pixels, Runtime, SurfaceFit, el,
-};
+#[cfg(feature = "media")]
+use rune::{Image, ImageCache, NativeSurface, Pixels, SurfaceFit};
+use rune::{App, AppSpec, Color, Cx, El, Env, Runtime, el};
 
 fn render_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u8> {
     let format = if rt.srgb_blend() {
@@ -20,6 +22,7 @@ fn render_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Ve
     renderer.set_srgb_blend(rt.srgb_blend());
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    #[cfg(feature = "media")]
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -327,6 +330,7 @@ fn srgb_blend_matches_css_and_core_animation_glow_reference() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn srgb_blend_images_surfaces_keycaps_and_compositor() {
     if !Gpu::test_adapter_available() { return; }

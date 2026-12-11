@@ -3,20 +3,52 @@
 use crate::*;
 
 impl Renderer {
-    /// A window's or overlay's first native surface: its renderer's pipeline compiles on a thread
-    /// of its own, and `done` runs once it's ready (the window's live wake, so the next frame
-    /// draws it). Until then `prepare_surfaces` draws no surface: a clip that's opening has no
-    /// picture yet anyway. Without this call, `prepare_surfaces` compiles in place.
+    #[inline]
+    pub(crate) fn has_active_surfaces(&self) -> bool {
+        #[cfg(feature = "media")]
+        { self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) }
+        #[cfg(not(feature = "media"))]
+        { false }
+    }
+
+    #[inline]
+    pub(crate) fn has_any_surfaces(&self) -> bool {
+        #[cfg(feature = "media")]
+        { self.surfaces.as_ref().is_some_and(|s| s.len() > 0) }
+        #[cfg(not(feature = "media"))]
+        { false }
+    }
+
+    /// A window's or overlay's first native surface: its renderer's pipelines (the window's own
+    /// format and every other target format already registered in `self.extra`) compile on a
+    /// thread of their own, and `done` runs once all of them are ready (the window's live wake,
+    /// so the next frame draws it). Until then `prepare_surfaces` draws no surface: a clip that's
+    /// opening has no picture yet anyway. Without this call, `prepare_surfaces` compiles in place.
+    #[cfg(feature = "media")]
     pub fn build_surfaces(&mut self, device: &wgpu::Device, draws: &[rune_media::native_surface::SurfaceDraw], done: impl FnOnce() + Send + 'static) {
         if draws.is_empty() || self.surfaces.is_some() || self.surfaces_building.is_some() { return; }
-        self.surfaces_building = Some(rune_media::native_surface::SurfaceRenderer::build(device, self.format, Box::new(done)));
+        let mut extra = Vec::new();
+        for &(format, _) in &self.extra {
+            if format != self.format && !extra.contains(&format) {
+                extra.push(format);
+            }
+        }
+        self.surfaces_building = Some(rune_media::native_surface::SurfaceRenderer::build(
+            device,
+            self.format,
+            &extra,
+            Box::new(done),
+        ));
     }
 
     /// Whether the native-surface pipeline is still compiling (`build_surfaces`), so the frame
     /// skipped drawing surfaces and must not be recorded as a presented resting frame.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn surfaces_pending(&self) -> bool {
-        self.surfaces.is_none() && self.surfaces_building.is_some()
+        #[cfg(feature = "media")]
+        { self.surfaces.is_none() && self.surfaces_building.is_some() }
+        #[cfg(not(feature = "media"))]
+        { false }
     }
 
     /// Whether any custom `El::shader` pipeline for a visible element is still compiling off the
@@ -37,22 +69,26 @@ impl Renderer {
     /// `prepare_surfaces` on, for clips shown on their own layer underneath (Windows).
     #[cfg(target_os = "windows")]
     pub fn set_punched_surfaces(&mut self, keys: Vec<usize>) {
+        #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces { s.set_punched(keys); }
+        #[cfg(not(feature = "media"))]
+        let _ = keys;
     }
 
     /// The punch pipeline has compiled (`set_punched_surfaces`).
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "media"))]
     pub fn surface_punch_ready(&mut self) -> bool {
         self.surfaces.as_mut().is_some_and(rune_media::native_surface::SurfaceRenderer::punch_ready)
     }
 
     /// Whether the last frame drew surface `key` inside an isolated layer; None when it didn't
     /// draw it.
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "media"))]
     pub fn surface_drew_isolated(&self, key: usize) -> Option<bool> {
         self.surfaces.as_ref().and_then(|s| s.drew_isolated(key))
     }
 
+    #[cfg(feature = "media")]
     pub fn prepare_surfaces(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: &[rune_media::native_surface::SurfaceDraw], viewport: (u32,u32)) {
         let built = match &self.surfaces_building {
             Some(building) => rune_media::native_surface::SurfaceRenderer::finish(device, building),
@@ -67,7 +103,21 @@ impl Renderer {
             }
             surfaces.set_srgb_blend(self.srgb_blend);
             surfaces.set_staging(self.uploads.staging(device, queue));
-            for (format, _) in &self.extra { surfaces.add_format(device, *format); }
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                let mut compiled = u64::from(surfaces.add_format(device, self.format));
+                for &(format, _) in &self.extra {
+                    compiled += u64::from(surfaces.add_format(device, format));
+                }
+                self.uploads.surface_format_compiles += compiled;
+            }
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            {
+                surfaces.ensure_format(device, self.format);
+                for &(format, _) in &self.extra {
+                    surfaces.ensure_format(device, format);
+                }
+            }
             self.surfaces = Some(surfaces);
         }
         let layer_fmt = self.layer_format();
@@ -97,6 +147,7 @@ impl Renderer {
     ///
     /// Samples the surface's already-pushed frame mailbox; it does not drive a
     /// `Player`-backed surface unless that surface is also drawn in the view tree.
+    #[cfg(feature = "media")]
     pub fn surface_texture(
         &mut self,
         device: &wgpu::Device,

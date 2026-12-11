@@ -4,13 +4,14 @@
 use super::phases::{Effect, Event, Run, Stage, step};
 use super::player::{Clock, Kind, PlayerState};
 use super::source::MediaSource;
-use super::{Backend, DEFAULT_FRAME, WakerSlot, backend, playback_enabled};
+use super::{Backend, DEFAULT_FRAME, VirtualFrameRequest, WakerSlot, backend, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
 use rune_core::machine::Seq;
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 /// What one pull tells the runtime.
 #[doc(hidden)]
@@ -23,6 +24,9 @@ pub struct Pulled {
     /// While active: no frame is needed before this, when the next picture is due. None asks
     /// for every refresh.
     pub due: Option<Instant>,
+    /// Wall time spent opening or decoding a virtual-clock frame during this pull.
+    /// Always `Duration::ZERO` on live display-clock pulls and cached frames.
+    pub decode: Duration,
 }
 
 /// Folds one drawn video's `generation` into a frame's signature, which changes, re-running
@@ -152,19 +156,39 @@ impl Shared {
 
     /// Runs on the UI thread for each element that draws this player, once per frame.
     #[doc(hidden)]
-    pub fn pull(self: &Arc<Self>, surface: &NativeSurface, clock: Clock, wake: &Arc<rune_core::live::Wake>) -> Pulled {
+    pub fn pull(
+        self: &Arc<Self>,
+        surface: &NativeSurface,
+        clock: Clock,
+        wake: &Arc<rune_core::live::Wake>,
+        drawn_px: Option<(u32, u32)>,
+    ) -> Pulled {
         self.register(wake);
         if self.kind == Kind::Audio {
             // Nothing to draw: the element only re-runs its view when the state changes.
-            match clock {
-                Clock::Virtual(_) => self.open_now(),
-                Clock::Display(_) => (self.backend.drive)(self),
-            }
-            return Pulled { active: false, generation: lock(&self.ctl).generation, due: None };
+            let decode = match clock {
+                Clock::Virtual(_) => {
+                    if !lock(&self.ctl).opened() {
+                        let start = rune_core::time::now();
+                        self.open_now();
+                        start.elapsed()
+                    } else {
+                        Duration::ZERO
+                    }
+                }
+                Clock::Display(_) => {
+                    (self.backend.drive)(self);
+                    Duration::ZERO
+                }
+            };
+            return Pulled { active: false, generation: lock(&self.ctl).generation, due: None, decode };
         }
-        let (active, due) = match clock {
-            Clock::Virtual(now) => (self.pull_virtual(surface, now), None),
-            Clock::Display(target) => ((self.backend.pull)(self, surface, target), (self.backend.due)(self)),
+        let (active, due, decode) = match clock {
+            Clock::Virtual(now) => {
+                let (active, decode) = self.pull_virtual(surface, now, drawn_px);
+                (active, None, decode)
+            }
+            Clock::Display(target) => ((self.backend.pull)(self, surface, target), (self.backend.due)(self), Duration::ZERO),
         };
         let pulled = {
             let mut c = lock(&self.ctl);
@@ -173,33 +197,64 @@ impl Shared {
                     push_placeholder(surface);
                 }
             }
-            Pulled { active: active && !c.failed(), generation: c.generation, due }
+            Pulled { active: active && !c.failed(), generation: c.generation, due, decode }
         };
         self.settle(false);
         pulled
     }
 
-    /// Headless: decode the frame at the virtual playback time, synchronously.
-    fn pull_virtual(&self, surface: &NativeSurface, now: f64) -> bool {
-        self.open_now();
+    /// Headless: decode the frame at the virtual playback time, synchronously, measuring the
+    /// open + decode wall time so headless traces report it separately from UI `cpu_ms`.
+    fn pull_virtual(&self, surface: &NativeSurface, now: f64, drawn_px: Option<(u32, u32)>) -> (bool, Duration) {
+        let mut decode = Duration::ZERO;
+        if !lock(&self.ctl).opened() {
+            let start = rune_core::time::now();
+            self.open_now();
+            decode += start.elapsed();
+        }
         let mut native = lock(&self.native);
         let (meta, frame, shown) = {
             let mut c = lock(&self.ctl);
-            let Some(meta) = c.meta.filter(|_| !c.failed()) else { return false };
+            let Some(meta) = c.meta.filter(|_| !c.failed()) else { return (false, decode) };
             c.advance_virtual(now);
             (meta, meta.frame_index(c.time), c.shown)
         };
-        if shown != Some(frame) {
-            let decoded = (self.backend.decode)(&mut native, &self.source, &self.headers, meta.frame_time(frame));
+        let requested_cap = match meta.size {
+            Some(natural) => super::virtual_plan::DrawnCap::requested_max_side(natural, drawn_px),
+            None => drawn_px
+                .and_then(|(w, h)| (w > 0 && h > 0).then(|| w.max(h)))
+                .unwrap_or(u32::MAX),
+        };
+        let cache_hit = matches!(
+            shown,
+            Some((shown_frame, shown_cap)) if shown_frame == frame && requested_cap <= shown_cap
+        );
+        if !cache_hit {
+            let start = rune_core::time::now();
+            let req = VirtualFrameRequest {
+                at: meta.frame_time(frame),
+                frame_step: meta.frame_step(),
+                drawn_px,
+            };
+            let decoded = (self.backend.decode)(&mut native, &self.source, &self.headers, req);
             let mut c = lock(&self.ctl);
-            c.shown = Some(frame);
             let id = c.next_frame_id();
-            match decoded.and_then(|(bytes, pts)| surface.push_bytes(bytes, id).map(|()| pts)) {
-                Ok(pts) => c.presented = Some(c.clamp_time(pts)),
-                Err(e) => c.fail(e),
+            match decoded.and_then(|(pic, pts)| {
+                let pic_max = pic.max_side();
+                pic.push_to(surface, id).map(|()| (pts, pic_max))
+            }) {
+                Ok((pts, pic_max)) => {
+                    c.shown = Some((frame, requested_cap.max(pic_max)));
+                    c.presented = Some(c.clamp_time(pts));
+                }
+                Err(e) => {
+                    c.shown = Some((frame, requested_cap));
+                    c.fail(e);
+                }
             }
+            decode += start.elapsed();
         }
-        lock(&self.ctl).playing()
+        (lock(&self.ctl).playing(), decode)
     }
 }
 
@@ -298,8 +353,8 @@ pub(crate) struct Control {
     pub(super) poster_seeking: Option<rune_core::machine::Attempt>,
     pub(super) generation: u64,
     pub(super) frame_id: u64,
-    /// Headless: the frame index on the surface.
-    pub(super) shown: Option<i64>,
+    /// Headless: `(frame_index, max_side_px)` of the picture currently on the surface.
+    pub(super) shown: Option<(i64, u32)>,
 }
 
 impl Default for Control {

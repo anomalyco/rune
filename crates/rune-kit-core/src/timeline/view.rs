@@ -4,18 +4,21 @@
 
 use std::rc::Rc;
 
-use rune::{Cursor, Drag, El, KeyEvent, LiveRegion, Phase, Tx, canvas_live, col, el, row, text};
+use rune::{Cursor, Drag, El, Phase, Tx, canvas_live, col, el, row, text};
 
-use super::machine::{TimelineEvent, TimelineKeyAction, TimelinePhase, decode_timeline_key};
+use self::header::default_track_header;
+use super::machine::{TimelineEvent, TimelinePhase};
 use super::paint::{TimelineTheme, visible_track_bands};
 use super::state::TimelineState;
 use super::types::{
-    DEFAULT_HEADER_WIDTH, DEFAULT_RULER_HEIGHT, Frame, TimelineDragKind, TimelineDragPreview,
-    TimelineDragTransaction, TimelineHit, TimelineRejectReason, TimelineTrack, TrackId,
-    format_timecode,
+    Frame, TimelineDragKind, TimelineDragPreview, TimelineDragTransaction, TimelineHit,
+    TimelineRejectReason, TimelineTrack, TrackId, format_timecode,
 };
 use crate::Kit;
-use crate::zoom_pan::{ZOOM_STEP, ZoomPanKeyAction};
+
+mod builder;
+mod header;
+mod shared;
 
 type StateLens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut TimelineState>;
 type TransactionCallback<S> = Rc<dyn Fn(&mut S, TimelineDragTransaction, &mut Tx)>;
@@ -73,188 +76,7 @@ struct SharedCtx<S: 'static> {
     read_only: bool,
 }
 
-impl<S: 'static> SharedCtx<S> {
-    fn emit_transactions(&self, state: &mut S, txs: Vec<TimelineDragTransaction>, tx: &mut Tx) {
-        if let Some(cb) = &self.on_transaction {
-            for item in txs {
-                cb(state, item, tx);
-            }
-        }
-    }
-
-    fn emit_playhead(&self, state: &mut S, frame: Frame, tx: &mut Tx) {
-        if let Some(cb) = &self.on_playhead {
-            cb(state, frame, tx);
-        }
-    }
-
-    fn handle_key(&self, state: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let Some(action) = decode_timeline_key(ev) else {
-            return false;
-        };
-        let tl = (self.lens)(state);
-        match action {
-            TimelineKeyAction::Zoom(ZoomPanKeyAction::ZoomIn) => {
-                if tl.zoom_by(f64::from(ZOOM_STEP)) {
-                    tx.instant();
-                }
-                true
-            }
-            TimelineKeyAction::Zoom(ZoomPanKeyAction::ZoomOut) => {
-                if tl.zoom_by(1.0 / f64::from(ZOOM_STEP)) {
-                    tx.instant();
-                }
-                true
-            }
-            TimelineKeyAction::Zoom(ZoomPanKeyAction::Fit) => {
-                if tl.fit_content(16.0) {
-                    tx.instant();
-                }
-                true
-            }
-            TimelineKeyAction::StepFrames(delta) => {
-                let next = tl.playhead().saturating_add(delta).max(0);
-                tl.set_playhead(next);
-                tx.live_only();
-                self.emit_playhead(state, next, tx);
-                true
-            }
-            TimelineKeyAction::JumpStart => {
-                tl.set_playhead(0);
-                tx.live_only();
-                self.emit_playhead(state, 0, tx);
-                true
-            }
-            TimelineKeyAction::JumpEnd => {
-                let end = tl.content_end_frame();
-                tl.set_playhead(end);
-                tx.live_only();
-                self.emit_playhead(state, end, tx);
-                true
-            }
-            TimelineKeyAction::ToggleSnap => {
-                let next = !tl.snap_config().enabled;
-                tl.set_snap_enabled(next);
-                tx.announce(
-                    if next { "Timeline snapping enabled" } else { "Timeline snapping disabled" },
-                    LiveRegion::Polite,
-                );
-                true
-            }
-            TimelineKeyAction::Escape => {
-                if !matches!(tl.phase(), TimelinePhase::Idle) {
-                    let txs = tl.cancel_interaction(tx);
-                    tx.announce("Cancelled timeline edit", LiveRegion::Polite);
-                    self.emit_transactions(state, txs, tx);
-                    true
-                } else if tl.clear_selection() {
-                    tx.announce("Cleared clip selection", LiveRegion::Polite);
-                    tx.live_only();
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-}
-
 impl<S: 'static> Timeline<S> {
-    /// Creates a timeline surface bound to the app's [`TimelineState`] via `lens`.
-    pub fn new(lens: impl for<'a> Fn(&'a mut S) -> &'a mut TimelineState + 'static) -> Self {
-        Self {
-            lens: Rc::new(lens),
-            key: "timeline".into(),
-            label: None,
-            header_width: DEFAULT_HEADER_WIDTH,
-            ruler_height: DEFAULT_RULER_HEIGHT,
-            read_only: false,
-            show_timecode: true,
-            track_header: None,
-            validator: None,
-            on_transaction: None,
-            on_playhead: None,
-        }
-    }
-
-    /// Unique element key prefix for this timeline instance (default `"timeline"`).
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = key.into();
-        self
-    }
-
-    /// Accessible name for the timeline region.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = crate::nonblank(label);
-        self
-    }
-
-    /// Width of the fixed left track-header column in logical points (default `180.0`).
-    pub fn header_width(mut self, width: f32) -> Self {
-        if width.is_finite() && width >= 40.0 {
-            self.header_width = width;
-        }
-        self
-    }
-
-    /// Height of the top time-ruler strip in logical points (default `28.0`).
-    pub fn ruler_height(mut self, height: f32) -> Self {
-        if height.is_finite() && height >= 16.0 {
-            self.ruler_height = height;
-        }
-        self
-    }
-
-    /// Disables clip moves and trims while keeping zoom, pan, and playhead scrubbing active.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
-
-    /// Controls whether the header corner renders live playhead timecode and `Δ frames` readout.
-    pub fn show_timecode(mut self, show: bool) -> Self {
-        self.show_timecode = show;
-        self
-    }
-
-    /// Supplies a custom Rune element renderer for each vertically visible fixed track header.
-    pub fn track_header(
-        mut self,
-        render: impl Fn(&TimelineTrack, usize, &Kit) -> El + 'static,
-    ) -> Self {
-        self.track_header = Some(Box::new(render));
-        self
-    }
-
-    /// Supplies an application-level validator evaluated on each drag preview before commit.
-    ///
-    /// Returning `Err(reason)` marks the preview invalid and emits
-    /// `TimelineDragTransaction::Reject { reason: TimelineRejectReason::Custom(reason), .. }` on
-    /// pointer release, keeping committed state intact.
-    pub fn validator(
-        mut self,
-        f: impl Fn(&TimelineDragPreview) -> Result<(), String> + 'static,
-    ) -> Self {
-        self.validator = Some(Rc::new(f));
-        self
-    }
-
-    /// Registers a callback for transactional drag lifecycle events (`Begin`, `Preview`, `Commit`,
-    /// `Reject`).
-    pub fn on_transaction(
-        mut self,
-        f: impl Fn(&mut S, TimelineDragTransaction, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_transaction = Some(Rc::new(f));
-        self
-    }
-
-    /// Registers a callback invoked when the playhead frame changes via scrubbing or keyboard.
-    pub fn on_playhead(mut self, f: impl Fn(&mut S, Frame, &mut Tx) + 'static) -> Self {
-        self.on_playhead = Some(Rc::new(f));
-        self
-    }
-
     /// Builds the interactive timeline surface at `viewport` (`[width, height]` in logical points).
     pub fn build(self, state: &TimelineState, viewport: [f32; 2], k: &Kit) -> El {
         let vw = if viewport[0].is_finite() { viewport[0].max(1.0) } else { 1.0 };
@@ -587,44 +409,4 @@ impl<S: 'static> Timeline<S> {
             .child(left_column)
             .child(right_column)
     }
-}
-
-fn default_track_header(track: &TimelineTrack, theme: TimelineTheme, k: &Kit) -> El {
-    let accent = theme.marker_tone(track.tone);
-    let mut header = row()
-        .w_full()
-        .h_full()
-        .px(8.0)
-        .gap(6.0)
-        .items_center()
-        .justify_between()
-        .child(
-            row()
-                .gap(6.0)
-                .items_center()
-                .min_w(0.0)
-                .grow(1.0)
-                .child(el().size(3.0, 18.0).radius(1.5).fill(accent).shrink())
-                .child(
-                    text(track.name.clone())
-                        .font(k.ty.small_medium)
-                        .color(if track.locked { k.c.text_muted } else { k.c.text_base })
-                        .truncate(),
-                ),
-        );
-
-    let flags = match (track.locked, track.muted, track.solo) {
-        (false, false, false) => "",
-        (true, false, false) => "L",
-        (false, true, false) => "M",
-        (false, false, true) => "S",
-        (true, true, false) => "LM",
-        (true, false, true) => "LS",
-        (false, true, true) => "MS",
-        (true, true, true) => "LMS",
-    };
-    if !flags.is_empty() {
-        header = header.child(text(flags).font(k.ty.mono).color(k.c.text_faint).shrink());
-    }
-    header
 }

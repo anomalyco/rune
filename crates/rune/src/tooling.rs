@@ -336,7 +336,18 @@ pub fn run_windows<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(factory: i
 
 /// Run a window factory with process-level options, such as macOS accessory activation.
 pub fn run_windows_with<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
-    finish_start(run_window_factory_args(options, None, RunScope::Process, erase(factory)).map(|_| ()));
+    run_windows_with_cpu_first(options, crate::CpuFirst::Auto, factory);
+}
+
+/// Like [`run_windows_with`], with an explicit [`CpuFirst`](crate::CpuFirst) macOS prewarm hint
+/// applied before the window factory runs.
+///
+/// Setting `CpuFirst::Only` skips spawning background Metal `prewarm_gpu()` when every window
+/// opens on the CPU renderer. Ignored on non-macOS targets; `RUNE_CPU_FIRST` still takes
+/// precedence over `cpu_first`. Callers must also set [`App::cpu_first`](crate::App::cpu_first) or
+/// [`WindowSpec::cpu_first`](crate::WindowSpec::cpu_first) on the returned windows.
+pub fn run_windows_with_cpu_first<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, cpu_first: crate::CpuFirst, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
+    finish_start(run_window_factory_args(options, cpu_first, None, RunScope::Process, erase(factory)).map(|_| ()));
 }
 
 /// `run_windows_with`, returning an error instead of exiting when CLI/tooling parsing fails, the
@@ -346,17 +357,28 @@ pub fn try_run_windows_with<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(o
     try_run_windows_with_report(options, factory).map(|_| ())
 }
 
+/// Like [`try_run_windows_with`], with an explicit [`CpuFirst`](crate::CpuFirst) macOS prewarm
+/// hint applied before the window factory runs.
+///
+/// Setting `CpuFirst::Only` skips spawning background Metal `prewarm_gpu()` when every window
+/// opens on the CPU renderer. Ignored on non-macOS targets; `RUNE_CPU_FIRST` still takes
+/// precedence over `cpu_first`. Callers must also set [`App::cpu_first`](crate::App::cpu_first) or
+/// [`WindowSpec::cpu_first`](crate::WindowSpec::cpu_first) on the returned windows.
+pub fn try_run_windows_with_cpu_first<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, cpu_first: crate::CpuFirst, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<(), String> {
+    finish_try_start_report(run_window_factory_args(options, cpu_first, None, RunScope::Scoped, erase(factory))).map(|_| ())
+}
+
 /// [`try_run_windows_with`], also returning the completed [`HeadlessRun`] report when this call
 /// ran headlessly and published one (`None` for windowed runs, `--help`, `--html`, or `--list-*`).
 /// Keeps [`headless_run`] scoped to the call and restores the previous slot on return or unwind.
 pub fn try_run_windows_with_report<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<Option<&'static HeadlessRun>, String> {
-    finish_try_start_report(run_window_factory_args(options, None, RunScope::Scoped, erase(factory)))
+    finish_try_start_report(run_window_factory_args(options, crate::CpuFirst::Auto, None, RunScope::Scoped, erase(factory)))
 }
 
 /// Run a window factory with explicit Rune arguments, without reading the host CLI.
 /// Pass `[]` to isolate an embedding application's flags before display discovery.
 pub fn run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
-    finish_start(run_window_factory_args(options, Some(args.into_iter().collect()), RunScope::Process, erase(factory)).map(|_| ()));
+    finish_start(run_window_factory_args(options, crate::CpuFirst::Auto, Some(args.into_iter().collect()), RunScope::Process, erase(factory)).map(|_| ()));
 }
 
 /// `run_windows_with_args`, returning an error instead of exiting when CLI/tooling parsing fails,
@@ -371,7 +393,7 @@ pub fn try_run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec
 /// `--list-*`). Keeps [`headless_run`] scoped to the call and restores the previous slot on return
 /// or unwind.
 pub fn try_run_windows_with_args_report<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<Option<&'static HeadlessRun>, String> {
-    finish_try_start_report(run_window_factory_args(options, Some(args.into_iter().collect()), RunScope::Scoped, erase(factory)))
+    finish_try_start_report(run_window_factory_args(options, crate::CpuFirst::Auto, Some(args.into_iter().collect()), RunScope::Scoped, erase(factory)))
 }
 
 /// What `run` says to a release build without the `tooling` feature asked for a headless run.
@@ -470,7 +492,7 @@ pub(crate) fn window_args(args: Option<Vec<String>>, process: impl FnOnce() -> A
     args.map_or_else(process, Args::parse_from)
 }
 
-fn run_window_factory_args(options: crate::RunOptions, argv: Option<Vec<String>>, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
+fn run_window_factory_args(options: crate::RunOptions, cpu_first: crate::CpuFirst, argv: Option<Vec<String>>, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
     let (args, extra) = match argv {
         Some(argv) => Args::try_parse_from(argv)?,
         None => Args::try_parse_process_split()?,
@@ -482,19 +504,19 @@ fn run_window_factory_args(options: crate::RunOptions, argv: Option<Vec<String>>
             None
         }
     };
-    run_window_factory(options, args, scope, factory)
+    run_window_factory(options, cpu_first, args, scope, factory)
 }
 
-fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
+fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, args: Args, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
     if args.headless() {
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
             let headless = match scope {
                 RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
                 RunScope::Process => {
-                    #[cfg(not(test))]
+                    #[cfg(all(not(test), feature = "media"))]
                     crate::audio::set_headless_audio(true);
-                    #[cfg(test)]
+                    #[cfg(all(test, feature = "media"))]
                     crate::audio::set_headless_audio_for_thread(Some(true));
                     None
                 }
@@ -505,7 +527,7 @@ fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, f
             let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
             crate::window::displays::reset();
             crate::window::displays::remember(&displays);
-            headless_window(factory(&displays), &displays, args, options)?;
+            headless_window(factory(&displays), &displays, args, options, cpu_first)?;
             Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
         }
         #[cfg(not(any(feature = "tooling", debug_assertions)))]
@@ -514,7 +536,7 @@ fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, f
             Err(StartError::Window(WITHOUT_TOOLING.into()))
         }
     } else {
-        crate::window::run_windows(factory, args, options).map_err(StartError::Window)?;
+        crate::window::run_windows(factory, args, options, cpu_first).map_err(StartError::Window)?;
         Ok(None)
     }
 }
@@ -522,7 +544,7 @@ fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, f
 /// Lists the windows, or renders the one `--window KEY` selects (the first by default) with its
 /// own state. Windows that apps added with `App::window` or opened with `open_window` are
 /// selectable too.
-fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions) -> Result<(), StartError> {
+fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), StartError> {
     let mut windows = crate::windows::flatten_with_overlays(windows.into_iter().chain(crate::windows::take_opened()));
     crate::windows::validate(&windows).map_err(StartError::Headless)?;
     let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale as f32;
@@ -559,7 +581,7 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
     let mut window = windows.remove(index);
     let args = window.try_resolve_args(args)?;
     if !args.headless() {
-        return crate::window::run_windows(Box::new(move |_| vec![window]), args, options).map_err(StartError::Window);
+        return crate::window::run_windows(Box::new(move |_| vec![window]), args, options, cpu_first).map_err(StartError::Window);
     }
     window.headless(args, scale)
 }

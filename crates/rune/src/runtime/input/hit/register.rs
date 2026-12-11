@@ -13,42 +13,52 @@ impl RuntimeCore {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
         let hits_before = self.hit.hits_len();
-        if (n.vis_flags.hit() || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role() == "textbox" || n.window_drag() != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
+        let takes_overlay = n.vis_flags.hit();
+        if (takes_overlay || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role() == "textbox" || n.window_drag() != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
             || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
-            && self.allowed(i) && effective_opacity > 0.001 && visible
+            && !n.inert() && effective_opacity > 0.001 && visible
         {
-            let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_scratch[0].clip };
-            let rect_pt = if (press_k - 1.0).abs() > 1e-5 {
-                let [ax, ay] = press_anchor;
-                [ax + (rect_pt[0] - ax) / press_k, ay + (rect_pt[1] - ay) / press_k,
-                    ax + (rect_pt[2] - ax) / press_k, ay + (rect_pt[3] - ay) / press_k]
-            } else { rect_pt };
-            let rect_pt = if press_off != [0.0; 2] {
-                [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
-                    rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
-            } else { rect_pt };
-            let rect_pt = if (self.tree.has_hover_scale || self.tree.has_group_scale) && n.above.is_none() {
-                let turn_k = self.paint.inh_scratch.get(i).map_or(0, |h| h.turn);
-                self.unscale_hover_rect_from(n.parent(), rect_pt, turn_k)
-            } else { rect_pt };
-            let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-            let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
-            let cr = [
-                rect_pt[0].max(c[0] / s),
-                rect_pt[1].max(c[1] / s),
-                rect_pt[2].min(c[2] / s),
-                rect_pt[3].min(c[3] / s),
-            ];
-            let rect = if n.parent().is_some() { cr } else { rect_pt };
-            if !self.push_link_hits(i, rect_pt, rect) { self.hit.push_hit(self.tree.nodes[i].id, rect); }
-            let n = &self.tree.nodes[i];
-            if n.vis_flags.hit() && effective_opacity > 0.0 && rect[2] > rect[0] && rect[3] > rect[1] {
-                let screen_rect = self.hit_screen_rect(n.id, rect);
-                self.hit.push_overlay_hit(screen_rect);
+            // Keep native overlay `.hit()` regions live behind an active modal (still gated by
+            // `!inert`, `!exiting`, opacity, and visibility) so the OS/compositor keeps routing
+            // pointer events to the overlay for modal controls and click-outside dismissal, while
+            // in-window `hits` stay gated on `modal_member(i)`.
+            let modal_ok = self.modal_member(i);
+            if modal_ok || takes_overlay {
+                let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
+                let rect_pt = if (press_k - 1.0).abs() > 1e-5 {
+                    let [ax, ay] = press_anchor;
+                    [ax + (rect_pt[0] - ax) / press_k, ay + (rect_pt[1] - ay) / press_k,
+                        ax + (rect_pt[2] - ax) / press_k, ay + (rect_pt[3] - ay) / press_k]
+                } else { rect_pt };
+                let rect_pt = if press_off != [0.0; 2] {
+                    [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
+                        rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
+                } else { rect_pt };
+                let rect_pt = if (self.tree.has_hover_scale || self.tree.has_group_scale) && n.above.is_none() && !n.vis.screen_box() {
+                    let turn_k = self.paint.inh_scratch.get(i).map_or(0, |h| h.turn);
+                    self.unscale_hover_rect_from(n.parent(), rect_pt, turn_k)
+                } else { rect_pt };
+                let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+                let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
+                let cr = [
+                    rect_pt[0].max(c[0] / s),
+                    rect_pt[1].max(c[1] / s),
+                    rect_pt[2].min(c[2] / s),
+                    rect_pt[3].min(c[3] / s),
+                ];
+                let rect = if n.parent().is_some() { cr } else { rect_pt };
+                let node_id = n.id;
+                if modal_ok && !self.push_link_hits(i, rect_pt, rect) {
+                    self.hit.push_hit(node_id, rect);
+                }
+                if takes_overlay && rect[2] > rect[0] && rect[3] > rect[1] {
+                    let screen_rect = self.hit_screen_rect(node_id, rect);
+                    self.hit.push_overlay_hit(screen_rect);
+                }
             }
         }
         // What a wheel chains up from, in the same paint order: what takes input, every scroll
@@ -66,7 +76,7 @@ impl RuntimeCore {
             || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))
             && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible
         {
-            let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_scratch[0].clip };
+            let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
             let r = if n.parent().is_some() {
                 [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)]
             } else { rect_pt };
@@ -136,7 +146,7 @@ impl RuntimeCore {
                     ];
                 }
             }
-            if pn.above.is_some() {
+            if pn.above.is_some() || pn.vis.screen_box() {
                 break;
             }
             cur = pn.parent();

@@ -42,11 +42,11 @@ fn coloured<'a>(code: &'a str, spans: &[Span], c: Color) -> Vec<&'a str> {
 
 #[cfg(feature = "syntax")]
 #[test]
-fn known_languages_are_coloured_and_others_stay_plain() {
+fn known_and_auto_languages_are_coloured_and_plain_fences_stay_plain() {
     let style = MarkdownStyle::neutral(true);
-    let src = "```ts\nconst a = 1\n```\n\n```brainfuck\n+[-]\n```\n\n    indented\n\n```\nnone\n```\n\n- ```rust,ignore\n  fn f() {}\n  ```\n\n> ```SQL\n> select 1\n> ```";
+    let src = "```ts\nconst a = 1\n```\n\n```text\nlet plain = 1\n```\n\n    indented\n\n```\nnone\n```\n\n- ```rust,ignore\n  fn f() {}\n  ```\n\n> ```SQL\n> select 1\n> ```\n\n```blood\npub fn greet(x: u32) { perform Log.info(1) }\n```";
     let got = spans(src, &style);
-    assert_eq!(got.len(), 6);
+    assert_eq!(got.len(), 7);
     let (ts, s) = &got[0];
     assert_eq!(coloured(ts, s, style.syntax.color(Syntax::Keyword)), ["const "]);
     assert_eq!(coloured(ts, s, style.syntax.color(Syntax::Number)), ["1"]);
@@ -56,6 +56,12 @@ fn known_languages_are_coloured_and_others_stay_plain() {
     }
     assert_eq!(coloured(&got[4].0, &got[4].1, style.syntax.color(Syntax::Function)), ["f"]);
     assert_eq!(coloured(&got[5].0, &got[5].1, style.syntax.color(Syntax::Keyword)), ["select "]);
+    assert_eq!(
+        coloured(&got[6].0, &got[6].1, style.syntax.color(Syntax::Keyword)),
+        ["pub", "fn", "perform"],
+    );
+    assert_eq!(coloured(&got[6].0, &got[6].1, style.syntax.color(Syntax::Function)), ["greet", "info"]);
+    assert_eq!(coloured(&got[6].0, &got[6].1, style.syntax.color(Syntax::Type)), ["u32", "Log"]);
 }
 
 #[cfg(feature = "syntax")]
@@ -106,7 +112,7 @@ fn a_highlighter_gets_each_fence_language_as_written() {
 #[test]
 fn without_a_highlighter_the_output_is_the_builtin_ones() {
     let style = MarkdownStyle::neutral(false);
-    let src = "```ts\nconst a = 1;\n```\n\n```\nplain\n```\n\n```cobol\nMOVE 1 TO X\n```";
+    let src = "```ts\nconst a = 1;\n```\n\n```\nplain\n```\n\n```plain\nMOVE 1 TO X\n```";
     let got = spans(src, &style);
     let k = |s| style.syntax.color(s);
     let ts: Vec<_> = got[0].1.iter().map(|s| (s.start, s.end, s.color.unwrap())).collect();

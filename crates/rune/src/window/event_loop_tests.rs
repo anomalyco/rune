@@ -136,11 +136,11 @@ fn launch_config_forwards_open_inactive_and_preserves_normal_launch_activation()
     assert!(!accessory_act.takes_activation());
     assert!(!accessory_act.activate_ignoring_other_apps());
 
-    let windows_default = LaunchConfig::for_windows(crate::RunOptions::default());
+    let windows_default = LaunchConfig::for_windows(crate::RunOptions::default(), crate::CpuFirst::Auto);
     assert!(!windows_default.accessory);
     assert!(!windows_default.open_inactive);
 
-    let windows_acc = LaunchConfig::for_windows(crate::RunOptions { accessory: true });
+    let windows_acc = LaunchConfig::for_windows(crate::RunOptions { accessory: true }, crate::CpuFirst::Auto);
     assert!(windows_acc.accessory);
     assert!(!windows_acc.open_inactive);
     assert!(windows_default.prewarm && windows_default.opens_at_launch && windows_default.macos_warm_launch());
@@ -247,4 +247,81 @@ fn display_close_guard_marks_display_dead_before_holder_drops_on_return_and_unwi
     });
     drop(guard);
     assert!(none_log.lock().unwrap().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn launch_config_for_windows_honors_cpu_first_and_env_override() {
+    use crate::CpuFirst;
+    use crate::gpu::fallback::Policy;
+
+    let default_cfg = LaunchConfig::for_windows(crate::RunOptions::default(), CpuFirst::Auto);
+    assert_eq!(default_cfg.cpu_first, CpuFirst::Auto);
+    assert!(!super::super::macos::should_skip_prewarm_lazy(
+        default_cfg.cpu_first.resolve(None),
+        Policy::Automatic,
+        || true,
+    ));
+
+    let only_cfg = LaunchConfig::for_windows(crate::RunOptions::default(), CpuFirst::Only);
+    assert_eq!(only_cfg.cpu_first, CpuFirst::Only);
+    assert!(only_cfg.prewarm && !only_cfg.accessory);
+    assert!(super::super::macos::should_skip_prewarm_lazy(
+        only_cfg.cpu_first.resolve(None),
+        Policy::Automatic,
+        || panic!("CpuFirst::Only must skip prewarm without probing Metal"),
+    ));
+
+    let off_cfg = LaunchConfig::for_windows(crate::RunOptions::default(), CpuFirst::Off);
+    assert_eq!(off_cfg.cpu_first, CpuFirst::Off);
+    assert!(!super::super::macos::should_skip_prewarm_lazy(
+        off_cfg.cpu_first.resolve(None),
+        Policy::Automatic,
+        || false,
+    ));
+    assert!(!super::super::macos::should_skip_prewarm_lazy(
+        off_cfg.cpu_first.resolve(None),
+        Policy::Automatic,
+        || panic!("CpuFirst::Off must not probe Metal"),
+    ));
+
+    // `RUNE_CPU_FIRST` env overrides still win over the launch `CpuFirst` hint.
+    assert!(!super::super::macos::should_skip_prewarm_lazy(
+        only_cfg.cpu_first.resolve(Some("off")),
+        Policy::Automatic,
+        || false,
+    ));
+    assert!(super::super::macos::should_skip_prewarm_lazy(
+        default_cfg.cpu_first.resolve(Some("only")),
+        Policy::Automatic,
+        || panic!("RUNE_CPU_FIRST=only must skip prewarm without probing Metal"),
+    ));
+    assert!(!super::super::macos::should_skip_prewarm_lazy(
+        only_cfg.cpu_first.resolve(Some("auto")),
+        Policy::Automatic,
+        || true,
+    ));
+    assert!(super::super::macos::should_skip_prewarm_lazy(
+        only_cfg.cpu_first.resolve(Some("auto")),
+        Policy::Automatic,
+        || false,
+    ));
+    let gpu_cfg = LaunchConfig::for_windows(crate::RunOptions::default(), CpuFirst::Gpu);
+    assert_eq!(gpu_cfg.cpu_first, CpuFirst::Gpu);
+    assert!(!super::super::macos::should_skip_prewarm_lazy(
+        gpu_cfg.cpu_first.resolve(None),
+        Policy::Automatic,
+        || true,
+    ));
+    assert!(super::super::macos::should_skip_prewarm_lazy(
+        only_cfg.cpu_first.resolve(Some("gpu")),
+        Policy::Automatic,
+        || false,
+    ));
+
+    #[cfg(target_os = "macos")]
+    if crate::env::var("RUNE_CPU_FIRST").is_none() {
+        assert!(super::super::macos::skip_prewarm(only_cfg.cpu_first));
+        assert!(!super::super::macos::skip_prewarm(off_cfg.cpu_first));
+    }
 }

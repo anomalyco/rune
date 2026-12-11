@@ -336,6 +336,13 @@ fn url_bar_toggle_and_unfocused_split_screen_update_baseline_without_false_keybo
     assert!(early.keyboard_resizes_viewport);
     assert_eq!(early.unoccluded_size, Some((390.0, 844.0)));
     assert_eq!(early.keyboard_inset, 0.0);
+
+    // If 100lvh then catches up and shrinks while still unfocused (split-screen / DevTools height
+    // shrink whose 100lvh update trailed innerHeight), recover immediately to Baseline.
+    let recovered = kb.step(sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, false));
+    assert!(!recovered.keyboard_resizes_viewport);
+    assert_eq!(recovered.unoccluded_size, None);
+    assert_eq!(kb, WebViewportKeyboard::Baseline { width: 390.0, height: 460.0 });
 }
 
 #[test]

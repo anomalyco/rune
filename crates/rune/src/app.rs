@@ -111,6 +111,7 @@ pub struct App<S: 'static> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    pub(crate) prewarm_shaders: Vec<crate::ShaderSpec>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) accessory: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -129,7 +130,7 @@ pub struct App<S: 'static> {
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
-    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(crate) on_power: Option<crate::power::OnPower<S>>,
@@ -201,6 +202,8 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) wide_color_blend: crate::WideColorBlend,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) wide_color_depth: crate::WideColorDepth,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
@@ -270,6 +273,7 @@ impl<S: 'static> App<S> {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_shaders: Vec::new(),
             accessory: false,
             standard_menus: false,
             keep_running: false,
@@ -333,6 +337,7 @@ impl<S: 'static> App<S> {
             frame_latency: None,
             wide_color: false,
             wide_color_blend: crate::WideColorBlend::Linear,
+            wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
             gpu: None,
             compositor: None,
@@ -392,6 +397,7 @@ impl<S: 'static> App<S> {
             };
             let (mut overlay, handle) = crate::overlay::OverlayHost::new(spec, state, &self.spec, defaults);
             overlay.set_prewarm_effects(self.prewarm_effects);
+            overlay.inherit_prewarm_shaders(&self.prewarm_shaders);
             if let Some(latch) = &self.gpu_loss_latch {
                 overlay.set_gpu_loss_latch(Some(Arc::clone(latch)));
             }
@@ -541,6 +547,20 @@ impl<S: 'static> App<S> {
     /// blending is active.
     pub fn wide_color_blend(mut self, blend: crate::WideColorBlend) -> Self {
         self.wide_color_blend = blend;
+        self
+    }
+
+    /// Drawable storage format used when [`Self::wide_color`] is enabled (default
+    /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16)).
+    ///
+    /// Pass [`WideColorDepth::Compact`](crate::WideColorDepth::Compact) to halve opaque native
+    /// Metal drawable memory to 4 bytes per pixel using 10-bit extended-range `BGR10_XR_sRGB`
+    /// (for [`WideColorBlend::Linear`](crate::WideColorBlend::Linear)) or `BGR10_XR` (for
+    /// [`WideColorBlend::Srgb`](crate::WideColorBlend::Srgb)) on Apple GPUs (`Apple3+`).
+    /// Ignored when `wide_color` is `false`, on transparent windows, on `GpuBackend::Wgpu`, and on
+    /// non-Metal backends, all of which keep `Rgba16Float`.
+    pub fn wide_color_depth(mut self, depth: crate::WideColorDepth) -> Self {
+        self.wide_color_depth = depth;
         self
     }
 

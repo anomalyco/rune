@@ -233,6 +233,16 @@ impl AxisScroll {
         match self.flow { crate::el::Flow::Ltr => -delta, crate::el::Flow::Rtl => delta }
     }
 
+    /// Current target offset: in-flight glide aim or wheel-ease target, else `offset`.
+    pub(in crate::runtime) fn target(&self) -> f64 {
+        let hi = if self.max.is_finite() && self.max > 0.0 { self.max } else { 0.0 };
+        match self.motion {
+            XMotion::Glide { aim, .. } => aim.clamp(0.0, hi),
+            XMotion::Wheel(curve) => curve.target().clamp(0.0, hi),
+            XMotion::Rest | XMotion::Momentum(_) => self.offset,
+        }
+    }
+
     /// Its momentum (points a second), 0 unless coasting.
     pub(super) fn coast(&self) -> f32 {
         match self.motion { XMotion::Momentum(v) => v, _ => 0.0 }
@@ -280,6 +290,15 @@ pub(super) struct Stack {
     pub(super) slides: content_slide::ContentSlides,
     /// Fold rows opening or shutting together as one block.
     pub(super) runs: Vec<growth_runs::GrowthRun>,
+}
+
+impl Stack {
+    /// Whether row `id` currently has an active or deferred target taller than its height.
+    #[inline]
+    pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {
+        g.target > g.h + 1.0 / 128.0
+            || self.pending_heights.get(id).is_some_and(|&h| h > g.h + 1.0 / 128.0)
+    }
 }
 
 /// A growth stack whose width changed: its rows measure at the new width at once, but their

@@ -287,7 +287,7 @@ pub(in crate::runtime) fn commit_paint<T: rune_motion::Animatable + PartialEq>(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn commit_cold_paint(
     scene: &mut Scene,
-    retreating_shadows: &mut HashMap<NodeId, Vec<(u8, crate::el::Shadow)>>,
+    retreating_shadows: &mut HashMap<NodeId, Vec<crate::runtime::motion::tracks::RetreatingShadow>>,
     old_nodes: &[Node],
     id: NodeId,
     vis: &Visual,
@@ -298,6 +298,7 @@ pub(in crate::runtime) fn commit_cold_paint(
     instant: bool,
     reduced_motion: bool,
 ) -> bool {
+    use crate::runtime::motion::tracks::RetreatingShadow;
     fn prev_vis<'a>(old_nodes: &'a [Node], vis: &'a Visual, old: Option<usize>) -> Option<&'a Visual> {
         let o = old?;
         Some(if old_nodes[o].is_moved_stub() { vis } else { &old_nodes[o].vis })
@@ -305,24 +306,26 @@ pub(in crate::runtime) fn commit_cold_paint(
     let prev = prev_vis(old_nodes, vis, old);
     let fade_instant = instant || reduced_motion || spring_c == Spring::NONE;
     let prev_retreating = if retreating_shadows.is_empty() { None } else { retreating_shadows.remove(&id) };
-    let mut next_retreating: Vec<(u8, crate::el::Shadow)> = Vec::new();
+    let mut next_retreating: Vec<RetreatingShadow> = Vec::new();
     let mut dropped_retreating = false;
     for (k, sh) in vis.shadows.iter().take(P_SHADOWS.len()).enumerate() {
-        let prev_authored = prev.and_then(|o| o.shadows.get(k).copied());
+        let alpha_cast = vis.shadow_is_alpha_cast(k);
+        let prev_authored = prev.and_then(|o| o.shadows.get(k).copied().map(|s| (s, o.shadow_is_alpha_cast(k))));
         let prev_retreat = prev_retreating
             .as_ref()
-            .and_then(|r| r.iter().find(|&&(slot, _)| slot as usize == k).map(|&(_, s)| s))
+            .and_then(|r| r.iter().find(|rs| rs.slot as usize == k).copied())
             .filter(|_| scene.store().is_animating(id, P_SHADOWS[k]));
-        if let Some(w) = prev_authored {
-            // An inset ring where a drop shadow was (or the other way) is another shadow, not this
-            // one changing: it lands rather than morphing between the two.
-            let slot_instant = instant || w.inset != sh.inset;
+        if let Some((w, w_alpha)) = prev_authored {
+            // An inset ring where a box shadow was, or a swap between box and alpha cast, is a
+            // different shadow kind: it lands rather than morphing between the two.
+            let slot_instant = instant || w.inset != sh.inset || w_alpha != alpha_cast;
             if !(k == 0 && live.shadow) {
                 commit_paint(scene, id, P_SHADOWS[k], Some(w.color), sh.color, spring_c, slot_instant);
             }
             commit_paint(scene, id, P_SHADOW_GEO[k], Some(shadow_geo(&w)), shadow_geo(sh), spring_l, slot_instant);
-        } else if let Some(w) = prev_retreat {
-            let slot_instant = fade_instant || w.inset != sh.inset;
+        } else if let Some(rs) = prev_retreat {
+            let w = rs.shadow;
+            let slot_instant = fade_instant || w.inset != sh.inset || rs.alpha_cast != alpha_cast;
             if slot_instant {
                 if !(k == 0 && live.shadow) {
                     scene.store_mut().remove(id, P_SHADOWS[k]);
@@ -361,11 +364,11 @@ pub(in crate::runtime) fn commit_cold_paint(
         }
     }
     for k in vis.shadows.len()..P_SHADOWS.len() {
-        let prev_authored = prev.and_then(|o| o.shadows.get(k).copied());
+        let prev_authored = prev.and_then(|o| o.shadows.get(k).copied().map(|s| (s, o.shadow_is_alpha_cast(k))));
         let prev_retreat = prev_retreating
             .as_ref()
-            .and_then(|r| r.iter().find(|&&(slot, _)| slot as usize == k).map(|&(_, s)| s));
-        if let Some(was) = prev_authored {
+            .and_then(|r| r.iter().find(|rs| rs.slot as usize == k).copied());
+        if let Some((was, was_alpha)) = prev_authored {
             let live_anim = scene.store().is_animating(id, P_SHADOWS[k]);
             let live_color = if live_anim {
                 scene.get(id, P_SHADOWS[k]).unwrap_or(was.color)
@@ -386,7 +389,7 @@ pub(in crate::runtime) fn commit_cold_paint(
                     scene.set(id, P_SHADOWS[k], was.color);
                 }
                 scene.animate(id, P_SHADOWS[k], gone.color, spring_c);
-                next_retreating.push((k as u8, gone));
+                next_retreating.push(RetreatingShadow { slot: k as u8, alpha_cast: was_alpha, shadow: gone });
             } else {
                 scene.store_mut().remove(id, P_SHADOWS[k]);
                 scene.store_mut().remove(id, P_SHADOW_GEO[k]);
@@ -396,7 +399,7 @@ pub(in crate::runtime) fn commit_cold_paint(
             }
         } else if let Some(retreat) = prev_retreat {
             if !fade_instant && scene.store().is_animating(id, P_SHADOWS[k]) {
-                next_retreating.push((k as u8, retreat));
+                next_retreating.push(retreat);
             } else {
                 scene.store_mut().remove(id, P_SHADOWS[k]);
                 scene.store_mut().remove(id, P_SHADOW_GEO[k]);
@@ -474,6 +477,7 @@ pub(in crate::runtime) fn unchanged_node_resting(
                         && r.looping.is_none()
                         && r.loop_times.is_none()
                         && r.live.is_empty()
+                        && r.retired_size_frac == 0
                         && r.transition_motion.is_none()
                         && r.transition_opacity_motion.is_none()
                         && r.frame_motion.is_none()
@@ -498,7 +502,7 @@ pub(in crate::runtime) fn unchanged_node_resting(
         && memo_reuse::same_visual(&n.vis, &o.vis)
         && text_color(n) == text_color(o)
         && n.text().is_none_or(|t| {
-            t.reveal < 0.0 || motion.reveal_caught_up(n.id, t.display_str(n.input.as_deref()).len())
+            t.reveal < 0.0 || motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref()))
         })
         && scene.is_resting_at(n.id, scene_rect)
         && (motion.stacks.is_empty()

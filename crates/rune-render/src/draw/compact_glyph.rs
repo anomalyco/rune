@@ -12,8 +12,11 @@
 //! binds the dynamic `4 KiB` uniform style block — requiring zero vertex-stage storage buffers
 //! and fitting 4x under WebGL2 / GLES 3.0's 16 KiB `MAX_UNIFORM_BLOCK_SIZE` floor.
 
+pub mod build;
 pub mod gpu;
 pub mod pipeline;
+mod plan;
+mod prepare;
 #[cfg(test)]
 mod tests;
 
@@ -22,15 +25,16 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 
 use super::classify::{
-    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES, GlyphInstanceClass,
-    GlyphStyleKey, classify_glyph_instance,
+    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES, GlyphStyleKey,
 };
 use crate::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
 
-pub use gpu::{
-    CompactGlyphGpu, CompactGlyphState, CompactGpuSync, CompactSyncEffect, CompactSyncEvent,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub use build::{CompactGlyphBuilding, WorkerDrain};
+pub use build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
+pub use gpu::{CompactGlyphGpu, CompactGpuSync, CompactSyncEffect, CompactSyncEvent};
 pub use pipeline::supports_compact_glyphs;
+pub use plan::CompactGlyphPlan;
 
 /// Minimum contiguous eligible gray-glyph run length routed through the `24 B` compact GPU stream.
 /// Shorter runs stay on the wide `128 B` stream to avoid paying an extra pipeline + vertex-buffer
@@ -42,7 +46,6 @@ pub const MIN_COMPACT_GLYPH_RUN: usize = 8;
 pub const COMPACT_STYLE_BLOCK_BYTES: u64 = (COMPACT_MAX_STYLES as u64) * COMPACT_STYLE_ENTRY_BYTES;
 
 /// Minimum byte floor when shrinking `CompactGlyphGpu::vertex_buffer` (256 glyphs = 6 KiB).
-#[cfg(not(target_arch = "wasm32"))]
 pub const COMPACT_GLYPH_BUFFER_MIN_BYTES: u64 = 256 * COMPACT_GLYPH_BYTES;
 
 const KIND_GLYPH_BITS: u32 = KIND_GLYPH.to_bits();
@@ -131,6 +134,35 @@ pub const fn compact_glyph_vertex_layout() -> wgpu::VertexBufferLayout<'static> 
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &COMPACT_GLYPH_VERTEX_ATTRS,
     }
+}
+
+/// Group 1 bind-group layout entry for `glyph_compact.wgsl`'s dynamic `4 KiB` style uniform block.
+pub const fn compact_glyph_style_bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: std::num::NonZeroU64::new(COMPACT_STYLE_BLOCK_BYTES),
+        },
+        count: None,
+    }]
+}
+
+/// Pipeline ABI hash for the `24 B` compact gray-glyph pass (`glyph_compact.wgsl`) under
+/// Windfoil: group 0 Windfoil bindings + group 1 dynamic style-block binding + `24 B`
+/// `CompactGlyphInstance` vertex layout + `uber_primitive()`.
+#[cfg(any(any(test, feature = "test-hooks"), target_os = "windows"))]
+pub const fn glyph_compact_abi_hash() -> u64 {
+    let group0 = crate::variant::windfoil_bind_entries();
+    let group1 = compact_glyph_style_bind_entries();
+    crate::metallib::multi_group_descriptor_hash(
+        &[group0.as_slice(), group1.as_slice()],
+        &compact_glyph_vertex_layout(),
+        crate::metallib::uber_primitive(),
+        0,
+    )
 }
 
 const _: () = {
@@ -327,347 +359,68 @@ pub(crate) fn can_bypass_compact_for_shadow_spans(
     true
 }
 
-/// Pure CPU planner & packer for one frame's `24 B` compact gray-glyph stream.
-#[derive(Default, Debug)]
-pub struct CompactGlyphPlan {
-    pub runs: Vec<CompactGlyphRun>,
-    pub glyphs: Vec<CompactGlyphInstance>,
-    pub styles: Vec<CompactGlyphStyle>,
-    pub style_blocks: u32,
-    /// Per-run style count (`1..=COMPACT_MAX_STYLES`) in `run.style_block` immediately after
-    /// `runs[i]` was committed, enabling O(log R) prefix retention in [`Self::pack_from`].
-    run_block_lens: Vec<u8>,
-    /// Length of the `instances` slice from which this plan was packed (`0` when cleared).
-    packed_len: usize,
-}
+/// Minimum dirty wide span length (in instances) before fragmented wide writes around
+/// compact glyph runs coalesce into a single contiguous `Staging::write_buffer`.
+pub const WIDE_COALESCE_MIN_SPAN: usize = 512;
 
-impl CompactGlyphPlan {
-    pub fn clear(&mut self) {
-        self.runs.clear();
-        self.run_block_lens.clear();
-        self.glyphs.clear();
-        self.styles.clear();
-        self.style_blocks = 0;
-        self.packed_len = 0;
+/// Minimum intersecting skipped compact runs and resulting wide sub-write fragments inside a
+/// large dirty span before coalescing into a single contiguous wide write.
+pub const WIDE_COALESCE_MIN_HOLES: usize = 4;
+
+/// Maximum skipped compact-glyph slots allowed to be redundantly written inside a coalesced wide
+/// dirty span (`256 * 128 B = 32 KiB`), further capped to 25% of `span.len()`.
+pub const WIDE_COALESCE_MAX_SKIPPED: usize = 256;
+
+/// Returns `true` when `span` is large (`>= WIDE_COALESCE_MIN_SPAN`), sorted disjoint `excluded`
+/// ranges intersect it at least [`WIDE_COALESCE_MIN_HOLES`] times while splitting it into at least
+/// [`WIDE_COALESCE_MIN_HOLES`] non-empty wide fragments, and the total redundant wide slots
+/// covered by `excluded` inside `span` stay within both [`WIDE_COALESCE_MAX_SKIPPED`] (`32 KiB`)
+/// and 25% of `span.len()`.
+///
+/// Stops early with `false` as soon as skipped slots exceed the waste cap. Adjacent excluded runs
+/// or glyph-heavy spans fail the waste/fragment caps and stay on [`for_each_excluding`].
+#[inline]
+pub fn should_coalesce_wide_span(span: &Range<usize>, excluded: &[Range<u32>]) -> bool {
+    let span_len = span.len();
+    if span_len < WIDE_COALESCE_MIN_SPAN || excluded.len() < WIDE_COALESCE_MIN_HOLES {
+        return false;
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.runs.is_empty()
-    }
-
-    /// Scans `instances` in a single pass and packs every root-level (`layer_depth == 0`)
-    /// contiguous run of `>= MIN_COMPACT_GLYPH_RUN` eligible gray glyphs on the same atlas page.
-    /// Reuses existing `Vec` capacities across frames.
-    pub fn pack(&mut self, instances: &[Instance]) {
-        self.clear();
-        self.packed_len = instances.len();
-        if instances.len() < MIN_COMPACT_GLYPH_RUN {
-            return;
+    let Ok(start_u32) = u32::try_from(span.start) else {
+        return false;
+    };
+    let max_skipped = WIDE_COALESCE_MAX_SKIPPED.min(span_len / 4);
+    let mut idx = excluded.partition_point(|r| r.end <= start_u32);
+    let mut cursor = span.start;
+    let mut holes = 0usize;
+    let mut fragments = 0usize;
+    let mut skipped_instances = 0usize;
+    while let Some(ex) = excluded.get(idx)
+        && (ex.start as usize) < span.end
+    {
+        let ex_start = ex.start as usize;
+        let ex_end = ex.end as usize;
+        idx += 1;
+        if ex_start >= ex_end {
+            continue;
         }
-        self.pack_tail(
-            instances,
-            0,
-            [GlyphStyleKey::ZERO; COMPACT_MAX_STYLES],
-            0,
-            0,
-        );
-    }
-
-    /// Incrementally re-packs `instances` from the last committed run strictly before
-    /// `first_dirty` (`run.wide_end < first_dirty`), retaining the unchanged prefix of `runs`,
-    /// `glyphs`, and `styles` with bit-identical output to a fresh [`Self::pack`].
-    ///
-    /// Returns the number of leading `CompactGlyphInstance`s in `self.glyphs` retained unchanged
-    /// from the previous plan (`0` when a full repack ran).
-    pub fn pack_from(&mut self, instances: &[Instance], first_dirty: usize) -> usize {
-        if instances.len() < MIN_COMPACT_GLYPH_RUN {
-            self.clear();
-            self.packed_len = instances.len();
-            return 0;
+        let clamped_start = ex_start.max(cursor);
+        let clamped_end = ex_end.min(span.end);
+        if clamped_start > cursor {
+            fragments += 1;
         }
-        let effective_dirty = first_dirty.min(self.packed_len).min(instances.len());
-        // Only runs strictly before `effective_dirty` are immune to boundary merges or style
-        // absorption with a changed instance at `effective_dirty`.
-        let keep_runs = if effective_dirty == 0 || self.runs.len() != self.run_block_lens.len() {
-            0
-        } else {
-            self.runs
-                .partition_point(|r| (r.wide_end as usize) < effective_dirty)
-        };
-        if keep_runs == 0 {
-            self.pack(instances);
-            return 0;
-        }
-
-        let last_kept = self.runs[keep_runs - 1];
-        let retained_glyphs = (last_kept.compact_start as usize) + (last_kept.len() as usize);
-        let cur_block = last_kept.style_block;
-        let block_len = self.run_block_lens[keep_runs - 1] as usize;
-        let block_base = (cur_block as usize) * COMPACT_MAX_STYLES;
-        let kept_styles = block_base + block_len;
-        let resume_at = last_kept.wide_end as usize;
-
-        if retained_glyphs > self.glyphs.len()
-            || block_len > COMPACT_MAX_STYLES
-            || kept_styles > self.styles.len()
-            || resume_at > instances.len()
-        {
-            self.pack(instances);
-            return 0;
-        }
-
-        self.runs.truncate(keep_runs);
-        self.run_block_lens.truncate(keep_runs);
-        self.glyphs.truncate(retained_glyphs);
-        self.styles.truncate(kept_styles);
-
-        let mut block_keys = [GlyphStyleKey::ZERO; COMPACT_MAX_STYLES];
-        for (dst, style) in block_keys[..block_len]
-            .iter_mut()
-            .zip(&self.styles[block_base..kept_styles])
-        {
-            *dst = style.to_key();
-        }
-
-        // Every committed `CompactGlyphRun` ends at `layer_depth == 0`, so resuming from
-        // `last_kept.wide_end` replays any `Layer`/`LayerEnd` or `< MIN_COMPACT_GLYPH_RUN` tail
-        // in `[last_kept.wide_end..effective_dirty]` identically to a fresh `pack(instances)`.
-        self.pack_tail(instances, resume_at, block_keys, block_len, cur_block);
-        self.packed_len = instances.len();
-        retained_glyphs
-    }
-
-    fn pack_tail(
-        &mut self,
-        instances: &[Instance],
-        start_idx: usize,
-        mut block_keys: [GlyphStyleKey; COMPACT_MAX_STYLES],
-        mut block_len: usize,
-        mut cur_block: u32,
-    ) {
-        let mut layer_depth = 0u32;
-        let mut cand_start = 0usize;
-        let mut cand_len = 0usize;
-        let mut cand_page = 0u32;
-
-        for (rel, inst) in instances[start_idx..].iter().enumerate() {
-            let idx = start_idx + rel;
-            let bits = inst.params[1].to_bits();
-            if bits == KIND_LAYER_BITS {
-                if cand_len > 0 {
-                    self.flush_candidate(
-                        instances,
-                        cand_start,
-                        cand_len,
-                        cand_page,
-                        &mut block_keys,
-                        &mut block_len,
-                        &mut cur_block,
-                    );
-                    cand_len = 0;
-                }
-                layer_depth = layer_depth.saturating_add(1);
-                continue;
+        if clamped_end > clamped_start {
+            holes += 1;
+            skipped_instances += clamped_end - clamped_start;
+            if skipped_instances > max_skipped {
+                return false;
             }
-            if bits == KIND_LAYER_END_BITS {
-                if cand_len > 0 {
-                    self.flush_candidate(
-                        instances,
-                        cand_start,
-                        cand_len,
-                        cand_page,
-                        &mut block_keys,
-                        &mut block_len,
-                        &mut cur_block,
-                    );
-                    cand_len = 0;
-                }
-                layer_depth = layer_depth.saturating_sub(1);
-                continue;
-            }
-            if layer_depth > 0 {
-                continue;
-            }
-            if bits == KIND_GLYPH_BITS
-                && matches!(
-                    classify_glyph_instance(inst, None),
-                    GlyphInstanceClass::EligibleGrayGlyph(_)
-                )
-            {
-                let page = inst.params[2] as u32;
-                if cand_len == 0 {
-                    cand_start = idx;
-                    cand_len = 1;
-                    cand_page = page;
-                } else if cand_page == page {
-                    cand_len += 1;
-                } else {
-                    self.flush_candidate(
-                        instances,
-                        cand_start,
-                        cand_len,
-                        cand_page,
-                        &mut block_keys,
-                        &mut block_len,
-                        &mut cur_block,
-                    );
-                    cand_start = idx;
-                    cand_len = 1;
-                    cand_page = page;
-                }
-            } else if cand_len > 0 {
-                self.flush_candidate(
-                    instances,
-                    cand_start,
-                    cand_len,
-                    cand_page,
-                    &mut block_keys,
-                    &mut block_len,
-                    &mut cur_block,
-                );
-                cand_len = 0;
-            }
-        }
-        if cand_len > 0 {
-            self.flush_candidate(
-                instances,
-                cand_start,
-                cand_len,
-                cand_page,
-                &mut block_keys,
-                &mut block_len,
-                &mut cur_block,
-            );
-        }
-        self.style_blocks = if self.runs.is_empty() {
-            self.styles.clear();
-            0
-        } else {
-            cur_block + 1
-        };
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn flush_candidate(
-        &mut self,
-        instances: &[Instance],
-        start: usize,
-        len: usize,
-        page: u32,
-        block_keys: &mut [GlyphStyleKey; COMPACT_MAX_STYLES],
-        block_len: &mut usize,
-        cur_block: &mut u32,
-    ) {
-        if len < MIN_COMPACT_GLYPH_RUN {
-            return;
-        }
-        let end = start + len;
-        let mut pos = start;
-        while end - pos >= MIN_COMPACT_GLYPH_RUN {
-            let saved_glyphs = self.glyphs.len();
-            let saved_styles = self.styles.len();
-            let saved_block_len = *block_len;
-            let mut packed = 0usize;
-            for inst in &instances[pos..end] {
-                let GlyphInstanceClass::EligibleGrayGlyph(key) =
-                    classify_glyph_instance(inst, Some(page))
-                else {
-                    break;
-                };
-                let style_idx = if *block_len > 0 && block_keys[*block_len - 1] == key {
-                    (*block_len - 1) as u32
-                } else if let Some(found) = block_keys[..*block_len].iter().position(|&k| k == key)
-                {
-                    found as u32
-                } else if *block_len < COMPACT_MAX_STYLES {
-                    let idx = *block_len;
-                    block_keys[idx] = key;
-                    *block_len += 1;
-                    self.styles.push(CompactGlyphStyle::from_key(key));
-                    idx as u32
-                } else {
-                    break;
-                };
-                self.glyphs.push(CompactGlyphInstance {
-                    rect: inst.rect,
-                    uv_origin: [inst.uv[0] as u16, inst.uv[1] as u16],
-                    style_index: style_idx,
-                });
-                packed += 1;
-            }
-            if packed == end - pos {
-                self.runs.push(CompactGlyphRun {
-                    wide_start: pos as u32,
-                    wide_end: end as u32,
-                    compact_start: saved_glyphs as u32,
-                    style_block: *cur_block,
-                    page,
-                });
-                self.run_block_lens.push(*block_len as u8);
-                break;
-            }
-            if packed >= MIN_COMPACT_GLYPH_RUN {
-                self.runs.push(CompactGlyphRun {
-                    wide_start: pos as u32,
-                    wide_end: (pos + packed) as u32,
-                    compact_start: saved_glyphs as u32,
-                    style_block: *cur_block,
-                    page,
-                });
-                self.run_block_lens.push(*block_len as u8);
-                pos += packed;
-                if end - pos >= MIN_COMPACT_GLYPH_RUN {
-                    let next_base = ((*cur_block as usize) + 1) * COMPACT_MAX_STYLES;
-                    self.styles.resize(next_base, CompactGlyphStyle::default());
-                    *cur_block += 1;
-                    *block_len = 0;
-                } else {
-                    break;
-                }
-            } else if saved_block_len > 0 {
-                // Current block had too few free style slots left for this run: roll back and
-                // open a fresh 64-style block so the whole run packs cleanly.
-                self.glyphs.truncate(saved_glyphs);
-                self.styles.truncate(saved_styles);
-                *block_len = saved_block_len;
-                let next_base = ((*cur_block as usize) + 1) * COMPACT_MAX_STYLES;
-                self.styles.resize(next_base, CompactGlyphStyle::default());
-                *cur_block += 1;
-                *block_len = 0;
-            } else {
-                self.glyphs.truncate(saved_glyphs);
-                self.styles.truncate(saved_styles);
-                break;
-            }
+            cursor = clamped_end;
         }
     }
-
-    pub fn heap_bytes(&self) -> usize {
-        self.runs.capacity() * std::mem::size_of::<CompactGlyphRun>()
-            + self.run_block_lens.capacity() * std::mem::size_of::<u8>()
-            + self.glyphs.capacity() * std::mem::size_of::<CompactGlyphInstance>()
-            + self.styles.capacity() * std::mem::size_of::<CompactGlyphStyle>()
+    if cursor < span.end {
+        fragments += 1;
     }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn shrink_oversized(&mut self) {
-        let r_target = self.runs.len().max(16);
-        if self.runs.capacity() > r_target.saturating_mul(2) {
-            self.runs.shrink_to(r_target);
-        }
-        let b_target = self.run_block_lens.len().max(16);
-        if self.run_block_lens.capacity() > b_target.saturating_mul(2) {
-            self.run_block_lens.shrink_to(b_target);
-        }
-        let g_target = self.glyphs.len().max(256);
-        if self.glyphs.capacity() > g_target.saturating_mul(2) {
-            self.glyphs.shrink_to(g_target);
-        }
-        let s_target = self.styles.len().max(COMPACT_MAX_STYLES);
-        if self.styles.capacity() > s_target.saturating_mul(2) {
-            self.styles.shrink_to(s_target);
-        }
-    }
+    holes >= WIDE_COALESCE_MIN_HOLES && fragments >= WIDE_COALESCE_MIN_HOLES
 }
 
 /// Emits every non-excluded subrange of `range` against sorted, disjoint `excluded` ranges.

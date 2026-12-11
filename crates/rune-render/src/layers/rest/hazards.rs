@@ -46,6 +46,13 @@ impl Layers {
                     }
                     edges = [edges[0] - rx, edges[1] - ry, edges[2] + rx, edges[3] + ry];
                 }
+                if layer.drop_shadow.is_some() {
+                    let [dl, dt, dr, db] = layer.drop_shadow_reach;
+                    if !dl.is_finite() || !dt.is_finite() || !dr.is_finite() || !db.is_finite() {
+                        return None;
+                    }
+                    edges = [edges[0] - dl, edges[1] - dt, edges[2] + dr, edges[3] + db];
+                }
                 if let Some(lt) = layer.turn {
                     if !lt.is_finite() {
                         return None;
@@ -107,6 +114,11 @@ impl Layers {
                     l.mask.and_then(|m| self.pending_masks.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
                     l.motion_blur.and_then(|m| self.pending_motion_blurs.get(m)).map_or(0, |d| d.state_hash as u32),
                     l.motion_blur.and_then(|m| self.pending_motion_blurs.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
+                    l.drop_shadow.and_then(|d| self.pending_drop_shadows.get(d)).map_or(0, |d| d.state_hash as u32),
+                    l.drop_shadow.and_then(|d| self.pending_drop_shadows.get(d)).map_or(0, |d| (d.state_hash >> 32) as u32),
+                    u32::from(l.fade_stops.is_some()),
+                    l.fade_stops.map_or(0, |s| f32_bits(s[0])),
+                    l.fade_stops.map_or(0, |s| f32_bits(s[1])),
                 ];
                 mix_words(&mut h1, &mut h2, &words);
                 depth += 1;
@@ -141,16 +153,21 @@ impl Layers {
     /// Snapshots active non-in-place layers (`El::shader`, turned, `free`, or blurred) after
     /// `prepare_layers` settles dispositions so GPU partial damage can allow disjoint dirty rects
     /// while falling back on any overlap, move, parameter edit, or child content change.
-    pub fn record_hazards(&mut self, instances: &[Instance]) {
+    pub fn record_hazards(&mut self, instances: &[Instance], shader_waiting_isolation: bool) {
         use crate::damaged::{LayerContentSig, LayerHazard, f32_bits, f32x4_bits, hash_instances, padded_edges_to_i32};
         self.hazards.clear();
+        if shader_waiting_isolation
+            || self.element_shaders.as_ref().is_some_and(element_shader::Cache::checking)
+        {
+            self.hazards.has_shader = true;
+        }
         for (i, l) in self.plan.iter().enumerate() {
             let disp = match self.planner.dispositions.get(i).copied() {
                 Some(d @ (Disposition::Render { .. } | Disposition::Cached { .. })) => d,
                 Some(Disposition::ScrollFadeBlur { .. }) => { self.hazards.has_shader = true; continue; }
                 Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => continue,
             };
-            if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() {
+            if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some() {
                 self.hazards.has_shader = true;
                 continue;
             }

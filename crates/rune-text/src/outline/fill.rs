@@ -402,8 +402,14 @@ fn texels_in<L: Lanes>(
     out: &mut Vec<u8>,
     census: Option<&mut Census>,
 ) {
-    if coverage == 3 {
+    if coverage == crate::atlas::fill::COVERAGE_LCD_RGB
+        || coverage == crate::atlas::fill::COVERAGE_LCD_BGR
+    {
+        let start = out.len();
         texels_in_mode::<L, true>(s, pen_x, at_x, w, h, out, census);
+        if coverage == crate::atlas::fill::COVERAGE_LCD_BGR {
+            crate::raster::subpixel::swap_lcd_bgr(&mut out[start..]);
+        }
     } else {
         texels_in_mode::<L, false>(s, pen_x, at_x, w, h, out, census);
     }

@@ -137,9 +137,10 @@ impl MotionState {
     }
 
     /// Reconciles loop tracks after a commit, catching running loops up on the app clock first.
-    /// `lands` (an explicit `tx.commit.lands()`) finishes every finite track; `reduced_motion`
-    /// finishes only the finite tracks it holds, so an essential one plays out. Periodic loops
-    /// keep their phase either way (`LoopTrack::finish`).
+    /// `lands` (an explicit `tx.commit.lands()`) finishes every finite track and snaps every
+    /// track's envelope; `reduced_motion` does both only for the tracks it holds, so an essential
+    /// one plays out and eases in and out as it does without it. Periodic loops keep their phase
+    /// either way (`LoopTrack::finish`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn sync_loops(
         &mut self,
@@ -171,7 +172,7 @@ impl MotionState {
                         .entry(n.id)
                         .and_modify(|l| {
                             l.retime_with_times(spec, times, t);
-                            l.enabled(true, t);
+                            l.set_enabled(true, t, lands || l.held(reduced_motion));
                         })
                         .or_insert_with(|| match times {
                             Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
@@ -181,7 +182,7 @@ impl MotionState {
                         track.finish();
                     }
                 } else if let Some(l) = self.loops.get_mut(&n.id) {
-                    l.enabled(false, t);
+                    l.set_enabled(false, t, lands || l.held(reduced_motion));
                 }
             }
         }
@@ -288,7 +289,8 @@ impl RuntimeCore {
                 acc = acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * blur_mul) * scale);
             }
         }
-        for &(_, sh) in retreating {
+        for rs in retreating {
+            let sh = rs.shadow;
             if include_inset || !sh.inset {
                 acc = acc.max((sh.x.abs() + sh.y.abs() + sh.spread.max(0.0) + sh.blur * blur_mul) * scale);
             }

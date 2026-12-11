@@ -81,8 +81,8 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     assert_eq!(rt.core().paint.keep.check_mismatches, 0, "debug keep_check must find zero mismatches");
     for k in ["cells", "cell_a", "plain_a", "cell_b", "plain_b", "wrapped", "trunc", "clamped", "rounded_box", "rounded"] {
         let i = idx_of(&rt, k);
-        assert!(rt.core().paint.keep.fits[i], "{k} must pass static_ok");
-        assert!(rt.core().paint.keep.clean[i], "{k} must be clean when unchanged");
+        assert!(rt.core().paint.keep.scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
+        assert!(rt.core().paint.keep.scan_flag(i, SCAN_CLEAN), "{k} must be clean when unchanged");
     }
     let cells_idx = idx_of(&rt, "cells");
     let cells_subtree = rt.core().paint.keep.end[cells_idx] as usize - cells_idx;
@@ -96,9 +96,9 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
 
     assert_eq!(rt.stats.commits, commits, "LiveText::set must not trigger a commit");
     assert_eq!(rt.core().paint.keep.check_mismatches, 0, "debug keep_check must stay clean after LiveText update");
-    assert!(!rt.core().paint.keep.clean[idx_of(&rt, "plain_a")], "updated LiveText must repaint");
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "plain_b")], "unchanged sibling LiveText must stay clean");
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_b")], "unchanged sibling cell must stay clean");
+    assert!(!rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN), "updated LiveText must repaint");
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_b"), SCAN_CLEAN), "unchanged sibling LiveText must stay clean");
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN), "unchanged sibling cell must stay clean");
     assert!(rt.core().paint.keep.kept >= 7, "unchanged sibling cells must still be copied");
 
     let after_bytes = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
@@ -144,7 +144,7 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     rt.frame(dt);
     assert!(rt.core().paint.keep.on);
     assert_eq!(rt.core().paint.keep.check_mismatches, 0);
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "plain_a")]);
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN));
     assert_eq!(rt.core().paint.keep.kept, cells_subtree);
 
     // Mutate wrapped, truncated, clamped, and rounded-clip LiveText nodes to overflowing strings.
@@ -160,10 +160,10 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     assert_eq!(rt.stats.commits, commits);
     assert_eq!(rt.core().paint.keep.check_mismatches, 0);
     for k in ["wrapped", "trunc", "clamped", "rounded"] {
-        assert!(!rt.core().paint.keep.clean[idx_of(&rt, k)], "{k} must repaint on update");
+        assert!(!rt.core().paint.keep.scan_flag(idx_of(&rt, k), SCAN_CLEAN), "{k} must repaint on update");
     }
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_a")]);
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_b")]);
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_a"), SCAN_CLEAN));
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN));
 
     let mut fresh2 = make_rt("987.65 bar", "200.00 bar", w_long, t_long, c_long, r_long);
     fresh2.frame(0.0);
@@ -761,7 +761,7 @@ fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
 
         let child = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("child")).unwrap();
         assert_eq!(
-            strict.core().paint.keep.clean[child],
+            strict.core().paint.keep.scan_flag(child, SCAN_CLEAN),
             expect_clean,
             "step {step} dissolving={dissolving}: clean mismatch"
         );
@@ -827,7 +827,7 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
         );
         let kept = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("kept")).unwrap();
         assert_eq!(
-            strict.core().paint.keep.clean[kept],
+            strict.core().paint.keep.scan_flag(kept, SCAN_CLEAN),
             expect_clean,
             "step {step} alpha={alpha}: clean mismatch"
         );
@@ -886,8 +886,8 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     let live_i = idx_of(&strict, "live_cjk");
     let stat_i = idx_of(&strict, "static_cjk");
     assert!(strict.core().paint.keep.on, "PaintKeep must be active on steady frames");
-    assert!(strict.core().paint.keep.clean[live_i], "steady live CJK label is kept");
-    assert!(strict.core().paint.keep.clean[stat_i], "steady static CJK label is kept");
+    assert!(strict.core().paint.keep.scan_flag(live_i, SCAN_CLEAN), "steady live CJK label is kept");
+    assert!(strict.core().paint.keep.scan_flag(stat_i, SCAN_CLEAN), "steady static CJK label is kept");
 
     let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
     let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
@@ -932,8 +932,8 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     fresh.core_mut().paint.keep.off_once = true;
     fresh.frame(dt);
     assert!(strict.core().paint.keep.on);
-    assert!(strict.core().paint.keep.clean[live_i]);
-    assert!(strict.core().paint.keep.clean[stat_i]);
+    assert!(strict.core().paint.keep.scan_flag(live_i, SCAN_CLEAN));
+    assert!(strict.core().paint.keep.scan_flag(stat_i, SCAN_CLEAN));
     #[cfg(debug_assertions)]
     assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches after settling");
     assert_eq!(

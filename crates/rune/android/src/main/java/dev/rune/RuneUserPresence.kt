@@ -95,11 +95,37 @@ internal class RuneUserPresence(
         cancelBiometricOnly()
     }
 
+    /**
+     * Transfers ownership of any in-flight API 26–28 `KeyguardManager` credential request ID so
+     * a recreated [Activity] can deliver its `onActivityResult` without cancelling the prompt.
+     */
+    fun takePendingCredentialId(): Long? {
+        val id = pendingCredentialId
+        pendingCredentialId = null
+        return id
+    }
+
+    /** Restores a transferred API 26–28 `KeyguardManager` credential request ID after recreation. */
+    fun restorePendingCredentialId(requestId: Long?) {
+        pendingCredentialId = requestId
+    }
+
+    /**
+     * Detaches for a configuration-change recreation: cancels any in-window `BiometricPrompt`
+     * (tied to the dying window) while leaving any transferred credential request ID untouched.
+     */
+    fun detachForConfigChange() {
+        cancelBiometricOnly()
+        pendingCredentialId = null
+        mainHandler.removeCallbacksAndMessages(null)
+    }
+
     /** Cancels every pending biometric prompt or credential activity request on destroy. */
     fun onDestroy() {
         cancelBiometricOnly()
         val credId = pendingCredentialId
         pendingCredentialId = null
+        mainHandler.removeCallbacksAndMessages(null)
         if (credId != null) {
             view.deliverUserPresenceCancelled(credId)
         }

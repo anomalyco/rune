@@ -232,7 +232,7 @@ pub struct BackdropCompositePipelines {
 pub struct DamageBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shader for `pass::blit::BackdropBlit`.
@@ -240,14 +240,14 @@ pub struct DamageBlitBase {
 pub struct BackdropBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable pipeline layout and shader for `damaged::Clear`.
 #[derive(Clone)]
 pub struct DamageClearBase {
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shaders for `surface_alpha::AlphaSurface`.
@@ -271,12 +271,14 @@ pub struct ElementShaderPipelineKey {
     pub format: wgpu::TextureFormat,
 }
 
-/// Immutable bind-group layout, pipeline layout, and sampler for custom `El::shader` passes.
+/// Immutable bind-group layout, pipeline layout, sampler, and 1x1 transparent stand-in texture view
+/// for custom `El::shader` passes.
 #[derive(Clone)]
 pub struct ElementShaderBase {
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub sampler: wgpu::Sampler,
+    pub empty_view: wgpu::TextureView,
 }
 
 /// Immutable style bind-group layout, pipeline layout, and shader module for the 24 B compact
@@ -286,5 +288,6 @@ pub struct ElementShaderBase {
 pub struct CompactGlyphBase {
     pub style_bgl: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub shaders: Option<dxbc::Shaders>,
+    pub shaders_precompiled: bool,
 }

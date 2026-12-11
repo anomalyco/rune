@@ -30,14 +30,15 @@ fn macos_frame_interval_clamps_monitor_refresh_rate() {
 
 #[test]
 fn macos_prewarm_is_skipped_when_opening_on_cpu() {
-    // With a Metal device under Auto, GPU prewarm stays enabled.
-    assert!(!should_skip_prewarm(CpuFirst::Auto, Policy::Automatic, true));
-    assert!(!should_skip_prewarm(CpuFirst::Auto, Policy::Pinned, true));
-
-    // Without Metal under Auto + Automatic, GPU prewarm is skipped.
-    assert!(should_skip_prewarm(CpuFirst::Auto, Policy::Automatic, false));
-    // Pinned adapter keeps GPU path.
-    assert!(!should_skip_prewarm(CpuFirst::Auto, Policy::Pinned, false));
+    // With a Metal device under Auto and Gpu, GPU prewarm stays enabled.
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu] {
+        assert!(!should_skip_prewarm(mode, Policy::Automatic, true), "{mode:?} metal");
+        assert!(!should_skip_prewarm(mode, Policy::Pinned, true), "{mode:?} pinned metal");
+        // Without Metal under Policy::Automatic, fall back gracefully to CPU and skip prewarm.
+        assert!(should_skip_prewarm(mode, Policy::Automatic, false), "{mode:?} no metal");
+        // Pinned adapter keeps GPU path.
+        assert!(!should_skip_prewarm(mode, Policy::Pinned, false), "{mode:?} pinned no metal");
+    }
 
     // CpuFirst::Only skips GPU prewarm regardless of Metal presence.
     assert!(should_skip_prewarm(CpuFirst::Only, Policy::Automatic, true));
@@ -82,9 +83,26 @@ fn macos_cpu_only_never_probes_metal_device() {
     assert!(!CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, true, probe(false)));
     assert_eq!(probes.get(), 0, "CpuFirst::Only/Off/Pinned/has_gpu must never call MTLCopyAllDevices");
 
-    // Only CpuFirst::Auto + Policy::Automatic + !has_gpu probes Metal.
+    // CpuFirst::Gpu + Policy::Pinned / has_gpu also never probes Metal.
+    assert!(!should_skip_prewarm_lazy(CpuFirst::Gpu, Policy::Pinned, probe(false)));
+    assert!(!CpuFirst::Gpu.macos_opens_on_cpu_lazy(Policy::Automatic, true, probe(false)));
+    assert_eq!(probes.get(), 0);
+
+    // Only CpuFirst::Auto / CpuFirst::Gpu + Policy::Automatic + !has_gpu probes Metal.
     assert!(!should_skip_prewarm_lazy(CpuFirst::Auto, Policy::Automatic, probe(true)));
     assert_eq!(probes.get(), 1);
     assert!(CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, false, probe(false)));
     assert_eq!(probes.get(), 2);
+    assert!(!should_skip_prewarm_lazy(CpuFirst::Gpu, Policy::Automatic, probe(true)));
+    assert_eq!(probes.get(), 3);
+    assert!(CpuFirst::Gpu.macos_opens_on_cpu_lazy(Policy::Automatic, false, probe(false)));
+    assert_eq!(probes.get(), 4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_gpu_surface_mode_exposes_no_cpu_painter() {
+    let mut mode = super::SurfaceMode::Gpu;
+    assert!(!mode.cpu_draws());
+    assert!(mode.cpu_painter_mut().is_none());
 }

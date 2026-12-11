@@ -79,16 +79,31 @@ impl RuntimeCore {
 /// without the newline that may end it.
 /// `laid` maps content bytes to the layout's (an elided text's differ).
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn push_mark(out: &mut Vec<Instance>, flow: TextFlow<'_>, content: &str, (a, b): (usize, usize), laid: impl Fn(usize, usize) -> (usize, usize),
-    origin: [f32; 2], k: f32, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) {
+pub(in crate::runtime) fn push_mark(
+    out: &mut Vec<Instance>,
+    sel_rects: &mut Vec<usize>,
+    flow: TextFlow<'_>,
+    content: &str,
+    (a, b): (usize, usize),
+    laid: impl Fn(usize, usize) -> (usize, usize),
+    origin: [f32; 2],
+    k: f32,
+    fill: [f32; 4],
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
     let Some(marked) = content.get(a..b) else { return };
     let mut at = a;
     for line in marked.split_inclusive('\n') {
         let (from, to) = laid(at, at + line.trim_end_matches(['\n', '\r']).len());
         for (bb, _) in flow.range_boxes(from, to, true) {
-            let rect = pixel_rect(origin, bb, k);
+            let mut rect = pixel_rect(origin, bb, k);
             if !super::visibility::rect_in_clip(rect, clip) { continue; }
+            super::selectable::clamp_vertical_overlap(out, sel_rects, &mut rect, fill, clip);
+            if rect[3] <= 0.0 { continue; }
+            let idx = out.len();
             out.push(rect_inst(rect, fill, 0.0, clip, fade));
+            sel_rects.push(idx);
         }
         at += line.len();
     }

@@ -67,6 +67,7 @@ pub(super) struct ViewBridge {
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
+    pub(super) set_exclude_from_capture: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
 }
 
@@ -85,6 +86,7 @@ pub(super) struct Host {
     surface: Option<AndroidSurface>,
     perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
+    exclude_from_capture: bool,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -109,6 +111,7 @@ impl Host {
             surface: None,
             perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
+            exclude_from_capture: false,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -128,6 +131,28 @@ impl Host {
         }
     }
 
+    /// Returns `true` when `view_obj` is null (synthetic internal wake) or refers to the exact
+    /// `RuneView` currently bound to `self.bridge`. Filters late callbacks from a detached view.
+    pub(super) fn matches_view(&self, env: *mut JNIEnv, view_obj: jobject) -> bool {
+        if view_obj.is_null() {
+            return true;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(view) = guard.as_ref() else {
+            return false;
+        };
+        if env.is_null() || view.obj.is_null() {
+            return false;
+        }
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`, `view.obj` is a live global ref under
+        // `guard`, and `view_obj` is a valid JNI ref for the active native call.
+        unsafe {
+            (**env)
+                .IsSameObject
+                .is_some_and(|same| same(env, view.obj, view_obj) != jni_sys::JNI_FALSE)
+        }
+    }
+
     /// Returns a pending `RuneView.setSurfaceTranslucent(boolean)` call when the top page's
     /// transparency differs from what was last pushed to `RuneView`. Call the returned JNI method
     /// only after releasing the `HOST` borrow, because `SurfaceHolder.setFormat` can invoke
@@ -140,15 +165,57 @@ impl Host {
         if want == self.surface_translucent {
             return None;
         }
-        self.surface_translucent = want;
         let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
         let view = guard.as_ref()?;
         if view.set_surface_translucent.is_null() {
             return None;
         }
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
-        unsafe { bridge::LocalRef::promote(env, view.obj) }
-            .map(|obj| (obj, view.set_surface_translucent, want))
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        self.surface_translucent = want;
+        Some((obj, view.set_surface_translucent, want))
+    }
+
+    /// Detaches the GPU swapchain, `ANativeWindow`, link target, and `ViewBridge` global ref
+    /// while keeping `PageStack`, `Runtime`s, and the GPU device parked across an Activity
+    /// configuration change.
+    pub(super) fn take_bridge_for_detach(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
+        self.perf_hint.on_suspend();
+        if let Some(surface) = &mut self.surface {
+            surface.detach_surface();
+        }
+        let drained = self.stack.take_haptics();
+        drop(drained);
+        self.release_native_window();
+        self.surface_translucent = false;
+        self.exclude_from_capture = false;
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+        unsafe { bridge::clear_link_target(env) };
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Returns a pending `RuneView.setExcludeFromCapture(boolean)` call when the combined capture
+    /// exclusion state of visible pages differs from what was last confirmed on `RuneView`. Call
+    /// [`apply_exclude_from_capture`] only after releasing the `HOST` borrow, because toggling
+    /// `SurfaceView.setSecure` on an attached surface can synchronously invoke surface callbacks
+    /// on the UI thread, and `self.exclude_from_capture` is latched only after Kotlin returns
+    /// without throwing.
+    pub(super) fn take_exclude_from_capture_sync(
+        &self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, bool)> {
+        let want = self.stack.exclude_from_capture();
+        if want == self.exclude_from_capture {
+            return None;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_exclude_from_capture.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        Some((obj, view.set_exclude_from_capture, want))
     }
 
     fn release_native_window(&mut self) {
@@ -198,9 +265,40 @@ thread_local! {
     static PENDING_SPECS: RefCell<Option<Vec<AnyWindowSpec>>> = const { RefCell::new(None) };
 }
 
+/// Invokes `RuneView.setExcludeFromCapture(boolean)` outside the `HOST` borrow and latches
+/// `host.exclude_from_capture = exclude` only when Kotlin returns without throwing and the same
+/// attached `RuneView` is still bound.
+unsafe fn apply_exclude_from_capture(
+    env: *mut JNIEnv,
+    sync: (bridge::LocalRef, jmethodID, bool),
+) {
+    let (obj, method, exclude) = sync;
+    // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, `method` is
+    // `RuneView.setExcludeFromCapture(Z)V`, and `HOST` is not borrowed.
+    let applied = unsafe { bridge::set_exclude_from_capture(env, obj.obj(), method, exclude) };
+    if applied {
+        HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else {
+                return;
+            };
+            if !host.state.detached && host.matches_view(env, obj.obj()) {
+                host.exclude_from_capture = exclude;
+            }
+        });
+    }
+}
+
 #[cfg(feature = "accessibility")]
 pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
-    HOST.with(|slot| slot.borrow_mut().as_mut().map(f))
+    HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let host = borrow.as_mut()?;
+        if host.state.is_inactive() {
+            return None;
+        }
+        Some(f(host))
+    })
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {

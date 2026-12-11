@@ -12,7 +12,7 @@ use crate::color::Color;
 use crate::el::{col, el, row};
 use crate::render::KIND_LAYER_END;
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target};
-use crate::{Env, Live, Spring, Tween};
+use crate::{Anim, Curve, Easing, Env, Live, Spring, Transition, Tween};
 
 const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 
@@ -538,4 +538,219 @@ fn live_scale_w_frac_and_h_frac_reverse_proportionally_with_tween_proportional()
     assert_rect_eq(rect_of(&rt, "hf"), [200.0, 0.0, 100.0, 100.0], "h_frac settled at 1.0");
     assert_eq!(rt.stats.commits, commits0, "zero commits during live proportional reversal");
     assert_eq!(builds.load(Ordering::Relaxed), builds0, "zero view rebuilds");
+}
+
+fn element_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<crate::ElementInfo> {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+}
+
+#[test]
+fn exiting_live_w_frac_and_h_frac_preserve_fraction_and_ignore_post_exit_writes() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+    assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", std::mem::size_of::<Tx>());
+
+    struct S { show_bars: bool, show_group: bool, bump: usize, wf: Live<f32>, hf: Live<f32> }
+    let state = S { show_bars: true, show_group: true, bump: 0, wf: Live::new(0.25), hf: Live::new(0.4) };
+    let view = |s: &S, _: &mut Cx<S>| {
+        let exit_curve = Curve::tween(0.2, Easing::LINEAR);
+        let mut root = el().size(200.0, 160.0).child(
+            el().key("counter").absolute(150.0, 10.0).size(10.0 + s.bump as f32, 10.0).fill(WHITE),
+        );
+        if s.show_bars {
+            root = root
+                .child(
+                    el().key("w_bar").absolute(10.0, 10.0).size(80.0, 10.0).origin(0.0, 0.5).fill(WHITE)
+                        .transition(Transition::opacity()).transition_motion(Anim::INSTANT, exit_curve)
+                        .live_w_frac(&s.wf),
+                )
+                .child(
+                    el().key("h_bar").absolute(10.0, 30.0).size(10.0, 50.0).origin(0.5, 1.0).fill(WHITE)
+                        .transition(Transition::opacity()).transition_motion(Anim::INSTANT, exit_curve)
+                        .live_h_frac(&s.hf),
+                );
+        }
+        if s.show_group {
+            root = root.child(
+                el().key("group").absolute(10.0, 90.0).size(40.0, 40.0)
+                    .transition(Transition::opacity()).transition_motion(Anim::INSTANT, exit_curve)
+                    .child(
+                        el().key("child_bar").size(40.0, 40.0).origin(0.0, 1.0).fill(WHITE)
+                            .live_w_frac(&s.wf).live_h_frac(&s.hf),
+                    ),
+            );
+        }
+        root
+    };
+
+    let mut rt = Runtime::new(state, view, (200.0, 160.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let cases = [
+        ("w_bar", [10.0, 10.0, 20.0, 10.0]),
+        ("h_bar", [10.0, 60.0, 10.0, 20.0]),
+        ("child_bar", [10.0, 114.0, 10.0, 16.0]),
+    ];
+    for (key, want) in cases {
+        assert_rect_eq(rect_of(&rt, key), want, key);
+    }
+
+    // Animated removal clears rare.live, yet exiting elements keep their live fractions.
+    rt.update(|s, tx| { s.show_bars = false; s.show_group = false; tx.animated(); });
+    rt.frame(0.0);
+    for (key, want) in cases {
+        let info = element_of(&rt, key).unwrap_or_else(|| panic!("{key} must start exiting"));
+        assert!(info.exiting, "{key} must be exiting on retirement frame");
+        assert_rect_eq(info.rect, want, &format!("{key} keeps live frac at exit start"));
+    }
+
+    // Post-retirement Live::set writes must not affect exiting elements.
+    rt.state.wf.set(0.95);
+    rt.state.hf.set(0.9);
+    rt.frame(0.05);
+    for (key, want) in cases {
+        let info = element_of(&rt, key).unwrap_or_else(|| panic!("{key} must stay exiting at 50 ms"));
+        assert!(info.exiting, "{key} must stay exiting at 50 ms");
+        assert_rect_eq(info.rect, want, &format!("{key} ignores post-exit Live::set"));
+    }
+
+    // An unrelated commit while exiting must preserve retired size-fraction flags.
+    rt.update(|s, tx| { s.bump += 1; tx.animated(); });
+    rt.frame(0.05);
+    for (key, want) in cases {
+        let info = element_of(&rt, key).unwrap_or_else(|| panic!("{key} must stay exiting after commit"));
+        assert!(info.exiting, "{key} must stay exiting after unrelated commit");
+        assert_rect_eq(info.rect, want, &format!("{key} survives unrelated commit during exit"));
+    }
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+
+    // Finish the 200 ms linear exit and verify unmount.
+    rt.frame(0.15);
+    for (key, _) in cases {
+        assert!(element_of(&rt, key).is_none(), "{key} unmounts after exit");
+    }
+}
+
+#[test]
+fn exiting_smoothed_live_size_frac_continues_inflight_spring_and_isolates_writes() {
+    struct S { show: bool, wf: Live<f32>, hf: Live<f32> }
+    let state = S { show: true, wf: Live::new(0.2), hf: Live::new(0.2) };
+    let view = |s: &S, _: &mut Cx<S>| {
+        let exit_curve = Curve::tween(0.5, Easing::LINEAR);
+        let mut root = el().size(200.0, 140.0);
+        if s.show {
+            root = root
+                .child(
+                    el().key("w_spring").absolute(10.0, 10.0).size(100.0, 10.0).origin(0.0, 0.5).fill(WHITE)
+                        .transition(Transition::opacity()).transition_motion(Anim::INSTANT, exit_curve)
+                        .live_w_frac(s.wf.smooth(Spring::new(0.2, 0.0))),
+                )
+                .child(
+                    el().key("h_spring").absolute(10.0, 30.0).size(10.0, 100.0).origin(0.5, 1.0).fill(WHITE)
+                        .transition(Transition::opacity()).transition_motion(Anim::INSTANT, exit_curve)
+                        .live_h_frac(s.hf.smooth(Spring::new(0.2, 0.0))),
+                );
+        }
+        root
+    };
+
+    let mut rt = Runtime::new(state, view, (200.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_rect_eq(rect_of(&rt, "w_spring"), [10.0, 10.0, 20.0, 10.0], "w_spring starts at 0.2");
+    assert_rect_eq(rect_of(&rt, "h_spring"), [10.0, 110.0, 10.0, 20.0], "h_spring starts at 0.2");
+
+    // Launch smooth springs toward 0.7 (70 pt) and advance 30 ms into flight.
+    rt.state.wf.set(0.7);
+    rt.state.hf.set(0.7);
+    assert!(rt.frame(0.03), "smooth size_frac springs animate");
+    let w_mid = rect_of(&rt, "w_spring")[2];
+    let h_mid = rect_of(&rt, "h_spring")[3];
+    assert!(w_mid > 22.0 && w_mid < 65.0, "w_spring mid-flight before exit: {w_mid}");
+    assert!(h_mid > 22.0 && h_mid < 65.0, "h_spring mid-flight before exit: {h_mid}");
+
+    // Retire while in flight: neither jumps to 100 pt.
+    rt.update(|s, tx| { s.show = false; tx.animated(); });
+    rt.frame(0.0);
+    let w_start = element_of(&rt, "w_spring").expect("w_spring starts exiting");
+    let h_start = element_of(&rt, "h_spring").expect("h_spring starts exiting");
+    assert!(w_start.exiting && h_start.exiting);
+    assert!((w_start.rect[2] - w_mid).abs() < 0.5, "w_spring keeps mid-flight width on exit: {}", w_start.rect[2]);
+    assert!((h_start.rect[3] - h_mid).abs() < 0.5, "h_spring keeps mid-flight height on exit: {}", h_start.rect[3]);
+
+    // Write a low value after retirement; springs continue toward 70 pt, not 5 pt or 100 pt.
+    rt.state.wf.set(0.05);
+    rt.state.hf.set(0.05);
+    rt.frame(0.05);
+    let w_step = element_of(&rt, "w_spring").expect("w_spring exiting at 50 ms");
+    let h_step = element_of(&rt, "h_spring").expect("h_spring exiting at 50 ms");
+    assert!(w_step.exiting && h_step.exiting);
+    assert!(w_step.rect[2] > w_mid + 3.0 && w_step.rect[2] < 75.0, "w_spring advances toward 70: {}", w_step.rect[2]);
+    assert!(h_step.rect[3] > h_mid + 3.0 && h_step.rect[3] < 75.0, "h_spring advances toward 70: {}", h_step.rect[3]);
+
+    // Advance 300 ms more (total 350 ms < 500 ms exit): springs land at pre-retirement target 70 pt.
+    for _ in 0..6 { rt.frame(0.05); }
+    let w_landed = element_of(&rt, "w_spring").expect("w_spring still exiting at 350 ms");
+    let h_landed = element_of(&rt, "h_spring").expect("h_spring still exiting at 350 ms");
+    assert!(w_landed.exiting && h_landed.exiting);
+    assert!((w_landed.rect[2] - 70.0).abs() < 1.5, "w_spring settles at 70: {}", w_landed.rect[2]);
+    assert!((h_landed.rect[3] - 70.0).abs() < 1.5, "h_spring settles at 70: {}", h_landed.rect[3]);
+}
+
+#[test]
+fn kept_unbind_and_exit_resurrection_unbind_reset_size_frac() {
+    struct S { kept_bound: bool, exit_show: bool, exit_bound: bool, wf: Live<f32>, hf: Live<f32> }
+    let state = S { kept_bound: true, exit_show: true, exit_bound: true, wf: Live::new(0.3), hf: Live::new(0.3) };
+    let view = |s: &S, _: &mut Cx<S>| {
+        let exit_curve = Curve::tween(0.4, Easing::LINEAR);
+        let mut kept = el().key("kept").absolute(10.0, 10.0).size(80.0, 40.0).origin(0.0, 1.0).fill(WHITE);
+        if s.kept_bound {
+            kept = kept
+                .live_w_frac(s.wf.smooth(Spring::new(0.25, 0.0)))
+                .live_h_frac(s.hf.smooth(Spring::new(0.25, 0.0)));
+        }
+        let mut root = el().size(200.0, 120.0).child(kept);
+        if s.exit_show {
+            let mut ex = el().key("exit_resurrect").absolute(10.0, 60.0).size(80.0, 40.0).origin(0.0, 1.0).fill(WHITE)
+                .transition(Transition::opacity()).transition_motion(Anim::INSTANT, exit_curve);
+            if s.exit_bound {
+                ex = ex
+                    .live_w_frac(s.wf.smooth(Spring::new(0.25, 0.0)))
+                    .live_h_frac(s.hf.smooth(Spring::new(0.25, 0.0)));
+            }
+            root = root.child(ex);
+        }
+        root
+    };
+
+    let mut rt = Runtime::new(state, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_rect_eq(rect_of(&rt, "kept"), [10.0, 38.0, 24.0, 12.0], "kept starts at 0.3");
+    assert_rect_eq(rect_of(&rt, "exit_resurrect"), [10.0, 88.0, 24.0, 12.0], "exit_resurrect starts at 0.3");
+
+    // Start in-flight smooth springs toward 0.7 on both elements.
+    rt.state.wf.set(0.7);
+    rt.state.hf.set(0.7);
+    assert!(rt.frame(0.03));
+
+    // Unbind kept while retiring exit_resurrect: kept resets immediately; exiting stays scaled.
+    rt.update(|s, tx| { s.kept_bound = false; s.exit_show = false; tx.animated(); });
+    rt.frame(0.0);
+    let kept = element_of(&rt, "kept").expect("kept stays mounted");
+    assert!(!kept.moving, "unbinding kept cancels in-flight size_frac springs");
+    assert_rect_eq(kept.rect, [10.0, 10.0, 80.0, 40.0], "unbound kept resets to laid-out size");
+
+    let ex_mid = element_of(&rt, "exit_resurrect").expect("exit_resurrect is exiting");
+    assert!(ex_mid.exiting);
+    assert!(ex_mid.rect[2] < 76.0 && ex_mid.rect[3] < 38.0, "exiting stays scaled: {:?}", ex_mid.rect);
+
+    // Resurrect exit_resurrect mid-exit without bindings: handoff clears retained P_W_FRAC / P_H_FRAC.
+    rt.frame(0.05);
+    rt.update(|s, tx| { s.exit_show = true; s.exit_bound = false; tx.animated(); });
+    rt.frame(0.0);
+    let ex_back = element_of(&rt, "exit_resurrect").expect("exit_resurrect remounted");
+    assert!(!ex_back.exiting);
+    assert_rect_eq(ex_back.rect, [10.0, 60.0, 80.0, 40.0], "resurrected unbound node resets to laid-out size");
 }

@@ -76,6 +76,7 @@ pub(in crate::runtime) struct CompanionStore {
     release_damage_copy: std::cell::Cell<bool>,
     commits_at_last_trim: std::cell::Cell<u64>,
     gpu_resource_reads: RefCell<Vec<crate::el::GpuResourcesRead>>,
+    prewarm_shaders: RefCell<Vec<crate::ShaderSpec>>,
 }
 
 impl CompanionStore {
@@ -89,6 +90,7 @@ impl CompanionStore {
             release_damage_copy: std::cell::Cell::new(false),
             commits_at_last_trim: std::cell::Cell::new(0),
             gpu_resource_reads: RefCell::new(Vec::new()),
+            prewarm_shaders: RefCell::new(Vec::new()),
         }
     }
 
@@ -157,6 +159,17 @@ impl CompanionStore {
         std::mem::take(&mut *self.gpu_resource_reads.borrow_mut())
     }
 
+    pub(in crate::runtime) fn push_prewarm_shaders(&self, specs: Vec<crate::ShaderSpec>) {
+        let mut dst = self.prewarm_shaders.borrow_mut();
+        let _ = rune_render::element_shader::merge_prewarm_specs(&mut dst, specs);
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
+        std::mem::take(&mut *self.prewarm_shaders.borrow_mut())
+    }
+
     pub(in crate::runtime) fn note_commit(&self, global_commit: u64) {
         THREAD_RUNTIMES
             .try_with(|tr| {
@@ -201,7 +214,7 @@ impl CompanionStore {
     /// Records `commits` at a periodic `trim_unused()` pass and returns `true` when zero commits
     /// occurred since the previous trim/rest pass (allowing `TreeState::spare_nodes` to be freed
     /// during sustained animation/loop frames).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn record_trim_commits(&self, commits: u64) -> bool {
         self.commits_at_last_trim.replace(commits) == commits

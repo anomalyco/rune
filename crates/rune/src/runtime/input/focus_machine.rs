@@ -637,6 +637,11 @@ impl KeyboardState {
         self.key_releases.lost();
     }
 
+    #[inline]
+    pub(in crate::runtime) fn has_held_physical_keys(&self) -> bool {
+        self.modifier_keys.has_held() || self.key_releases.has_held()
+    }
+
     #[cfg(test)]
     pub(super) fn age_type_select(&mut self, delta: f64) {
         if let TypeSelect::Typing { at, .. } = &mut self.type_select {

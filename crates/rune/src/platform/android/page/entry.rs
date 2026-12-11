@@ -39,6 +39,7 @@ pub(crate) struct StackEnv {
     pub(crate) accent: crate::SystemAccent,
     pub(crate) reduced_transparency: bool,
     pub(crate) text_scale: f32,
+    pub(crate) languages: Option<Rc<[String]>>,
 }
 
 impl Default for StackEnv {
@@ -55,6 +56,7 @@ impl Default for StackEnv {
             accent: crate::SystemAccent::DEFAULT,
             reduced_transparency: false,
             text_scale: crate::platform::text_scale::DEFAULT,
+            languages: None,
         }
     }
 }
@@ -85,6 +87,7 @@ impl PageEntry {
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
+        let exclude_from_capture = app.exclude_from_capture.unwrap_or(false);
         let keep_running = app.keep_running || secondary;
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
@@ -93,6 +96,8 @@ impl PageEntry {
         let on_ready = app.on_ready.take();
         let on_close_request = app.on_close_request;
         let on_close = app.on_close;
+        let on_rest = app.on_rest;
+        let on_memory_warning = app.on_memory_warning;
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         let shared_state = app.shared_state.take();
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
@@ -118,6 +123,7 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            exclude_from_capture,
             color_scheme,
             handle,
             shared,
@@ -130,6 +136,8 @@ impl PageEntry {
             on_ready,
             on_close_request,
             on_close,
+            on_rest,
+            on_memory_warning,
             pending: Some(pending),
             rt: None,
             #[cfg(target_os = "android")]
@@ -179,6 +187,7 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            exclude_from_capture: false,
             color_scheme,
             handle,
             shared: Arc::default(),
@@ -191,6 +200,8 @@ impl PageEntry {
             on_ready,
             on_close_request,
             on_close,
+            on_rest: None,
+            on_memory_warning: None,
             pending: Some(PendingPage::SharedSecondary {
                 spec: Box::new(crate::SharedWindowSpec {
                     on_created: None,
@@ -245,6 +256,7 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) keep_running: bool,
     pub(super) start_visible: bool,
     pub(super) transparent: bool,
+    pub(super) exclude_from_capture: bool,
     color_scheme: ColorScheme,
     pub(super) handle: WindowHandle,
     shared: Arc<Shared<S>>,
@@ -257,6 +269,8 @@ pub(super) struct TypedPage<S: 'static> {
     on_ready: Option<crate::app::OnWindow>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(super) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pending: Option<PendingPage<S>>,
     pub(super) rt: Option<HostRuntime<S>>,
     #[cfg(target_os = "android")]

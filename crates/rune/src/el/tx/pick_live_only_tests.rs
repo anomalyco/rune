@@ -166,7 +166,9 @@ fn element_at_live_only_runs_tx_side_effects_live_updates_and_preserves_outer_mo
     assert!(stale, "focus request must mark frame stale");
     assert!(rt.core().commit.dirty, "focus request must mark commit dirty");
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.views.get(), v0 + 1, "focus request commits view");
+    // Focusing a `text_input` with `.on_edit` runs `view()` once on commit and once more in
+    // `settle_reads_and_focus` after `sync_input_focus` updates `edit.focused = true`.
+    assert_eq!(rt.state.views.get(), v0 + 2, "focus request commits view and settles input focus");
     assert_eq!(focused_key(&rt).as_deref(), Some("field"));
 
     // 3. A live_only pick callback calling tx.instant() must not snap an outer animated commit.

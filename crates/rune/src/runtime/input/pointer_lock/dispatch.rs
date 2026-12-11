@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::{LockEffect, LockEvent, LockPolicy, PointerDesire, RawPointerInput};
 use crate::runtime::RuntimeCore;
-use crate::runtime::input::action::Action;
+use crate::runtime::input::action::{Action, ModifiersSnapshot};
 use crate::{PointerButton, PointerButtonEvent, PointerMode};
 
 impl RuntimeCore {
@@ -272,7 +272,13 @@ impl RuntimeCore {
         }
         let Some(i) = self.pointer_lock_target() else { return };
         let path = &self.tree.nodes[i].path;
-        if let Some(Action::PointerLockMotion(queued_path, delta)) = self.frame.queue.last_mut()
+        let current_mods = ModifiersSnapshot {
+            mods: self.kbd.held_mods,
+            key_modifier_state: self.kbd.key_modifier_state,
+        };
+        if let Some(queued) = self.frame.queue.last_queued_mut()
+            && queued.mods_snapshot.is_none_or(|snap| snap == current_mods)
+            && let Action::PointerLockMotion(queued_path, delta) = &mut queued.action
             && queued_path == path
         {
             delta[0] += dx;

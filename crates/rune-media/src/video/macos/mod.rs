@@ -9,6 +9,7 @@ mod playback;
 mod port;
 mod posters;
 mod probe;
+mod reader;
 mod stream;
 
 #[cfg(test)]
@@ -31,7 +32,7 @@ use crate::lock::lock;
 use crate::native_surface::{NativeSurface, Orient};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_av_foundation::{AVAssetImageGenerator, AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
+use objc2_av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
 use objc2_core_media::CMTime;
 use port::Av;
 #[cfg(test)]
@@ -49,10 +50,9 @@ const AUDIO_TICK: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(crate) struct Native {
-    /// Headless decodes reuse one generator.
-    pub(super) generator: Option<Retained<AVAssetImageGenerator>>,
-    /// Keeps an in-memory stream's loader delegate alive while its generator decodes.
-    pub(super) _stream: Option<stream::StreamHandle>,
+    /// Headless virtual-clock decodes reuse a sequential `AVAssetReader` session (with a
+    /// drawn-size-capped `AVAssetImageGenerator` fallback for non-local assets).
+    virtual_reader: Option<reader::VirtualReader>,
     pub(super) player: Option<Player>,
     posters: Arc<Mutex<Posters>>,
     pub(super) decoded: Decoded,
@@ -69,8 +69,8 @@ pub(super) type Decoded = Arc<std::sync::OnceLock<Result<Option<super::foreign::
 #[cfg(not(feature = "ogg-audio"))]
 #[derive(Clone, Default)]
 pub(super) struct Decoded;
-// SAFETY: the generator is only used under the Shared mutex. Player objects are created, used and
-// released on the main thread: pulls and audio ticks run there and `Player`'s drop hops to it.
+// SAFETY: `virtual_reader` is only accessed under the Shared mutex. Player objects are created,
+// used and released on the main thread: pulls and audio ticks run there and `Player`'s drop hops to it.
 #[allow(unsafe_code)]
 unsafe impl Send for Native {}
 

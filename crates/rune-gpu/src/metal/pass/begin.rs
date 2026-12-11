@@ -13,14 +13,22 @@ use parking_lot::Mutex;
 
 use crate::bundle_check::{MAX_COLOR_ATTACHMENTS, PassContext};
 use crate::lazy_init::{Effect, Event, LoadKind, StoreKind, Subresource, SubresourceRange};
+use super::super::clear::flush_pass_pending_discards;
 use super::super::compute::open_pass_encoder;
 use super::super::encode::Rec;
 use super::super::query;
-use super::super::resource::{MetalView, ViewRaw};
+use super::super::resource::{MetalView, TextureRaw, ViewRaw};
 use super::super::submit::Keep;
 use super::MetalPass;
 
 fn view(view: &wgpu::TextureView) -> &MetalView { view.as_custom::<MetalView>().expect("a Metal texture view") }
+
+fn view_matches_sub(v: &wgpu::TextureView, tex: &Arc<TextureRaw>, sub: Subresource) -> bool {
+    let raw = &view(v).raw;
+    raw.texture.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex))
+        && raw.range.base_mip == sub.mip
+        && raw.range.base_layer == sub.layer
+}
 
 fn load_action<V>(op: wgpu::LoadOp<V>, on_clear: impl FnOnce(V)) -> MTLLoadAction {
     match op {
@@ -45,35 +53,67 @@ fn retain_view(keep: &mut Keep, target: Arc<ViewRaw>) {
 }
 
 fn resolve_lazy_load_op<V>(
+    rec: &Mutex<Rec>,
     target: &ViewRaw,
     mut load_op: wgpu::LoadOp<V>,
     store_op: wgpu::StoreOp,
     zero: V,
 ) -> wgpu::LoadOp<V> {
-    if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init {
-        let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-        if lazy.has_uninit() {
-            let load = match load_op {
-                wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                wgpu::LoadOp::Load => LoadKind::Load,
-                wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-            };
-            let store = match store_op {
-                wgpu::StoreOp::Store => StoreKind::Store,
-                wgpu::StoreOp::Discard => StoreKind::Discard,
-            };
-            let mut promote = false;
-            for effect in lazy.step(Event::Attach { sub, load, store }) {
-                if let Effect::PromoteLoadToClear = effect {
-                    promote = true;
+    let Some(tex) = &target.texture else { return load_op };
+    let Some(lazy) = &tex.lazy_init else { return load_op };
+    let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
+    let range = SubresourceRange::single(sub.mip, sub.layer);
+    if tex.is_shared() {
+        let mut rec_guard = rec.lock();
+        let pending_discard = rec_guard.has_pending_discard(tex, sub);
+        let pending_init = rec_guard.has_pending_init(tex, sub);
+        match load_op {
+            wgpu::LoadOp::Clear(_) => {}
+            wgpu::LoadOp::Load => {
+                if pending_discard {
+                    load_op = wgpu::LoadOp::Clear(zero);
+                } else if !pending_init {
+                    rec_guard.record_pending_cpu_zero(tex, range);
                 }
             }
-            if promote {
-                load_op = wgpu::LoadOp::Clear(zero);
+            wgpu::LoadOp::DontCare(_) => {
+                if pending_discard || (!pending_init && lazy.has_uninit()) {
+                    load_op = wgpu::LoadOp::Clear(zero);
+                }
             }
         }
-        if store_op == wgpu::StoreOp::Discard && tex.is_shared() {
-            lazy.mark_discarded(sub);
+        match store_op {
+            wgpu::StoreOp::Store => rec_guard.record_pending_init(tex, range),
+            wgpu::StoreOp::Discard => rec_guard.record_pending_discard(tex, sub),
+        }
+        return load_op;
+    }
+    let pending = {
+        let mut rec_guard = rec.lock();
+        let pending = rec_guard.has_pending_init(tex, sub);
+        if pending && store_op == wgpu::StoreOp::Discard {
+            rec_guard.cancel_pending_init(tex, sub);
+        }
+        pending
+    };
+    if !pending && lazy.has_uninit() {
+        let load = match load_op {
+            wgpu::LoadOp::Clear(_) => LoadKind::Clear,
+            wgpu::LoadOp::Load => LoadKind::Load,
+            wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
+        };
+        let store = match store_op {
+            wgpu::StoreOp::Store => StoreKind::Store,
+            wgpu::StoreOp::Discard => StoreKind::Discard,
+        };
+        let mut promote = false;
+        for effect in lazy.step(Event::Attach { sub, load, store }) {
+            if let Effect::PromoteLoadToClear = effect {
+                promote = true;
+            }
+        }
+        if promote {
+            load_op = wgpu::LoadOp::Clear(zero);
         }
     }
     load_op
@@ -95,6 +135,21 @@ impl MetalPass {
         });
         let valid_ds = desc.depth_stencil_attachment.as_ref().is_none_or(|ds| view(ds.view).raw.raw.is_some());
         if !(valid_colors && valid_ds) { return Self::invalid(rec) }
+        for (i, attachment) in desc.color_attachments.iter().enumerate() {
+            let Some(attachment) = attachment else { continue };
+            let Some(resolve) = attachment.resolve_target else { continue };
+            let target_mtl = view(attachment.view).raw.mtl_format;
+            let resolve_mtl = view(resolve).raw.mtl_format;
+            if target_mtl != resolve_mtl {
+                shared.report(
+                    wgpu::ErrorFilter::Validation,
+                    format!(
+                        "RenderPass: color attachment {i} pixel format ({target_mtl:?}) does not match resolve_target pixel format ({resolve_mtl:?})"
+                    ),
+                );
+                return Self::invalid(rec);
+            }
+        }
         let d = MTLRenderPassDescriptor::new();
         let mut keep = shared.keep_list();
         let mut drawable = false;
@@ -106,12 +161,29 @@ impl MetalPass {
             shared.recycle(keep);
             return Self::invalid(rec);
         };
+        let is_attached = |tex: &Arc<TextureRaw>, sub: Subresource| {
+            desc.color_attachments.iter().flatten().any(|a| {
+                view_matches_sub(a.view, tex, sub)
+                    || a.resolve_target.is_some_and(|r| view_matches_sub(r, tex, sub))
+            }) || desc
+                .depth_stencil_attachment
+                .as_ref()
+                .is_some_and(|ds| view_matches_sub(ds.view, tex, sub))
+        };
+        if !flush_pass_pending_discards(&rec, is_attached) {
+            shared.recycle(keep);
+            return Self::invalid(rec);
+        }
         let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
+        let mut compact_xr = [None; MAX_COLOR_ATTACHMENTS];
         let mut sample_count = None;
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
             let Some(attachment) = attachment else { continue };
             let target = view(attachment.view).raw.clone();
-            if i < MAX_COLOR_ATTACHMENTS { color_formats[i] = Some(target.format); }
+            if i < MAX_COLOR_ATTACHMENTS {
+                color_formats[i] = Some(target.format);
+                compact_xr[i] = super::super::format::compact_format_of_mtl(target.mtl_format);
+            }
             sample_count.get_or_insert(target.sample_count.max(1));
             let resolve = attachment.resolve_target.map(|r| view(r).raw.clone());
             // SAFETY: `i < desc.color_attachments.len() <= shared.max_color_attachments <= 8`, checked above.
@@ -119,16 +191,19 @@ impl MetalPass {
             color.setTexture(target.raw.as_deref());
             if let Some(slice) = attachment.depth_slice { color.setDepthPlane(slice as usize); }
             if let Some(resolve) = &resolve { color.setResolveTexture(resolve.raw.as_deref()); }
-            let load_op = resolve_lazy_load_op(&target, attachment.ops.load, attachment.ops.store, wgpu::Color::TRANSPARENT);
+            let load_op = resolve_lazy_load_op(&rec, &target, attachment.ops.load, attachment.ops.store, wgpu::Color::TRANSPARENT);
             color.setLoadAction(load_action(load_op, |c| color.setClearColor(MTLClearColor { red: c.r, green: c.g, blue: c.b, alpha: c.a })));
             color.setStoreAction(store_action(attachment.ops.store, resolve.is_some()));
             drawable |= target.drawable;
             retain_view(&mut keep, target);
             if let Some(resolve) = resolve {
-                if let Some(tex) = &resolve.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                    let _ = lazy.step(Event::WriteFull(SubresourceRange {
-                        base_mip: resolve.range.base_mip, mips: 1, base_layer: resolve.range.base_layer, layers: 1,
-                    }));
+                if let Some(tex) = &resolve.texture && let Some(lazy) = &tex.lazy_init {
+                    let range = SubresourceRange::single(resolve.range.base_mip, resolve.range.base_layer);
+                    if tex.is_shared() {
+                        rec.lock().record_pending_init(tex, range);
+                    } else if lazy.has_uninit() {
+                        let _ = lazy.step(Event::WriteFull(range));
+                    }
                 }
                 drawable |= resolve.drawable;
                 retain_view(&mut keep, resolve);
@@ -146,7 +221,7 @@ impl MetalPass {
             let has_stencil = target.format.has_stencil_aspect() && target.aspect != wgpu::TextureAspect::DepthOnly;
             if has_depth {
                 let (load_op, store_op) = ds.depth_ops.map_or((wgpu::LoadOp::Load, wgpu::StoreOp::Store), |o| (o.load, o.store));
-                let load_op = resolve_lazy_load_op(&target, load_op, store_op, 0.0);
+                let load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0.0);
                 let depth = d.depthAttachment();
                 depth.setTexture(target.raw.as_deref());
                 depth.setLoadAction(load_action(load_op, |v| depth.setClearDepth(f64::from(v))));
@@ -154,7 +229,7 @@ impl MetalPass {
             }
             if has_stencil {
                 let (mut load_op, store_op) = ds.stencil_ops.map_or((wgpu::LoadOp::Load, wgpu::StoreOp::Store), |o| (o.load, o.store));
-                if !has_depth { load_op = resolve_lazy_load_op(&target, load_op, store_op, 0); }
+                if !has_depth { load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0); }
                 let stencil = d.stencilAttachment();
                 stencil.setTexture(target.raw.as_deref());
                 stencil.setLoadAction(load_action(load_op, |v| stencil.setClearStencil(v)));
@@ -171,6 +246,6 @@ impl MetalPass {
         );
         #[cfg(debug_assertions)]
         raw.setLabel(Some(&NSString::from_str(desc.label.unwrap_or("rune metal render pass"))));
-        Self::new(rec, Some(raw), context, keep, occlusion)
+        Self::new(rec, Some(raw), context, compact_xr, keep, occlusion)
     }
 }

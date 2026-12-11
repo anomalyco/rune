@@ -51,6 +51,7 @@ pub struct Queued<J> {
 pub struct InFlight {
     pub key: ElementShaderPipelineKey,
     pub wake: Option<Arc<rune_core::live::Wake>>,
+    pub worker_id: u64,
 }
 
 pub struct QueueState<J, P> {
@@ -58,7 +59,9 @@ pub struct QueueState<J, P> {
     pub in_flight: Option<InFlight>,
     pub completed: Vec<CompletedJob<P>>,
     pub shutdown: bool,
-    pub worker_exited: bool,
+    pub live_worker_id: Option<u64>,
+    pub next_worker_id: u64,
+    pub active_workers: usize,
 }
 
 impl<J, P> Default for QueueState<J, P> {
@@ -68,7 +71,9 @@ impl<J, P> Default for QueueState<J, P> {
             in_flight: None,
             completed: Vec::new(),
             shutdown: false,
-            worker_exited: false,
+            live_worker_id: None,
+            next_worker_id: 1,
+            active_workers: 0,
         }
     }
 }
@@ -91,18 +96,25 @@ impl<J, P> Default for Shared<J, P> {
     }
 }
 
-/// Ensures `worker_exited` is marked and any in-flight job is settled even if the compile closure
-/// unwinds, so synchronous waiters never deadlock and callers transition to `Broken`.
+/// Decrements `active_workers`, clears `live_worker_id` if this worker still owns it, and settles
+/// any in-flight job owned by this worker even if the compile closure unwinds, so synchronous
+/// waiters and `shutdown_and_join` never deadlock and callers transition to `Broken`.
 pub(super) struct WorkerExitGuard<J, P> {
     pub shared: Arc<Shared<J, P>>,
+    pub worker_id: u64,
 }
 
 impl<J, P> Drop for WorkerExitGuard<J, P> {
     fn drop(&mut self) {
         let wake = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.worker_exited = true;
-            let wake = if let Some(active) = state.in_flight.take() {
+            state.active_workers = state.active_workers.saturating_sub(1);
+            if state.live_worker_id == Some(self.worker_id) {
+                state.live_worker_id = None;
+            }
+            let wake = if let Some(active) =
+                state.in_flight.take_if(|active| active.worker_id == self.worker_id)
+            {
                 if !state.shutdown {
                     state.completed.push(CompletedJob {
                         key: active.key,

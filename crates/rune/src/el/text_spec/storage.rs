@@ -48,6 +48,9 @@ pub(crate) struct TextCold {
     /// See [`El::link_cursor`](crate::El::link_cursor).
     pub(crate) link_cursor: Option<crate::el::Cursor>,
     pub(crate) secure_revealed: bool,
+    /// Set exclusively by [`TextSpec::conceal`] once `content` has been wiped and replaced with
+    /// Rune's static bullet mask; cleared on any content replacement.
+    pub(crate) secure_concealed: bool,
 }
 
 impl std::ops::Deref for TextCold {
@@ -146,6 +149,7 @@ impl Empty for TextCold {
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
         link_cursor: None,
         secure_revealed: false,
+        secure_concealed: false,
     };
 }
 

@@ -63,7 +63,7 @@ impl Painter<'_, '_> {
         let l = self.bins.layers[plan];
         let Some(turn) = l.turn else { return };
         let begin = &self.scene.instances[l.begin as usize];
-        let clip = Clip::of_stops(begin, self.scene.fade_stops);
+        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = begin.fill[3];
         let ([c, s], pivot) = (turn.cs, turn.pivot);
         let (w, h) = (t.target[2] - t.target[0], t.target[3] - t.target[1]);

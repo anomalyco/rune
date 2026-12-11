@@ -159,20 +159,38 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
         return true;
     }
     let crate::el::Handlers {
-        on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
-        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
-        on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_pressing_change, on_focus_change,
-        on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
-        gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
-        edge_drags, long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
-        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_layout, on_layout_exact, on_screen_layout,
-        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
-        selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
-        #[cfg(debug_assertions)]
-        sites: _,
+        rare, on_press, on_secondary_press, on_hover, on_hover_change,
+        press_scale, press_offset, cursor, no_disabled_cursor,
+        press_on_down,
     } = &**b;
     // Paint inspects which handlers exist and the non-closure settings beside them, never calling
     // handler closures, so closures match by presence.
+    a.on_press.is_some() == on_press.is_some()
+        && a.on_secondary_press.is_some() == on_secondary_press.is_some()
+        && a.on_hover.is_some() == on_hover.is_some()
+        && a.on_hover_change.is_some() == on_hover_change.is_some()
+        && opt_f32_bits(a.press_scale, *press_scale)
+        && a.press_offset == *press_offset
+        && a.cursor == *cursor
+        && a.no_disabled_cursor == *no_disabled_cursor
+        && a.press_on_down == *press_on_down
+        && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_handlers_rare(&a.rare, rare))
+}
+
+fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) -> bool {
+    let crate::el::HandlersRare {
+        on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
+        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
+        on_middle_press, on_any_press, on_pressing_change, on_focus_change,
+        on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
+        gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
+        edge_drags, long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
+        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_layout, on_layout_exact, on_screen_layout,
+        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
+        selection_copy_html, virtual_document_copy, on_selection_change, local_only,
+        #[cfg(debug_assertions)]
+        sites: _,
+    } = b;
     a.on_a11y_action.is_some() == on_a11y_action.is_some()
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,
@@ -189,13 +207,9 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
         && a.key_layer.is_some() == key_layer.is_some()
         && a.key_layer_up.is_some() == key_layer_up.is_some()
         && a.menu_bar_key.is_some() == menu_bar_key.is_some()
-        && a.on_press.is_some() == on_press.is_some()
         && a.on_double_press.is_some() == on_double_press.is_some()
-        && a.on_secondary_press.is_some() == on_secondary_press.is_some()
         && a.on_middle_press.is_some() == on_middle_press.is_some()
         && a.on_any_press.is_some() == on_any_press.is_some()
-        && a.on_hover.is_some() == on_hover.is_some()
-        && a.on_hover_change.is_some() == on_hover_change.is_some()
         && a.on_pressing_change.is_some() == on_pressing_change.is_some()
         && a.on_focus_change.is_some() == on_focus_change.is_some()
         && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
@@ -229,7 +243,6 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
             (Some(ka), Some(kb)) => ka.same_shape(kb),
             _ => false,
         }
-        && a.press_on_down == *press_on_down
         && a.control_click_presses == *control_click_presses
         && a.on_drag_start.is_some() == on_drag_start.is_some()
         && a.on_drag_end.is_some() == on_drag_end.is_some()
@@ -273,9 +286,5 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
         && a.virtual_document_copy.as_ref().map(|v| v.revision)
             == virtual_document_copy.as_ref().map(|v| v.revision)
         && a.on_selection_change.is_some() == on_selection_change.is_some()
-        && a.cursor == *cursor
-        && a.no_disabled_cursor == *no_disabled_cursor
-        && opt_f32_bits(a.press_scale, *press_scale)
-        && a.press_offset == *press_offset
         && a.local_only == *local_only
 }

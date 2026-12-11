@@ -46,6 +46,7 @@ impl Browser {
     /// pages or pauses inline/document pages without exiting, so a later `webglcontextrestored`
     /// brings WebGL2 back. True when the app ended.
     pub(super) fn lost_device(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        self.islands.drain_lost_devices(&mut self.shared_webgpu);
         let mut loss = self.lost.borrow_mut().take();
         if loss.is_none()
             && self.webgl_watch.as_ref().is_some_and(health::WebglWatch::is_lost)
@@ -56,6 +57,8 @@ impl Browser {
         let Some(loss) = loss else { return false };
         let Some(window) = self.window.clone() else { return false };
         let why = loss.reason();
+        let window_key = self.running.borrow().as_ref().map(|r| r.window_key.clone());
+        loss.emit_diagnostic(window_key.as_deref());
         if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
             self.enter_terminal_gpu_loss(why.to_owned());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
@@ -269,7 +272,7 @@ impl Browser {
             if !can_take { return; }
             let Some(made) = self.pending.borrow_mut().take() else { return };
             let restoring = std::mem::take(&mut self.webgl_restoring);
-            if !restoring && self.start == Start::CpuFirst {
+            if !restoring && self.start.is_cpu_first() {
                 let (seq, startup) = &mut self.gpu_startup;
                 let _ = startup.step(seq, web_math::GpuStartupEvent::WebGpuSucceeded);
             }
@@ -278,12 +281,13 @@ impl Browser {
             });
             // The renderer is made: the pipelines compiled ahead for it can go.
             self.warmed.borrow_mut().take();
-            match side {
+            let mut reset_loss = false;
+            let is_gl = match side {
                 Err(why) => {
                     web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({why})").into());
                     crate::marks::mark("web.gpu.failed");
                     let stage = r.draw.on_pending_gpu_failed(restoring);
-                    fallback = Some((stage, why));
+                    fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }
                 Ok(side) => {
@@ -298,6 +302,7 @@ impl Browser {
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.invalidate();
                             crate::marks::mark("web.gpu.restored");
+                            reset_loss = true;
                             if let Some(window) = &self.window { window.request_redraw(); }
                         }
                         Some(WebDrawEffect::StartHandover { restored }) => {
@@ -312,7 +317,10 @@ impl Browser {
                             }
                             let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
                             r.draw = Draw::handing_over(cpu, side, Some(barrier));
-                            if restored { crate::marks::mark("web.gpu.restored"); }
+                            if restored {
+                                crate::marks::mark("web.gpu.restored");
+                                reset_loss = true;
+                            }
                             crate::marks::mark("web.gpu.ready");
                         }
                         _ => {
@@ -322,11 +330,22 @@ impl Browser {
                     }
                     is_gl
                 }
-            }
+            };
+            (is_gl, reset_loss)
         };
-        if let Some((stage, why)) = fallback {
+        if watch_webgl.1 {
+            rune_core::diagnostic::reset_code(rune_core::diagnostic::DiagnosticCode::GpuDeviceLost);
+        }
+        if let Some((stage, why, window_key)) = fallback {
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                Some(window_key.as_str()),
+                format!("the page draws on the CPU ({why})"),
+            );
             let _ = self.notify_gpu_fallback(stage, &why);
-        } else if watch_webgl {
+        } else if watch_webgl.0 {
             self.ensure_webgl_watch();
         }
     }
@@ -541,7 +560,7 @@ impl Browser {
 
     /// A scheduled CPU-first GPU startup timer fired.
     pub(super) fn gpu_startup_due(&mut self, attempt: crate::machine::Attempt) {
-        if self.start != Start::CpuFirst { return; }
+        if !self.start.is_cpu_first() { return; }
         let effects = {
             let (seq, startup) = &mut self.gpu_startup;
             startup.step(seq, web_math::GpuStartupEvent::CheckDue { attempt, now: Instant::now() })
@@ -551,7 +570,7 @@ impl Browser {
 
     /// The CPU-first WebGPU probe failed; defer WebGL2 fallback until quiet, or stay on CPU.
     pub(super) fn webgpu_probe_failed(&mut self) {
-        if self.start != Start::CpuFirst { return; }
+        if !self.start.is_cpu_first() { return; }
         let effects = {
             let (seq, startup) = &mut self.gpu_startup;
             startup.step(seq, web_math::GpuStartupEvent::WebGpuFailed { now: Instant::now() })
@@ -717,8 +736,9 @@ async fn deliver_gpu(
                     Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
                 }
             } else {
-                if let (Some((size, srgb)), Some(warmed_slot)) = (canvas_now, &warmed)
-                    && let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb, false)
+                let srgb = canvas_now.map_or(srgb_blend, |(_, s)| s);
+                if let Some(warmed_slot) = &warmed
+                    && let Some(format) = pipelines::surface_render_format(&gpu, &surface, srgb)
                     && let Some(w) = pipelines::warm(&gpu.device, format).await
                 {
                     crate::marks::mark("web.gpu.warmed");

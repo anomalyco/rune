@@ -52,6 +52,7 @@ impl Host {
                 let native = &mut w.native;
                 native.materials.on_device_loss(native.mode.handover_mut());
             }
+            #[cfg(feature = "media")]
             {
                 let native = &mut w.native;
                 native.video_layers.release(native.mode.handover());
@@ -113,7 +114,10 @@ impl Host {
                 cfg!(feature = "windows-system-material"),
                 swapchain_kind,
             );
-            let Some(w) = self.win.as_mut() else { return Err(ReattachError::cancelled()) };
+            let Some(w) = self.win.as_mut() else {
+                apply_reattach_failure_render_tier(self.app.rt_mut(), false);
+                return Err(ReattachError::cancelled());
+            };
             let existing_handover = w.native.mode.handover_status();
             let plan = plan_reattach_target(ReattachTargetInput {
                 mode,
@@ -135,13 +139,20 @@ impl Host {
                         drop(w.native.mode.take_handover());
                     }
                     w.native.lost_handover_topmost = Some(topmost);
-                    let hwnd = crate::platform::win32::hwnd(&window)
-                        .ok_or_else(|| ReattachError::other("window has no Win32 HWND for DirectComposition recovery"))?;
-                    let handover = crate::platform::win32::dcomp_handover::Handover::new_with_topmost(
+                    let Some(hwnd) = crate::platform::win32::hwnd(&window) else {
+                        apply_reattach_failure_render_tier(self.app.rt_mut(), false);
+                        return Err(ReattachError::other("window has no Win32 HWND for DirectComposition recovery"));
+                    };
+                    let handover = match crate::platform::win32::dcomp_handover::Handover::new_with_topmost(
                         hwnd as isize,
                         topmost,
-                    )
-                    .map_err(ReattachError::other)?;
+                    ) {
+                        Ok(handover) => handover,
+                        Err(err) => {
+                            apply_reattach_failure_render_tier(self.app.rt_mut(), false);
+                            return Err(ReattachError::other(err));
+                        }
+                    };
                     let visual = Some(handover.visual());
                     (plan, Some(handover), visual)
                 }
@@ -158,8 +169,10 @@ impl Host {
         let srgb_blend = self.app.rt().srgb_blend();
         let wide_color = self.wide_color;
         let wide_color_blend = self.wide_color_blend;
+        let wide_color_depth = self.wide_color_depth;
         let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
+        let prewarm_shaders = self.prewarm_shaders.clone();
         let frame_latency = crate::window::window_frame_latency(self.frame_latency, &window);
         let frame_callback_paced = self.wayland;
         let client_frame = self.client_frame(&window);
@@ -172,7 +185,7 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
-        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, vsync, frame_latency, prewarm_effects };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, raw_size, max_surface_dim(Some(gpu)));
             let (config, ()) = configure_surface(
@@ -186,7 +199,7 @@ impl Host {
             let renderer = build_renderer(gpu, &config, prewarmed, &params, false)?;
             Ok((config, renderer))
         };
-        let (gpu, surface, (config, mut renderer)) = match mode {
+        let replaced: Result<_, ReattachError> = match mode {
             crate::gpu::fallback::GpuMode::Hardware => match Gpu::for_surface_setup(
                 features,
                 transparent,
@@ -214,12 +227,12 @@ impl Host {
                             |instance| instance.create_surface(window.clone()).map_err(|e| e.to_string()),
                             &setup_surface,
                         )
-                        .map_err(ReattachError::software_failure)?
+                        .map_err(ReattachError::software_failure)
                     } else {
-                        (gpu, surface, (config, renderer))
+                        Ok((gpu, surface, (config, renderer)))
                     }
                     #[cfg(not(target_os = "windows"))]
-                    (gpu, surface, (config, renderer))
+                    Ok((gpu, surface, (config, renderer)))
                 }
                 Err(err) => {
                     #[cfg(target_os = "windows")]
@@ -228,7 +241,7 @@ impl Host {
                     {
                         w.native.mode.invalidate_handover();
                     }
-                    return Err(ReattachError::other(format_window_setup_error(err)));
+                    Err(ReattachError::other(format_window_setup_error(err)))
                 }
             },
             crate::gpu::fallback::GpuMode::Software => {
@@ -246,7 +259,7 @@ impl Host {
                 #[cfg(not(target_os = "windows"))]
                 let software = Gpu::for_surface_setup_software(features, make_surface, &setup_surface);
                 match software {
-                    Ok(ok) => ok,
+                    Ok(ok) => Ok(ok),
                     Err(err) => {
                         #[cfg(target_os = "windows")]
                         if matches!(target_plan, ReattachTargetPlan::ReuseHandover)
@@ -254,15 +267,23 @@ impl Host {
                         {
                             w.native.mode.invalidate_handover();
                         }
-                        return Err(ReattachError::software_failure(err));
+                        Err(ReattachError::software_failure(err))
                     }
                 }
+            }
+        };
+        let (gpu, surface, (config, mut renderer)) = match replaced {
+            Ok(parts) => parts,
+            Err(err) => {
+                apply_reattach_failure_render_tier(self.app.rt_mut(), false);
+                return Err(err);
             }
         };
         if self.life.finished() || self.win.is_none() {
             drop((renderer, surface, gpu));
             #[cfg(target_os = "windows")]
             drop(fresh_handover);
+            apply_reattach_failure_render_tier(self.app.rt_mut(), false);
             return Err(ReattachError::cancelled());
         }
         self.meter.configured();
@@ -288,6 +309,7 @@ impl Host {
             drop((alpha, surface, renderer, gpu));
             #[cfg(target_os = "windows")]
             drop(fresh_handover);
+            apply_reattach_failure_render_tier(self.app.rt_mut(), false);
             return Err(ReattachError::cancelled());
         };
         w.surface = Some(surface);
@@ -300,6 +322,7 @@ impl Host {
         w.damage.reset();
         #[cfg(target_os = "windows")]
         {
+            #[cfg(feature = "media")]
             w.native.video_layers.hold_premultiplied(handover::hold_premultiplied(
                 transparent,
                 gpu.adapter.get_info().vendor,
@@ -340,7 +363,7 @@ impl Host {
     /// same visual, committed once its first frame has presented (`SurfaceMode::rebind`), as for
     /// a lost device. Premultiplied costs DWM a blend of every region the UI presents, so it lasts
     /// only while a layer shows. Ok(false) when there's nothing to do.
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "media"))]
     #[allow(unsafe_code)]
     pub(in crate::window) fn rebind_alpha(&mut self, premultiplied: bool) -> Result<bool, String> {
         let Some((gpu, _)) = self.gpu.as_ref() else { return Ok(false) };
@@ -467,15 +490,20 @@ impl Host {
         };
         match self.reattach(mode) {
             Ok(()) => {
+                let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
                 let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
                 if let Some(w) = self.win.as_mut() {
                     w.backoff_step(BackoffEvent::Lapsed);
                     if on_software { w.surface_retries.note_software(); }
                 }
+                self.app.rt_mut().set_render_tier(gpu_tier);
                 true
             }
             Err(err) => match err.kind {
-                ReattachErrorKind::Cancelled => false,
+                ReattachErrorKind::Cancelled => {
+                    apply_reattach_failure_render_tier(self.app.rt_mut(), false);
+                    false
+                }
                 ReattachErrorKind::Suspended => {
                     if let Some(w) = self.win.as_mut() {
                         w.surface_ok = false;
@@ -484,6 +512,7 @@ impl Host {
                     false
                 }
                 ReattachErrorKind::NoSoftware => {
+                    apply_reattach_failure_render_tier(self.app.rt_mut(), false);
                     if let Some(w) = self.win.as_mut() { w.surface_retries.note_no_software(); }
                     self.give_up_surface(format!(
                         "the window's GPU surface was lost {SURFACE_TRIES} times and no software adapter is available: {}",
@@ -491,6 +520,7 @@ impl Host {
                     ))
                 }
                 ReattachErrorKind::Failed => {
+                    apply_reattach_failure_render_tier(self.app.rt_mut(), false);
                     if let Some(w) = self.win.as_mut() { w.surface_retries.note_replace_failed(now); }
                     match self.win.as_ref().and_then(|w| w.surface_retries.retry(now, policy, software_available)) {
                         Some(at) => {
@@ -519,6 +549,7 @@ impl Host {
         self.stop_showing();
         self.wind_down();
         self.release_dropping_gpu();
+        self.app.rt_mut().set_render_tier(None);
         self.idle = true;
         self.shared.set_window_error(Some(reason));
         false
@@ -585,6 +616,22 @@ impl ReattachError {
     fn cancelled() -> Self {
         Self { message: "the window closed during surface recovery".into(), kind: ReattachErrorKind::Cancelled }
     }
+}
+
+/// Updates the window's settled [`RenderTier`](crate::RenderTier) when GPU surface reattach
+/// fails after the prior surface and device are gone: settles on
+/// [`RenderTier::SoftwareCpu`](crate::RenderTier::SoftwareCpu) when falling back permanently to
+/// `CpuPainter`, otherwise clears any stale prior GPU tier back to `None`.
+pub(in crate::window) fn apply_reattach_failure_render_tier(
+    rt: &mut crate::runtime::RuntimeCore,
+    settled_cpu_fallback: bool,
+) {
+    let next = if settled_cpu_fallback {
+        Some(crate::RenderTier::SoftwareCpu)
+    } else {
+        None
+    };
+    rt.set_render_tier(next);
 }
 
 /// Sets the alpha mode a window's surface takes, given the translucent mode the surface offers:
@@ -689,94 +736,5 @@ fn report_surface_give_up(window: Option<&str>, reason: &str) {
 }
 
 #[cfg(test)]
-mod diagnostic_tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn surface_recovery_sites_emit_window_scoped_diagnostics() {
-        let tid = std::thread::current().id();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let _guard = crate::tap_diagnostics(move |diag| {
-            if std::thread::current().id() == tid {
-                sink.lock().unwrap().push(diag.clone());
-            }
-        });
-
-        report_software_fallback(Some("main"));
-        report_surface_replace_retry(Some("inspector"), "DXGI_ERROR_DEVICE_REMOVED");
-        report_surface_give_up(Some("main"), "the window's GPU surface was lost 3 times; giving up");
-
-        let list = seen.lock().unwrap();
-        assert_eq!(list.len(), 3);
-
-        assert_eq!(list[0].subsystem(), crate::DiagnosticSubsystem::Gpu);
-        assert_eq!(list[0].severity(), crate::DiagnosticSeverity::Degraded);
-        assert_eq!(list[0].code(), crate::DiagnosticCode::GpuSoftwareFallback);
-        assert_eq!(list[0].window(), Some("main"));
-        assert!(list[0].message().contains("falling back to the software adapter"));
-
-        assert_eq!(list[1].subsystem(), crate::DiagnosticSubsystem::Gpu);
-        assert_eq!(list[1].severity(), crate::DiagnosticSeverity::Error);
-        assert_eq!(list[1].code(), crate::DiagnosticCode::GpuSurfaceReplaceRetry);
-        assert_eq!(list[1].window(), Some("inspector"));
-        assert!(list[1].message().contains("DXGI_ERROR_DEVICE_REMOVED"));
-
-        assert_eq!(list[2].subsystem(), crate::DiagnosticSubsystem::Gpu);
-        assert_eq!(list[2].severity(), crate::DiagnosticSeverity::Fatal);
-        assert_eq!(list[2].code(), crate::DiagnosticCode::GpuSurfaceGiveUp);
-        assert_eq!(list[2].window(), Some("main"));
-        assert!(list[2].message().contains("giving up"));
-    }
-
-    #[test]
-    fn install_gpu_resets_device_loss_diagnostic_budget_for_repeated_losses() {
-        let Some(gpu) = Gpu::test_headless_or_noop() else {
-            return;
-        };
-        let gpu = Arc::new(gpu);
-        let renderer = Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
-        let shared = Arc::new(crate::app::SharedCore::default());
-        let tl = TerminalLoss::new(crate::GpuLossPolicy::Recover, None);
-        let mut recover_wake = crate::window::host::gpu_loss::RecoverLossWake::new(&shared);
-        let mut slot = None;
-
-        let tid = std::thread::current().id();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let _guard = crate::tap_diagnostics(move |diag| {
-            if std::thread::current().id() == tid {
-                sink.lock().unwrap().push(diag.clone());
-            }
-        });
-
-        for _ in 0..=rune_core::diagnostic::MAX_DISTINCT_PER_CODE {
-            rune_core::diagnostic::emit(
-                crate::DiagnosticSubsystem::Gpu,
-                crate::DiagnosticSeverity::Error,
-                crate::DiagnosticCode::GpuDeviceLost,
-                None,
-                "the GPU device was lost (Unknown): DXGI_ERROR_DEVICE_REMOVED",
-            );
-        }
-        assert_eq!(
-            seen.lock().unwrap().last().expect("mute notice").code(),
-            crate::DiagnosticCode::DiagnosticsMuted,
-        );
-
-        install_gpu(&mut slot, &tl, &mut recover_wake, true, Arc::clone(&gpu), renderer);
-
-        rune_core::diagnostic::emit(
-            crate::DiagnosticSubsystem::Gpu,
-            crate::DiagnosticSeverity::Error,
-            crate::DiagnosticCode::GpuDeviceLost,
-            None,
-            "the GPU device was lost (Unknown): DXGI_ERROR_DEVICE_REMOVED",
-        );
-
-        let list = seen.lock().unwrap();
-        assert_eq!(list.len(), rune_core::diagnostic::MAX_DISTINCT_PER_CODE + 2);
-        assert_eq!(list.last().expect("post-recovery loss").code(), crate::DiagnosticCode::GpuDeviceLost);
-    }
-}
+#[path = "surface_tests.rs"]
+mod diagnostic_tests;

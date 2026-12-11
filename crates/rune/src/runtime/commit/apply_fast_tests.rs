@@ -620,7 +620,7 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
         root
     }
 
-    let reference_order = |state: &State| -> (Vec<usize>, bool) {
+    let reference_order = |state: &State| -> (Vec<u32>, bool) {
         let mut ref_rt = Runtime::new(state.clone(), view, (300.0, 300.0), Env::new(true, 1.0));
         ref_rt.frame(0.0);
         (

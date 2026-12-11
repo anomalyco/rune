@@ -111,6 +111,11 @@ impl PresentBridge {
         };
         for c in &mut self.contents {
             shift_usize(&mut c.z_slot);
+            if let Some(sc) = c.scroll_chrome.as_mut()
+                && let Some(slot) = sc.base_thumb_slot.as_mut()
+            {
+                shift_u32(slot);
+            }
         }
         for (z_slot, _, _, _) in &mut self.spliced_captures {
             shift_usize(z_slot);
@@ -127,6 +132,7 @@ impl PresentBridge {
         for off in &mut self.base_mask_offsets {
             shift_u32(off);
         }
+        self.reset_pose_to_full_quiet();
         self.update_gauge();
     }
 
@@ -194,5 +200,57 @@ impl PresentBridge {
             }
         }
         self.update_gauge();
+    }
+
+    /// Remaps saved non-retained `base_instances` and retained layer `contents` / `prev_contents`
+    /// streams in place (e.g. when at-rest image-atlas compaction relocates shelf UVs), keeping
+    /// recomposition (`recomposite_from_base`) and content hashes synchronized so presenter updates
+    /// before the next `build()` never overwrite compacted UVs with stale saved streams.
+    pub fn remap_saved_instances(
+        &mut self,
+        mut needs_remap: impl FnMut(&[Instance]) -> bool,
+        mut remap: impl FnMut(&mut [Instance]) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        if self.has_base_stream && remap(self.base_instances.as_mut_slice()) {
+            changed = true;
+        }
+        let mut remap_content = |content: &mut crate::content::RetainedLayerContent| -> bool {
+            if !needs_remap(content.instances.as_slice()) {
+                return false;
+            }
+            let slice = std::sync::Arc::make_mut(&mut content.instances);
+            if !remap(slice.as_mut_slice()) {
+                return false;
+            }
+            content.content_hash = crate::content::hash_retained_content(
+                content.dpi_scale,
+                content.base_bounds,
+                content.base_clip,
+                content.base_scroll_offset,
+                slice.as_slice(),
+            );
+            true
+        };
+        for content in &mut self.contents {
+            if remap_content(content) {
+                if let Some(meta) = self.committed.get_mut(&content.layer_id) {
+                    meta.content_hash = content.content_hash;
+                }
+                changed = true;
+            }
+        }
+        for content in self.prev_contents.values_mut() {
+            if remap_content(content) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
+            self.clear_lazy_pose_arm();
+            self.reset_pose_to_full_quiet();
+            self.update_gauge();
+        }
+        changed
     }
 }

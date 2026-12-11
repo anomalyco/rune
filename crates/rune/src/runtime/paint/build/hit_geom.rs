@@ -19,7 +19,7 @@ impl RuntimeCore {
             return false;
         }
         if let Some(p) = self.tree.nodes[i].parent()
-            && !same_f32_4(self.paint.inh_scratch[p].clip, prev.inh[p].clip)
+            && !same_f32_4(self.paint.inh_clip_of(&self.paint.inh_scratch[p]), prev.inh_clip_at(p))
         {
             return false;
         }
@@ -235,6 +235,14 @@ impl RuntimeCore {
         };
         if let Some(prev_ptr) = carry_hits_ptr {
             self.hit.carry_unchanged_hits_grid(prev_ptr, self.viewport, cur_meta.scale_bits, self.tree.nodes_gen());
+        } else if self.hit.has_present_hits_stamp() {
+            let prev_ptr = {
+                let prev = self.paint.keep.prev_hit_geom();
+                hits_ids_equal(&self.hit.hits, prev.hits).then(|| prev.hits.as_ptr().cast())
+            };
+            if let Some(prev_ptr) = prev_ptr {
+                self.hit.carry_unchanged_present_hits(prev_ptr);
+            }
         }
         if hit_changed {
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
@@ -298,6 +306,11 @@ fn same_f32_4(a: [f32; 4], b: [f32; 4]) -> bool {
 fn hits_equal(a: &[(NodeId, [f32; 4])], b: &[(NodeId, [f32; 4])]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(&(ida, ra), &(idb, rb))| ida == idb && same_f32_4(ra, rb))
+}
+
+#[inline]
+fn hits_ids_equal(a: &[(NodeId, [f32; 4])], b: &[(NodeId, [f32; 4])]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&(ida, _), &(idb, _))| ida == idb)
 }
 
 #[cfg(any(target_os = "windows", test))]

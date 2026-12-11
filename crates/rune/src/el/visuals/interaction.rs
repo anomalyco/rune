@@ -107,7 +107,7 @@ impl El {
     /// ```
     pub fn hover_brightness(mut self, factor: f32) -> Self {
         let b = factor.is_finite().then(|| factor.max(0.0));
-        if b.is_some() || !self.vis.cold.is_empty() {
+        if b.is_some() || self.vis.cold.hover_brightness.is_some() {
             self.vis.cold_mut().hover_brightness = b;
         }
         self
@@ -119,7 +119,7 @@ impl El {
     /// ([`Self::press_motion`]); negative values clamp to `0.0`, non-finite values remove it.
     pub fn press_brightness(mut self, factor: f32) -> Self {
         let b = factor.is_finite().then(|| factor.max(0.0));
-        if b.is_some() || !self.vis.cold.is_empty() {
+        if b.is_some() || self.vis.cold.press_brightness.is_some() {
             self.vis.cold_mut().press_brightness = b;
         }
         self
@@ -142,7 +142,7 @@ impl El {
     /// ```
     pub fn hover_scale(mut self, scale: f32) -> Self {
         let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
-        if s.is_some() || !self.vis.cold.is_empty() {
+        if s.is_some() || self.vis.cold.hover_scale.is_some() {
             self.vis.cold_mut().hover_scale = s;
         }
         self
@@ -296,7 +296,7 @@ impl El {
     /// ```
     pub fn group_scale(mut self, scale: f32) -> Self {
         let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
-        if s.is_some() || !self.vis.cold.is_empty() {
+        if s.is_some() || self.vis.cold.group_scale.is_some() {
             self.vis.cold_mut().group_scale = s;
         }
         self

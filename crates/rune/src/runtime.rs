@@ -132,13 +132,13 @@ mod zoom;
 pub(crate) use commit::inline::is_elided_inline_child;
 pub(crate) use commit::memo_reuse;
 pub(crate) use commit::path as element_path;
-pub(crate) use commit::text_layout::{caret_index, text_width};
+pub(crate) use commit::text_layout::{Elision, caret_index, text_width};
 pub(crate) use commit::why::CommitWhy;
 #[cfg(all(test, debug_assertions))]
 use commit::layout_diagnostics;
 #[cfg(test)]
 use commit::{prune, relayout, text_layout};
-use commit::{Measured, Measurement, flatten, measure};
+use commit::{Measured, Measurement, flatten};
 use commit::flatten::*;
 use commit::text_layout::*;
 
@@ -200,7 +200,7 @@ pub(crate) use scroll::reveal::ScrollReveal;
 pub use commit::path::{child_path, path_segment};
 #[doc(hidden)]
 pub use scroll::watch::scroll_watch_state;
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) use scroll::x::LINE_POINTS;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
@@ -344,11 +344,11 @@ mod layout_seed_tests;
 mod panic_recovery_tests;
 #[cfg(test)]
 mod pixel_snap_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 mod recorder_tests;
 #[cfg(test)]
 mod size_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 mod video_tests;
 
 /// Zero-sized alignment barrier terminating `RuntimeCore` and the identical `#[repr(C)]`
@@ -427,7 +427,10 @@ runtime_core_fields! {
     /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking.
     kbd: focus_machine::KeyboardState,
 
+    #[cfg(feature = "media")]
     pub surfaces: Vec<crate::native_surface::SurfaceDraw>,
+    #[cfg(not(feature = "media"))]
+    pub(crate) surfaces: Vec<crate::render::PaintSurfaceDraw>,
     /// RGBA images elements show (`El::pixels`), uploaded by the renderer.
     pub images: crate::pixels::ImageAtlas,
     pub text: TextSystem,

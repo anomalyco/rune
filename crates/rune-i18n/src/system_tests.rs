@@ -96,3 +96,45 @@ fn windows_preferred_languages_queries_profile_and_ui_apis() {
     let expected = profile.unwrap_or(ui);
     assert_eq!(super::system_languages(), expected);
 }
+
+#[test]
+fn android_system_languages_reads_shared_rune_core_store_and_tracks_live_updates() {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    rune_core::languages::clear_android_languages();
+
+    // Before the Android host pushes LocaleList, fall back to POSIX env resolution.
+    assert_eq!(
+        super::android_platform_languages(|| vec!["en-US".into()]),
+        vec!["en-US"],
+    );
+
+    // Initial launch on a de-DE device (Configuration.locales).
+    assert_eq!(
+        rune_core::languages::set_android_languages_merged("", "de-DE,en-US"),
+        vec!["de-DE", "en-US"],
+    );
+    let initial = super::android_platform_languages(Vec::new);
+    assert_eq!(initial, vec!["de-DE", "en-US"]);
+    assert_eq!(crate::negotiate(initial.iter().map(String::as_str), &["en", "de-DE", "fr"]), Some(1));
+
+    // Live per-app language override on Android 13+ (LocaleManager.getApplicationLocales()).
+    assert_eq!(
+        rune_core::languages::set_android_languages_merged("fr, en-US", "de-DE, en-US, fr"),
+        vec!["fr", "en-US", "de-DE"],
+    );
+    let per_app = super::android_platform_languages(Vec::new);
+    assert_eq!(per_app, vec!["fr", "en-US", "de-DE"]);
+    assert_eq!(crate::negotiate(per_app.iter().map(String::as_str), &["en", "de-DE", "fr"]), Some(2));
+
+    // Direct comma-separated sync (matching RuneView.nativeSetLocales) updates live.
+    assert_eq!(
+        rune_core::languages::set_android_languages_from_tags("de-DE, en-US, de-DE"),
+        vec!["de-DE", "en-US"],
+    );
+    let restored = super::android_platform_languages(Vec::new);
+    assert_eq!(restored, vec!["de-DE", "en-US"]);
+    assert_eq!(crate::negotiate(restored.iter().map(String::as_str), &["en", "de-DE", "fr"]), Some(1));
+
+    rune_core::languages::clear_android_languages();
+}

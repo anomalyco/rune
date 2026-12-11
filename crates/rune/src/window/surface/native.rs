@@ -103,6 +103,9 @@ pub(in crate::window) struct Native {
     /// Whether the CPU renderer or the GPU draws its frames (`linux::cpu_frame`).
     #[cfg(target_os = "linux")]
     pub(in crate::window) mode: crate::window::linux::handover::SurfaceMode,
+    /// Whether its accessibility adapter waits for the first frame (`Host::a11y_after_frame`).
+    #[cfg(target_os = "linux")]
+    pub(in crate::window) a11y_start: A11yStart,
     /// Lazy `wl_data_device` binding state machine (pre-first-frame, bound, teardown grace, unavailable).
     pub(in crate::window) drop_binding: crate::platform::wayland::drop::binding::State,
     pub(in crate::window) drop_seq: crate::machine::Seq,
@@ -130,6 +133,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
     /// Enforces opt-in `App::ambient_fps` and `App::unfocused_fps` redraw caps (`frame_cap`).
     pub(in crate::window) frame_cap: std::cell::Cell<crate::window::frame_cap::FrameCap>,
+    /// Bounds feedbackless non-idle presentation onto one validated refresh deadline (`settle_pace`).
+    pub(in crate::window) settle_pace: std::cell::Cell<crate::window::surface::UnpacedPresent>,
     /// `App::float_on_open`: holds fixed size limits until the first paint after the first
     /// frame's compositor callback (`chrome::float_on_open`).
     pub(in crate::window) float_on_open: crate::window::chrome::float_on_open::State,
@@ -181,6 +186,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
     /// Enforces opt-in `App::ambient_fps` and `App::unfocused_fps` redraw caps (`frame_cap`).
     pub(in crate::window) frame_cap: std::cell::Cell<crate::window::frame_cap::FrameCap>,
+    /// Bounds feedbackless non-idle presentation onto one validated refresh deadline (`settle_pace`).
+    pub(in crate::window) settle_pace: std::cell::Cell<crate::window::surface::UnpacedPresent>,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain. Declared before
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]
@@ -189,6 +196,7 @@ pub(in crate::window) struct Native {
     pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
     /// Playing clips shown on their own layer under the UI (`video_layer`). Declared before
     /// `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
+    #[cfg(feature = "media")]
     pub(in crate::window) video_layers: crate::window::win32::video_layer::VideoLayers,
     /// Whether the CPU renderer or the GPU draws its frames (`cpu_frame`).
     pub(in crate::window) mode: crate::window::win32::handover::SurfaceMode,
@@ -210,14 +218,28 @@ pub(in crate::window) struct Native {
     pub(in crate::window) last_maximized: bool,
 }
 
-/// When a window's UI Automation adapter is made: with the window (a screen reader is running),
-/// or on the loop's first idle turn after the first frame.
-#[cfg(target_os = "windows")]
+/// When a window's accessibility adapter is made: with the window (Windows, a screen reader is
+/// running), or in the loop's first turn after the first frame. Linux always waits: AT-SPI's
+/// adapter spawns a D-Bus thread and connects to the session bus, which launch must not carry.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::window) enum A11yStart {
     #[default]
     Made,
     AfterFirstFrame,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl A11yStart {
+    /// Whether the adapter is still owed, given whether the first frame is up.
+    pub(in crate::window) fn owed(self, first_frame_ready: bool) -> bool {
+        self == Self::AfterFirstFrame && first_frame_ready
+    }
+
+    /// The state once the owed adapter is made: never owed again.
+    pub(in crate::window) fn made(self) -> Self {
+        Self::Made
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]

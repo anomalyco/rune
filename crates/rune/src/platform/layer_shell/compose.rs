@@ -124,6 +124,9 @@ impl Slot {
         }
     }
 
+    pub(super) fn is_composing(&self) -> bool {
+        matches!(self, Slot::Ready(c) if c.status() == compose::Status::Composing)
+    }
     pub(super) fn reset(&mut self) { if let Slot::Ready(c) = self { c.reset(); } }
     pub(super) fn clear(&mut self) { *self = Slot::None; }
 

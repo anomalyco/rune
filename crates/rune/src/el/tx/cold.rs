@@ -166,6 +166,9 @@ tx_cold_fields! {
             pick_reads: Vec<PickRead>,
             /// `Tx::read_gpu_resources`: on-demand renderer GPU byte breakdown callbacks.
             gpu_resource_reads: Vec<GpuResourcesRead>,
+            /// `Tx::prewarm_shader` / `Tx::prewarm_shaders`: custom element shaders to compile
+            /// asynchronously on the window's or overlay's GPU renderer.
+            prewarm_shaders: Vec<crate::ShaderSpec>,
             /// Batched post-layout highlight reads (`Tx::read_highlights_after_layout*`).
             highlight_reads: Vec<crate::runtime::HighlightReadRequest>,
             /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
@@ -239,6 +242,8 @@ tx_cold_fields! {
         later {
             /// `Tx::set_srgb_blend`.
             srgb_blend: Option<bool>,
+            /// `Tx::set_wide_color_depth`.
+            wide_color_depth: Option<crate::WideColorDepth>,
             /// `Tx::set_animated_images_paused`.
             animated_images_paused: Option<bool>,
             /// `Tx::set_font_smoothing`.

@@ -69,6 +69,9 @@ pub(crate) struct Shared {
     pub(super) sample_counts: crate::features::SampleCounts,
     /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).
     pub(super) supports_indirect: bool,
+    /// Whether `device` and OS support 4-byte extended-range `BGR10_XR` / `BGR10_XR_sRGB`
+    /// drawables and render targets (`MTLGPUFamily::Apple3+` on macOS 11+ / iOS 10+).
+    pub(super) supports_bgr10_xr: bool,
     /// Features enabled when this device was requested (used by blit mipgen, bundle, binding-array, and query checks).
     pub(super) device_features: wgpu::Features,
     /// Active per-device binding-array limits clamped to hardware capabilities.
@@ -95,6 +98,9 @@ pub(crate) struct Shared {
     pub(super) recording: AtomicUsize,
     /// `MTLBlitCommandEncoder` instances created on this device.
     pub(super) blit_encoders: AtomicU64,
+    /// Per-subresource CPU `zero_shared_subresource` invocations on this device (test hook).
+    #[cfg(test)]
+    pub(super) shared_texture_zeros: AtomicU64,
     /// Fast path flag indicating `spare_stores` tracks buffer stores with idle spares to trim.
     pub(super) has_spares: AtomicBool,
     /// Buffer stores holding spare allocations, trimmed after an idle cooldown.
@@ -336,9 +342,17 @@ impl Shared {
         let prev = self.msl.fetch_min(encoded, Ordering::Relaxed);
         if prev > encoded {
             let prev_lang = crate::msl_version::decode_msl_version(prev);
-            eprintln!(
-                "rune-gpu: Metal compiler rejected MSL {}.{}; downgraded to MSL {}.{}",
+            let msg = format!(
+                "Metal compiler rejected MSL {}.{}; downgraded to MSL {}.{}",
                 prev_lang.0, prev_lang.1, lang.0, lang.1,
+            );
+            eprintln!("rune-gpu: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+                None,
+                &msg,
             );
         }
     }
@@ -372,6 +386,17 @@ impl Shared {
     #[cfg(test)]
     pub(super) fn set_shared_textures(&self, on: bool) {
         self.shared_textures.store(on, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn note_shared_texture_zero(&self) {
+        #[cfg(test)]
+        self.shared_texture_zeros.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn shared_texture_zeros(&self) -> u64 {
+        self.shared_texture_zeros.load(Ordering::Relaxed)
     }
 
     /// Whether BLAS residency uses `MTLResidencySet` (macOS 15+ / iOS 18+) vs legacy `useResource`.

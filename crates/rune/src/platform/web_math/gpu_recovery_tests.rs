@@ -30,6 +30,7 @@ fn step_one(state: &mut WebGpuRecovery, seq: &mut Seq, event: WebGpuRecoveryEven
 #[test]
 fn software_adapter_rejection_applies_only_to_cpu_first_auto() {
     assert!(reject_software_adapters(WebStart::CpuFirst));
+    assert!(!reject_software_adapters(WebStart::CpuFirstGpu));
     assert!(!reject_software_adapters(WebStart::GpuFirst));
     assert!(!reject_software_adapters(WebStart::CpuOnly));
 }
@@ -47,8 +48,9 @@ fn software_and_fallback_adapters_are_detected_and_rejected_when_enabled() {
 
     for sw in [&fallback_cpu, &swiftshader, &llvmpipe, &lavapipe, &warp, &gl_cpu] {
         assert!(is_software_adapter(sw), "expected software adapter for {sw:?}");
-        assert!(check_adapter(sw, true).is_err(), "CpuFirst must reject {sw:?}");
-        assert!(check_adapter(sw, false).is_ok(), "GpuFirst must accept {sw:?}");
+        assert!(check_adapter(sw, reject_software_adapters(WebStart::CpuFirst)).is_err(), "CpuFirst must reject {sw:?}");
+        assert!(check_adapter(sw, reject_software_adapters(WebStart::CpuFirstGpu)).is_ok(), "CpuFirstGpu must accept {sw:?}");
+        assert!(check_adapter(sw, reject_software_adapters(WebStart::GpuFirst)).is_ok(), "GpuFirst must accept {sw:?}");
     }
     for hw in [&hardware, &opaque_hw] {
         assert!(!is_software_adapter(hw), "hardware adapter misclassified: {hw:?}");

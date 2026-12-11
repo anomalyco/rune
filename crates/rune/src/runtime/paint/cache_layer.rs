@@ -248,7 +248,7 @@ impl RuntimeCore {
                     || n.above.is_some()
                     || n.vis.cold.get().is_some_and(|vc| {
                         let desc = n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
-                        vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live())
+                        vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live() || s.has_textures())
                             || (desc && vc.clip_in_scroll)
                             || (vc.backdrop_blur > 0.0
                                 && !self.host.system_reduced_transparency
@@ -294,7 +294,7 @@ impl RuntimeCore {
                     || n.vis.web_image.is_some()
                     || n.native_view.is_some()
                     || n.text().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
-                    || n.vis.surface.is_some()
+                    || n.vis.has_surface()
                     // Native material views (macOS, opt-in Windows) and Wayland compositor blur
                     // regions alter fills, punch shadow holes, and read live ancestor clips, so
                     // draw live while active; fallback-only materials stay cached and replay their

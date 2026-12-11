@@ -302,8 +302,12 @@ impl RuntimeCore {
         }
     }
 
+    #[cfg(test)]
     #[inline]
-    pub(in crate::runtime) fn clear_help_hits(&mut self) { self.hit.clear_help_hits(); }
+    pub(in crate::runtime) fn clear_help_hits(&mut self) {
+        self.hit.clear_help_hits();
+        self.paint.keep.off_once = true;
+    }
 
     /// A press or key: hide the tooltip, fading out, until the pointer leaves its element.
     pub(in crate::runtime) fn dismiss_help(&mut self) { self.dismiss_help_fading(true); }

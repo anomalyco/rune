@@ -161,3 +161,84 @@ fn shared_initialized_target_marks_discarded_subresource_for_zero_clear() {
     assert_eq!(effects, vec![Effect::ClearSubresource(sub(0, 0))]);
     assert!(!shared.has_uninit());
 }
+
+#[test]
+fn shared_full_first_write_emits_no_clear_effects() {
+    let shared = LazyInit::new(1, 1);
+    assert!(shared.has_uninit());
+    let effects = collect(shared.step(Event::WriteFull(SubresourceRange::single(0, 0))));
+    assert!(effects.is_empty(), "full first write must not emit ClearSubresource");
+    assert!(!shared.has_uninit());
+    assert!(collect(shared.step(Event::Read(SubresourceRange::single(0, 0)))).is_empty());
+    assert!(collect(shared.step(Event::WritePartial(SubresourceRange::single(0, 0)))).is_empty());
+}
+
+#[test]
+fn shared_multi_mip_tracks_each_mip_independently() {
+    let shared = LazyInit::new(3, 1);
+    assert!(collect(shared.step(Event::WriteFull(SubresourceRange::single(0, 0)))).is_empty());
+    assert!(shared.has_uninit(), "mips 1 and 2 remain uninitialized");
+    assert!(
+        collect(shared.step(Event::WritePartial(SubresourceRange::single(0, 0)))).is_empty(),
+        "partial write to already-initialized mip 0 must not emit clears"
+    );
+    let mip1 = collect(shared.step(Event::Read(SubresourceRange::single(1, 0))));
+    assert_eq!(mip1, vec![Effect::ClearSubresource(sub(1, 0))]);
+    assert!(shared.has_uninit(), "mip 2 still uninitialized");
+    let mip2 = collect(shared.step(Event::WritePartial(SubresourceRange::single(2, 0))));
+    assert_eq!(mip2, vec![Effect::ClearSubresource(sub(2, 0))]);
+    assert!(!shared.has_uninit());
+}
+
+#[test]
+fn step_with_publishes_initialized_only_after_callback_and_serializes_readers() {
+    use std::sync::Barrier;
+
+    let lazy = LazyInit::new(1, 1);
+    let entered = Barrier::new(2);
+    let wrote = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            entered.wait();
+            assert!(
+                lazy.has_uninit(),
+                "any_uninit must stay true until step_with's callback finishes",
+            );
+            let effects = collect(lazy.step(Event::Read(SubresourceRange::single(0, 0))));
+            assert!(effects.is_empty());
+            assert!(wrote.load(Ordering::Acquire), "reader observed initialized before write finished");
+        });
+
+        lazy.step_with(Event::WritePartial(SubresourceRange::single(0, 0)), |effects| {
+            assert_eq!(collect(effects), vec![Effect::ClearSubresource(sub(0, 0))]);
+            assert!(lazy.has_uninit(), "fast path must stay uninit while callback runs");
+            entered.wait();
+            std::thread::yield_now();
+            wrote.store(true, Ordering::Release);
+        });
+        reader.join().unwrap();
+    });
+    assert!(!lazy.has_uninit());
+}
+
+#[test]
+fn uninit_in_and_subresource_range_without() {
+    let lazy = LazyInit::new(3, 2);
+    let all = SubresourceRange { base_mip: 0, mips: 3, base_layer: 0, layers: 2 };
+    assert_eq!(lazy.uninit_in(all).len(), 6);
+    assert!(lazy.has_uninit(), "uninit_in must not mutate state");
+
+    assert!(collect(lazy.step(Event::WriteFull(SubresourceRange::single(1, 0)))).is_empty());
+    let remaining = lazy.uninit_in(all);
+    assert_eq!(remaining.len(), 5);
+    assert!(!remaining.contains(&sub(1, 0)));
+
+    let parts: Vec<SubresourceRange> = all.without(sub(1, 0)).collect();
+    let covered = |s: Subresource| parts.iter().any(|p| p.contains(s));
+    for layer in 0..2u32 {
+        for mip in 0..3u32 {
+            assert_eq!(covered(sub(mip, layer)), !(mip == 1 && layer == 0));
+        }
+    }
+}

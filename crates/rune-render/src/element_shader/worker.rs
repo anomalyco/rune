@@ -1,7 +1,8 @@
 //! Background compilation worker for custom per-element WGSL fragment shaders (`El::shader`).
 //!
 //! On native targets, [`CompileWorker`] compiles uncached custom shader pipelines off the UI
-//! thread on a single lazily spawned worker thread (`rune-element-shader`), deduplicating rapid
+//! thread on a single lazily spawned worker thread (`rune-element-shader`) that exits after
+//! [`DEFAULT_IDLE_TIMEOUT`] with an empty queue and respawns on demand, deduplicating rapid
 //! frame requests and prewarm registrations by `(content_hash, format)`. Visible-frame (`Demand`)
 //! compiles jump ahead of speculative `Prewarm` entries and notify the window's `frame_wake` once
 //! compilation settles so the shaded element appears on the very next frame.
@@ -18,7 +19,7 @@ mod pool;
 mod queue;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use pool::WorkerCore;
+pub use pool::{DEFAULT_IDLE_TIMEOUT, WorkerCore};
 #[cfg(not(target_arch = "wasm32"))]
 pub use queue::{
     CompletedJob, EnqueueStatus, InFlight, Priority, QueueState, Queued, Shared, WaitOutcome,
@@ -31,8 +32,6 @@ use std::sync::{Mutex, atomic::AtomicBool};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::pipelines::cache::{ElementShaderPipelineKey, WeakCache};
-#[cfg(not(target_arch = "wasm32"))]
-use super::MAX_SHADER_PIPELINES;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct CompileJob {
@@ -162,16 +161,7 @@ impl CompileWorker {
     }
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
-        let specs = specs.into_iter();
-        let mut deduped = Vec::with_capacity(specs.size_hint().0.min(MAX_SHADER_PIPELINES));
-        for spec in specs {
-            if deduped.len() >= MAX_SHADER_PIPELINES {
-                break;
-            }
-            if !deduped.iter().any(|s: &ShaderSpec| s.content_hash() == spec.content_hash()) {
-                deduped.push(spec);
-            }
-        }
+        let deduped = super::dedup_prewarm_specs(specs);
         if self.prewarm_specs == deduped {
             return;
         }
@@ -206,6 +196,11 @@ impl CompileWorker {
     pub fn has_live_thread(&self) -> bool {
         self.core.has_live_thread()
     }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_idle_timeout(&mut self, idle_timeout: std::time::Duration) {
+        self.core.idle_timeout = idle_timeout;
+    }
 }
 
 /// Web stub: browser WebGPU uses `CompileState::Checking` with `popErrorScope()` promises and
@@ -221,19 +216,7 @@ impl CompileWorker {
     pub fn cancel_pending(&mut self) {}
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
-        self.prewarm_specs.clear();
-        for spec in specs {
-            if self.prewarm_specs.len() >= super::MAX_SHADER_PIPELINES {
-                break;
-            }
-            if !self
-                .prewarm_specs
-                .iter()
-                .any(|s: &ShaderSpec| s.content_hash() == spec.content_hash())
-            {
-                self.prewarm_specs.push(spec);
-            }
-        }
+        self.prewarm_specs = super::dedup_prewarm_specs(specs);
     }
 
     pub fn prewarm_specs(&self) -> &[ShaderSpec] {

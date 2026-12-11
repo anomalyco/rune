@@ -109,6 +109,9 @@ pub struct Tx {
     pub(crate) polled_change: bool,
     pub(crate) color_motion: Option<Spring>,
     pub(crate) relayout: bool,
+    /// Internal bookkeeping commit (virtual-window remount, stale-extent pass, focus follow-up)
+    /// that snaps newly mounted layout without landing active stick-to-bottom scroll `Slack`.
+    pub(crate) preserve_scroll_slack: bool,
     /// The viewport moved only because the window's own resize animation stepped it.
     pub(crate) window_step: bool,
     pub(crate) wakes: Vec<std::time::Duration>,

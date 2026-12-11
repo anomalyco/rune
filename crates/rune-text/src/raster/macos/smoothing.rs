@@ -27,7 +27,7 @@ mod flatten;
 mod hint;
 
 pub(crate) use flatten::flatten;
-pub(crate) use hint::{HintMetrics, autohint, truetype_metrics};
+pub(crate) use hint::{HintMetrics, autohint, eligible as hint_eligible, truetype_metrics};
 
 /// Which stages of CoreGraphics' glyph pipeline run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -257,7 +257,7 @@ impl Smoothing {
     }
 
     /// Read-only counterpart to [`Self::hint`] for on-demand `Residency::GpuMask` reconstruction
-    /// from `&TextSystem` (`copy_glyph_mask` and `mask_snapshot`).
+    /// from `&TextSystem` (`copy_glyph_mask` / `reconstruct_gpu_mask`).
     pub(crate) fn hint_readonly(&self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
         let pipeline = self.pipeline();
         if !pipeline.hint || !hint::eligible(ppem) {

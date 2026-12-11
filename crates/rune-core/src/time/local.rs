@@ -57,17 +57,96 @@ impl LocalTime {
     }
 }
 
+/// Snapshot of `/etc/localtime` metadata (including nanosecond `mtime_nsec` and `ctime_nsec`
+/// timestamps for sub-second in-place edits) used to detect system time zone changes without
+/// calling `tzset` on every lookup.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocaltimeStat {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+fn localtime_stat_at(path: &std::path::Path) -> Option<LocaltimeStat> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(LocaltimeStat {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.size(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
+}
+
+/// Fingerprint of the process's active Unix time zone source.
+///
+/// POSIX does not require `localtime_r` to call `tzset`, and glibc skips re-reading `TZ` and
+/// `/etc/localtime` after the first call. Tracking the current source lets us call `tzset`
+/// immediately whenever `TZ`, `TZDIR`, or `/etc/localtime` changes while avoiding `tzset`'s
+/// repeated `/etc/localtime` open/fstat/close overhead in hot loops. Note that glibc's `tzset`
+/// returns early when `TZ` itself is unchanged, so changing `TZDIR` alone will not make glibc
+/// reload a tzfile even though we still call `tzset` for libcs that do observe `TZDIR`.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum TzKey {
+    Env { tz: std::ffi::OsString, tzdir: Option<std::ffi::OsString> },
+    Localtime(Option<LocaltimeStat>),
+}
+
+#[cfg(unix)]
+impl TzKey {
+    fn current() -> Self {
+        match crate::env::var_os("TZ") {
+            Some(tz) => Self::Env { tz, tzdir: crate::env::var_os("TZDIR") },
+            None => Self::Localtime(localtime_stat_at(std::path::Path::new("/etc/localtime"))),
+        }
+    }
+}
+
+// `libc` 0.2 only exposes `libc::tzset` on Windows, not Unix; POSIX `<time.h>` declares
+// `void tzset(void)` in the linked C library on all Unix targets.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn tzset();
+}
+
 /// The OS time zone's offset east of UTC, in seconds, at `secs` since the Unix epoch.
 #[cfg(unix)]
 // `time_t` is 32 bits on some targets.
 #[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions, unsafe_code)]
 fn offset_at(secs: i64) -> Option<i32> {
+    static TZ_STATE: std::sync::Mutex<Option<TzKey>> = std::sync::Mutex::new(None);
+
     let secs = libc::time_t::try_from(secs).ok()?;
     // SAFETY: `libc::tm` is a plain C struct where all-zero bytes are valid.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: `localtime_r` reads `secs` and writes only into `tm`, both of which outlive the
-    // call. It returns null when the year doesn't fit `tm`.
-    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    let mut cached = TZ_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let current = TzKey::current();
+    let needs_refresh = cached.as_ref() != Some(&current);
+    // SAFETY: Holding `TZ_STATE` serializes our `tzset` and `localtime_r` calls across threads
+    // so timezone refreshes cannot race with conversions. `tzset` updates libc's timezone state
+    // from `TZ` / `/etc/localtime` whenever the tracked source changed, and `localtime_r` reads
+    // `secs` and writes only into `tm` (both outlive the call), returning null when the year
+    // does not fit `tm`.
+    let ok = unsafe {
+        if needs_refresh {
+            tzset();
+        }
+        !libc::localtime_r(&secs, &mut tm).is_null()
+    };
+    if needs_refresh {
+        *cached = Some(current);
+    }
     ok.then_some(tm.tm_gmtoff as i32)
 }
 
@@ -115,3 +194,7 @@ fn offset_at(secs: i64) -> Option<i32> {
 fn offset_at(_secs: i64) -> Option<i32> {
     None
 }
+
+#[cfg(test)]
+#[path = "local_tests.rs"]
+mod tests;

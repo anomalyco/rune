@@ -230,7 +230,8 @@ impl FrameHost for WebFrameHost<'_> {
         } else {
             let compositing = self.r.app.compositor_animating(); self.r.app.clock_advance(&mut self.r.clock, now, compositing)
         };
-        let animating = animating || self.r.in_canvas.step(dt);
+        let in_canvas_animating = self.r.in_canvas.step(dt);
+        let animating = animating || in_canvas_animating;
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }
 
@@ -375,8 +376,14 @@ impl FrameHost for WebFrameHost<'_> {
                             Some(gpu::prepare_gpu_frame(side, rt, frame, readback, false, compositor_draws_own, None, |_, _, _, _, _| false))
                         }
                         Err(missed) => {
-                            web_sys::console::warn_1(
-                                &format!("rune: the GPU's hand-over frame wasn't drawn ({missed:?})").into(),
+                            let msg = format!("the GPU's hand-over frame wasn't drawn ({missed:?})");
+                            web_sys::console::warn_1(&format!("rune: {msg}").into());
+                            rune_core::diagnostic::emit(
+                                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                                Some(self.r.window_key.as_str()),
+                                &msg,
                             );
                             if web_math::web_miss_action(missed) == web_math::WebMissAction::RetryNextFrame {
                                 self.retry_handover = true;
@@ -711,7 +718,7 @@ impl Browser {
         if handover_completed {
             self.arm_lose_gpu_harness();
         }
-        if self.start == Start::CpuFirst {
+        if self.start.is_cpu_first() {
             if let Some(at) = cpu_needs_gpu_at {
                 self.on_cpu_needs_gpu(at);
             } else if let Some(at) = first_presented_at {

@@ -37,7 +37,8 @@ pub(super) fn forget(window: &Arc<Window>) {
 pub(super) fn make_pending(_: &ActiveEventLoop) {}
 
 fn made(image: CursorImage) -> Option<String> {
-    MADE.with(|made| {
+    let mut rejected = None;
+    let css = MADE.with(|made| {
         let mut made = made.borrow_mut();
         match made.iter().position(|(key, _)| *key == image) {
             Some(i) => {
@@ -54,7 +55,9 @@ fn made(image: CursorImage) -> Option<String> {
                     Ok(css) => Some((css, url)),
                     Err(problem) => {
                         revoke_url(&url);
-                        eprintln!("rune: cursor image ({} bytes) shows the arrow instead: {problem}", image.bytes().len());
+                        let msg = format!("cursor image ({} bytes) shows the arrow instead: {problem}", image.bytes().len());
+                        eprintln!("rune: {msg}");
+                        rejected = Some(msg);
                         None
                     }
                 };
@@ -64,5 +67,15 @@ fn made(image: CursorImage) -> Option<String> {
                 css
             }
         }
-    })
+    });
+    if let Some(msg) = rejected {
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Image,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ImageCursorRejected,
+            None,
+            &msg,
+        );
+    }
+    css
 }

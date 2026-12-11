@@ -146,9 +146,11 @@ impl TextSystem {
                     continue;
                 }
                 let face = Face::of(&glyph_run, &mut coords);
+                let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
                 let baseline = (origin[1] + face.baseline * k).round();
+                let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
                 let mut rel = glyph_run.offset();
-                for g in glyph_run.glyphs() {
+                for (run_gi, g) in glyph_run.glyphs().enumerate() {
                     let cluster_byte = if need_bytes {
                         let b = table.get(gi).copied().unwrap_or(0);
                         gi += 1;
@@ -158,8 +160,9 @@ impl TextSystem {
                     };
                     let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
                     let byte = if bytes { cluster_byte } else { 0 };
-                    let at = if k == 1.0 { [origin[0] + rel + g.x, baseline + g.y] }
-                        else { [origin[0] + (rel + g.x) * k, baseline + g.y * k] };
+                    let gy = mark_ys.as_ref().and_then(|ys| ys.get(run_gi).copied()).unwrap_or(g.y);
+                    let at = if k == 1.0 { [origin[0] + rel + (g.x + shift_x), baseline + gy] }
+                        else { [origin[0] + (rel + (g.x + shift_x)) * k, baseline + gy * k] };
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
                     rel += g.advance;
                 }
@@ -496,7 +499,9 @@ pub(crate) fn place(at: [f32; 2], ppem: f32, glide: [f32; 2], skia: bool) -> ([f
     let gx = rx * coretext_match::PHASES + r_subpx as f32 + (glide[0] * n).round() * (coretext_match::PHASES / n);
     let fx = (gx / coretext_match::PHASES).floor();
     let subpx = ((gx - fx * coretext_match::PHASES) as u8).min(GlyphKey::MAX_SUBPX);
-    let y = at[1].round() * n + (glide[1] * n).round();
+    // Canonicalize `-0.0` to `+0.0` so negative sub-half pens (`-0.25`) under `-0.05` vs `0.0`
+    // glides emit bit-identical `+0.0` coordinates across fresh and cached paths.
+    let y = (at[1].round() * n + (glide[1] * n).round()) + 0.0;
     let fy = (y / n).floor();
     let subpy = ((y - fy * n) as u8).min(GlyphKey::MAX_SUBPY);
     ([fx, fy], [subpx, subpy])
@@ -516,7 +521,7 @@ pub(crate) fn atlas_quad(a: AtlasGlyph, fx: f32, gy: f32, ink: u32, byte: u32) -
     // A subpixel mask is three texels a pixel.
     let w = if a.lcd { u32::from(a.w) / 3 } else { u32::from(a.w) };
     GlyphQuad {
-        rect: [fx + f32::from(a.left), gy.round() - f32::from(a.top), w as f32, f32::from(a.h)],
+        rect: [fx + f32::from(a.left), (gy.round() - f32::from(a.top)) + 0.0, w as f32, f32::from(a.h)],
         uv: [f32::from(a.x), (u32::from(a.page) * ATLAS_SIZE + u32::from(a.y)) as f32],
         ink,
         byte,

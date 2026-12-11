@@ -15,7 +15,7 @@ use crate::TextSystem;
 use crate::fonts::fallback;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::async_load::{CjkJob, FallbackJob, MissingCharsJob};
+use super::async_load::{CjkJob, CjkResult, FallbackJob, FallbackResult, MissingCharsJob, MissingCharsResult};
 use super::async_load::{FallbackSlot, PreloadedFont};
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 use super::async_load::WINDOWS_TEXT_SYMBOLS;
@@ -27,6 +27,54 @@ use super::windows_fast_path::{
 use super::{FontSource, SYMBOL_FAMILIES, SYSTEM_MONO_FAMILIES};
 #[cfg(not(target_arch = "wasm32"))]
 use super::{blobs, platform};
+
+/// Builds an empty completion result for an aborted or panicked async fallback job so every
+/// acknowledged request settles its pending slot/script/Windows fast-path state.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn empty_fallback_result(job: &FallbackJob) -> FallbackResult {
+    match job {
+        #[cfg(not(windows))]
+        FallbackJob::Symbols { .. } => FallbackResult::Symbols {
+            entries: Vec::new(),
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            emoji: None,
+        },
+        #[cfg(any(windows, target_vendor = "apple"))]
+        FallbackJob::Emoji => FallbackResult::Emoji { entries: Vec::new() },
+        FallbackJob::Math => FallbackResult::Math { entries: Vec::new() },
+        FallbackJob::Script { index, also_mono_scripts, .. } => FallbackResult::Script {
+            index: *index,
+            entries: Vec::new(),
+            mono_entries: also_mono_scripts.then(|| Vec::new().into_boxed_slice()),
+        },
+        FallbackJob::Cjk(job) => {
+            let _ = job;
+            FallbackResult::Cjk(Box::new(CjkResult {
+                entries: Vec::new(),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                msyh_entries: Vec::new(),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                msyh_weights: job.msyh_weights,
+            }))
+        }
+        FallbackJob::MissingChars(job) => {
+            let _ = job;
+            FallbackResult::MissingChars(Box::new(MissingCharsResult {
+                entries: Vec::new(),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_text_entries: None,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_text_symbols_checked: job.windows_text_symbols,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_segoe_entries: Vec::new(),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_segoe_styles: job.windows_segoe_styles,
+            }))
+        }
+        FallbackJob::SystemMono => FallbackResult::SystemMono { preferred_family: None, entries: Vec::new() },
+        FallbackJob::InstalledFamily { name } => FallbackResult::InstalledFamily { name: name.clone(), entries: Vec::new() },
+    }
+}
 
 #[cfg(not(windows))]
 pub(super) fn symbol_query_names(skip_slot_prefix: bool) -> &'static [&'static str] {
@@ -41,6 +89,29 @@ fn push_unique_paths(out: &mut Vec<PathBuf>, paths: impl IntoIterator<Item = Pat
     for path in paths {
         if !out.contains(&path) { out.push(path); }
     }
+}
+
+/// Resolves fallback font files for `SCRIPT_FONTS[index]`, falling back to built-in Windows
+/// families if DirectWrite yields no local file even after neutral-locale retries.
+pub(super) fn script_fallback_paths(
+    #[cfg_attr(not(windows), allow(unused_variables))] index: usize,
+    ch: char,
+    locale: Option<&str>,
+) -> Vec<PathBuf> {
+    let files: Vec<_> = super::platform::fallback_family_files(&[ch], locale)
+        .into_iter()
+        .take(16)
+        .collect();
+    #[cfg(windows)]
+    if files.is_empty() {
+        let defaults = super::script_fallbacks::windows_script_default_families(
+            fallback::SCRIPT_FONTS[index].script,
+        );
+        if !defaults.is_empty() {
+            return super::platform::family_files(defaults).into_iter().take(16).collect();
+        }
+    }
+    files
 }
 
 /// Resolves the platform's system monospace font files: optional preferred `(family, files)`
@@ -138,7 +209,21 @@ impl TextSystem {
         if let Some(should_enqueue) = self.begin_async(slot) {
             if should_enqueue {
                 let job = make_job(self, arg);
-                self.fallbacks.async_load.enqueue(job);
+                let script_rollback = match &job {
+                    FallbackJob::Script { index, also_mono_scripts, .. } => Some((*index, *also_mono_scripts)),
+                    _ => None,
+                };
+                if !self.fallbacks.async_load.enqueue(job) {
+                    if let Some(s) = slot {
+                        self.fallbacks.async_load.clear_pending(s);
+                    }
+                    if let Some((index, also_mono)) = script_rollback {
+                        self.fallbacks.async_load.clear_script_pending(index);
+                        if also_mono {
+                            self.fallbacks.async_load.clear_pending(FallbackSlot::MonoScripts);
+                        }
+                    }
+                }
             }
             return false;
         }
@@ -152,9 +237,15 @@ impl TextSystem {
     }
 
     pub(super) fn finish_script(&mut self, index: usize, source: FontSource, mono: Option<FontSource>) -> bool {
+        self.fallbacks.async_load.clear_script_pending(index);
         let added = self.load_font_source(source);
         let mut changed = !added.is_empty();
-        if changed { self.append_script_fallbacks(fallback::SCRIPT_FONTS[index].script, &added); }
+        if changed {
+            if index < 64 {
+                self.scripts |= 1u64 << index;
+            }
+            self.append_script_fallbacks(fallback::SCRIPT_FONTS[index].script, &added);
+        }
         if let Some(mono_src) = mono {
             self.load_font_source(mono_src);
             let present = self.present_font_families(fallback::MONO_SCRIPT_FAMILIES);
@@ -267,6 +358,10 @@ impl TextSystem {
     }
 
     pub(super) fn load_script_fallback_maybe_async(&mut self, index: usize, ch: char, locale: Option<&str>) {
+        if self.fallbacks.async_load.is_script_pending(index) {
+            self.has_unresolved_fallback = true;
+            return;
+        }
         let needs_mono = self.mono_scripts.is_none() && matches!(fallback::SCRIPT_FONTS[index].script, b"Arab" | b"Hebr");
         let cached = try_cached_fallback_entries(&[ch], locale, 16).and_then(|entries| {
             let mono = if needs_mono { Some(FontSource::Preloaded(try_cached_family_entries(fallback::MONO_SCRIPT_FAMILIES)?)) } else { None };
@@ -277,15 +372,18 @@ impl TextSystem {
             (),
             cached,
             #[cfg(not(target_arch = "wasm32"))]
-            |ts, ()| FallbackJob::Script {
-                index,
-                sample: ch,
-                locale: locale.map(str::to_owned),
-                also_mono_scripts: needs_mono && ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts),
+            |ts, ()| {
+                ts.fallbacks.async_load.mark_script_pending(index);
+                FallbackJob::Script {
+                    index,
+                    sample: ch,
+                    locale: locale.map(str::to_owned),
+                    also_mono_scripts: needs_mono && ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts),
+                }
             },
             |()| {
                 // The whole family, so a medium label takes its Semibold and a heading its Bold.
-                let files: Vec<_> = super::platform::fallback_family_files(&[ch], locale).into_iter().take(16).collect();
+                let files = script_fallback_paths(index, ch, locale);
                 let mono = needs_mono.then(|| FontSource::Paths(super::platform::family_files(fallback::MONO_SCRIPT_FAMILIES)));
                 (FontSource::Paths(files), mono)
             },
@@ -615,5 +713,63 @@ impl TextSystem {
             self.sync_cjk_fallbacks();
             self.drop_shaped_if_unresolved();
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn failed_async_enqueue_rolls_back_pending_script_and_slot_bits() {
+        let arab_idx = fallback::SCRIPT_FONTS
+            .iter()
+            .position(|f| f.script == b"Arab")
+            .expect("Arab script entry");
+        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
+        ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+        ts.fallbacks.async_load.fail_enqueue = true;
+
+        let resolved = ts.resolve_three_tier(
+            None,
+            (),
+            Option::<()>::None,
+            |ts, ()| {
+                ts.fallbacks.async_load.mark_script_pending(arab_idx);
+                FallbackJob::Script {
+                    index: arab_idx,
+                    sample: 'گ',
+                    locale: Some("pa-Arab-PK".to_owned()),
+                    also_mono_scripts: ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts),
+                }
+            },
+            |()| unreachable!("async path must not sync-load"),
+            |_, ()| false,
+        );
+        assert!(!resolved);
+        assert!(
+            !ts.fallbacks.async_load.is_script_pending(arab_idx),
+            "failed worker enqueue must roll back the pending script bit"
+        );
+        assert!(
+            !ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts),
+            "failed worker enqueue must roll back FallbackSlot::MonoScripts"
+        );
+
+        let math_resolved = ts.resolve_three_tier(
+            Some(FallbackSlot::Math),
+            (),
+            Option::<()>::None,
+            |_, ()| FallbackJob::Math,
+            |()| unreachable!("async path must not sync-load"),
+            |_, ()| false,
+        );
+        assert!(!math_resolved);
+        assert!(
+            !ts.fallbacks.async_load.is_pending(FallbackSlot::Math),
+            "failed worker enqueue must roll back pending slot state"
+        );
     }
 }

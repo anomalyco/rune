@@ -181,38 +181,47 @@ fn a_frame_never_holds_more_layer_textures_than_dev() {
     assert_eq!(renderer.layers.peak_bytes(), two_targets, "two textures, with the scratch already gone");
 }
 
-/// A growing isolated layer drops every intermediate target it outgrows instead of parking them as
-/// spares, and drops the old target before making the larger one. Closing the settled layer still
-/// parks its target so reopening it allocates nothing.
+/// A growing isolated layer parks replaced targets within the format's bounded spare cap so
+/// oscillating back across prior buckets reuses them with zero new allocations. Closing the
+/// settled layer still parks its target so reopening it allocates nothing.
 #[test]
-fn a_growing_layer_parks_no_outgrown_targets() {
+fn a_growing_layer_parks_bounded_targets_and_reuses_on_oscillation() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let width = 400.0;
-    let bucket_w = 448u64;
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
+    let spare_cap = spare_bytes_for_bpp(bpp);
     for height in (60..=700).step_by(64) {
         let bucket_h = ((height + 1) as u32).div_ceil(64) * 64;
         let instances = group([0.0, 0.0, width, height as f32], 0.0);
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (512, 768));
-        assert_eq!(renderer.spare_layers(), 0, "outgrown target parked at height {height}");
         assert_eq!(renderer.layer_stats().targets, 1, "only the active target stays live at height {height}");
-        assert_eq!(
-            renderer.layers.peak_bytes(),
-            bucket_w * u64::from(bucket_h) * bpp,
-            "old target drops before the larger one is allocated at height {height}",
+        let spare_bytes: u64 = renderer.layers.spare.iter().map(Renderer::target_bytes).sum();
+        assert!(spare_bytes <= spare_cap, "parked spares stay within spare_cap at height {height}");
+        assert!(
+            renderer.layers.peak_bytes() <= 448 * u64::from(bucket_h) * bpp + spare_cap,
+            "peak bytes stay bounded by active target plus spare_cap at height {height}",
         );
     }
 
-    // Closing the layer still parks its settled target for the next opening.
+    // Oscillating back between settled and small heights reuses parked spares with zero allocations.
+    let small = group([0.0, 0.0, width, 60.0], 0.0);
     let settled = group([0.0, 0.0, width, 700.0], 0.0);
     let allocations = renderer.layer_stats().allocations;
+    for _ in 0..4 {
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &small, (512, 768));
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &settled, (512, 768));
+        assert_eq!(renderer.layer_stats().allocations, allocations, "oscillation must reuse parked spares");
+    }
+
+    // Closing the layer still parks its settled target for the next opening.
+    let spares_before_close = renderer.spare_layers();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 768));
-    assert_eq!(renderer.spare_layers(), 1, "closing the layer parks its final target");
+    assert_eq!(renderer.spare_layers(), spares_before_close + 1, "closing the layer parks its final target");
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &settled, (512, 768));
     assert_eq!(renderer.layer_stats().allocations, allocations, "reopening reuses the parked target");
-    assert_eq!(renderer.spare_layers(), 0);
+    assert_eq!(renderer.spare_layers(), spares_before_close);
 }
 
 /// When a smaller layer is inserted before a larger one in the same frame, the displaced target
@@ -445,9 +454,9 @@ fn in_place_rejects_active_element_shader_layers() {
         blur: 0.0,
         shader,
         mask: None,
-        motion_blur: None,
-        motion_blur_reach: [0.0; 2],
-        scroll_fade_blur: None,
+        motion_blur: None, motion_blur_reach: [0.0; 2],
+        drop_shadow: None, drop_shadow_reach: [0.0; 4],
+        scroll_fade_blur: None, fade_stops: None,
         support: 0.0,
         cache: None,
         cached_hit: false,

@@ -15,6 +15,7 @@
 /// - `"0"` or `"off"` selects [`CpuFirst::Off`].
 /// - `"only"` selects [`CpuFirst::Only`].
 /// - `"auto"` selects [`CpuFirst::Auto`].
+/// - `"gpu"` or `"prefer-gpu"` selects [`CpuFirst::Gpu`].
 /// - Unset, empty, or unrecognized values leave the builder value in effect.
 ///
 /// # Platform notes
@@ -23,25 +24,34 @@
 ///   [`CpuFirst::Auto`] with the automatic adapter policy (`WGPU_ADAPTER_NAME` unset), machines whose
 ///   only DXGI/wgpu adapters are software ones (WARP) stay on `CpuPainter` instead of handing over
 ///   at idle, and an opaque second window ignores any software GPU held in the shared pool by a
-///   transparent window or overlay. When a mid-session frame later requires a GPU-only feature
-///   (under either `Auto` on a software-only machine or `Only`), WARP builds off the UI thread
-///   (~1.5 s on first effect shader compile) without waiting for an idle frame, while degradable
-///   elements paint live without their GPU-only modifier (`El::blur` unblurred, `El::rotate`
-///   unrotated, nested `El::backdrop_blur` unblurred, compositor effect and native-surface slots
-///   blank, linear blending in sRGB) instead of freezing the window. Frames requiring
-///   `FontSmoothing::Slug`, Slug outline glyphs, unknown instance kinds, or a mismatched target
-///   hold the previous frame until the GPU takes over, and frame 1 stays cloaked until drawn.
+///   transparent window or overlay. On a confirmed software-only opaque window or explicit
+///   [`CpuFirst::Only`], purely cosmetic modifiers (`El::blur`, non-90° `TurnedLayer`,
+///   `ScrollFade::blur`, `LayerMotionBlur`, nested `El::backdrop_blur`) paint degraded live on
+///   `CpuPainter` on both frame 1 and mid-session without escalating to WARP. When a frame
+///   requires hard GPU content (`NativeSurface`, semantic `LayerMask`, `ElementShader`,
+///   compositor `Effect`, `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`),
+///   WARP builds off the UI thread without waiting for an idle frame, while mid-session degradable
+///   elements paint live instead of freezing the window and frame 1 stays cloaked until drawn.
+///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` for instant first paint,
+///   then always hand over to the GPU once ready in the background—including WARP—and reuse a live
+///   pooled software GPU, staying gracefully on `CpuPainter` if no GPU device can be created at all.
 ///   Hardware GPU machines, transparent windows, overlays, pinned `WGPU_ADAPTER_NAME` adapters, and
 ///   [`CpuFirst::Off`] are unchanged.
 /// - **Linux**: applies to visible opaque windows that do not already hold a GPU device. Under
-///   [`CpuFirst::Only`], background GPU handover does not start on idle unless a frame requires a
-///   GPU-only feature. Under [`CpuFirst::Auto`] with `WGPU_ADAPTER_NAME` unset, the background GPU
-///   still starts on idle, but when its adapter is a software one (`wgpu::DeviceType::Cpu`:
-///   lavapipe, llvmpipe) the window stays on `CpuPainter` instead of handing over to it; a frame
-///   that later needs a GPU-only feature hands over to it, keeping the previous frame until the
-///   GPU draws. Transparent windows open on the GPU whenever a GPU surface can be made; under
-///   [`CpuFirst::Auto`] or [`CpuFirst::Only`] with automatic adapter selection (`WGPU_ADAPTER_NAME`
-///   unset), if pre-swapchain GPU startup fails (for example, no Vulkan driver is installed), a
+///   [`CpuFirst::Only`], background GPU handover does not start on idle and cosmetic modifiers
+///   paint degraded on `CpuPainter` on both frame 1 and mid-session without starting a GPU; hard
+///   GPU content still triggers GPU handover. Under [`CpuFirst::Auto`] with `WGPU_ADAPTER_NAME`
+///   unset, the background GPU starts on idle, and when its adapter is a software one
+///   (`wgpu::DeviceType::Cpu`: lavapipe, llvmpipe) the window stays on `CpuPainter` for plain and
+///   cosmetic-only frames instead of handing over to it; a frame that requires hard GPU content
+///   hands over to it while mid-session degradable frames paint live instead of freezing.
+///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` and start background GPU
+///   handover on idle, but never defer software adapters (`lavapipe`/`llvmpipe`), handing over once
+///   ready and staying gracefully on `CpuPainter` if no GPU device can be created at all.
+///   Transparent windows open on the GPU whenever a GPU surface can be made; under
+///   [`CpuFirst::Auto`], [`CpuFirst::Gpu`], or [`CpuFirst::Only`] with automatic adapter selection
+///   (`WGPU_ADAPTER_NAME` unset), if pre-swapchain GPU startup fails (for example, no Vulkan driver
+///   is installed), a
 ///   visible transparent window falls back to `CpuPainter` with alpha buffers (`wl_shm` ARGB8888
 ///   on Wayland; a 32-bit ARGB TrueColor visual on X11, or a 24-bit opaque window with the theme
 ///   background if the X server has no 32-bit visual) and stays on the CPU without retrying
@@ -51,11 +61,13 @@
 /// - **Web (`wasm32`)**: applies to full-window apps (`App::web_document` and inline
 ///   `App::canvas_id` pages always start on the GPU). Under [`CpuFirst::Auto`], software/fallback
 ///   WebGPU and WebGL2 adapters (`DeviceType::Cpu` / `isFallbackAdapter`, SwiftShader, `llvmpipe`)
-///   are rejected before creating a device so the page stays on the 2D CPU canvas (opt into
-///   software GPU rendering with [`CpuFirst::Off`] or `globalThis.RUNE_CPU_FIRST = "0"`). Under
-///   [`CpuFirst::Only`], the page stays on the 2D CPU canvas and never requests WebGPU or WebGL2.
-/// - **macOS**: Macs with a Metal device keep their current GPU path under [`CpuFirst::Auto`].
-///   When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
+///   are rejected before creating a device so the page stays on the 2D CPU canvas. Under
+///   [`CpuFirst::Gpu`], the page still starts on the 2D CPU canvas for instant first paint, then
+///   hands over to WebGPU/WebGL2 once ready—accepting software/fallback adapters—and stays on the
+///   2D CPU canvas if no GPU backend is available. Under [`CpuFirst::Only`], the page stays on the
+///   2D CPU canvas and never requests WebGPU or WebGL2.
+/// - **macOS**: Macs with a Metal device keep their current GPU path under [`CpuFirst::Auto`] and
+///   [`CpuFirst::Gpu`]. When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
 ///   and `WGPU_ADAPTER_NAME` is unset, or whenever [`CpuFirst::Only`] / `RUNE_CPU_FIRST=only` is
 ///   configured, windows open on `CpuPainter` (presenting BGRA frames through a `CALayer`
 ///   `CGImage` sublayer at the backing scale, with native `El::system_material` backdrop views on
@@ -106,6 +118,15 @@ pub enum CpuFirst {
     /// `WGPU_ADAPTER_NAME`.
     #[default]
     Auto,
+    /// Open opaque windows on the CPU renderer while no GPU exists yet, then always hand over to
+    /// the GPU in the background once it is ready—including software/fallback GPU adapters (Windows
+    /// WARP, Linux Mesa lavapipe/llvmpipe, and browser software WebGPU/WebGL2).
+    ///
+    /// Unlike [`CpuFirst::Off`], startup never blocks on synchronous GPU initialization and stays
+    /// alive gracefully on `CpuPainter` (or the web 2D canvas) if no GPU device can be created at
+    /// all. Unlike [`CpuFirst::Auto`], software-only adapters are never deferred at idle and a live
+    /// software GPU in the shared pool is reused by subsequent opaque windows.
+    Gpu,
     /// Open opaque windows on the CPU renderer and do not start background GPU handover on idle.
     ///
     /// On Windows and Linux, a frame that hits a GPU-only feature still triggers GPU handover so
@@ -129,6 +150,8 @@ impl CpuFirst {
             Some(Self::Only)
         } else if trimmed.eq_ignore_ascii_case("auto") {
             Some(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("gpu") || trimmed.eq_ignore_ascii_case("prefer-gpu") {
+            Some(Self::Gpu)
         } else {
             None
         }
@@ -149,7 +172,7 @@ impl CpuFirst {
     /// Whether a desktop window opens on the CPU renderer given its transparency, whether this
     /// host already owns a GPU, and whether another window in the event loop holds a live GPU.
     ///
-    /// - `Auto`: opaque, no own GPU, and no live shared GPU (unchanged default).
+    /// - `Auto` / `Gpu`: opaque, no own GPU, and no live shared GPU.
     /// - `Only`: opaque and no own GPU, even if another window already holds a live GPU.
     /// - `Off`: never opens on the CPU.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
@@ -158,7 +181,7 @@ impl CpuFirst {
             return false;
         }
         match self {
-            Self::Auto => !live_pool_gpu,
+            Self::Auto | Self::Gpu => !live_pool_gpu,
             Self::Only => true,
             Self::Off => false,
         }
@@ -170,7 +193,8 @@ impl CpuFirst {
     /// Under `CpuFirst::Auto` + `Policy::Automatic`, a live software GPU (`DeviceType::Cpu`: WARP
     /// on Windows, lavapipe/llvmpipe on Linux) held in `gpu_pool` (created by a transparent
     /// window, overlay, or earlier `NeedsGpu` window) does not pull a second opaque window onto
-    /// the software GPU. Hardware pool GPUs, pinned adapters, transparent windows,
+    /// the software GPU. Under `CpuFirst::Gpu`, a live pooled software GPU is reused since the
+    /// caller wants GPU rendering. Hardware pool GPUs, pinned adapters, transparent windows,
     /// `CpuFirst::Off`, and `CpuFirst::Only` follow [`Self::opens_on_cpu`].
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
@@ -202,8 +226,9 @@ impl CpuFirst {
     /// - Returns `false` for opaque or hidden windows, under `CpuFirst::Off` (explicit GPU-only
     ///   opt-out), under `Policy::Pinned` (`WGPU_ADAPTER_NAME` explicitly requested a GPU), or
     ///   after a swapchain has been configured / on transient device errors.
-    /// - Returns `true` only under `CpuFirst::Auto` or `CpuFirst::Only` with `Policy::Automatic`
-    ///   on pre-swapchain failures (`SurfaceCreate`, `DeviceCreate`, `SurfaceUnsupported`).
+    /// - Returns `true` only under `CpuFirst::Auto`, `CpuFirst::Gpu`, or `CpuFirst::Only` with
+    ///   `Policy::Automatic` on pre-swapchain failures (`SurfaceCreate`, `DeviceCreate`,
+    ///   `SurfaceUnsupported`).
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) const fn transparent_gpu_fallback(
@@ -226,14 +251,113 @@ impl CpuFirst {
         )
     }
 
-    /// Whether a Linux CPU window whose GPU job permanently failed (`GpuJob::Failed`) should paint
-    /// a degradable `NeedsGpu` frame without its GPU-only modifier instead of aborting forever.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-    pub(crate) const fn linux_degraded_when_gpu_failed(
-        gpu_failed: bool,
+    /// Shared desktop (Windows + Linux) policy for a CPU-opened window whose exact CPU paint
+    /// reported `reason` (already promoted to a hard blocker if any non-cosmetic blocker exists in
+    /// the same scene).
+    ///
+    /// - Confirmed software-only windows (`CpuGpuState::SoftwareDeferred`, `CpuGpuState::Failed`)
+    ///   and explicit [`CpuFirst::Only`] windows paint cosmetic modifiers (`LayerBlur`,
+    ///   `TurnedLayer`, `ScrollFadeBlur`, `LayerMotionBlur`, nested `BackdropBlur`) degraded on
+    ///   both frame 1 and mid-session with zero GPU escalation.
+    /// - After permanent GPU failure (`CpuGpuState::Failed`), hard blockers never silently degrade
+    ///   as cosmetic OK: they return `NeedsGpuEscalation::GpuUnavailable` so hosts record/log the
+    ///   diagnostic, and `NativeSurface` refuses degraded painting (`Unavailable` on frame 1 so
+    ///   Linux gives up the surface instead of presenting blank, `KeepPreviousFrame` mid-session)
+    ///   rather than silently painting blank forever.
+    /// - Windows whose hardware probe is still pending (`CpuFirst::Auto` + `Policy::Automatic`,
+    ///   `Waiting` or `Building`) probe hardware only (`ProbeHardwareOnly`) on cosmetic modifiers:
+    ///   a hardware GPU promotes cleanly once; a software-only host defers into
+    ///   `SoftwareDeferred` without escalating to WARP or `lavapipe`.
+    /// - Hard content blockers (`NativeSurface`, `LayerMask`, `ElementShader`, `Effect`,
+    ///   `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`), pinned adapters
+    ///   (`Policy::Pinned`), [`CpuFirst::Gpu`], and [`CpuFirst::Off`] still escalate
+    ///   (`EscalateAllowSoftware`) while painting degradable mid-session frames live so the window
+    ///   does not freeze.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+    pub(crate) const fn needs_gpu_policy(
+        self,
+        policy: crate::gpu::fallback::Policy,
+        gpu_state: CpuGpuState,
+        first_frame_ready: bool,
         reason: crate::render::cpu_boot::NeedsGpu,
-    ) -> bool {
-        gpu_failed && reason.is_degradable()
+    ) -> NeedsGpuPolicy {
+        use crate::gpu::fallback::Policy;
+
+        let cosmetic = reason.is_cosmetic_modifier();
+        let degradable = reason.is_degradable();
+
+        match gpu_state {
+            CpuGpuState::Failed => {
+                let paint = if degradable
+                    && !matches!(reason, crate::render::cpu_boot::NeedsGpu::NativeSurface)
+                {
+                    NeedsGpuPaint::PaintDegraded
+                } else if first_frame_ready {
+                    NeedsGpuPaint::KeepPreviousFrame
+                } else {
+                    NeedsGpuPaint::Unavailable
+                };
+                let escalation = if cosmetic {
+                    NeedsGpuEscalation::StayOnCpu
+                } else {
+                    NeedsGpuEscalation::GpuUnavailable
+                };
+                NeedsGpuPolicy { paint, escalation }
+            }
+            #[cfg(any(target_os = "windows", test))]
+            CpuGpuState::HandingOver => NeedsGpuPolicy {
+                paint: if first_frame_ready {
+                    NeedsGpuPaint::KeepPreviousFrame
+                } else {
+                    NeedsGpuPaint::WaitForGpu
+                },
+                escalation: NeedsGpuEscalation::StayOnCpu,
+            },
+            CpuGpuState::SoftwareDeferred => {
+                if cosmetic {
+                    NeedsGpuPolicy {
+                        paint: NeedsGpuPaint::PaintDegraded,
+                        escalation: NeedsGpuEscalation::StayOnCpu,
+                    }
+                } else {
+                    NeedsGpuPolicy {
+                        paint: if !first_frame_ready {
+                            NeedsGpuPaint::WaitForGpu
+                        } else if degradable {
+                            NeedsGpuPaint::PaintDegraded
+                        } else {
+                            NeedsGpuPaint::KeepPreviousFrame
+                        },
+                        escalation: NeedsGpuEscalation::EscalateAllowSoftware,
+                    }
+                }
+            }
+            CpuGpuState::Waiting | CpuGpuState::Building => {
+                if matches!(self, Self::Only) && cosmetic {
+                    return NeedsGpuPolicy {
+                        paint: NeedsGpuPaint::PaintDegraded,
+                        escalation: NeedsGpuEscalation::StayOnCpu,
+                    };
+                }
+                let paint = if !first_frame_ready {
+                    NeedsGpuPaint::WaitForGpu
+                } else if degradable {
+                    NeedsGpuPaint::PaintDegraded
+                } else {
+                    NeedsGpuPaint::KeepPreviousFrame
+                };
+                let escalation = if cosmetic
+                    && matches!(self, Self::Auto)
+                    && matches!(policy, Policy::Automatic)
+                {
+                    NeedsGpuEscalation::ProbeHardwareOnly
+                } else {
+                    NeedsGpuEscalation::EscalateAllowSoftware
+                };
+                NeedsGpuPolicy { paint, escalation }
+            }
+        }
     }
 
     /// Whether a macOS window opens on `CpuPainter` and stays there with no GPU handover.
@@ -241,9 +365,9 @@ impl CpuFirst {
     /// - Already owns a GPU (or an explicit `initial_gpu` was passed): `false`.
     /// - `CpuFirst::Off`: `false` (explicit GPU-only opt-out).
     /// - `CpuFirst::Only`: `true` (even on a Mac with a Metal device).
-    /// - `CpuFirst::Auto`: `true` only when no Metal device exists (`!has_metal_device`) and
-    ///   adapter selection is `Policy::Automatic` (`WGPU_ADAPTER_NAME` unset). Macs with a Metal
-    ///   device keep their GPU path unchanged.
+    /// - `CpuFirst::Auto` / `CpuFirst::Gpu`: `true` only when no Metal device exists
+    ///   (`!has_metal_device`) and adapter selection is `Policy::Automatic` (`WGPU_ADAPTER_NAME`
+    ///   unset). Macs with a Metal device keep their GPU path unchanged.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) const fn macos_opens_on_cpu(
@@ -256,7 +380,7 @@ impl CpuFirst {
             return false;
         }
         match self {
-            Self::Auto => !has_metal_device && matches!(policy, crate::gpu::fallback::Policy::Automatic),
+            Self::Auto | Self::Gpu => !has_metal_device && matches!(policy, crate::gpu::fallback::Policy::Automatic),
             Self::Only => true,
             Self::Off => false,
         }
@@ -277,7 +401,7 @@ impl CpuFirst {
             return false;
         }
         match self {
-            Self::Auto => {
+            Self::Auto | Self::Gpu => {
                 matches!(policy, crate::gpu::fallback::Policy::Automatic) && !has_metal_device()
             }
             Self::Only => true,
@@ -295,8 +419,9 @@ impl CpuFirst {
     /// Whether `App::run` / `run_windows` on Android and iOS should automatically start
     /// `embed::prewarm()` before the native surface arrives.
     ///
-    /// Returns `true` under `CpuFirst::Auto` (the default) and `CpuFirst::Off` when the app did
-    /// not supply its own GPU (`App::with_gpu`), and `false` under `CpuFirst::Only` (or
+    /// Returns `true` under `CpuFirst::Auto` (the default), `CpuFirst::Gpu`, and `CpuFirst::Off`
+    /// when the app did not supply its own GPU (`App::with_gpu`), and `false` under
+    /// `CpuFirst::Only` (or
     /// `RUNE_CPU_FIRST=only`) or when `has_gpu` is `true` so speculative GPU work is skipped.
     #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
     pub(crate) const fn mobile_auto_prewarm(self, has_gpu: bool) -> bool {
@@ -314,21 +439,128 @@ impl CpuFirst {
         }
         match self {
             Self::Auto => WebStart::CpuFirst,
+            Self::Gpu => WebStart::CpuFirstGpu,
             Self::Only => WebStart::CpuOnly,
             Self::Off => WebStart::GpuFirst,
         }
     }
 }
 
+/// Simplified GPU handover state of a CPU-opened desktop window for `NeedsGpu` policy decisions.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuGpuState {
+    /// No background GPU job is currently running (`GpuJob::Waiting`).
+    Waiting,
+    /// A background GPU probe or build is in flight (`GpuJob::Building`).
+    Building,
+    /// Windows `SurfaceMode::HandingOver`: the GPU is already built and drawing this frame into an
+    /// uncommitted visual.
+    #[cfg(any(target_os = "windows", test))]
+    HandingOver,
+    /// Automatic idle probing confirmed only software adapters (WARP / lavapipe) exist; the window
+    /// stays on `CpuPainter` for plain and cosmetic-only frames (`GpuJob::SoftwareDeferred`).
+    SoftwareDeferred,
+    /// GPU startup permanently failed (`GpuJob::Failed`); the window stays on `CpuPainter`.
+    Failed,
+}
+
+/// How `CpuPainter` handles the current frame when exact CPU painting reports `NeedsGpu`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeedsGpuPaint {
+    /// First frame (`!first_frame_ready`): keep waiting / cloaked until the GPU draws frame 1.
+    WaitForGpu,
+    /// First frame (`!first_frame_ready`) cannot be painted on CPU (e.g. `NativeSurface` or a
+    /// non-degradable blocker) and GPU startup permanently failed (`CpuGpuState::Failed`).
+    Unavailable,
+    /// Paint live with `Scene::degraded(true)` (omitting the GPU-only modifier).
+    PaintDegraded,
+    /// Hold the previously presented CPU frame on screen.
+    KeepPreviousFrame,
+}
+
+/// How the GPU handover job responds when exact CPU painting reports `NeedsGpu`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeedsGpuEscalation {
+    /// Do not start or escalate GPU handover (stay on `CpuPainter` cleanly for cosmetic frames).
+    StayOnCpu,
+    /// Hard GPU-only content encountered after permanent GPU failure (`CpuGpuState::Failed`): do
+    /// not retry GPU startup, and surface the `cpu_first.needs_gpu` diagnostic instead of silently
+    /// swallowing the blocker as cosmetic OK.
+    GpuUnavailable,
+    /// Probe for a hardware GPU only (`defer_software = true`): promotes if a hardware adapter
+    /// exists, and defers into `GpuJob::SoftwareDeferred` without escalating if only software
+    /// adapters exist. Leaves an in-flight hardware-only probe untouched.
+    ProbeHardwareOnly,
+    /// Start or urgently escalate GPU handover allowing software adapters (`defer_software = false`),
+    /// bypassing `QUIET_WAIT`, because this frame contains hard GPU-only content or an explicit
+    /// adapter override (`Policy::Pinned` / `CpuFirst::Off`).
+    EscalateAllowSoftware,
+}
+
+/// Combined frame-paint and GPU-handover decision for a desktop CPU-first `NeedsGpu` frame.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NeedsGpuPolicy {
+    pub(crate) paint: NeedsGpuPaint,
+    pub(crate) escalation: NeedsGpuEscalation,
+}
+
+/// Per-window once-flags for `cpu_first.needs_gpu` diagnostics.
+///
+/// Tracks permanent [`NeedsGpuEscalation::GpuUnavailable`] separately from earlier handover/fallback
+/// events so an earlier `NeedsGpu` log on the same window never suppresses `GpuUnavailable` after
+/// GPU startup fails.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::window) struct NeedsGpuLogGate {
+    fallback_logged: bool,
+    gpu_unavailable_logged: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+impl NeedsGpuLogGate {
+    /// Claims the per-window once-flag for `escalation`, returning `true` once for
+    /// [`NeedsGpuEscalation::GpuUnavailable`] and once for earlier handover/fallback events.
+    #[inline]
+    pub(in crate::window) fn take(&mut self, escalation: NeedsGpuEscalation) -> bool {
+        let slot = if matches!(escalation, NeedsGpuEscalation::GpuUnavailable) {
+            &mut self.gpu_unavailable_logged
+        } else {
+            &mut self.fallback_logged
+        };
+        !std::mem::replace(slot, true)
+    }
+}
+
 /// How a web page's frames start: on the CPU until WebGPU/WebGL2 takes over (a full-window app
-/// under `CpuFirst::Auto`), on the CPU only (`CpuFirst::Only`), or on the GPU from the first
-/// frame (`CpuFirst::Off`, or a document/inline canvas).
+/// under `CpuFirst::Auto`, rejecting software adapters, or `CpuFirst::Gpu`, accepting software
+/// adapters), on the CPU only (`CpuFirst::Only`), or on the GPU from the first frame
+/// (`CpuFirst::Off`, or a document/inline canvas).
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebStart {
     GpuFirst,
     CpuFirst,
+    CpuFirstGpu,
     CpuOnly,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl WebStart {
+    /// Whether this page opens on the 2D CPU canvas and hands over to WebGPU/WebGL2 once ready
+    /// (`CpuFirst::Auto` or `CpuFirst::Gpu`).
+    pub(crate) const fn is_cpu_first(self) -> bool {
+        matches!(self, Self::CpuFirst | Self::CpuFirstGpu)
+    }
 }
 
 /// Threads the CPU renderer paints on: the UI thread and up to five workers that park between

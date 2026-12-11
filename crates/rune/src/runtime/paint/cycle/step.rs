@@ -15,9 +15,8 @@ use super::*;
 const MAX_LOOP_DUE_SLACK: f64 = 0.005;
 
 impl CyclePaint {
-    /// Paint drew node `node`'s loop, one a loop-only step has to draw too. Paint leaves out a
-    /// loop reduced motion holds still (`LoopTrack::held_still`): it records no slot and its
-    /// pose doesn't change, so a step beside it draws the same picture.
+    /// Paint drew node `node`'s loop, one a loop-only step has to draw too: not one reduced
+    /// motion holds still (`LoopTrack::held_still`), which records no slot and doesn't move.
     #[inline]
     pub(in crate::runtime::paint) fn note_drawn_loop(&mut self, node: usize) {
         self.drawn_loops.push(node);
@@ -143,6 +142,13 @@ impl RuntimeCore {
         (c.paint, out)
     }
 
+    /// Whether the last step spliced a passive `El::shape_with_rev` revision in place. Such an
+    /// instance keeps its index, so the host cannot tell it changed from the slot list alone.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    pub(crate) fn cycle_shape_spliced(&self) -> bool {
+        self.paint.keep.cycles.shape_spliced
+    }
+
     /// The paint the instances come from.
     pub(crate) fn paint_count(&self) -> u64 {
         self.paint.keep.cycles.paint
@@ -183,8 +189,7 @@ impl RuntimeCore {
         let keep = &self.paint.keep.cycles;
         if !self.loop_wake_due(due, wall) || keep.mixed || keep.retained_conflict || self.paint.has_busy_retained_layers()
             || !keep.icons.is_empty() || keep.generation != self.commit.commits
-            // No slot, no tick. Under reduced motion only an essential cycle or dot cycle records
-            // one, so a window that didn't opt in stops here, as it did before loops could.
+            // No slot, no tick: under reduced motion only an essential cycle or dot cycle has one.
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
             || keep.slots.len() != keep.drawn_loops.len() || keep.dot_cycles.len() != keep.dot_cycle_count
             || self.time_scale <= 0.0
@@ -196,7 +201,17 @@ impl RuntimeCore {
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
         if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }
-        if self.has_dirty_shape_for_mode() { return false; }
+        // A passive `El::shape_with_rev` bump splices in place as `loop_step` does, but `Rewind`
+        // records a tick unchanged, so only an ordinary frame may move the tape.
+        let shape_plan = if self.has_dirty_shape_for_mode() {
+            if self.motion.rewind().is_some() { return false; }
+            match self.plan_loop_shape_splices() {
+                Ok(plan) => Some(plan),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
         // No poll: as on a window resting without a loop, the app's poll runs when its timers,
         // wakes or input ask, each of which takes an ordinary frame.
         self.clock = wall;
@@ -204,6 +219,20 @@ impl RuntimeCore {
         self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
+        let spliced_shape = shape_plan.is_some();
+        self.paint.keep.cycles.shape_spliced = spliced_shape;
+        if let Some(plan) = shape_plan {
+            self.apply_loop_shape_splices(plan);
+        }
+        for range in &self.paint.keep.cycles.spliced_shape_ranges {
+            patched.extend(range.start..range.end);
+        }
+        if spliced_shape {
+            // Advance `cycles.paint` so web `arm_cycle`'s `(paint, size)` cull cache never reuses
+            // pre-splice runs on the next pure dot tick, and a skipped presentation fails closed
+            // to `Damage::plan` via `held_instances`.
+            self.paint.keep.cycles.bump_paint();
+        }
         self.record_cycle_rewind();
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
@@ -263,8 +292,7 @@ impl RuntimeCore {
         let has_icons = !keep.icons.is_empty();
         let has_dot_cycles = keep.dot_cycle_count > 0;
         let has_loops = drawn_loops > 0 || !keep.dot_cycles.is_empty();
-        // Paint recorded a loop or dot cycle that runs. Under reduced motion only an essential one
-        // does (a held loop records no slot and arms no wake).
+        // Paint recorded a running loop or dot cycle: under reduced motion, only an essential one.
         let has_running_loops = loops > 0 || has_dot_cycles;
         let has_track_slots = !keep.track_slots.is_empty();
         let has_live_slots = self.has_live_opacity_slots();
@@ -295,9 +323,8 @@ impl RuntimeCore {
             else if drawn_loops > 0 && loops != drawn_loops { self.loop_refusal() }
             else if has_dot_cycles && keep.dot_cycles.len() != keep.dot_cycle_count { "a dot cycle it can't step" }
             else if keep.mixed { "other motion or a commit" }
-            // Reduced motion steps only for an essential loop or dot cycle: a window without one
-            // keeps ordinary frames for whatever else moves, and so does one whose animated icons
-            // play (explicit playback).
+            // Reduced motion steps only for an essential loop or dot cycle, and not beside a
+            // recorded animated icon: a window without one keeps ordinary frames.
             else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && (has_icons || !has_running_loops)) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
@@ -401,7 +428,10 @@ impl RuntimeCore {
             self.apply_caret_pulse(cp, wall, &mut patched);
         }
         if let Some(sp) = shape_plan {
-            self.apply_loop_shape_splices(sp, &mut patched);
+            self.apply_loop_shape_splices(sp);
+        }
+        for range in &self.paint.keep.cycles.spliced_shape_ranges {
+            patched.extend(range.start..range.end);
         }
         self.rearm_loop_wake(icon_wake);
         if rewind_active {

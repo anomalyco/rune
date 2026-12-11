@@ -5,7 +5,7 @@
 //! `before_instance` hooks, layer `begin..end` scopes, `draw_range`, and retained damage prefix
 //! verification (`RetainedHazards`) stay untouched.
 
-use crate::{Blend, Instance, Kind, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM};
+use crate::{Blend, Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM};
 
 mod geometry;
 
@@ -196,7 +196,6 @@ impl Occlusion {
     }
 
     /// Releases heap buffers when the renderer rests (`Renderer::give_back(true)`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn give_back(&mut self) {
         self.valid = false;
         self.culled_count = 0;
@@ -208,6 +207,7 @@ impl Occlusion {
     }
 
     /// Updates cached native-surface fences and invalidates the map if any fence moved.
+    #[cfg(feature = "media")]
     pub fn sync_surfaces(&mut self, surfaces: Option<&rune_media::native_surface::SurfaceRenderer>) {
         let Some(s) = surfaces else {
             if !self.surface_fences.is_empty() {
@@ -244,12 +244,23 @@ impl Occlusion {
 
     /// Rebuilds the occlusion map if instances or native-surface fences changed since the last
     /// `prepare`. Steady unchanged frames return immediately.
+    #[cfg(feature = "media")]
     pub fn ensure(
         &mut self,
         instances: &[Instance],
         surfaces: Option<&rune_media::native_surface::SurfaceRenderer>,
     ) {
         self.sync_surfaces(surfaces);
+        if self.valid {
+            return;
+        }
+        self.rebuild(instances);
+        self.valid = true;
+    }
+
+    /// Rebuilds the occlusion map if instances changed since the last `prepare`.
+    #[cfg(not(feature = "media"))]
+    pub fn ensure(&mut self, instances: &[Instance]) {
         if self.valid {
             return;
         }
@@ -374,7 +385,8 @@ impl Occlusion {
                         || inst.params[3] == LAYER_SHADER_PARAM
                         || inst.params[3] == LAYER_MASK_PARAM
                         || inst.params[3] == LAYER_MOTION_BLUR_PARAM
-                        || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM;
+                        || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
+                        || inst.params[3] == LAYER_DROP_SHADOW_PARAM;
                     if disable_inside && !self.occluded_by.is_empty() {
                         for slot in &mut self.occluded_by[i..=end] {
                             if *slot != VISIBLE {

@@ -85,8 +85,8 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
     };
     for k in ["card-0", "link-text-0", "card-1", "link-text-1", "card-2", "link-text-2"] {
         let i = idx_of(&copy, k);
-        assert!(copy.core().paint.keep.fits[i], "{k} must pass static_ok");
-        assert!(copy.core().paint.keep.clean[i], "{k} must be clean while idle");
+        assert!(copy.core().paint.keep.scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
+        assert!(copy.core().paint.keep.scan_flag(i, SCAN_CLEAN), "{k} must be clean while idle");
     }
     let idle_kept = copy.core().paint.keep.last_kept;
     assert!(idle_kept >= 6, "expected all 3 link cards kept while idle, got {idle_kept}");
@@ -226,14 +226,32 @@ fn raised_overlay_preserves_paint_keep_for_sibling_subtrees() {
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update(|s, _| s.layer_on_last = true);
     }
+    let panel_c_id = copy.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("panel-c")).unwrap().id;
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 1");
+    assert!(copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY), "panel-c opacity should animate");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 2");
+    assert!(copy.core().paint.keep.last_kept >= 3, "siblings keep while rightmost Pass-0 layer animates opacity");
+    for _ in 0..120 {
+        if !copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY) { break; }
+        assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last animating");
+    }
+    assert!(!copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY), "panel-c opacity must settle");
+    assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last settled");
+    assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last steady");
     assert!(copy.core().paint.keep.last_kept >= 5, "rightmost Pass-0 layer subtree itself should also keep cleanly");
 
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update(|s, _| s.show_extra_child = false);
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child unmounted");
+    assert!(!copy.core().scene.exiting().is_empty(), "label-c2 should animate its exit");
+    assert!(copy.core().paint.keep.last_kept >= 3, "siblings keep while rightmost Pass-0 child exits");
+    for _ in 0..120 {
+        if copy.core().scene.exiting().is_empty() { break; }
+        assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child exiting");
+    }
+    assert!(copy.core().scene.exiting().is_empty(), "label-c2 exit must complete");
+    assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child settled");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child steady");
     assert!(copy.core().paint.keep.last_kept >= 5, "siblings stay kept after rightmost spine shrinks");
 }

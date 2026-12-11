@@ -770,8 +770,8 @@ fn draw_layer_range_binary_search_matches_linear_scan_across_nested_and_culled_r
         begin, end, parent,
         edges: [0.0, 0.0, 10.0, 10.0], vis: [0.0, 0.0, 10.0, 10.0], clip: NO_CLIP, limit: NO_CLIP,
         fade: [0; 4], opacity: 1.0, blend: Blend::SourceOver, blend_mode: BlendMode::Normal,
-        blur: 0.0, shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2],
-        scroll_fade_blur: None, support: 0.0, cache: None, cached_hit: false,
+        blur: 0.0, shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4],
+        scroll_fade_blur: None, fade_stops: None, support: 0.0, cache: None, cached_hit: false,
         planned: Planned::Inline, turn: None, free: false, hw_bilinear: false,
         frame: [0.0; 4], hole: [0.0; 4],
     };

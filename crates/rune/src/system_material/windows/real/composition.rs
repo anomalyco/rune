@@ -129,8 +129,14 @@ impl TargetState {
         ) {
             Ok(brush) => brush,
             Err(err) => {
-                eprintln!(
-                    "rune: Windows Acrylic effect factory unavailable; falling back to flat tint: {err}"
+                let msg = format!("Windows Acrylic effect factory unavailable; falling back to flat tint: {err}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceMaterialFallback,
+                    None,
+                    &msg,
                 );
                 None
             }

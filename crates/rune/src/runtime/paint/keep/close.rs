@@ -29,8 +29,10 @@ impl RuntimeCore {
             let kind = q.params[1];
             if kind == KIND_IMAGE {
                 img_insts += 1;
-            } else if kind == KIND_EFFECT || kind == crate::render::KIND_BACKDROP_BLUR || (kind == KIND_GLYPH && q.radii[3] > 0.0) {
+            } else if kind == KIND_EFFECT || kind == crate::render::KIND_BACKDROP_BLUR || (kind == KIND_GLYPH && q.radii[3] > 0.0 && q.radii[3] != 1.0) {
                 ok = false;
+            } else if kind == KIND_GLYPH && q.radii[3] == 1.0 {
+                k.has_outlines = true;
             } else if kind == KIND_GLYPH {
                 let (page, texels) = (q.params[2] as u16, (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32);
                 match k.pages[from..].iter_mut().find(|p| p.0 == page) {

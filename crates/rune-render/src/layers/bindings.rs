@@ -68,6 +68,9 @@ pub struct PageBindings {
     /// Monotonic content version for each slot in `Renderer::images` (bumped on recreate or rect
     /// upload of that specific page, so unrelated page uploads never invalidate other layers).
     image_content_versions: Vec<u64>,
+    /// Sorted content tags of live atlas slots uploaded to each GPU page in `Renderer::images`,
+    /// preventing custom element shaders from sampling a reused or new slot before `upload_images`.
+    uploaded_image_slots: Vec<Vec<(u64, u64)>>,
     /// Monotonic version for each slot in `Renderer::atlas_pages` (always `>= 1`).
     glyph_versions: Vec<u64>,
     /// Strictly increasing version allocator (starts at `1`; `0` means absent/unbound).
@@ -85,6 +88,7 @@ impl Default for PageBindings {
         Self {
             image_versions: Vec::new(),
             image_content_versions: Vec::new(),
+            uploaded_image_slots: Vec::new(),
             glyph_versions: Vec::new(),
             next_version: 1,
             skip_to: Vec::new(),
@@ -139,6 +143,31 @@ impl PageBindings {
         h.max(1)
     }
 
+    #[inline]
+    pub fn image_versions(&self) -> &[u64] {
+        &self.image_versions
+    }
+
+    /// Whether `tag` (`ElementShaderTexture::content_tag`) has actually been uploaded to GPU
+    /// atlas `page`. Returns `false` for reused or newly placed slots before `upload_images`.
+    #[inline]
+    pub fn is_image_slot_uploaded(&self, page: usize, tag: (u64, u64)) -> bool {
+        self.uploaded_image_slots
+            .get(page)
+            .is_some_and(|slots| slots.binary_search(&tag).is_ok())
+    }
+
+    /// Records the live slot content tags currently uploaded on `page`.
+    pub fn sync_uploaded_image_slots(&mut self, page: usize, images: &rune_image::pixels::ImageAtlas) {
+        if self.uploaded_image_slots.len() <= page {
+            self.uploaded_image_slots.resize_with(page + 1, Vec::new);
+        }
+        let slots = &mut self.uploaded_image_slots[page];
+        images.collect_page_slot_tags(page, slots);
+        slots.sort_unstable();
+        slots.dedup();
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn image_version(&self, page: usize) -> Option<u64> {
         self.image_versions.get(page).copied()
@@ -176,10 +205,12 @@ impl Target {
     }
 
     /// Drops only image page bind groups while preserving capacity.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_bound_images(&mut self) {
         self.images.clear();
         self.bound_images.clear();
+        if let Some(sh) = &mut self.shader {
+            sh.clear_image_bindings();
+        }
     }
 }
 
@@ -187,10 +218,18 @@ impl Layers {
     pub fn resize_image_versions(&mut self, len: usize) {
         self.page_bindings.image_versions.resize(len, 0);
         self.page_bindings.image_content_versions.resize(len, 0);
+        self.page_bindings.uploaded_image_slots.resize_with(len, Vec::new);
     }
 
     pub fn clear_image_version(&mut self, index: usize) {
         self.page_bindings.image_versions[index] = 0;
+        if let Some(slots) = self.page_bindings.uploaded_image_slots.get_mut(index) {
+            slots.clear();
+        }
+    }
+
+    pub fn sync_uploaded_image_slots(&mut self, page: usize, images: &rune_image::pixels::ImageAtlas) {
+        self.page_bindings.sync_uploaded_image_slots(page, images);
     }
 
     pub fn bump_image_version(&mut self, index: usize) {
@@ -257,6 +296,9 @@ impl Layers {
         let pb = &mut self.page_bindings;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.images, &mut t.bound_images, &pb.image_versions, None, &mut pb.image_bits);
+            if let Some(sh) = &mut t.shader {
+                sh.prune_stale_images(&pb.image_versions);
+            }
         }
     }
 
@@ -269,12 +311,18 @@ impl Layers {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_images(&mut self) {
         self.page_bindings.image_versions.clear();
         self.page_bindings.image_content_versions.clear();
+        self.page_bindings.uploaded_image_slots.clear();
+        let _ = self.tiled.evict_image_backed_active(None);
+        self.tiled.retained.retain(|rt| rt.target.cached_images.is_empty());
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             t.clear_bound_images();
+            if !t.cached_images.is_empty() {
+                t.cache = None;
+                t.cached_images.clear();
+            }
         }
     }
 
@@ -464,6 +512,7 @@ pub fn rebind_target(
         device, layout, globals, outlines, atlas, &t.texture, image_sampler, None,
     );
     t.composite_parent = Some((0, 0));
+    t.composite_globals_state = CompositeGlobalsState::Main;
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
     // the pages `t` actually draws.
     t.clear_bound_pages();

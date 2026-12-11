@@ -331,6 +331,7 @@ pub mod word {
     };
 
     pub const RECT: usize = word_of(offset_of!(Instance, rect));
+    pub const RECT_X: usize = RECT;
     pub const RECT_Y: usize = RECT + 1;
     pub const RADII: usize = word_of(offset_of!(Instance, radii));
     pub const FILL: Range<usize> = word_of(offset_of!(Instance, fill))..word_of(offset_of!(Instance, fill)) + 4;
@@ -339,11 +340,20 @@ pub mod word {
     pub const PARAMS_W: usize = PARAMS + 3;
     pub const UV: usize = word_of(offset_of!(Instance, uv));
     pub const CLIP: usize = word_of(offset_of!(Instance, clip));
+    pub const CLIP_X0: usize = CLIP;
     pub const CLIP_Y0: usize = CLIP + 1;
+    pub const CLIP_X1: usize = CLIP + 2;
     pub const CLIP_Y1: usize = CLIP + 3;
 }
 
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
+
+/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker whose composite evaluates
+/// `clip_alpha_stops` with its own packed explicit stop curve (`fill[0..2]`) instead of the
+/// frame-wide `Globals::flags[2..4]` (distinct from `0.0` plain, `1.0` `El::cache`, `2.0`
+/// `El::shader`, `3.0` affine, `4.0` linear mask, `5.0` perspective, `6.0` motion blur,
+/// `7.0` scroll-fade blur, and `8.0` drop shadow).
+pub const LAYER_FADE_STOPS_PARAM: f32 = 9.0;
 
 impl Instance {
     /// Decodes the primitive kind stored in `params[1]`.
@@ -418,6 +428,32 @@ impl Instance {
             self.params[0] = (add | (u32::from(mode.as_u8()) << 1)) as f32;
         }
         self
+    }
+
+    /// Attaches an explicit per-layer `ScrollFade::stops` curve (`fill[0..2]`) to a `Kind::Layer`
+    /// marker so its composite evaluates `clip_alpha_stops` against `stops` independently of the
+    /// frame-wide `Globals::flags[2..4]`.
+    #[inline]
+    pub fn with_fade_stops(mut self, stops: [f32; 2]) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            self.params[3] = LAYER_FADE_STOPS_PARAM;
+            self.fill[0] = stops[0];
+            self.fill[1] = stops[1];
+        }
+        self
+    }
+
+    /// Per-layer explicit `ScrollFade::stops` curve carried by a `Kind::Layer` marker tagged with
+    /// [`LAYER_FADE_STOPS_PARAM`], or `None` for layers using the frame-wide curve.
+    #[inline]
+    pub const fn layer_fade_stops(&self) -> Option<[f32; 2]> {
+        if matches!(self.kind(), Some(Kind::Layer))
+            && self.params[3].to_bits() == LAYER_FADE_STOPS_PARAM.to_bits()
+        {
+            Some([self.fill[0], self.fill[1]])
+        } else {
+            None
+        }
     }
 
     /// The `El::effect` tag carried by a `Kind::Effect` record (`EffectSite::mark`), or `None`
@@ -551,7 +587,8 @@ impl Instance {
             return false;
         }
         if self.radii[3] > 0.0 {
-            (self.border[3] + 0.5) as u32 == shader_consts::OUTLINE_MODE_RGB
+            let mode = (self.border[3] + 0.5) as u32;
+            mode == shader_consts::OUTLINE_MODE_RGB || mode == shader_consts::OUTLINE_MODE_BGR
         } else {
             let filtered = self.uv[2] > 0.0 || self.params[0] != 0.0;
             self.radii[0] > shader_consts::FLAG_ON_THRESHOLD && !filtered
@@ -569,7 +606,7 @@ impl Instance {
         let Some(kind) = self.kind() else {
             return;
         };
-        if self.is_perspective_layer() {
+        if self.is_perspective_layer() || self.layer_fade_stops().is_some() {
             self.fill[3] *= opacity;
             return;
         }

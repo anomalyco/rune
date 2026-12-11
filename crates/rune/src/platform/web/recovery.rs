@@ -277,8 +277,7 @@ impl Browser {
                 }
             };
             if shared.quitting.load(Ordering::Acquire) || proxy.send_event(Wake::WebGpuRecovered(probe)).is_err() {
-                let old_warmed = warmed.borrow_mut().take();
-                drop(old_warmed);
+                warmed.borrow_mut().take();
                 if let Ok(ready_gpu) = ready {
                     drop(ready_gpu.renderer);
                     ready_gpu.gpu.device.destroy();
@@ -368,6 +367,7 @@ impl Browser {
             Ok(()) => {
                 let (seq, recovery) = &mut self.webgpu_recovery;
                 let _ = recovery.step(seq, WebGpuRecoveryEvent::AcquireSucceeded { attempt });
+                rune_core::diagnostic::reset_code(rune_core::diagnostic::DiagnosticCode::GpuDeviceLost);
                 false
             }
             Err(why) => {
@@ -397,6 +397,7 @@ impl Browser {
     /// `GpuFallbackStage::DeviceLost`. Returns `true` when the app ended.
     fn finish_webgpu_exhausted(&mut self, event_loop: &ActiveEventLoop, reason: &str) -> bool {
         let Some(window) = self.window.clone() else { return false };
+        let window_key = self.running.borrow().as_ref().map(|r| r.window_key.clone());
         if web_math::gpu_recovery::webgpu_exhausted_is_fatal(
             self.start == Start::GpuFirst,
             self.embedded,
@@ -410,6 +411,13 @@ impl Browser {
                     r.in_canvas.release_gpu();
                 }
             }
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+                rune_core::diagnostic::DiagnosticSeverity::Fatal,
+                rune_core::diagnostic::DiagnosticCode::GpuSurfaceGiveUp,
+                window_key.as_deref(),
+                format!("WebGPU recovery exhausted ({reason})"),
+            );
             self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::DeviceLost, reason, &device_lost_message(reason));
             return true;
         }
@@ -427,10 +435,25 @@ impl Browser {
             }
         };
         if !fell_back_to_cpu {
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+                rune_core::diagnostic::DiagnosticSeverity::Fatal,
+                rune_core::diagnostic::DiagnosticCode::GpuSurfaceGiveUp,
+                window_key.as_deref(),
+                format!("WebGPU recovery exhausted ({reason})"),
+            );
             self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::DeviceLost, reason, &device_lost_message(reason));
             return true;
         }
-        web_sys::console::warn_1(&format!("rune: WebGPU recovery exhausted ({reason}); the page draws on the CPU").into());
+        let msg = format!("WebGPU recovery exhausted ({reason}); the page draws on the CPU");
+        web_sys::console::warn_1(&format!("rune: {msg}").into());
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::GpuSoftwareFallback,
+            window_key.as_deref(),
+            &msg,
+        );
         crate::marks::mark("web.gpu.failed");
         let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, reason);
         false

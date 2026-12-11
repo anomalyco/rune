@@ -1,17 +1,18 @@
 //! A page's frames painted on the CPU (`render::cpu_boot`), from the module's first frame until
 //! WebGPU takes over, and for good where it never does. The painter keeps a BGRA buffer of the
 //! frame it painted last and says which rectangles changed; those go to a 2D canvas under the
-//! GPU's, swizzled to RGBA into a reusable JS-heap `ImageData` and uploaded in one
-//! `putImageData(imageData, 0, 0, dx, dy, dw, dh)` call per dirty rectangle (`cpu_canvas.js`).
-//! The GPU's canvas lies over it, see-through until the GPU's first frame is done (`web.rs`),
-//! and takes the page's input all along.
+//! GPU's, swizzled to RGBA into a bounded `<= 256`-row reusable JS-heap `ImageData` strip and
+//! uploaded in horizontal `putImageData(imageData, 0, dstY, x0, 0, rw, chunkH)` slices
+//! (`cpu_canvas.js`). The GPU's canvas lies over it, see-through until the GPU's first frame is
+//! done (`web.rs`), and takes the page's input all along.
 
 use std::cell::Cell;
 
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 use super::web_math::cpu_canvas::{
-    NeedsGpuLogMask, WebCpuNeedsGpuAction, classify_cpu_needs_gpu, dirty_rect_row_slice,
+    CPU_IMAGE_STRIP_MAX_ROWS, NeedsGpuLogMask, WebCpuNeedsGpuAction, classify_cpu_needs_gpu,
+    cpu_strip_height, dirty_rect_strip_slices,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
@@ -42,11 +43,12 @@ pub(super) struct CpuCanvas {
     /// The frame painted last, `size.0 * 4` bytes a row, B, G, R, A.
     buffer: Vec<u8>,
     size: (u32, u32),
-    /// Reusable full-canvas `ImageData` in the page's own memory: an `ImageData` backed directly
-    /// by WASM linear memory takes Chromium tens of milliseconds to put, whereas uploading dirty
-    /// rectangles through a JS-heap `ImageData` with `putImageData(image, 0, 0, x0, y0, rw, rh)`
-    /// avoids per-scanline WASM<->JS crossings and keeps WASM linear memory free of a duplicate
-    /// RGBA framebuffer.
+    /// Reusable bounded `w x min(h, 256)` `ImageData` strip in the page's own memory: an
+    /// `ImageData` backed directly by WASM linear memory takes Chromium tens of milliseconds to
+    /// put, whereas uploading dirty rectangles in `<= 256`-row horizontal slices through a
+    /// bounded JS-heap strip avoids per-scanline WASM<->JS crossings, keeps WASM linear memory
+    /// free of a duplicate RGBA framebuffer, and bounds JS heap to `<= 1.26 MiB` at `1290 px`
+    /// width instead of a `13.76 MiB` full-viewport `ImageData`.
     image: Option<web_sys::ImageData>,
     /// Whether the last painted frame used `Scene::degraded(true)` fallback mode (so hand-over
     /// drift counting skips comparing deliberately degraded CPU pixels against the GPU frame).
@@ -140,11 +142,11 @@ impl CpuCanvas {
             self.ctx.set_image_smoothing_enabled(false);
             self.buffer.clear();
             self.buffer.resize(w as usize * h as usize * 4, 0);
-            self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(h)).ok();
+            self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h))).ok();
             self.painter.forget();
             self.size = (w, h);
         } else if self.image.is_none() {
-            self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(h)).ok();
+            self.image = self.ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h))).ok();
         }
         let start = crate::time::Instant::now();
         self.painter.fill_masks(&mut rt.text.atlas);
@@ -198,11 +200,14 @@ impl CpuCanvas {
                                         }
                                         None => non_degradable.name().to_owned(),
                                     };
-                                    web_sys::console::warn_1(
-                                        &format!(
-                                            "rune: web CPU canvas cannot paint ({detail}); holding previous frame for GPU"
-                                        )
-                                        .into(),
+                                    let msg = format!("web CPU canvas cannot paint ({detail}); holding previous frame for GPU");
+                                    web_sys::console::warn_1(&format!("rune: {msg}").into());
+                                    rune_core::diagnostic::emit(
+                                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                                        rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                        rt.window_key(),
+                                        &msg,
                                     );
                                 }
                                 crate::window::cpu_first::record_needs_gpu_marks(
@@ -221,11 +226,14 @@ impl CpuCanvas {
                                 Some(path) => format!("{}, element {path:?}", why.name()),
                                 None => why.name().to_owned(),
                             };
-                            web_sys::console::warn_1(
-                                &format!(
-                                    "rune: web CPU canvas cannot paint ({detail}); holding previous frame for GPU"
-                                )
-                                .into(),
+                            let msg = format!("web CPU canvas cannot paint ({detail}); holding previous frame for GPU");
+                            web_sys::console::warn_1(&format!("rune: {msg}").into());
+                            rune_core::diagnostic::emit(
+                                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                rune_core::diagnostic::DiagnosticSeverity::Error,
+                                rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                                rt.window_key(),
+                                &msg,
                             );
                         }
                         crate::window::cpu_first::record_needs_gpu_marks(why, element.as_deref());
@@ -261,32 +269,33 @@ impl CpuCanvas {
                             f64::from(b.height),
                         )
                         .is_ok() => plan.uploads,
-            _ => &painted.rects,
+            _ => plan.present_rects,
         };
         let measure = stats_wanted();
         let mut px = 0u64;
         let mut swizzle_ms = 0.0f64;
         if let Some(image) = &self.image {
             for &rect in rects {
-                let Some(upload) = dirty_rect_row_slice(w, h, rect) else { continue };
-                if let Ok(ms) = put_cpu_rect(
-                    &self.ctx,
-                    image,
-                    &self.buffer[upload.byte_start..upload.byte_end],
-                    w,
-                    upload.x0,
-                    upload.y0,
-                    upload.rw,
-                    upload.rh,
-                    measure,
-                    self.transparent,
-                ) {
-                    swizzle_ms += ms;
+                for upload in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
+                    if let Ok(ms) = put_cpu_rect(
+                        &self.ctx,
+                        image,
+                        &self.buffer[upload.byte_start..upload.byte_end],
+                        w,
+                        upload.x0,
+                        upload.y0,
+                        upload.rw,
+                        upload.rh,
+                        measure,
+                        self.transparent,
+                    ) {
+                        swizzle_ms += ms;
+                    }
+                    px += u64::from(upload.rw) * u64::from(upload.rh);
                 }
-                px += u64::from(upload.rw) * u64::from(upload.rh);
             }
         }
-        rt.record_presented_damage_u32(rects);
+        rt.record_presented_damage_u32(plan.present_rects);
         let end = crate::time::Instant::now();
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let cost = Cost {
@@ -312,11 +321,12 @@ impl CpuCanvas {
         if !windows.paint_cpu_over(&mut self.buffer, (w, h), &mut dirty) { return; }
         if let Some(image) = &self.image {
             for rect in dirty {
-                let Some(upload) = dirty_rect_row_slice(w, h, rect) else { continue };
-                put_cpu_rect(
-                    &self.ctx, image, &self.buffer[upload.byte_start..upload.byte_end],
-                    w, upload.x0, upload.y0, upload.rw, upload.rh, false, self.transparent,
-                ).ok();
+                for upload in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
+                    put_cpu_rect(
+                        &self.ctx, image, &self.buffer[upload.byte_start..upload.byte_end],
+                        w, upload.x0, upload.y0, upload.rw, upload.rh, false, self.transparent,
+                    ).ok();
+                }
             }
         }
         self.painter.forget();
@@ -336,6 +346,16 @@ impl CpuCanvas {
             rt.resolve_subtree_capture(id, res);
         }
         true
+    }
+
+    /// Releases retained CPU painter caches and scratch buffers when the tab is hidden; returns
+    /// `true` if an active cached layer entry was evicted so the caller invalidates `RuntimeCore`.
+    pub(super) fn give_back(
+        &mut self,
+        all: bool,
+        resident: &mut std::collections::HashMap<u64, u64>,
+    ) -> bool {
+        self.painter.give_back(all, resident)
     }
 
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.

@@ -63,10 +63,20 @@ fn emit_snapshot_inline_image(
         && rect[2] > 0.0 && rect[3] > 0.0
         && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
         && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
+    if o <= 0.0005 {
+        return;
+    }
     if vis && let Some((size_px, rgba8)) = pixels_to_rgba_arc(pixels) {
         let wrap_a = o < 0.9999;
-        if wrap_a { rec.push(PaintCommand::PushOpacityGroup(o)); }
-        rec.push(PaintCommand::Image { element_index, rect: xywh_pt(rect, inv_s), size_px, rgba8, tint: None });
+        if wrap_a { rec.push(PaintCommand::PushOpacityGroup(o.clamp(0.0, 1.0))); }
+        rec.push(PaintCommand::Image {
+            element_index,
+            rect: xywh_pt(rect, inv_s),
+            size_px,
+            rgba8,
+            crop: [0.0, 0.0, 1.0, 1.0],
+            tint: None,
+        });
         if wrap_a { rec.push(PaintCommand::Pop); }
     }
 }
@@ -640,14 +650,15 @@ impl RuntimeCore {
 
         // Inline pill images.
         let mut pill_images = std::mem::take(&mut self.paint.pill_images_scratch);
-        for (pixels, px, at) in pill_images.drain(..) {
+        for (pixels, px, at, img_byte) in pill_images.drain(..) {
             let at = [
                 base_rest[0] + (at[0] - base_d_origin[0]) * tk + glide[0],
                 base_rest[1] + (at[1] - base_d_origin[1]) * tk + glide[1],
             ];
             let drawn = px * tk;
-            if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                emit_snapshot_inline_image(rec, Some(i), &pixels, at, [drawn, drawn], o, inv_s, shown, shown_x);
+            let img_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(img_byte, node_time));
+            if img_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                emit_snapshot_inline_image(rec, Some(i), &pixels, at, [drawn, drawn], img_o, inv_s, shown, shown_x);
             }
         }
         self.paint.pill_images_scratch = pill_images;
@@ -667,8 +678,9 @@ impl RuntimeCore {
                 drawn = [drawn[0] + 2.0 * bleed, drawn[1] + 2.0 * bleed];
             }
             if let Some(pixels) = &b.image {
-                if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                    emit_snapshot_inline_image(rec, Some(i), pixels, at, drawn, o, inv_s, shown, shown_x);
+                let bare_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, node_time));
+                if bare_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                    emit_snapshot_inline_image(rec, Some(i), pixels, at, drawn, bare_o, inv_s, shown, shown_x);
                 }
                 continue;
             }

@@ -483,7 +483,7 @@ pub(super) fn finish_build(
             Some(ScopeFrame::Digest { owner_path, .. }) => owner_path,
             _ => None,
         };
-        let nested = s.nested.pop().unwrap_or_default();
+        let mut nested = s.nested.pop().unwrap_or_default();
         let mut reads = s.reads.pop().unwrap_or_default();
         if !states.is_empty() {
             reads.states.extend(states);
@@ -507,6 +507,10 @@ pub(super) fn finish_build(
         }
         if !store {
             return el;
+        }
+        reads.shrink_to_fit();
+        if nested.capacity() > nested.len() {
+            nested.shrink_to_fit();
         }
         let meta = match &id {
             EntryKey::Named(name) if named => Some((public_memo_id(name), version)),
@@ -645,6 +649,21 @@ impl Hasher for PairHasher {
         self.a.write(bytes);
         self.b.write(bytes);
     }
+}
+
+/// Returns `(scope_hash, virtual_row)` for the active non-verifying memo build scope,
+/// matching the exact scope identity used by [`cached`]. Returns `None` outside a view build
+/// or during a debug stale-memo verification probe.
+#[inline]
+#[doc(hidden)]
+pub fn build_scope() -> Option<(u64, u64)> {
+    SCOPES.with_borrow(|scopes| {
+        let s = scopes.last().filter(|s| !s.verifying)?;
+        Some((
+            current_scope_hash(&s.path, s.retained_region),
+            s.virtual_row,
+        ))
+    })
 }
 
 #[doc(hidden)]

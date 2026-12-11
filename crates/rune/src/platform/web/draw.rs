@@ -94,6 +94,14 @@ impl Draw {
         }
     }
 
+    pub(super) fn cpu_mut(&mut self) -> Option<&mut cpu_canvas::CpuCanvas> {
+        match self {
+            Draw::Cpu { cpu, .. } => Some(cpu),
+            Draw::HandingOver(h) => Some(&mut h.cpu),
+            Draw::Gpu(_) | Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => None,
+        }
+    }
+
     pub(super) fn mode(&self) -> WebDrawMode {
         match self {
             Draw::Cpu { reason, .. } => WebDrawMode::Cpu(*reason),

@@ -15,7 +15,7 @@ impl OverlayFrame<'_> {
         ) else {
             return false;
         };
-        let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut(), Some(&mut self.core.meter));
+        let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut(), &mut self.core.wide_color_depth, Some(&mut self.core.meter));
         if ok && crate::window::is_wide_color_config(&live.config) {
             self.core.wide_color_blend = if self.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
         }
@@ -64,7 +64,15 @@ impl OverlayFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not reconfigure an overlay Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not reconfigure an overlay Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                    Some(self.core.name),
+                    &msg,
+                );
                 false
             }
         }
@@ -91,7 +99,15 @@ impl OverlayFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not upgrade an overlay Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not upgrade an overlay Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                    Some(self.core.name),
+                    &msg,
+                );
                 false
             }
         }
@@ -318,7 +334,9 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         && timer && !overlay.prewarm && !overlay.app.has_compositor()
         && !overlay.app.rt().has_pending_input()
         && !overlay.app.rt().has_pending_after_presented()
-        && renderer.srgb_blend() == overlay.app.rt().srgb_blend();
+        && renderer.srgb_blend() == overlay.app.rt().srgb_blend()
+        && !(overlay.core.wide_color_depth != overlay.app.rt().wide_color_depth()
+            && crate::window::is_wide_color_config(&live.config));
     #[cfg(target_os = "macos")]
     let quiet = quiet && live.pacing.as_ref().is_none_or(|p| p.defers_start(crate::time::now()));
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -362,7 +380,11 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
 
 #[inline]
 fn needs_reblend(overlay: &OverlayFrame<'_>) -> bool {
-    overlay.core.renderer.as_ref().is_some_and(|r| r.srgb_blend() != overlay.app.rt().srgb_blend())
+    let rt = overlay.app.rt();
+    let srgb = overlay.core.renderer.as_ref().is_some_and(|r| r.srgb_blend() != rt.srgb_blend());
+    let depth = overlay.core.wide_color_depth != rt.wide_color_depth()
+        && overlay.core.surface.live().is_some_and(|live| crate::window::is_wide_color_config(&live.config));
+    srgb || depth
 }
 
 

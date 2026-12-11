@@ -185,12 +185,16 @@ impl LayerSurface {
             let fd = std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&conn));
             let surface = self.surface.clone();
             let shortcuts_inhibit = Arc::clone(&self.state.shortcuts_inhibit);
+            let namespace = self.namespace.clone();
             self.key_watchdog = key_watchdog::KeyWatchdog::spawn_fd(fd, stall, self.secure_focus, wake.clone(), move || {
                 crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
                 layer.set_keyboard_interactivity(KeyboardInteractivity::None);
                 surface.commit();
                 conn.flush().ok();
-                eprintln!("rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys");
+                Some(key_watchdog::ReleaseDiagnostic {
+                    window: Some(namespace.clone()),
+                    message: format!("overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"),
+                })
             });
         }
         if let Some(watchdog) = &self.key_watchdog { watchdog.arm_with(send); } else { send(); }
@@ -379,6 +383,10 @@ impl LayerSurface {
     }
 
     pub fn has_keyboard_focus(&self) -> bool { self.state.keyboard_focus.focused() }
+
+    /// Whether the surface's native XKB compose state currently holds an unfinished dead-key or
+    /// Compose sequence.
+    pub fn has_pending_compose(&self) -> bool { self.state.compose.is_composing() }
 
     /// Synchronizes `zwp_text_input_v3` enablement and cursor rectangle with `step`.
     pub fn sync_ime(&mut self, step: crate::input::host_events::ImeStep) -> Option<crate::Ime> {
@@ -618,7 +626,15 @@ impl LayerSurface {
                 Some(reason) => format!("the display connection failed: {reason}"),
                 None => "the display connection failed".to_owned(),
             };
-            eprintln!("rune: Wayland layer surface '{}' closed: {msg}", self.namespace);
+            let diag_msg = format!("Wayland layer surface '{}' closed: {msg}", self.namespace);
+            eprintln!("rune: {diag_msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::OverlayUnavailable,
+                Some(self.namespace.as_str()),
+                &diag_msg,
+            );
             self.close_reason = Some(msg);
         }
     }

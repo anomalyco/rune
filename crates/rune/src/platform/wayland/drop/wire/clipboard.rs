@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
@@ -416,6 +417,9 @@ impl QueueState {
         if let Some(old) = old.filter(|old| Some(*old) != offer_id) {
             self.destroy_offer(old);
         }
+        if self.clipboard.is_none() {
+            rune_transfer::clipboard::wayland::notify_external_selection(has_offer);
+        }
         crate::clipboard::watch::notify_wayland_focused_selection(seat_name, has_offer);
     }
 
@@ -576,7 +580,9 @@ impl Controller {
         }
         if let Some(rx) = &self.clipboard_rx {
             for cmd in rx.try_iter() {
-                if let ClipboardCmd::Write { offer, reply, .. } = cmd {
+                if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
+                    && !cancelled.swap(true, Ordering::AcqRel)
+                {
                     offer.fire_lost();
                     reply.send(Err("Wayland display connection lost".into())).ok();
                 }
@@ -620,7 +626,9 @@ impl Controller {
             read_socket_nonblocking(&self.queue);
             if !drain_queue(&mut self.queue, &mut self.state) || foreign_connection_is_dead(&self.conn) {
                 for cmd in cmds {
-                    if let ClipboardCmd::Write { offer, reply, .. } = cmd {
+                    if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
+                        && !cancelled.swap(true, Ordering::AcqRel)
+                    {
                         offer.fire_lost();
                         reply.send(Err("Wayland display connection lost".into())).ok();
                     }
@@ -712,7 +720,10 @@ impl Controller {
 
     pub(super) fn run_clipboard(&mut self, cmd: ClipboardCmd) {
         match cmd {
-            ClipboardCmd::Write { offer, secret, reply } => {
+            ClipboardCmd::Write { offer, secret, cancelled, reply } => {
+                if cancelled.swap(true, Ordering::AcqRel) {
+                    return;
+                }
                 let result = self.write_clipboard(offer, secret);
                 reply.send(result).ok();
             }

@@ -135,7 +135,7 @@ impl El {
     /// box; the reported rect uses its upright bounding box. Anything not finite is `0.0`.
     pub fn rotate(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
-        if r != 0.0 || !self.vis.cold.is_empty() {
+        if r != 0.0 || self.vis.cold.rotate != 0.0 {
             self.vis.cold_mut().rotate = r;
         }
         self
@@ -166,7 +166,7 @@ impl El {
     /// values and `-0.0` normalize to `0.0`.
     pub fn rotate_y(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
-        if r != 0.0 || !self.vis.cold.is_empty() {
+        if r != 0.0 || self.vis.cold.rotate_y != 0.0 {
             self.vis.cold_mut().rotate_y = r;
         }
         self
@@ -191,7 +191,7 @@ impl El {
         } else {
             0.0
         };
-        if d != 0.0 || !self.vis.cold.is_empty() {
+        if d != 0.0 || self.vis.cold.perspective != 0.0 {
             self.vis.cold_mut().perspective = d;
         }
         self
@@ -217,7 +217,7 @@ impl El {
         } else {
             0.0
         };
-        if t != 0.0 || !self.vis.cold.is_empty() {
+        if t != 0.0 || self.vis.cold.slant != 0.0 {
             self.vis.cold_mut().slant = t;
         }
         self
@@ -231,7 +231,7 @@ impl El {
     /// finite is the centre.
     pub fn origin(mut self, x: f32, y: f32) -> Self {
         let o = (x.is_finite() && y.is_finite() && (x, y) != (0.5, 0.5)).then_some([x, y]);
-        if o.is_some() || !self.vis.cold.is_empty() {
+        if o.is_some() || self.vis.cold.origin.is_some() {
             self.vis.cold_mut().origin = o;
         }
         self
@@ -375,7 +375,7 @@ impl El {
     /// hit testing keep the upright box.
     pub fn icon_rotation(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
-        if r != 0.0 || !self.vis.cold.is_empty() {
+        if r != 0.0 || self.vis.cold.icon_turn != 0.0 {
             self.vis.cold_mut().icon_turn = r;
         }
         self

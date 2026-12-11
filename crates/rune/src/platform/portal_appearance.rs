@@ -71,7 +71,7 @@ fn record_scheme(slot: &AtomicU8, scheme: u32) -> bool {
 /// dark/light state changed.
 fn record_fallback_scheme(slot: &AtomicU8, dark: bool) -> bool {
     let value = if dark { DARK } else { LIGHT };
-    slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| (!has_portal_scheme(prev)).then_some(value))
+    slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| (!has_portal_scheme(prev)).then_some(value))
         .is_ok_and(|prev| (prev & SCHEME_VALUE_MASK) != value)
 }
 
@@ -111,7 +111,7 @@ fn set_bit(bits: u8, mask: u8, on: bool) -> u8 {
 fn update_resolved_u8(slot: &AtomicU8, update: impl Fn(u8) -> u8, resolve: fn(u8) -> bool) -> bool {
     let mut next = 0;
     let prev = slot
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
             next = update(prev);
             Some(next)
         })
@@ -212,7 +212,7 @@ fn record_double_click(slot: &AtomicU32, ms: u32) -> bool {
 /// interval changed.
 fn record_fallback_double_click(slot: &AtomicU32, ms: u32) -> bool {
     let Some(clamped) = clamp_double_click_ms(ms) else { return false };
-    slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| (!has_portal_double_click(prev)).then_some(clamped))
+    slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| (!has_portal_double_click(prev)).then_some(clamped))
         .is_ok_and(|prev| effective_double_click_ms(prev) != clamped)
 }
 
@@ -251,7 +251,7 @@ fn record_text_scale(slot: &AtomicU64, scale: f64) -> bool {
 fn record_fallback_text_scale(slot: &AtomicU64, scale: f32) -> bool {
     let Some(clamped) = crate::platform::text_scale::sanitize(scale) else { return false };
     let next = u64::from(clamped.to_bits());
-    slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| (!has_portal_text_scale(prev)).then_some(next))
+    slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| (!has_portal_text_scale(prev)).then_some(next))
         .is_ok_and(|prev| effective_text_scale(prev).to_bits() != clamped.to_bits())
 }
 

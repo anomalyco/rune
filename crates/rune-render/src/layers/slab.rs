@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use super::descriptor::{DescriptorCommit, DescriptorCtx, SlotMeta};
 use crate::{Globals, Instance};
 
-#[cfg(not(target_arch = "wasm32"))]
 mod maintenance;
 mod storage;
 
@@ -501,8 +500,43 @@ pub fn bind_group(
     image_sampler: &wgpu::Sampler,
     target: Option<(&wgpu::Buffer, u64)>,
 ) -> wgpu::BindGroup {
+    bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false, 0)
+}
+
+/// Like [`bind_group`], but binds `@binding(6)` (`images_plain`) through the image texture's plain
+/// non-sRGB view for `mip` when supported by `device`. Callers must pass an aliasable image
+/// texture created by `Renderer::image_texture` or `Renderer::block_image_texture`, never a layer target.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn image_bind_group_mip(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    outlines: Option<&wgpu::Texture>,
+    atlas: &wgpu::Texture,
+    images: &wgpu::Texture,
+    image_sampler: &wgpu::Sampler,
+    target: Option<(&wgpu::Buffer, u64)>,
+    mip: u32,
+) -> wgpu::BindGroup {
+    bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, mip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_group_inner(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    outlines: Option<&wgpu::Texture>,
+    atlas: &wgpu::Texture,
+    images: &wgpu::Texture,
+    image_sampler: &wgpu::Sampler,
+    target: Option<(&wgpu::Buffer, u64)>,
+    alias_plain: bool,
+    mip: u32,
+) -> wgpu::BindGroup {
     let atlas_view = atlas.create_view(&Default::default());
-    let image_view = images.create_view(&Default::default());
+    let image_view = crate::pipelines::descriptors::sampled_image_view_mip(images, mip);
+    let image_plain = crate::pipelines::descriptors::plain_image_view_mip(device, images, alias_plain, mip);
     let outline_view = outlines.map(|t| t.create_view(&Default::default()));
     debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + PROJ_BYTES);
     let fallback_offset = globals.size() - PROJ_BYTES;
@@ -520,11 +554,12 @@ pub fn bind_group(
             }),
         },
         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(image_sampler) },
+        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&image_plain) },
         wgpu::BindGroupEntry {
             binding: 5,
             resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
         },
     ];
-    let count = if outline_view.is_some() { 6 } else { 5 };
+    let count = if outline_view.is_some() { 7 } else { 6 };
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
 }

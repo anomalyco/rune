@@ -10,6 +10,10 @@ use crate::labels::label;
 use crate::popup_menu::{PopupAnchor, Request};
 use crate::{Key, Label, Mods, PopupItem, PopupMenu};
 
+mod edit_action;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use edit_action::EditAction;
+
 /// What a field menu's items act on once one is picked.
 pub(crate) struct FieldMenu {
     path: Box<str>,
@@ -94,7 +98,7 @@ impl RuntimeCore {
         }
         let access = input.access.clone()?;
         let custom_hook = input.field_menu.clone();
-        let secure = input.edit.is_secure();
+        let secure = input.edit.is_secure() || self.tree.node_is_secure(i);
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
         let toggle = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
@@ -106,7 +110,11 @@ impl RuntimeCore {
             let (a, b) = e.range();
             let word = spell
                 .then(|| crate::spell::misspelled(&e.text, None))
-                .filter(|found| found.contains(&(a, b)))
+                .filter(|found| {
+                    found.contains(&(a, b))
+                        && !input.is_spellcheck_explicitly_skipped(a, b)
+                        && (e.is_plain() || !e.pills().any(|(r, _)| r.start < b && a < r.end))
+                })
                 .map(|_| (a, b, Box::<str>::from(&e.text[a..b])));
             let suggestions: Box<[Box<str>]> = word
                 .as_ref()
@@ -190,7 +198,7 @@ impl RuntimeCore {
         let selection_change = input.selection_change.clone();
         let Some(access) = input.access.clone() else { return false };
         let has_custom_menu = !input.field_menu_disabled && input.field_menu.is_some();
-        let (single, secure) = (input.single_line, input.edit.is_secure());
+        let (single, secure) = (input.single_line, input.edit.is_secure() || self.tree.node_is_secure(i));
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
         let layout = self.tree.nodes[i].text_layout().cloned();
@@ -222,6 +230,15 @@ impl RuntimeCore {
                     let word = spell
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
                         .flatten()
+                        .filter(|&(wa, wb)| {
+                            !self
+                                .tree
+                                .nodes
+                                .get(i)
+                                .and_then(|n| n.input.as_deref())
+                                .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
+                                && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
+                        })
                         .or_else(|| select_word.then(|| Self::field_word_hit(e, l, h, tx, ty, s, single)).flatten());
                     match word {
                         Some((wa, wb)) => e.set_selection(wa, wb),
@@ -333,10 +350,44 @@ impl RuntimeCore {
         }
     }
 
+    /// Re-verifies that the field at `path` is still live, editable, non-secure, spellchecked,
+    /// and that byte range `a..b` still holds `word` outside any `El::spellcheck_skip` range or
+    /// atomic `Mark::Pill` chip before executing a cached spelling menu pick.
+    fn can_apply_spelling_action(
+        &self,
+        app: &mut dyn AppDriver,
+        path: &str,
+        a: usize,
+        b: usize,
+        word: &str,
+    ) -> bool {
+        let Some(i) = self.live(path) else { return false };
+        if self.node_disabled(i)
+            || self.is_node_read_only(i)
+            || self.tree.node_is_secure(i)
+        {
+            return false;
+        }
+        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        if !input.spellcheck
+            || input.edit.is_secure()
+            || input.is_spellcheck_explicitly_skipped(a, b)
+        {
+            return false;
+        }
+        let Some(access) = input.access.clone() else { return false };
+        let Some(e) = access(app.states()) else { return false };
+        if e.is_secure() || e.preedit().is_some() || e.text.get(a..b) != Some(word) {
+            return false;
+        }
+        e.is_plain() || !e.pills().any(|(r, _)| r.start < b && a < r.end)
+    }
+
     /// Does what `picked` in field menu `menu` asks, on its field.
     pub(in crate::runtime) fn field_menu_pick(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
-        if self.kbd.focus.path() != Some(&*menu.path) && self.live(&menu.path).is_some() {
-            self.set_focus(app, Some(menu.path.into_string()), false);
+        let menu_path = menu.path;
+        if self.kbd.focus.path() != Some(&*menu_path) && self.live(&menu_path).is_some() {
+            self.set_focus(app, Some(menu_path.as_ref().to_owned()), false);
         }
         let key_platform = self.kbd.key_platform;
         match picked {
@@ -362,7 +413,9 @@ impl RuntimeCore {
                 }
             }
             "learn-spelling" => {
-                if let Some((_, _, word)) = &menu.word {
+                if let Some((a, b, word)) = &menu.word
+                    && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)
+                {
                     crate::spell::learn(word);
                     self.commit.dirty = true;
                 }
@@ -388,8 +441,12 @@ impl RuntimeCore {
             id if id.starts_with("suggestion-") => {
                 let n = id.strip_prefix("suggestion-").and_then(|n| n.parse::<usize>().ok());
                 if !self.focused_input_read_only()
-                    && let (Some((a, b, _)), Some(suggestion)) = (menu.word, n.and_then(|n| menu.suggestions.get(n)))
+                    && self.kbd.focus.path() == Some(&*menu_path)
+                    && let (Some((a, b, word)), Some(suggestion)) =
+                        (&menu.word, n.and_then(|n| menu.suggestions.get(n)))
+                    && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)
                 {
+                    let (a, b) = (*a, *b);
                     self.with_focused(
                         app,
                         |e| {
@@ -409,211 +466,6 @@ impl RuntimeCore {
     }
 }
 
-/// Standard host responder editing action (for example UIKit `copy:`, `cut:`, `paste:`,
-/// `selectAll:`, `undo:`, `redo:`).
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EditAction {
-    Copy,
-    Cut,
-    Paste,
-    SelectAll,
-    Undo,
-    Redo,
-}
-
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-impl RuntimeCore {
-    fn focused_is_secure(&self) -> bool {
-        self.focused_input().is_some_and(|i| i.edit.is_secure())
-            || self.focused_index().is_some_and(|i| {
-                std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-                    .any(|k| self.tree.nodes[k].is_secure())
-            })
-    }
-
-    /// Inspects the live focused `TextEdit` through its accessor so availability queries stay
-    /// accurate immediately after out-of-frame edits such as `selectAll:`, `cut:`, or `undo:`.
-    fn focused_edit_flags(&self, app: &mut dyn AppDriver) -> Option<(bool, bool, bool)> {
-        if self.focused_input_disabled() {
-            return None;
-        }
-        let access = self.focused_input()?.access.clone()?;
-        let secure_ancestor = self.focused_is_secure();
-        let edit = access(app.states())?;
-        edit.sync_invariants();
-        Some((secure_ancestor || edit.is_secure(), edit.has_any_selection(), !edit.text.is_empty()))
-    }
-
-    /// Inspects `(can_undo, can_redo)` on the live focused editable `TextEdit`.
-    /// Returns `None` when no editable non-secure field is focused.
-    fn focused_edit_history(&self, app: &mut dyn AppDriver) -> Option<(bool, bool)> {
-        if self.focused_input_disabled() || self.focused_input_read_only() {
-            return None;
-        }
-        let access = self.focused_input()?.access.clone()?;
-        let secure_ancestor = self.focused_is_secure();
-        let edit = access(app.states())?;
-        edit.sync_invariants();
-        if secure_ancestor || edit.is_secure() {
-            return Some((false, false));
-        }
-        let (undo_len, redo_len) = edit.history_len();
-        Some((undo_len > 0 || edit.preedit().is_some(), redo_len > 0))
-    }
-
-    /// Whether a host responder editing action can run right now without reading the OS clipboard.
-    pub(crate) fn can_perform_edit_action(&self, app: &mut dyn AppDriver, action: EditAction) -> bool {
-        match action {
-            EditAction::Copy => {
-                if self.focused_input().is_some() {
-                    self.focused_edit_flags(app)
-                        .is_some_and(|(secure, has_sel, _)| !secure && has_sel)
-                } else {
-                    self.has_nonempty_selection()
-                }
-            }
-            EditAction::Cut => {
-                !self.focused_input_read_only()
-                    && self
-                        .focused_edit_flags(app)
-                        .is_some_and(|(secure, has_sel, _)| !secure && has_sel)
-            }
-            EditAction::Paste => self.paste_target().is_some() || self.app_paste_handler().is_some(),
-            EditAction::SelectAll => {
-                if self.focused_input().is_some() {
-                    self.focused_edit_flags(app).is_some_and(|(_, _, non_empty)| non_empty)
-                } else {
-                    self.can_select_all_text()
-                }
-            }
-            EditAction::Undo => self.focused_edit_history(app).is_some_and(|(u, _)| u),
-            EditAction::Redo => self.focused_edit_history(app).is_some_and(|(_, r)| r),
-        }
-    }
-
-    /// Executes a host responder editing action directly against the focused field or selection,
-    /// latching any resulting `copy_request` or `paste_request` immediately so the host can flush
-    /// its clipboard client without waiting for the next frame tick.
-    pub(crate) fn perform_edit_action(&mut self, app: &mut dyn AppDriver, action: EditAction) -> bool {
-        match action {
-            EditAction::Copy => {
-                if self.focused_input().is_some() {
-                    if !self.can_perform_edit_action(app, EditAction::Copy) {
-                        return false;
-                    }
-                    let mut tx = self.transaction(app);
-                    let ok = self.copy_or_cut_focused(app, false, &mut tx);
-                    self.latch_focus(&mut tx);
-                    self.latch_requests(app, &mut tx);
-                    if ok {
-                        self.commit.dirty = true;
-                    }
-                    ok
-                } else if let Some((text, html)) = self.copy_content(app) {
-                    let mut tx = self.transaction(app);
-                    tx.copy_text_or_html(text, html);
-                    self.latch_requests(app, &mut tx);
-                    true
-                } else {
-                    false
-                }
-            }
-            EditAction::Cut => {
-                if !self.can_perform_edit_action(app, EditAction::Cut) {
-                    return false;
-                }
-                let mut tx = self.transaction(app);
-                let ok = self.copy_or_cut_focused(app, true, &mut tx);
-                self.latch_focus(&mut tx);
-                self.latch_requests(app, &mut tx);
-                if ok {
-                    self.commit.dirty = true;
-                }
-                ok
-            }
-            EditAction::Paste => {
-                if let Some(target) = self.paste_target() {
-                    self.queue_paste_request(Some(target));
-                    true
-                } else if self.app_paste_handler().is_some() {
-                    self.queue_paste_request(None);
-                    true
-                } else {
-                    false
-                }
-            }
-            EditAction::SelectAll => {
-                if self.focused_input().is_some() {
-                    if !self.can_perform_edit_action(app, EditAction::SelectAll) {
-                        return false;
-                    }
-                    let ev = KeyEvent {
-                        key: Key::Command('a'),
-                        mods: Mods { cmd: true, ..Mods::default() },
-                    };
-                    let layout = self.focused_layout();
-                    let ro = self.focused_input_read_only();
-                    let mut tx = self.transaction(app);
-                    let key_platform = self.kbd.key_platform;
-                    let ok = self.with_focused(
-                        app,
-                        |e| {
-                            if ro {
-                                e.key_in_read_only_on(&ev, layout.as_ref().map(TextLayout::view), key_platform)
-                            } else {
-                                e.key_in_on(&ev, layout.as_ref().map(TextLayout::view), key_platform)
-                            }
-                        },
-                        &mut tx,
-                    );
-                    self.latch_focus(&mut tx);
-                    self.latch_requests(app, &mut tx);
-                    if ok {
-                        self.commit.dirty = true;
-                    }
-                    ok
-                } else {
-                    let ok = self.select_all_key(app);
-                    if ok {
-                        self.commit.dirty = true;
-                    }
-                    ok
-                }
-            }
-            EditAction::Undo | EditAction::Redo => {
-                if !self.can_perform_edit_action(app, action) {
-                    return false;
-                }
-                let mut tx = self.transaction(app);
-                let mut changed = false;
-                let _ = self.with_focused(
-                    app,
-                    |e| {
-                        let before_hist = e.history_len();
-                        let before_preedit = e.preedit().is_some();
-                        if action == EditAction::Undo {
-                            e.undo();
-                        } else {
-                            e.redo();
-                        }
-                        changed = e.history_len() != before_hist
-                            || (before_preedit && e.preedit().is_none());
-                        crate::edit::EditOutcome::default()
-                    },
-                    &mut tx,
-                );
-                self.latch_focus(&mut tx);
-                self.latch_requests(app, &mut tx);
-                if changed {
-                    self.commit.dirty = true;
-                }
-                changed
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "field_menu_tests.rs"]
 mod tests;
@@ -621,3 +473,7 @@ mod tests;
 #[cfg(test)]
 #[path = "field_menu_disable_tests.rs"]
 mod disable_tests;
+
+#[cfg(test)]
+#[path = "field_menu_spell_tests.rs"]
+mod spell_tests;

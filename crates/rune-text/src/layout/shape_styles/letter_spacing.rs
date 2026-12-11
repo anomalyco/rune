@@ -27,6 +27,7 @@ impl SpanLetterSpacings {
 
     pub(crate) fn is_empty(&self) -> bool { self.pushed.is_empty() }
     pub(crate) fn given_at(&self, at: usize, fallback: f32) -> f32 { self.map.get(at).map_or(fallback, |v| v.1) }
+    pub(crate) fn override_at(&self, at: usize) -> Option<f32> { self.map.get(at).map(|v| v.0) }
 
     /// Visits maximal non-empty subranges of `range` outside `zero_spacing` and split at override
     /// boundaries, yielding `(subrange, Option<(override_ls, pushed_ls)>)`.

@@ -1989,3 +1989,97 @@ test('viewport propagates 200% root font-size changes on resize, visualViewport,
 
     dispose();
 });
+
+test('viewport routes pagehide/pageshow and freeze/resume into visibility and unregisters on dispose', async () => {
+    const { doc, win, body } = installDom({ width: 390, height: 844 });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    events.length = 0;
+
+    // iOS Safari pagehide / Page Lifecycle freeze emit hidden even if document.hidden is still false.
+    doc.hidden = false;
+    doc.hasFocus = () => true;
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    doc.dispatchEvent({ type: 'freeze' });
+    assert.deepEqual(events, [
+        { kind: 'visibility', visible: false, focused: false },
+        { kind: 'visibility', visible: false, focused: false },
+    ]);
+
+    // pageshow and resume emit current visibility and refresh DPR/textScale.
+    events.length = 0;
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    doc.dispatchEvent({ type: 'resume' });
+    assert.deepEqual(events, [
+        { kind: 'visibility', visible: true, focused: true },
+        { kind: 'visibility', visible: true, focused: true },
+    ]);
+
+    events.length = 0;
+    dispose();
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    doc.dispatchEvent({ type: 'freeze' });
+    doc.dispatchEvent({ type: 'resume' });
+    assert.deepEqual(events, []);
+});
+
+test('viewport caches 100lvh via ResizeObserver without reading largest.offsetHeight on visualViewport scroll', async () => {
+    const { doc, win, body, visualViewport, observers } = installDom({ width: 390, height: 844 });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+
+    const largest = body.children.find(el => el.style.cssText.includes('100lvh'));
+    assert.ok(largest, 'viewport must mount a 100lvh probe');
+    const largestObs = observers.find(o => o.targets.has(largest));
+    assert.ok(largestObs, 'viewport must observe the 100lvh probe with ResizeObserver');
+
+    let offsetHeightReads = 0;
+    let fakeHeight = 900;
+    Object.defineProperty(largest, 'offsetHeight', {
+        get() { offsetHeightReads++; return fakeHeight; },
+        configurable: true,
+    });
+
+    // ResizeObserver updates the cached 100lvh height from borderBoxSize with zero layout reads.
+    events.length = 0;
+    largestObs.cb([{ borderBoxSize: [{ blockSize: 912 }] }]);
+    assert.equal(offsetHeightReads, 0);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, 'viewport');
+    assert.equal(events[0].h, 912);
+
+    // Rapid visualViewport scroll/resize events reuse the cached height without reading offsetHeight.
+    events.length = 0;
+    for (let i = 0; i < 5; i++) {
+        visualViewport.offsetTop = i * 10;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+    }
+    assert.equal(offsetHeightReads, 0);
+    assert.equal(events.length, 5);
+    assert.ok(events.every(e => e.kind === 'viewport' && e.h === 912));
+
+    // window resize refreshes 100lvh immediately so split-screen / DevTools shrink never races ResizeObserver.
+    events.length = 0;
+    fakeHeight = 422;
+    win.dispatchEvent({ type: 'resize' });
+    assert.equal(offsetHeightReads, 1);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, 'viewport');
+    assert.equal(events[0].h, 422);
+
+    // Subsequent visualViewport scroll events reuse the refreshed height with zero layout reads.
+    events.length = 0;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.equal(offsetHeightReads, 1);
+    assert.equal(events[0].h, 422);
+
+    dispose();
+    assert.equal(largestObs.disconnected, true);
+});

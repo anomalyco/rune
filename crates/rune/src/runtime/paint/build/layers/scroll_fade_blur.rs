@@ -3,41 +3,348 @@
 
 use super::super::*;
 
+/// If `is_flight` is true and `flight_clips` retains a stop curve for `node_id` that differs from
+/// `frame_stops` while `fade` still carries stop-tagged edges, isolates `(clip, fade, fade_origin)`
+/// onto an enclosing `Kind::Layer` (`LAYER_FADE_STOPS_PARAM`) carrying the flight's own curve.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint::build) fn maybe_isolate_flight_fade_stops(
+    i: usize,
+    node_id: NodeId,
+    is_flight: bool,
+    skip_paint: bool,
+    is_snapshot: bool,
+    flight_clips: &crate::runtime::motion::flight_clip::FlightClips,
+    frame_stops: [f32; 2],
+    bounds: [f32; 4],
+    (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
+    instances: &mut Vec<Instance>,
+    layers: &mut Vec<(usize, usize, usize)>,
+    surfaces_len: usize,
+) {
+    if !is_flight
+        || skip_paint
+        || is_snapshot
+        || !(clip[2] > clip[0] && clip[3] > clip[1])
+    {
+        return;
+    }
+    let Some(stops) = flight_clips.isolated_fade_stops(node_id, *fade, frame_stops) else {
+        return;
+    };
+    let mut marker = Instance::begin_layer(bounds, *clip, Default::default()).with_fade_stops(stops);
+    marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
+    layers.push((i, instances.len(), surfaces_len));
+    instances.push(marker);
+    *clip = NO_CLIP;
+    *fade = [0.0; 4];
+    *fade_origin = NO_CLIP;
+}
+
+/// Applies a deferred `MixedMaskFade` split and/or per-flight stop-curve isolation onto enclosing
+/// `Kind::Layer` marker(s) before nested rounded clips and own-node isolation run.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn isolate_mixed_and_flight_fade(
+    i: usize,
+    node_id: NodeId,
+    is_flight: bool,
+    skip_paint: bool,
+    paint_visible_alpha: bool,
+    is_snapshot: bool,
+    flight_clips: &crate::runtime::motion::flight_clip::FlightClips,
+    frame_stops: [f32; 2],
+    bounds: [f32; 4],
+    mixed_mask_fade: Option<super::MixedMaskFade>,
+    (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
+    instances: &mut Vec<Instance>,
+    layers: &mut Vec<(usize, usize, usize)>,
+    surfaces_len: usize,
+) {
+    if skip_paint || !paint_visible_alpha {
+        return;
+    }
+    if let Some(mf) = mixed_mask_fade
+        && clip[2] > clip[0]
+        && clip[3] > clip[1]
+        && mf.outer_clip[2] > mf.outer_clip[0]
+        && mf.outer_clip[3] > mf.outer_clip[1]
+    {
+        let mut marker = Instance::begin_layer(bounds, mf.outer_clip, Default::default());
+        if is_flight
+            && !is_snapshot
+            && let Some(stops) = flight_clips.isolated_fade_stops(node_id, mf.outer_fade, frame_stops)
+        {
+            marker = marker.with_fade_stops(stops);
+        }
+        marker.fade = crate::render::pack_fade(mf.outer_fade, mf.outer_origin, mf.outer_clip);
+        layers.push((i, instances.len(), surfaces_len));
+        instances.push(marker);
+        *clip = mf.inner_clip;
+        *fade = mf.inner_fade;
+        *fade_origin = mf.inner_origin;
+    }
+    maybe_isolate_flight_fade_stops(
+        i,
+        node_id,
+        is_flight,
+        false,
+        is_snapshot,
+        flight_clips,
+        frame_stops,
+        bounds,
+        (clip, fade, fade_origin),
+        instances,
+        layers,
+        surfaces_len,
+    );
+}
+
 impl RuntimeCore {
-    /// Resolves viewport `i`'s scroll-edge fade and, when `allow_layer` is true and progressive
-    /// blur is active, opens its `LAYER_SCROLL_FADE_BLUR_PARAM` scope.
-    ///
-    /// Whenever the blur layer is not opened (inside `El::cache`, frame snapshots, skipped/hidden
-    /// subtrees, empty clips, or `LayerScrollFadeBlurDraw::new` returning `None`), restores the
-    /// alpha fade ramps onto `(own, origin)` so blurred edges never drop to a hard clip.
+    /// When `own` (anchored at `inner_origin`) overlaps an active inherited `fade` (anchored at
+    /// `fade_origin`) inside `next_clip` with a different ramp-curve tag (smoothstep, linear, or
+    /// explicit stops), isolates only the conflicting edge(s)'s inherited clip and fade onto an
+    /// enclosing `KIND_LAYER` so both ramps evaluate independently (`alpha_outer * alpha_inner`)
+    /// with zero discontinuity across `d_out == w` or `d_in == o`. Non-conflicting edges stay in
+    /// `(clip, fade, fade_origin)` so same-curve edges compose once inside the layer via
+    /// `inherit_fade` instead of applying twice. Returns the bitmask of isolated edges (`0` when
+    /// no layer was opened).
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::paint::build) fn resolve_scroll_fade_with_blur(
+    pub(in crate::runtime::paint::build) fn maybe_isolate_mixed_fade_layer(
         &mut self,
         i: usize,
+        bounds: [f32; 4],
+        allow_layer: bool,
+        next_clip: [f32; 4],
+        inner_origin: [f32; 4],
+        own: [f32; 4],
+        (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
+        layers: &mut Vec<(usize, usize, usize)>,
+    ) -> u8 {
+        if !allow_layer
+            || self.paint.is_snapshot()
+            || !(next_clip[2] > next_clip[0] && next_clip[3] > next_clip[1])
+            || !(clip[2] > clip[0] && clip[3] > clip[1])
+        {
+            return 0;
+        }
+        let mask = crate::runtime::paint::soft_edges::mixed_fade_overlap_mask(
+            *fade, *fade_origin, next_clip, inner_origin, own,
+        );
+        if mask == 0 {
+            return 0;
+        }
+        let (mut layer_clip, mut layer_fade, mut layer_origin) = (NO_CLIP, [0.0; 4], NO_CLIP);
+        for edge in 0..4 {
+            if (mask & (1u8 << edge)) != 0 {
+                layer_clip[edge] = clip[edge];
+                layer_fade[edge] = fade[edge];
+                layer_origin[edge] = fade_origin[edge];
+                clip[edge] = NO_CLIP[edge];
+                fade[edge] = 0.0;
+                fade_origin[edge] = NO_CLIP[edge];
+            }
+        }
+        let start_idx = self.instances.len();
+        let mut marker = Instance::begin_layer(bounds, layer_clip, Default::default());
+        marker.fade = crate::render::pack_fade(layer_fade, layer_origin, layer_clip);
+        layers.push((i, start_idx, self.surfaces.len()));
+        self.instances.push(marker);
+        mask
+    }
+
+    /// Intersects `clip` with child clip rect `rs`, opens an enclosing `KIND_LAYER` for any
+    /// edge(s) where an active inherited soft fade overlaps `own` with a different curve tag,
+    /// opens any active `ScrollFade::blur` layer, and updates `(clip, fade, fade_origin)`.
+    /// Returns the resolved `own` child fade widths.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::paint::build) fn apply_child_clip_fade(
+        &mut self,
+        i: usize,
+        bounds: [f32; 4],
+        axes: crate::el::ClipAxes,
         f: [f32; 4],
-        r: [f32; 4],
+        rs: [f32; 4],
         k: f32,
         bottom: f32,
-        clip: [f32; 4],
-        rounded: Option<([f32; 4], [f32; 4])>,
+        skip_clip: bool,
         allow_layer: bool,
+        allow_sfb: bool,
+        rounded: Option<([f32; 4], [f32; 4])>,
+        (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
         layers: &mut Vec<(usize, usize, usize)>,
-    ) -> ([f32; 4], [f32; 4]) {
-        if !allow_layer {
-            return self.scroll_edge_fade(i, f, r, k, bottom);
-        }
-        let (mut own, mut origin, blur_spec) = self.scroll_edge_fade_with_blur(i, f, r, k, bottom);
-        if let Some((blur_edges, blur_fade, blur_origin)) = blur_spec
-            && !self.maybe_open_scroll_fade_blur_layer(i, clip, rounded, blur_edges, blur_fade, blur_origin, layers)
-        {
+    ) -> [f32; 4] {
+        let next_clip = if skip_clip { *clip } else { axes.intersect(*clip, rs) };
+        let (mut own, mut origin, blur_spec) = if allow_sfb {
+            self.scroll_edge_fade_with_blur(i, f, rs, k, bottom)
+        } else {
+            let (own, origin) = self.scroll_edge_fade(i, f, rs, k, bottom);
+            (own, origin, None)
+        };
+        let mut isolated_mask = self.maybe_isolate_mixed_fade_layer(
+            i, bounds, allow_layer, next_clip, origin, own,
+            (clip, fade, fade_origin), layers,
+        );
+        let resolve_clip = |cur_clip: [f32; 4], mask: u8| {
+            let mut c = if skip_clip { cur_clip } else { axes.intersect(cur_clip, rs) };
             for edge in 0..4 {
-                if blur_fade[edge] != 0.0 {
-                    own[edge] = blur_fade[edge];
-                    origin[edge] = blur_origin[edge];
+                if (mask & (1u8 << edge)) != 0 && c[edge] == NO_CLIP[edge] {
+                    c[edge] = next_clip[edge];
+                }
+            }
+            c
+        };
+        if let Some((blur_edges, blur_fade, blur_origin)) = blur_spec {
+            let sfb_clip = resolve_clip(*clip, isolated_mask);
+            if !self.maybe_open_scroll_fade_blur_layer(i, sfb_clip, rounded, blur_edges, blur_fade, blur_origin, layers) {
+                for edge in 0..4 {
+                    if blur_fade[edge] != 0.0 {
+                        own[edge] = blur_fade[edge];
+                        origin[edge] = blur_origin[edge];
+                    }
+                }
+                isolated_mask |= self.maybe_isolate_mixed_fade_layer(
+                    i, bounds, allow_layer, next_clip, origin, own,
+                    (clip, fade, fade_origin), layers,
+                );
+            }
+        }
+        *clip = resolve_clip(*clip, isolated_mask);
+        inherit_fade(fade, fade_origin, *clip, origin, own);
+        own
+    }
+
+    /// Applies `p.mask` and `row_mask` clip/fade ramps onto `(clip, fade, fade_origin)`, returning
+    /// a deferred `MixedMaskFade` split when either ramp overlaps an active ancestor soft fade
+    /// with a different curve tag. Only conflicting edges are placed on `MixedMaskFade::outer_*`;
+    /// non-conflicting edges stay composed once in `inner_*` via `inherit_fade`. Also updates
+    /// `growth_bottom` for streaming/paced growth rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::paint::build) fn apply_node_mask_and_row_fade(
+        &self,
+        i: usize,
+        p: &rune_motion::Presented,
+        r: [f32; 4],
+        k: f32,
+        row_mask: f32,
+        growth_card_clamped: bool,
+        pcold_growth_bottom: Option<f32>,
+        growth_bottom: &mut Option<f32>,
+        (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
+    ) -> Option<super::MixedMaskFade> {
+        let split_edges = |outer_clip: [f32; 4],
+                           outer_fade: [f32; 4],
+                           outer_origin: [f32; 4],
+                           next_clip: [f32; 4],
+                           own_clip: [f32; 4],
+                           own_origin: [f32; 4],
+                           own: [f32; 4]|
+         -> Option<super::MixedMaskFade> {
+            let mask = crate::runtime::paint::soft_edges::mixed_fade_overlap_mask(
+                outer_fade, outer_origin, next_clip, own_origin, own,
+            );
+            if mask == 0 {
+                return None;
+            }
+            let (mut layer_clip, mut layer_fade, mut layer_origin) = (NO_CLIP, [0.0; 4], NO_CLIP);
+            let (mut inner_clip, mut inner_fade, mut inner_origin) = (next_clip, outer_fade, outer_origin);
+            for edge in 0..4 {
+                if (mask & (1u8 << edge)) != 0 {
+                    layer_clip[edge] = outer_clip[edge];
+                    layer_fade[edge] = outer_fade[edge];
+                    layer_origin[edge] = outer_origin[edge];
+                    if own_clip[edge] != NO_CLIP[edge] {
+                        inner_clip[edge] = own_clip[edge];
+                    }
+                    inner_fade[edge] = 0.0;
+                    inner_origin[edge] = NO_CLIP[edge];
+                }
+            }
+            inherit_fade(&mut inner_fade, &mut inner_origin, inner_clip, own_origin, own);
+            Some(super::MixedMaskFade {
+                outer_clip: layer_clip,
+                outer_fade: layer_fade,
+                outer_origin: layer_origin,
+                inner_clip,
+                inner_fade,
+                inner_origin,
+            })
+        };
+        let mut mixed = None;
+        let mut mask_fea_bottom = 0.0_f32;
+        if !p.mask.is_none() {
+            let ins = p.mask.inset.0.map(|v| v * k);
+            let fea = p.mask.feather.0.map(|v| (v * k).clamp(-65504.0, 65504.0));
+            mask_fea_bottom = fea[3];
+            let mask_rect = [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]];
+            let next_clip = intersect(*clip, mask_rect);
+            mixed = split_edges(*clip, *fade, *fade_origin, next_clip, mask_rect, mask_rect, fea);
+            *clip = next_clip;
+            inherit_fade(fade, fade_origin, *clip, mask_rect, fea);
+        }
+        if row_mask >= 0.0 {
+            let mut next_clip = *clip;
+            next_clip[3] = next_clip[3].min(r[3]);
+            // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its top.
+            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i);
+            if lift_top {
+                next_clip[1] = next_clip[1].max(r[1]);
+            }
+            let fea = [0.0, 0.0, 0.0, self.growth_feather(i)];
+            if let Some(mf) = mixed.as_mut() {
+                if lift_top {
+                    mf.inner_clip[1] = mf.inner_clip[1].max(r[1]);
+                }
+                let inner_next_bottom = mf.inner_clip[3].min(r[3]);
+                let mut check_clip = mf.inner_clip;
+                check_clip[3] = inner_next_bottom;
+                if mf.outer_fade[3] == 0.0
+                    && mask_fea_bottom == 0.0
+                    && (crate::runtime::paint::soft_edges::mixed_fade_overlap_mask(
+                        mf.inner_fade, mf.inner_origin, check_clip, r, fea,
+                    ) & (1u8 << 3))
+                        != 0
+                {
+                    mf.outer_clip[3] = clip[3];
+                    mf.outer_fade[3] = mf.inner_fade[3];
+                    mf.outer_origin[3] = mf.inner_origin[3];
+                    mf.inner_clip[3] = r[3];
+                    mf.inner_fade[3] = 0.0;
+                    mf.inner_origin[3] = NO_CLIP[3];
+                } else {
+                    mf.inner_clip[3] = inner_next_bottom;
+                }
+                inherit_fade(&mut mf.inner_fade, &mut mf.inner_origin, mf.inner_clip, r, fea);
+            } else {
+                let own_clip = [NO_CLIP[0], if lift_top { r[1] } else { NO_CLIP[1] }, NO_CLIP[2], r[3]];
+                mixed = split_edges(*clip, *fade, *fade_origin, next_clip, own_clip, r, fea);
+            }
+            *clip = next_clip;
+            inherit_fade(fade, fade_origin, *clip, r, fea);
+            let id = self.tree.nodes[i].id;
+            if self.motion.grows.get(&id).is_some_and(|g| g.streaming || g.paced()) {
+                *growth_bottom = Some(r[3]);
+            }
+        }
+        if growth_card_clamped {
+            // Keep the bordered card's rounded bottom edge crisp and 100% opaque at `r[3]`
+            // instead of fading its side borders off into space.
+            fade[3] = 0.0;
+            if let Some(mf) = mixed.as_mut() {
+                mf.inner_fade[3] = 0.0;
+                mf.outer_fade[3] = 0.0;
+                mf.outer_clip[3] = NO_CLIP[3];
+                mf.outer_origin[3] = NO_CLIP[3];
+                if mf.outer_fade == [0.0; 4] {
+                    mixed = None;
+                }
+            }
+            if let Some(gb) = pcold_growth_bottom && r[3] <= gb + 1.0 {
+                clip[3] = clip[3].max(r[3] + 1.0);
+                if let Some(mf) = mixed.as_mut() {
+                    mf.inner_clip[3] = mf.inner_clip[3].max(r[3] + 1.0);
                 }
             }
         }
-        (own, origin)
+        mixed
     }
 
     /// Opens a `LAYER_SCROLL_FADE_BLUR_PARAM` scope around viewport `i`'s scrolled children when

@@ -69,6 +69,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) built: bool,
     /// Whether this runtime has an attached playground (`hooks.playground.is_some()`).
     pub(crate) has_playground: bool,
+    /// Whether any mounted or exiting node in `nodes` specifies explicit `ScrollFade::stops`.
+    pub(in crate::runtime) has_fade_stops: bool,
     pub(in crate::runtime) exit_mask: exit_mask::Mask,
     pub(in crate::runtime) key_index: key_index::KeyIndex,
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
@@ -229,63 +231,67 @@ fn map_cap_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
     m.capacity().saturating_mul(size_of::<(K, V)>().saturating_add(1))
 }
 
-fn handlers_retained_bytes(h: &crate::el::Handlers) -> usize {
+fn handlers_retained_bytes(
+    h: &crate::el::Handlers,
+    seen: &mut HashSet<usize>,
+    memo_active: bool,
+) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
-    let mut bytes = rc_hdr
-        .saturating_add(size_of_val(h))
-        .saturating_add(opt_box_bytes(&h.keymap))
-        .saturating_add(opt_box_bytes(&h.drop))
-        .saturating_add(opt_box_bytes(&h.app_drag))
-        .saturating_add(opt_box_bytes(&h.app_drop))
-        .saturating_add(opt_box_bytes(&h.edge_drags))
-        .saturating_add(opt_box_bytes(&h.long_press))
-        .saturating_add(opt_box_bytes(&h.on_intersection));
-    if let Some(m) = &h.modal
-        && let Some(scope) = &m.scope
+    let mut bytes = rc_hdr.saturating_add(size_of_val(h));
+    if let Some(r) = h.rare.get()
+        && (h.rare.strong_count() == 1
+            || (!memo_active && seen.insert(std::ptr::from_ref(r).addr())))
     {
-        bytes = bytes.saturating_add(scope.capacity());
-    }
-    if let Some(g) = h.gestures.as_deref() {
         bytes = bytes
-            .saturating_add(size_of_val(g))
-            .saturating_add(opt_box_bytes(&g.gesture_arena));
-    }
-    if let Some(acts) = h.custom_a11y_actions.as_deref() {
-        bytes = bytes
-            .saturating_add(size_of_val(acts))
-            .saturating_add(vec_cap_bytes(acts));
-        for a in acts {
+            .saturating_add(rc_hdr)
+            .saturating_add(size_of_val(r))
+            .saturating_add(opt_box_bytes(&r.keymap))
+            .saturating_add(opt_box_bytes(&r.drop))
+            .saturating_add(opt_box_bytes(&r.app_drag))
+            .saturating_add(opt_box_bytes(&r.app_drop))
+            .saturating_add(opt_box_bytes(&r.edge_drags))
+            .saturating_add(opt_box_bytes(&r.long_press))
+            .saturating_add(opt_box_bytes(&r.on_intersection));
+        if let Some(m) = &r.modal
+            && let Some(scope) = &m.scope
+        {
+            bytes = bytes.saturating_add(scope.capacity());
+        }
+        if let Some(g) = r.gestures.as_deref() {
             bytes = bytes
-                .saturating_add(a.id.capacity())
-                .saturating_add(a.label.capacity());
+                .saturating_add(size_of_val(g))
+                .saturating_add(opt_box_bytes(&g.gesture_arena));
+        }
+        if let Some(acts) = r.custom_a11y_actions.as_deref() {
+            bytes = bytes
+                .saturating_add(size_of_val(acts))
+                .saturating_add(vec_cap_bytes(acts));
+            for a in acts {
+                bytes = bytes
+                    .saturating_add(a.id.capacity())
+                    .saturating_add(a.label.capacity());
+            }
         }
     }
     bytes
 }
 
-fn visual_cold_retained_bytes(vc: &crate::el::VisualCold) -> usize {
+fn visual_cold_retained_bytes(
+    vc: &crate::el::VisualCold,
+    seen: &mut HashSet<usize>,
+    memo_active: bool,
+) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
-    rc_hdr
-        .saturating_add(size_of_val(vc))
-        .saturating_add(vec_cap_bytes(&vc.shadows))
-        .saturating_add(vec_cap_bytes(&vc.cutouts))
-        .saturating_add(opt_box_bytes(&vc.blur_motion))
-        .saturating_add(opt_box_bytes(&vc.gradient))
-        .saturating_add(opt_box_bytes(&vc.radial))
-        .saturating_add(opt_box_bytes(&vc.dot_cycle))
-        .saturating_add(opt_box_bytes(&vc.offset_motion))
-        .saturating_add(opt_box_bytes(&vc.scale_motion))
-        .saturating_add(opt_box_bytes(&vc.rotate_motion))
-        .saturating_add(opt_box_bytes(&vc.rotate_y_motion))
-        .saturating_add(opt_box_bytes(&vc.child_exit))
-        .saturating_add(opt_box_bytes(&vc.child_exit_motion))
-        .saturating_add(opt_box_bytes(&vc.child_exit_opacity_motion))
-        .saturating_add(opt_box_bytes(&vc.brightness_motion))
-        .saturating_add(opt_box_bytes(&vc.backdrop_color_matrix))
-        .saturating_add(opt_box_bytes(&vc.color_matrix))
-        .saturating_add(opt_box_bytes(&vc.affine))
-        .saturating_add(opt_box_bytes(&vc.mask))
-        .saturating_add(opt_box_bytes(&vc.motion_blur))
+    let mut bytes = rc_hdr.saturating_add(size_of_val(vc));
+    if let Some(vr) = vc.rare.get()
+        && (vc.rare.strong_count() == 1
+            || (!memo_active && seen.insert(std::ptr::from_ref(vr).addr())))
+    {
+        bytes = bytes
+            .saturating_add(rc_hdr)
+            .saturating_add(vr.retained_bytes());
+    }
+    bytes
 }
 
 impl TreeState {
@@ -327,6 +333,7 @@ impl TreeState {
             has_explicit_cursor: false,
             built: false,
             has_playground: false,
+            has_fade_stops: false,
             node_index: NodeIndex::default(),
             path_ids: HashMap::default(),
             spare_nodes: Vec::new(),
@@ -406,7 +413,7 @@ impl TreeState {
             if let Some(h) = n.handlers.get()
                 && count_memo_shared(n.handlers.strong_count(), h, memo_active, &mut seen)
             {
-                extra_box_bytes = extra_box_bytes.saturating_add(handlers_retained_bytes(h));
+                extra_box_bytes = extra_box_bytes.saturating_add(handlers_retained_bytes(h, &mut seen, memo_active));
             }
             if let Some(ex) = n.vis.cold.extra_get()
                 && count_memo_shared(n.vis.cold.extra_strong_count(), ex, memo_active, &mut seen)
@@ -417,7 +424,7 @@ impl TreeState {
                 if let Some(vc) = ex.cold.get()
                     && count_memo_shared(ex.cold.strong_count(), vc, memo_active, &mut seen)
                 {
-                    extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(vc));
+                    extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(vc, &mut seen, memo_active));
                 }
             }
             if let Some(ex) = n.cold.extra() {
@@ -682,7 +689,7 @@ impl RuntimeCore {
         let hit_bytes = self.hit.retained_bytes();
         let motion_bytes = self.motion.retained_bytes();
         let scroll_bytes = vec_cap_bytes(&self.scroll.stuck)
-            .saturating_add(vec_cap_bytes(&self.scroll.sticky_frame))
+            .saturating_add(self.scroll.sticky_frame.retained_bytes())
             .saturating_add(vec_cap_bytes(&self.scroll.sticky_bands))
             .saturating_add(map_cap_bytes(&self.scroll.fold_sections))
             .saturating_add(map_cap_bytes(&self.scroll.scrolls))

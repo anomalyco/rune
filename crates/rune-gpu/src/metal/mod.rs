@@ -67,6 +67,8 @@ mod cache_tests;
 mod clear;
 #[cfg(all(test, target_os = "macos"))]
 mod clear_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod compact_wide_color_tests;
 mod compute;
 #[cfg(all(test, target_os = "macos"))]
 mod compressed_tests;
@@ -107,6 +109,8 @@ mod resource;
 mod shader;
 #[cfg(test)]
 mod shader_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod shared_lazy_tests;
 mod store;
 #[cfg(test)]
 mod store_tests;
@@ -275,17 +279,7 @@ fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u
     let Some(tex) = texture.as_custom::<resource::MetalTexture>() else { return false };
     let Some(shared) = &tex.shared else { return false };
     if !tex.raw.wait_idle(shared) { return false }
-    if let Some(lazy) = &tex.raw.lazy_init && lazy.has_uninit() {
-        encode::zero_shared_texture(&tex.raw);
-        let effects = lazy.step(crate::lazy_init::Event::WriteFull(crate::lazy_init::SubresourceRange {
-            base_mip: 0,
-            mips: tex.raw.mips,
-            base_layer: 0,
-            layers: tex.raw.layers,
-        }));
-        debug_assert!(effects.is_empty());
-    }
-    encode::replace_texture_rect(&tex.raw, x, y, width, height, data)
+    encode::replace_texture_rect(shared, &tex.raw, x, y, width, height, data)
 }
 
 /// Whether Core Animation's `CAEDRMetadata` system tone-mapping metadata is available on this OS
@@ -343,6 +337,49 @@ pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTim
     surface
         .as_custom::<surface::MetalSurface>()
         .and_then(surface::MetalSurface::take_last_timeout_reason)
+}
+
+/// Opts `surface` into (or out of) 4-byte extended-range `BGR10_XR*` drawables on the next
+/// `Surface::configure`. Returns `true` when `surface` belongs to Rune's native Metal backend.
+pub fn set_surface_compact_wide_color(surface: &wgpu::Surface<'_>, compact: bool) -> bool {
+    let Some(metal) = surface.as_custom::<surface::MetalSurface>() else {
+        return false;
+    };
+    metal.set_compact_wide_color(compact);
+    true
+}
+
+/// Active compact 4-byte `BGR10_XR*` pixel format on `surface`, or `None`.
+pub fn surface_compact_wide_color(surface: &wgpu::Surface<'_>) -> Option<crate::CompactWideColorFormat> {
+    surface
+        .as_custom::<surface::MetalSurface>()
+        .and_then(surface::MetalSurface::active_compact_wide_color)
+}
+
+/// Active compact 4-byte `BGR10_XR*` pixel format backing `texture`, or `None`.
+pub fn texture_compact_wide_color(texture: &wgpu::Texture) -> Option<crate::CompactWideColorFormat> {
+    texture
+        .as_custom::<resource::MetalTexture>()
+        .and_then(|t| format::compact_format_of_mtl(t.raw.mtl_format))
+}
+
+/// Whether `device` belongs to Rune's native Metal backend and supports 4-byte `BGR10_XR` /
+/// `BGR10_XR_sRGB` render targets (`MTLGPUFamily::Apple3+` on macOS 11+ / iOS 10+).
+pub fn supports_bgr10_xr(device: &wgpu::Device) -> bool {
+    device.as_custom::<MetalDevice>().is_some_and(|d| d.shared.supports_bgr10_xr)
+}
+
+/// Allocates a 2D single-sample 4-byte `BGR10_XR` / `BGR10_XR_sRGB` texture on Rune's native
+/// Metal backend matching `desc` (`desc.format` must be `Rgba16Float`). Returns `None` when
+/// `device` is not a native Metal `Apple3+` device or allocation fails.
+pub fn create_compact_wide_color_texture(
+    device: &wgpu::Device,
+    desc: &wgpu::TextureDescriptor<'_>,
+    compact: crate::CompactWideColorFormat,
+) -> Option<wgpu::Texture> {
+    let dev = device.as_custom::<MetalDevice>()?;
+    let tex = resource::MetalTexture::new_compact(&dev.shared, desc, compact)?;
+    Some(wgpu::Texture::from_custom(tex, desc))
 }
 
 /// The CAMetalLayer a surface of this backend presents into.

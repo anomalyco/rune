@@ -236,9 +236,10 @@ impl TextSystem {
         let _shape_time = crate::profile::TextScope::enter();
         self.ensure_lazy_pua_fonts(text);
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
+        let flat_styles = super::span::flatten_span_styles(span_styles);
         let first_tab = text.as_bytes().iter().position(|&b| b == b'\t');
-        let tabs = if spec.mono_tab_columns.get() > 1 && first_tab.is_some() { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { Vec::new() };
-        let widen = if tabs.is_empty() { Vec::new() } else { self.mono_tab_widening(&tabs, spans, style, scale) };
+        let tabs = if spec.mono_tab_columns.get() <= 1 || first_tab.is_none() { Vec::new() } else if flat_styles.is_empty() { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { super::rich::mono_tab_stops_with_styles(text, spans, &flat_styles, mono_style, spec.mono_tab_columns) };
+        let widen = if tabs.is_empty() { Vec::new() } else if flat_styles.is_empty() { self.mono_tab_widening(&tabs, spans, style, scale) } else { self.mono_tab_widening_with_styles(&tabs, spans, &flat_styles, style, scale) };
         // Parley has no tab stops and fonts draw a tab as a missing glyph (or nothing): shape it
         // as a space, one byte like the tab, so every byte range still holds. Monospace tabs
         // then widen to the next `mono_tab_columns`-column stop through word spacing.
@@ -251,7 +252,6 @@ impl TextSystem {
             text
         };
         zero_spacing_ranges_into(text, &mut scratch.zero_spacing);
-        let flat_styles = super::span::flatten_span_styles(span_styles);
         let script_runs = crate::fonts::script_fonts::script_runs(text, &self.script_fallbacks);
         let has_mono_span = spans.iter().any(|s| s.mono);
         if self.needs_system_mono(style.family, has_mono_span) {
@@ -269,13 +269,14 @@ impl TextSystem {
             scratch.named_excluded.extend(flat_styles.iter().filter(|s| matches!(s.span_family(), Some(crate::SpanFamily::Named(_)))).map(crate::SpanStyle::range));
             fallback::strip_keyboard_routes(&mut scratch.routes, &scratch.named_excluded);
         }
-        let language = language::of_text(text, self.language);
+        let (language, lang_overrides) = language::paragraph_languages(text, self.language);
         let mono_spans = if has_mono_span && (!text.is_ascii() || !flat_styles.is_empty()) {
             SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())))
         } else {
             SpanMap::empty()
         };
         self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &scratch.routes, language);
+        self.load_cjk_overrides(text, style, &lang_overrides);
         // `trak` tracking at the point size (see `trak.rs`), on top of `style.tracking`. An
         // explicit optical size `o` picks the entry instead, as Core Text tracks `o`-point text
         // scaled to the set size; spans scale the lookup with their size. Each style range gets
@@ -477,7 +478,7 @@ impl TextSystem {
         let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, orig_text, blocks, spec.code_block, text_indent, hanging_indent, spec.line_layouts, indented, style.size, scale, max_width, wrap_anywhere, pretty, &scratch.no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
         type Spacings = [(std::ops::Range<usize>, f32)];
-        let build_into = |layout: &mut Layout<Ink>, lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, bold: &[(std::ops::Range<usize>, u32)]| {
+        let build_into = |layout: &mut Layout<Ink>, lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, font_scales: &Spacings, bold: &[(std::ops::Range<usize>, u32)], mono_quant: &super::mono_cells::MonoQuant| {
             let mut b = lcx.ranged_builder(fcx, text, scale, true);
             b.set_base_direction(base);
             // Lines break where Chromium breaks them: after every run of spaces, even before a
@@ -488,6 +489,9 @@ impl TextSystem {
             }
             b.push_default(FontFamily::from(sans));
             b.push_default(StyleProperty::Locale(language));
+            for (range, lang) in &lang_overrides {
+                b.push(StyleProperty::Locale(*lang), range.clone());
+            }
             b.push_default(StyleProperty::FontSize(style.size));
             b.push_default(StyleProperty::FontWeight(FontWeight::new(style.weight)));
             if style.italic {
@@ -544,7 +548,7 @@ impl TextSystem {
                 if r.is_empty() {
                     continue;
                 }
-                let brush = if layout_span < synthetic_bold::SYNTHETIC_BOLD { layout_span } else { 0 };
+                let brush = if layout_span <= super::mono_cells::INK_SPAN_MASK { layout_span } else { 0 };
                 b.push(StyleProperty::Brush(Ink(brush)), r.clone());
                 if s.mono {
                     b.push(FontFamily::from(mono), r.clone());
@@ -604,6 +608,9 @@ impl TextSystem {
             for (range, lh) in fits {
                 b.push(LineHeight::Absolute(*lh), range.clone());
             }
+            for (range, sz) in font_scales {
+                b.push(StyleProperty::FontSize(*sz), range.clone());
+            }
             for (range, offset, expand) in &scratch.resolved_styles.baselines {
                 b.push(StyleProperty::VerticalAlign(parley::VerticalAlign::length(*offset)), range.clone());
                 if !expand {
@@ -629,9 +636,11 @@ impl TextSystem {
                 let v = exact_map.get(at).unwrap_or_else(|| span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0)));
                 b.push(StyleProperty::LetterSpacing(v + synthetic_bold::ADVANCE), range.clone());
             }
+            for (range, v) in &mono_quant.spacings { b.push(StyleProperty::LetterSpacing(*v), range.clone()); }
+            for (range, ink) in &mono_quant.brushes { b.push(StyleProperty::Brush(Ink(*ink)), range.clone()); }
             // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing skips invisible zero-width format controls.
             if !scratch.zero_spacing.is_empty()
-                && (base_spacing != 0.0 || scratch.span_spacing.iter().any(|v| v.is_some_and(|(s, _)| s != base_spacing)) || !span_ls.is_empty() || exact.iter().any(|&(_, v)| v != 0.0) || !bold.is_empty())
+                && (base_spacing != 0.0 || scratch.span_spacing.iter().any(|v| v.is_some_and(|(s, _)| s != base_spacing)) || !span_ls.is_empty() || exact.iter().any(|&(_, v)| v != 0.0) || !bold.is_empty() || !mono_quant.spacings.is_empty())
             {
                 for range in &scratch.zero_spacing { b.push(StyleProperty::LetterSpacing(0.0), range.clone()); }
             }
@@ -701,7 +710,8 @@ impl TextSystem {
             self.layout_cx_scratch.step(super::cache::LayoutCxScratchEvent::OversizedShape);
         }
         let mut layout = Layout::default();
-        build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &[], &[], &[]);
+        let no_quant = super::mono_cells::MonoQuant::EMPTY;
+        build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &[], &[], &[], &[], &no_quant);
         // On Windows, system faces as DirectWrite picks them for each run's weight, as Chromium.
         let system = cfg!(target_os = "windows") && !self.font_files.is_empty();
         let weight_map = if system {
@@ -710,13 +720,14 @@ impl TextSystem {
             SpanMap::empty()
         };
         let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
+        let font_scales = self.optical_scale_corrections(&layout, text, scale, style.family, &flat_styles, &mono_spans, &script_runs);
         let weights = if system {
             system_weight::corrections(&mut self.system_faces, &mut self.font_cx, &self.font_files, &layout, wanted)
         } else {
             Vec::new()
         };
-        if !weights.is_empty() {
-            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &[], &[]);
+        if !weights.is_empty() || !font_scales.is_empty() {
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &[], &font_scales, &[], &no_quant);
         }
         // Inline code keeps inside the line box its text sets, as a browser's does.
         let mut fits = if line_height_mode == LineHeightMode::Relative {
@@ -733,10 +744,10 @@ impl TextSystem {
             Vec::new()
         };
         if !fits.is_empty() || !bold.is_empty() {
-            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &fits, &bold);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &fits, &font_scales, &bold, &no_quant);
         }
         // The spacing each run got, against the spacing its own font needs.
-        let exact = span_ls.exact_spacings(
+        let mut exact = span_ls.exact_spacings(
             &layout,
             &scratch.zero_spacing,
             style.tracking,
@@ -744,11 +755,21 @@ impl TextSystem {
             |at| given_map.get(at).map_or(base_spacing, |v| v.0),
             |font, sz| trak_spacing(font_trak(&mut self.traks, &font.data, font.index), sz),
         );
+        super::symbol_spacing::merge_symbol_spacing(&layout, text, scale, &mut exact, |at| {
+            span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0))
+        });
         if !exact.is_empty() {
-            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &bold);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &font_scales, &bold, &no_quant);
+        }
+        let has_mono_range = mono_style || has_mono_span || flat_styles.iter().any(|s| s.span_family().is_some_and(crate::SpanFamily::is_mono));
+        if has_mono_range && !text.is_ascii() {
+            let mono_quant = self.mono_cell_quantization(&layout, text, spans, &flat_styles, style, scale, mono_style, &mono_spans, base_spacing, &given_map, &span_ls, &exact, &bold);
+            if !mono_quant.is_empty() {
+                build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &font_scales, &bold, &mono_quant);
+            }
         }
         layout.align(align, justify::alignment(fit));
-        if !self.has_unresolved_fallback && layout_has_notdef(&layout) {
+        if !self.has_unresolved_fallback && super::shape_styles::layout_has_notdef(&layout) {
             self.has_unresolved_fallback = true;
         }
         let l = Rc::new(layout);
@@ -765,20 +786,4 @@ impl TextSystem {
         }
         l
     }
-}
-
-fn layout_has_notdef(layout: &Layout<Ink>) -> bool {
-    for line in layout.lines() {
-        for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
-                if crate::is_hidden_size(gr.run().font_size()) {
-                    continue;
-                }
-                if gr.glyphs().any(|g| g.id == 0) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }

@@ -1,16 +1,31 @@
 //! `KIND_IMAGE` texel decoding, wrapping, and nearest/bilinear sampling matching `shader.wgsl`.
 
+#[cfg(test)]
 use super::{clamp01, mix4, scale4, sd_rounded};
+#[cfg(test)]
 use crate::render::Instance;
 use crate::render::instance::shader_consts;
 
+/// Source gamut tag decoded from `KIND_IMAGE` `params.z` (`0` = sRGB, `1` = Display P3, `2` = BT.2020).
+#[inline]
+pub(super) fn image_gamut_from_flags(flags: u32) -> u8 {
+    if (flags & shader_consts::IMAGE_FLAG_BT2020) != 0 {
+        2
+    } else if (flags & shader_consts::IMAGE_FLAG_DISPLAY_P3) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
 /// One `Rgba8UnormSrgb` texel premultiplied in sRGB encoding (`shader.wgsl` `g.flags.x > 0.5`).
-/// Straight alpha unless `premultiplied`; `display_p3` converts linear P3 to clamped sRGB first.
+/// Straight alpha unless `premultiplied`; `gamut` `1`/`2` convert linear Display P3/BT.2020 to sRGB.
+#[cfg(test)]
 fn image_texel(
     page: &super::super::Image<'_>,
     t: [i32; 2],
     premultiplied: bool,
-    display_p3: bool,
+    gamut: u8,
 ) -> [f32; 4] {
     if t[0] < 0 || t[1] < 0 || t[0] as u32 >= page.width {
         return [0.0; 4];
@@ -25,12 +40,30 @@ fn image_texel(
     let Some(c) = page.data.get(at..at + 4) else {
         return [0.0; 4];
     };
+    decode_texel_bytes(
+        [c[0], c[1], c[2], c[3]],
+        premultiplied,
+        gamut,
+        srgb_tables(),
+    )
+}
+
+/// Decodes one `Rgba8UnormSrgb` texel using pre-fetched sRGB tables. Straight-alpha sRGB uses
+/// exact `byte / 255.0` (matching `shader.wgsl`'s `images_plain` view); premultiplied and
+/// wide-gamut (`gamut == 1` Display P3, `gamut == 2` BT.2020) keep hardware decode + `srgb_encode`.
+#[inline]
+pub(super) fn decode_texel_bytes(
+    c: [u8; 4],
+    premultiplied: bool,
+    gamut: u8,
+    tables: &([f32; 256], [f32; 256]),
+) -> [f32; 4] {
     let a = c[3] as f32 / 255.0;
     if a <= 0.0 {
         return [0.0; 4];
     }
-    let (decoded, round_trip) = srgb_tables();
-    if display_p3 {
+    let (decoded, round_trip) = tables;
+    if gamut != 0 {
         let lin = if premultiplied && c[3] != 255 {
             [
                 decoded[c[0] as usize] / a,
@@ -44,15 +77,19 @@ fn image_texel(
                 decoded[c[2] as usize],
             ]
         };
-        let [r, g, b] = crate::color::linear_p3_to_srgb(lin);
+        let [r, g, b] = if gamut == 2 {
+            crate::color::linear_bt2020_to_srgb(lin)
+        } else {
+            crate::color::linear_p3_to_srgb(lin)
+        };
         let enc = |v: f32| crate::color::srgb_encode(v.clamp(0.0, 1.0)) * a;
         return [enc(r), enc(g), enc(b), a];
     }
     if !premultiplied {
         return [
-            round_trip[c[0] as usize] * a,
-            round_trip[c[1] as usize] * a,
-            round_trip[c[2] as usize] * a,
+            (c[0] as f32 / 255.0) * a,
+            (c[1] as f32 / 255.0) * a,
+            (c[2] as f32 / 255.0) * a,
             a,
         ];
     }
@@ -69,7 +106,7 @@ fn image_texel(
 }
 
 /// Each byte's sRGB decode (what an `Rgba8UnormSrgb` texel reads as) and its encode back.
-fn srgb_tables() -> &'static ([f32; 256], [f32; 256]) {
+pub(super) fn srgb_tables() -> &'static ([f32; 256], [f32; 256]) {
     static TABLES: std::sync::OnceLock<([f32; 256], [f32; 256])> = std::sync::OnceLock::new();
     TABLES.get_or_init(|| {
         let decoded: [f32; 256] =
@@ -79,7 +116,7 @@ fn srgb_tables() -> &'static ([f32; 256], [f32; 256]) {
 }
 
 /// Wraps integer texel index `k` into `[0, n)` (`n >= 1`), mirroring `shader.wgsl` `wrap_texel`.
-fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
+pub(super) fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
     if mode == shader_consts::IMAGE_WRAP_REPEAT {
         let mut m = k % n;
         if m < 0 {
@@ -101,6 +138,7 @@ fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
     k.clamp(0, n - 1)
 }
 
+#[cfg(test)]
 #[inline]
 fn sample_bilinear(
     page: &super::super::Image<'_>,
@@ -108,22 +146,23 @@ fn sample_bilinear(
     ty: [i32; 2],
     f: [f32; 2],
     pm: bool,
-    display_p3: bool,
+    gamut: u8,
 ) -> [f32; 4] {
     let top = mix4(
-        image_texel(page, [tx[0], ty[0]], pm, display_p3),
-        image_texel(page, [tx[1], ty[0]], pm, display_p3),
+        image_texel(page, [tx[0], ty[0]], pm, gamut),
+        image_texel(page, [tx[1], ty[0]], pm, gamut),
         f[0],
     );
     let bottom = mix4(
-        image_texel(page, [tx[0], ty[1]], pm, display_p3),
-        image_texel(page, [tx[1], ty[1]], pm, display_p3),
+        image_texel(page, [tx[0], ty[1]], pm, gamut),
+        image_texel(page, [tx[1], ty[1]], pm, gamut),
         f[0],
     );
     mix4(top, bottom, f[1])
 }
 
 /// `KIND_IMAGE` at `p`: bilinear/nearest, optional alpha tint, clamped or wrapped against `i.border`.
+#[cfg(test)]
 pub(in crate::render::cpu_boot) fn image(
     i: &Instance,
     page: &super::super::Image<'_>,
@@ -164,7 +203,7 @@ pub(in crate::render::cpu_boot) fn image(
         && (p[1] - 0.5) == (p[1] - 0.5).floor();
     let nearest = (flags & shader_consts::IMAGE_FLAG_NEAREST) != 0
         || (pixel_centred && crate::render::upload::is_unit_aligned_image(i));
-    let display_p3 = (flags & shader_consts::IMAGE_FLAG_DISPLAY_P3) != 0;
+    let gamut = image_gamut_from_flags(flags);
     let wrap = if i.params[3].is_finite() {
         (i.params[3].max(0.0) + 0.5) as u32
     } else {
@@ -187,7 +226,7 @@ pub(in crate::render::cpu_boot) fn image(
                     .saturating_add(uv_pos[1].floor() as i32)
                     .clamp(lo[1], hi[1]),
             ];
-            image_texel(page, t, pm, display_p3)
+            image_texel(page, t, pm, gamut)
         } else {
             let local = [uv_pos[0] - 0.5, uv_pos[1] - 0.5];
             let base = [local[0].floor(), local[1].floor()];
@@ -202,7 +241,7 @@ pub(in crate::render::cpu_boot) fn image(
                 by.clamp(lo[1], hi[1]),
                 by.saturating_add(1).clamp(lo[1], hi[1]),
             ];
-            sample_bilinear(page, tx, ty, f, pm, display_p3)
+            sample_bilinear(page, tx, ty, f, pm, gamut)
         }
     } else if i.border[2] > 0.0 && i.border[3] > 0.0 && i.border.iter().all(|v| v.is_finite()) {
         let dim = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1];
@@ -237,7 +276,7 @@ pub(in crate::render::cpu_boot) fn image(
                 lo[0] + wrap_texel(bx, dim[0], wrap),
                 lo[1] + wrap_texel(by, dim[1], wrap),
             ];
-            image_texel(page, t, pm, display_p3)
+            image_texel(page, t, pm, gamut)
         } else {
             let local = [uv_pos[0] - 0.5, uv_pos[1] - 0.5];
             let base = [local[0].floor(), local[1].floor()];
@@ -252,7 +291,7 @@ pub(in crate::render::cpu_boot) fn image(
                 lo[1] + wrap_texel(by, dim[1], wrap),
                 lo[1] + wrap_texel(by.saturating_add(1), dim[1], wrap),
             ];
-            sample_bilinear(page, tx, ty, f, pm, display_p3)
+            sample_bilinear(page, tx, ty, f, pm, gamut)
         }
     } else {
         [0.0; 4]

@@ -45,6 +45,33 @@ impl RuntimeCore {
         self.input_at(self.kbd.focus.path()?)
     }
 
+    pub(in crate::runtime) fn focused_layout(&mut self) -> Option<TextLayout> {
+        let path = self.kbd.focus.owned()?;
+        let s = self.env.scale;
+        let n = self.node(&path)?;
+        // The field shows its edit's display text: the layout it drew is that text's. A secret
+        // draws its mask, so the keys move through a layout of what it holds.
+        if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
+            return Some(l);
+        }
+        let allow_custom = !n.has_unmasked_secret();
+        let ins = self.tree.tables.node_inset(n);
+        let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
+        let inp = n.input.as_ref()?;
+        let is_masked = inp.edit.is_masked();
+        spec.replace_content(inp.edit.display().0.into());
+        let mut input = spec.as_text_input(s, false);
+        input.masked_display = is_masked;
+        if allow_custom && self.text.has_measurer() && spec.spans.is_empty() {
+            let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
+            let pw = crate::runtime::commit::text_layout::plain_wrap(&spec);
+            if let Some(custom) = self.text.try_layout_custom(&input, tw, pw, line_alignment(&spec), spec.exact_lines, s) {
+                return Some(custom);
+            }
+        }
+        Some(TextLayout::Single(self.text.layout_for_spec(&input, s, spec.wrap.then_some(w * s), line_alignment(&spec))))
+    }
+
     /// Whether the currently focused element (if mounted) is marked disabled (`El::disabled`
     /// or `El::aria_disabled`) on itself or any ancestor.
     pub(in crate::runtime) fn focused_input_disabled(&self) -> bool {
@@ -197,9 +224,39 @@ impl RuntimeCore {
         pub(crate) fn primary_read_result(id: u64, text: Option<String>) => Action::PrimarySelectionRead(id, text);
         pub(crate) fn formats_result(id: u64, formats: Vec<String>) => Action::ClipboardFormats(id, formats);
         pub(crate) fn format_read_result(id: u64, data: Option<Vec<u8>>) => Action::ClipboardFormatRead(id, data);
-        pub(crate) fn copy_image_result(id: u64, result: Result<(), crate::CopyImageError>) => Action::CopyImageDone(id, result);
         /// Queues a `Tx::open_url_then` callback with what came of its open.
         pub(crate) fn url_opened(f: crate::open_url::OpenedFn, result: Result<(), crate::open_url::OpenUrlError>) => Action::UrlOpened(f, result);
+    }
+
+    /// Queues a `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
+    /// `Tx::copy_image_then` callback with its write outcome, removing the callback immediately so
+    /// unknown or duplicate `id`s are safe no-ops and return `false`.
+    pub(crate) fn copy_image_result(
+        &mut self,
+        id: u64,
+        result: Result<(), crate::CopyImageError>,
+    ) -> bool {
+        let Some(f) = self.edit.take_copy_image_callback(id) else {
+            return false;
+        };
+        self.frame.queue.push(Action::CopyImageDone(f, result));
+        true
+    }
+
+    /// Resolves a callback-bearing [`ClipboardWrite`](crate::ClipboardWrite) drained from
+    /// [`Self::take_copy_request`], queueing its completion callback for the next frame.
+    ///
+    /// Unknown, already-settled, superseded, or not-yet-taken `id`s are safely ignored and return
+    /// `false`. Returns `true` when a pending callback was queued for the next frame.
+    pub(crate) fn complete_copy(
+        &mut self,
+        id: u64,
+        result: Result<(), crate::CopyError>,
+    ) -> bool {
+        if self.copy_request.as_ref().and_then(crate::ClipboardWrite::id) == Some(id) {
+            return false;
+        }
+        self.copy_image_result(id, result.map_err(Into::into))
     }
 
     pub(in crate::runtime) fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {

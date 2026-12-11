@@ -23,6 +23,7 @@ mod nccalcsize;
 pub(crate) mod occlusion;
 pub(crate) mod opacity;
 mod overlay_window;
+pub(crate) mod paint_wake;
 mod placement;
 pub(crate) mod popup;
 pub(crate) mod press_point;
@@ -175,45 +176,15 @@ pub(crate) fn dwm_composed_frame() -> Option<u64> {
     }
 }
 
-/// When the display shows its next refresh after `now`, from DWM's timing (`now` plus a 60 Hz
-/// frame when DWM won't say).
+/// Reads and validates DWM's composition vblank grid on `now`'s clock via
+/// `poll_pace::dwm_grid_from_raw`, rejecting zero/wrapped/future/stale QPC phase and absurd
+/// periods or frequencies.
 #[allow(unsafe_code)]
-pub(crate) fn next_vblank(now: std::time::Instant) -> std::time::Instant {
+fn query_dwm_grid(now: std::time::Instant) -> Option<crate::window::poll_pace::VSyncGrid> {
     use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
-    // The first ask comes from the window's first frame, as DWM shows the window: the query then
-    // waits on DWM for 2-2.5 ms, in front of the first input. A refresh from now does for that one.
-    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return now + std::time::Duration::from_micros(16_667);
-    }
     use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     // SAFETY: plain out-parameters.
     unsafe {
-        let mut t: DWM_TIMING_INFO = std::mem::zeroed();
-        t.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
-        let (mut qpc, mut freq) = (0i64, 0i64);
-        if DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut t) < 0 || t.qpcRefreshPeriod == 0
-            || QueryPerformanceCounter(&mut qpc) == 0 || QueryPerformanceFrequency(&mut freq) == 0 || freq <= 0 {
-            return now + std::time::Duration::from_micros(16_667);
-        }
-        let (period, last) = (t.qpcRefreshPeriod as i64, t.qpcVBlank as i64);
-        let next = last + ((qpc - last) / period + 1) * period;
-        now + std::time::Duration::from_nanos(((next - qpc).max(0) as i128 * 1_000_000_000 / freq as i128) as u64)
-    }
-}
-
-/// The window's display vblank grid from `DwmGetCompositionTimingInfo` and `monitor_mhz`,
-/// following Chromium's `VSyncProviderWin` validation and mixed-rate monitor rules.
-#[allow(unsafe_code)]
-pub(crate) fn vsync_grid(
-    now: std::time::Instant,
-    monitor_mhz: Option<u32>,
-    previous: Option<crate::window::poll_pace::VSyncGrid>,
-) -> Option<crate::window::poll_pace::VSyncGrid> {
-    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
-    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    // SAFETY: plain out-parameters.
-    let dwm = unsafe {
         let mut t: DWM_TIMING_INFO = std::mem::zeroed();
         t.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
         let (mut qpc, mut freq) = (0i64, 0i64);
@@ -233,8 +204,32 @@ pub(crate) fn vsync_grid(
         } else {
             None
         }
-    };
-    crate::window::poll_pace::resolve_grid(dwm, monitor_mhz, previous, now)
+    }
+}
+
+/// When the display shows its next refresh after `now`, from validated DWM timing (`now` plus a
+/// 60 Hz frame when DWM won't say or reports an invalid sample).
+pub(crate) fn next_vblank(now: std::time::Instant) -> std::time::Instant {
+    // The first ask comes from the window's first frame, as DWM shows the window: the query then
+    // waits on DWM for 2-2.5 ms, in front of the first input. A refresh from now does for that one.
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return now + crate::window::TIMER_FRAME;
+    }
+    query_dwm_grid(now)
+        .map_or(now + crate::window::TIMER_FRAME, |grid| {
+            crate::window::poll_pace::next_tick(now, grid)
+        })
+}
+
+/// The window's display vblank grid from `DwmGetCompositionTimingInfo` and `monitor_mhz`,
+/// following Chromium's `VSyncProviderWin` validation and mixed-rate monitor rules.
+pub(crate) fn vsync_grid(
+    now: std::time::Instant,
+    monitor_mhz: Option<u32>,
+    previous: Option<crate::window::poll_pace::VSyncGrid>,
+) -> Option<crate::window::poll_pace::VSyncGrid> {
+    crate::window::poll_pace::resolve_grid(query_dwm_grid(now), monitor_mhz, previous, now)
 }
 
 /// Whether a screen reader is running (`SPI_GETSCREENREADER`).
@@ -245,14 +240,12 @@ pub(crate) fn screen_reader() -> bool {
     unsafe { SystemParametersInfoW(SPI_GETSCREENREADER, 0, (&raw mut on).cast(), 0) != 0 && on != 0 }
 }
 
-/// Whether the system asks `window` to paint part of itself again (an update region): it threw
-/// away what the window showed, as when a window covered whole comes back.
-#[allow(unsafe_code)]
+/// Whether the system asks `window` to paint part of itself again (a real OS update region): it
+/// threw away what the window showed, as when a window covered whole comes back. Internal-only
+/// scheduling wakes (`paint_wake::request_internal_paint`) do not set this.
 pub(crate) fn repaint_owed(window: &winit::window::Window) -> bool {
-    use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
     let Some(hwnd) = hwnd(window) else { return false };
-    // SAFETY: a live window this thread owns; no rectangle asked for.
-    unsafe { GetUpdateRect(hwnd, std::ptr::null_mut(), 0) != 0 }
+    paint_wake::repaint_owed(hwnd)
 }
 
 /// Raises D3D12's "D3D Background Thread"s, once, from idle priority to below normal, on a thread of
@@ -357,13 +350,11 @@ fn thread_name(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<String>
     }
 }
 
-/// Drops the paint the system still owes `window`, which the loop just painted itself.
-#[allow(unsafe_code)]
+/// Drops an internal paint the system still owes `window`, which the loop just painted itself,
+/// without validating or erasing any real OS update region.
 pub(crate) fn drop_paint(window: &winit::window::Window) {
-    use windows_sys::Win32::Graphics::Gdi::{RDW_NOINTERNALPAINT, RedrawWindow};
     let Some(hwnd) = hwnd(window) else { return };
-    // SAFETY: a live window this thread owns; no region or rectangle.
-    unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_NOINTERNALPAINT) };
+    paint_wake::drop_internal_paint(hwnd);
 }
 
 #[allow(unsafe_code)]

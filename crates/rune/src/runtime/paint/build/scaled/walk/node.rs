@@ -11,7 +11,7 @@ impl RuntimeCore {
         next: Option<usize>,
     ) -> Result<(), String> {
         let IsolatedNode {
-            index: i, subtree_key, p, mut pinh, pcold, parent_cold, kids_fade,
+            index: i, subtree_key, p, mut pinh, mut pinh_clips, mut pcold, parent_cold, parent_clip_id, kids_fade,
             snap_disabled, is_flight, flight_dest,
         } = node;
         let s = pass.scale;
@@ -67,7 +67,7 @@ impl RuntimeCore {
                     && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                         || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                         || (n.vis.layer_opacity < 1.0 && own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id)) >= 2))));
-        let (mut clip, mut fade) = (pinh.paint_clip, pcold.paint_fade);
+        let (mut clip, mut fade) = (pinh_clips.1, pcold.paint_fade);
         let mut fade_origin = pcold.paint_fade_origin;
         let mut rounded = pcold.rounded;
 
@@ -85,7 +85,7 @@ impl RuntimeCore {
         let own_sc_rest = p.transform.scale.x
             * press_k
             * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |pose| pose.scale);
-        let (screen_units, own_sc, sc, scale_motion) =
+        let (screen_units, screen_fit, own_sc, sc, scale_motion) =
             mode.resolve_node_scale(n, pcold.screen_units, is_flight, &pinh, own_sc_rest * static_k);
         if press_off != [0.0; 2] {
             pinh.dx += press_off[0];
@@ -100,7 +100,9 @@ impl RuntimeCore {
             pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pinh.scale,
             pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pinh.scale,
         ];
-        let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 {
+        let (anchor, anchor_to) = if screen_fit == pose::ScreenFit::Box {
+            pose::rebase_screen_box(&mut pinh, &mut pcold, centre, centre_to, sc, mode.ratio().unwrap_or(1.0))
+        } else if (own_sc - 1.0).abs() > 1e-5 {
             (centre, centre_to)
         } else {
             (pcold.anchor, pcold.anchor_to)
@@ -147,7 +149,7 @@ impl RuntimeCore {
         let own_rotate_y = presented_rotate_y(&self.scene, n);
         let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
         let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
-        let ratio_aligned = mode.ratio().is_some_and(|rt| (own_sc - 1.0).abs() <= 1e-5 && (sc - rt).abs() <= 1e-5 && anchor == anchor_to);
+        let ratio_aligned = mode.ratio().is_some_and(|rt| ((own_sc - 1.0).abs() <= 1e-5 || screen_fit == pose::ScreenFit::Box) && (sc - rt).abs() <= 1e-5 && anchor == anchor_to);
         let mut r = if can_snap && (unscaled || ratio_aligned) {
             r_exact.map(f32::round)
         } else {
@@ -167,7 +169,7 @@ impl RuntimeCore {
         let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
             (None, 0)
         } else {
-            let mut outer_clip = intersect(pinh.clip, clip);
+            let mut outer_clip = intersect(pinh_clips.0, clip);
             if let Some((mask, _)) = rounded {
                 outer_clip = intersect(outer_clip, mask);
             }
@@ -186,6 +188,7 @@ impl RuntimeCore {
         let mut turned_layer_idx = None;
         if let Some(lt) = own_turn {
             if !node_turn.is_some_and(Turn::is_singular) {
+                if is_flight { let fs = self.fade_stops(); layers::maybe_isolate_flight_fade_stops(i, n.id, true, false, false, self.motion.flight_clips(), fs, [r[0], r[1], w, h], (&mut clip, &mut fade, &mut fade_origin), &mut self.instances, &mut pass.layers, self.surfaces.len()); }
                 turned_layer_idx = Some(open_turned_layer(
                     &mut self.instances,
                     &mut pass.layers,
@@ -197,30 +200,24 @@ impl RuntimeCore {
             } else {
                 (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
             }
-            pinh.clip = NO_CLIP;
+            pinh_clips.0 = NO_CLIP;
         }
         self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
         if cover.is_none() {
             self.paint.set_drawn_scale(i, sc, self.tree.nodes.len());
         }
         let radii = p.radius.0.map(|v| v * sc * s);
-        if !p.mask.is_none() {
-            let ins = p.mask.inset.0.map(|v| v * sc * s);
-            let fea = p.mask.feather.0.map(|v| (v * sc * s).clamp(-65504.0, 65504.0));
-            clip = [
-                (r[0] + ins[0]).max(clip[0]),
-                (r[1] + ins[1]).max(clip[1]),
-                (r[2] - ins[2]).min(clip[2]),
-                (r[3] - ins[3]).min(clip[3]),
-            ];
-            inherit_fade(&mut fade, &mut fade_origin, clip, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
-        }
+        let mut unused_growth = None;
+        let mixed_mask_fade = self.apply_node_mask_and_row_fade(
+            i, &p, r, sc * s, -1.0, false, None, &mut unused_growth,
+            (&mut clip, &mut fade, &mut fade_origin),
+        );
         let m = filter_margin + 2.0;
         let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
         let visible = match node_turn {
             None => clip[2] > clip[0] && clip[3] > clip[1] && target.visible(vis_r, clip, m),
             Some(t) => !t.is_singular()
-                && overlaps(r, intersect(pinh.clip, clip), m)
+                && overlaps(r, intersect(pinh_clips.0, clip), m)
                 && target.visible(screen_r, t.outer_clip, m),
         };
         self.paint.seen.set(i, visible);
@@ -240,7 +237,7 @@ impl RuntimeCore {
             layer_round,
             ..
         } = self.open_node_layers(layers::NodeLayers {
-            i, s, now: pass.now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
+            i, s, now: pass.now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
             scale_target: None,
             m, base_own: 1.0, base_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark, visible, dissolve,
             additive_parent, is_flight, allow_cache: false, own_turn, turned_layer_idx,
@@ -251,6 +248,7 @@ impl RuntimeCore {
             fade_origin: &mut fade_origin,
             rounded: &mut rounded,
             isolate: &mut isolate,
+            mixed_mask_fade,
             layers: &mut pass.layers,
             active_cache: &mut pass.active_cache,
         });
@@ -268,9 +266,9 @@ impl RuntimeCore {
         };
         let (faded_slot, text_start) = if painted {
             self.paint_node_box(primitives::NodePaint {
-                i, s, now: pass.now, pinh: &pinh, pcold: &pcold, r, r_exact, raw_edges,
+                i, s, now: pass.now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact, raw_edges,
                 shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size),
-                radii, w, h, sc, scale_ratio: mode.ratio().unwrap_or(1.0),
+                radii, w, h, sc, scale_ratio: mode.ratio().unwrap_or(1.0), baked_stroke_scale: 1.0,
                 o: o * hairline_alpha,
                 base_own: 1.0, hairline_alpha, effective_opacity, base_opacity,
                 draw: p.draw,
@@ -344,25 +342,41 @@ impl RuntimeCore {
             } else {
                 r
             };
-            clip = axes.intersect(clip, rs);
-            let allow_sfb = !skip_paint && !in_cache && effective_opacity > 0.001 && o > 0.001;
-            let (own, origin) = self.resolve_scroll_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3], clip, rounded, allow_sfb, &mut pass.layers);
-            inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
+            let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
+            let allow_sfb = allow_layer && !in_cache;
+            self.apply_child_clip_fade(
+                i, [r[0], r[1], w, h], axes, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3],
+                false, allow_layer, allow_sfb, rounded,
+                (&mut clip, &mut fade, &mut fade_origin), &mut pass.layers,
+            );
         } else if n.collapsing() {
             clip = intersect(r, clip);
         }
-        let n = &self.tree.nodes[i];
         let mask = self.paint.row_mask.get(i).copied().unwrap_or(-1.0);
         if mask >= 0.0 {
-            clip[3] = clip[3].min(r[3]);
-            if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
+            let mut next_clip = clip;
+            next_clip[3] = next_clip[3].min(r[3]);
+            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i).then(|| {
                 let inset = self.fold_lift_clip_top(i);
-                let top = if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] };
-                clip[1] = clip[1].max(top);
+                if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] }
+            });
+            if let Some(top) = lift_top {
+                next_clip[1] = next_clip[1].max(top);
             }
-            inherit_fade(&mut fade, &mut fade_origin, clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
+            let fea = [0.0, 0.0, 0.0, self.growth_feather(i)];
+            let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
+            let isolated = self.maybe_isolate_mixed_fade_layer(
+                i, [r[0], r[1], w, h], allow_layer, next_clip, r, fea,
+                (&mut clip, &mut fade, &mut fade_origin), &mut pass.layers,
+            );
+            clip = next_clip;
+            if (isolated & (1u8 << 3)) != 0 {
+                clip[3] = r[3];
+            }
+            inherit_fade(&mut fade, &mut fade_origin, clip, r, fea);
         }
 
+        let n = &self.tree.nodes[i];
         let mut dy = pinh.dy;
         let mut next_rigid = pinh.rigid;
         let mut next_cold = pcold;
@@ -390,7 +404,7 @@ impl RuntimeCore {
             (
                 if has_cover { ScaleMotion::Moving } else { scale_motion },
                 pinh.held_moving() || has_cover,
-                pinh.scale_tracked() && !has_cover,
+                pinh.scale_tracked() && !has_cover && screen_fit == pose::ScreenFit::Scaled,
             )
         } else {
             (ScaleMotion::Still, false, false)
@@ -403,7 +417,7 @@ impl RuntimeCore {
             dy += rect_pt[1] - p.rect.y - pinh.dy + c[1] / k;
             (scale, anchor, anchor_to) = (k, [rect_pt[0], rect_pt[1]], [rect_pt[0], rect_pt[1]]);
             cover_offset = [dx - plain[0], dy - plain[1]];
-            outer = Some([pinh.clip, pcold.fade, pcold.fade_origin]);
+            outer = Some([pinh_clips.0, pcold.fade, pcold.fade_origin]);
         }
         let full_clip = intersect(hit_clip, clip);
         inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
@@ -416,6 +430,7 @@ impl RuntimeCore {
         (next_cold.first_fade, next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (kids_fade, hit_fade, hit_origin, fade, fade_origin);
         (next_cold.rounded, next_cold.outer, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.brightness, next_cold.color_matrix) = (rounded, outer, anchor, anchor_to, blur, eff_brightness, eff_color_matrix);
         (next_cold.cover, next_cold.pressed, next_cold.press_to, next_cold.snap_parent, next_cold.screen_units) = (cover_offset, pressed, press_to, None, screen_units);
+        let clip_id = self.paint.store_inh_clips(if is_sub_root { inh::CLIP_DEFAULT } else { parent_clip_id }, full_clip, clip, &mut next_cold);
         let cold_idx = self.paint.store_inh_cold(if is_sub_root { 0 } else { parent_cold }, next_cold);
         self.paint.inh_scratch[i] = Inh {
             opacity: effective_opacity,
@@ -424,8 +439,6 @@ impl RuntimeCore {
             scale,
             dx,
             dy,
-            clip: full_clip,
-            paint_clip: clip,
             group,
             mark,
             turn: turn_index,
@@ -442,6 +455,7 @@ impl RuntimeCore {
                 pinh.snap_steps(),
                 pinh.snap_shifted(),
             ),
+            clip_id,
         };
         Ok(())
     }

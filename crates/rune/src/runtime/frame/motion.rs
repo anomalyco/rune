@@ -314,6 +314,9 @@ impl RuntimeCore {
             self.check_resting_raster();
         }
         if let Some(at) = waits { self.wake_for_motion(at); }
+        if !animating && let Some(at) = self.slack_hold_wake_at() {
+            self.wake_for_motion(at);
+        }
         if reveals && self.reveal_fps() > 0.0 {
             if animating {
                 sources |= AnimSource::REVEAL;

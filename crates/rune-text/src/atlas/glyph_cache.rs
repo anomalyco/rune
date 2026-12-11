@@ -30,12 +30,12 @@ const ENTRY_BYTES: usize = 1 << 20;
 /// `Rc<Layout>` is only held by the stale layout cache (`strong_count() == 1`).
 const SOFT_TRIM_STALE_FRAMES: u64 = 120;
 /// Frames since last paint before active soft trim evicts an offscreen entry even while its
-/// `Rc<Layout>` is still held by a mounted/memoized node (`~3.6 s` at 165 Hz).
-const MOUNTED_COLD_FRAMES: u64 = 600;
+/// `Rc<Layout>` is still held by a mounted/memoized node (`~1.5 s` at 120 Hz / `~1.1 s` at 165 Hz).
+const MOUNTED_COLD_FRAMES: u64 = 180;
 /// Soft active byte ceiling during `GlyphCache::trim_with(false, ...)`: if surviving entries
 /// still exceed this after age-based eviction, LRU entries older than `SOFT_TRIM_STALE_FRAMES`
 /// are evicted down to this budget.
-const ACTIVE_SOFT_BYTES: usize = 1536 << 10;
+const ACTIVE_SOFT_BYTES: usize = 512 << 10;
 /// A line not flattened yet.
 const UNFLAT: u32 = u32::MAX;
 
@@ -336,14 +336,17 @@ impl Entry {
                 return false;
             };
             let face = Face::of(&glyph_run, coords);
+            let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
             let at = self.coords.len() as u32;
             self.coords.extend_from_slice(coords);
             self.faces.push((face, at, self.coords.len() as u32));
+            let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
             let mut rel = glyph_run.offset();
-            for g in glyph_run.glyphs() {
+            for (run_gi, g) in glyph_run.glyphs().enumerate() {
                 let byte = table.get(gi).copied().unwrap_or(0);
                 gi += 1;
-                self.push_glyph(g.id, rel, g.x, g.y, byte, face_idx);
+                let gy = mark_ys.as_ref().and_then(|ys| ys.get(run_gi).copied()).unwrap_or(g.y);
+                self.push_glyph(g.id, rel, g.x + shift_x, gy, byte, face_idx);
                 rel += g.advance;
             }
         }

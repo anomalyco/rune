@@ -118,26 +118,41 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let inp = n.input.as_ref()?;
         let e = &inp.edit;
-        if !inp.spellcheck || e.is_secure() || read_only || e.preedit().is_some() || departing { return None; }
+        if !inp.spellcheck || e.is_secure() || self.tree.node_is_secure(i) || read_only || e.preedit().is_some() || departing { return None; }
         // Windows, Linux and the web check word by word, so the paragraphs shown are
         // checked alone: a 20,000-line draft hashes and walks only what's on screen.
         // macOS finds each text's language from the whole of it.
+        let (shown_disp_a, shown_disp_b) = n
+            .elided
+            .map_or((shown_a, shown_b), |el| el.content_span(shown_a, shown_b));
         let (from, to) = if e.has_display_transforms() {
-            (e.model_index_start(shown_a).min(e.text.len()), e.model_index(shown_b).min(e.text.len()))
+            (e.model_index_start(shown_disp_a).min(e.text.len()), e.model_index(shown_disp_b).min(e.text.len()))
         } else {
-            (shown_a.min(e.text.len()), shown_b.min(e.text.len()))
+            (shown_disp_a.min(e.text.len()), shown_disp_b.min(e.text.len()))
         };
         let slice = e.text.get(from..to);
-        let found: std::rc::Rc<[(usize, usize)]> = if cfg!(any(target_os = "windows", all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))
-            && (from > 0 || to < e.text.len())
-            && let Some(sub) = slice
-        {
-            crate::spell::misspelled(sub, Some(self.frame.live.waker()))
-                .iter()
-                .map(|&(a, b)| (a + from, b + from))
-                .collect()
+        let found: std::rc::Rc<[(usize, usize)]> = if inp.is_spellcheck_slice_fully_skipped(from, to) {
+            std::rc::Rc::from([])
         } else {
-            crate::spell::misspelled(&e.text, Some(self.frame.live.waker()))
+            let raw: std::rc::Rc<[(usize, usize)]> = if cfg!(any(target_os = "windows", all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))
+                && (from > 0 || to < e.text.len())
+                && let Some(sub) = slice
+            {
+                crate::spell::misspelled(sub, Some(self.frame.live.waker()))
+                    .iter()
+                    .map(|&(a, b)| (a + from, b + from))
+                    .collect()
+            } else {
+                crate::spell::misspelled(&e.text, Some(self.frame.live.waker()))
+            };
+            if !inp.spellcheck_skip.is_empty() || !e.is_plain() {
+                raw.iter()
+                    .copied()
+                    .filter(|&(a, b)| !inp.is_spellcheck_skipped(a, b))
+                    .collect()
+            } else {
+                raw
+            }
         };
         // The word typing left the caret in waits unmarked until the pause ends (`spell::pause`).
         // Typing shows in the paragraphs shown, the caret's among them.
@@ -250,12 +265,17 @@ impl RuntimeCore {
             }
         }
         if e.focused && !departing {
+            let (instances, sel_rects, extra_carets) = (
+                &mut self.instances,
+                &mut self.paint.selection_rect_indices,
+                &mut self.paint.extra_carets_scratch,
+            );
             if let Some((da, db, c)) = Self::collect_field_selections_and_carets(
                 n, shown_bytes, origin, r[0], tk, s, gliding, window_focused, input_caret,
-                &mut leaf.caret, &mut self.paint.extra_carets_scratch,
+                &mut leaf.caret, extra_carets,
                 |flow, highlight, sa, sb| {
                     selectable::push_field_selection(
-                        &mut self.instances, flow, sa, sb, origin, tk, premul(highlight, o, srgb), s, clip, fade,
+                        instances, sel_rects, flow, sa, sb, origin, tk, premul(highlight, o, srgb), s, clip, fade,
                     );
                 },
             ) {
@@ -266,19 +286,17 @@ impl RuntimeCore {
             // read apart, as Chromium draws them (`CompositionMarkerPainter`).
             if e.preedit().is_some() {
                 let pa = e.display_preedit_start();
+                let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
                 for clause in e.preedit_clauses() {
                     let (a, b, thick) = (pa + clause.range().start, pa + clause.range().end, if clause.is_target() { 2.0 } else { 1.0 });
                     for (bb, _) in flow.range_boxes(a, b, false) {
                         let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
-                        let inset = if x1 - x0 > 4.0 * s { s } else { 0.0 };
+                        let inset = if !is_custom && x1 - x0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
-                        self.instances.push(rect_inst(
-                            [x0 + inset, origin[1] + bb.y1 as f32 * tk - h, x1 - x0 - 2.0 * inset, h],
-                            premul(color, o, srgb),
-                            0.0,
-                            clip,
-                            fade,
-                        ));
+                        let rect = [x0 + inset, origin[1] + bb.y1 as f32 * tk - h, (x1 - x0 - 2.0 * inset).max(0.0), h];
+                        if rect[2] > 0.0 {
+                            self.instances.push(rect_inst(rect, premul(color, o, srgb), 0.0, clip, fade));
+                        }
                     }
                 }
             }
@@ -291,14 +309,17 @@ impl RuntimeCore {
             let color = premul(SPELLING, o, srgb);
             for &(a, b) in found.iter().filter(|&&(a, b)| caret.is_none_or(|c| c < a || c > b)) {
                 let (da, db) = e.display_selection_range(a, b);
-                if da >= db || db < shown_a || da > shown_b {
-                    continue;
-                }
-                for (bb, baseline) in flow.range_boxes(da, db, false) {
-                    // Its top a point under the baseline, as Chromium's.
-                    let top = origin[1] + (baseline + s) * tk;
-                    let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
-                    push_spelling_marker(&mut self.instances, x0, x1, top, s * tk, color, clip, fade);
+                let parts = n.elided.map_or([Some((da, db)), None], |el| el.visible_parts(da, db));
+                for (pa, pb) in parts.into_iter().flatten() {
+                    if pa >= pb || pb < shown_a || pa > shown_b {
+                        continue;
+                    }
+                    for (bb, baseline) in flow.range_boxes(pa, pb, false) {
+                        // Its top a point under the baseline, as Chromium's.
+                        let top = origin[1] + (baseline + s) * tk;
+                        let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                        push_spelling_marker(&mut self.instances, x0, x1, top, s * tk, color, clip, fade);
+                    }
                 }
             }
         }
@@ -324,7 +345,19 @@ impl RuntimeCore {
         let fill = premul(highlight, o, srgb);
         for &(_, a, b) in mark_ranges.iter().filter(|m| m.0 == i) {
             let map = |a, b| n.elided.map_or((a, b), |e| e.range(a, b));
-            text_marks::push_mark(&mut self.instances, flow, spec.display_str(n.input.as_deref()), (a, b), map, base_origin, tk, fill, clip, fade);
+            text_marks::push_mark(
+                &mut self.instances,
+                &mut self.paint.selection_rect_indices,
+                flow,
+                spec.display_str(n.input.as_deref()),
+                (a, b),
+                map,
+                base_origin,
+                tk,
+                fill,
+                clip,
+                fade,
+            );
         }
         if let Some((a, b)) = selectable::range_in(sel_ranges, i) {
             let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
@@ -335,6 +368,7 @@ impl RuntimeCore {
                 .map_or((spec.cold.selection, None), |st| st.pick(self.caret_window_focused()));
             selectable::push_selection(
                 &mut self.instances,
+                &mut self.paint.selection_rect_indices,
                 flow,
                 a,
                 b,

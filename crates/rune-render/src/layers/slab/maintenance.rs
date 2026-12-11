@@ -1,4 +1,4 @@
-//! Native-only compaction of [`LayerSlabs`]: lowering spare slots, shrinking oversized GPU slabs
+//! Compaction of [`LayerSlabs`]: lowering spare slots, shrinking oversized GPU slabs
 //! with hysteresis, and re-uploading the surviving CPU mirror bytes afterwards.
 
 use std::cmp::Reverse;

@@ -192,7 +192,7 @@ impl RuntimeCore {
             if order.is_empty() {
                 i
             } else {
-                order.iter().position(|&idx| idx == i).unwrap_or(i)
+                order.iter().position(|&idx| idx as usize == i).unwrap_or(i)
             }
         };
         let mut best: Option<(usize, i32, bool, usize)> = None;
@@ -668,7 +668,7 @@ impl RuntimeCore {
         }
         if self.tree.nodes[i].input.is_none()
             && !self.is_caret_browsing_node(&self.tree.nodes[i])
-            && !(self.pageable(i) && matches!(ev.key, Key::Up | Key::Down))
+            && !self.scroller_owns_arrow(i, &ev.key)
             && self.directional_focus_key(app, ev, i, layer_scope, tx)
         {
             tx.local_only = true;

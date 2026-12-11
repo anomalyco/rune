@@ -9,8 +9,8 @@ use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLDrawable};
 use objc2::runtime::ProtocolObject;
 use wgpu::custom::*;
 
-use crate::lazy_init::{Event, SubresourceRange};
-use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, is_full_mip, place, replace_texture, zero_shared_texture};
+use crate::lazy_init::{Effect, Event};
+use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, copy_range, is_full_mip, place, replace_texture, zero_shared_subresource};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture};
 use super::submit::{Callback, FrameEntry, Held, Keep, Pending};
 use super::surface::MetalOutput;
@@ -83,26 +83,23 @@ impl QueueInterface for MetalQueue {
             && texture.wait_idle(&self.0)
         {
             if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
-                let range = if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
-                    SubresourceRange {
-                        base_mip: dst.mip_level,
-                        mips: 1,
-                        base_layer: dst.origin.z,
-                        layers: size.depth_or_array_layers,
-                    }
+                let range = copy_range(&texture, dst.mip_level, dst.origin, size);
+                let event = if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
+                    Event::WriteFull(range)
                 } else {
-                    zero_shared_texture(&texture);
-                    SubresourceRange {
-                        base_mip: 0,
-                        mips: texture.mips,
-                        base_layer: 0,
-                        layers: texture.layers,
-                    }
+                    Event::WritePartial(range)
                 };
-                let effects = lazy.step(Event::WriteFull(range));
-                debug_assert!(effects.is_empty());
+                lazy.step_with(event, |effects| {
+                    for effect in effects {
+                        if let Effect::ClearSubresource(sub) = effect {
+                            zero_shared_subresource(&self.0, &texture, sub);
+                        }
+                    }
+                    replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
+                });
+            } else {
+                replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
             }
-            replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
             return;
         }
         let data = &data[span.bytes()];
@@ -127,20 +124,6 @@ impl QueueInterface for MetalQueue {
         } else {
             data
         };
-        if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
-            let range = SubresourceRange {
-                base_mip: dst.mip_level,
-                mips: 1,
-                base_layer: dst.origin.z,
-                layers: size.depth_or_array_layers,
-            };
-            let event = if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
-                Event::WriteFull(range)
-            } else {
-                Event::WritePartial(range)
-            };
-            self.0.clear_effects(&texture, lazy.step(event));
-        }
         let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")) else {
             self.0.report(
                 wgpu::ErrorFilter::OutOfMemory,
@@ -148,6 +131,18 @@ impl QueueInterface for MetalQueue {
             );
             return;
         };
+        if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
+            let range = copy_range(&texture, dst.mip_level, dst.origin, size);
+            if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
+                let effects = lazy.step(Event::WriteFull(range));
+                debug_assert!(effects.is_empty());
+            } else {
+                let needed = lazy.uninit_in(range);
+                if !needed.is_empty() {
+                    self.0.lazy_clear_subresources(&texture, &needed);
+                }
+            }
+        }
         let staging = Arc::new(staging);
         let uses = texture.uses.clone();
         self.0.upload(
@@ -164,10 +159,13 @@ impl QueueInterface for MetalQueue {
             self.0.commit_clears(&mut st);
             self.0.commit_uploads(&mut st);
             for buffer in command_buffers {
-                let Some(recorded) = buffer.as_custom::<MetalCommandBuffer>().and_then(MetalCommandBuffer::take) else { continue };
+                let Some(mut recorded) = buffer.as_custom::<MetalCommandBuffer>().and_then(MetalCommandBuffer::take) else { continue };
                 self.0.flush_held(&mut st);
                 let drawable = recorded.drawable;
                 let has_external_wait = recorded.has_external_wait;
+                self.0.prepare_pending_cpu_zeroes(&mut st, recorded.take_pending_cpu_zeroes());
+                recorded.commit_pending_inits();
+                recorded.commit_pending_discards();
                 let (cb, keep) = recorded.close();
                 st.last += 1;
                 let value = st.last;

@@ -376,7 +376,18 @@ impl LoopTrack {
     /// A finite track that cooled mid-play carries on from where its phase had reached; one
     /// that played out stays `Done` and does not replay.
     pub fn enabled(&mut self, enabled: bool, now: f64) {
-        self.amplitude.animate_to(if enabled { 1.0 } else { 0.0 }, Spring::new(0.18, 0.0), now);
+        self.set_enabled(enabled, now, false);
+    }
+    /// [`Self::enabled`], snapping the amplitude envelope immediately when `snap` is `true`
+    /// (for Reduce Motion and instant/settled commits so cooling never leaks a `0.18 s` spring
+    /// or freezes mid-pose when loop wakes are suppressed).
+    pub fn set_enabled(&mut self, enabled: bool, now: f64, snap: bool) {
+        let target = if enabled { 1.0 } else { 0.0 };
+        if snap {
+            self.amplitude.set(target);
+        } else {
+            self.amplitude.animate_to(target, Spring::new(0.18, 0.0), now);
+        }
     }
     /// Moves the track onto a clock reading `delta` more, at the same place.
     pub fn shift(&mut self, delta: f64) {

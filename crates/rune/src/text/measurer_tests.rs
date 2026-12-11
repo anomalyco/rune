@@ -743,3 +743,46 @@ fn custom_text_mixed_bidi_link_does_not_activate_on_unlinked_middle_clusters() {
     }
     assert_eq!(rt.state.clicked, vec!["https://example.com/bidi", "https://example.com/bidi"]);
 }
+
+#[test]
+fn custom_measurer_declines_fixed_rtl_so_nowrap_aligns_right() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(200.0, 80.0)
+            .child(text("123").key("rtl_digits").font(style).w_full().nowrap().dir(crate::Direction::Rtl))
+            .child(text("123").key("ltr_digits").font(style).w_full().nowrap().dir(crate::Direction::Ltr))
+    }
+
+    let measurer = Rc::new(MockGridMeasurer {
+        cell_w: Rc::new(Cell::new(10.0)),
+        line_h: 20.0,
+        decline_rtl: false,
+        seen: Rc::new(RefCell::new(Vec::new())),
+    });
+    let ts_custom = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(measurer));
+    let ts_base = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
+    let mut rt = Runtime::with_text((), view, (200.0, 80.0), Env::new(true, 1.0), ts_custom);
+    let mut base = Runtime::with_text((), view, (200.0, 80.0), Env::new(true, 1.0), ts_base);
+    let snap = rt.frame_snapshot(0.0).snapshot;
+    let base_snap = base.frame_snapshot(0.0).snapshot;
+
+    let node_of = |key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+    assert!(matches!(node_of("rtl_digits").text_layout(), Some(TextLayout::Single(_))));
+    assert!(matches!(node_of("ltr_digits").text_layout(), Some(TextLayout::Custom(_))));
+
+    let origin_x = |s: &crate::FrameSnapshot, key: &str| -> f32 {
+        s.commands
+            .iter()
+            .find_map(|c| match c {
+                crate::PaintCommand::Text(r) if r.key.as_deref() == Some(key) => Some(r.baseline_origin[0]),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text run for {key}"))
+    };
+    let rtl_x = origin_x(&snap, "rtl_digits");
+    let base_rtl_x = origin_x(&base_snap, "rtl_digits");
+    assert!(rtl_x > 100.0, "fixed RTL nowrap text must right-align, got x={rtl_x}");
+    assert!((rtl_x - base_rtl_x).abs() <= 1e-2, "RTL x={rtl_x} should match Parley baseline {base_rtl_x}");
+    assert!(origin_x(&snap, "ltr_digits") < 1.0, "fixed LTR text must stay left-aligned");
+}

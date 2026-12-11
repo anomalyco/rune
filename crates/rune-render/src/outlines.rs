@@ -135,10 +135,7 @@ impl Renderer {
                 || (store.used_len() == store.gpu_uploaded_texels()
                     && store.cpu_texel_bytes() == 0))
         {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.uploads.outline_used_rows = rows;
-            }
+            self.uploads.outline_used_rows = rows;
             return false;
         }
         let mut mutated = false;
@@ -178,10 +175,7 @@ impl Renderer {
             self.rebind_all(device);
             mutated = true;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.uploads.outline_used_rows = rows;
-        }
+        self.uploads.outline_used_rows = rows;
         let variant::Uber::Windfoil { outlines, .. } = &self.uber else { return mutated };
         store.drain_dirty_rects(|x, y, w, h, bytes| {
             mutated = true;
@@ -194,7 +188,6 @@ impl Renderer {
     /// `trim_unused`) when `OutlineStore::rows()` has dropped to `0` (all backends, zero
     /// `COPY_SRC`) or below `height / 4` (non-Apple `GPU_OUTLINE_BACKING`, copying live rows
     /// `0..used_rows` GPU-to-GPU before rebinding).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_idle_outlines(&mut self) -> bool {
         let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else {
             return false;
@@ -248,17 +241,16 @@ impl Renderer {
     /// Syncs the last-seen [`rune_text::outline::OutlineStore::rows`] count before idle trim
     /// (`trim_unused` / `give_back`) so [`Self::shrink_idle_outlines`] immediately reclaims a
     /// settled outline store released during `TextSystem::trim_unused` or `TextSystem::rest`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn sync_outline_used_rows(&mut self, rows: u32) {
         self.uploads.outline_used_rows = rows;
     }
 
     /// Shrinks oversized glyph atlas pages and idle Windfoil outline textures during `trim_unused`
     /// and `give_back`, refreshing live layer bindings and releasing stale spare views.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_idle_text_textures(&mut self) {
         self.shrink_oversized_glyph_atlas();
         self.shrink_idle_outlines();
+        #[cfg(not(target_arch = "wasm32"))]
         self.trim_damage_unused();
     }
 
@@ -286,7 +278,8 @@ impl Renderer {
         }
         for page in 0..self.images.len() {
             let Some((texture, _)) = &self.images[page] else { continue };
-            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None);
+            let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
+            let bind = Self::image_bind_group_mip(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None, mip);
             if let Some(slot) = &mut self.images[page] { slot.1 = bind; }
         }
         self.disarm_pose();

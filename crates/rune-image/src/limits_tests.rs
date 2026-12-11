@@ -11,15 +11,36 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(def.max_alloc(), MAX_ALLOC);
     assert_eq!(def.stream_animations_over(), None);
     assert!(!def.first_frame_only());
+    assert!(def.mips());
+    assert!(!def.gpu_only());
     assert!(def.is_default());
 
     let first_only = ImageLimits::new().with_first_frame_only(true);
     assert!(first_only.first_frame_only());
     assert!(!first_only.is_default());
     assert!(first_only.for_source_decode().first_frame_only());
+    assert!(first_only.for_probe().first_frame_only());
     assert!(first_only.for_web_scaled_preflight().first_frame_only());
     assert_eq!(first_only.with_first_frame_only(false), def);
     assert!(first_only.with_first_frame_only(false).is_default());
+
+    let no_mips = ImageLimits::new().with_mips(false);
+    assert!(!no_mips.mips());
+    assert!(!no_mips.is_default());
+    assert!(!no_mips.for_source_decode().mips());
+    assert!(!no_mips.for_probe().mips());
+    assert!(!no_mips.for_web_scaled_preflight().mips());
+    assert_eq!(no_mips.with_mips(true), def);
+    assert!(no_mips.with_mips(true).is_default());
+
+    let gpu_only = ImageLimits::new().with_gpu_only(true);
+    assert!(gpu_only.gpu_only());
+    assert!(!gpu_only.is_default());
+    assert!(gpu_only.for_source_decode().gpu_only());
+    assert!(gpu_only.for_probe().gpu_only());
+    assert!(gpu_only.for_web_scaled_preflight().gpu_only());
+    assert_eq!(gpu_only.with_gpu_only(false), def);
+    assert!(gpu_only.with_gpu_only(false).is_default());
 
     let stream_zero = ImageLimits::new().with_stream_animations_over(0);
     assert_eq!(stream_zero.stream_animations_over(), Some(0));

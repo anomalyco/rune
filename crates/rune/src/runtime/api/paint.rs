@@ -32,6 +32,7 @@ pub struct PaintBuffers<'a> {
     /// Per-instance `El::mark` values aligned with `instances` when `Runtime::track_marks` is set.
     pub marks: &'a [u32],
     /// Native surface placements emitted for the current frame (`Runtime::surfaces`).
+    #[cfg(feature = "media")]
     pub surfaces: &'a [crate::native_surface::SurfaceDraw],
     /// Glyph atlas for uploading newly shaped or rasterized glyphs (`Runtime::text.atlas`).
     pub atlas: &'a mut crate::text::Atlas,
@@ -53,6 +54,7 @@ impl RuntimeCore {
     }
 
     /// Native surface placements emitted for the current frame.
+    #[cfg(feature = "media")]
     #[inline(always)]
     pub(crate) fn surfaces(&self) -> &[crate::native_surface::SurfaceDraw] {
         &self.surfaces
@@ -64,6 +66,7 @@ impl RuntimeCore {
         PaintBuffers {
             instances: &self.instances,
             marks: &self.marks,
+            #[cfg(feature = "media")]
             surfaces: &self.surfaces,
             atlas: &mut self.text.atlas,
             images: &mut self.images,
@@ -93,6 +96,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Native surface placements emitted for the current frame (`Runtime::surfaces`).
+    #[cfg(feature = "media")]
     #[inline(always)]
     pub fn surfaces(&self) -> &[crate::native_surface::SurfaceDraw] {
         self.core().surfaces()

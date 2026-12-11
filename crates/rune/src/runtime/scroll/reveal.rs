@@ -218,6 +218,7 @@ impl RuntimeCore {
             {
                 // A long trip cuts to a couple of viewports out first, as `Tx::scroll_to` does.
                 let end = st.offset.clamp(0.0, st.max);
+                st.drop_slack_away_from_end(end);
                 let reach = scroll_bottom::GLIDE_REACH * viewport;
                 let before = st.offset;
                 st.offset = start.clamp(end - reach, end + reach);
@@ -342,6 +343,9 @@ impl RuntimeCore {
         let at_end = !detach && g.stick && (pinned || est_end >= g.max - 0.5) && laid_to >= laid_max - 0.5;
         let launch = start.clamp(est_end - reach, est_end + reach).clamp(0.0, g.max);
 
+        if r.unless_visible {
+            self.scroll.requests.step(requests::Event::CancelViewport { viewport: &g.path });
+        }
         self.scroll.requests.step(requests::Event::Arrive(requests::Request::Reveal(sticky::Reveal {
             scope: r.scope.clone(),
             key: r.key.clone(),
@@ -366,6 +370,7 @@ impl RuntimeCore {
                 if !detach { st.let_down = false; }
                 st.snap.clear_axis(false);
                 let before = st.offset;
+                st.drop_slack_away_from_end(estimated_end.min(launch));
                 st.offset = launch;
                 let aim = if detached { GlideTo::OffsetDetached(estimated_end) } else { GlideTo::Offset(estimated_end) };
                 st.mode = st.mode.to_glide(
@@ -452,6 +457,7 @@ impl RuntimeCore {
                 match effect {
                     GlideRevealEffect::Retarget { target_offset, detached } => {
                         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                            st.drop_slack_away_from_end(target_offset);
                             let v0 = st.glide().unwrap_or(0.0);
                             let aim = if detached { GlideTo::OffsetDetached(target_offset) } else { GlideTo::Offset(target_offset) };
                             st.mode = st.mode.to_glide(scroll_offset::retarget_v(st.glide_spring(), st.offset, v0, target_offset), aim);
@@ -605,11 +611,10 @@ impl RuntimeCore {
             let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) else { return (false, None) };
             let was = first.then_some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
             scroll.max = g.max;
-            if first {
-                if detach { scroll.release_pin(); } else { scroll.halt(); }
-            }
             // Only test visibility on the initial mounted placement so an unmounted row temporarily
             // brought into view on pass 0 is still centred on its measured highlight in pass 1.
+            // Check before `scroll.halt()` so an already-visible `unless_visible` reveal never
+            // kills an active momentum coast or glide.
             if r.unless_visible && first && !g.estimated {
                 let reveal_to = scroll_edge::reveal(scroll.offset, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, scroll.max);
                 if (reveal_to - scroll.offset).abs() <= 0.5 {
@@ -618,9 +623,15 @@ impl RuntimeCore {
                     return (false, was);
                 }
             }
-            if first && !detach { scroll.let_down = false; }
+            if first {
+                if detach { scroll.release_pin(); } else { scroll.halt(); }
+                if !detach { scroll.let_down = false; }
+            }
             (was, scroll.offset, scroll.pinned())
         };
+        if first && r.unless_visible {
+            self.scroll.requests.step(requests::Event::CancelViewport { viewport: &g.path });
+        }
         let raw_offset = place(center, cur, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
         let offset = if g.estimated {
             if let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) {
@@ -645,6 +656,7 @@ impl RuntimeCore {
         match effect {
             requests::Effect::Move(to) => {
                 let before = scroll.offset;
+                scroll.drop_slack_away_from_end(to);
                 scroll.offset = to;
                 scroll.mode = scroll.mode.to_rest();
                 if detach && scroll.offset >= scroll.max - 0.5 { scroll.let_down = true; }
@@ -652,6 +664,7 @@ impl RuntimeCore {
                 if (scroll.offset - before).abs() > 1e-6 { scroll.note_source(crate::ScrollSource::Programmatic); }
             }
             requests::Effect::Rest => {
+                scroll.drop_slack_away_from_end(scroll.offset);
                 scroll.mode = scroll.mode.to_rest();
                 if detach && scroll.offset >= scroll.max - 0.5 { scroll.let_down = true; }
                 return (false, was);
@@ -666,6 +679,7 @@ impl RuntimeCore {
                 let max = self.scroll_overflow(i).max(0.0);
                 if let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) {
                     scroll.max = max;
+                    scroll.drop_slack_away_from_end(scroll.offset);
                     scroll.mode = scroll.mode.to_rest();
                     if detach && scroll.offset >= scroll.max - 0.5 { scroll.let_down = true; }
                 }

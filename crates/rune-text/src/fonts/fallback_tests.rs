@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{Route, is_emoji, is_keyboard_symbol, is_math_alphanumeric, routes, routes_into};
+use super::{Route, is_emoji, is_keyboard_symbol, is_math_alphanumeric, is_math_operator, is_math_symbol, routes, routes_into};
 
 /// Naive reference implementation over full `text.grapheme_indices(true)` for differential testing.
 fn naive_routes(text: &str) -> Vec<(Range<usize>, Route)> {
@@ -24,7 +24,7 @@ fn naive_routes(text: &str) -> Vec<(Range<usize>, Route)> {
             continue;
         }
         for (j, ch) in g.char_indices() {
-            if is_math_alphanumeric(ch) {
+            if is_math_symbol(ch) {
                 push(i + j..i + j + ch.len_utf8(), Route::Math);
             }
         }
@@ -45,8 +45,8 @@ fn ascii_codepoints_never_trigger_routes() {
             "ASCII byte 0x{b:02X} must not match is_keyboard_symbol"
         );
         assert!(
-            !is_math_alphanumeric(ch),
-            "ASCII byte 0x{b:02X} must not match is_math_alphanumeric"
+            !is_math_alphanumeric(ch) && !is_math_operator(ch),
+            "ASCII byte 0x{b:02X} must not match math predicates"
         );
         assert!(
             routes(s).is_empty(),
@@ -214,4 +214,13 @@ fn routes_into_reuses_buffer_and_clears_previous_results() {
     routes_into("One \u{1F525} and \u{2318}", &mut buf);
     assert_eq!(buf.len(), 2);
     assert_eq!(buf.as_ptr(), ptr_before);
+}
+#[test]
+fn formal_math_operators_route_to_math_without_hijacking_prose_comparisons() {
+    for op in ['∀', '∃', '∈', '∉', '∩', '∪', '⊂', '⊆', '⊕', '⊗', '∇', '≡', '∝', '⊥', '∥', '⌈', '⌉', '⌊', '⌋', '⟨', '⟩'] {
+        let s = op.to_string();
+        assert_eq!(routes(&s), vec![(0..s.len(), Route::Math)], "expected Route::Math for {op:?}");
+    }
+    // Common prose comparisons and arrows stay unrouted so primary UI fonts handle them directly.
+    assert!(routes("Item · next… threshold ≥ 95% and a ≤ b ≠ c → d").is_empty());
 }

@@ -12,6 +12,8 @@
 mod a11y;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
+#[cfg(test)]
+mod capture_exclusion_tests;
 #[cfg(target_os = "android")]
 mod document;
 pub(crate) mod editor;
@@ -34,6 +36,9 @@ mod logcat;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
+pub(crate) mod memory;
+#[cfg(test)]
+mod memory_tests;
 mod page;
 pub(crate) mod perf_hint;
 #[cfg(test)]

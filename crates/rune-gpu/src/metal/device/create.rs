@@ -95,6 +95,7 @@ pub(in crate::metal) fn new(
     );
     let supports_residency_set = probe_residency_set(&device);
     let supports_indirect = crate::features::supports_indirect_first_instance(caps);
+    let supports_bgr10_xr = caps.apple3 && objc2::available!(macos = 11.0, ios = 10.0, tvos = 10.0, visionos = 1.0);
     let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
     let shared = Arc::new(Shared {
         queue,
@@ -106,6 +107,7 @@ pub(in crate::metal) fn new(
         max_color_attachment_bytes_per_sample,
         sample_counts,
         supports_indirect,
+        supports_bgr10_xr,
         device_features: desc.required_features,
         binding_array_limits,
         ray_query_limits,
@@ -121,6 +123,8 @@ pub(in crate::metal) fn new(
         render_pipelines: Arc::default(),
         recording: AtomicUsize::new(0),
         blit_encoders: AtomicU64::new(0),
+        #[cfg(test)]
+        shared_texture_zeros: AtomicU64::new(0),
         has_spares: AtomicBool::new(false),
         spare_stores: Mutex::new(Vec::new()),
         zeros: OnceLock::new(),

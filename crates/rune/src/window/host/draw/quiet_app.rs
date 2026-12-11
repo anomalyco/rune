@@ -123,9 +123,9 @@ impl Host {
         let native_ok = !w.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
         let native_ok = true;
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         let video_ok = !w.native.video_layers.needs_frame();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_ok = true;
         #[cfg(x11)]
         let resize_ok = !w.has_pending_surface_resize();
@@ -146,6 +146,8 @@ impl Host {
             && video_ok
             && resize_ok
             && renderer.srgb_blend() == rt.srgb_blend()
+            && !(self.wide_color_depth != rt.wide_color_depth()
+                && crate::window::is_wide_color_config(&w.config))
             && !rt.animating
             && !rt.has_immediate_wake_pending()
             && w.presented.as_ref().is_some_and(|p| p.matches_surface(surface))
@@ -187,6 +189,8 @@ impl WindowFrame<'_> {
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
             && renderer.srgb_blend() == rt.srgb_blend()
+            && !(self.host.wide_color_depth != rt.wide_color_depth()
+                && crate::window::is_wide_color_config(&l.config))
             && !native_blocking;
         if !base_ok {
             return false;
@@ -202,9 +206,9 @@ impl WindowFrame<'_> {
                 let resize_ok = !l.has_pending_surface_resize();
                 #[cfg(not(x11))]
                 let resize_ok = true;
-                #[cfg(target_os = "windows")]
+                #[cfg(all(target_os = "windows", feature = "media"))]
                 let video_ok = !l.native.video_layers.needs_frame();
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(not(all(target_os = "windows", feature = "media")))]
                 let video_ok = true;
                 l.surface_ok
                     && surface.swap != 0
@@ -237,7 +241,7 @@ impl WindowFrame<'_> {
         if l.has_pending_surface_resize() {
             return false;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if l.native.video_layers.needs_frame() {
             return false;
         }
@@ -263,6 +267,11 @@ impl WindowFrame<'_> {
         };
         #[cfg(not(target_os = "macos"))]
         let next_tick = l.next_tick(now);
+        if self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
+            && crate::window::is_wide_color_config(&l.config)
+        {
+            return false;
+        }
         quiet_frame_unchanged_with(
             &*self.host.app,
             l.presented.as_ref(),

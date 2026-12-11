@@ -2153,10 +2153,10 @@ index 5b79542..fbd7b8b 100644
  
 diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
-index 0000000..ae053e0
+index 0000000..8d2e642
 --- /dev/null
 +++ b/src/long_text.rs
-@@ -0,0 +1,796 @@
+@@ -0,0 +1,944 @@
 +// Rune (vendor/accesskit_macos.patch): a text field too long for its toolkit to publish text
 +// runs (Rune stops at 64 KiB) keeps its text ranges. The toolkit marks such a field by putting its
 +// selection on the field itself, as byte offsets into its value, and publishes a single
@@ -2352,17 +2352,143 @@ index 0000000..ae053e0
 +    drawn_state(node, text).lines
 +}
 +
-+fn bands(drawn: &[DrawnLine]) -> Vec<Band> {
-+    let mut out: Vec<Band> = Vec::new();
-+    for (idx, d) in drawn.iter().enumerate() {
-+        if let Some(last) = out.last_mut()
-+            && last.end == d.start
++fn continues_prev(drawn: &[DrawnLine], k: usize) -> bool {
++    k > 0
++        && drawn[k].node.data().previous_on_line().is_some()
++        && drawn[k - 1].end == drawn[k].start
++}
++
++fn continues_next(drawn: &[DrawnLine], k: usize) -> bool {
++    k + 1 < drawn.len()
++        && drawn[k].node.data().next_on_line().is_some()
++        && drawn[k + 1].start == drawn[k].end
++}
++
++/// Visual-line byte spans `(start, end)` formed by merging adjacent `DrawnLine` segments linked
++/// by `previous_on_line`/`next_on_line` (e.g. a visual line split at spelling boundaries).
++fn visual_lines(drawn: &[DrawnLine]) -> Vec<(usize, usize)> {
++    let mut out: Vec<(usize, usize)> = Vec::with_capacity(drawn.len());
++    for (k, d) in drawn.iter().enumerate() {
++        if continues_prev(drawn, k)
++            && let Some(last) = out.last_mut()
 +        {
-+            last.end = d.end;
++            last.1 = d.end;
++        } else {
++            out.push((d.start, d.end));
++        }
++    }
++    out
++}
++
++/// Merged contiguous UTF-8 byte spans of drawn segments marked `is_spelling_error()`.
++pub(crate) fn spelling_spans(drawn: &[DrawnLine]) -> Vec<(usize, usize)> {
++    let mut out: Vec<(usize, usize)> = Vec::new();
++    for d in drawn {
++        if d.start < d.end && d.node.data().is_spelling_error() {
++            if let Some(last) = out.last_mut()
++                && last.1 == d.start
++            {
++                last.1 = d.end;
++            } else {
++                out.push((d.start, d.end));
++            }
++        }
++    }
++    out
++}
++
++/// Contiguous `(start, end, is_spelling_error)` UTF-8 byte span containing byte offset `at`.
++pub(crate) fn spelling_run_at(
++    drawn: &[DrawnLine],
++    text_len: usize,
++    at: usize,
++) -> (usize, usize, bool) {
++    let at = at.min(text_len);
++    let spans = spelling_spans(drawn);
++    if spans.is_empty() {
++        return (0, text_len, false);
++    }
++    if at == text_len {
++        if let Some(&(ea, eb)) = spans.last() {
++            if eb == text_len {
++                return (ea, eb, true);
++            }
++            return (eb, text_len, false);
++        }
++        return (0, text_len, false);
++    }
++    let idx = spans.partition_point(|&(_, eb)| eb <= at);
++    if let Some(&(ea, eb)) = spans.get(idx)
++        && ea <= at
++    {
++        return (ea, eb, true);
++    }
++    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
++    let end = spans.get(idx).map_or(text_len, |&(ea, _)| ea);
++    (start, end, false)
++}
++
++/// Spelling state across byte range `a..b` (or at degenerate caret `a == b`):
++/// `Some(true)` = all misspelled, `Some(false)` = all clean, `None` = mixed.
++pub(crate) fn spelling_in_range(
++    drawn: &[DrawnLine],
++    text_len: usize,
++    a: usize,
++    b: usize,
++) -> Option<bool> {
++    let (a, b) = (a.min(b).min(text_len), a.max(b).min(text_len));
++    if a == b {
++        return Some(spelling_run_at(drawn, text_len, a).2);
++    }
++    let spans = spelling_spans(drawn);
++    let mut has_err = false;
++    let mut has_clean = false;
++    let mut cursor = a;
++    for (ea, eb) in spans {
++        let ov_start = cursor.max(a.max(ea));
++        let ov_end = b.min(eb);
++        if ov_start >= ov_end {
++            continue;
++        }
++        if ov_start > cursor {
++            has_clean = true;
++        }
++        has_err = true;
++        cursor = ov_end;
++        if has_err && has_clean {
++            return None;
++        }
++    }
++    if cursor < b {
++        has_clean = true;
++    }
++    if has_err && has_clean {
++        None
++    } else {
++        Some(has_err)
++    }
++}
++
++/// Whether byte `at` sits at the end of a non-empty drawn visual line (ignoring internal
++/// spelling-run splits on the same visual line).
++pub(crate) fn is_visual_line_end(drawn: &[DrawnLine], at: usize) -> bool {
++    drawn
++        .iter()
++        .enumerate()
++        .any(|(k, d)| d.end == at && d.start < at && !continues_next(drawn, k))
++}
++
++fn bands(vlines: &[(usize, usize)]) -> Vec<Band> {
++    let mut out: Vec<Band> = Vec::new();
++    for (idx, &(start, end)) in vlines.iter().enumerate() {
++        if let Some(last) = out.last_mut()
++            && last.end == start
++        {
++            last.end = end;
 +            last.count += 1;
 +            continue;
 +        }
-+        out.push(Band { start: d.start, end: d.end, first: idx, count: 1 });
++        out.push(Band { start, end, first: idx, count: 1 });
 +    }
 +    out
 +}
@@ -2449,9 +2575,15 @@ index 0000000..ae053e0
 +    }
 +    if a == b {
 +        if state.upstream_caret && a == state.caret_byte {
-+            if let Some(d) = drawn
++            if let Some((_, d)) = drawn
 +                .iter()
-+                .find(|d| a == d.end && d.start < d.end && !line_is_hard_end(text, d.end))
++                .enumerate()
++                .find(|&(k, d)| {
++                    a == d.end
++                        && d.start < d.end
++                        && !continues_next(drawn, k)
++                        && !line_is_hard_end(text, d.end)
++                })
 +                && let Some(mut rect) = d.node.data().bounds()
 +            {
 +                let x = caret_x_in_line(&d.node, a - d.start, true);
@@ -2508,12 +2640,28 @@ index 0000000..ae053e0
 +    let drawn = drawn_lines(node, text);
 +    let d = drawn.iter().min_by(|a, b| {
 +        let dist = |ln: &DrawnLine| match ln.node.data().bounds() {
-+            Some(r) if point.y < r.y0 => r.y0 - point.y,
-+            Some(r) if point.y > r.y1 => point.y - r.y1,
-+            Some(_) => 0.0,
-+            None => f64::INFINITY,
++            Some(r) => {
++                let dy = if point.y < r.y0 {
++                    r.y0 - point.y
++                } else if point.y > r.y1 {
++                    point.y - r.y1
++                } else {
++                    0.0
++                };
++                let dx = if point.x < r.x0 {
++                    r.x0 - point.x
++                } else if point.x > r.x1 {
++                    point.x - r.x1
++                } else {
++                    0.0
++                };
++                (dy, dx)
++            }
++            None => (f64::INFINITY, f64::INFINITY),
 +        };
-+        dist(a).total_cmp(&dist(b))
++        let (ya, xa) = dist(a);
++        let (yb, xb) = dist(b);
++        ya.total_cmp(&yb).then_with(|| xa.total_cmp(&xb))
 +    })?;
 +    let bounds = d.node.data().bounds()?;
 +    let rel_x = (point.x - bounds.x0) as f32;
@@ -2651,21 +2799,20 @@ index 0000000..ae053e0
 +    pub(crate) fn is_start_in(self, i: usize, unit: Unit, state: &DrawnState) -> bool {
 +        let i = self.clamp(i);
 +        if unit == Unit::Line && !state.lines.is_empty() {
++            let vlines = visual_lines(&state.lines);
 +            if state.upstream_caret
 +                && i == state.caret_byte
-+                && state
-+                    .lines
++                && vlines
 +                    .iter()
-+                    .any(|d| i == d.end && d.start < d.end && !line_is_hard_end(self, d.end))
++                    .any(|&(s, e)| i == e && s < e && !line_is_hard_end(self, e))
 +            {
 +                return false;
 +            }
-+            if let Some(d) = state
-+                .lines
++            if let Some(&(s, _)) = vlines
 +                .iter()
-+                .find(|d| (d.start <= i && i < d.end) || (d.start == i && d.end == i))
++                .find(|&&(s, e)| (s <= i && i < e) || (s == i && e == i))
 +            {
-+                return i == d.start;
++                return i == s;
 +            }
 +        }
 +        self.is_start(i, unit)
@@ -2714,14 +2861,15 @@ index 0000000..ae053e0
 +        if unit != Unit::Line || drawn.is_empty() {
 +            return self.next(i, unit);
 +        }
-+        if let Some(d) = drawn.iter().find(|d| d.start <= i && i < d.end) {
-+            return d.end;
++        let vlines = visual_lines(drawn);
++        if let Some(&(_, e)) = vlines.iter().find(|&&(s, e)| s <= i && i < e) {
++            return e;
 +        }
 +        let nl = self.next(i, Unit::Line);
-+        drawn
++        vlines
 +            .iter()
-+            .find(|d| d.start > i && d.start < nl)
-+            .map_or(nl, |d| d.start)
++            .find(|&&(s, _)| s > i && s < nl)
++            .map_or(nl, |&(s, _)| s)
 +    }
 +
 +    /// The last unit start before `i`, or the text's start.
@@ -2762,20 +2910,21 @@ index 0000000..ae053e0
 +        if unit != Unit::Line || drawn.is_empty() || i == 0 {
 +            return self.prev(i, unit);
 +        }
-+        if let Some(d) = drawn.iter().rfind(|d| d.start < i && i <= d.end) {
-+            return d.start;
++        let vlines = visual_lines(drawn);
++        if let Some(&(s, _)) = vlines.iter().rfind(|&&(s, e)| s < i && i <= e) {
++            return s;
 +        }
-+        if drawn.iter().any(|d| d.start == i) {
-+            if let Some(prev_d) = drawn.iter().rfind(|d| d.end == i && d.start < i) {
-+                return prev_d.start;
++        if vlines.iter().any(|&(s, _)| s == i) {
++            if let Some(&(ps, _)) = vlines.iter().rfind(|&&(s, e)| e == i && s < i) {
++                return ps;
 +            }
 +            return self.prev(i, Unit::Line);
 +        }
 +        let p = self.prev(i, Unit::Line);
-+        drawn
++        vlines
 +            .iter()
-+            .rfind(|d| d.start >= p && d.start < i)
-+            .map_or(p, |d| d.start)
++            .rfind(|&&(s, _)| s >= p && s < i)
++            .map_or(p, |&(s, _)| s)
 +    }
 +
 +    /// Moves `i` by `count` unit starts, stopping at either end of the text.
@@ -2808,8 +2957,8 @@ index 0000000..ae053e0
 +    pub(crate) fn line_of_in(self, i: usize, state: &DrawnState) -> usize {
 +        let i = self.clamp(i);
 +        let s = self.0;
-+        let drawn = &state.lines;
-+        let bs = bands(drawn);
++        let vlines = visual_lines(&state.lines);
++        let bs = bands(&vlines);
 +        with_checkpoints(s, state.content_key, |marks| {
 +            if bs.is_empty() {
 +                return count_newlines_between(s, 0, i, marks);
@@ -2821,9 +2970,9 @@ index 0000000..ae053e0
 +                    return lines + count_newlines_between(s, cursor, i, marks);
 +                }
 +                lines += count_newlines_between(s, cursor, b.start, marks);
-+                let band_slice = &drawn[b.first..b.first + b.count];
++                let band_slice = &vlines[b.first..b.first + b.count];
 +                let has_trailing_empty =
-+                    band_slice.last().is_some_and(|d| d.start == b.end && d.end == b.end);
++                    band_slice.last().is_some_and(|&(vs, ve)| vs == b.end && ve == b.end);
 +                let in_band_at_end = i == b.end
 +                    && b.end == s.len()
 +                    && (has_trailing_empty || !line_is_hard_end(self, b.end));
@@ -2838,12 +2987,12 @@ index 0000000..ae053e0
 +                    if state.upstream_caret && i == state.caret_byte {
 +                        if let Some(sub) = band_slice
 +                            .iter()
-+                            .position(|d| i == d.end && d.start < d.end && !line_is_hard_end(self, d.end))
++                            .position(|&(vs, ve)| i == ve && vs < ve && !line_is_hard_end(self, ve))
 +                        {
 +                            return lines + sub;
 +                        }
 +                    }
-+                    let sub = band_slice.iter().rposition(|d| d.start <= i).unwrap_or(0);
++                    let sub = band_slice.iter().rposition(|&(vs, _)| vs <= i).unwrap_or(0);
 +                    return lines + sub;
 +                }
 +                lines += b.count;
@@ -2856,8 +3005,8 @@ index 0000000..ae053e0
 +    /// Line `n`'s bytes, counting drawn wrapped lines visually.
 +    pub(crate) fn line_in(self, n: usize, state: &DrawnState) -> Option<(usize, usize)> {
 +        let s = self.0;
-+        let drawn = &state.lines;
-+        let bs = bands(drawn);
++        let vlines = visual_lines(&state.lines);
++        let bs = bands(&vlines);
 +        with_checkpoints(s, state.content_key, |marks| {
 +            if bs.is_empty() {
 +                let start = if n == 0 {
@@ -2881,14 +3030,13 @@ index 0000000..ae053e0
 +                }
 +                rem -= gap_lines;
 +                if rem < b.count {
-+                    let d = &drawn[b.first + rem];
-+                    return Some((d.start, d.end));
++                    return Some(vlines[b.first + rem]);
 +                }
 +                rem -= b.count;
 +                cursor = b.end;
 +            }
 +            let drawn_has_end_empty =
-+                drawn.last().is_some_and(|d| d.start == s.len() && d.end == s.len());
++                vlines.last().is_some_and(|&(vs, ve)| vs == s.len() && ve == s.len());
 +            if cursor >= s.len() {
 +                if !drawn_has_end_empty && line_is_hard_end(self, s.len()) && rem == 0 {
 +                    return Some((s.len(), s.len()));
@@ -2954,7 +3102,7 @@ index 0000000..ae053e0
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index 7be2e59..05c8f88 100644
+index 7be2e59..aac3b94 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -11,7 +11,8 @@
@@ -2962,23 +3110,25 @@ index 7be2e59..05c8f88 100644
  
  use accesskit::{
 -    Action, ActionData, ActionRequest, Orientation, Role, TextAlign, TextSelection, Toggled,
-+    Action, ActionData, ActionRequest, AriaCurrent, Orientation, Rect, Role, TextAlign,
++    Action, ActionData, ActionRequest, AriaCurrent, Orientation, Rect, Role, ScrollUnit, TextAlign,
 +    TextSelection, Toggled,
  };
  use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree};
  use objc2::{
-@@ -27,12 +28,397 @@ use objc2_foundation::{
+@@ -27,11 +28,553 @@ use objc2_foundation::{
      NSMutableDictionary, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSString,
      NSURL, ns_string,
  };
 -use std::rc::{Rc, Weak};
 +use std::{cell::RefCell, rc::{Rc, Weak}};
- 
--use crate::{context::Context, filters::filter, util::*};
++
 +use crate::{
 +    context::Context,
 +    filters::filter,
-+    long_text::{Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text},
++    long_text::{
++        Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text, spelling_run_at,
++        spelling_spans,
++    },
 +    util::*,
 +};
 +
@@ -3329,6 +3479,111 @@ index 7be2e59..05c8f88 100644
 +        .or_else(|| container_rows(node).into_iter().find(row_has_column_header))
 +}
 +
++/// Rune (vendor/accesskit_macos.patch): build one `NSAttributedString` slice carrying the text
++/// attributes of `node` plus `AXMarkedMisspelled`/`AXMisspelled` when `is_spelling_error` is set.
++fn attributed_text_part(
++    node: &NodeRef,
++    text: &str,
++    is_spelling_error: bool,
++) -> Id<NSAttributedString> {
++    let ns_text = NSString::from_str(text);
++    let mut attrs = NSMutableDictionary::new();
++    if let Some(color) = node.background_color() {
++        attrs.insert_id(
++            unsafe { NSAccessibilityBackgroundColorTextAttribute },
++            to_color_attribute(color),
++        );
++    }
++    if let Some(color) = node.foreground_color() {
++        attrs.insert_id(
++            unsafe { NSAccessibilityForegroundColorTextAttribute },
++            to_color_attribute(color),
++        );
++    }
++    let mut font_attrs = NSMutableDictionary::<NSAccessibilityFontAttributeKey, AnyObject>::new();
++    if let Some(family) = node.font_family() {
++        font_attrs.insert_id(
++            unsafe { NSAccessibilityFontFamilyKey },
++            Id::into_super(Id::into_super(NSString::from_str(family))),
++        );
++    }
++    if let Some(size) = node.font_size() {
++        font_attrs.insert_id(
++            unsafe { NSAccessibilityFontSizeKey },
++            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_f32(size)))),
++        );
++    }
++    if let Some(weight) = node.font_weight() {
++        if weight >= 700.0 {
++            font_attrs.insert_id(
++                ns_string!("AXFontBold"),
++                Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
++            );
++        }
++    }
++    if node.is_italic() {
++        font_attrs.insert_id(
++            ns_string!("AXFontItalic"),
++            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
++        );
++    }
++    if !font_attrs.is_empty() {
++        attrs.insert_id(
++            unsafe { NSAccessibilityFontTextAttribute },
++            Id::into_super(Id::into_super(Id::into_super(font_attrs))),
++        );
++    }
++    if let Some(deco) = node.underline() {
++        attrs.insert_id(
++            unsafe { NSAccessibilityUnderlineTextAttribute },
++            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
++        );
++        attrs.insert_id(
++            unsafe { NSAccessibilityUnderlineColorTextAttribute },
++            to_color_attribute(deco.color),
++        );
++    }
++    if let Some(deco) = node.strikethrough() {
++        attrs.insert_id(
++            unsafe { NSAccessibilityStrikethroughTextAttribute },
++            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
++        );
++        attrs.insert_id(
++            unsafe { NSAccessibilityStrikethroughColorTextAttribute },
++            to_color_attribute(deco.color),
++        );
++    }
++    if is_spelling_error {
++        attrs.insert_id(
++            unsafe { NSAccessibilityMarkedMisspelledTextAttribute },
++            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
++        );
++        attrs.insert_id(
++            unsafe { NSAccessibilityMisspelledTextAttribute },
++            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true)))),
++        );
++    }
++    if let Some(language) = node.language() {
++        attrs.insert_id(
++            unsafe { NSAccessibilityLanguageTextAttribute },
++            Id::into_super(Id::into_super(NSString::from_str(language))),
++        );
++    }
++    if let Some(align) = node.text_align() {
++        let ns_align = match align {
++            TextAlign::Left => NSTextAlignment::Left,
++            TextAlign::Center => NSTextAlignment::Center,
++            TextAlign::Right => NSTextAlignment::Right,
++            TextAlign::Justify => NSTextAlignment::Justified,
++        };
++        attrs.insert_id(
++            unsafe { NSAccessibilityTextAlignmentAttribute },
++            Id::into_super(Id::into_super(Id::into_super(NSNumber::new_isize(ns_align.0)))),
++        );
++    }
++    unsafe { NSAttributedString::new_with_attributes(&ns_text, &attrs) }
++}
++
 +/// Rune: bytes `a..b` of a long field's value ([`long_text`]) as AppKit's range.
 +fn long_ns_range(text: Text, a: usize, b: usize, key: u64) -> NSRange {
 +    let (start, len) = text.utf16_span_with(a, b, key);
@@ -3342,7 +3597,8 @@ index 7be2e59..05c8f88 100644
 +        text.from_utf16_with(range.location.saturating_add(range.length), key),
 +    )
 +}
-+
+ 
+-use crate::{context::Context, filters::filter, util::*};
 +/// Rune: the character at `index` (UTF-16) in a long field's value.
 +fn long_char(text: Text, index: usize, key: u64) -> NSRange {
 +    let at = text.from_utf16_with(index, key);
@@ -3350,7 +3606,46 @@ index 7be2e59..05c8f88 100644
 +}
  
  const SCROLL_TO_VISIBLE_ACTION: &str = "AXScrollToVisible";
- 
++// Rune (vendor/accesskit_macos.patch): AppKit scroll-area page actions used by VoiceOver
++// (VO-Page Up/Down and VO-Shift-Page Up/Down on AXScrollArea).
++const SCROLL_UP_BY_PAGE_ACTION: &str = "AXScrollUpByPage";
++const SCROLL_DOWN_BY_PAGE_ACTION: &str = "AXScrollDownByPage";
++const SCROLL_LEFT_BY_PAGE_ACTION: &str = "AXScrollLeftByPage";
++const SCROLL_RIGHT_BY_PAGE_ACTION: &str = "AXScrollRightByPage";
++
++fn scroll_page_actions() -> [(&'static NSString, Action); 4] {
++    [
++        (ns_string!(SCROLL_UP_BY_PAGE_ACTION), Action::ScrollUp),
++        (ns_string!(SCROLL_DOWN_BY_PAGE_ACTION), Action::ScrollDown),
++        (ns_string!(SCROLL_LEFT_BY_PAGE_ACTION), Action::ScrollLeft),
++        (ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION), Action::ScrollRight),
++    ]
++}
++
++fn axis_can_scroll(min: Option<f64>, max: Option<f64>) -> bool {
++    min.is_none_or(f64::is_finite)
++        && max.is_none_or(f64::is_finite)
++        && match (min, max) {
++            (Some(min), Some(max)) => max > min,
++            _ => true,
++        }
++}
++
++fn supports_scroll_page_action(node: &NodeRef, action: Action) -> bool {
++    if node.is_disabled() || !node.supports_action(action, &filter) {
++        return false;
++    }
++    match action {
++        Action::ScrollUp | Action::ScrollDown => {
++            axis_can_scroll(node.scroll_y_min(), node.scroll_y_max())
++        }
++        Action::ScrollLeft | Action::ScrollRight => {
++            axis_can_scroll(node.scroll_x_min(), node.scroll_x_max())
++        }
++        _ => false,
++    }
++}
++
 +// Rune (vendor/accesskit_macos.patch): WebKit/Chromium `AXARIACurrent` token for VoiceOver.
 +fn aria_current_str(node: &NodeRef) -> Option<&'static str> {
 +    match node.aria_current()? {
@@ -3364,10 +3659,32 @@ index 7be2e59..05c8f88 100644
 +    }
 +}
 +
++// Rune (vendor/accesskit_macos.patch): default `AXRoleDescription` when AppKit's
++// role/subrole pair does not distinguish the ARIA role (for example `Role::Feed`,
++// which shares `AXGroup` + `AXApplicationGroup` with `Role::Group`).
++fn default_role_description(role: Role) -> Option<&'static str> {
++    match role {
++        Role::Feed => Some("feed"),
++        _ => None,
++    }
++}
+ 
  fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
      let role = node.role();
-     // TODO: Handle special cases.
-@@ -122,7 +508,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -114,7 +657,11 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+             Role::Document => NSAccessibilityGroupRole,
+             Role::EmbeddedObject => NSAccessibilityGroupRole,
+             Role::Emphasis => NSAccessibilityGroupRole,
+-            Role::Feed => NSAccessibilityUnknownRole,
++            // Rune (vendor/accesskit_macos.patch): AppKit's group role (`AXGroup`, with
++            // subrole `AXApplicationGroup` and default role description `"feed"`), matching
++            // W3C Core-AAM instead of `AXUnknown` so VoiceOver can name, enter, and count
++            // articles.
++            Role::Feed => NSAccessibilityGroupRole,
+             Role::FigureCaption => NSAccessibilityGroupRole,
+             Role::Figure => NSAccessibilityGroupRole,
+             Role::Footer => NSAccessibilityGroupRole,
+@@ -122,7 +669,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Grid => NSAccessibilityTableRole,
              Role::Group => NSAccessibilityGroupRole,
              Role::Header => NSAccessibilityGroupRole,
@@ -3379,7 +3696,7 @@ index 7be2e59..05c8f88 100644
              Role::Iframe => NSAccessibilityGroupRole,
              Role::IframePresentational => NSAccessibilityGroupRole,
              Role::ImeCandidate => NSAccessibilityUnknownRole,
-@@ -150,7 +539,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -150,7 +700,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Ruby => NSAccessibilityGroupRole,
              Role::RubyAnnotation => NSAccessibilityUnknownRole,
              Role::ScrollBar => NSAccessibilityScrollBarRole,
@@ -3391,7 +3708,7 @@ index 7be2e59..05c8f88 100644
              Role::Search => NSAccessibilityGroupRole,
              Role::Section => NSAccessibilityGroupRole,
              Role::SectionFooter => NSAccessibilityGroupRole,
-@@ -355,6 +747,12 @@ impl NodeWrapper<'_> {
+@@ -355,6 +908,12 @@ impl NodeWrapper<'_> {
                  return Some(Value::String(label));
              }
          }
@@ -3404,7 +3721,7 @@ index 7be2e59..05c8f88 100644
          if let Some(value) = self.0.value() {
              return Some(Value::String(value));
          }
-@@ -388,9 +786,77 @@ fn downcast_ref<T: ClassType>(obj: &NSObject) -> Option<&T> {
+@@ -388,9 +947,77 @@ fn downcast_ref<T: ClassType>(obj: &NSObject) -> Option<&T> {
          .then(|| unsafe { &*(obj as *const NSObject).cast::<T>() })
  }
  
@@ -3482,7 +3799,19 @@ index 7be2e59..05c8f88 100644
  }
  
  declare_class!(
-@@ -755,6 +1221,10 @@ declare_class!(
+@@ -514,7 +1141,10 @@ declare_class!(
+         #[method_id(accessibilityRoleDescription)]
+         fn role_description(&self) -> Option<Id<NSString>> {
+             self.resolve(|node| {
+-                if let Some(role_description) = node.role_description() {
++                if let Some(role_description) = node
++                    .role_description()
++                    .or_else(|| default_role_description(node.role()))
++                {
+                     Some(NSString::from_str(role_description))
+                 } else {
+                     unsafe { msg_send_id![super(self), accessibilityRoleDescription] }
+@@ -755,6 +1385,10 @@ declare_class!(
          #[method(accessibilityNumberOfCharacters)]
          fn number_of_characters(&self) -> NSInteger {
              self.resolve(|node| {
@@ -3493,7 +3822,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() {
                      node.document_range().end().to_global_utf16_index() as _
                  } else {
-@@ -767,6 +1237,9 @@ declare_class!(
+@@ -767,6 +1401,9 @@ declare_class!(
          #[method_id(accessibilitySelectedText)]
          fn selected_text(&self) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -3503,7 +3832,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          let text = range.text();
-@@ -781,6 +1254,10 @@ declare_class!(
+@@ -781,6 +1418,10 @@ declare_class!(
          #[method(accessibilitySelectedTextRange)]
          fn selected_text_range(&self) -> NSRange {
              self.resolve(|node| {
@@ -3514,7 +3843,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          return to_ns_range(&range);
-@@ -794,6 +1271,10 @@ declare_class!(
+@@ -794,6 +1435,10 @@ declare_class!(
          #[method(accessibilityInsertionPointLineNumber)]
          fn insertion_point_line_number(&self) -> NSInteger {
              self.resolve(|node| {
@@ -3525,7 +3854,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() {
                      if let Some(pos) = node.text_selection_focus() {
                          return pos.to_line_index() as _;
-@@ -807,6 +1288,11 @@ declare_class!(
+@@ -807,6 +1452,11 @@ declare_class!(
          #[method(accessibilityRangeForLine:)]
          fn range_for_line(&self, line_index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -3537,7 +3866,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() && line_index >= 0 {
                      if let Some(range) = node.line_range_from_index(line_index as _) {
                          return to_ns_range(&range);
-@@ -827,6 +1313,12 @@ declare_class!(
+@@ -827,6 +1477,12 @@ declare_class!(
                      }
                  };
  
@@ -3550,7 +3879,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() {
                      let point = from_ns_point(&view, node, point);
                      let pos = node.text_position_at_point(point);
-@@ -840,6 +1332,11 @@ declare_class!(
+@@ -840,6 +1496,11 @@ declare_class!(
          #[method_id(accessibilityStringForRange:)]
          fn string_for_range(&self, range: NSRange) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -3562,20 +3891,137 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let text = range.text();
-@@ -854,6 +1351,12 @@ declare_class!(
+@@ -854,97 +1515,43 @@ declare_class!(
          #[method_id(accessibilityAttributedStringForRange:)]
          fn attributed_string_for_range(&self, range: NSRange) -> Option<Id<NSAttributedString>> {
              self.resolve(|node| {
 +                if let Some((text, _)) = long_text(node) {
 +                    let state = drawn_state(node, text);
 +                    let (a, b) = long_bytes(text, range, state.content_key);
-+                    let plain = NSAttributedString::from_nsstring(&NSString::from_str(text.slice(a, b)));
-+                    return Some(plain);
++                    let mut result = NSMutableAttributedString::new();
++                    unsafe { result.beginEditing() };
++                    let mut cursor = a;
++                    for (ea, eb) in spelling_spans(&state.lines) {
++                        let ov_start = cursor.max(a.max(ea));
++                        let ov_end = b.min(eb);
++                        if ov_start >= ov_end {
++                            continue;
++                        }
++                        if cursor < ov_start {
++                            let part = attributed_text_part(node, text.slice(cursor, ov_start), false);
++                            unsafe { result.appendAttributedString(&part) };
++                        }
++                        let part = attributed_text_part(node, text.slice(ov_start, ov_end), true);
++                        unsafe { result.appendAttributedString(&part) };
++                        cursor = ov_end;
++                    }
++                    if cursor < b {
++                        let part = attributed_text_part(node, text.slice(cursor, b), false);
++                        unsafe { result.appendAttributedString(&part) };
++                    }
++                    unsafe { result.endEditing() };
++                    return Some(Id::into_super(result));
 +                }
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let mut result = NSMutableAttributedString::new();
-@@ -967,6 +1470,15 @@ declare_class!(
+                         unsafe { result.beginEditing() };
+                         range.traverse_text::<_, ()>(|node, text| {
+-                            let ns_text = NSString::from_str(text);
+-                            let mut attrs = NSMutableDictionary::new();
+-                            if let Some(color) = node.background_color() {
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityBackgroundColorTextAttribute },
+-                                    to_color_attribute(color)
+-                                );
+-                            }
+-                            if let Some(color) = node.foreground_color() {
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityForegroundColorTextAttribute },
+-                                    to_color_attribute(color)
+-                                );
+-                            }
+-                            let mut font_attrs = NSMutableDictionary::<NSAccessibilityFontAttributeKey, AnyObject>::new();
+-                            if let Some(family) = node.font_family() {
+-                                font_attrs.insert_id(
+-                                    unsafe { NSAccessibilityFontFamilyKey },
+-                                    Id::into_super(Id::into_super(NSString::from_str(family)))
+-                                );
+-                            }
+-                            if let Some(size) = node.font_size() {
+-                                font_attrs.insert_id(
+-                                    unsafe { NSAccessibilityFontSizeKey },
+-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_f32(size))))
+-                                );
+-                            }
+-                            if let Some(weight) = node.font_weight() {
+-                                if weight >= 700.0 {
+-                                    font_attrs.insert_id(
+-                                        ns_string!("AXFontBold"),
+-                                        Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
+-                                    );
+-                                }
+-                            }
+-                            if node.is_italic() {
+-                                font_attrs.insert_id(
+-                                    ns_string!("AXFontItalic"),
+-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
+-                                );
+-                            }
+-                            if !font_attrs.is_empty() {
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityFontTextAttribute },
+-                                    Id::into_super(Id::into_super(Id::into_super(font_attrs)))
+-                                );
+-                            }
+-                            if let Some(deco) = node.underline() {
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityUnderlineTextAttribute },
+-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
+-                                );
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityUnderlineColorTextAttribute },
+-                                    to_color_attribute(deco.color)
+-                                );
+-                            }
+-                            if let Some(deco) = node.strikethrough() {
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityStrikethroughTextAttribute },
+-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
+-                                );
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityStrikethroughColorTextAttribute },
+-                                    to_color_attribute(deco.color)
+-                                );
+-                            }
+-                            if let Some(language) = node.language() {
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityLanguageTextAttribute },
+-                                    Id::into_super(Id::into_super(NSString::from_str(language)))
+-                                );
+-                            }
+-                            if let Some(align) = node.text_align() {
+-                                let ns_align = match align {
+-                                    TextAlign::Left => NSTextAlignment::Left,
+-                                    TextAlign::Center => NSTextAlignment::Center,
+-                                    TextAlign::Right => NSTextAlignment::Right,
+-                                    TextAlign::Justify => NSTextAlignment::Justified,
+-                                };
+-                                attrs.insert_id(
+-                                    unsafe { NSAccessibilityTextAlignmentAttribute },
+-                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_isize(ns_align.0))))
+-                                );
+-                            }
+-                            let part = unsafe { NSAttributedString::new_with_attributes(&ns_text, &attrs) };
++                            let part = attributed_text_part(
++                                &node,
++                                text,
++                                node.data().is_spelling_error(),
++                            );
+                             unsafe { result.appendAttributedString(&part) };
+                             None
+                         });
+@@ -967,6 +1574,15 @@ declare_class!(
                      }
                  };
  
@@ -3591,7 +4037,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let rects = range.bounding_boxes();
-@@ -985,6 +1497,10 @@ declare_class!(
+@@ -985,6 +1601,10 @@ declare_class!(
          #[method(accessibilityLineForIndex:)]
          fn line_for_index(&self, index: NSInteger) -> NSInteger {
              self.resolve(|node| {
@@ -3602,7 +4048,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return pos.to_line_index() as _;
-@@ -998,6 +1514,10 @@ declare_class!(
+@@ -998,6 +1618,10 @@ declare_class!(
          #[method(accessibilityRangeForIndex:)]
          fn range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -3613,19 +4059,67 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return to_ns_range_for_character(&pos);
-@@ -1011,6 +1531,11 @@ declare_class!(
+@@ -1011,6 +1635,12 @@ declare_class!(
          #[method(accessibilityStyleRangeForIndex:)]
          fn style_range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
-+                // A long field's text is one style.
 +                if let Some((text, _)) = long_text(node) {
 +                    let state = drawn_state(node, text);
-+                    return long_ns_range(text, 0, text.len(), state.content_key);
++                    let at = text.from_utf16_with(index.max(0) as _, state.content_key);
++                    let (span_a, span_b, _) = spelling_run_at(&state.lines, text.len(), at);
++                    return long_ns_range(text, span_a, span_b, state.content_key);
 +                }
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          let start = if pos.is_format_start() {
-@@ -1031,6 +1556,19 @@ declare_class!(
+@@ -1018,9 +1648,43 @@ declare_class!(
+                         } else {
+                             pos.backward_to_format_start()
+                         };
+-                        let mut range = start.to_degenerate_range();
+-                        range.set_end(pos.forward_to_format_end());
+-                        return to_ns_range(&range);
++                        let end = pos.forward_to_format_end();
++                        let mut fmt_range = start.to_degenerate_range();
++                        fmt_range.set_end(end);
++                        let mut run_start = start.to_global_utf16_index();
++                        let mut run_end = end.to_global_utf16_index();
++                        let cur = pos.to_global_utf16_index();
++                        let want_spelling = pos.inner_node().data().is_spelling_error();
++                        let mut at = run_start;
++                        let mut past_cur = false;
++                        fmt_range.traverse_text::<_, ()>(|run_node, slice| {
++                            let len = slice.encode_utf16().count();
++                            let next = at + len;
++                            let matches = run_node.data().is_spelling_error() == want_spelling;
++                            if !past_cur {
++                                if next <= cur {
++                                    if !matches {
++                                        run_start = next;
++                                    }
++                                } else {
++                                    past_cur = true;
++                                    if matches {
++                                        run_end = next;
++                                    } else {
++                                        run_end = at;
++                                        return Some(());
++                                    }
++                                }
++                            } else if matches {
++                                run_end = next;
++                            } else {
++                                run_end = at;
++                                return Some(());
++                            }
++                            at = next;
++                            None
++                        });
++                        return NSRange::new(run_start, run_end.saturating_sub(run_start));
+                     }
+                 }
+                 NSRange::new(0, 0)
+@@ -1031,6 +1695,19 @@ declare_class!(
          #[method(setAccessibilitySelectedTextRange:)]
          fn set_selected_text_range(&self, range: NSRange) {
              self.resolve_with_context(|node, tree, context| {
@@ -3645,7 +4139,7 @@ index 7be2e59..05c8f88 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
-@@ -1096,6 +1634,8 @@ declare_class!(
+@@ -1096,6 +1773,8 @@ declare_class!(
                      return Some(NSString::from_str(node.braille_role_description().unwrap()))
                  } else if attr == ns_string!("AXDOMIdentifier") && node.has_html_id() {
                      return Some(NSString::from_str(node.html_id().unwrap()))
@@ -3654,7 +4148,7 @@ index 7be2e59..05c8f88 100644
                  }
  
                  None
-@@ -1103,15 +1643,136 @@ declare_class!(
+@@ -1103,15 +1782,136 @@ declare_class!(
              .flatten()
          }
  
@@ -3795,7 +4289,7 @@ index 7be2e59..05c8f88 100644
                      .map(|child| context.get_or_create_platform_node(child.id()))
                      .collect::<Vec<Id<PlatformNode>>>();
                  Some(NSArray::from_vec(platform_nodes))
-@@ -1126,8 +1787,8 @@ declare_class!(
+@@ -1126,8 +1926,8 @@ declare_class!(
                  if !wrapper.is_container_with_selectable_children() {
                      return None;
                  }
@@ -3806,7 +4300,7 @@ index 7be2e59..05c8f88 100644
                      .filter(|item| item.is_selected() == Some(true))
                      .map(|child| context.get_or_create_platform_node(child.id()))
                      .collect::<Vec<Id<PlatformNode>>>();
-@@ -1204,6 +1865,49 @@ declare_class!(
+@@ -1204,6 +2004,49 @@ declare_class!(
          // of the legacy methods below only needs to cover actions not already
          // handled by the newer methods.
  
@@ -3856,7 +4350,41 @@ index 7be2e59..05c8f88 100644
          #[method_id(accessibilityActionNames)]
          fn action_names(&self) -> Id<NSArray<NSString>> {
              let mut result = vec![];
-@@ -1260,7 +1964,7 @@ declare_class!(
+@@ -1211,6 +2054,11 @@ declare_class!(
+                 if node.supports_action(Action::ScrollIntoView, &filter) {
+                     result.push(ns_string!(SCROLL_TO_VISIBLE_ACTION).copy());
+                 }
++                for (name, action) in scroll_page_actions() {
++                    if supports_scroll_page_action(node, action) {
++                        result.push(name.copy());
++                    }
++                }
+             });
+             NSArray::from_vec(result)
+         }
+@@ -1227,6 +2075,21 @@ declare_class!(
+                             data: None,
+                         });
+                     }
++                } else if let Some((_, ak_action)) = scroll_page_actions()
++                    .into_iter()
++                    .find(|(name, _)| action == *name)
++                {
++                    if supports_scroll_page_action(node, ak_action) {
++                        if let Some((target_node, target_tree)) = tree.state().locate_node(node.id())
++                        {
++                            context.do_action(ActionRequest {
++                                action: ak_action,
++                                target_tree,
++                                target_node,
++                                data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
++                            });
++                        }
++                    }
+                 }
+             });
+         }
+@@ -1260,7 +2123,7 @@ declare_class!(
                      || selector == sel!(accessibilityStyleRangeForIndex:)
                      || selector == sel!(setAccessibilitySelectedTextRange:)
                  {
@@ -3865,7 +4393,7 @@ index 7be2e59..05c8f88 100644
                  }
                  if selector == sel!(setAccessibilityValue:) {
                      return (node.supports_text_ranges() && !node.is_read_only()) || node.supports_action(Action::SetValue, &filter);
-@@ -1269,11 +1973,30 @@ declare_class!(
+@@ -1269,11 +2132,30 @@ declare_class!(
                      let wrapper = NodeWrapper(node);
                      return wrapper.is_item_like();
                  }
@@ -3900,7 +4428,7 @@ index 7be2e59..05c8f88 100644
                  }
                  if selector == sel!(setAccessibilitySelected:)
                      || selector == sel!(accessibilityPerformPick)
-@@ -1293,10 +2016,29 @@ declare_class!(
+@@ -1293,10 +2175,29 @@ declare_class!(
                      return node.has_braille_label()
                          || node.has_braille_role_description()
                          || node.has_html_id()
@@ -3930,7 +4458,7 @@ index 7be2e59..05c8f88 100644
                  selector == sel!(accessibilityParent)
                      || selector == sel!(accessibilityChildren)
                      || selector == sel!(accessibilityChildrenInNavigationOrder)
-@@ -1332,7 +2074,11 @@ declare_class!(
+@@ -1332,7 +2233,11 @@ declare_class!(
  
  impl PlatformNode {
      pub(crate) fn new(context: Weak<Context>, node_id: FullNodeId) -> Id<Self> {
@@ -3943,7 +4471,7 @@ index 7be2e59..05c8f88 100644
  
          unsafe { msg_send_id![super(this), init] }
      }
-@@ -1341,11 +2087,17 @@ impl PlatformNode {
+@@ -1341,11 +2246,17 @@ impl PlatformNode {
      where
          F: FnOnce(&NodeRef, &Tree, &Rc<Context>) -> T,
      {
@@ -3966,7 +4494,7 @@ index 7be2e59..05c8f88 100644
      }
  
      fn resolve<F, T>(&self, f: F) -> Option<T>
-@@ -1365,3 +2117,821 @@ impl PlatformNode {
+@@ -1365,3 +2276,1332 @@ impl PlatformNode {
          })
      }
  }
@@ -4786,6 +5314,517 @@ index 7be2e59..05c8f88 100644
 +            vec![NodeId(11)]
 +        );
 +        assert_eq!(row_ids(&ax_row_header_ui_elements(&inner_c).unwrap(), &ctx), vec![]);
++    }
++
++    fn ax_role(node: &PlatformNode) -> String {
++        let role: Id<NSAccessibilityRole> = unsafe { msg_send_id![node, accessibilityRole] };
++        role.to_string()
++    }
++
++    fn ax_subrole(node: &PlatformNode) -> Option<String> {
++        let subrole: Option<Id<NSAccessibilitySubrole>> =
++            unsafe { msg_send_id![node, accessibilitySubrole] };
++        subrole.map(|s| s.to_string())
++    }
++
++    fn ax_role_description(node: &PlatformNode) -> Option<String> {
++        let desc: Option<Id<NSString>> =
++            unsafe { msg_send_id![node, accessibilityRoleDescription] };
++        desc.map(|s| s.to_string())
++    }
++
++    fn ax_title(node: &PlatformNode) -> Option<String> {
++        let title: Option<Id<NSString>> = unsafe { msg_send_id![node, accessibilityTitle] };
++        title.map(|s| s.to_string())
++    }
++
++    #[test]
++    fn feed_exposes_group_role_application_group_subrole_and_feed_role_description() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1), NodeId(3), NodeId(4)]);
++
++        let mut feed = Node::new(Role::Feed);
++        feed.set_label("Posts");
++        feed.set_children(vec![NodeId(2)]);
++
++        let mut article = Node::new(Role::Article);
++        article.set_label("Post 0");
++
++        let mut custom_feed = Node::new(Role::Feed);
++        custom_feed.set_label("Updates");
++        custom_feed.set_role_description("news stream");
++
++        let mut group = Node::new(Role::Group);
++        group.set_label("Plain group");
++
++        let (ctx, _) = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), feed),
++                (NodeId(2), article),
++                (NodeId(3), custom_feed),
++                (NodeId(4), group),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(0),
++        });
++
++        let feed_node = platform_node(&ctx, NodeId(1));
++        assert!(allowed(&feed_node, sel!(accessibilityRole)));
++        assert!(allowed(&feed_node, sel!(accessibilitySubrole)));
++        assert!(allowed(&feed_node, sel!(accessibilityRoleDescription)));
++        assert_eq!(ax_role(&feed_node), unsafe { NSAccessibilityGroupRole }.to_string());
++        assert_eq!(ax_subrole(&feed_node).as_deref(), Some("AXApplicationGroup"));
++        assert_eq!(ax_role_description(&feed_node).as_deref(), Some("feed"));
++        assert_eq!(ax_title(&feed_node).as_deref(), Some("Posts"));
++
++        let custom_node = platform_node(&ctx, NodeId(3));
++        assert_eq!(ax_role(&custom_node), unsafe { NSAccessibilityGroupRole }.to_string());
++        assert_eq!(ax_subrole(&custom_node).as_deref(), Some("AXApplicationGroup"));
++        assert_eq!(ax_role_description(&custom_node).as_deref(), Some("news stream"));
++
++        let group_node = platform_node(&ctx, NodeId(4));
++        assert_eq!(ax_role(&group_node), unsafe { NSAccessibilityGroupRole }.to_string());
++        assert_eq!(ax_subrole(&group_node).as_deref(), Some("AXApplicationGroup"));
++        assert_ne!(ax_role_description(&group_node).as_deref(), Some("feed"));
++    }
++
++    fn ax_action_names(node: &PlatformNode) -> Vec<String> {
++        let names: Id<NSArray<NSString>> = unsafe { msg_send_id![node, accessibilityActionNames] };
++        (0..names.len())
++            .map(|i| names.get(i).unwrap().to_string())
++            .collect()
++    }
++
++    fn perform_ax_action(node: &PlatformNode, action: &NSString) {
++        unsafe {
++            let () = msg_send![node, accessibilityPerformAction: action];
++        }
++    }
++
++    #[test]
++    fn scroll_area_exposes_and_performs_ax_scroll_by_page_actions() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![
++            NodeId(1),
++            NodeId(2),
++            NodeId(3),
++            NodeId(4),
++            NodeId(5),
++            NodeId(6),
++        ]);
++
++        // Vertical-only scroll viewport.
++        let mut pane = Node::new(Role::ScrollView);
++        pane.set_scroll_y(0.0);
++        pane.set_scroll_y_min(0.0);
++        pane.set_scroll_y_max(400.0);
++        pane.add_action(Action::ScrollUp);
++        pane.add_action(Action::ScrollDown);
++        pane.add_action(Action::SetScrollOffset);
++
++        // Horizontal-only scroll viewport (scroll_y range 0..=0 mirrors Rune's scroll_x()).
++        let mut strip = Node::new(Role::ScrollView);
++        strip.set_scroll_y(0.0);
++        strip.set_scroll_y_min(0.0);
++        strip.set_scroll_y_max(0.0);
++        strip.set_scroll_x(0.0);
++        strip.set_scroll_x_min(0.0);
++        strip.set_scroll_x_max(600.0);
++        strip.add_action(Action::ScrollUp);
++        strip.add_action(Action::ScrollDown);
++        strip.add_action(Action::ScrollLeft);
++        strip.add_action(Action::ScrollRight);
++        strip.add_action(Action::SetScrollOffset);
++
++        // Two-axis scroll viewport that also supports ScrollIntoView.
++        let mut board = Node::new(Role::ScrollView);
++        board.set_scroll_y(20.0);
++        board.set_scroll_y_min(0.0);
++        board.set_scroll_y_max(400.0);
++        board.set_scroll_x(10.0);
++        board.set_scroll_x_min(0.0);
++        board.set_scroll_x_max(600.0);
++        board.add_action(Action::ScrollIntoView);
++        board.add_action(Action::ScrollUp);
++        board.add_action(Action::ScrollDown);
++        board.add_action(Action::ScrollLeft);
++        board.add_action(Action::ScrollRight);
++
++        // Unbounded scroll node (scroll action without explicit min/max).
++        let mut unbounded = Node::new(Role::ScrollView);
++        unbounded.add_action(Action::ScrollDown);
++
++        // Disabled scroll viewport and non-scrollable button.
++        let mut disabled = Node::new(Role::ScrollView);
++        disabled.set_disabled();
++        disabled.set_scroll_y(0.0);
++        disabled.set_scroll_y_min(0.0);
++        disabled.set_scroll_y_max(400.0);
++        disabled.add_action(Action::ScrollDown);
++
++        let button = Node::new(Role::Button);
++
++        let (ctx, actions) = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), pane),
++                (NodeId(2), strip),
++                (NodeId(3), board),
++                (NodeId(4), unbounded),
++                (NodeId(5), disabled),
++                (NodeId(6), button),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(0),
++        });
++
++        let pane_el = platform_node(&ctx, NodeId(1));
++        assert_eq!(
++            ax_action_names(&pane_el),
++            vec![SCROLL_UP_BY_PAGE_ACTION, SCROLL_DOWN_BY_PAGE_ACTION]
++        );
++        perform_ax_action(&pane_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++        perform_ax_action(&pane_el, ns_string!(SCROLL_UP_BY_PAGE_ACTION));
++        perform_ax_action(&pane_el, ns_string!(SCROLL_LEFT_BY_PAGE_ACTION));
++        perform_ax_action(&pane_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
++
++        let strip_el = platform_node(&ctx, NodeId(2));
++        assert_eq!(
++            ax_action_names(&strip_el),
++            vec![SCROLL_LEFT_BY_PAGE_ACTION, SCROLL_RIGHT_BY_PAGE_ACTION]
++        );
++        perform_ax_action(&strip_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
++        perform_ax_action(&strip_el, ns_string!(SCROLL_LEFT_BY_PAGE_ACTION));
++        perform_ax_action(&strip_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++
++        let board_el = platform_node(&ctx, NodeId(3));
++        assert_eq!(
++            ax_action_names(&board_el),
++            vec![
++                SCROLL_TO_VISIBLE_ACTION,
++                SCROLL_UP_BY_PAGE_ACTION,
++                SCROLL_DOWN_BY_PAGE_ACTION,
++                SCROLL_LEFT_BY_PAGE_ACTION,
++                SCROLL_RIGHT_BY_PAGE_ACTION,
++            ]
++        );
++        perform_ax_action(&board_el, ns_string!(SCROLL_TO_VISIBLE_ACTION));
++        perform_ax_action(&board_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++        perform_ax_action(&board_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
++
++        let unbounded_el = platform_node(&ctx, NodeId(4));
++        assert_eq!(ax_action_names(&unbounded_el), vec![SCROLL_DOWN_BY_PAGE_ACTION]);
++        perform_ax_action(&unbounded_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++
++        let disabled_el = platform_node(&ctx, NodeId(5));
++        assert!(ax_action_names(&disabled_el).is_empty());
++        perform_ax_action(&disabled_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++
++        let button_el = platform_node(&ctx, NodeId(6));
++        assert!(ax_action_names(&button_el).is_empty());
++        perform_ax_action(&button_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++
++        let page = Some(ActionData::ScrollUnit(ScrollUnit::Page));
++        assert_eq!(
++            *actions.borrow(),
++            vec![
++                ActionRequest {
++                    action: Action::ScrollDown,
++                    target_tree: TreeId::ROOT,
++                    target_node: NodeId(1),
++                    data: page.clone(),
++                },
++                ActionRequest {
++                    action: Action::ScrollUp,
++                    target_tree: TreeId::ROOT,
++                    target_node: NodeId(1),
++                    data: page.clone(),
++                },
++                ActionRequest {
++                    action: Action::ScrollRight,
++                    target_tree: TreeId::ROOT,
++                    target_node: NodeId(2),
++                    data: page.clone(),
++                },
++                ActionRequest {
++                    action: Action::ScrollLeft,
++                    target_tree: TreeId::ROOT,
++                    target_node: NodeId(2),
++                    data: page.clone(),
++                },
++                ActionRequest {
++                    action: Action::ScrollIntoView,
++                    target_tree: TreeId::ROOT,
++                    target_node: NodeId(3),
++                    data: None,
++                },
++                ActionRequest {
++                    action: Action::ScrollDown,
++                    target_tree: TreeId::ROOT,
++                    target_node: NodeId(3),
++                    data: page.clone(),
++                },
++                ActionRequest {
++                    action: Action::ScrollRight,
++                    target_tree: TreeId::ROOT,
++                    target_node: NodeId(3),
++                    data: page.clone(),
++                },
++                ActionRequest {
++                    action: Action::ScrollDown,
++                    target_tree: TreeId::ROOT,
++                    target_node: NodeId(4),
++                    data: page,
++                },
++            ]
++        );
++    }
++
++    #[test]
++    fn scroll_page_actions_reject_single_non_finite_bound() {
++        assert!(!axis_can_scroll(Some(f64::NAN), None));
++        assert!(!axis_can_scroll(None, Some(f64::NAN)));
++        assert!(!axis_can_scroll(Some(f64::INFINITY), None));
++        assert!(!axis_can_scroll(None, Some(f64::NEG_INFINITY)));
++        assert!(!axis_can_scroll(Some(0.0), Some(f64::NAN)));
++        assert!(!axis_can_scroll(Some(f64::NAN), Some(100.0)));
++        assert!(!axis_can_scroll(Some(0.0), Some(0.0)));
++        assert!(!axis_can_scroll(Some(5.0), Some(4.0)));
++        assert!(axis_can_scroll(Some(0.0), None));
++        assert!(axis_can_scroll(None, Some(100.0)));
++        assert!(axis_can_scroll(None, None));
++        assert!(axis_can_scroll(Some(0.0), Some(100.0)));
++
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
++
++        // Only scroll_y_min supplied as NaN (no max): must not expose or perform scroll actions.
++        let mut nan_y_min = Node::new(Role::ScrollView);
++        nan_y_min.set_scroll_y_min(f64::NAN);
++        nan_y_min.add_action(Action::ScrollUp);
++        nan_y_min.add_action(Action::ScrollDown);
++
++        // Only scroll_x_max supplied as +inf (no min): must not expose or perform scroll actions.
++        let mut inf_x_max = Node::new(Role::ScrollView);
++        inf_x_max.set_scroll_x_max(f64::INFINITY);
++        inf_x_max.add_action(Action::ScrollLeft);
++        inf_x_max.add_action(Action::ScrollRight);
++
++        // Single finite bound remains scrollable.
++        let mut finite_min_only = Node::new(Role::ScrollView);
++        finite_min_only.set_scroll_y_min(0.0);
++        finite_min_only.add_action(Action::ScrollDown);
++
++        let (ctx, actions) = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), nan_y_min),
++                (NodeId(2), inf_x_max),
++                (NodeId(3), finite_min_only),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(0),
++        });
++
++        let nan_el = platform_node(&ctx, NodeId(1));
++        assert!(ax_action_names(&nan_el).is_empty());
++        perform_ax_action(&nan_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++
++        let inf_el = platform_node(&ctx, NodeId(2));
++        assert!(ax_action_names(&inf_el).is_empty());
++        perform_ax_action(&inf_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
++
++        let ok_el = platform_node(&ctx, NodeId(3));
++        assert_eq!(ax_action_names(&ok_el), vec![SCROLL_DOWN_BY_PAGE_ACTION]);
++        perform_ax_action(&ok_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
++
++        assert_eq!(
++            *actions.borrow(),
++            vec![ActionRequest {
++                action: Action::ScrollDown,
++                target_tree: TreeId::ROOT,
++                target_node: NodeId(3),
++                data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
++            }]
++        );
++    }
++
++    fn ax_attributed_string_for_range(
++        node: &PlatformNode,
++        range: NSRange,
++    ) -> Option<Id<NSAttributedString>> {
++        unsafe { msg_send_id![node, accessibilityAttributedStringForRange: range] }
++    }
++
++    fn ax_style_range_for_index(node: &PlatformNode, index: NSInteger) -> NSRange {
++        unsafe { msg_send![node, accessibilityStyleRangeForIndex: index] }
++    }
++
++    fn ax_range_for_line(node: &PlatformNode, line: NSInteger) -> NSRange {
++        unsafe { msg_send![node, accessibilityRangeForLine: line] }
++    }
++
++    fn ax_line_for_index(node: &PlatformNode, index: NSInteger) -> NSInteger {
++        unsafe { msg_send![node, accessibilityLineForIndex: index] }
++    }
++
++    fn attr_bool_at(
++        attr_str: &NSAttributedString,
++        key: &NSString,
++        index: usize,
++    ) -> (Option<bool>, NSRange) {
++        let mut eff = NSRange::new(0, 0);
++        let val: Option<Id<AnyObject>> = unsafe {
++            msg_send_id![
++                attr_str,
++                attribute: key,
++                atIndex: index,
++                effectiveRange: &mut eff as *mut NSRange
++            ]
++        };
++        let flag = val.map(|obj| {
++            let is_number: Bool = unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
++            assert!(is_number.as_bool(), "expected NSNumber attribute");
++            let number = unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
++            number.as_bool()
++        });
++        (flag, eff)
++    }
++
++    #[test]
++    fn long_and_elided_fields_expose_spelling_attributes_and_preserve_visual_lines() {
++        use accesskit::TextPosition;
++
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1), NodeId(20)]);
++
++        // Windowed long field whose first visual line is split around misspelled "wrnog".
++        let long_val = "Hello wrnog world\nnext line";
++        let mut long_field = Node::new(Role::MultilineTextInput);
++        long_field.set_value(long_val);
++        long_field.set_text_selection(TextSelection {
++            anchor: TextPosition { node: NodeId(1), character_index: 6 },
++            focus: TextPosition { node: NodeId(1), character_index: 11 },
++        });
++        long_field.set_children(vec![NodeId(2)]);
++
++        let mut long_box = Node::new(Role::GenericContainer);
++        long_box.set_class_name("\x1frune-lines");
++        long_box.set_author_id("1234:0");
++        long_box.set_children(vec![NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
++
++        let mut seg0 = Node::new(Role::GenericContainer);
++        seg0.set_class_name("\x1frune-line");
++        seg0.set_author_id("0:6");
++        seg0.set_next_on_line(NodeId(4));
++
++        let mut seg1 = Node::new(Role::GenericContainer);
++        seg1.set_class_name("\x1frune-line");
++        seg1.set_author_id("6:11");
++        seg1.set_previous_on_line(NodeId(3));
++        seg1.set_next_on_line(NodeId(5));
++        seg1.set_is_spelling_error();
++
++        let mut seg2 = Node::new(Role::GenericContainer);
++        seg2.set_class_name("\x1frune-line");
++        seg2.set_author_id("11:18");
++        seg2.set_previous_on_line(NodeId(4));
++
++        let mut seg3 = Node::new(Role::GenericContainer);
++        seg3.set_class_name("\x1frune-line");
++        seg3.set_author_id("18:27");
++
++        // Elided field: visible "wrnog" is marked; hidden "anotherr" past ellipsis stays clean.
++        let elided_val = "wrnog visible extra filler before anotherr hidden";
++        let mut elided_field = Node::new(Role::TextInput);
++        elided_field.set_value(elided_val);
++        elided_field.set_text_selection(TextSelection {
++            anchor: TextPosition { node: NodeId(20), character_index: 0 },
++            focus: TextPosition { node: NodeId(20), character_index: 0 },
++        });
++        elided_field.set_children(vec![NodeId(21)]);
++
++        let mut elided_box = Node::new(Role::GenericContainer);
++        elided_box.set_class_name("\x1frune-lines");
++        elided_box.set_author_id("5678:0");
++        elided_box.set_children(vec![NodeId(22), NodeId(23)]);
++
++        let mut eseg0 = Node::new(Role::GenericContainer);
++        eseg0.set_class_name("\x1frune-line");
++        eseg0.set_author_id("0:5");
++        eseg0.set_next_on_line(NodeId(23));
++        eseg0.set_is_spelling_error();
++
++        let mut eseg1 = Node::new(Role::GenericContainer);
++        eseg1.set_class_name("\x1frune-line");
++        eseg1.set_author_id("5:49");
++        eseg1.set_previous_on_line(NodeId(22));
++
++        let (ctx, _) = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), long_field),
++                (NodeId(2), long_box),
++                (NodeId(3), seg0),
++                (NodeId(4), seg1),
++                (NodeId(5), seg2),
++                (NodeId(6), seg3),
++                (NodeId(20), elided_field),
++                (NodeId(21), elided_box),
++                (NodeId(22), eseg0),
++                (NodeId(23), eseg1),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(1),
++        });
++
++        let marked_key = unsafe { NSAccessibilityMarkedMisspelledTextAttribute };
++        let misspelled_key = unsafe { NSAccessibilityMisspelledTextAttribute };
++
++        let lf = platform_node(&ctx, NodeId(1));
++        let attr = ax_attributed_string_for_range(&lf, NSRange::new(0, 18))
++            .expect("long-field attributed string");
++        let plain: Id<NSString> = unsafe { msg_send_id![&*attr, string] };
++        assert_eq!(plain.to_string(), "Hello wrnog world\n");
++
++        let (m0, r0) = attr_bool_at(&attr, marked_key, 0);
++        assert_eq!((m0, r0.location, r0.length), (None, 0, 6));
++        let (m1, r1) = attr_bool_at(&attr, marked_key, 6);
++        assert_eq!((m1, r1.location, r1.length), (Some(true), 6, 5));
++        let (s1, sr1) = attr_bool_at(&attr, misspelled_key, 6);
++        assert_eq!((s1, sr1.location, sr1.length), (Some(true), 6, 5));
++        let (m2, r2) = attr_bool_at(&attr, marked_key, 11);
++        assert_eq!((m2, r2.location, r2.length), (None, 11, 7));
++
++        let style_clean = ax_style_range_for_index(&lf, 2);
++        assert_eq!((style_clean.location, style_clean.length), (0, 6));
++        let style_err = ax_style_range_for_index(&lf, 7);
++        assert_eq!((style_err.location, style_err.length), (6, 5));
++        let style_tail = ax_style_range_for_index(&lf, 14);
++        assert_eq!((style_tail.location, style_tail.length), (11, 16));
++
++        // Visual-line queries stay unified across spelling-split segments.
++        let line0 = ax_range_for_line(&lf, 0);
++        assert_eq!((line0.location, line0.length), (0, 18));
++        let line1 = ax_range_for_line(&lf, 1);
++        assert_eq!((line1.location, line1.length), (18, 9));
++        assert_eq!(ax_line_for_index(&lf, 14), 0);
++        assert_eq!(ax_line_for_index(&lf, 20), 1);
++
++        let ef = platform_node(&ctx, NodeId(20));
++        let eattr = ax_attributed_string_for_range(&ef, NSRange::new(0, elided_val.len()))
++            .expect("elided-field attributed string");
++        let (em0, er0) = attr_bool_at(&eattr, marked_key, 0);
++        assert_eq!((em0, er0.location, er0.length), (Some(true), 0, 5));
++        let (es0, _) = attr_bool_at(&eattr, misspelled_key, 0);
++        assert_eq!(es0, Some(true));
++        let (em1, er1) = attr_bool_at(&eattr, marked_key, 34);
++        assert_eq!((em1, er1.location, er1.length), (None, 5, 44));
 +    }
 +}
 diff --git a/src/subclass.rs b/src/subclass.rs

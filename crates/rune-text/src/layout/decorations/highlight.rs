@@ -91,6 +91,100 @@ impl TextSystem {
     }
 }
 
+/// Computes horizontal `(pad_left, pad_right)` for a background/highlight fragment on `line`
+/// covering part or all of byte range `range_start..range_end`.
+///
+/// Unwrapped single-line ranges keep `pad` on both edges. Wrapped multi-line fragments suppress
+/// `pad` on interior break edges (which carry no inline `CodePad` and may sit flush against
+/// adjacent punctuation, such as a trailing RTL `.` opposite `CodePad`).
+pub(super) fn wrapped_edge_pads(
+    line: &parley::Line<'_, Ink>,
+    range_start: usize,
+    range_end: usize,
+    default_rtl: bool,
+    pad: f32,
+) -> (f32, f32) {
+    if pad <= 0.0 || range_start >= range_end {
+        return (pad, pad);
+    }
+    let lr = line.text_range();
+    let has_start = range_start >= lr.start;
+    let has_end = range_end <= lr.end;
+    if has_start && has_end {
+        return (pad, pad);
+    }
+    if !has_start && !has_end {
+        return (0.0, 0.0);
+    }
+    let (mut frag_x0, mut frag_x1) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut run_rtl: Option<bool> = None;
+    for item in line.items() {
+        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let r = gr.run().text_range();
+        if r.start < range_end && range_start < r.end {
+            let gx0 = gr.offset();
+            let gx1 = gx0 + gr.advance();
+            frag_x0 = frag_x0.min(gx0);
+            frag_x1 = frag_x1.max(gx1);
+            if (has_start && r.start <= range_start) || (has_end && r.end >= range_end) || run_rtl.is_none() {
+                run_rtl = Some(gr.run().is_rtl());
+            }
+        }
+    }
+    let fallback_rtl = run_rtl.unwrap_or(default_rtl);
+    if frag_x0 > frag_x1 {
+        return if has_start {
+            if fallback_rtl { (0.0, pad) } else { (pad, 0.0) }
+        } else if fallback_rtl {
+            (pad, 0.0)
+        } else {
+            (0.0, pad)
+        };
+    }
+    // Prefer the visually adjacent non-overlapping run logically closest to the kept endpoint
+    // (such as inline-code `CodePad` right before `range_start` or right after `range_end`,
+    // which sits on the isolate's physical side even when inner code text runs RTL).
+    if has_start {
+        let mut best_end = 0usize;
+        let mut side_left: Option<bool> = None;
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let r = gr.run().text_range();
+            if r.end <= range_start && r.end >= best_end && gr.advance() > 0.0 {
+                let gx0 = gr.offset();
+                let gx1 = gx0 + gr.advance();
+                if (gx1 - frag_x0).abs() < 1.5 {
+                    best_end = r.end;
+                    side_left = Some(true);
+                } else if (gx0 - frag_x1).abs() < 1.5 {
+                    best_end = r.end;
+                    side_left = Some(false);
+                }
+            }
+        }
+        if side_left.unwrap_or(!fallback_rtl) { (pad, 0.0) } else { (0.0, pad) }
+    } else {
+        let mut best_start = usize::MAX;
+        let mut side_right: Option<bool> = None;
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let r = gr.run().text_range();
+            if r.start >= range_end && r.start <= best_start && gr.advance() > 0.0 {
+                let gx0 = gr.offset();
+                let gx1 = gx0 + gr.advance();
+                if (gx0 - frag_x1).abs() < 1.5 {
+                    best_start = r.start;
+                    side_right = Some(true);
+                } else if (gx1 - frag_x0).abs() < 1.5 {
+                    best_start = r.start;
+                    side_right = Some(false);
+                }
+            }
+        }
+        if side_right.unwrap_or(!fallback_rtl) { (0.0, pad) } else { (pad, 0.0) }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_highlight_boxes(
     layout: &Layout<Ink>, para_idx: usize, base_line: usize, mut cache: Option<&mut HighlightLineCache>,
@@ -98,7 +192,7 @@ fn push_highlight_boxes(
     pad: f32, vpad: f32, radius: f32, color: Color, ring: Option<(Color, f32)>,
     byte: u32, blank: Option<[f32; 3]>, out: &mut Vec<PaintedDeco>,
 ) {
-    let mut last: Option<(usize, usize)> = None;
+    let mut last: Option<(usize, usize, f32)> = None;
     let mut last_line_metrics: Option<(usize, Option<(f32, f32)>)> = None;
     for (bb, line_idx) in boxes {
         let w = (bb.x1 - bb.x0) as f32;
@@ -107,14 +201,15 @@ fn push_highlight_boxes(
         }
         let x0 = origin[0] + bb.x0 as f32;
         let (mut top, mut bot) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
-        let span_y = layout.get(line_idx).and_then(|l| {
+        let line = layout.get(line_idx);
+        let span_y = line.as_ref().and_then(|l| {
             let bx = (bb.x0 as f32, bb.x1 as f32);
             if let Some((_, m)) = last_line_metrics.filter(|&(li, _)| li == line_idx) {
                 return m;
             }
             let (m, has_shift) = match cache.as_deref_mut() {
-                Some(c) => c.metrics(layout, &l, para_idx, line_idx, range.clone(), bx),
-                None => scan_highlight_line(layout, &l, range.clone(), bx),
+                Some(c) => c.metrics(layout, l, para_idx, line_idx, range.clone(), bx),
+                None => scan_highlight_line(layout, l, range.clone(), bx),
             };
             if !has_shift {
                 last_line_metrics = Some((line_idx, m));
@@ -129,19 +224,23 @@ fn push_highlight_boxes(
             top = (bbase - b[1] - vpad).round();
             bot = (bbase + b[2] + vpad).round();
         }
-        let rect = [x0 - pad, top, w + 2.0 * pad, (bot - top).max(0.0)];
-        let merge_idx = last.filter(|&(li, _)| li == line_idx).and_then(|(_, idx)| {
-            let (d, _) = out[idx].paint();
-            ((d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.0).then_some(idx)
-        });
+        let (pad_l, pad_r) = match line.as_ref() {
+            Some(l) if pad > 0.0 => wrapped_edge_pads(l, range.start, range.end, layout.is_rtl(), pad),
+            _ => (pad, pad),
+        };
+        let rect = [x0 - pad_l, top, w + pad_l + pad_r, (bot - top).max(0.0)];
+        let merge_idx = last
+            .filter(|&(li, _, prev_x1)| li == line_idx && (prev_x1 - x0).abs() < 1.0)
+            .map(|(_, idx, _)| idx);
         if let Some(idx) = merge_idx {
             let (d, _) = out[idx].paint();
             if rect[3] > d.rect[3] {
                 (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
             }
             d.rect[2] = rect[0] + rect[2] - d.rect[0];
+            last = Some((line_idx, idx, x0 + w));
         } else {
-            last = Some((line_idx, out.len()));
+            last = Some((line_idx, out.len(), x0 + w));
             out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line((base_line + line_idx) as u32));
         }
     }
@@ -255,3 +354,7 @@ impl HighlightLineCache {
         self.lines.entry((para_idx, line_idx)).or_insert_with(|| HighlightLine::new(layout, l)).metrics(range, bx)
     }
 }
+
+#[cfg(test)]
+#[path = "highlight_tests.rs"]
+mod tests;

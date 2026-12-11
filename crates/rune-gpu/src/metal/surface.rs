@@ -19,10 +19,11 @@ use raw_window_metal::Layer;
 use wgpu::custom::*;
 
 use crate::surface_hdr::{
-    ColorSpaceAction, SURFACE_FORMATS, format_color_spaces, validate_color_space,
+    ColorSpaceAction, SURFACE_FORMATS, format_color_spaces, resolve_compact_wide_color,
+    validate_color_space,
 };
 
-use super::format::try_pixel_format;
+use super::format::{compact_pixel_format, try_pixel_format};
 use super::resource::{MetalTexture, TextureRaw};
 use super::submit::{IN_FLIGHT, PaceWake};
 use super::{MetalDevice, Obj, Shared, send_sync};
@@ -48,6 +49,7 @@ const TIMEOUT_NEXT_DRAWABLE_NIL: u8 = 2;
 struct ConfiguredSurface {
     shared: Arc<Shared>,
     format: wgpu::TextureFormat,
+    compact: Option<crate::CompactWideColorFormat>,
     usage: wgpu::TextureUsages,
     /// Maximum in-flight GPU frames for this surface (`1` for 2-drawable double buffering, `2`
     /// for 3-drawable triple buffering), matching `CAMetalLayer.maximumDrawableCount - 1`.
@@ -78,6 +80,7 @@ pub(crate) struct MetalSurface {
     window_cache: Mutex<Option<CachedWindow>>,
     last_timeout: AtomicU8,
     wake_armed: AtomicBool,
+    compact_wide_color: AtomicBool,
 }
 
 impl Drop for MetalSurface {
@@ -140,11 +143,20 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
         window_cache: Mutex::new(None),
         last_timeout: AtomicU8::new(TIMEOUT_NONE),
         wake_armed: AtomicBool::new(false),
+        compact_wide_color: AtomicBool::new(false),
     })
 }
 
 impl MetalSurface {
     pub(super) fn layer(&self) -> &CAMetalLayer { &self.layer }
+
+    pub(super) fn set_compact_wide_color(&self, compact: bool) {
+        self.compact_wide_color.store(compact, Ordering::Release);
+    }
+
+    pub(super) fn active_compact_wide_color(&self) -> Option<crate::CompactWideColorFormat> {
+        self.configured.lock().as_ref().and_then(|c| c.compact)
+    }
 
     pub(super) fn set_pace_wake(&self, wake: Option<PaceWake>) {
         let prev = std::mem::replace(&mut *self.pace_wake.lock(), wake);
@@ -203,20 +215,31 @@ impl SurfaceInterface for MetalSurface {
             );
             return;
         }
-        let Some(mtl_format) = try_pixel_format(config.format) else {
+        let Some(mut mtl_format) = try_pixel_format(config.format) else {
             device.shared.report(
                 wgpu::ErrorFilter::Validation,
                 super::unsupported_message(format_args!("surface format {:?}", config.format)),
             );
             return;
         };
-        let action = match validate_color_space(config.format, config.color_space, edr::color_space_support()) {
+        let mut action = match validate_color_space(config.format, config.color_space, edr::color_space_support()) {
             Ok(action) => action,
             Err(message) => {
                 device.shared.report(wgpu::ErrorFilter::Validation, message);
                 return;
             }
         };
+        let compact = resolve_compact_wide_color(
+            self.compact_wide_color.load(Ordering::Acquire),
+            device.shared.supports_bgr10_xr,
+            config.format,
+            config.alpha_mode,
+            config.color_space,
+        );
+        if let Some((compact_fmt, cg_key)) = compact {
+            mtl_format = compact_pixel_format(compact_fmt);
+            action = ColorSpaceAction::Tag(cg_key);
+        }
         let resolved_tagged = match action {
             ColorSpaceAction::PreserveAuto => None,
             ColorSpaceAction::Tag(key) => match edr::resolve_cg_color_space(key) {
@@ -259,6 +282,7 @@ impl SurfaceInterface for MetalSurface {
             let prev = guard.replace(ConfiguredSurface {
                 shared: device.shared.clone(),
                 format: config.format,
+                compact: compact.map(|(fmt, _)| fmt),
                 usage: config.usage,
                 max_in_flight,
                 overridden_auto_colorspace: saved,
@@ -289,7 +313,7 @@ impl SurfaceInterface for MetalSurface {
         }
         layer.setFramebufferOnly(config.usage == wgpu::TextureUsages::RENDER_ATTACHMENT);
         match config.alpha_mode {
-            wgpu::CompositeAlphaMode::Opaque => layer.setOpaque(true),
+            wgpu::CompositeAlphaMode::Auto | wgpu::CompositeAlphaMode::Opaque => layer.setOpaque(true),
             wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),
             _ => {}
         }

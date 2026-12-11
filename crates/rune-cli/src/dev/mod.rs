@@ -10,7 +10,7 @@ pub mod state;
 use std::path::PathBuf;
 
 use crate::CliError;
-use crate::args::{DevArgs, DevMode};
+use crate::args::{DevArgs, DevMode, error_fmt};
 use crate::config::{ResolvedDevConfig, resolve_dev_config};
 use crate::dx::{self, DxStatus};
 
@@ -45,14 +45,14 @@ pub fn select_mode(
                     dx_path: path.clone(),
                     windows_opt_in_notice: is_windows,
                 }),
-                DxStatus::WrongVersion { path, version } => Err(CliError::new(format!(
+                DxStatus::WrongVersion { path, version } => Err(error_fmt(format_args!(
                     "expected dioxus-cli {} for `--mode hot`, found '{}' at {} (the Deno `dx` command is unrelated). Install with: {} (or set RUNE_DX / RUNE_DX_UNPINNED=1 for a custom/newer dx build)",
                     crate::REQUIRED_DX_VERSION,
                     version,
                     path.display(),
                     DxStatus::install_hint()
                 ))),
-                DxStatus::Missing => Err(CliError::new(format!(
+                DxStatus::Missing => Err(error_fmt(format_args!(
                     "dioxus-cli {} is required for `--mode hot`. Install with: {}",
                     crate::REQUIRED_DX_VERSION,
                     DxStatus::install_hint()

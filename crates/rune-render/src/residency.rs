@@ -283,6 +283,7 @@ fn write_owner_line(out: &mut String, prefix: &str, o: ResourceOwner, r: OwnerRe
     .ok();
 }
 
+#[cfg(feature = "media")]
 fn add_import(dst: &mut OwnerResidency, r: rune_media::native_surface::ImportResidency) {
     dst.add_classified(
         r.allocated_bytes,
@@ -361,30 +362,34 @@ impl Renderer {
         let out = snap.owner_mut(ResourceOwner::ImageAtlas);
         let stand_in = texture_logical_bytes(&self.stand_in);
         out.add_pinned(stand_in, stand_in, 1);
-        for (idx, slot) in self.images.iter().enumerate() {
-            let Some((tex, _)) = slot else { continue };
+        self.for_each_unique_image_texture(|idx, tex| {
             let alloc = texture_logical_bytes(tex);
             match images.and_then(|ia| ia.pages.get(idx)) {
                 Some(p) if p.is_active() && p.is_shown() => {
-                    out.add_pinned(alloc, (p.used_pixel_bytes() as u64).min(alloc), 1);
+                    let used = p.block_meta().map_or(p.used_pixel_bytes() as u64, |_| alloc);
+                    out.add_pinned(alloc, used.min(alloc), 1);
                 }
                 Some(p) if p.is_active() => {
-                    out.add_evictable(alloc, (p.used_pixel_bytes() as u64).min(alloc), 1);
+                    let used = p.block_meta().map_or(p.used_pixel_bytes() as u64, |_| alloc);
+                    out.add_evictable(alloc, used.min(alloc), 1);
                 }
                 Some(_) => out.add_evictable(alloc, 0, 1),
                 None if images.is_some() => out.add_evictable(alloc, 0, 1),
                 None => out.add_pinned(alloc, alloc, 1),
             }
-        }
+        });
     }
 
     fn fill_io_and_buffer_residency(&self, snap: &mut WindowResidency) {
-        let ns = snap.owner_mut(ResourceOwner::NativeSurfaceImports);
-        if let Some(sr) = &self.surfaces {
-            add_import(ns, sr.residency());
-        }
-        if let Some(imp) = &self.surface_importer {
-            add_import(ns, imp.residency());
+        #[cfg(feature = "media")]
+        {
+            let ns = snap.owner_mut(ResourceOwner::NativeSurfaceImports);
+            if let Some(sr) = &self.surfaces {
+                add_import(ns, sr.residency());
+            }
+            if let Some(imp) = &self.surface_importer {
+                add_import(ns, imp.residency());
+            }
         }
 
         let st = self.uploads.staging_residency();

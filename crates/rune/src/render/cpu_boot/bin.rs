@@ -13,9 +13,12 @@ use crate::render::instance::shader_consts;
 use crate::render::layers::is_scissor_clip;
 use crate::render::{Instance, Kind, NO_CLIP, corner_extent, unpack_u64_f32};
 
+mod patch;
 #[cfg(test)]
 #[path = "bin_tests.rs"]
 mod tests;
+
+pub(super) use patch::{MAX_PATCH_TILES, may_occlude_full_tile, pack_edit};
 
 pub(super) const TILE_W: u32 = 64;
 /// `Bins::within` for an instance that draws straight into the window.
@@ -234,7 +237,7 @@ fn plan_layers_inner(
             let blend_mode = i.layer_blend_mode();
             let additive_parent = parent.is_some_and(|p| plans[p].additive);
             let hole = if cache { [0.0; 4] } else { i.radii };
-            let flat = !cache && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && i.fade[3] == 0
+            let flat = !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && i.fade[3] == 0
                 && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
             let turn = if hidden { None } else { quarter(i) };
             let free = turn.is_some() || parent_free;
@@ -383,7 +386,7 @@ impl Bins {
         &mut self,
         scene: &Scene<'_>,
         scratch: &mut BinsScratch,
-        cache: Option<(&mut LayerCache, &dyn super::raster::Exec)>,
+        cache: Option<(&mut LayerCache, &mut super::image_stamps::ImageStamps, &dyn super::raster::Exec)>,
     ) {
         let (w, h) = scene.size;
         let (cols, rows) = (w.div_ceil(TILE_W), h.div_ceil(TILE_H));
@@ -392,8 +395,8 @@ impl Bins {
         self.rows = rows;
         plan_layers_inner(scene.instances, (w, h), &mut self.layers, &mut self.scope, &mut scratch.open, &mut scratch.scope_marks);
         let wide = match cache {
-            Some((layer_cache, wide)) => {
-                layer_cache.plan_and_rasterize(scene, &mut self.layers, wide);
+            Some((layer_cache, stamps, wide)) => {
+                layer_cache.plan_and_rasterize(scene, &mut self.layers, stamps, wide);
                 Some(wide)
             }
             None => None,
@@ -516,7 +519,7 @@ impl Bins {
                         }
                         let b = non_scope_bounds(i, w as i32, h as i32, inside);
                         *slot = b;
-                        if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, cols, rows) {
+                        if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, w, h, cols, rows) {
                             local_full = true;
                         }
                     }
@@ -536,7 +539,7 @@ impl Bins {
                 }
                 if saw_full.load(Ordering::Relaxed) {
                     for (off, (b, i)) in self.bounds[n..run_end].iter().zip(&scene.instances[n..run_end]).enumerate() {
-                        if covers_any_full_tile(*b, cols, rows)
+                        if covers_any_full_tile(*b, w, h, cols, rows)
                             && matches!(i.kind(), Some(Kind::Rect | Kind::Effect))
                         {
                             scratch.full_tile.push((n + off) as u32);
@@ -562,7 +565,7 @@ impl Bins {
                     }
                     let b = non_scope_bounds(i, w as i32, h as i32, inside);
                     *slot = b;
-                    if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, cols, rows) {
+                    if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, w, h, cols, rows) {
                         scratch.full_tile.push(idx as u32);
                     }
                 }
@@ -578,15 +581,16 @@ impl Bins {
             let b = self.bounds[n];
             if let Some(solid) = opaque_box(i) {
                 let clip = Clip::of(i);
-                let (tx0, ty0) = ((b[0] as u32).div_ceil(TILE_W), (b[1] as u32).div_ceil(TILE_H));
-                let (tx1, ty1) = ((b[2] as u32 / TILE_W).min(cols), (b[3] as u32 / TILE_H).min(rows));
+                let (tx0, tx1, ty0, ty1) = covered_tile_range(b, w, h, cols, rows);
                 for ty in ty0..ty1 {
-                    let (y0, y1) = ((ty * TILE_H) as f32 + 0.5, ((ty + 1) * TILE_H).min(h) as f32 - 0.5);
+                    let y_end = ((ty + 1) * TILE_H).min(h);
+                    let (y0, y1) = ((ty * TILE_H) as f32 + 0.5, (y_end - 1) as f32 + 0.5);
                     let span = |y: f32| intersect(solid.span(y), clip_span(&clip, y));
                     let (top, bottom) = (span(y0), span(y1));
                     let row = (ty * cols) as usize;
                     for tx in tx0..tx1 {
-                        let (x0, x1) = ((tx * TILE_W) as f32 + 0.5, ((tx + 1) * TILE_W).min(w) as f32 - 0.5);
+                        let x_end = ((tx + 1) * TILE_W).min(w);
+                        let (x0, x1) = ((tx * TILE_W) as f32 + 0.5, (x_end - 1) as f32 + 0.5);
                         if top.0 <= x0 && top.1 >= x1 && bottom.0 <= x0 && bottom.1 >= x1 && !self.quiet[row + tx as usize] {
                             scratch.first[row + tx as usize] = n_u32 + 1;
                         }
@@ -656,15 +660,24 @@ fn non_scope_bounds(i: &Instance, w: i32, h: i32, inside: Option<[i32; 4]>) -> [
     inside.map_or(b, |o| cut(b, o))
 }
 
+/// Tile coordinate range `(tx0, tx1, ty0, ty1)` whose viewport-clipped pixel rects
+/// `[tx * TILE_W .. ((tx + 1) * TILE_W).min(w)) × [ty * TILE_H .. ((ty + 1) * TILE_H).min(h))`
+/// lie completely inside `b`.
 #[inline]
-fn covers_any_full_tile(b: [i32; 4], cols: u32, rows: u32) -> bool {
+fn covered_tile_range(b: [i32; 4], w: u32, h: u32, cols: u32, rows: u32) -> (u32, u32, u32, u32) {
     if b[2] <= b[0] || b[3] <= b[1] {
-        return false;
+        return (0, 0, 0, 0);
     }
     let tx0 = (b[0] as u32).div_ceil(TILE_W);
     let ty0 = (b[1] as u32).div_ceil(TILE_H);
-    let tx1 = (b[2] as u32 / TILE_W).min(cols);
-    let ty1 = (b[3] as u32 / TILE_H).min(rows);
+    let tx1 = if b[2] as u32 >= w { cols } else { (b[2] as u32 / TILE_W).min(cols) };
+    let ty1 = if b[3] as u32 >= h { rows } else { (b[3] as u32 / TILE_H).min(rows) };
+    (tx0, tx1, ty0, ty1)
+}
+
+#[inline]
+fn covers_any_full_tile(b: [i32; 4], w: u32, h: u32, cols: u32, rows: u32) -> bool {
+    let (tx0, tx1, ty0, ty1) = covered_tile_range(b, w, h, cols, rows);
     tx0 < tx1 && ty0 < ty1
 }
 
@@ -685,13 +698,22 @@ pub(super) struct Solid {
 }
 
 impl Solid {
-    /// How far in from its top and bottom edges the span stops narrowing for the corners.
-    pub(super) fn bands(&self) -> (f32, f32) {
+    fn corner_reaches(&self) -> [f32; 4] {
         let [x0, y0, x1, y1] = self.edges;
         let m = ((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
-        let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
-        let r = self.radii.map(reach);
+        self.radii.map(|r| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) })
+    }
+
+    /// How far in from its top and bottom edges the span stops narrowing for the corners.
+    pub(super) fn bands(&self) -> (f32, f32) {
+        let r = self.corner_reaches();
         (r[0].max(r[1]).max(self.inset), r[3].max(r[2]).max(self.inset))
+    }
+
+    /// How far in from its left and right edges the span stops narrowing for the corners.
+    pub(super) fn h_bands(&self) -> (f32, f32) {
+        let r = self.corner_reaches();
+        (r[0].max(r[3]).max(self.inset), r[1].max(r[2]).max(self.inset))
     }
 
     /// The pixel centres `[a, b]` on the row with centre `y` that lie at least `inset` inside the
@@ -703,11 +725,18 @@ impl Solid {
         if top < t || bottom < t { return EMPTY; }
         let m = ((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
         let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
-        let upper = y < (y0 + y1) * 0.5;
-        let (rl, rr) = if upper { (reach(self.radii[0]), reach(self.radii[1])) } else { (reach(self.radii[3]), reach(self.radii[2])) };
+        let mid_y = y0 + (y1 - y0) * 0.5;
+        let mid_eps = y0.abs().max(y1.abs()) * (4.0 * f32::EPSILON);
+        let (rl, rr) = if y < mid_y - mid_eps {
+            (reach(self.radii[0]), reach(self.radii[1]))
+        } else if y > mid_y + mid_eps {
+            (reach(self.radii[3]), reach(self.radii[2]))
+        } else {
+            (reach(self.radii[0]).max(reach(self.radii[3])), reach(self.radii[1]).max(reach(self.radii[2])))
+        };
         let near = top.min(bottom);
-        let a = x0 + if near < rl { rl.max(t) } else { t };
-        let b = x1 - if near < rr { rr.max(t) } else { t };
+        let a = x0 + if rl > 0.0 && near <= rl + mid_eps { rl.max(t) } else { t };
+        let b = x1 - if rr > 0.0 && near <= rr + mid_eps { rr.max(t) } else { t };
         (a, b)
     }
 }

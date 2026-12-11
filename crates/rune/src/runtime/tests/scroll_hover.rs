@@ -485,6 +485,7 @@ fn fling_and_trackpad_pan_hold_entries_through_coast_until_hand_hold() {
 #[test]
 fn pointer_move_mid_hand_scroll_releases_hold_immediately() {
     let mut rt = hovering();
+    let r7 = rt.tree.nodes.iter().find(|n| n.named("r7")).unwrap().id;
     rt.wheel(100.0, 110.0, -40.0);
     rt.frame(1.0 / 120.0);
     assert!(rt.pointer.hover_hold().held());
@@ -495,14 +496,134 @@ fn pointer_move_mid_hand_scroll_releases_hold_immediately() {
     assert!(rt.pointer.hover_hold().released(), "pointer move releases hand-scroll hold");
     assert!(shown(&rt).contains(&"a7".to_string()), "row 7 lights immediately on move: {:?}", shown(&rt));
 
+    // The hand's next wheel step re-arms the hover hold: row 7 leaves as it scrolls off,
+    // and row 9 waits for HAND_HOLD instead of lighting immediately under the still pointer.
+    let wheel2_t = rt.clock;
+    rt.wheel(100.0, 111.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    assert!(
+        rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released(),
+        "next wheel step re-arms hand-scroll hold"
+    );
+    assert_eq!(rt.scene.store().target(r7, P_HOVER), Some(0.0), "r7 leaves as the next wheel step carries it off");
+    assert!(rt.scene.store().is_animating(r7, P_HOVER), "r7 animates on its exit curve instead of snapping");
+    assert!(!shown(&rt).contains(&"a9".to_string()), "row 9 waits while hold is re-armed: {:?}", shown(&rt));
+
+    let due = rt.wake_deadline().expect("re-armed hand-scroll settle wake armed");
+    assert!((due - (wheel2_t + HAND_HOLD)).abs() < 1e-6, "wake due HAND_HOLD after second wheel: {due}");
+    rt.frame((due - rt.clock).max(0.0));
+    assert!(shown(&rt).contains(&"a9".to_string()), "row 9 lights once HAND_HOLD elapses: {:?}", shown(&rt));
+
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert_eq!(shown(&rt), ["a9"]);
+    assert!(!rt.pointer.hover_hold().released() && !rt.pointer.hover_hold().held());
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn next_hand_scroll_step_rearms_hover_hold_after_mid_scroll_move() {
+    let mut rt = Runtime::new(GridState::default(), interactive_grid, (200.0, 200.0), Env::new(true, 1.0));
+    let id = |rt: &Runtime<GridState>, key: &str| rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 110.0);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.changes, [(5, true)]);
+    assert_eq!(rt.state.enters, [5]);
+
+    // 1. Wheel starts hover hold: r5 leaves, r7 waits.
+    rt.wheel(100.0, 110.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().held());
+    assert_eq!(rt.state.changes, [(5, true), (5, false)]);
+    assert_eq!(rt.state.enters, [5]);
+    assert!(!rt.scene.store().has(id(&rt, "r7"), P_HOVER_SCALE));
+
+    // 2. Pointer move mid-scroll releases hold and hovers r7 immediately on that frame.
+    rt.pointer_move(100.0, 111.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().released());
+    assert_eq!(rt.state.changes, [(5, true), (5, false), (7, true)]);
+    assert_eq!(rt.state.enters, [5, 7]);
+    assert_eq!(rt.scene.store().target(id(&rt, "r7"), P_HOVER_SCALE), Some(1.02));
+
+    // 3. Next wheel steps re-arm hover hold: r7 leaves as it scrolls off while passing rows
+    //    (r9, r11) neither fire hover handlers nor allocate hover_scale tracks.
     rt.wheel(100.0, 111.0, -40.0);
     rt.frame(1.0 / 120.0);
     rt.frame(1.0 / 120.0);
-    assert!(shown(&rt).contains(&"a9".to_string()), "while released, hover follows further wheel steps: {:?}", shown(&rt));
+    assert!(rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released());
+    assert_eq!(rt.state.changes, [(5, true), (5, false), (7, true), (7, false)]);
+    assert_eq!(rt.state.enters, [5, 7]);
+    assert_eq!(rt.scene.store().target(id(&rt, "r7"), P_HOVER_SCALE), Some(1.0));
+    assert!(!rt.scene.store().has(id(&rt, "r9"), P_HOVER_SCALE));
+
+    let wheel3_t = rt.clock;
+    rt.wheel(100.0, 111.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().held());
+    assert_eq!(rt.state.changes, [(5, true), (5, false), (7, true), (7, false)]);
+    assert_eq!(rt.state.enters, [5, 7]);
+    assert!(!rt.scene.store().has(id(&rt, "r9"), P_HOVER_SCALE));
+    assert!(!rt.scene.store().has(id(&rt, "r11"), P_HOVER_SCALE));
+
+    // 4. Pausing for HAND_HOLD resolves hover once onto the landed row (r11).
+    let due = rt.wake_deadline().expect("re-armed hand-scroll settle wake");
+    assert!((due - (wheel3_t + HAND_HOLD)).abs() < 1e-6);
+    rt.frame((due - rt.clock).max(0.0));
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.changes, [(5, true), (5, false), (7, true), (7, false), (11, true)]);
+    assert_eq!(rt.state.enters, [5, 7, 11]);
+    assert!(!rt.scene.store().has(id(&rt, "r9"), P_HOVER_SCALE), "skipped r9 never wrote hover_scale");
+    assert_eq!(rt.scene.store().target(id(&rt, "r11"), P_HOVER_SCALE), Some(1.02));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert!(!rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released());
+    assert_eq!(rt.wake_deadline(), None);
+
+    // 5. Moving the pointer again during a re-armed hold immediately hovers the row under it.
+    rt.wheel(100.0, 111.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().held());
+    assert_eq!(rt.state.changes.last(), Some(&(11, false)));
+
+    rt.pointer_move(100.0, 112.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().released());
+    assert_eq!(rt.state.changes.last(), Some(&(13, true)));
+    assert_eq!(rt.state.enters.last(), Some(&13));
+
+    rt.wheel(100.0, 112.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released());
+    assert_eq!(rt.state.changes.last(), Some(&(13, false)));
+    assert_eq!(rt.state.enters.last(), Some(&13));
+    assert!(!rt.scene.store().has(id(&rt, "r15"), P_HOVER_SCALE));
+
+    rt.pointer_move(100.0, 113.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().released());
+    assert_eq!(rt.state.changes.last(), Some(&(15, true)));
+    assert_eq!(rt.state.enters.last(), Some(&15));
+    assert_eq!(rt.scene.store().target(id(&rt, "r15"), P_HOVER_SCALE), Some(1.02));
 
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
-    assert!(!rt.pointer.hover_hold().released() && !rt.pointer.hover_hold().held());
+    assert!(!rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released());
     assert_eq!(rt.wake_deadline(), None);
+
+    // 6. A wheel over a different viewport must not re-arm a released glide hold under the pointer.
+    let mut pair_rt = gliding_pair();
+    pair_rt.pointer_move(50.0, 111.0);
+    pair_rt.frame(1.0 / 120.0);
+    assert!(pair_rt.pointer.hover_hold().released());
+    pair_rt.wheel(150.0, 110.0, -40.0);
+    pair_rt.frame(1.0 / 120.0);
+    assert!(
+        pair_rt.pointer.hover_hold().released(),
+        "wheel over another viewport must not re-arm a released glide hold"
+    );
 }
 
 #[test]
@@ -523,6 +644,144 @@ fn click_immediately_after_hand_scroll_hits_visible_element_under_pointer() {
     rt.pointer_up(100.0, 110.0);
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.state.clicks, [7], "click hits visible row 7 under pointer");
+}
+
+#[test]
+fn mid_fling_pointer_move_rearms_hover_hold_on_next_coast_frame() {
+    let mut rt = Runtime::new(GridState::default(), interactive_grid, (200.0, 200.0), Env::new(true, 1.0));
+    let id = |rt: &Runtime<GridState>, key: &str| rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 110.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.changes, [(5, true)]);
+    assert_eq!(rt.state.enters, [5]);
+
+    rt.fling(100.0, 110.0, -1000.0);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.pointer.hover_hold().held(), "fling holds hover during initial coast");
+    assert_eq!(rt.state.changes, [(5, true), (5, false)]);
+    assert_eq!(rt.state.enters, [5]);
+
+    // Frame k: pointer move mid-fling releases the hold and lights the row under it immediately.
+    rt.pointer_move(100.0, 111.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.pointer.hover_hold().released(), "mid-fling move releases hold on frame k");
+    assert_eq!(rt.scene.store().target(id(&rt, "r8"), P_HOVER_SCALE), Some(1.02));
+
+    // Frame k+1 (pointer still again): the next non-zero coast frame re-arms HoverHold so r8
+    // leaves as coast carries it off and passing rows wait until coast + HAND_HOLD settles.
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released(),
+        "next coast frame with still pointer re-arms hover hold"
+    );
+    assert_eq!(rt.scene.store().target(id(&rt, "r8"), P_HOVER_SCALE), Some(1.0));
+    assert!(!rt.scene.store().has(id(&rt, "r9"), P_HOVER_SCALE));
+    let enters_after_rearm = rt.state.enters.clone();
+
+    let mut prev_offset = rt.scroll.scrolls.values().next().unwrap().offset;
+    let mut last_step_t = rt.clock;
+    let mut coasted = 0usize;
+    for _ in 0..480 {
+        rt.frame(1.0 / 60.0);
+        let cur = rt.scroll.scrolls.values().next().unwrap().offset;
+        if (cur - prev_offset).abs() > 1e-6 {
+            prev_offset = cur;
+            last_step_t = rt.clock;
+            coasted += 1;
+        }
+        let coasting = rt.scroll.scrolls.values().any(|s| s.coast().abs() > 1.0);
+        if coasting || rt.clock < last_step_t + HAND_HOLD - 1e-5 {
+            assert_eq!(rt.state.enters, enters_after_rearm, "no passing row enters during coast/hold at {}", rt.clock);
+            assert!(!rt.pointer.hover_hold().released());
+        } else if rt.clock >= last_step_t + HAND_HOLD + 1e-5 {
+            break;
+        }
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(coasted > 10, "fling continued coasting after re-arm");
+    let final_row = ((prev_offset as f32 + 111.0) / 20.0) as usize;
+    assert!(final_row > 9, "fling coasted past skipped rows to r{final_row}");
+    assert_eq!(rt.state.enters.len(), enters_after_rearm.len() + 1, "only landed row enters: {:?}", rt.state.enters);
+    assert_eq!(rt.state.enters.last(), Some(&final_row));
+    for k in 9..final_row {
+        assert!(!rt.scene.store().has(id(&rt, &format!("r{k}")), P_HOVER_SCALE), "skipped row r{k} never allocated hover_scale");
+    }
+    assert_eq!(rt.scene.store().target(id(&rt, &format!("r{final_row}")), P_HOVER_SCALE), Some(1.02));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert!(!rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released());
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+/// Background viewport `bg` (200x200) overlapped on the right by foreground viewport `fg`
+/// (160x200 at x=40), both scrolling vertically with hover-group rows.
+fn overlapping_viewports(_: &(), _: &mut Cx<()>) -> El {
+    let list = |key: &str| {
+        col().key(key).scroll(crate::ScrollSpec { stick_bottom: false }).child(
+            col().w_full().children((0..40).map(|k| {
+                crate::row().key(format!("{key}{k}")).w_full().h(20.0).hover_group()
+                    .child(el().key(format!("a{key}{k}")).size(10.0, 10.0).fill(Color::WHITE).group_opacity(0.0, 1.0))
+            })),
+        )
+    };
+    col().size(200.0, 200.0)
+        .child(list("bg").size(200.0, 200.0))
+        .child(list("fg").absolute(40.0, 0.0).size(160.0, 200.0))
+}
+
+#[test]
+fn background_latched_scroll_never_rearms_hold_over_overlapping_foreground_viewport() {
+    let mut rt = Runtime::new((), overlapping_viewports, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 110.0);
+    rt.frame(1.0 / 120.0);
+    let bg_id = rt.tree.nodes.iter().find(|n| n.named("bg")).unwrap().id;
+    let fg_id = rt.tree.nodes.iter().find(|n| n.named("fg")).unwrap().id;
+    assert_eq!(rt.scroll_at(20.0, 110.0), Some(bg_id));
+    assert_eq!(rt.scroll_at(100.0, 110.0), Some(fg_id));
+
+    // 1. Latched phased wheel on background `bg` must not re-arm a released hold while pointer is over `fg`.
+    rt.wheel_began();
+    rt.wheel(20.0, 110.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scroll.scrolls[&bg_id].offset, 40.0);
+    assert_eq!(rt.scroll.scrolls[&fg_id].offset, 0.0);
+
+    rt.pointer_move(100.0, 111.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.pointer.hover_hold().released());
+
+    rt.wheel(100.0, 111.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scroll.scrolls[&bg_id].offset, 80.0, "phased wheel stays latched to bg");
+    assert_eq!(rt.scroll.scrolls[&fg_id].offset, 0.0);
+    assert!(rt.pointer.hover_hold().released(), "latched bg wheel must not re-arm hold under overlapping fg");
+    rt.wheel_ended();
+
+    // 2. Background fling coast on `bg` must not re-arm hold while pointer sits over `fg`.
+    rt.fling(20.0, 110.0, -1500.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(100.0, 112.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.pointer.hover_hold().released());
+    let mut prev_bg = rt.scroll.scrolls[&bg_id].offset;
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+        let cur_bg = rt.scroll.scrolls[&bg_id].offset;
+        assert!(cur_bg > prev_bg, "bg continues coasting in background");
+        prev_bg = cur_bg;
+        assert!(rt.pointer.hover_hold().released(), "bg coast must not re-arm hold while pointer is over fg");
+    }
+
+    // 3. Direct wheel on the topmost overlapping viewport `fg` does re-arm hover hold.
+    rt.wheel_began();
+    rt.wheel(100.0, 112.0, -40.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll.scrolls[&fg_id].offset, 40.0);
+    assert!(rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released(), "wheel on fg re-arms hold");
 }
 
 #[test]

@@ -245,7 +245,9 @@ impl timer_wake::FrameState {
             let vc = node.vis.cold.get();
             let pixels = vc.and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
             let shape_live = vc.and_then(|v| v.shape_builder.as_ref()).and_then(|sb| sb.live_source());
-            let has_shader_live = vc.and_then(|v| v.shader.as_ref()).is_some_and(|s| s.has_live());
+            let has_shader_live = vc
+                .and_then(|v| v.shader.as_ref())
+                .is_some_and(|s| s.has_live() || s.has_textures());
             let has_live = node.cold.get().is_some_and(|c| !c.live.is_empty());
             let has_pill_pixels = tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image));
             if !has_live && !has_shader_live && text.is_none() && pixels.is_none() && shape_live.is_none() && !has_pill_pixels {
@@ -263,7 +265,7 @@ impl timer_wake::FrameState {
             let shader_live = vc
                 .and_then(|v| v.shader.as_ref())
                 .into_iter()
-                .flat_map(|s| s.live_sources());
+                .flat_map(|s| s.live_sources().chain(s.texture_sources()));
             for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(shape_live).chain(pill_pixels).chain(shader_live) {
                 self.live_subscriptions
                     .entry(SourceKey(source.id()))

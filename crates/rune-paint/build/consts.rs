@@ -247,6 +247,16 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
         "IMAGE_FLAG_DISPLAY_P3",
         capture_once(shader_path, "image display p3 bit", &fs, "let display_p3 = (flags & {}) != 0u;")[0],
     );
+    let image_flag_linear = parse_u32(
+        shader_path,
+        "IMAGE_FLAG_LINEAR",
+        capture_once(shader_path, "image linear bit", &fs, "let linear = (flags & {}) != 0u;")[0],
+    );
+    let image_flag_bt2020 = parse_u32(
+        shader_path,
+        "IMAGE_FLAG_BT2020",
+        capture_once(shader_path, "image bt2020 bit", &fs, "let bt2020 = (flags & {}) != 0u;")[0],
+    );
     let wrap_fn = wgsl_block(shader_path, &shader_code, "fn", "wrap_texel");
     let image_wrap_extend = parse_u32(
         shader_path,
@@ -334,11 +344,16 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
         "OUTLINE_MODE_SLUG",
         capture_once(outline_path, "outline_glyph slug", &outline_glyph_fn, "if (mode == {}) { return outline_slug(")[0],
     );
-    let outline_mode_rgb = parse_u32(
+    let rgb_caps = capture_once(
         outline_path,
-        "OUTLINE_MODE_RGB",
-        capture_once(outline_path, "outline_glyph rgb", &outline_glyph_fn, "if (mode == {} && OUTLINE_SUBPIXEL) { return outline_rgb(")[0],
+        "outline_glyph subpixel rgb/bgr",
+        &outline_glyph_fn,
+        "if ((mode == {} || mode == {}) && OUTLINE_SUBPIXEL) { return outline_rgb(rec, hint, local, i.radii.z, i.border.z, hw, mode == {}); }",
     );
+    let outline_mode_rgb = parse_u32(outline_path, "OUTLINE_MODE_RGB", rgb_caps[0]);
+    let outline_mode_bgr = parse_u32(outline_path, "OUTLINE_MODE_BGR", rgb_caps[1]);
+    let outline_mode_bgr_arg = parse_u32(outline_path, "OUTLINE_MODE_BGR arg", rgb_caps[2]);
+    assert_eq!(outline_mode_bgr, outline_mode_bgr_arg, "{outline_path}: outline_glyph BGR mode check and outline_rgb flag differ");
     let lcd_mask_fn = wgsl_block(outline_path, &outline_code, "fn", "lcd_mask");
     let lcd_stride = parse_u32(outline_path, "lcd_mask stride", capture_once(outline_path, "lcd_mask stride", &lcd_mask_fn, "i32(p.x) * {},")[0]);
     assert_eq!(lcd_stride as f32, outline_stride, "{outline_path}: lcd_mask and outline_glyph subpixel strides differ");
@@ -477,6 +492,8 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
     writeln!(out, "pub const IMAGE_FLAG_TINT: u32 = {image_flag_tint};").unwrap();
     writeln!(out, "pub const IMAGE_FLAG_NEAREST: u32 = {image_flag_nearest};").unwrap();
     writeln!(out, "pub const IMAGE_FLAG_DISPLAY_P3: u32 = {image_flag_display_p3};").unwrap();
+    writeln!(out, "pub const IMAGE_FLAG_LINEAR: u32 = {image_flag_linear};").unwrap();
+    writeln!(out, "pub const IMAGE_FLAG_BT2020: u32 = {image_flag_bt2020};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_EXTEND: u32 = {image_wrap_extend};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_REPEAT: u32 = {image_wrap_repeat};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_MIRROR: u32 = {image_wrap_mirror};").unwrap();
@@ -487,6 +504,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
     writeln!(out, "pub const OUTLINE_TEX_WIDTH: u32 = {outline_tex_width};").unwrap();
     writeln!(out, "pub const OUTLINE_MODE_SLUG: u32 = {outline_mode_slug};").unwrap();
     writeln!(out, "pub const OUTLINE_MODE_RGB: u32 = {outline_mode_rgb};").unwrap();
+    writeln!(out, "pub const OUTLINE_MODE_BGR: u32 = {outline_mode_bgr};").unwrap();
     writeln!(out, "pub const OUTLINE_MODE_SUBPIXEL_MASK: u32 = {outline_mode_subpixel_mask};").unwrap();
     writeln!(out, "pub const OUTLINE_SUBPIXEL_STRIDE: f32 = {outline_stride_lit};").unwrap();
 

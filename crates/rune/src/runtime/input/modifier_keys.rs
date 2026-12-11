@@ -296,6 +296,11 @@ impl ModifierKeys {
         }
         out
     }
+
+    #[inline]
+    pub(in crate::runtime) fn has_held(&self) -> bool {
+        self.held != 0
+    }
 }
 
 impl focus_machine::KeyboardState {

@@ -10,27 +10,39 @@ fn prewarm_gpu_on_chooses_before_it_starts() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn macos_prewarm_guard_skips_when_cpu_only_or_no_metal_device() {
+    use crate::CpuFirst;
     use crate::gpu::fallback::Policy;
 
     let mut probes = 0usize;
     // RUNE_CPU_FIRST=only skips without probing Metal.
-    assert!(super::device::should_skip_macos_prewarm(Some("only"), Policy::Automatic, || { probes += 1; true }));
-    assert!(super::device::should_skip_macos_prewarm(Some("only"), Policy::Pinned, || { probes += 1; true }));
+    assert!(super::device::should_skip_macos_prewarm(CpuFirst::Auto, Some("only"), Policy::Automatic, || { probes += 1; true }));
+    assert!(super::device::should_skip_macos_prewarm(CpuFirst::Auto, Some("only"), Policy::Pinned, || { probes += 1; true }));
+    // Builder CpuFirst::Only also skips without probing Metal.
+    assert!(super::device::should_skip_macos_prewarm(CpuFirst::Only, None, Policy::Automatic, || { probes += 1; true }));
+    assert!(super::device::should_skip_macos_prewarm(CpuFirst::Only, None, Policy::Pinned, || { probes += 1; true }));
     assert_eq!(probes, 0);
 
-    // RUNE_CPU_FIRST=off never skips and does not probe Metal.
-    assert!(!super::device::should_skip_macos_prewarm(Some("off"), Policy::Automatic, || { probes += 1; false }));
-    assert!(!super::device::should_skip_macos_prewarm(Some("0"), Policy::Automatic, || { probes += 1; false }));
+    // RUNE_CPU_FIRST=off and builder CpuFirst::Off never skip and do not probe Metal.
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Auto, Some("off"), Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Auto, Some("0"), Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Off, None, Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("off"), Policy::Automatic, || { probes += 1; false }));
     assert_eq!(probes, 0);
 
     // Auto + Pinned never skips and does not probe Metal.
-    assert!(!super::device::should_skip_macos_prewarm(None, Policy::Pinned, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Auto, None, Policy::Pinned, || { probes += 1; false }));
     assert_eq!(probes, 0);
 
-    // Auto + Automatic skips when no Metal device exists and runs when Metal exists.
-    assert!(super::device::should_skip_macos_prewarm(None, Policy::Automatic, || { probes += 1; false }));
-    assert!(!super::device::should_skip_macos_prewarm(Some("auto"), Policy::Automatic, || { probes += 1; true }));
-    assert_eq!(probes, 2);
+    // Auto / Gpu + Automatic (and RUNE_CPU_FIRST=auto/gpu overriding CpuFirst::Only) probes Metal.
+    assert!(super::device::should_skip_macos_prewarm(CpuFirst::Auto, None, Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Auto, Some("auto"), Policy::Automatic, || { probes += 1; true }));
+    assert!(super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("auto"), Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("auto"), Policy::Automatic, || { probes += 1; true }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Gpu, None, Policy::Automatic, || { probes += 1; true }));
+    assert!(super::device::should_skip_macos_prewarm(CpuFirst::Gpu, None, Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("gpu"), Policy::Automatic, || { probes += 1; true }));
+    assert!(!super::device::should_skip_macos_prewarm(CpuFirst::Only, Some("prefer-gpu"), Policy::Automatic, || { probes += 1; true }));
+    assert_eq!(probes, 8);
 }
 
 static PREWARM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -130,20 +142,20 @@ mod macos {
         // `prewarm_gpu()` call cannot leave an unclaimed GPU in memory.
         let taken = super::super::prewarm::Slot::new();
         assert!(taken.take().is_none());
-        taken.start();
+        taken.start_for(crate::CpuFirst::Auto);
         assert!(taken.take().is_none());
 
         let discarded = super::super::prewarm::Slot::new();
-        discarded.start();
+        discarded.start_for(crate::CpuFirst::Auto);
         discarded.discard();
         assert!(discarded.take().is_none());
-        discarded.start();
+        discarded.start_for(crate::CpuFirst::Auto);
         assert!(discarded.take().is_none());
 
         // `restart` replaces a working thread and leaves an idle or finished slot alone.
         let restarted = super::super::prewarm::Slot::new();
         restarted.restart();
-        restarted.start();
+        restarted.start_for(crate::CpuFirst::Auto);
         restarted.restart();
         assert!(restarted.take().is_some(), "the new thread's GPU");
         restarted.restart();

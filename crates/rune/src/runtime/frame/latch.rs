@@ -42,9 +42,11 @@ impl RuntimeCore {
             0
         };
         let asked = if ordered { one.cold().and_then(|cold| cold.minimize_order) } else { None };
-        if had_cold {
-            self.run_pick_reads(app, &mut one);
-        }
+        let picks_dirtied = if had_cold {
+            self.run_pick_reads(app, &mut one)
+        } else {
+            false
+        };
         let minimize = if asked.is_some() && one.cold().and_then(|cold| cold.minimize_order) == asked {
             one.take_cold(|cold| &mut cold.minimize_order)
         } else {
@@ -55,6 +57,7 @@ impl RuntimeCore {
                 || cold.window_frame.is_some()
                 || cold.window_opacity.is_some()
                 || cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend())
+                || cold.wide_color_depth.is_some_and(|d| d != self.paint.wide_color_depth())
                 || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused())
                 || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing())
                 || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease())
@@ -72,6 +75,7 @@ impl RuntimeCore {
                     }))
         });
         let mut stale = changed
+            || picks_dirtied
             || (!dirty_before && self.commit.dirty)
             || (had_cold && self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before)
             || cold_stale
@@ -366,6 +370,10 @@ impl RuntimeCore {
         if !gpu_reads.is_empty() {
             self.host.companion.push_gpu_resource_reads(gpu_reads);
         }
+        let prewarm_shaders = tx.take_cold(|cold| &mut cold.prewarm_shaders);
+        if !prewarm_shaders.is_empty() {
+            self.host.companion.push_prewarm_shaders(prewarm_shaders);
+        }
         if let Some(mode) = tx.take_cold(|cold| &mut cold.font_smoothing) { self.set_font_smoothing(mode); }
         if tx.take_cold(|cold| &mut cold.fonts_added) { self.follow_font_families(); }
         if let Some((sans, mono)) = tx.take_cold(|cold| &mut cold.font_families) { self.set_font_families(&sans, &mono); }
@@ -374,6 +382,7 @@ impl RuntimeCore {
         let script_updates = tx.take_cold(|cold| &mut cold.script_fallback_updates);
         for (tag, fam) in script_updates { self.set_script_fallback(tag, fam.as_deref()); }
         if let Some(srgb) = tx.take_cold(|cold| &mut cold.srgb_blend) { self.set_srgb_blend(srgb); }
+        if let Some(depth) = tx.take_cold(|cold| &mut cold.wide_color_depth) { self.set_wide_color_depth(depth); }
         if let Some(paused) = tx.take_cold(|cold| &mut cold.animated_images_paused) { self.set_animated_images_paused(paused); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
         if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }

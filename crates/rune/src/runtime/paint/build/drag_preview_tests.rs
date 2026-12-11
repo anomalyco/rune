@@ -94,14 +94,18 @@ fn drag_preview_with_system_material_does_not_leak_materials_into_live_frame() {
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
 
-fn find_rect_at(instances: &[Instance], expected: [f32; 4]) -> bool {
-    instances.iter().any(|inst| {
+fn find_rect_instance(instances: &[Instance], expected: [f32; 4]) -> Option<&Instance> {
+    instances.iter().find(|inst| {
         inst.kind() == Some(Kind::Rect)
             && approx_eq(inst.rect[0], expected[0])
             && approx_eq(inst.rect[1], expected[1])
             && approx_eq(inst.rect[2], expected[2])
             && approx_eq(inst.rect[3], expected[3])
     })
+}
+
+fn find_rect_at(instances: &[Instance], expected: [f32; 4]) -> bool {
+    find_rect_instance(instances, expected).is_some()
 }
 
 #[derive(Default)]
@@ -552,4 +556,215 @@ fn cross_window_preview_transfers_across_scales_and_clears_on_leave_cover_and_re
     rt_b.frame(3.0 / 60.0);
     assert_eq!(rt_b.app_drag_preview_rect(), None);
     assert_eq!(rt_b.instances.len(), b_base);
+}
+
+#[test]
+fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
+    let _g = DragTestGuard::acquire();
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(600.0, 400.0)
+            .origin(0.0, 0.0)
+            .scale(0.5)
+            .child(
+                el().key("card")
+                    .absolute(80.0, 60.0)
+                    .size(100.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .screen_box(true)
+                    .scale(1.5)
+                    .radius(8.0)
+                    .border(2.0, rgb(1.0, 1.0, 1.0))
+                    .fill(rgb(0.2, 0.5, 0.8))
+                    .drag_payload(RowId(11))
+                    .drag_threshold(4.0)
+                    .child(
+                        el().key("badge")
+                            .absolute(10.0, 8.0)
+                            .size(20.0, 10.0)
+                            .radius(4.0)
+                            .fill(rgb(0.9, 0.8, 0.2)),
+                    ),
+            )
+            .child(
+                el().key("card_xy")
+                    .absolute(80.0, 260.0)
+                    .size(100.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .screen_box(true)
+                    .scale_xy(1.5, 1.5)
+                    .radius(8.0)
+                    .border(2.0, rgb(1.0, 1.0, 1.0))
+                    .fill(rgb(0.6, 0.3, 0.7))
+                    .drag_payload(RowId(12))
+                    .drag_threshold(4.0),
+            )
+            .child(
+                el().key("card_nss")
+                    .absolute(400.0, 60.0)
+                    .size(100.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .screen_box(true)
+                    .scale(1.5)
+                    .non_scaling_strokes(true)
+                    .radius(8.0)
+                    .border(2.0, rgb(1.0, 1.0, 1.0))
+                    .fill(rgb(0.2, 0.7, 0.4))
+                    .drag_payload(RowId(13))
+                    .drag_threshold(4.0),
+            )
+            .child(
+                el().key("card_thin")
+                    .absolute(400.0, 260.0)
+                    .size(100.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .screen_box(true)
+                    .scale(1.5)
+                    .radius(8.0)
+                    .border(1.0, rgb(1.0, 1.0, 1.0))
+                    .outline(1.0, 1.0, rgb(1.0, 0.5, 0.2))
+                    .fill(rgb(0.3, 0.4, 0.8))
+                    .drag_payload(RowId(14))
+                    .drag_threshold(4.0),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let baseline = rt.instances.len();
+
+    let live_card = find_rect_instance(&rt.instances, [40.0, 30.0, 150.0, 60.0]).expect("live card rect");
+    assert!(
+        live_card.radii.iter().all(|&r| approx_eq(r, 12.0)),
+        "live 1.5x card with radius 8 must draw radius 12, got {:?}",
+        live_card.radii,
+    );
+    assert!(approx_eq(live_card.params[0], 3.0), "live 1.5x card border width 2 must draw 3, got {}", live_card.params[0]);
+
+    let live_thin = find_rect_instance(&rt.instances, [200.0, 130.0, 150.0, 60.0]).expect("live 1pt border card rect");
+    let live_thin_bw = live_thin.params[0];
+    assert!(
+        approx_eq(live_thin_bw, 1.5),
+        "live 1.5x card with 1pt border at 1x DPI must draw 1.5px, got {live_thin_bw}",
+    );
+    let live_thin_outline = find_rect_instance(&rt.instances, [197.0, 127.0, 156.0, 66.0]).expect("live 1pt outline rect");
+    let live_thin_ow = live_thin_outline.params[0];
+    assert!(
+        approx_eq(live_thin_ow, 1.5),
+        "live 1.5x card with 1pt outline at 1x DPI must draw 1.5px, got {live_thin_ow}",
+    );
+
+    // "card": 100x40 screen_box(true).scale(1.5) under 0.5x ancestor -> drawn at [40, 30, 150, 60].
+    // Grab at (120, 50) -> grab_offset = [80, 20]; drag to (280, 220) -> ghost at [200, 200, 150, 60].
+    rt.pointer_down(120.0, 50.0);
+    rt.pointer_move(280.0, 220.0);
+    rt.frame(1.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 200.0, 150.0, 60.0], "screen_box scale(1.5) ghost rect");
+    assert!(rt.instances.len() > baseline);
+    let preview = &rt.instances[baseline..];
+    let card_ghost = find_rect_instance(preview, [200.0, 200.0, 150.0, 60.0])
+        .expect("screen_box(true).scale(1.5) ghost must draw at 150x60, not double-scaled 225x90");
+    assert!(
+        card_ghost.radii.iter().all(|&r| approx_eq(r, 12.0)),
+        "dragged 1.5x card must preserve scaled corner radius 12 (not unscaled 8), got {:?}",
+        card_ghost.radii,
+    );
+    assert!(
+        approx_eq(card_ghost.params[0], 3.0),
+        "dragged 1.5x card must preserve scaled border width 3 (not unscaled 2), got {}",
+        card_ghost.params[0],
+    );
+    assert!(!find_rect_at(preview, [200.0, 200.0, 225.0, 90.0]));
+    let badge_ghost = find_rect_instance(preview, [215.0, 212.0, 30.0, 15.0])
+        .expect("child badge inside screen_box(true).scale(1.5) ghost must keep 1.5x drawn geometry");
+    assert!(
+        badge_ghost.radii.iter().all(|&r| approx_eq(r, 6.0)),
+        "dragged child badge must preserve 1.5x corner radius 6, got {:?}",
+        badge_ghost.radii,
+    );
+
+    rt.cancel_pointer();
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // "card_xy": 100x40 screen_box(true).scale_xy(1.5, 1.5) under 0.5x ancestor -> drawn at [40, 130, 150, 60].
+    rt.pointer_down(90.0, 150.0);
+    rt.pointer_move(250.0, 240.0);
+    rt.frame(3.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 220.0, 150.0, 60.0], "screen_box scale_xy ghost rect");
+    assert!(rt.instances.len() > baseline);
+    let preview_xy = &rt.instances[baseline..];
+    let card_xy_ghost = find_rect_instance(preview_xy, [200.0, 220.0, 150.0, 60.0])
+        .expect("screen_box(true).scale_xy(1.5, 1.5) ghost must draw at 150x60 without double-scaling");
+    assert!(
+        card_xy_ghost.radii.iter().all(|&r| approx_eq(r, 12.0)),
+        "dragged 1.5x scale_xy card must preserve scaled corner radius 12 (not unscaled 8), got {:?}",
+        card_xy_ghost.radii,
+    );
+    assert!(
+        approx_eq(card_xy_ghost.params[0], 3.0),
+        "dragged 1.5x scale_xy card must preserve scaled border width 3, got {}",
+        card_xy_ghost.params[0],
+    );
+    assert!(!find_rect_at(preview_xy, [200.0, 220.0, 225.0, 90.0]));
+
+    rt.cancel_pointer();
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // "card_nss": screen_box(true).scale(1.5).non_scaling_strokes(true) -> drawn at [200, 30, 150, 60].
+    // Corner radius scales to 12 while border width stays in screen units (2).
+    rt.pointer_down(250.0, 50.0);
+    rt.pointer_move(250.0, 240.0);
+    rt.frame(5.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 220.0, 150.0, 60.0], "screen_box non_scaling_strokes ghost rect");
+    let preview_nss = &rt.instances[baseline..];
+    let card_nss_ghost = find_rect_instance(preview_nss, [200.0, 220.0, 150.0, 60.0])
+        .expect("screen_box(true).scale(1.5).non_scaling_strokes(true) ghost rect");
+    assert!(
+        card_nss_ghost.radii.iter().all(|&r| approx_eq(r, 12.0)),
+        "dragged non_scaling_strokes card must still scale corner radius to 12, got {:?}",
+        card_nss_ghost.radii,
+    );
+    assert!(
+        approx_eq(card_nss_ghost.params[0], 2.0),
+        "dragged non_scaling_strokes card must keep unscaled border width 2, got {}",
+        card_nss_ghost.params[0],
+    );
+
+    rt.cancel_pointer();
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // "card_thin": 1x DPI 1.0pt border + 1.0pt outline (offset 1.0pt) at 1.5x screen_box scale
+    // draws 1.5px live (line_width snaps 1.0pt -> 1px before scaling by 1.5x). Drag preview must
+    // match live paint (1.5px) instead of snapping pre-scaled 1.5pt down to 1px.
+    rt.pointer_down(250.0, 150.0);
+    rt.pointer_move(250.0, 240.0);
+    rt.frame(7.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 220.0, 150.0, 60.0], "screen_box 1pt border ghost rect");
+    let preview_thin = &rt.instances[baseline..];
+    let card_thin_ghost = find_rect_instance(preview_thin, [200.0, 220.0, 150.0, 60.0])
+        .expect("screen_box(true).scale(1.5) 1pt border ghost rect");
+    assert!(
+        approx_eq(card_thin_ghost.params[0], live_thin_bw),
+        "dragged 1.5x 1pt border at 1x DPI must match live {live_thin_bw}px (not snapped 1px), got {}",
+        card_thin_ghost.params[0],
+    );
+    let outline_thin_ghost = find_rect_instance(preview_thin, [197.0, 217.0, 156.0, 66.0])
+        .expect("screen_box(true).scale(1.5) 1pt outline ghost rect must match live offset and width");
+    assert!(
+        approx_eq(outline_thin_ghost.params[0], live_thin_ow),
+        "dragged 1.5x 1pt outline at 1x DPI must match live {live_thin_ow}px (not snapped 1px), got {}",
+        outline_thin_ghost.params[0],
+    );
+    assert!(
+        outline_thin_ghost.radii.iter().all(|&r| approx_eq(r, 15.0)),
+        "dragged 1.5x 1pt outline must match live outer radius 15, got {:?}",
+        outline_thin_ghost.radii,
+    );
+
+    rt.cancel_pointer();
+    rt.frame(8.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
 }

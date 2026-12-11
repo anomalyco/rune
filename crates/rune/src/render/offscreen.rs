@@ -27,6 +27,7 @@ impl super::Renderer {
         let size = (target.width, target.height);
         let core = rt.core_mut();
         self.upload_images(device, queue, &mut core.images);
+        #[cfg(feature = "media")]
         self.prepare_surfaces(device, queue, &core.surfaces, size);
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let (plan, base_stream_rev) = {
@@ -134,12 +135,14 @@ impl super::Renderer {
     ) -> wgpu::SubmissionIndex {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
+        #[cfg(feature = "media")]
         self.prepare_surfaces(device, queue, &rt.surfaces, size);
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
         self.set_layer_masks(rt.layer_masks());
         self.set_layer_motion_blurs(rt.layer_motion_blurs());
         self.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+        self.set_layer_drop_shadows(rt.layer_drop_shadows());
         self.set_backdrop_filters(rt.backdrop_filters());
         self.core.prepare_offscreen_instances(
             device,
