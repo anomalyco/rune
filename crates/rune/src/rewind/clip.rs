@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use super::tape::{FIELDS, MASK_BITS, Q, Tape, TapeName};
+use super::tape::{FIELDS, MASK_BITS, MAX_ID, Q, Tape, TapeName};
 
 /// Checkpoints every this many frames, so rebuilding a frame replays at most this many.
 const STRIDE: usize = 64;
@@ -114,11 +114,11 @@ pub struct Clip {
 
 impl Clip {
     /// Decodes the live tape's segmented zigzag-LEB128 delta ring in a single pass into an
-    /// indexed frozen [`Clip`] (reconstructing exact `f64` timestamps, absolute `Q` frame words,
-    /// checkpoints, activity, and jump detections).
+    /// indexed frozen [`Clip`] (reconstructing microsecond-precision `f64` timestamps, absolute
+    /// `Q` frame words, checkpoints, activity, and jump detections).
     pub(crate) fn from_tape(tape: &Tape) -> Clip {
         let n = tape.frames.len();
-        let mut times = Vec::with_capacity(n);
+        let times = tape.clock.reconstruct_times(&tape.frames);
         let mut starts = Vec::with_capacity(n + 1);
         let mut words = Vec::new();
         let mut checkpoints = Vec::with_capacity(n.div_ceil(STRIDE));
@@ -130,11 +130,8 @@ impl Clip {
         state.resize(tape.names.len(), None);
 
         let mut cursor = tape.ring.cursor();
-        let mut acc_us = 0u64;
 
         for (k, mark) in tape.frames.iter().enumerate() {
-            acc_us = acc_us.saturating_add(u64::from(mark.dt_us));
-            times.push(tape.base_t + (acc_us as f64) * 1e-6);
             starts.push(words.len());
 
             if k % STRIDE == 0 {
@@ -152,6 +149,7 @@ impl Clip {
             let mut faded = false;
 
             cursor.decode_frame(mark.byte_len as usize, |id, mask, deltas| {
+                assert!(id <= MAX_ID, "clip element ID {id} exceeds 27-bit limit ({MAX_ID})");
                 let i = id as usize;
                 let mask_bits = mask & ((1 << MASK_BITS) - 1);
                 words.push((id << MASK_BITS) | mask_bits);
@@ -185,6 +183,7 @@ impl Clip {
             moved.push(frame);
         }
         starts.push(words.len());
+        words.shrink_to_fit();
 
         let find = |k: usize, id: u32| moved.get(k).and_then(|f| f.iter().find(|m| m.0 == id));
         let jumps = (0..n)

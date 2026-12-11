@@ -1,5 +1,6 @@
 //! Unit tests for the segmented `16 KiB`-chunk zigzag-LEB128 [`DeltaRing`], `8 B` [`Mark`],
-//! active 30 s dead-ID compaction in [`Tape::trim_unused`], and bit-identical [`Clip`] decoding.
+//! sparse-anchor [`FrameClock`](super::tape::FrameClock), active 30 s dead-ID compaction in
+//! [`Tape::trim_unused`], and bit-identical [`Clip`] decoding.
 
 #![forbid(unsafe_code)]
 
@@ -91,7 +92,9 @@ fn zigzag_leb128_round_trips_full_i32_and_u32_extremes() {
     let mut expected = Vec::new();
     for &id in &extreme_ids {
         for mask in 0u32..32 {
-            let (prev, next) = transitions[(id as usize + mask as usize) % transitions.len()];
+            // Compute index in `u64` so `u32::MAX + mask` never overflows on 32-bit targets.
+            let idx = ((u64::from(id) + u64::from(mask)) % transitions.len() as u64) as usize;
+            let (prev, next) = transitions[idx];
             let mut deltas = [0i32; FIELDS];
             for f in 0..FIELDS {
                 if mask & (1 << f) != 0 {
@@ -138,7 +141,7 @@ fn zigzag_leb128_round_trips_full_i32_and_u32_extremes() {
 }
 
 #[test]
-fn delta_ring_multi_chunk_boundary_wraps_and_immediate_chunk_release() {
+fn delta_ring_multi_chunk_boundary_wraps_immediate_release_and_truncate_tail() {
     let mut ring = DeltaRing::new();
     let mut frame_lens = Vec::new();
     let mut expected_frames: Vec<Vec<(u32, u32, Q)>> = Vec::new();
@@ -196,30 +199,70 @@ fn delta_ring_multi_chunk_boundary_wraps_and_immediate_chunk_release() {
         assert_eq!(&got, exp, "cursor decode mismatch at frame {k}");
     }
 
-    // Draining frames from the front releases each `16 KiB` chunk immediately once consumed.
-    let mut saw_chunk_drop = 0usize;
-    let mut prev_chunks = peak_chunks;
+    // Draining frames from the front releases each `16 KiB` chunk immediately on the exact frame
+    // that crosses its `CHUNK_SIZE` boundary.
+    let mut drained_bytes = 0usize;
+    let total_bytes = ring.len();
     for (k, (&byte_len, exp)) in frame_lens.iter().zip(&expected_frames).enumerate() {
         let mut got = Vec::new();
         ring.drain_decode_prefix(byte_len, |id, mask, deltas| got.push((id, mask, *deltas)));
         assert_eq!(&got, exp, "drain decode mismatch at frame {k}");
-        let now_chunks = ring.chunk_count();
-        if now_chunks < prev_chunks {
-            saw_chunk_drop += prev_chunks - now_chunks;
-            prev_chunks = now_chunks;
-        }
+        drained_bytes += byte_len;
+        let expected_chunks = if drained_bytes == total_bytes {
+            0
+        } else {
+            let first_chunk = drained_bytes / CHUNK_SIZE;
+            let last_chunk = (total_bytes - 1) / CHUNK_SIZE;
+            last_chunk - first_chunk + 1
+        };
+        assert_eq!(
+            ring.chunk_count(),
+            expected_chunks,
+            "frame {k} (drained={drained_bytes}/{total_bytes}) must release drained chunks immediately"
+        );
     }
-    assert_eq!(saw_chunk_drop, peak_chunks);
     assert!(ring.is_empty());
     assert_eq!(ring.chunk_count(), 0);
     assert!(ring.heap_bytes() < CHUNK_SIZE);
+
+    // Exact byte-boundary release + `truncate_tail` rollback across chunk boundaries:
+    // each `id = 0, mask = 0` entry encodes to exactly 1 byte (`0x00`).
+    let mut exact = DeltaRing::new();
+    for _ in 0..(CHUNK_SIZE + 5) {
+        exact.push_entry(0, 0, &[0; FIELDS]);
+    }
+    assert_eq!(exact.len(), CHUNK_SIZE + 5);
+    assert_eq!(exact.chunk_count(), 2);
+    let two_chunk_heap = exact.heap_bytes();
+    // Draining CHUNK_SIZE - 1 bytes leaves 1 byte in chunk 0 -> still 2 chunks.
+    exact.drain_decode_prefix(CHUNK_SIZE - 1, |_, _, _| {});
+    assert_eq!(exact.chunk_count(), 2);
+    // Draining the single remaining byte of chunk 0 immediately frees chunk 0!
+    exact.drain_decode_prefix(1, |_, _, _| {});
+    assert_eq!(exact.chunk_count(), 1);
+    assert_eq!(exact.heap_bytes(), two_chunk_heap - CHUNK_SIZE);
+
+    // Push past a second chunk boundary and roll back with `truncate_tail`.
+    let mark_len = exact.len();
+    for _ in 0..(CHUNK_SIZE + 123) {
+        exact.push_entry(1, 0, &[0; FIELDS]);
+    }
+    assert!(exact.chunk_count() >= 2);
+    exact.truncate_tail(mark_len);
+    assert_eq!(exact.len(), mark_len);
+    assert_eq!(exact.chunk_count(), 1);
+    let mut remaining = Vec::new();
+    exact.drain_decode_prefix(mark_len, |id, mask, _| remaining.push((id, mask)));
+    assert_eq!(remaining, vec![(0, 0); 5]);
+    assert_eq!(exact.chunk_count(), 0);
 }
 
 #[test]
-fn mark_is_8_bytes_and_handles_long_pauses_without_overflow() {
+fn mark_is_8_bytes_with_sparse_anchors_for_long_pauses_backwards_clocks_and_nan() {
     assert_eq!(std::mem::size_of::<Mark>(), 8);
 
-    // 1. 7,200 frames at 120 Hz (60 s): microsecond timestamps stay drift-free (<= 1 us error).
+    // 1. 7,200 frames at 120 Hz (60 s): monotonic runs keep `anchors` empty (`0 B` overhead) and
+    //    stay drift-free (<= 1 us error).
     let mut t = Tape::new(60.0, 8 << 20);
     let q0 = quantize([10.0, 20.0, 100.0, 24.0], 1.0);
     t.begin(1000.0, (800.0, 600.0));
@@ -229,6 +272,11 @@ fn mark_is_8_bytes_and_handles_long_pauses_without_overflow() {
         let now = 1000.0 + f64::from(step) / 120.0;
         assert!(t.record_unchanged(1, now, (800.0, 600.0)));
     }
+    assert_eq!(
+        t.clock.anchor_count(),
+        0,
+        "monotonic 60 s runs must allocate zero sparse anchors"
+    );
     let clip = Clip::from_tape(&t);
     let raw = clip.raw_times();
     assert!(!raw.is_empty());
@@ -243,34 +291,66 @@ fn mark_is_8_bytes_and_handles_long_pauses_without_overflow() {
         clip.duration()
     );
 
-    // 2. Pause exceeding `u32::MAX` us (~4,294.96 s) with normal 60 s window: all prior frames
-    //    fold cleanly into `base` and `base_t` rebases directly to the wake-up timestamp.
+    // 2. Long pause survival (`window = 6000.0`, frames at `0.0`, `5000.0`, `10500.0`):
+    //    Frame at `5000.0` is within 6000 s of `10500.0` and MUST NOT be evicted prematurely;
+    //    frame at `0.0` evicts cleanly and `base_t` rebases to exact `5000.0`.
     let q1 = quantize([42.5, 88.25, 100.0, 24.0], 0.75);
-    let wake_t = 1060.0 + 10_000.0;
-    t.begin(wake_t, (800.0, 600.0));
-    t.sample_tagged(1, q1, false, Some("clock_anchor"), || unreachable!());
-    t.end_for(1);
-    assert_eq!(t.frames.len(), 1);
-    let wake_clip = Clip::from_tape(&t);
-    assert_eq!(wake_clip.len(), 1);
-    assert_eq!(wake_clip.raw_times(), &[wake_t]);
-    assert_eq!(wake_clip.frame(0), vec![(0, Shot::of(&q1))]);
-    assert_eq!(wake_clip.initial_quantized(), &[(0, q0)]);
-
-    // 3. Pause exceeding `u32::MAX` us when window is larger than the pause: saturates `dt_us`
-    //    cleanly without overflow or panic while keeping all frames and exact `Q` values.
-    let mut wide = Tape::new(100_000.0, 8 << 20);
+    let q2 = quantize([90.0, 12.0, 100.0, 24.0], 0.5);
+    let mut wide = Tape::new(6000.0, 8 << 20);
     wide.begin(0.0, (400.0, 300.0));
     wide.sample_tagged(1, q0, false, Some("wide"), || unreachable!());
     wide.end_for(1);
-    wide.begin(10_000.0, (400.0, 300.0));
+    wide.begin(5000.0, (400.0, 300.0));
     wide.sample_tagged(1, q1, false, Some("wide"), || unreachable!());
     wide.end_for(1);
-    assert_eq!(wide.frames.len(), 2);
-    assert_eq!(wide.frames[1].dt_us, u32::MAX);
+    wide.begin(10_500.0, (400.0, 300.0));
+    wide.sample_tagged(1, q2, false, Some("wide"), || unreachable!());
+    wide.end_for(1);
+
+    assert_eq!(
+        wide.frames.len(),
+        2,
+        "frame at 5000.0 must survive within 6000 s of 10500.0"
+    );
+    assert_eq!(wide.clock.base_t, 5000.0);
     let wide_clip = Clip::from_tape(&wide);
-    assert_eq!(wide_clip.frame(0), vec![(0, Shot::of(&q0))]);
-    assert_eq!(wide_clip.frame(1), vec![(0, Shot::of(&q1))]);
+    assert_eq!(wide_clip.raw_times(), &[5000.0, 10_500.0]);
+    assert_eq!(wide_clip.initial_quantized(), &[(0, q0)]);
+    assert_eq!(wide_clip.frame(0), vec![(0, Shot::of(&q1))]);
+    assert_eq!(wide_clip.frame(1), vec![(0, Shot::of(&q2))]);
+
+    // 3. Backwards writer clock jump (`3600.0 -> 0.0 -> 1.0`, e.g. shared tape across windows):
+    //    Timestamps must advance cleanly (`0.0`, `1.0`) instead of freezing at `3600.0`.
+    let mut back = Tape::new(60.0, 8 << 20);
+    back.begin(3600.0, (400.0, 300.0));
+    back.sample_tagged(1, q0, false, Some("win_a"), || unreachable!());
+    back.end_for(1);
+    back.begin(0.0, (400.0, 300.0));
+    back.sample_tagged(1, q1, false, Some("win_a"), || unreachable!());
+    back.end_for(2);
+    back.begin(1.0, (400.0, 300.0));
+    back.sample_tagged(1, q2, false, Some("win_a"), || unreachable!());
+    back.end_for(2);
+    let back_clip = Clip::from_tape(&back);
+    assert_eq!(back_clip.raw_times(), &[3600.0, 0.0, 1.0]);
+    assert_eq!(back_clip.frame(0), vec![(0, Shot::of(&q0))]);
+    assert_eq!(back_clip.frame(1), vec![(0, Shot::of(&q1))]);
+    assert_eq!(back_clip.frame(2), vec![(0, Shot::of(&q2))]);
+
+    // 4. Non-finite (`NaN`) timestamp anchors cleanly and recovers on subsequent finite frames.
+    let mut nan_tape = Tape::new(60.0, 8 << 20);
+    nan_tape.begin(f64::NAN, (400.0, 300.0));
+    nan_tape.sample_tagged(1, q0, false, Some("nan"), || unreachable!());
+    nan_tape.end_for(1);
+    nan_tape.begin(1.0, (400.0, 300.0));
+    nan_tape.sample_tagged(1, q1, false, Some("nan"), || unreachable!());
+    nan_tape.end_for(1);
+    nan_tape.begin(2.0, (400.0, 300.0));
+    nan_tape.sample_tagged(1, q2, false, Some("nan"), || unreachable!());
+    nan_tape.end_for(1);
+    let nan_clip = Clip::from_tape(&nan_tape);
+    assert!(nan_clip.raw_times()[0].is_nan());
+    assert_eq!(&nan_clip.raw_times()[1..], &[1.0, 2.0]);
 }
 
 #[test]
@@ -339,10 +419,7 @@ fn eviction_releases_chunks_and_drops_rewind_gauge() {
     let clip = rewind.freeze();
     let rebuilt = clip.frame(0);
     assert_eq!(rebuilt.len(), 300);
-    let expected_first = Shot::of(&quantize(
-        [39.0 * 2.5, (39 % 97) as f32 * 4.0, 84.0, 20.0],
-        0.8,
-    ));
+    let expected_first = Shot::of(&quantize([39.0 * 2.5, 39.0 * 4.0, 84.0, 20.0], 0.8));
     assert_eq!(rebuilt[0].1, expected_first);
 }
 
@@ -397,7 +474,7 @@ fn clip_export_matches_exact_q_across_appear_move_disappear_reappear_evict_and_c
     let ring_bytes_before_compact = t.ring.len();
 
     // Frame 0 aged out (> 0.5 s before frame 44 at 0.88 s), so all 600 ephemeral nodes are dead.
-    assert!(t.dead_slots() >= 512);
+    assert!(t.dead_slots_upper_bound() >= 512);
     t.trim_unused();
     assert_eq!(
         t.names.len(),
@@ -454,7 +531,7 @@ fn clip_export_matches_exact_q_across_appear_move_disappear_reappear_evict_and_c
 }
 
 #[test]
-fn trim_unused_compacts_dead_ids_past_thresholds_and_tightens_slack() {
+fn trim_unused_compacts_dead_ids_past_thresholds_and_skips_disjoint_live_false_positives() {
     let q_steady = quantize([10.0, 20.0, 120.0, 24.0], 1.0);
     let q_ephemeral = quantize([50.0, 60.0, 40.0, 16.0], 0.8);
 
@@ -472,8 +549,8 @@ fn trim_unused_compacts_dead_ids_past_thresholds_and_tightens_slack() {
     t.end_for(1);
     assert_eq!(t.names.len(), 610);
     assert_eq!(t.live_base_count(), 0);
-    // All 610 nodes are currently on screen -> `dead_slots == 0` (no false-positive compaction).
-    assert_eq!(t.dead_slots(), 0);
+    // All 610 nodes are currently on screen -> upper bound is 0.
+    assert_eq!(t.dead_slots_upper_bound(), 0);
 
     // Ephemeral rows disappear on frame 1, then frames 0..=1 age out past 0.2 s window.
     t.begin(0.05, (400.0, 300.0));
@@ -485,7 +562,7 @@ fn trim_unused_compacts_dead_ids_past_thresholds_and_tightens_slack() {
         assert!(t.record_unchanged(1, 0.05 + f64::from(step) * 0.02, (400.0, 300.0)));
     }
     assert_eq!(t.live_base_count(), 10);
-    assert_eq!(t.dead_slots(), 600);
+    assert_eq!(t.dead_slots_upper_bound(), 600);
     let heap_before = t.heap_bytes();
     t.trim_unused();
     assert_eq!(
@@ -494,7 +571,7 @@ fn trim_unused_compacts_dead_ids_past_thresholds_and_tightens_slack() {
         "dead_slots >= 512 must compact inside trim_unused()"
     );
     assert_eq!(t.live_base_count(), 10);
-    assert_eq!(t.dead_slots(), 0);
+    assert_eq!(t.dead_slots_upper_bound(), 0);
     assert_eq!(t.name_heap_bytes(), 0);
     assert!(t.heap_bytes() < heap_before);
     if procwatch::gauges_enabled() {
@@ -523,7 +600,7 @@ fn trim_unused_compacts_dead_ids_past_thresholds_and_tightens_slack() {
     }
     assert_eq!(t_ratio.names.len(), 1220);
     assert_eq!(t_ratio.live_base_count(), 900);
-    assert_eq!(t_ratio.dead_slots(), 320); // < 512, but 320 * 4 == 1280 >= 1220
+    assert_eq!(t_ratio.dead_slots_upper_bound(), 320); // < 512, but 320 * 4 == 1280 >= 1220
     t_ratio.trim_unused();
     assert_eq!(
         t_ratio.names.len(),
@@ -552,11 +629,39 @@ fn trim_unused_compacts_dead_ids_past_thresholds_and_tightens_slack() {
         assert!(t_below.record_unchanged(1, 0.05 + f64::from(step) * 0.02, (400.0, 300.0)));
     }
     assert_eq!(t_below.names.len(), 1100);
-    assert_eq!(t_below.dead_slots(), 200);
+    assert_eq!(t_below.dead_slots_upper_bound(), 200);
     t_below.trim_unused();
     assert_eq!(
         t_below.names.len(),
         1100,
         "below both thresholds must skip compaction"
     );
+
+    // Case D: Disjoint live sets (`512` in `base` only + `512` in `present` only -> upper bound
+    // is `512`, actual dead is `0`): `trim_unused()` must skip ring rewrite and retain all 1,024.
+    let mut t_disjoint = Tape::new(0.2, 8 << 20);
+    t_disjoint.begin(0.0, (400.0, 300.0));
+    for i in 1..=512u64 {
+        t_disjoint.sample_tagged(i, q_steady, false, Some("in_base"), || unreachable!());
+    }
+    t_disjoint.end_for(1);
+    // Advance past 0.2 s while keeping `1..=512` on screen so frame 0 evicts into `base`.
+    assert!(t_disjoint.record_unchanged(1, 0.25, (400.0, 300.0)));
+    // Now swap the screen to a completely disjoint set `1001..=1512` inside the 0.2 s window.
+    t_disjoint.begin(0.30, (400.0, 300.0));
+    for i in 1001..=1512u64 {
+        t_disjoint.sample_tagged(i, q_ephemeral, false, Some("on_screen"), || unreachable!());
+    }
+    t_disjoint.end_for(1);
+    assert_eq!(t_disjoint.names.len(), 1024);
+    assert_eq!(t_disjoint.live_base_count(), 512);
+    assert_eq!(t_disjoint.dead_slots_upper_bound(), 512);
+    let ring_len_before = t_disjoint.ring.len();
+    t_disjoint.trim_unused();
+    assert_eq!(
+        t_disjoint.names.len(),
+        1024,
+        "disjoint live base+present sets have zero dead slots and must not compact"
+    );
+    assert_eq!(t_disjoint.ring.len(), ring_len_before);
 }

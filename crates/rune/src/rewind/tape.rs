@@ -14,8 +14,7 @@ use zeroize::Zeroize;
 
 use crate::runtime::HashMap;
 
-pub(crate) use self::ring::{DeltaRing, Mark};
-use self::ring::{MarkStep, compute_mark_step};
+pub(crate) use self::ring::{DeltaRing, FrameClock, Mark};
 
 /// An element's presented state, quantized: x, y, w, h in hundredths of a point and opacity in
 /// thousandths.
@@ -24,6 +23,8 @@ pub(crate) type Q = [i32; 5];
 pub(crate) const FIELDS: usize = 5;
 /// The delta header's low bits: which fields follow. Zero says the element went away.
 pub(crate) const MASK_BITS: u32 = 5;
+/// Maximum interned element ID packable into `Clip`'s `u32` `(id << MASK_BITS) | mask` words.
+pub(crate) const MAX_ID: u32 = (1u32 << (32 - MASK_BITS)) - 1;
 /// Elements known before the first frame-end compaction (`Tape::compact`).
 const COMPACT_AT: usize = 2048;
 /// Dead element slots past which active 30 s [`Tape::trim_unused`] runs compaction.
@@ -49,7 +50,7 @@ pub(crate) enum TapeName {
     Dyn(Box<str>),
 }
 
-const _: () = assert!(std::mem::size_of::<TapeName>() <= std::mem::size_of::<String>());
+const _: () = assert!(size_of::<TapeName>() <= size_of::<String>());
 
 impl TapeName {
     pub(crate) const EMPTY: Self = Self::Static("");
@@ -99,39 +100,24 @@ impl TapeName {
 
 impl std::ops::Deref for TapeName {
     type Target = str;
-
     #[inline(always)]
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
+    fn deref(&self) -> &str { self.as_str() }
 }
-
 impl AsRef<str> for TapeName {
     #[inline(always)]
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
+    fn as_ref(&self) -> &str { self.as_str() }
 }
-
 impl PartialEq for TapeName {
     #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
+    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
 }
-
 impl PartialEq<str> for TapeName {
     #[inline]
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
+    fn eq(&self, other: &str) -> bool { self.as_str() == other }
 }
-
 impl PartialEq<&str> for TapeName {
     #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
 }
 
 /// Rust-heap capacity held by live [`Rewind`](super::Rewind) tapes.
@@ -254,10 +240,7 @@ pub(crate) struct Tape {
     next_present: Vec<u32>,
     serial: u32,
     open: Option<(f64, usize)>,
-    /// Window-clock timestamp (seconds) of the oldest kept frame (`frames[0]`).
-    pub base_t: f64,
-    /// Cumulative microseconds from `base_t` to the newest kept frame (`sum(frames.dt_us)`).
-    last_us: u64,
+    pub clock: FrameClock,
     pub frames: VecDeque<Mark>,
     pub ring: DeltaRing,
     /// Each id's state just before the oldest kept frame (None: not on screen).
@@ -267,38 +250,24 @@ pub(crate) struct Tape {
     live_base_count: usize,
     /// Known elements past which the next frame's end forgets those nothing kept refers to.
     compact_at: usize,
+    /// `(names.len(), evicted_frames)` recorded when an active `trim_unused()` scan found fewer
+    /// dead slots than the threshold, preventing repeated no-op ring scans until state changes.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    last_trim_scan: (usize, u64),
     lease: procwatch::Lease,
 }
 
 impl Tape {
     pub(crate) fn new(window: f64, max_bytes: usize) -> Tape {
         Tape {
-            window,
-            max_bytes,
-            rec: RecState::NeedsSync,
-            privacy_safe: false,
-            viewport: (0.0, 0.0),
-            ids: HashMap::default(),
-            node_ids: Vec::new(),
-            names: Vec::new(),
-            static_names: Vec::new(),
-            name_bytes: 0,
-            name_heap_bytes: 0,
-            evicted_frames: 0,
-            omitted_dynamic_names: 0,
-            last: Vec::new(),
-            seen: Vec::new(),
-            present: Vec::new(),
-            next_present: Vec::new(),
-            serial: 0,
-            open: None,
-            base_t: 0.0,
-            last_us: 0,
-            frames: VecDeque::new(),
-            ring: DeltaRing::new(),
-            base: Vec::new(),
-            live_base_count: 0,
-            compact_at: COMPACT_AT,
+            window, max_bytes, rec: RecState::NeedsSync, privacy_safe: false, viewport: (0.0, 0.0),
+            ids: HashMap::default(), node_ids: Vec::new(), names: Vec::new(), static_names: Vec::new(),
+            name_bytes: 0, name_heap_bytes: 0, evicted_frames: 0, omitted_dynamic_names: 0,
+            last: Vec::new(), seen: Vec::new(), present: Vec::new(), next_present: Vec::new(),
+            serial: 0, open: None, clock: FrameClock::default(), frames: VecDeque::new(),
+            ring: DeltaRing::new(), base: Vec::new(), live_base_count: 0, compact_at: COMPACT_AT,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            last_trim_scan: (0, 0),
             lease: procwatch::Lease::empty(&REWIND_GAUGE),
         }
     }
@@ -350,6 +319,7 @@ impl Tape {
                 id
             }
             None => {
+                // Always keep secure nodes anonymous (neither dynamic keys nor static trace names).
                 if secure {
                     self.omitted_dynamic_names = self.omitted_dynamic_names.saturating_add(1);
                     self.intern(node, TapeName::EMPTY, false)
@@ -395,6 +365,10 @@ impl Tape {
     }
 
     fn intern(&mut self, node: u64, name: TapeName, is_static: bool) -> u32 {
+        assert!(
+            self.names.len() <= MAX_ID as usize,
+            "rewind tape exceeded 27-bit element ID limit ({MAX_ID})"
+        );
         let id = self.names.len() as u32;
         self.name_bytes = self.name_bytes.saturating_add(name.len() as u64);
         self.name_heap_bytes = self.name_heap_bytes.saturating_add(name.heap_bytes());
@@ -434,8 +408,17 @@ impl Tape {
                 self.ring.push_entry(id, 0, &[0; FIELDS]);
             }
         }
+        let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
+            // Impossible in practice (>= 4 GiB in one frame), but rollback the ring tail rather
+            // than truncating `byte_len` and desynchronizing `frames` from `ring`.
+            self.ring.truncate_tail(start);
+            self.next_present.clear();
+            self.rec.step(RecEvent::MarkNeedsSync);
+            self.sync_gauge();
+            return;
+        };
         std::mem::swap(&mut self.present, &mut self.next_present);
-        let byte_len = (self.ring.len() - start) as u32;
+        self.next_present.clear();
         self.push_frame(t, byte_len);
         self.maybe_compact_after_frame();
         self.rec.step(RecEvent::EndFullFrame {
@@ -518,7 +501,12 @@ impl Tape {
                 self.last[i] = q;
             }
         }
-        let byte_len = (self.ring.len() - start) as u32;
+        let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
+            self.ring.truncate_tail(start);
+            self.rec.step(RecEvent::MarkNeedsSync);
+            self.sync_gauge();
+            return false;
+        };
         self.push_frame(t, byte_len);
         self.maybe_compact_after_frame();
         self.sync_gauge();
@@ -527,7 +515,7 @@ impl Tape {
 
     fn maybe_compact_after_frame(&mut self) {
         if self.names.len() >= self.compact_at {
-            self.compact();
+            self.compact_with_min_dead(1);
             self.compact_at = next_compact_at(self.names.len());
             self.shrink_slack();
         }
@@ -541,6 +529,7 @@ impl Tape {
             self.ids.shrink_to(ids_target);
         }
         self.ring.shrink_chunk_table();
+        self.clock.shrink_slack();
         shrink_deque_slack(&mut self.frames, 64);
         shrink_vec_slack(&mut self.present, 32);
         shrink_vec_slack(&mut self.next_present, 32);
@@ -552,29 +541,42 @@ impl Tape {
         shrink_vec_slack(&mut self.base, 32);
     }
 
-    /// O(1) lower-bound estimate of dead element slots (neither live in `base` nor on screen).
+    /// O(1) upper bound on dead element slots (`names.len() - max(live_base_count, present.len())`).
+    ///
+    /// May over-count when `base` and `present` hold disjoint live elements or when recently
+    /// disappeared elements are still referenced in `ring`; [`Self::trim_unused`] verifies the
+    /// exact dead count before rewriting the ring.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
-    pub(crate) fn dead_slots(&self) -> usize {
+    pub(crate) fn dead_slots_upper_bound(&self) -> usize {
         let live_floor = self.live_base_count.max(self.present.len());
         self.names.len().saturating_sub(live_floor)
     }
 
-    /// Active soft trim (30 s cadence): compacts forgotten dead element IDs once dead slots reach
-    /// the threshold (`dead_slots >= 512` or `names.len() >= 1024 && dead_slots * 4 >=
-    /// names.len()`), tightens slack capacities on all tables, and syncs `REWIND_GAUGE`.
+    /// Active soft trim (30 s cadence): compacts forgotten dead element IDs once actual dead slots
+    /// reach the threshold (`>= 512`, or `names.len() >= 1024 && dead_slots * 4 >= names.len()`),
+    /// tightens slack capacities on all tables, and syncs `REWIND_GAUGE`.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn trim_unused(&mut self) {
         if self.rec.is_paused() || self.open.is_some() {
             return;
         }
-        let dead_slots = self.dead_slots();
         let total = self.names.len();
-        if dead_slots >= TRIM_COMPACT_DEAD_SLOTS
-            || (total >= TRIM_COMPACT_MIN_NAMES && dead_slots.saturating_mul(4) >= total)
+        let ratio_min = if total >= TRIM_COMPACT_MIN_NAMES {
+            total.div_ceil(4)
+        } else {
+            usize::MAX
+        };
+        let min_dead = TRIM_COMPACT_DEAD_SLOTS.min(ratio_min);
+        if self.dead_slots_upper_bound() >= min_dead
+            && (total, self.evicted_frames) != self.last_trim_scan
         {
-            self.compact();
-            self.compact_at = next_compact_at(self.names.len());
+            if self.compact_with_min_dead(min_dead) {
+                self.compact_at = next_compact_at(self.names.len());
+                self.last_trim_scan = (0, 0);
+            } else {
+                self.last_trim_scan = (total, self.evicted_frames);
+            }
         }
         self.shrink_slack();
         self.sync_gauge();
@@ -587,10 +589,12 @@ impl Tape {
         if self.rec.is_paused() || self.open.is_some() {
             return;
         }
-        self.compact();
+        self.compact_with_min_dead(1);
         self.compact_at = next_compact_at(self.names.len());
+        self.last_trim_scan = (0, 0);
         self.ids.shrink_to_fit();
         self.ring.shrink_to_fit();
+        self.clock.shrink_to_fit();
         self.frames.shrink_to_fit();
         self.present.shrink_to_fit();
         self.next_present.shrink_to_fit();
@@ -603,18 +607,18 @@ impl Tape {
         self.sync_gauge();
     }
 
-    /// Forgets the elements nothing kept refers to: not on screen, with no state before the
-    /// oldest kept frame, and in no kept frame. The rest are numbered afresh.
-    fn compact(&mut self) {
+    /// Forgets elements nothing kept refers to (not on screen, not in `base`, and in no kept frame)
+    /// when at least `min_dead` slots can be reclaimed. Returns `true` if compaction ran.
+    fn compact_with_min_dead(&mut self, min_dead: usize) -> bool {
         if self.open.is_some() {
-            return;
+            return false;
         }
         if self.names.is_empty()
             || self.live_base_count == self.names.len()
             || self.present.len() == self.names.len()
         {
             self.next_present.clear();
-            return;
+            return false;
         }
         let mut keep = vec![false; self.names.len()];
         for &id in &self.present {
@@ -623,10 +627,17 @@ impl Tape {
         for (k, b) in keep.iter_mut().zip(&self.base) {
             *k |= b.is_some();
         }
-        self.ring.mark_live_ids(&self.frames, &mut keep);
-        if keep.iter().all(|&k| k) {
+        // Check `present ∪ base` before scanning `ring`: disjoint live sets exit in O(names).
+        let unkept_before_ring = keep.iter().filter(|&&k| !k).count();
+        if unkept_before_ring < min_dead {
             self.next_present.clear();
-            return;
+            return false;
+        }
+        self.ring.mark_live_ids(&self.frames, &mut keep);
+        let actual_dead = keep.iter().filter(|&&k| !k).count();
+        if actual_dead < min_dead {
+            self.next_present.clear();
+            return false;
         }
         let mut map = vec![u32::MAX; keep.len()];
         let mut next = 0u32;
@@ -660,29 +671,12 @@ impl Tape {
         }
         self.next_present.clear();
         self.ring.remap_ids(&mut self.frames, &map);
+        true
     }
 
     fn push_frame(&mut self, t: f64, byte_len: u32) {
-        if self.frames.is_empty() {
-            self.base_t = t;
-            self.last_us = 0;
-            self.frames.push_back(Mark { dt_us: 0, byte_len });
-        } else {
-            match compute_mark_step(self.base_t, self.last_us, t, self.window) {
-                MarkStep::Delta(dt_us) => {
-                    self.last_us = self.last_us.saturating_add(u64::from(dt_us));
-                    self.frames.push_back(Mark { dt_us, byte_len });
-                }
-                MarkStep::RebaseExpired => {
-                    while !self.frames.is_empty() {
-                        self.evict_front_frame();
-                    }
-                    self.base_t = t;
-                    self.last_us = 0;
-                    self.frames.push_back(Mark { dt_us: 0, byte_len });
-                }
-            }
-        }
+        let dt_us = self.clock.push(t, self.frames.is_empty());
+        self.frames.push_back(Mark { dt_us, byte_len });
         self.evict(t);
     }
 
@@ -696,19 +690,12 @@ impl Tape {
             &mut self.base,
             &mut self.live_base_count,
         );
-        if let Some(next_front) = self.frames.front_mut() {
-            let dt = next_front.dt_us;
-            next_front.dt_us = 0;
-            self.base_t += f64::from(dt) * 1e-6;
-            self.last_us = self.last_us.saturating_sub(u64::from(dt));
-        } else {
-            self.last_us = 0;
-        }
+        self.clock.on_pop_front(self.frames.front_mut());
     }
 
     fn evict(&mut self, now: f64) {
         while self.frames.len() > 1
-            && (self.base_t < now - self.window || self.bytes() > self.max_bytes)
+            && (self.clock.base_t < now - self.window || self.bytes() > self.max_bytes)
         {
             self.evict_front_frame();
         }
@@ -721,6 +708,7 @@ impl Tape {
         self.ring
             .len()
             .saturating_add(self.frames.len().saturating_mul(size_of::<Mark>()))
+            .saturating_add(self.clock.bytes())
             .saturating_add(name_bytes)
             .saturating_add(self.node_ids.len().saturating_mul(size_of::<u64>()))
             .saturating_add(self.static_names.len())
@@ -742,6 +730,7 @@ impl Tape {
         self.ring
             .heap_bytes()
             .saturating_add(self.frames.capacity().saturating_mul(size_of::<Mark>()))
+            .saturating_add(self.clock.heap_bytes())
             .saturating_add(self.name_heap_bytes)
             .saturating_add(vec_bytes(&self.names))
             .saturating_add(vec_bytes(&self.node_ids))

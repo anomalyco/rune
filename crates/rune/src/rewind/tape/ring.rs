@@ -1,5 +1,5 @@
-//! Segmented `16 KiB`-chunk zigzag-LEB128 delta ring and `8 B` [`Mark`] for live
-//! [`Tape`](super::Tape) frames.
+//! Segmented `16 KiB`-chunk zigzag-LEB128 delta ring, `8 B` [`Mark`], and sparse-anchor
+//! [`FrameClock`] for live [`Tape`](super::Tape) frames.
 //!
 //! Storing per-frame deltas in fixed `16 KiB` heap chunks avoids `VecDeque`'s power-of-two
 //! multi-megabyte capacity jumps and `make_contiguous()` memmoves, while letting eviction release
@@ -23,11 +23,11 @@ const MASK_BITS_MASK: u64 = (1u64 << MASK_BITS) - 1;
 /// zigzag-LEB128 `i32` field delta across all [`FIELDS`] fields.
 const MAX_ENTRY_BYTES: usize = 6 + FIELDS * 5;
 
-/// Packed `8 B` frame metadata anchored by [`Tape::base_t`](super::Tape::base_t).
+/// Packed `8 B` frame metadata anchored by [`FrameClock`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
-    /// Microseconds elapsed since the previous kept frame (`0` for the oldest kept frame, anchored
-    /// by [`Tape::base_t`](super::Tape::base_t)).
+    /// Microseconds elapsed since the previous kept frame (`0` for the oldest kept frame or an
+    /// explicitly anchored frame in [`FrameClock::anchors`]).
     pub dt_us: u32,
     /// Encoded delta bytes this frame occupies in [`Tape::ring`](super::Tape::ring).
     pub byte_len: u32,
@@ -35,38 +35,172 @@ pub(crate) struct Mark {
 
 const _: () = assert!(std::mem::size_of::<Mark>() == 8);
 
-/// Outcome of computing a frame's microsecond delta from `base_t` + `last_us`.
+/// Outcome of computing a frame's microsecond delta from the latest anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MarkStep {
+enum MarkStep {
     /// Append a frame `dt_us` microseconds after the previous kept frame.
     Delta(u32),
-    /// The inter-frame gap exceeds `u32::MAX` µs AND exceeds `window`, so every previously kept
-    /// frame has already expired; fold all prior frames into `base` and rebase `base_t` to `t`.
-    RebaseExpired,
+    /// Record an explicit absolute-time anchor `(seq, t)` with `dt_us = 0` (backwards clock,
+    /// pause exceeding `u32::MAX` µs, or non-finite timestamp).
+    Anchor,
 }
 
-/// Computes the `u32` microsecond step for a new frame at timestamp `t`, keeping cumulative
-/// quantization drift bounded to `<= 0.5 µs` and handling pauses longer than `u32::MAX` µs
-/// (~4,294.96 s) without overflow.
 #[inline]
-pub(crate) fn compute_mark_step(base_t: f64, last_us: u64, t: f64, window: f64) -> MarkStep {
-    let elapsed_s = t - base_t;
-    if !elapsed_s.is_finite() || elapsed_s <= 0.0 {
-        return MarkStep::Delta(0);
+fn compute_mark_step(last_anchor_t: f64, since_anchor_us: u64, t: f64) -> MarkStep {
+    if !last_anchor_t.is_finite() || !t.is_finite() {
+        return MarkStep::Anchor;
+    }
+    let elapsed_s = t - last_anchor_t;
+    if !elapsed_s.is_finite() || elapsed_s < 0.0 {
+        return MarkStep::Anchor;
     }
     let target_us = (elapsed_s * 1_000_000.0).round();
-    let delta_us = target_us - (last_us as f64);
-    if delta_us <= 0.0 {
-        MarkStep::Delta(0)
-    } else if delta_us > f64::from(u32::MAX) {
-        let last_elapsed_s = (last_us as f64) * 1e-6;
-        if elapsed_s - last_elapsed_s > window {
-            MarkStep::RebaseExpired
-        } else {
-            MarkStep::Delta(u32::MAX)
-        }
+    let delta_us = target_us - (since_anchor_us as f64);
+    if !delta_us.is_finite() || delta_us < 0.0 || delta_us > f64::from(u32::MAX) {
+        MarkStep::Anchor
     } else {
         MarkStep::Delta(delta_us as u32)
+    }
+}
+
+/// Sparse-anchor microsecond timeline paired with [`Tape::frames`](super::Tape::frames).
+///
+/// Monotonic recordings with inter-frame gaps `<= u32::MAX` µs (~4,294.96 s) keep `anchors` empty
+/// (`0 B` overhead) and pay only `8 B` per frame in [`Mark`]. Backwards clock jumps, pauses longer
+/// than `u32::MAX` µs, and non-finite timestamps record a single `(seq, t)` anchor so timestamps
+/// never freeze, saturate, or cause premature eviction.
+#[derive(Default)]
+pub(crate) struct FrameClock {
+    /// Window-clock timestamp (seconds) of the oldest kept frame (`front_seq`).
+    pub base_t: f64,
+    /// Timestamp of the latest anchor (`anchors.back()`, or `base_t` when `anchors` is empty).
+    last_anchor_t: f64,
+    /// Cumulative `Mark::dt_us` microseconds elapsed since `last_anchor_t`.
+    since_anchor_us: u64,
+    /// Sequence number of the oldest kept frame (`frames[0]`).
+    front_seq: u64,
+    /// Next sequence number to assign on push (`next_seq - front_seq == frames.len()`).
+    next_seq: u64,
+    /// Sparse `(seq, abs_t)` anchors for kept frames with `front_seq < seq < next_seq`.
+    anchors: VecDeque<(u64, f64)>,
+}
+
+impl FrameClock {
+    /// Records timestamp `t` for a newly pushed frame and returns the `dt_us` value for its [`Mark`].
+    pub(crate) fn push(&mut self, t: f64, frames_empty: bool) -> u32 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if frames_empty {
+            self.front_seq = seq;
+            self.base_t = t;
+            self.last_anchor_t = t;
+            self.since_anchor_us = 0;
+            self.anchors.clear();
+            return 0;
+        }
+        match compute_mark_step(self.last_anchor_t, self.since_anchor_us, t) {
+            MarkStep::Delta(dt_us) => {
+                self.since_anchor_us = self.since_anchor_us.saturating_add(u64::from(dt_us));
+                dt_us
+            }
+            MarkStep::Anchor => {
+                self.anchors.push_back((seq, t));
+                self.last_anchor_t = t;
+                self.since_anchor_us = 0;
+                0
+            }
+        }
+    }
+
+    /// Advances the timeline after popping the oldest [`Mark`] from `frames`.
+    pub(crate) fn on_pop_front(&mut self, next_front: Option<&mut Mark>) {
+        self.front_seq = self.front_seq.wrapping_add(1);
+        while self
+            .anchors
+            .front()
+            .is_some_and(|&(s, _)| s < self.front_seq)
+        {
+            self.anchors.pop_front();
+        }
+        let Some(front) = next_front else {
+            self.anchors.clear();
+            self.since_anchor_us = 0;
+            return;
+        };
+        if self
+            .anchors
+            .front()
+            .is_some_and(|&(s, _)| s == self.front_seq)
+        {
+            let (_, anchor_t) = self.anchors.pop_front().expect("checked front anchor");
+            self.base_t = anchor_t;
+            front.dt_us = 0;
+        } else {
+            let dt = front.dt_us;
+            front.dt_us = 0;
+            self.base_t += f64::from(dt) / 1_000_000.0;
+            if self.anchors.is_empty() {
+                self.last_anchor_t = self.base_t;
+                self.since_anchor_us = self.since_anchor_us.saturating_sub(u64::from(dt));
+            }
+        }
+    }
+
+    /// Reconstructs per-frame `f64` timestamps in seconds for every kept [`Mark`].
+    pub(crate) fn reconstruct_times(&self, frames: &VecDeque<Mark>) -> Vec<f64> {
+        let mut times = Vec::with_capacity(frames.len());
+        let mut anchor_idx = 0usize;
+        let mut cur_anchor_t = self.base_t;
+        let mut acc_us = 0u64;
+        for (k, mark) in frames.iter().enumerate() {
+            let seq = self.front_seq.wrapping_add(k as u64);
+            if let Some(&(a_seq, a_t)) = self.anchors.get(anchor_idx)
+                && a_seq == seq
+            {
+                cur_anchor_t = a_t;
+                acc_us = 0;
+                anchor_idx += 1;
+                times.push(a_t);
+            } else {
+                acc_us = acc_us.saturating_add(u64::from(mark.dt_us));
+                times.push(cur_anchor_t + (acc_us as f64) / 1_000_000.0);
+            }
+        }
+        times
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn anchor_count(&self) -> usize {
+        self.anchors.len()
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.anchors
+            .len()
+            .saturating_mul(std::mem::size_of::<(u64, f64)>())
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.anchors
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u64, f64)>())
+    }
+
+    pub(crate) fn shrink_slack(&mut self) {
+        let len = self.anchors.len();
+        let trigger = len.saturating_add(len / 2);
+        if self.anchors.capacity() > trigger {
+            let target = len.saturating_add(len / 4);
+            self.anchors.shrink_to(target);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.anchors.shrink_to_fit();
     }
 }
 
@@ -84,21 +218,7 @@ pub(crate) fn zigzag_decode(z: u32) -> i32 {
 }
 
 #[inline]
-fn encode_varint_u32_into(mut v: u32, out: &mut [u8], mut pos: usize) -> usize {
-    loop {
-        let byte = (v & 0x7F) as u8;
-        v >>= 7;
-        if v == 0 {
-            out[pos] = byte;
-            return pos + 1;
-        }
-        out[pos] = byte | 0x80;
-        pos += 1;
-    }
-}
-
-#[inline]
-fn encode_varint_u64_into(mut v: u64, out: &mut [u8], mut pos: usize) -> usize {
+fn encode_varint_into(mut v: u64, out: &mut [u8], mut pos: usize) -> usize {
     loop {
         let byte = (v & 0x7F) as u8;
         v >>= 7;
@@ -232,9 +352,30 @@ impl DeltaRing {
     }
 
     /// Shrinks the chunk descriptor `VecDeque` to fit when the window is at rest.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_to_fit(&mut self) {
         self.chunks.shrink_to_fit();
+    }
+
+    /// Rolls back trailing bytes appended past `target_len`, freeing any emptied tail chunks and
+    /// preserving the non-empty chunk invariant (`read < write`).
+    pub(crate) fn truncate_tail(&mut self, target_len: usize) {
+        let mut drop_bytes = self.len.saturating_sub(target_len);
+        while drop_bytes > 0 {
+            let Some(back) = self.chunks.back_mut() else {
+                break;
+            };
+            let live = usize::from(back.write - back.read);
+            if drop_bytes >= live {
+                drop_bytes -= live;
+                self.len -= live;
+                self.chunks.pop_back();
+            } else {
+                back.write -= drop_bytes as u16;
+                self.len -= drop_bytes;
+                break;
+            }
+        }
     }
 
     /// Computes changed fields between `prev` and `next` (or all fields when `force_all` is true,
@@ -265,11 +406,11 @@ impl DeltaRing {
     pub(crate) fn push_entry(&mut self, id: u32, mask: u32, deltas: &Q) {
         let mut buf = [0u8; MAX_ENTRY_BYTES];
         let head = (u64::from(id) << MASK_BITS) | u64::from(mask & MASK_BITS_MASK as u32);
-        let mut n = encode_varint_u64_into(head, &mut buf, 0);
+        let mut n = encode_varint_into(head, &mut buf, 0);
         if mask != 0 {
             for (f, &delta) in deltas.iter().enumerate() {
                 if mask & (1 << f) != 0 {
-                    n = encode_varint_u32_into(zigzag_encode(delta), &mut buf, n);
+                    n = encode_varint_into(u64::from(zigzag_encode(delta)), &mut buf, n);
                 }
             }
         }
@@ -390,7 +531,8 @@ impl DeltaRing {
                 debug_assert_ne!(new_id, u32::MAX);
                 rebuilt.push_entry(new_id, mask, deltas);
             });
-            mark.byte_len = (rebuilt.len() - start) as u32;
+            mark.byte_len = u32::try_from(rebuilt.len() - start)
+                .expect("compacted frame byte length cannot exceed original u32 limit");
         }
         debug_assert!(old.is_empty());
         *self = rebuilt;
