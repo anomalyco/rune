@@ -84,16 +84,33 @@ class RuneCredentials private constructor(appContext: Context) {
                 blob = framed
                 val encoded = Base64.encodeToString(framed, Base64.NO_WRAP)
 
+                val restoreEntries = LinkedHashMap<String, Any?>()
+                val removeOnRollback = ArrayList<String>(1)
                 val editor = prefs.edit()
                 if (replacePrefix != null) {
-                    for (existingKey in prefs.all.keys) {
+                    val snapshot = prefs.all
+                    if (snapshot.containsKey(storageKey)) {
+                        restoreEntries[storageKey] = snapshot[storageKey]
+                    } else {
+                        removeOnRollback.add(storageKey)
+                    }
+                    for ((existingKey, existingValue) in snapshot) {
                         if (existingKey.startsWith(replacePrefix) && existingKey != storageKey) {
+                            restoreEntries[existingKey] = existingValue
                             editor.remove(existingKey)
                         }
+                    }
+                } else {
+                    val (hadPrevious, previousValue) = readRawValue(storageKey)
+                    if (hadPrevious) {
+                        restoreEntries[storageKey] = previousValue
+                    } else {
+                        removeOnRollback.add(storageKey)
                     }
                 }
                 editor.putString(storageKey, encoded)
                 if (!editor.commit()) {
+                    rollbackPrefs(restoreEntries, removeOnRollback)
                     return@synchronized "failed:failed to commit Android credential entry"
                 }
                 null
@@ -218,10 +235,12 @@ class RuneCredentials private constructor(appContext: Context) {
         }
         return synchronized(lock) {
             try {
-                if (!prefs.contains(storageKey)) {
+                val (hadPrevious, previousValue) = readRawValue(storageKey)
+                if (!hadPrevious) {
                     return@synchronized "ok:0"
                 }
                 if (!prefs.edit().remove(storageKey).commit()) {
+                    rollbackPrefs(mapOf(storageKey to previousValue))
                     return@synchronized "failed:failed to commit Android credential delete"
                 }
                 "ok:1"
@@ -244,15 +263,22 @@ class RuneCredentials private constructor(appContext: Context) {
         }
         return synchronized(lock) {
             try {
-                val matching = prefs.all.keys.filter { it.startsWith(servicePrefix) }
-                if (matching.isEmpty()) {
+                val snapshot = prefs.all
+                val restoreEntries = LinkedHashMap<String, Any?>()
+                for ((key, value) in snapshot) {
+                    if (key.startsWith(servicePrefix)) {
+                        restoreEntries[key] = value
+                    }
+                }
+                if (restoreEntries.isEmpty()) {
                     return@synchronized "ok:0"
                 }
                 val editor = prefs.edit()
-                for (key in matching) {
+                for (key in restoreEntries.keys) {
                     editor.remove(key)
                 }
                 if (!editor.commit()) {
+                    rollbackPrefs(restoreEntries)
                     return@synchronized "failed:failed to commit Android credential delete"
                 }
                 "ok:1"
@@ -279,6 +305,56 @@ class RuneCredentials private constructor(appContext: Context) {
             } catch (e: RuntimeException) {
                 arrayOf<Any?>("failed:${safeError("Android credential list failed", e)}", null)
             }
+        }
+    }
+
+    private fun readRawValue(key: String): Pair<Boolean, Any?> {
+        if (!prefs.contains(key)) {
+            return Pair(false, null)
+        }
+        return try {
+            Pair(true, prefs.getString(key, null))
+        } catch (_: ClassCastException) {
+            Pair(true, prefs.all[key])
+        }
+    }
+
+    private fun rollbackPrefs(
+        restoreEntries: Map<String, Any?>,
+        removeKeys: Collection<String> = emptyList(),
+    ) {
+        try {
+            val rollback = prefs.edit()
+            for (key in removeKeys) {
+                rollback.remove(key)
+            }
+            for ((key, value) in restoreEntries) {
+                putRawValue(rollback, key, value)
+            }
+            rollback.commit()
+        } catch (_: RuntimeException) {
+            // Best-effort in-memory rollback; preserve the original commit failure error.
+        }
+    }
+
+    private fun putRawValue(editor: SharedPreferences.Editor, key: String, value: Any?) {
+        when (value) {
+            null -> editor.remove(key)
+            is String -> editor.putString(key, value)
+            is Boolean -> editor.putBoolean(key, value)
+            is Int -> editor.putInt(key, value)
+            is Long -> editor.putLong(key, value)
+            is Float -> editor.putFloat(key, value)
+            is Set<*> -> {
+                val strings = LinkedHashSet<String>(value.size)
+                for (item in value) {
+                    if (item is String) {
+                        strings.add(item)
+                    }
+                }
+                editor.putStringSet(key, strings)
+            }
+            else -> editor.remove(key)
         }
     }
 

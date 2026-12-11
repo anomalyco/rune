@@ -265,6 +265,8 @@ struct FakeState {
     key_state: KeyState,
     next_iv_nonce: u64,
     fail_commit: bool,
+    failed_commits: usize,
+    rollback_commits: usize,
     keystore_touches: usize,
     decrypt_calls: usize,
 }
@@ -276,9 +278,39 @@ impl Default for FakeState {
             key_state: KeyState::Absent,
             next_iv_nonce: 1,
             fail_commit: false,
+            failed_commits: 0,
+            rollback_commits: 0,
             keystore_touches: 0,
             decrypt_calls: 0,
         }
+    }
+}
+
+impl FakeState {
+    /// Models Android's `SharedPreferencesImpl.EditorImpl.commit()`: mutates the in-memory map
+    /// before attempting the disk write, so a failed `commit()` leaves the in-memory map mutated
+    /// unless the caller explicitly rolls back.
+    fn commit_prefs(&mut self, ops: &[(String, Option<String>)]) -> bool {
+        for (key, value) in ops {
+            match value {
+                Some(v) => {
+                    self.prefs.insert(key.clone(), v.clone());
+                }
+                None => {
+                    self.prefs.remove(key);
+                }
+            }
+        }
+        if self.fail_commit {
+            self.failed_commits += 1;
+            return false;
+        }
+        true
+    }
+
+    fn rollback_prefs(&mut self, previous: &[(String, Option<String>)]) {
+        self.rollback_commits += 1;
+        let _ = self.commit_prefs(previous);
     }
 }
 
@@ -413,57 +445,66 @@ impl AndroidCredOps for FakeAndroidKeystore {
     ) -> Result<(), CredentialError> {
         let mut st = self.state.lock().unwrap();
         let encoded = Self::encrypt_blob(&mut st, aad, secret)?;
-        if st.fail_commit {
+        let mut previous = vec![(storage_key.to_owned(), st.prefs.get(storage_key).cloned())];
+        let mut ops = Vec::new();
+        if let Some(prefix) = replace_prefix {
+            let stale: Vec<(String, String)> = st
+                .prefs
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix) && k.as_str() != storage_key)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (key, value) in stale {
+                previous.push((key.clone(), Some(value)));
+                ops.push((key, None));
+            }
+        }
+        ops.push((storage_key.to_owned(), Some(encoded)));
+        if !st.commit_prefs(&ops) {
+            st.rollback_prefs(&previous);
             return Err(CredentialError::Failed(
                 "failed to commit Android credential entry".into(),
             ));
         }
-        if let Some(prefix) = replace_prefix {
-            let stale: Vec<String> = st
-                .prefs
-                .keys()
-                .filter(|k| k.starts_with(prefix) && k.as_str() != storage_key)
-                .cloned()
-                .collect();
-            for key in stale {
-                st.prefs.remove(&key);
-            }
-        }
-        st.prefs.insert(storage_key.to_owned(), encoded);
         Ok(())
     }
 
     fn delete(&self, storage_key: &str) -> Result<bool, CredentialError> {
         let mut st = self.state.lock().unwrap();
-        if !st.prefs.contains_key(storage_key) {
+        let Some(previous_value) = st.prefs.get(storage_key).cloned() else {
             return Ok(false);
-        }
-        if st.fail_commit {
+        };
+        let ops = [(storage_key.to_owned(), None)];
+        if !st.commit_prefs(&ops) {
+            let previous = [(storage_key.to_owned(), Some(previous_value))];
+            st.rollback_prefs(&previous);
             return Err(CredentialError::Failed(
                 "failed to commit Android credential delete".into(),
             ));
         }
-        Ok(st.prefs.remove(storage_key).is_some())
+        Ok(true)
     }
 
     fn delete_prefix(&self, service_prefix: &str) -> Result<bool, CredentialError> {
         let mut st = self.state.lock().unwrap();
-        let matching: Vec<String> = st
+        let matching: Vec<(String, String)> = st
             .prefs
-            .keys()
-            .filter(|k| k.starts_with(service_prefix))
-            .cloned()
+            .iter()
+            .filter(|(k, _)| k.starts_with(service_prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if matching.is_empty() {
             return Ok(false);
         }
-        if st.fail_commit {
+        let ops: Vec<(String, Option<String>)> =
+            matching.iter().map(|(k, _)| (k.clone(), None)).collect();
+        if !st.commit_prefs(&ops) {
+            let previous: Vec<(String, Option<String>)> =
+                matching.into_iter().map(|(k, v)| (k, Some(v))).collect();
+            st.rollback_prefs(&previous);
             return Err(CredentialError::Failed(
                 "failed to commit Android credential delete".into(),
             ));
-        }
-        for key in matching {
-            st.prefs.remove(&key);
         }
         Ok(true)
     }
@@ -724,4 +765,96 @@ fn android_concurrent_deletes_report_true_exactly_once() {
 
     assert_eq!((removed, absent), (1, THREADS - 1));
     assert_eq!(read_with(&android, "com.example.race"), Ok(None));
+}
+
+#[test]
+fn failed_commit_rolls_back_in_memory_prefs_for_set_and_delete() {
+    let android = FakeAndroidKeystore::new();
+    write_account_with(&android, "com.example.api", "alice", b"alice-v1").unwrap();
+    write_account_with(&android, "com.example.api", "bob", b"bob-v1").unwrap();
+
+    let key_alice = encode_storage_key("com.example.api", "alice").unwrap();
+    let key_bob = encode_storage_key("com.example.api", "bob").unwrap();
+    let blob_alice_before = android.state.lock().unwrap().prefs.get(&key_alice).unwrap().clone();
+    let blob_bob_before = android.state.lock().unwrap().prefs.get(&key_bob).unwrap().clone();
+
+    android.state.lock().unwrap().fail_commit = true;
+
+    // Overwriting an existing credential rolls back the mutated in-memory map on commit failure.
+    assert!(matches!(
+        write_account_with(&android, "com.example.api", "alice", b"alice-v2"),
+        Err(CredentialError::Failed(_))
+    ));
+    assert_eq!(
+        android.state.lock().unwrap().prefs.get(&key_alice).map(String::as_str),
+        Some(blob_alice_before.as_str())
+    );
+    assert_eq!(
+        read_account_with(&android, "com.example.api", "alice").unwrap().unwrap().secret(),
+        b"alice-v1"
+    );
+
+    // Inserting a new credential removes the uncommitted key on commit failure.
+    assert!(matches!(
+        write_account_with(&android, "com.example.api", "charlie", b"charlie-v1"),
+        Err(CredentialError::Failed(_))
+    ));
+    assert_eq!(read_account_with(&android, "com.example.api", "charlie"), Ok(None));
+
+    // Service-wide replace (`write_with`) restores removed siblings and drops the new entry.
+    assert!(matches!(
+        write_with(&android, "com.example.api", "solo", b"solo-v1"),
+        Err(CredentialError::Failed(_))
+    ));
+    assert_eq!(read_account_with(&android, "com.example.api", "solo"), Ok(None));
+    assert_eq!(
+        android.state.lock().unwrap().prefs.get(&key_alice).map(String::as_str),
+        Some(blob_alice_before.as_str())
+    );
+    assert_eq!(
+        android.state.lock().unwrap().prefs.get(&key_bob).map(String::as_str),
+        Some(blob_bob_before.as_str())
+    );
+
+    // Deleting a single credential restores it in memory when commit fails.
+    assert!(matches!(
+        delete_account_with(&android, "com.example.api", "alice"),
+        Err(CredentialError::Failed(_))
+    ));
+    assert_eq!(
+        read_account_with(&android, "com.example.api", "alice").unwrap().unwrap().secret(),
+        b"alice-v1"
+    );
+
+    // Deleting all credentials under a service restores every entry when commit fails.
+    assert!(matches!(
+        delete_with(&android, "com.example.api"),
+        Err(CredentialError::Failed(_))
+    ));
+    assert_eq!(
+        read_account_with(&android, "com.example.api", "alice").unwrap().unwrap().secret(),
+        b"alice-v1"
+    );
+    assert_eq!(
+        read_account_with(&android, "com.example.api", "bob").unwrap().unwrap().secret(),
+        b"bob-v1"
+    );
+
+    {
+        let mut st = android.state.lock().unwrap();
+        assert_eq!(st.rollback_commits, 5);
+        // Each failed operation triggers one failed forward commit and one rollback commit.
+        assert_eq!(st.failed_commits, 10);
+        st.fail_commit = false;
+    }
+
+    // After storage recovers, original credentials remain readable and intact.
+    assert_eq!(
+        read_account_with(&android, "com.example.api", "alice").unwrap().unwrap().secret(),
+        b"alice-v1"
+    );
+    assert_eq!(
+        read_account_with(&android, "com.example.api", "bob").unwrap().unwrap().secret(),
+        b"bob-v1"
+    );
 }
