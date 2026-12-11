@@ -718,6 +718,9 @@ mod disabled_request_tests;
 #[cfg(test)]
 mod keyboard_only_tests;
 
+#[cfg(test)]
+mod landmark_entry_tests;
+
 
 #[cfg(test)]
 mod group_ring_tests;

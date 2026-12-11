@@ -35,6 +35,8 @@ pub(crate) struct FocusSpec {
     pub press_focus: PressFocus,
     /// [`crate::El::autofocus`].
     pub autofocus: bool,
+    /// [`crate::El::landmark_entry`].
+    pub landmark_entry: bool,
     /// [`crate::El::tab_always`]: stay in `Tab` order even when Full Keyboard Access is off.
     pub tab_always: bool,
     pub order: i32,
@@ -113,6 +115,7 @@ impl crate::cold::Empty for FocusSpec {
         disabled: false,
         press_focus: PressFocus::Default,
         autofocus: false,
+        landmark_entry: false,
         tab_always: false,
         order: 0,
         group: false,
@@ -576,6 +579,30 @@ impl El {
         /// dialog: a Cancel button, say. Without one the modal focuses its first text field, else
         /// its first Tab stop, or itself under [`Cx::web_focus`](crate::Cx::web_focus).
         [focus(autofocus)] autofocus() => true;
+        /// Preferred initial control when `F6` / `Shift+F6` cycles into this element's enclosing
+        /// landmark (`banner`, `navigation`, `main`, `complementary`, `form`, `search`, or a
+        /// labelled `region`) with no live remembered control.
+        ///
+        /// Priority on `F6` / `Shift+F6` entry:
+        /// 1. The last-focused live, enabled control inside that landmark.
+        /// 2. The first eligible control marked with `landmark_entry` owned by that landmark (not
+        ///    inside a nested landmark). On an [`El::focus_group`] container, resolves to that
+        ///    group's active Tab stop (such as its [`El::focus_selected`] row).
+        /// 3. The landmark's first Tab stop (fallback when no entry control is set, or when the
+        ///    entry control is disabled, inert, hidden, or removed).
+        ///
+        /// Unlike [`El::autofocus`], this does not affect modal, popover, or directional-focus
+        /// initial focus.
+        ///
+        /// ```
+        /// use rune::{El, col, el};
+        ///
+        /// let _pane: El = col()
+        ///     .role("main")
+        ///     .child(el().role("button").label("Toolbar").focusable(true))
+        ///     .child(el().role("textbox").label("Message").focusable(true).landmark_entry());
+        /// ```
+        [focus(landmark_entry)] landmark_entry() => true;
     }
 
     /// Like [`El::on_key`], but preserves any previously installed key handler on this element
