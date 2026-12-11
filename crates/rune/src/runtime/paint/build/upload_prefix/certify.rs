@@ -387,13 +387,14 @@ impl RuntimeCore {
         }
         let mut suffix_frontier = total_len;
         let mut parent: Option<usize> = None;
+        let mut first_child = self.first_paint_child(tree_order, None, n);
 
         for _ in 0..n {
             if suffix_frontier <= suffix_floor {
                 break;
             }
             let parent_end = parent.map_or(n, |p| k.recs[p].end as usize);
-            let mut child = self.first_paint_child(tree_order, parent, n);
+            let mut child = first_child;
             let (mut last_dirty, mut tail_ok_start, mut tail_ok_end, mut sib_steps) =
                 (None, None, 0usize, 0usize);
 
@@ -438,6 +439,9 @@ impl RuntimeCore {
             {
                 break;
             }
+            let Some(next_first_child) = self.first_paint_child(tree_order, Some(d), n) else {
+                break;
+            };
             let do_raw = k.old[d];
             if do_raw == NONE {
                 break;
@@ -456,6 +460,7 @@ impl RuntimeCore {
                 break;
             }
             parent = Some(d);
+            first_child = Some(next_first_child);
         }
 
         total_len - suffix_frontier
