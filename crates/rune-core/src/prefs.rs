@@ -26,9 +26,12 @@
 //! `localStorage`, each `set` and `remove` uses read-modify-write merging (reading the latest
 //! entry before applying its key and writing it back) so sibling browser tabs keep keys they
 //! wrote; an entry that doesn't parse is kept under `rune.prefs.<app id>.bad` and the store
-//! starts empty. Where there is no storage
-//! (a worker, storage turned off) or no config directory can be found, the store is in memory and
-//! `is_persistent` says so.
+//! starts empty. Where there is no storage (a worker, storage turned off), no config directory
+//! can be found, or storage reports [`PrefsError::StorageBlocked`] (at open time or on a later
+//! operation), `is_persistent` reports `false` while keeping the web storage backend attached so
+//! later saves still surface [`PrefsError::StorageBlocked`] and can recover once storage becomes
+//! available. On the web, [`storage_persist`], [`storage_persisted`], and [`storage_estimate`]
+//! expose `navigator.storage` durability and quota queries (returning `None` natively).
 use std::{
     collections::BTreeMap,
     fmt, io,
@@ -40,10 +43,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+mod storage;
 mod store;
 
+pub use storage::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
 pub(crate) use store::StringStore;
 
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 const FILE: &str = "prefs.json";
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
@@ -53,7 +59,13 @@ static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 pub enum PrefsError {
     /// The value can't be written as JSON.
     Serialize(String),
-    /// The file couldn't be written.
+    /// The backing store is out of space (`QuotaExceededError` / `NS_ERROR_DOM_QUOTA_REACHED`
+    /// on the web, or a full disk / exceeded disk quota natively).
+    QuotaExceeded(String),
+    /// Persistent storage is blocked or unavailable (for example `SecurityError`, disabled
+    /// storage, or a private browsing window that denies storage access).
+    StorageBlocked(String),
+    /// Another backing-store or filesystem error occurred.
     Io(io::Error),
 }
 
@@ -61,17 +73,29 @@ impl fmt::Display for PrefsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Serialize(why) => write!(f, "can't store the value: {why}"),
+            Self::QuotaExceeded(why) => write!(f, "preferences storage quota exceeded: {why}"),
+            Self::StorageBlocked(why) => write!(f, "preferences storage blocked: {why}"),
             Self::Io(e) => write!(f, "can't save preferences: {e}"),
         }
     }
 }
-impl std::error::Error for PrefsError {}
+
+impl std::error::Error for PrefsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Serialize(_) | Self::QuotaExceeded(_) | Self::StorageBlocked(_) => None,
+        }
+    }
+}
 
 /// An app's settings, keyed by name. See the [module docs](self).
 #[derive(Debug)]
 pub struct Prefs {
     values: BTreeMap<String, Value>,
     backend: Backend,
+    storage_blocked: bool,
+    last_save_ok: bool,
 }
 
 /// Where a store's changes go.
@@ -91,32 +115,52 @@ impl Prefs {
     /// On the web they're kept in the page's `localStorage` instead (see the [module docs](self)).
     pub fn open(app_id: &str) -> Prefs {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        if let Some(storage) = store::LocalStorage::available() {
-            return Prefs::in_store(Box::new(storage), app_id);
+        {
+            Prefs::in_store(Box::new(store::LocalStorage), app_id)
         }
-        match config_dir(|k| std::env::var_os(k)) {
-            Some(dir) => Prefs::at(dir.join(sanitize(app_id)).join(FILE)),
-            None => Prefs::memory(),
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            match config_dir(|k| std::env::var_os(k)) {
+                Some(dir) => Prefs::at(dir.join(sanitize(app_id)).join(FILE)),
+                None => Prefs::memory(),
+            }
         }
     }
 
     /// The settings of the app with this id kept in `store` under `rune.prefs.<app id>`: the
     /// web's `localStorage`, or a stand-in for one in tests.
+    ///
+    /// When initial loading hits [`PrefsError::StorageBlocked`], the keyed store backend is
+    /// retained with `is_persistent() == false` and `last_save_ok() == false` so subsequent
+    /// writes still attempt the store, surface [`PrefsError::StorageBlocked`], and recover if
+    /// storage becomes available later.
     #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
     pub(crate) fn in_store(store: Box<dyn StringStore + Send + Sync>, app_id: &str) -> Prefs {
         let keyed = store::Keyed::new(store, app_id);
-        Prefs { values: keyed.load(), backend: Backend::Store(keyed) }
+        let (values, storage_blocked, last_save_ok) = match keyed.try_load() {
+            Ok(values) => (values.unwrap_or_default(), false, true),
+            Err(PrefsError::StorageBlocked(_)) => (BTreeMap::new(), true, false),
+            Err(_) => (BTreeMap::new(), false, true),
+        };
+        Prefs { values, backend: Backend::Store(keyed), storage_blocked, last_save_ok }
     }
 
     /// Settings kept in this file, which need not exist yet; its folder is made on the first save.
     pub fn at(path: impl Into<PathBuf>) -> Prefs {
         let path = path.into();
         let values = load(&path);
-        Prefs { values, backend: Backend::File(path) }
+        Prefs { values, backend: Backend::File(path), storage_blocked: false, last_save_ok: true }
     }
 
     /// Settings that live only as long as this value, for tests and headless runs.
-    pub fn memory() -> Prefs { Prefs { values: BTreeMap::new(), backend: Backend::Memory } }
+    pub fn memory() -> Prefs {
+        Prefs {
+            values: BTreeMap::new(),
+            backend: Backend::Memory,
+            storage_blocked: false,
+            last_save_ok: true,
+        }
+    }
 
     /// The file this store saves to, if it has one.
     pub fn path(&self) -> Option<&Path> {
@@ -126,8 +170,18 @@ impl Prefs {
         }
     }
 
-    /// Whether changes reach a file, or on the web the page's storage.
-    pub fn is_persistent(&self) -> bool { !matches!(self.backend, Backend::Memory) }
+    /// Whether changes currently reach a persistent backing store (a file on native platforms, or
+    /// the page's storage on the web). Flips to `false` if storage reports
+    /// [`PrefsError::StorageBlocked`], while remaining `true` on [`PrefsError::QuotaExceeded`]
+    /// where freeing space allows later saves to persist.
+    pub fn is_persistent(&self) -> bool {
+        !matches!(self.backend, Backend::Memory) && !self.storage_blocked
+    }
+
+    /// Whether the most recent write (`set`, `remove`, or `clear`) persisted cleanly. Returns
+    /// `true` before any write has been attempted, unless opening the backing store hit
+    /// [`PrefsError::StorageBlocked`].
+    pub fn last_save_ok(&self) -> bool { self.last_save_ok }
 
     /// The value under `key`, or `None` if it is unset or isn't a `T` (a setting written by
     /// another version of the app).
@@ -139,7 +193,13 @@ impl Prefs {
     /// concurrent tabs or processes keep keys they wrote. On an error the value is still set for
     /// this run.
     pub fn set<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), PrefsError> {
-        let value = serde_json::to_value(value).map_err(|e| PrefsError::Serialize(e.to_string()))?;
+        let value = match serde_json::to_value(value) {
+            Ok(value) => value,
+            Err(e) => {
+                self.last_save_ok = false;
+                return Err(PrefsError::Serialize(e.to_string()));
+            }
+        };
         self.mutate(Mutation::Set(key, value))
     }
 
@@ -153,14 +213,16 @@ impl Prefs {
     /// the store is still empty for this run.
     pub fn clear(&mut self) -> Result<(), PrefsError> {
         self.values.clear();
-        match &self.backend {
+        let res = match &self.backend {
             Backend::Memory => Ok(()),
             Backend::Store(keyed) => keyed.clear(&self.values),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Backend::File(_) => Err(unsupported_file_error()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Backend::File(path) => clear_file(path, &self.values),
-        }
+        };
+        self.record_write_result(&res);
+        res
     }
 
     /// Reloads settings from the backing store, returning `true` if any value changed.
@@ -169,10 +231,15 @@ impl Prefs {
             Backend::Memory => false,
             Backend::Store(keyed) => match keyed.try_load() {
                 Ok(existing) => {
+                    self.storage_blocked = false;
                     let fresh = existing.unwrap_or_default();
                     let changed = fresh != self.values;
                     self.values = fresh;
                     changed
+                }
+                Err(PrefsError::StorageBlocked(_)) => {
+                    self.storage_blocked = true;
+                    false
                 }
                 Err(_) => false,
             },
@@ -181,6 +248,7 @@ impl Prefs {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Backend::File(path) => match try_load_shared(path) {
                 Ok(existing) => {
+                    self.storage_blocked = false;
                     let fresh = existing.unwrap_or_default();
                     let changed = fresh != self.values;
                     self.values = fresh;
@@ -195,7 +263,7 @@ impl Prefs {
     pub fn contains(&self, key: &str) -> bool { self.values.contains_key(key) }
 
     fn mutate(&mut self, op: Mutation<'_>) -> Result<(), PrefsError> {
-        match &self.backend {
+        let res = match &self.backend {
             Backend::Memory => {
                 op.apply(&mut self.values);
                 Ok(())
@@ -205,6 +273,7 @@ impl Prefs {
                     Ok(existing) => existing,
                     Err(err) => {
                         op.apply(&mut self.values);
+                        self.record_write_error(&err);
                         return Err(err);
                     }
                 };
@@ -213,6 +282,8 @@ impl Prefs {
                     None => {
                         if matches!(&op, Mutation::Remove(_)) {
                             self.values.clear();
+                            self.storage_blocked = false;
+                            self.last_save_ok = true;
                             return Ok(());
                         }
                         BTreeMap::new()
@@ -222,6 +293,8 @@ impl Prefs {
                 let is_set = matches!(&op, Mutation::Set(..));
                 if !op.apply(&mut merged) {
                     self.values = merged;
+                    self.storage_blocked = false;
+                    self.last_save_ok = true;
                     return Ok(());
                 }
                 match keyed.save(&merged) {
@@ -242,6 +315,25 @@ impl Prefs {
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Backend::File(path) => mutate_file(path, &mut self.values, op),
+        };
+        self.record_write_result(&res);
+        res
+    }
+
+    fn record_write_result(&mut self, res: &Result<(), PrefsError>) {
+        match res {
+            Ok(()) => {
+                self.storage_blocked = false;
+                self.last_save_ok = true;
+            }
+            Err(err) => self.record_write_error(err),
+        }
+    }
+
+    fn record_write_error(&mut self, err: &PrefsError) {
+        self.last_save_ok = false;
+        if matches!(err, PrefsError::StorageBlocked(_)) {
+            self.storage_blocked = true;
         }
     }
 }
@@ -415,6 +507,26 @@ fn try_load_shared(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn classify_io_error(err: io::Error) -> PrefsError {
+    if is_quota_io_error(&err) {
+        return PrefsError::QuotaExceeded(err.to_string());
+    }
+    PrefsError::Io(err)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn is_quota_io_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(code) if code == libc::ENOSPC || code == libc::EDQUOT) {
+        return true;
+    }
+    false
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn mutate_file(
     path: &Path,
     values: &mut BTreeMap<String, Value>,
@@ -430,14 +542,14 @@ fn mutate_file(
         Ok(lock) => lock,
         Err(err) => {
             op.apply(values);
-            return Err(PrefsError::Io(err));
+            return Err(classify_io_error(err));
         }
     };
     let existing = match read_file_map_locked(path, &lock) {
         Ok(existing) => existing,
         Err(err) => {
             op.apply(values);
-            return Err(PrefsError::Io(err));
+            return Err(classify_io_error(err));
         }
     };
     let mut merged = match existing {
@@ -470,7 +582,7 @@ fn mutate_file(
         }
         Err(err) => {
             apply_fallback(is_set, key, &mut merged, values);
-            Err(PrefsError::Io(err))
+            Err(classify_io_error(err))
         }
     }
 }
@@ -480,14 +592,14 @@ fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), Prefs
     if matches!(path.try_exists(), Ok(false)) {
         return Ok(());
     }
-    let lock = acquire_write_lock(path).map_err(PrefsError::Io)?;
+    let lock = acquire_write_lock(path).map_err(classify_io_error)?;
     if matches!(path.try_exists(), Ok(false)) {
         return Ok(());
     }
-    let _ = read_file_map_locked(path, &lock).map_err(PrefsError::Io)?;
+    drop(read_file_map_locked(path, &lock).map_err(classify_io_error)?);
     let json =
         serde_json::to_vec_pretty(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
-    write_atomic(path, &json).map_err(PrefsError::Io)
+    write_atomic(path, &json).map_err(classify_io_error)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -567,6 +679,7 @@ pub(crate) fn sanitize(app_id: &str) -> String {
 }
 
 /// The directory app folders live in, from an environment lookup.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 fn config_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(dir) = set("RUNE_PREFS_DIR") { return Some(dir); }
@@ -576,3 +689,7 @@ fn config_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBu
 #[cfg(test)]
 #[path = "prefs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "prefs_storage_tests.rs"]
+mod storage_tests;

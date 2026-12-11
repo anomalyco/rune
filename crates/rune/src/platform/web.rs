@@ -41,6 +41,7 @@ mod windows;
 pub(crate) use rune_text::segmenter;
 pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
+pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
 pub use islands::mount_island;
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
 
