@@ -324,6 +324,7 @@ impl Renderer {
             if l.shader.is_some()
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
+                || l.fade_stops.is_some()
                 || (l.mask.is_some() && l.scroll_fade_blur.is_some())
             {
                 return false;
@@ -638,6 +639,7 @@ impl Renderer {
                 scroll_fade_blur,
                 drop_shadow,
                 drop_shadow_reach,
+                fade_stops: i.layer_fade_stops(),
                 support: parent.map_or(0.0, |p| self.layers.plan[p].support)
                     + (3.0 * blur).ceil()
                     + motion_blur_reach[0].max(motion_blur_reach[1]).ceil()

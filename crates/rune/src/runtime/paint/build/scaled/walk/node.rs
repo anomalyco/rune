@@ -188,6 +188,7 @@ impl RuntimeCore {
         let mut turned_layer_idx = None;
         if let Some(lt) = own_turn {
             if !node_turn.is_some_and(Turn::is_singular) {
+                if is_flight { let fs = self.fade_stops(); layers::maybe_isolate_flight_fade_stops(i, n.id, true, false, false, self.motion.flight_clips(), fs, [r[0], r[1], w, h], (&mut clip, &mut fade, &mut fade_origin), &mut self.instances, &mut pass.layers, self.surfaces.len()); }
                 turned_layer_idx = Some(open_turned_layer(
                     &mut self.instances,
                     &mut pass.layers,

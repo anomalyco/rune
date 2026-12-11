@@ -345,6 +345,13 @@ pub mod word {
 
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 
+/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker whose composite evaluates
+/// `clip_alpha_stops` with its own packed explicit stop curve (`fill[0..2]`) instead of the
+/// frame-wide `Globals::flags[2..4]` (distinct from `0.0` plain, `1.0` `El::cache`, `2.0`
+/// `El::shader`, `3.0` affine, `4.0` linear mask, `5.0` perspective, `6.0` motion blur,
+/// `7.0` scroll-fade blur, and `8.0` drop shadow).
+pub const LAYER_FADE_STOPS_PARAM: f32 = 9.0;
+
 impl Instance {
     /// Decodes the primitive kind stored in `params[1]`.
     #[inline(always)]
@@ -418,6 +425,32 @@ impl Instance {
             self.params[0] = (add | (u32::from(mode.as_u8()) << 1)) as f32;
         }
         self
+    }
+
+    /// Attaches an explicit per-layer `ScrollFade::stops` curve (`fill[0..2]`) to a `Kind::Layer`
+    /// marker so its composite evaluates `clip_alpha_stops` against `stops` independently of the
+    /// frame-wide `Globals::flags[2..4]`.
+    #[inline]
+    pub fn with_fade_stops(mut self, stops: [f32; 2]) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            self.params[3] = LAYER_FADE_STOPS_PARAM;
+            self.fill[0] = stops[0];
+            self.fill[1] = stops[1];
+        }
+        self
+    }
+
+    /// Per-layer explicit `ScrollFade::stops` curve carried by a `Kind::Layer` marker tagged with
+    /// [`LAYER_FADE_STOPS_PARAM`], or `None` for layers using the frame-wide curve.
+    #[inline]
+    pub const fn layer_fade_stops(&self) -> Option<[f32; 2]> {
+        if matches!(self.kind(), Some(Kind::Layer))
+            && self.params[3].to_bits() == LAYER_FADE_STOPS_PARAM.to_bits()
+        {
+            Some([self.fill[0], self.fill[1]])
+        } else {
+            None
+        }
     }
 
     /// The `El::effect` tag carried by a `Kind::Effect` record (`EffectSite::mark`), or `None`
@@ -570,7 +603,7 @@ impl Instance {
         let Some(kind) = self.kind() else {
             return;
         };
-        if self.is_perspective_layer() {
+        if self.is_perspective_layer() || self.layer_fade_stops().is_some() {
             self.fill[3] *= opacity;
             return;
         }

@@ -37,6 +37,8 @@ pub struct Layer {
     pub scroll_fade_blur: Option<usize>,
     pub drop_shadow: Option<usize>,
     pub drop_shadow_reach: [f32; 4],
+    /// Optional per-layer explicit `ScrollFade::stops` curve (`LAYER_FADE_STOPS_PARAM`).
+    pub fade_stops: Option<[f32; 2]>,
     pub support: f32,
     /// The node and signature `El::cache` asked to keep it under.
     pub cache: Option<(u64, u64)>,
@@ -218,6 +220,7 @@ pub fn isolated_surfaces(
                 let motion_blur = inst.params[3] == LAYER_MOTION_BLUR_PARAM;
                 let sfb = inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM;
                 let drop_shadow = inst.params[3] == LAYER_DROP_SHADOW_PARAM;
+                let fade_stops = inst.layer_fade_stops().is_some();
                 let turn = inst.layer_transform().is_some();
                 let hole = if cache { 0.0 } else { inst.radii[3] };
                 let isolates = cache
@@ -226,6 +229,7 @@ pub fn isolated_surfaces(
                     || motion_blur
                     || sfb
                     || drop_shadow
+                    || fade_stops
                     || opacity != 1.0
                     || additive
                     || has_blend_mode

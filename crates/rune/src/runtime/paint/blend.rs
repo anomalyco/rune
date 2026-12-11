@@ -94,9 +94,7 @@ impl RuntimeCore {
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
-        if let Some(stops) = self.motion.flight_clips().override_fade_stops() {
-            stops
-        } else if self.tree.has_fade_stops {
+        if self.tree.has_fade_stops {
             self.tree.fade_stops
         } else {
             self.motion.flight_clips().fade_stops().unwrap_or([0.0; 2])

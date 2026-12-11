@@ -320,13 +320,27 @@ impl FlightClips {
             .map(|e| (e.drawn, e.active_override_stops(), e.fade_stops))
     }
 
-    /// Packed explicit `ScrollFade::stops` curve retained by an active flight whose destination
-    /// has no explicit stop fade and whose last drawn fade still carries a stop-tagged edge.
-    /// Takes precedence over an unrelated viewport's `tree.fade_stops` so the airborne element
-    /// keeps its source opacity curve until its stop fade finishes or the flight lands.
+    /// Per-flight explicit `ScrollFade::stops` curve that must be isolated onto its own
+    /// `Kind::Layer` (`LAYER_FADE_STOPS_PARAM`) when flight `id` still carries a stop-tagged edge
+    /// in `fade`, its destination has no stop fade, and its captured curve differs from this
+    /// frame's global `frame_stops`. Returns `None` when the flight already matches `frame_stops`
+    /// so single-curve frames incur zero extra isolation layers.
     #[inline]
-    pub(in crate::runtime) fn override_fade_stops(&self) -> Option<[f32; 2]> {
-        self.entries.iter().rev().find_map(FlightClip::active_override_stops)
+    pub(in crate::runtime) fn isolated_fade_stops(
+        &self,
+        id: NodeId,
+        fade: [f32; 4],
+        frame_stops: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        if !has_stop_fade(fade) {
+            return None;
+        }
+        let entry = self.entries.iter().find(|e| e.id == id)?;
+        if entry.dest_has_stops {
+            return None;
+        }
+        let stops = entry.fade_stops?;
+        (stops[0] != frame_stops[0] || stops[1] != frame_stops[1]).then_some(stops)
     }
 
     /// Packed explicit `ScrollFade::stops` curve retained by an active flight, if any.
@@ -564,6 +578,7 @@ mod tests {
         let mut clips = FlightClips::default();
         let id = NodeId(9);
         let stops = [1234.0, 5678.0];
+        let other = [4321.0, 8765.0];
         let stop_seen = Seen {
             clip: [0.0, 60.0, 280.0, 260.0],
             fade: [0.0, crate::render::STOP_FADE_BIAS + 20.0, 0.0, 0.0],
@@ -572,20 +587,22 @@ mod tests {
         assert!(has_stop_fade(stop_seen.fade));
         assert!(!has_stop_fade([16.0, -16.0, 0.0, 0.0]));
         assert_eq!(clips.fade_stops(), None);
-        assert_eq!(clips.override_fade_stops(), None);
+        assert_eq!(clips.isolated_fade_stops(id, stop_seen.fade, other), None);
 
         clips.set(id, stop_seen, Some(stops));
         assert_eq!(clips.fade_stops(), Some(stops));
-        assert_eq!(clips.override_fade_stops(), Some(stops));
+        assert_eq!(clips.isolated_fade_stops(id, stop_seen.fade, stops), None);
+        assert_eq!(clips.isolated_fade_stops(id, stop_seen.fade, other), Some(stops));
         assert_eq!(clips.drawn_with_stops(id), Some((stop_seen, Some(stops), Some(stops))));
 
-        // Unfaded destination mid-flight: flight's own stops keep precedence.
+        // Unfaded destination mid-flight: differs from `other` -> isolates flight's own curve.
         let mut pinh_clips = (NO_CLIP, NO_CLIP);
         let mut pcold = InhCold::DEFAULT;
         clips.apply(id, [0.25, 0.25], 1.0, (400.0, 300.0), true, &mut pinh_clips, &mut pcold);
-        assert_eq!(clips.override_fade_stops(), Some(stops));
         let mid_drawn = clips.drawn(id).unwrap();
         assert!(has_stop_fade(mid_drawn.fade));
+        assert_eq!(clips.isolated_fade_stops(id, mid_drawn.fade, stops), None);
+        assert_eq!(clips.isolated_fade_stops(id, mid_drawn.fade, other), Some(stops));
         assert_eq!(clips.drawn_with_stops(id), Some((mid_drawn, Some(stops), Some(stops))));
 
         // Non-live apply (`paint_at_scale`) with a stop-faded destination leaves live state intact.
@@ -599,9 +616,9 @@ mod tests {
             ..InhCold::DEFAULT
         };
         clips.apply(id, [0.25, 0.25], 1.0, (400.0, 300.0), false, &mut stop_clips, &mut stop_cold);
-        assert_eq!(clips.override_fade_stops(), Some(stops));
+        assert_eq!(clips.isolated_fade_stops(id, mid_drawn.fade, other), Some(stops));
 
-        // Live apply into a stop-faded destination yields precedence to the destination's curve.
+        // Live apply into a stop-faded destination yields to the destination's curve.
         stop_clips = ([0.0, 40.0, 280.0, 260.0], [0.0, 40.0, 280.0, 260.0]);
         stop_cold = InhCold {
             fade: stop_dest_fade,
@@ -611,20 +628,20 @@ mod tests {
             ..InhCold::DEFAULT
         };
         clips.apply(id, [0.25, 0.25], 1.0, (400.0, 300.0), true, &mut stop_clips, &mut stop_cold);
-        assert_eq!(clips.override_fade_stops(), None);
-        assert_eq!(clips.fade_stops(), Some(stops));
         let dest_stop_drawn = clips.drawn(id).unwrap();
+        assert_eq!(clips.isolated_fade_stops(id, dest_stop_drawn.fade, other), None);
+        assert_eq!(clips.fade_stops(), Some(stops));
         assert_eq!(clips.drawn_with_stops(id), Some((dest_stop_drawn, None, Some(stops))));
 
-        // Reaching t = 1 against an unfaded destination clears the stop tag and releases override.
+        // Reaching t = 1 against an unfaded destination clears the stop tag.
         pinh_clips = (NO_CLIP, NO_CLIP);
         pcold = InhCold::DEFAULT;
         clips.apply(id, [1.0, 1.0], 1.0, (400.0, 300.0), true, &mut pinh_clips, &mut pcold);
-        assert_eq!(clips.override_fade_stops(), None);
+        assert_eq!(clips.isolated_fade_stops(id, pcold.fade, other), None);
 
         clips.keep(&[]);
         assert_eq!(clips.fade_stops(), None);
-        assert_eq!(clips.override_fade_stops(), None);
+        assert_eq!(clips.isolated_fade_stops(id, stop_seen.fade, other), None);
         assert_eq!(clips.drawn_with_stops(id), None);
     }
 }

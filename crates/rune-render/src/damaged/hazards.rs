@@ -515,7 +515,8 @@ pub fn check_patched_slots(
                 || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
                 || inst.params[3] == LAYER_DROP_SHADOW_PARAM
                 || inst.is_affine_layer()
-                || inst.is_perspective_layer())
+                || inst.is_perspective_layer()
+                || inst.layer_fade_stops().is_some())
     };
     for &slot in slots {
         let idx = slot as usize;

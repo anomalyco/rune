@@ -30,6 +30,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         drop_shadow: None,
         drop_shadow_reach: [0.0; 4],
         scroll_fade_blur: None,
+        fade_stops: None,
         support: 0.0,
         cache: None,
         cached_hit: false,

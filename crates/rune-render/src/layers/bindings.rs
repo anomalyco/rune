@@ -508,6 +508,7 @@ pub fn rebind_target(
         device, layout, globals, outlines, atlas, &t.texture, image_sampler, None,
     );
     t.composite_parent = Some((0, 0));
+    t.composite_globals_state = CompositeGlobalsState::Main;
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
     // the pages `t` actually draws.
     t.clear_bound_pages();

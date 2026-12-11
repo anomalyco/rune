@@ -255,10 +255,23 @@ impl Default for Layers {
     }
 }
 
+/// Which `Globals` uniform buffer `Target::composite` currently binds at `@group(0) @binding(0)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositeGlobalsState {
+    /// Bound to `Renderer::globals`.
+    Main,
+    /// Bound to `Target::composite_globals` (per-layer `ScrollFade::stops`).
+    Custom,
+    /// Backing buffer was replaced or dropped; `prepare_layers_inner` must rebind `composite`.
+    Stale,
+}
+
 pub struct Target {
     pub identity: u64,
     pub composite_parent: Option<(u64, u32)>,
     pub composite_slab_gen: u64,
+    pub composite_globals: Option<(wgpu::Buffer, [u32; 8])>,
+    pub composite_globals_state: CompositeGlobalsState,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub slab_slot: slab::SlabSlot,
@@ -341,6 +354,9 @@ impl Renderer {
         if let Some(shader) = &t.shader {
             bytes += shader.bytes();
         }
+        if t.composite_globals.is_some() {
+            bytes += std::mem::size_of::<Globals>() as u64;
+        }
         bytes
     }
 
@@ -362,6 +378,7 @@ impl Renderer {
         self.layers.allocations += 1;
         Target { texture, view, slab_slot, slab_gen,
             identity: self.layers.allocations, composite_parent: None, composite_slab_gen: slab_gen,
+            composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
             base, composite, images: Vec::new(), glyphs: Vec::new(),
             bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
             blur: None, shader: None,
@@ -376,7 +393,7 @@ impl Renderer {
     pub fn isolates(&self, index: usize) -> bool {
         let l = &self.layers.plan[index];
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
