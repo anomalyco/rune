@@ -57,6 +57,9 @@ pub struct Layer {
     /// The round hole its composite cuts (`El::cutout_circle`): centre, then the radii it's clear
     /// within and whole from, in window device pixels; zeros for none.
     pub hole: [f32; 4],
+    /// Inline leaf cutout role when this cutout scope (and up to 3 nested cutout children) wraps
+    /// a single `Kind::Rect` or `Kind::Image` and renders without an offscreen layer pass.
+    pub inline_cutout: super::cutout::InlineCutout,
 }
 
 /// What the planning walk knew when it reached a layer, before the frame settles it into a
@@ -79,6 +82,9 @@ pub enum Disposition {
     Skip,
     /// Drawn straight into its parent's pass.
     Inline,
+    /// Single-leaf circular cutout drawn inline via `Layers::inline_cutouts[slot]` with zero
+    /// offscreen render pass or target allocation.
+    InlineCutout(u32),
     /// Drawn into a target of its own, then composited. The target keeps `cache` for the next frame.
     Render {
         rect: [f32; 4],
@@ -104,7 +110,7 @@ impl Disposition {
             | Self::Cached { rect, .. }
             | Self::Tiled { rect }
             | Self::ScrollFadeBlur { rect } => rect,
-            Self::Skip | Self::Inline => [0.0; 4],
+            Self::Skip | Self::Inline | Self::InlineCutout(_) => [0.0; 4],
         }
     }
 }

@@ -200,7 +200,8 @@ impl Renderer {
         let layers = &self.layers;
         let has_retained_effects = !layers.pending_masks.is_empty()
             || !layers.pending_scroll_fade_blurs.is_empty()
-            || !layers.tiled.active.is_empty();
+            || !layers.tiled.active.is_empty()
+            || !layers.inline_cutouts.is_empty();
         if has_retained_effects {
             if !layers.pending_masks.is_empty() {
                 mix_u64(&mut h1, &mut h2, 0x4d41_534b);
@@ -293,7 +294,8 @@ impl Renderer {
         let ctx = self.descriptor_ctx(staging);
         let has_retained_effects = !layers.pending_masks.is_empty()
             || !layers.pending_scroll_fade_blurs.is_empty()
-            || !layers.tiled.active.is_empty();
+            || !layers.tiled.active.is_empty()
+            || !layers.inline_cutouts.is_empty();
         if layers.plan.is_empty()
             || layers.targets.len() != layers.plan.len()
             || layers.planner.dispositions.len() != layers.plan.len()
@@ -332,6 +334,21 @@ impl Renderer {
             let disp = layers.planner.dispositions[i];
             match disp {
                 Disposition::Skip | Disposition::Inline => continue,
+                Disposition::InlineCutout(slot) => {
+                    let Some(cutout_cache) = layers.cutout.as_ref() else {
+                        return false;
+                    };
+                    if !cutout_cache.is_confirmed_for(ctx)
+                        || layers
+                            .inline_cutouts
+                            .get(slot as usize)
+                            .is_none_or(|d| d.layer_instance != l.begin)
+                        || !self.all_active_formats_satisfy(|fmt| cutout_cache.get(fmt).is_some())
+                    {
+                        return false;
+                    }
+                    continue;
+                }
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { cache: None, .. } => return false,
                 Disposition::Tiled { .. } => {
@@ -652,6 +669,7 @@ impl Renderer {
                 frame,
                 // A cached scope's `radii` name its node instead.
                 hole: if cache.is_some() { [0.0; 4] } else { i.radii },
+                inline_cutout: cutout::InlineCutout::None,
             });
         } else if i.kind() == Some(Kind::LayerEnd) {
             let Some(at) = self.layers.stack.pop() else {

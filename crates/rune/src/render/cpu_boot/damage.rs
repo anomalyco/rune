@@ -78,9 +78,9 @@ pub(super) fn hashes(
             }
         }
     }
-    // A turned layer's contents draw only through its end (`raster::turn`): its end stands for
-    // all of them.
-    for l in bins.layers.iter().filter(|l| l.turn.is_some() && l.show == Show::Render) {
+    // Turned layers (`raster::turn`) and inline leaf cutouts (`raster::cutout`) draw only
+    // through their end: their end stands for their whole scope.
+    for l in bins.layers.iter().filter(|l| (l.turn.is_some() && l.show == Show::Render) || matches!(l.show, Show::InlineCutout(_))) {
         let end = l.end as usize;
         let mut h = each[end];
         for k in l.begin as usize..end {

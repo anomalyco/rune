@@ -125,6 +125,7 @@ fn plan_of(scene: &[Spec], held: &[Held]) -> Vec<Layer> {
             fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blend_mode: BlendMode::Normal, blur: spec.blur,
             shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], scroll_fade_blur: None, drop_shadow: None, drop_shadow_reach: [0.0; 4], fade_stops: None, support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
             free: spec.turn.is_some(), hw_bilinear: false, frame: spec.edges, hole: spec.hole,
+            inline_cutout: cutout::InlineCutout::None,
         }
     }).collect()
 }
@@ -412,7 +413,7 @@ fn finish(pools: &mut Old, plan: &[Layer], dispositions: &[Disposition], stamp: 
                 // The plan dropped a scratch the layer no longer wants (`Move::Unblur`).
                 if plan[index].blur > 0.0 { t.blur(plan[index].blur, [rect[2], rect[3]]); }
             }
-            Disposition::Skip | Disposition::Inline | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
+            Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
         }
     }
 }

@@ -43,6 +43,7 @@ impl Layers {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub fn clear_all(&mut self) {
         self.plan.clear();
+        self.inline_cutouts.clear();
         self.targets.clear();
         self.retained.clear();
         self.tiled.clear();
@@ -95,6 +96,7 @@ impl Renderer {
         self.layers.blend_pipelines.clear();
         self.layers.affine = None;
         self.layers.mask = None;
+        self.layers.cutout = None;
         self.layers.motion_blur = None; self.layers.scroll_fade_blur.pipelines = None; self.layers.drop_shadow.pipelines = None;
         if targets {
             self.layers.targets.clear();
@@ -134,6 +136,7 @@ impl Renderer {
     pub fn invalidate_layer_format(&mut self, old_layer_fmt: wgpu::TextureFormat) {
         self.disarm_pose();
         self.layers.plan.clear();
+        self.layers.inline_cutouts.clear();
         self.layers.planner.dispositions.clear();
         self.layers.targets.clear();
         self.layers.retained.clear();
@@ -153,6 +156,7 @@ impl Renderer {
         self.layers.element_shaders = None;
         self.element_shader_worker.cancel_pending();
         self.layers.mask = None;
+        self.layers.cutout = None;
         self.layers.motion_blur = None;
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         if !self.layers.is_explicit_format(old_layer_fmt) {

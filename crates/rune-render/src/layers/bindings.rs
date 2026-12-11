@@ -358,7 +358,7 @@ impl Layers {
                 }
                 let child_disp = self.planner.dispositions.get(child).copied().unwrap_or(Disposition::Skip);
                 match child_disp {
-                    Disposition::Inline => {
+                    Disposition::Inline | Disposition::InlineCutout(_) => {
                         // Inline child draws straight into this target's pass.
                         cursor = cursor.max((c.begin as usize + 1).min(range_end));
                         child += 1;
@@ -462,7 +462,7 @@ impl Layers {
                         record_slice(&instances[cursor..c_begin], &mut t.needed_images, &mut t.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
                     }
                     let disp = self.planner.dispositions.get(child).copied().unwrap_or(Disposition::Skip);
-                    if disp == Disposition::Inline {
+                    if matches!(disp, Disposition::Inline | Disposition::InlineCutout(_)) {
                         cursor = cursor.max((c.begin as usize + 1).min(range_end));
                         child += 1;
                     } else {

@@ -576,6 +576,23 @@ fn same(
     // not live in the `LayerEnd` marker bytes.
     if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some())
         || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some())) { return false; }
+    if marker {
+        let new_ic = bins.scope.get(&n).and_then(|&p| match bins.layers[p as usize].show {
+            Show::InlineCutout(slot) => Some((&bins.layers[p as usize], slot)),
+            _ => None,
+        });
+        let old_ic = prev.bins.scope.get(&m).and_then(|&q| match prev.bins.layers[q as usize].show {
+            Show::InlineCutout(slot) => Some((&prev.bins.layers[q as usize], slot)),
+            _ => None,
+        });
+        match (new_ic, old_ic) {
+            (Some(new_ic), Some(old_ic)) => {
+                return inline_cutout_moved(scene, bins, prev, stamps, new_ic, old_ic, (dx, dy), (r, back, both));
+            }
+            (None, None) => {}
+            _ => return false,
+        }
+    }
     if wa == wb {
         // In place: it must look the same everywhere it reaches over both.
         return if marker {
@@ -637,6 +654,28 @@ fn moved_by(a: &Instance, b: &Instance, dx: i32, dy: i32) -> bool {
         })
 }
 
+/// Whether an inline leaf cutout scope moved cleanly by `(dx, dy)` (outer marker, leaf, and holes).
+#[allow(clippy::too_many_arguments)]
+fn inline_cutout_moved(
+    scene: &Scene<'_>, bins: &Bins, prev: &Prev, stamps: &ImageStamps,
+    new_ic: (&super::bin::Layer, u32), old_ic: (&super::bin::Layer, u32),
+    delta: (i32, i32), rects: ([f32; 4], [f32; 4], [f32; 4]),
+) -> bool {
+    let ((l, ls), (o, os), (dx, dy), (r, back, both)) = (new_ic, old_ic, delta, rects);
+    if l.bounds != [o.bounds[0] + dx, o.bounds[1] + dy, o.bounds[2] + dx, o.bounds[3] + dy] { return false; }
+    let (Some(sa), Some(sb)) = (bins.inline_cutouts.get(ls as usize), prev.bins.inline_cutouts.get(os as usize)) else { return false };
+    let count = usize::from(sa.hole_count).min(sa.holes.len());
+    if sa.hole_count != sb.hole_count || (0..count).any(|k| {
+        let (ha, hb) = (sa.holes[k], sb.holes[k]);
+        ha != [hb[0] + dx as f32, hb[1] + dy as f32, hb[2], hb[3]]
+    }) { return false; }
+    let (Some(ba), Some(bb)) = (scene.instances.get(l.begin as usize), prev.instances.get(o.begin as usize)) else { return false };
+    let (Some(la), Some(lb)) = (scene.instances.get(sa.leaf as usize), prev.instances.get(sb.leaf as usize)) else { return false };
+    moved_by(ba, bb, dx, dy) && clip_same(ba, bb, dx, dy, r, back, both)
+        && moved_by(la, lb, dx, dy) && clip_same(la, lb, dx, dy, r, back, both)
+        && !(la.kind() == Some(Kind::Image) && stamps.page_changed(scene, la))
+}
+
 /// Whether the layer plans of markers `n` (new) and `m` (old) are the same `(dx, dy)` apart.
 fn layer_same(bins: &Bins, prev: &Prev, n: u32, m: u32, dx: i32, dy: i32) -> bool {
     let (Some(&p), Some(&q)) = (bins.scope.get(&n), prev.bins.scope.get(&m)) else { return false };
@@ -652,7 +691,7 @@ fn layer_same(bins: &Bins, prev: &Prev, n: u32, m: u32, dx: i32, dy: i32) -> boo
 fn layer_covers(scene: &Scene<'_>, bins: &Bins, n: u32, both: [f32; 4], dx: i32, dy: i32) -> bool {
     let Some(&p) = bins.scope.get(&n) else { return false };
     let l = &bins.layers[p as usize];
-    if l.show != Show::Render { return true; }
+    if !matches!(l.show, Show::Render | Show::InlineCutout(_)) { return true; }
     let b = l.bounds.map(|v| v as f32);
     let c = Clip::of(&scene.instances[l.begin as usize]);
     l.hole[3] <= 0.0

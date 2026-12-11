@@ -187,6 +187,9 @@ impl Renderer {
                             }
                         }
                     }
+                    Disposition::InlineCutout(slot) => {
+                        self.draw_inline_cutout_strip(pass, format, slot, &st.src);
+                    }
                     Disposition::Inline => {
                         if l.clip != NO_CLIP {
                             if let Some(next) = scissor_for_rect(l.clip, origin, size, outer_scissor) {

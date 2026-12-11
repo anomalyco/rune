@@ -496,8 +496,10 @@ impl El {
     /// outside it), whole from `outer` points, and ramping linearly between, as CSS
     /// `mask-image: radial-gradient(circle at x y, transparent inner, black outer)` does. Equal
     /// radii cut an anti-aliased edge. Room for a badge over an avatar's corner:
-    /// `.cutout_circle([16.0, 0.0], 4.0, 5.0)` under a 6 point dot at the corner. The subtree
-    /// draws in an isolated layer, whose composite cuts the hole; hit testing ignores it.
+    /// `.cutout_circle([16.0, 0.0], 4.0, 5.0)` under a 6 point dot at the corner. A single leaf
+    /// fill or image cuts the hole inline without an offscreen layer pass; subtrees with children
+    /// or multiple overlapping primitives draw in an isolated layer whose composite cuts the hole.
+    /// Hit testing ignores cutouts.
     /// Replaces any circular cutouts already on this element; use [`Self::cutout_circles`] to
     /// punch several holes.
     pub fn cutout_circle(mut self, center: [f32; 2], inner: f32, outer: f32) -> Self {

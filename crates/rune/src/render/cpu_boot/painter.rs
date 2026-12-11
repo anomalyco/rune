@@ -441,6 +441,9 @@ impl CpuPainter {
         report.tiles = bins.tile_count();
         report.binned = bins.len();
         report.culled = bins.culled;
+        let (isolated_layers, inline_cutout_layers) = super::bin::layer_counts(&bins.layers);
+        report.isolated_layers = isolated_layers;
+        report.inline_cutout_layers = inline_cutout_layers;
         damage::rects_into(&self.dirty, bins.cols, scene.size, &mut self.rect_scratch, &mut self.dirty_rects);
         // Tile-aligned bounding box of the clean tiles moved in `touched(s, _)`: every tile is
         // either completely inside it (moved cleanly or overwritten by `dirty_rects`) or disjoint

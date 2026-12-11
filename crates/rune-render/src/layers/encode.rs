@@ -46,7 +46,7 @@ impl Layers {
         let disposition = self.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
         match disposition {
             Disposition::Skip => Some(backdrop_blur::LayerStep::Skip { end: l.end }),
-            Disposition::Inline => Some(backdrop_blur::LayerStep::Inline),
+            Disposition::Inline | Disposition::InlineCutout(_) => Some(backdrop_blur::LayerStep::Inline),
             Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } | Disposition::ScrollFadeBlur { rect } => {
                 let has_backing = if matches!(disposition, Disposition::Tiled { .. }) {
                     self.tiled.get(index).is_some_and(|al| !al.tiles.is_empty())
@@ -127,7 +127,7 @@ impl Renderer {
             let l = self.layers.plan[index];
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             match disposition {
-                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } => return None,
+                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) => return None,
                 Disposition::ScrollFadeBlur { .. } => { layer = l.parent; }
                 Disposition::Render { .. } => {
                     if self.layers.targets[index].is_some() {
@@ -348,6 +348,8 @@ impl Renderer {
                         pass.draw(0..4, 0..1);
                     }
                 }
+            } else if let Disposition::InlineCutout(slot) = disposition {
+                self.draw_inline_cutout(pass, format, slot, target);
             } else if disposition == Disposition::Inline {
                 // An opaque group that needs no target, or any group while layers can't isolate
                 // (`breaker`).

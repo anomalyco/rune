@@ -633,6 +633,10 @@ pub struct Report {
     pub slowest_tile_ns: u64,
     /// Taking backdrop blurs, on the calling thread between phases.
     pub blur_ns: u64,
+    /// Isolated scratch-tile layers (`Show::Render`) planned for this frame.
+    pub isolated_layers: usize,
+    /// Single-leaf circular cutout scopes evaluated inline (`Show::InlineCutout`).
+    pub inline_cutout_layers: usize,
 }
 
 /// Paints `scene` into `target` on `threads` threads (the calling one among them), or says why
@@ -652,6 +656,9 @@ pub fn paint(scene: &Scene<'_>, target: &mut Target<'_>, threads: usize) -> Resu
     report.tiles = bins.tile_count();
     report.binned = bins.len();
     report.culled = bins.culled;
+    let (isolated_layers, inline_cutout_layers) = bin::layer_counts(&bins.layers);
+    report.isolated_layers = isolated_layers;
+    report.inline_cutout_layers = inline_cutout_layers;
     Ok(report)
 }
 

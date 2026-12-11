@@ -122,6 +122,28 @@ impl Layers {
                 ];
                 mix_words(&mut h1, &mut h2, &words);
                 depth += 1;
+            } else if let Disposition::InlineCutout(slot) = disp {
+                let Some(draw) = self.inline_cutouts.get(slot as usize) else {
+                    return None;
+                };
+                if !draw.layer_clip.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let words = [
+                    3,
+                    u32::from(draw.hole_count),
+                    f32_bits(draw.layer_clip[0]), f32_bits(draw.layer_clip[1]),
+                    f32_bits(draw.layer_clip[2]), f32_bits(draw.layer_clip[3]),
+                    draw.layer_fade[0], draw.layer_fade[1], draw.layer_fade[2], draw.layer_fade[3],
+                ];
+                mix_words(&mut h1, &mut h2, &words);
+                for h in &draw.holes[..usize::from(draw.hole_count).min(draw.holes.len())] {
+                    if !h.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    mix_words(&mut h1, &mut h2, &[f32_bits(h[0]), f32_bits(h[1]), f32_bits(h[2]), f32_bits(h[3])]);
+                }
+                depth += 1;
             } else if disp == Disposition::Inline && l.clip != NO_CLIP {
                 if !l.clip.iter().all(|v| v.is_finite()) {
                     return None;
@@ -165,7 +187,7 @@ impl Layers {
             let disp = match self.planner.dispositions.get(i).copied() {
                 Some(d @ (Disposition::Render { .. } | Disposition::Cached { .. })) => d,
                 Some(Disposition::ScrollFadeBlur { .. }) => { self.hazards.has_shader = true; continue; }
-                Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => continue,
+                Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip | Disposition::Tiled { .. }) | None => continue,
             };
             if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some() {
                 self.hazards.has_shader = true;
@@ -235,7 +257,7 @@ impl Layers {
                         content_size: [f32_bits(t.content_size[0]), f32_bits(t.content_size[1])],
                     }
                 }
-                Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => continue,
+                Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => continue,
             };
             self.hazards.scopes.push((l.begin, l.end));
             self.hazards.entries.push(LayerHazard {

@@ -12,11 +12,14 @@ use crate::render::layers::is_scissor_clip;
 use crate::render::{Instance, Kind, NO_CLIP, corner_extent, unpack_u64_f32};
 
 mod bounds;
+mod cutout;
 mod patch;
 #[cfg(test)]
 #[path = "bin_tests.rs"]
 mod tests;
 
+use cutout::detect_inline_cutouts;
+pub(super) use cutout::{InlineCutoutSpec, layer_counts};
 pub(super) use patch::{MAX_PATCH_TILES, may_occlude_full_tile, pack_edit};
 
 pub(super) const TILE_W: u32 = 64;
@@ -49,6 +52,7 @@ pub(super) struct Bins {
     pub layers: Vec<Layer>,
     /// Trusted internal instance index → plan index, probed per layer marker each frame (Fx hash).
     pub scope: FxHashMap<u32, u32>,
+    pub inline_cutouts: Vec<InlineCutoutSpec>,
 }
 
 /// Reusable temporary buffers for [`Bins::refill`].
@@ -96,6 +100,8 @@ pub(in crate::render) enum Show {
     Hidden,
     /// Opaque and unclipped: its contents draw straight into the parent.
     Flat,
+    /// Single-leaf circular cutout drawn inline without a scratch tile.
+    InlineCutout(u32),
     /// Into its own `Rgba16Float` target, composited at its end.
     Render,
 }
@@ -374,6 +380,7 @@ impl Bins {
         self.culled = 0;
         self.layers.clear();
         self.scope.clear();
+        self.inline_cutouts.clear();
     }
 
     pub(super) fn refill(&mut self, scene: &Scene<'_>, scratch: &mut BinsScratch) {
@@ -392,6 +399,7 @@ impl Bins {
         self.cols = cols;
         self.rows = rows;
         plan_layers_inner(scene.instances, (w, h), &mut self.layers, &mut self.scope, &mut scratch.open, &mut scratch.scope_marks);
+        detect_inline_cutouts(scene.instances, &mut self.layers, &mut self.inline_cutouts);
         let wide = match cache {
             Some((layer_cache, stamps, wide)) => {
                 layer_cache.plan_and_rasterize(scene, &mut self.layers, stamps, wide);
@@ -443,35 +451,25 @@ impl Bins {
                                 let (cx0, cy0) = (i.clip[0].max(0.0), i.clip[1].max(0.0));
                                 let (cx1, cy1) = (i.clip[2].min(w as f32), i.clip[3].min(h as f32));
                                 let s = if cx1 > cx0 && cy1 > cy0 {
-                                    [
-                                        cx0.floor().clamp(0.0, w as f32) as i32,
-                                        cy0.floor().clamp(0.0, h as f32) as i32,
-                                        cx1.ceil().clamp(0.0, w as f32) as i32,
-                                        cy1.ceil().clamp(0.0, h as f32) as i32,
-                                    ]
-                                } else {
-                                    [0; 4]
-                                };
+                                    [cx0.floor().clamp(0.0, w as f32) as i32, cy0.floor().clamp(0.0, h as f32) as i32,
+                                     cx1.ceil().clamp(0.0, w as f32) as i32, cy1.ceil().clamp(0.0, h as f32) as i32]
+                                } else { [0; 4] };
                                 inside.map_or(s, |o| cut(s, o))
                             };
                             scratch.stack.push((scissor, within_val));
                         }
-                        // A turned scope's contents paint into a target of their own first
-                        // (`raster::turn`); here only its end draws, compositing that.
-                        Show::Render if l.turn.is_some() => {
+                        // Turned, cached, and inline leaf cutout scopes draw only at their `LayerEnd`.
+                        Show::InlineCutout(_) => {
                             let end = l.end as usize;
                             self.bounds[end] = inside.map_or(l.bounds, |o| cut(l.bounds, o));
                             self.within[end] = within_val;
-                            n = end + 1;
-                            continue;
+                            n = end + 1; continue;
                         }
-                        // A cached `El::cache()` scope composites its retained bitmap at `end`.
-                        Show::Render if l.cache_ref.is_some() => {
-                            let end = l.end as usize;
-                            self.bounds[end] = inside.map_or(l.vis, |o| cut(l.vis, o));
+                        Show::Render if l.turn.is_some() || l.cache_ref.is_some() => {
+                            let (end, rect) = (l.end as usize, if l.turn.is_some() { l.bounds } else { l.vis });
+                            self.bounds[end] = inside.map_or(rect, |o| cut(rect, o));
                             self.within[end] = within_val;
-                            n = end + 1;
-                            continue;
+                            n = end + 1; continue;
                         }
                         Show::Render => {
                             self.bounds[n] = inside.map_or(l.bounds, |o| cut(l.bounds, o));

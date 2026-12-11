@@ -173,6 +173,9 @@ impl Renderer {
         if let Some(m) = &self.layers.mask {
             out.kind_mut(K::UniformBuffers).add(m.uniform_bytes(), 1);
         }
+        if let Some(c) = &self.layers.cutout {
+            out.kind_mut(K::UniformBuffers).add(c.uniform_bytes(), 1);
+        }
         if let Some(mb) = &self.layers.motion_blur {
             out.kind_mut(K::UniformBuffers).add(mb.uniform_bytes(), 1);
         }
