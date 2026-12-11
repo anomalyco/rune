@@ -7,11 +7,15 @@ use super::*;
 /// A loop-only step for the frame presented at `at` (`Runtime::loop_step`): the instances it
 /// wrote and the seconds it stepped, or why it takes an ordinary frame. The frame clock takes
 /// the step only when the runtime does.
+///
+/// Bracketed in [`crate::frame::profile::Phase::Paint`] so `FrameDecision::LoopOnly` instance
+/// patching attributes to `FrameStage::Paint` instead of uninstrumented `FrameStage::Runtime`.
 pub(super) fn loop_step(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,
     at: Instant,
 ) -> Result<(Vec<u32>, f64), &'static str> {
+    let _paint = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint);
     let dt = at.saturating_duration_since(clock.last()).as_secs_f64();
     let patched = rt.loop_step(dt)?;
     clock.frame_step(at, true);

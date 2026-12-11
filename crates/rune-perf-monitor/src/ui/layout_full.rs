@@ -103,14 +103,15 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .h_full()
             .child(render_frame_section(
                 ctx,
-                "bf",
+                PerfLayout::BottomFull,
                 frame_w,
                 hist_tray_h,
-                false,
                 0.0,
             ));
-        let stages = render_stage_section(ctx, "bf", stage_w, body_inner_h, 0.0, 1);
-        let memory = render_memory_section(ctx, "bf", mem_w, spark_h, dock_reserve);
+        let stages =
+            render_stage_section(ctx, PerfLayout::BottomFull, stage_w, body_inner_h, 0.0, 1);
+        let memory =
+            render_memory_section(ctx, PerfLayout::BottomFull, mem_w, spark_h, dock_reserve);
         deck = deck
             .child(frame)
             .child(v_rule("bf-div-1", theme))
@@ -129,13 +130,19 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .h_full()
             .child(render_frame_section(
                 ctx,
-                "bf",
+                PerfLayout::BottomFull,
                 frame_w,
                 hist_tray_h,
-                false,
                 0.0,
             ));
-        let stages = render_stage_section(ctx, "bf", stage_w, body_inner_h, dock_reserve, 1);
+        let stages = render_stage_section(
+            ctx,
+            PerfLayout::BottomFull,
+            stage_w,
+            body_inner_h,
+            dock_reserve,
+            1,
+        );
         deck = deck
             .child(frame)
             .child(v_rule("bf-div-1", theme))
@@ -149,10 +156,9 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .h_full()
             .child(render_frame_section(
                 ctx,
-                "bf",
+                PerfLayout::BottomFull,
                 card_w,
                 hist_tray_h,
-                false,
                 dock_reserve,
             ));
         deck = deck.child(frame);
@@ -221,7 +227,13 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         }
     };
 
-    let frame = render_frame_section(ctx, "rf", card_w, hist_tray_h, true, dock_reserve);
+    let frame = render_frame_section(
+        ctx,
+        PerfLayout::RightFull,
+        card_w,
+        hist_tray_h,
+        dock_reserve,
+    );
     let mut stack = col()
         .key("perf-right-full")
         .w_full()
@@ -229,12 +241,19 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .child(section("rf-s1", has_lower.then_some(frame_h), frame));
 
     if show_stages {
-        let stages = render_stage_section(ctx, "rf", card_w, stage_body_h, 0.0, max_spans);
+        let stages = render_stage_section(
+            ctx,
+            PerfLayout::RightFull,
+            card_w,
+            stage_body_h,
+            0.0,
+            max_spans,
+        );
         let stages = section("rf-s2", show_mem.then_some(stages_h), stages);
         stack = stack.child(h_rule("rf-div-1", theme)).child(stages);
     }
     if show_mem {
-        let memory = render_memory_section(ctx, "rf", card_w, spark_h, 0.0);
+        let memory = render_memory_section(ctx, PerfLayout::RightFull, card_w, spark_h, 0.0);
         let memory = col()
             .key("rf-s3")
             .w_full()

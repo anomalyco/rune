@@ -524,6 +524,7 @@ impl<'a> PerfPanel<'a> {
 
 pub(crate) use widgets::{
     PanelViewCtx, bottom_dock_width, chart_el, chart_tray, export_icon_button, f32_canon_bits,
-    frame_footer_controls, freeze_icon_button, ghost_button, h_rule, hash_gauges, hash_spans,
-    pinned_bottom_dock, pinned_right_dock, right_full_dock_width, sep_dot, v_rule, v_rule_h,
+    f64_canon_bits, frame_footer_controls, freeze_icon_button, ghost_button, h_rule, hash_gauges,
+    hash_spans, pinned_bottom_dock, pinned_right_dock, right_full_dock_width, sep_dot, v_rule,
+    v_rule_h,
 };

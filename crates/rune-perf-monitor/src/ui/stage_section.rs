@@ -9,6 +9,7 @@ use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
 use rune_perf::live::CacheCounts;
 
 use crate::ui::charts::StageMode;
+use crate::ui::dock::PerfLayout;
 use crate::ui::format::{format_1, format_1_key, format_2, format_2_key, format_cache_pct_key};
 use crate::ui::sections::right_cell;
 use crate::ui::theme::{PerfTheme, typo};
@@ -16,7 +17,9 @@ use crate::ui::waterfall::{
     WATERFALL_STAGE_LABELS, WaterfallData, build_budget_hairline_shape,
     build_waterfall_hatch_shape, build_waterfall_segment_shape, resolve_waterfall,
 };
-use crate::ui::{PanelViewCtx, PerfAction, PerfSpanEntry, ghost_button, h_rule, hash_spans};
+use crate::ui::{
+    PanelViewCtx, PerfAction, PerfSpanEntry, f32_canon_bits, ghost_button, h_rule, hash_spans,
+};
 
 const LABEL_COL_W: f32 = 48.0;
 const MS_COL_W: f32 = 38.0;
@@ -158,214 +161,258 @@ pub(crate) fn format_top_span_label(
     name.to_owned()
 }
 
+#[derive(Hash)]
+struct StageColKey {
+    theme: PerfTheme,
+    layout: PerfLayout,
+    mode: StageMode,
+    col_w_bits: u32,
+    body_h_bits: u32,
+    trailing_reserve_bits: u32,
+    max_host_spans: usize,
+    wf_digest: u64,
+    has_host_span_table: bool,
+    spans_digest: u64,
+    top_system: Option<(&'static str, u32)>,
+    memo_cache: ((u64, bool), u64, u64),
+    paint_cache: ((u64, bool), u64, u64),
+    app_cache: ((u64, bool), u64, u64),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_stage_section<S: 'static>(
     ctx: &PanelViewCtx<'_, S>,
-    key_prefix: &str,
+    layout: PerfLayout,
     col_w: f32,
     avail_body_h: f32,
     trailing_reserve: f32,
     max_host_spans: usize,
 ) -> El {
+    let (key_prefix, stages_key, body_key, caches_key) = if layout.is_right() {
+        ("rf", "rf-stages", "rf-sbody", "rf-caches")
+    } else {
+        ("bf", "bf-stages", "bf-sbody", "bf-caches")
+    };
     let theme = &ctx.theme;
     let w = &ctx.snapshot.window;
     let mode = ctx.stage_mode;
     let wf = resolve_waterfall(w, mode, ctx.pace.vsync_ms);
     let inner_w = (col_w - 24.0).max(140.0);
     let track_w = (inner_w - LABEL_COL_W - MS_COL_W - ROW_GAP_X * 2.0).max(40.0);
-
-    // Header (25 pt): `Stages  {total:.1} ms · {budget_pct}%` left; whisper-ghost `Avg | Spike` right.
-    let mut hdr_left = row()
-        .gap(6.0)
-        .items_center()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .clip_soft(0.0)
-        .child(nowrap_ltr("Stages", typo::SECTION_TITLE, theme.text_muted).shrink_by(0.0));
-    if wf.has_data {
-        let total_lbl = format!("{} ms", format_1(Some(wf.total_ms)));
-        let pct_color = if wf.budget_pct > 100 {
-            theme.vermilion
-        } else {
-            theme.text_faint
-        };
-        hdr_left = hdr_left
-            .child(nowrap_ltr(total_lbl, typo::META_MED, theme.text_chrome).shrink_by(0.0))
-            .child(
-                nowrap_ltr(format!("· {}%", wf.budget_pct), typo::MICRO, pct_color).shrink_by(0.0),
-            );
-    }
-
-    let mut hdr_right = row()
-        .gap(2.0)
-        .items_center()
-        .shrink_by(0.0)
-        .child(ghost_button(
-            &[key_prefix, "-avg"].concat(),
-            ctx,
-            "Avg",
-            "Average stage durations",
-            "Rolling mean stage durations",
-            Some(mode == StageMode::Avg),
-            None,
-            PerfAction::SetStageMode(StageMode::Avg),
-        ))
-        .child(ghost_button(
-            &[key_prefix, "-spike"].concat(),
-            ctx,
-            "Spike",
-            "Spike stage durations",
-            "Worst captured frame stage breakdown",
-            Some(mode == StageMode::Spike),
-            None,
-            PerfAction::SetStageMode(StageMode::Spike),
-        ));
-    if trailing_reserve > 0.0 {
-        hdr_right = hdr_right.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
-    }
-
-    let header = row()
-        .key([key_prefix, "-shdr"].concat())
-        .w_full()
-        .h(25.0)
-        .px(12.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
-        .shrink_by(0.0)
-        .child(hdr_left)
-        .child(hdr_right);
-
-    // Body: Axis + 6 chronological waterfall rows (+ optional Unattr hatch) + continuous vertical
-    // dashed vsync hairline + inline `↳` top host span row(s).
     let wf_digest = hash_waterfall(&wf);
     let spans_digest = hash_spans(ctx.resolved_spans);
-    let body_h_px = avail_body_h.round() as i32;
-    let body_ver = (
-        mode,
-        wf_digest,
-        track_w.round() as i32,
-        body_h_px,
-        max_host_spans,
-        ctx.has_host_span_table,
-        spans_digest,
-        ctx.host_spans_top_system,
-        *theme,
-    );
-    let body_key = [key_prefix, "-sbody"].concat();
-    let body = rune::memo(body_key.clone(), body_ver, || {
-        let inner = if !wf.has_data {
-            let empty = if mode == StageMode::Spike {
-                "No spike breakdown yet"
-            } else {
-                "Waiting for stage samples"
-            };
-            col().w_full().grow(1.0).center().child(nowrap_ltr(
-                empty,
-                typo::MICRO,
-                theme.text_faint,
-            ))
-        } else {
-            render_waterfall_body(
-                key_prefix,
-                &wf,
-                track_w,
-                avail_body_h,
-                ctx.resolved_spans,
-                ctx.host_spans_top_system,
-                ctx.has_host_span_table,
-                max_host_spans,
-                theme,
-            )
-        };
-        let pad_y = if avail_body_h < 104.0 { 2.0 } else { 3.0 };
-        col()
-            .key(body_key)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .px(12.0)
-            .py(pad_y)
-            .justify_center()
-            .child(inner)
-    });
-
-    // Footer (24 pt): `Memo {memo}% · Paint {paint}% · App {app}%` with exact hits/total tooltips.
-    let caches_ver = (
+    let memo_cache = (
         format_cache_pct_key(w.caches.memo),
         w.caches.memo.hits,
         w.caches.memo.misses,
+    );
+    let paint_cache = (
         format_cache_pct_key(w.caches.paint),
         w.caches.paint.hits,
         w.caches.paint.misses,
+    );
+    let app_cache = (
         format_cache_pct_key(w.caches.app),
         w.caches.app.hits,
         w.caches.app.misses,
-        *theme,
     );
-    let footer = rune::memo([key_prefix, "-caches"].concat(), caches_ver, || {
-        let (memo_s, memo_cold) = format_cache_whole(w.caches.memo);
-        let (paint_s, paint_cold) = format_cache_whole(w.caches.paint);
-        let (app_s, app_cold) = format_cache_whole(w.caches.app);
-        let item = |key: String, lbl: &'static str, val: String, cold: bool, tip: String| {
-            row()
-                .key(key)
-                .gap(4.0)
-                .items_center()
-                .shrink_by(0.0)
-                .help(tip)
-                .help_delay(0.0)
-                .help_side(Side::Top)
-                .child(nowrap_ltr(lbl, typo::MICRO, theme.text_faint))
-                .child(nowrap_ltr(
-                    val,
-                    typo::META_MED,
-                    if cold { theme.amber } else { theme.text_chrome },
-                ))
-        };
-        row()
-            .key([key_prefix, "-caches"].concat())
+    let stages_ver = StageColKey {
+        theme: *theme,
+        layout,
+        mode,
+        col_w_bits: f32_canon_bits(col_w),
+        body_h_bits: f32_canon_bits(avail_body_h),
+        trailing_reserve_bits: f32_canon_bits(trailing_reserve.max(0.0)),
+        max_host_spans,
+        wf_digest,
+        has_host_span_table: ctx.has_host_span_table,
+        spans_digest,
+        top_system: ctx.host_spans_top_system,
+        memo_cache,
+        paint_cache,
+        app_cache,
+    };
+
+    rune::memo(stages_key, stages_ver, || {
+        // Header (25 pt): `Stages  {total:.1} ms · {budget_pct}%` left; whisper-ghost `Avg | Spike` right.
+        let mut hdr_left = row()
+            .gap(6.0)
+            .items_center()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .clip_soft(0.0)
+            .child(nowrap_ltr("Stages", typo::SECTION_TITLE, theme.text_muted).shrink_by(0.0));
+        if wf.has_data {
+            let total_lbl = format!("{} ms", format_1(Some(wf.total_ms)));
+            let pct_color = if wf.budget_pct > 100 {
+                theme.vermilion
+            } else {
+                theme.text_faint
+            };
+            hdr_left = hdr_left
+                .child(nowrap_ltr(total_lbl, typo::META_MED, theme.text_chrome).shrink_by(0.0))
+                .child(
+                    nowrap_ltr(format!("· {}%", wf.budget_pct), typo::MICRO, pct_color)
+                        .shrink_by(0.0),
+                );
+        }
+
+        let mut hdr_right = row()
+            .gap(2.0)
+            .items_center()
+            .shrink_by(0.0)
+            .child(ghost_button(
+                &[key_prefix, "-avg"].concat(),
+                ctx,
+                "Avg",
+                "Average stage durations",
+                "Rolling mean stage durations",
+                Some(mode == StageMode::Avg),
+                None,
+                PerfAction::SetStageMode(StageMode::Avg),
+            ))
+            .child(ghost_button(
+                &[key_prefix, "-spike"].concat(),
+                ctx,
+                "Spike",
+                "Spike stage durations",
+                "Worst captured frame stage breakdown",
+                Some(mode == StageMode::Spike),
+                None,
+                PerfAction::SetStageMode(StageMode::Spike),
+            ));
+        if trailing_reserve > 0.0 {
+            hdr_right = hdr_right.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
+        }
+
+        let header = row()
+            .key([key_prefix, "-shdr"].concat())
             .w_full()
-            .h(24.0)
+            .h(25.0)
             .px(12.0)
             .items_center()
             .justify_between()
             .gap(6.0)
             .shrink_by(0.0)
-            .clip_soft(0.0)
-            .child(item(
-                [key_prefix, "-cm"].concat(),
-                "Memo",
-                memo_s,
-                memo_cold,
-                format_cache_tooltip("View memo cache", w.caches.memo),
-            ))
-            .child(item(
-                [key_prefix, "-cp"].concat(),
-                "Paint",
-                paint_s,
-                paint_cold,
-                format_cache_tooltip("PaintKeep cache", w.caches.paint),
-            ))
-            .child(item(
-                [key_prefix, "-ca"].concat(),
-                "App",
-                app_s,
-                app_cold,
-                format_cache_tooltip("App cache", w.caches.app),
-            ))
-    });
+            .child(hdr_left)
+            .child(hdr_right);
 
-    col()
-        .key([key_prefix, "-stages"].concat())
-        .w_full()
-        .h_full()
-        .pt(3.0)
-        .child(header)
-        .child(body)
-        .child(h_rule(&[key_prefix, "-cr"].concat(), theme))
-        .child(footer)
+        // Body: Axis + 6 chronological waterfall rows (+ optional Unattr hatch) + continuous vertical
+        // dashed vsync hairline + inline `↳` top host span row(s).
+        let body_ver = (
+            mode,
+            wf_digest,
+            f32_canon_bits(track_w),
+            f32_canon_bits(avail_body_h),
+            max_host_spans,
+            ctx.has_host_span_table,
+            spans_digest,
+            ctx.host_spans_top_system,
+            *theme,
+        );
+        let body = rune::memo(body_key, body_ver, || {
+            let inner = if !wf.has_data {
+                let empty = if mode == StageMode::Spike {
+                    "No spike breakdown yet"
+                } else {
+                    "Waiting for stage samples"
+                };
+                col().w_full().grow(1.0).center().child(nowrap_ltr(
+                    empty,
+                    typo::MICRO,
+                    theme.text_faint,
+                ))
+            } else {
+                render_waterfall_body(
+                    key_prefix,
+                    &wf,
+                    track_w,
+                    avail_body_h,
+                    ctx.resolved_spans,
+                    ctx.host_spans_top_system,
+                    ctx.has_host_span_table,
+                    max_host_spans,
+                    theme,
+                )
+            };
+            let pad_y = if avail_body_h < 104.0 { 2.0 } else { 3.0 };
+            col()
+                .key(body_key)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .py(pad_y)
+                .justify_center()
+                .child(inner)
+        });
+
+        // Footer (24 pt): `Memo {memo}% · Paint {paint}% · App {app}%` with exact hits/total tooltips.
+        let caches_ver = (memo_cache, paint_cache, app_cache, *theme);
+        let footer = rune::memo(caches_key, caches_ver, || {
+            let (memo_s, memo_cold) = format_cache_whole(w.caches.memo);
+            let (paint_s, paint_cold) = format_cache_whole(w.caches.paint);
+            let (app_s, app_cold) = format_cache_whole(w.caches.app);
+            let item = |key: String, lbl: &'static str, val: String, cold: bool, tip: String| {
+                row()
+                    .key(key)
+                    .gap(4.0)
+                    .items_center()
+                    .shrink_by(0.0)
+                    .help(tip)
+                    .help_delay(0.0)
+                    .help_side(Side::Top)
+                    .child(nowrap_ltr(lbl, typo::MICRO, theme.text_faint))
+                    .child(nowrap_ltr(
+                        val,
+                        typo::META_MED,
+                        if cold { theme.amber } else { theme.text_chrome },
+                    ))
+            };
+            row()
+                .key(caches_key)
+                .w_full()
+                .h(24.0)
+                .px(12.0)
+                .items_center()
+                .justify_between()
+                .gap(6.0)
+                .shrink_by(0.0)
+                .clip_soft(0.0)
+                .child(item(
+                    [key_prefix, "-cm"].concat(),
+                    "Memo",
+                    memo_s,
+                    memo_cold,
+                    format_cache_tooltip("View memo cache", w.caches.memo),
+                ))
+                .child(item(
+                    [key_prefix, "-cp"].concat(),
+                    "Paint",
+                    paint_s,
+                    paint_cold,
+                    format_cache_tooltip("PaintKeep cache", w.caches.paint),
+                ))
+                .child(item(
+                    [key_prefix, "-ca"].concat(),
+                    "App",
+                    app_s,
+                    app_cold,
+                    format_cache_tooltip("App cache", w.caches.app),
+                ))
+        });
+
+        col()
+            .key(stages_key)
+            .w_full()
+            .h_full()
+            .pt(3.0)
+            .child(header)
+            .child(body)
+            .child(h_rule(&[key_prefix, "-cr"].concat(), theme))
+            .child(footer)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

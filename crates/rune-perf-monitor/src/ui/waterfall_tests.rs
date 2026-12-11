@@ -966,3 +966,186 @@ fn charts_build_for_all_kinds_themes_and_edge_sizes() {
         }
     }
 }
+
+#[test]
+fn bottom_full_win_rev_only_update_hits_memory_memo_and_invalidates_on_col3_inputs() {
+    struct Col3Harness {
+        panel: PerfPanelState,
+        theme: PerfTheme,
+        export_busy: bool,
+    }
+
+    let base = launch_origin();
+    let mut feed = PerfProcessFeed::manual().with_origin(base);
+    assert!(feed.push_sample(mem_sample(base, 140, 64)));
+
+    let mut panel = PerfPanelState::default()
+        .with_origin(base)
+        .with_layout(PerfLayout::BottomFull);
+    let _out = panel.show(&mut feed, base, 0.0);
+    push_drawn_with_stage(&panel, at_ms(base, 100), 1, FrameStage::Paint, 3.0);
+    let out1 = panel.poll_with_clock(&mut feed, at_ms(base, 300), 0.3, true);
+    assert!(out1.changed);
+    let snap1 = panel.snapshot().unwrap();
+    let (win_rev_1, proc_rev_1) = (snap1.window.revision, snap1.process.revision);
+
+    let mut rt = Runtime::new(
+        Col3Harness {
+            panel,
+            theme: PerfTheme::dark(),
+            export_busy: false,
+        },
+        |h: &Col3Harness, cx: &mut Cx<Col3Harness>| {
+            let gauges = [PerfByteGauge::new("gpu.logical", 18_600_000)];
+            col().w_full().h_full().child(
+                PerfPanel::new(&h.panel)
+                    .theme(h.theme)
+                    .export_busy(h.export_busy)
+                    .display_hz(165.0)
+                    .attribution(PerfAttribution {
+                        spans: &[],
+                        gauges: &gauges,
+                    })
+                    .view(cx, |_, _, _| {}),
+            )
+        },
+        (1_280.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    // Disable debug stale-reuse probe while counting true cache misses.
+    rt.verify_memos(rune::memo::MemoVerifyMode::OFF);
+    let b0 = super::memory_section::memory_col_builds();
+    rt.frame(0.0);
+    let b1 = super::memory_section::memory_col_builds();
+    assert_eq!(b1, b0 + 1, "initial BottomFull render builds Col 3 once");
+    let elems1 = rt.elements();
+    let mem_memo_1 = elem_by_key(&elems1, "bf-memory").memo.clone();
+    assert_eq!(
+        mem_memo_1.as_ref().map(|(id, _)| id.as_str()),
+        Some("bf-memory")
+    );
+    assert_eq!(
+        elem_by_key(&elems1, "bf-frame")
+            .memo
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+        Some("bf-frame")
+    );
+    assert_eq!(
+        elem_by_key(&elems1, "bf-stages")
+            .memo
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+        Some("bf-stages")
+    );
+
+    // 1. win_rev-only update (proc_rev unchanged): Col 3 hits its cached memo without rebuilding.
+    push_drawn_with_stage(
+        &rt.state.panel,
+        at_ms(base, 1_350),
+        2,
+        FrameStage::View,
+        7.5,
+    );
+    let out2 = rt
+        .state
+        .panel
+        .poll_with_clock(&mut feed, at_ms(base, 1_400), 1.4, true);
+    assert!(out2.changed);
+    let snap2 = rt.state.panel.snapshot().unwrap();
+    assert!(snap2.window.revision > win_rev_1);
+    assert_eq!(snap2.process.revision, proc_rev_1);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        super::memory_section::memory_col_builds(),
+        b1,
+        "win_rev-only update must hit cached Col 3 memo without rebuilding"
+    );
+    assert_eq!(
+        elem_by_key(&rt.elements(), "bf-memory").memo,
+        mem_memo_1,
+        "Col 3 memo version must stay identical across win_rev-only update"
+    );
+
+    // 2. proc_rev update invalidates Col 3 immediately.
+    assert!(feed.push_sample(mem_sample(at_ms(base, 2_400), 176, 80)));
+    let out3 = rt
+        .state
+        .panel
+        .poll_with_clock(&mut feed, at_ms(base, 2_500), 2.5, true);
+    assert!(out3.changed);
+    assert!(rt.state.panel.snapshot().unwrap().process.revision > proc_rev_1);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        super::memory_section::memory_col_builds(),
+        b1 + 1,
+        "proc_rev update must invalidate Col 3"
+    );
+    let mem_memo_proc = elem_by_key(&rt.elements(), "bf-memory").memo.clone();
+    assert_ne!(mem_memo_proc, mem_memo_1);
+
+    // 3. export_busy toggle invalidates Col 3 (and updates pinned export button disabled state).
+    rt.state.export_busy = true;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        super::memory_section::memory_col_builds(),
+        b1 + 2,
+        "export_busy change must invalidate Col 3"
+    );
+    let elems_busy = rt.elements();
+    assert!(elem_by_key(&elems_busy, "ctl-export").disabled);
+    assert_ne!(elem_by_key(&elems_busy, "bf-memory").memo, mem_memo_proc);
+
+    // 4. theme change invalidates Col 3 immediately.
+    rt.state.theme = PerfTheme::light();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        super::memory_section::memory_col_builds(),
+        b1 + 3,
+        "theme change must invalidate Col 3"
+    );
+
+    // 5. layout change (BottomFull -> RightFull) invalidates Col 3 immediately.
+    rt.state.panel.set_layout(PerfLayout::RightFull);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        super::memory_section::memory_col_builds(),
+        b1 + 4,
+        "layout change must invalidate Col 3"
+    );
+    let elems_rf = rt.elements();
+    assert_eq!(
+        elem_by_key(&elems_rf, "rf-memory")
+            .memo
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+        Some("rf-memory")
+    );
+
+    // 6. Strict memo verification confirms zero stale reuse across another win_rev-only tick.
+    rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
+    rt.state.panel.set_layout(PerfLayout::BottomFull);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    push_drawn_with_stage(
+        &rt.state.panel,
+        at_ms(base, 3_550),
+        3,
+        FrameStage::Layout,
+        2.4,
+    );
+    let out4 = rt
+        .state
+        .panel
+        .poll_with_clock(&mut feed, at_ms(base, 3_600), 3.6, true);
+    assert!(out4.changed);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stale_memo_reuses().is_empty());
+    rt.state.panel.close();
+}

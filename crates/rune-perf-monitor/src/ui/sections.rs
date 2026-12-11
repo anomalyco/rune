@@ -5,20 +5,81 @@
 use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind};
+use crate::ui::dock::PerfLayout;
 use crate::ui::format::{format_1, format_1_key, format_bin_short};
-use crate::ui::pace::{render_pace_cluster, render_renderer_chip};
+use crate::ui::pace::{PaceTier, render_pace_cluster, render_renderer_chip};
 use crate::ui::ring::base_ceil_for_budget;
 use crate::ui::snapshot::BinMetrics;
-use crate::ui::theme::typo;
+use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{
-    PanelViewCtx, chart_el, chart_tray, f32_canon_bits, frame_footer_controls, h_rule, sep_dot,
+    PanelViewCtx, chart_el, chart_tray, f32_canon_bits, f64_canon_bits, frame_footer_controls,
+    h_rule, sep_dot,
 };
+use crate::{Activity, Capture};
 
 #[inline]
 fn bin_key(bin: Option<BinMetrics>) -> Option<(u64, bool)> {
     let b = bin.filter(|b| b.lower_ms.is_finite())?;
     let lower = if b.lower_ms == 0.0 { 0.0 } else { b.lower_ms };
     Some((lower.to_bits(), b.upper_exclusive_ms.is_none()))
+}
+
+#[inline]
+fn activity_key(activity: Activity) -> (u8, u64) {
+    match activity {
+        Activity::Rest => (0, 0),
+        Activity::Idle => (1, 0),
+        Activity::Active { drawn_hz } if drawn_hz.is_finite() => {
+            (2, drawn_hz.round().max(0.0) as u64)
+        }
+        Activity::Active { .. } => (3, 0),
+        Activity::PhantomWake { unchanged_hz } if unchanged_hz.is_finite() => {
+            (4, unchanged_hz.round().max(0.0) as u64)
+        }
+        Activity::PhantomWake { .. } => (5, 0),
+        Activity::Unknown => (6, 0),
+    }
+}
+
+#[inline]
+const fn capture_key(capture: Capture) -> u8 {
+    match capture {
+        Capture::Live => 0,
+        Capture::ArmedTrigger => 1,
+        Capture::Frozen => 2,
+    }
+}
+
+#[derive(Hash)]
+struct FrameColKey {
+    theme: PerfTheme,
+    layout: PerfLayout,
+    col_w_bits: u32,
+    tray_h_bits: u32,
+    trailing_reserve_bits: u32,
+    observer_id: usize,
+    live_bars: bool,
+    static_rev: (u64, u64),
+    pace_target_hz: u32,
+    pace_hz: u32,
+    pace_tier: PaceTier,
+    vsync_bits: u64,
+    pace_p95_present: bool,
+    pace_p95_key: u64,
+    activity: (u8, u64),
+    breaches: usize,
+    capture: u8,
+    renderer: rune::RendererKind,
+    ceil_bits: u32,
+    budget_bits: u32,
+    p50: Option<(u64, bool)>,
+    p95: Option<(u64, bool)>,
+    p99: Option<(u64, bool)>,
+    p995: Option<(u64, bool)>,
+    max_key: u64,
+    input_present: bool,
+    input_key: u64,
+    show_input: bool,
 }
 
 /// No-wrap left-to-right text in `font` and `color`.
@@ -39,15 +100,19 @@ pub(crate) fn right_cell(w: f32, child: El) -> El {
         .child(child)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_frame_section<S: 'static>(
     ctx: &PanelViewCtx<'_, S>,
-    key_prefix: &str,
+    layout: PerfLayout,
     col_w: f32,
     tray_h: f32,
-    stacked: bool,
     trailing_reserve: f32,
 ) -> El {
+    let stacked = layout.is_right();
+    let (key_prefix, frame_key, tray_key, qfoot_key) = if stacked {
+        ("rf", "rf-frame", "rf-hist-tray", "rf-qfoot")
+    } else {
+        ("bf", "bf-frame", "bf-hist-tray", "bf-qfoot")
+    };
     let theme = &ctx.theme;
     let w = &ctx.snapshot.window;
     let l = &w.latency;
@@ -57,232 +122,275 @@ pub(crate) fn render_frame_section<S: 'static>(
         .max(base_ceil_for_budget(ctx.budget_ms));
     let exact_tray_h = tray_h.round().max(48.0);
     let inner_w = (col_w - 24.0).max(120.0);
-
-    // Header (25 pt): `Frame` + contiguous pace cluster left; neutral `[GPU]`/`[CPU]` chip right.
-    let show_title = !stacked || (inner_w - trailing_reserve) >= 135.0;
-    let show_notes = (inner_w - trailing_reserve) >= 165.0;
-    let mut hdr_left = row()
-        .gap(7.0)
-        .items_center()
-        .shrink()
-        .min_w(0.0)
-        .clip_soft(0.0);
-    if show_title {
-        hdr_left = hdr_left.child(ltr("Frame", typo::SECTION_TITLE, theme.text_muted));
-    }
-    hdr_left = hdr_left.child(render_pace_cluster(
-        key_prefix, ctx.pace, w.activity, l.breaches, w.capture, theme, stacked, show_notes,
-    ));
-
-    let mut hdr_right = row()
-        .gap(4.0)
-        .items_center()
-        .shrink_by(0.0)
-        .child(render_renderer_chip(
-            &[key_prefix, "-renderer"].concat(),
-            ctx.renderer_kind,
-            theme,
-        ));
-    if trailing_reserve > 0.0 {
-        hdr_right = hdr_right.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
-    }
-
-    let header = row()
-        .key([key_prefix, "-hdr"].concat())
-        .w_full()
-        .h(25.0)
-        .px(12.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
-        .shrink_by(0.0)
-        .child(hdr_left)
-        .child(hdr_right);
-
-    // Body: clean recessed Histogram tray (ZERO dot grid, horizontal dashed vsync line, subtle top-right vsync cap).
     let static_rev = if ctx.live_bars {
         (0, 0)
     } else {
         (ctx.pub_rev, w.revision)
     };
-    let hist_ver = (
-        ctx.observer.identity(),
-        ctx.live_bars,
-        static_rev,
-        f32_canon_bits(ceil),
-        f32_canon_bits(ctx.budget_ms),
-        format_1_key(Some(vsync_ms)),
-        ctx.pace.target_hz,
-        exact_tray_h as i32,
-        *theme,
-    );
-    let tray_key = [key_prefix, "-hist-tray"].concat();
-    let hist_tray = rune::memo(tray_key.clone(), hist_ver, || {
-        let hist_opts = ChartOpts {
-            ceil_ms: (!ctx.live_bars).then_some(ceil),
-            ..ChartOpts::default()
-        };
-        let inner_h = (exact_tray_h - 6.0).max(16.0);
-        let pad_top = 3.0f32.min(inner_h * 0.25);
-        let plot_h = if inner_h >= 14.0 {
-            inner_h - 4.0
-        } else {
-            (inner_h - pad_top - 1.0).max(1.0)
-        };
-        let y_budget = (pad_top + plot_h * (1.0 - (ctx.budget_ms / ceil).clamp(0.0, 1.0)))
-            .clamp(0.0, (inner_h - 1.0).max(0.0));
-        let cap_top = if y_budget >= 15.0 {
-            (y_budget - 14.0).min((inner_h - 14.0).max(0.0))
-        } else {
-            (y_budget + 2.0).min((inner_h - 14.0).max(0.0))
-        };
-        let vsync_cap = format!("{} ms", format_1(Some(vsync_ms)));
-        // Anchor directly beside the dashed vsync line inside an opaque surface_1 pill so the
-        // horizontal p99.5 polyline never slashes through the caption text.
-        let cap_overlay = row()
-            .key([key_prefix, "-vsync-cap"].concat())
-            .pin(None, Some(cap_top), Some(4.0), None)
-            .h(13.0)
-            .px(3.5)
-            .radius(3.0)
-            .fill(theme.surface_1)
-            .items_center()
-            .child(ltr(vsync_cap, typo::AXIS, theme.text_faint));
-        let chart_box = el()
-            .w_full()
-            .h_full()
-            .child(chart_el(
-                &[key_prefix, "-hist"].concat(),
-                ctx,
-                PerfChartKind::Histogram,
-                hist_opts,
-            ))
-            .child(cap_overlay);
-        chart_tray(&tray_key, theme, 5.0, 3.0, chart_box)
-            .w_full()
-            .h(exact_tray_h)
-            .help(format!(
-                "Frame work time vs {} ms vsync ({} Hz) · bars above vsync highlighted",
-                format_1(Some(vsync_ms)),
-                ctx.pace.target_hz,
-            ))
-            .help_delay(0.0)
-            .help_side(Side::Top)
-    });
-
-    let body = col()
-        .key([key_prefix, "-fbody"].concat())
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .px(12.0)
-        .pt(3.0)
-        .pb(4.0)
-        .justify_center()
-        .child(hist_tray);
-
-    // Footer (24 pt): `p50 {p50} · p95 {p95} · p99.5 {p995}` (+ `In {input}` when wide) left;
-    // three crisp 20×20 pt icon buttons right (Auto-freeze, Clear, Copy).
     let input_ms = w
         .input_to_frame_p95_ms
         .filter(|v| v.is_finite())
         .or_else(|| w.latest_input_ms.filter(|v| v.is_finite()));
     let show_input = !stacked && inner_w >= 310.0 && input_ms.is_some();
-    let q_ver = (
+    let (p50_k, p95_k, p99_k, p995_k) = (
         bin_key(l.p50),
         bin_key(l.p95),
         bin_key(l.p99),
         bin_key(l.p995),
-        format_1_key(l.max_ms),
-        format_1_key(input_ms),
-        vsync_ms.to_bits(),
-        show_input,
-        *theme,
     );
-    let quantiles = rune::memo([key_prefix, "-qfoot"].concat(), q_ver, || {
-        let p50_s = format_bin_short(l.p50, vsync_ms);
-        let p95_s = format_bin_short(l.p95, vsync_ms);
-        let p99_s = format_bin_short(l.p99, vsync_ms);
-        let p995_s = format_bin_short(l.p995, vsync_ms);
-        let max_s = format_1(l.max_ms);
-        let in_tip = match input_ms {
-            Some(v) => format!("{} ms", format_1(Some(v))),
-            None => "—".to_owned(),
-        };
-        let tip = format!(
-            "Frame work & input latency · p50 {p50_s} ms · p95 {p95_s} ms · p99 {p99_s} ms · p99.5 {p995_s} ms · Max {max_s} ms · Input {in_tip}"
-        );
-        let pair = |key: String, lbl: &'static str, val: String, val_color: Color| {
-            row()
-                .key(key)
-                .gap(3.0)
-                .items_center()
-                .shrink_by(0.0)
-                .child(ltr(lbl, typo::MICRO, theme.text_faint))
-                .child(ltr(val, typo::META_MED, val_color))
-        };
-        let mut q = row()
-            .key([key_prefix, "-qfoot"].concat())
-            .gap(5.0)
+    let max_key = format_1_key(l.max_ms);
+    let input_key = format_1_key(input_ms);
+    let vsync_bits = f64_canon_bits(vsync_ms);
+
+    let frame_ver = FrameColKey {
+        theme: *theme,
+        layout,
+        col_w_bits: f32_canon_bits(col_w),
+        tray_h_bits: f32_canon_bits(exact_tray_h),
+        trailing_reserve_bits: f32_canon_bits(trailing_reserve.max(0.0)),
+        observer_id: ctx.observer.identity(),
+        live_bars: ctx.live_bars,
+        static_rev,
+        pace_target_hz: ctx.pace.target_hz,
+        pace_hz: ctx.pace.pace_hz,
+        pace_tier: ctx.pace.tier,
+        vsync_bits,
+        pace_p95_present: ctx.pace.p95_ms.is_some(),
+        pace_p95_key: format_1_key(ctx.pace.p95_ms),
+        activity: activity_key(w.activity),
+        breaches: l.breaches,
+        capture: capture_key(w.capture),
+        renderer: ctx.renderer_kind,
+        ceil_bits: f32_canon_bits(ceil),
+        budget_bits: f32_canon_bits(ctx.budget_ms),
+        p50: p50_k,
+        p95: p95_k,
+        p99: p99_k,
+        p995: p995_k,
+        max_key,
+        input_present: input_ms.is_some(),
+        input_key,
+        show_input,
+    };
+
+    rune::memo(frame_key, frame_ver, || {
+        // Header (25 pt): `Frame` + contiguous pace cluster left; neutral `[GPU]`/`[CPU]` chip right.
+        let show_title = !stacked || (inner_w - trailing_reserve) >= 135.0;
+        let show_notes = (inner_w - trailing_reserve) >= 165.0;
+        let mut hdr_left = row()
+            .gap(7.0)
             .items_center()
             .shrink()
             .min_w(0.0)
-            .clip_soft(0.0)
-            .help(tip)
-            .help_delay(0.0)
-            .help_side(Side::Top)
-            .child(pair(
-                [key_prefix, "-p50"].concat(),
-                "p50",
-                p50_s,
-                theme.text_chrome,
-            ))
-            .child(sep_dot(&[key_prefix, "-qs1"].concat(), theme))
-            .child(pair(
-                [key_prefix, "-p95"].concat(),
-                "p95",
-                p95_s,
-                theme.text_chrome,
-            ))
-            .child(sep_dot(&[key_prefix, "-qs2"].concat(), theme))
-            .child(pair(
-                [key_prefix, "-p995"].concat(),
-                "p99.5",
-                p995_s,
-                theme.text_chrome,
-            ));
-        if show_input && let Some(v) = input_ms {
-            q = q
-                .child(sep_dot(&[key_prefix, "-qs3"].concat(), theme))
-                .child(pair(
-                    [key_prefix, "-qin"].concat(),
-                    "In",
-                    format_1(Some(v)),
-                    theme.text_muted,
-                ));
+            .clip_soft(0.0);
+        if show_title {
+            hdr_left = hdr_left.child(ltr("Frame", typo::SECTION_TITLE, theme.text_muted));
         }
-        q
-    });
+        hdr_left = hdr_left.child(render_pace_cluster(
+            key_prefix, ctx.pace, w.activity, l.breaches, w.capture, theme, stacked, show_notes,
+        ));
 
-    let footer = row()
-        .key([key_prefix, "-ffoot"].concat())
-        .w_full()
-        .h(24.0)
-        .px(12.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
-        .shrink_by(0.0)
-        .child(quantiles)
-        .child(frame_footer_controls(ctx, w.capture));
+        let mut hdr_right =
+            row()
+                .gap(4.0)
+                .items_center()
+                .shrink_by(0.0)
+                .child(render_renderer_chip(
+                    &[key_prefix, "-renderer"].concat(),
+                    ctx.renderer_kind,
+                    theme,
+                ));
+        if trailing_reserve > 0.0 {
+            hdr_right = hdr_right.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
+        }
 
-    col()
-        .key([key_prefix, "-frame"].concat())
-        .w_full()
-        .h_full()
-        .pt(3.0)
-        .child(header)
-        .child(body)
-        .child(h_rule(&[key_prefix, "-frule"].concat(), theme))
-        .child(footer)
+        let header = row()
+            .key([key_prefix, "-hdr"].concat())
+            .w_full()
+            .h(25.0)
+            .px(12.0)
+            .items_center()
+            .justify_between()
+            .gap(6.0)
+            .shrink_by(0.0)
+            .child(hdr_left)
+            .child(hdr_right);
+
+        // Body: clean recessed Histogram tray (ZERO dot grid, horizontal dashed vsync line, subtle top-right vsync cap).
+        let hist_ver = (
+            ctx.observer.identity(),
+            ctx.live_bars,
+            static_rev,
+            f32_canon_bits(ceil),
+            f32_canon_bits(ctx.budget_ms),
+            format_1_key(Some(vsync_ms)),
+            ctx.pace.target_hz,
+            exact_tray_h as i32,
+            *theme,
+        );
+        let hist_tray = rune::memo(tray_key, hist_ver, || {
+            let hist_opts = ChartOpts {
+                ceil_ms: (!ctx.live_bars).then_some(ceil),
+                ..ChartOpts::default()
+            };
+            let inner_h = (exact_tray_h - 6.0).max(16.0);
+            let pad_top = 3.0f32.min(inner_h * 0.25);
+            let plot_h = if inner_h >= 14.0 {
+                inner_h - 4.0
+            } else {
+                (inner_h - pad_top - 1.0).max(1.0)
+            };
+            let y_budget = (pad_top + plot_h * (1.0 - (ctx.budget_ms / ceil).clamp(0.0, 1.0)))
+                .clamp(0.0, (inner_h - 1.0).max(0.0));
+            let cap_top = if y_budget >= 15.0 {
+                (y_budget - 14.0).min((inner_h - 14.0).max(0.0))
+            } else {
+                (y_budget + 2.0).min((inner_h - 14.0).max(0.0))
+            };
+            let vsync_cap = format!("{} ms", format_1(Some(vsync_ms)));
+            // Anchor directly beside the dashed vsync line inside an opaque surface_1 pill so the
+            // horizontal p99.5 polyline never slashes through the caption text.
+            let cap_overlay = row()
+                .key([key_prefix, "-vsync-cap"].concat())
+                .pin(None, Some(cap_top), Some(4.0), None)
+                .h(13.0)
+                .px(3.5)
+                .radius(3.0)
+                .fill(theme.surface_1)
+                .items_center()
+                .child(ltr(vsync_cap, typo::AXIS, theme.text_faint));
+            let chart_box = el()
+                .w_full()
+                .h_full()
+                .child(chart_el(
+                    &[key_prefix, "-hist"].concat(),
+                    ctx,
+                    PerfChartKind::Histogram,
+                    hist_opts,
+                ))
+                .child(cap_overlay);
+            chart_tray(tray_key, theme, 5.0, 3.0, chart_box)
+                .w_full()
+                .h(exact_tray_h)
+                .help(format!(
+                    "Frame work time vs {} ms vsync ({} Hz) · bars above vsync highlighted",
+                    format_1(Some(vsync_ms)),
+                    ctx.pace.target_hz,
+                ))
+                .help_delay(0.0)
+                .help_side(Side::Top)
+        });
+
+        let body = col()
+            .key([key_prefix, "-fbody"].concat())
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(12.0)
+            .pt(3.0)
+            .pb(4.0)
+            .justify_center()
+            .child(hist_tray);
+
+        // Footer (24 pt): `p50 {p50} · p95 {p95} · p99.5 {p995}` (+ `In {input}` when wide) left;
+        // three crisp 20×20 pt icon buttons right (Auto-freeze, Clear, Copy).
+        let q_ver = (
+            p50_k,
+            p95_k,
+            p99_k,
+            p995_k,
+            max_key,
+            input_ms.is_some(),
+            input_key,
+            vsync_bits,
+            show_input,
+            *theme,
+        );
+        let quantiles = rune::memo(qfoot_key, q_ver, || {
+            let p50_s = format_bin_short(l.p50, vsync_ms);
+            let p95_s = format_bin_short(l.p95, vsync_ms);
+            let p99_s = format_bin_short(l.p99, vsync_ms);
+            let p995_s = format_bin_short(l.p995, vsync_ms);
+            let max_s = format_1(l.max_ms);
+            let in_tip = match input_ms {
+                Some(v) => format!("{} ms", format_1(Some(v))),
+                None => "—".to_owned(),
+            };
+            let tip = format!(
+                "Frame work & input latency · p50 {p50_s} ms · p95 {p95_s} ms · p99 {p99_s} ms · p99.5 {p995_s} ms · Max {max_s} ms · Input {in_tip}"
+            );
+            let pair = |key: String, lbl: &'static str, val: String, val_color: Color| {
+                row()
+                    .key(key)
+                    .gap(3.0)
+                    .items_center()
+                    .shrink_by(0.0)
+                    .child(ltr(lbl, typo::MICRO, theme.text_faint))
+                    .child(ltr(val, typo::META_MED, val_color))
+            };
+            let mut q = row()
+                .key(qfoot_key)
+                .gap(5.0)
+                .items_center()
+                .shrink()
+                .min_w(0.0)
+                .clip_soft(0.0)
+                .help(tip)
+                .help_delay(0.0)
+                .help_side(Side::Top)
+                .child(pair(
+                    [key_prefix, "-p50"].concat(),
+                    "p50",
+                    p50_s,
+                    theme.text_chrome,
+                ))
+                .child(sep_dot(&[key_prefix, "-qs1"].concat(), theme))
+                .child(pair(
+                    [key_prefix, "-p95"].concat(),
+                    "p95",
+                    p95_s,
+                    theme.text_chrome,
+                ))
+                .child(sep_dot(&[key_prefix, "-qs2"].concat(), theme))
+                .child(pair(
+                    [key_prefix, "-p995"].concat(),
+                    "p99.5",
+                    p995_s,
+                    theme.text_chrome,
+                ));
+            if show_input && let Some(v) = input_ms {
+                q = q
+                    .child(sep_dot(&[key_prefix, "-qs3"].concat(), theme))
+                    .child(pair(
+                        [key_prefix, "-qin"].concat(),
+                        "In",
+                        format_1(Some(v)),
+                        theme.text_muted,
+                    ));
+            }
+            q
+        });
+
+        let footer = row()
+            .key([key_prefix, "-ffoot"].concat())
+            .w_full()
+            .h(24.0)
+            .px(12.0)
+            .items_center()
+            .justify_between()
+            .gap(6.0)
+            .shrink_by(0.0)
+            .child(quantiles)
+            .child(frame_footer_controls(ctx, w.capture));
+
+        col()
+            .key(frame_key)
+            .w_full()
+            .h_full()
+            .pt(3.0)
+            .child(header)
+            .child(body)
+            .child(h_rule(&[key_prefix, "-frule"].concat(), theme))
+            .child(footer)
+    })
 }
