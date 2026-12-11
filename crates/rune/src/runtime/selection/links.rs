@@ -485,18 +485,39 @@ impl RuntimeCore {
         Some((self.tree.nodes[i].id, self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k))?))
     }
 
+    /// Link index of node `i` actively pressed by a pending touch contact still over that link.
+    fn touch_pressed_link_on(&self, i: usize) -> Option<usize> {
+        let path = &self.tree.nodes[i].path;
+        let k = self.pointer.press_held()
+            .filter(|h| h.touch && h.path == *path && h.inside() && !h.moved)
+            .and_then(|h| h.link)?;
+        let (fx, fy) = self.pointer.touch_pending_pos()?;
+        if !self.allowed(i) || self.subtree_exiting(i) { return None; }
+        let inside_hit = match self.has_node_hit_at(self.tree.nodes[i].id, fx, fy) {
+            Some(hit) => hit,
+            None if self.host.native_overlay => false,
+            None => true,
+        };
+        (inside_hit && self.link_at(i, fx, fy) == Some(k)).then_some(k)
+    }
+
     /// Which of node `i`'s links are hovered, pressed and keyboard-focused.
     pub(in crate::runtime) fn link_states(&self, i: usize) -> (Option<usize>, Option<usize>, Option<usize>) {
         let path = &self.tree.nodes[i].path;
         let hovered = self.pointer.pos.filter(|_| self.pointer.hovered.as_deref() == Some(path))
             .and_then(|(x, y)| self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k)));
-        let pressed = self.pointer.press_held().filter(|h| h.path == *path && h.inside() && !h.moved).and_then(|h| h.link).filter(|&k| hovered == Some(k));
+        let pressed = self.pointer.press_held()
+            .filter(|h| !h.touch && h.path == *path && h.inside() && !h.moved)
+            .and_then(|h| h.link)
+            .filter(|&k| hovered == Some(k))
+            .or_else(|| self.touch_pressed_link_on(i));
         let focused = self.edit.link_focus().filter(|_| self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(path));
         (hovered, pressed, focused)
     }
 
-    /// Up to two live `NodeId`s whose `link_fx` can be non-empty on this frame: the hovered
-    /// text-with-links node (subsuming any pressed link, since `pressed` requires `hovered`)
+    /// Up to two live `NodeId`s whose `link_fx` can be non-empty on this frame: the hovered or
+    /// touch-pressed text-with-links node (subsuming any mouse-pressed link, since mouse `pressed`
+    /// requires `hovered`, and mutually exclusive with touch press, since touch clears `hovered`)
     /// and the keyboard-focused text-with-links node.
     pub(in crate::runtime) fn active_link_nodes(&self) -> [Option<NodeId>; 2] {
         let link_id = |path: &str| {
@@ -504,11 +525,16 @@ impl RuntimeCore {
             self.tree.nodes[i].text().is_some_and(|t| !t.cold.links.is_empty()).then_some(self.tree.nodes[i].id)
         };
         let hovered = self.pointer.pos.and(self.pointer.hovered.as_deref()).and_then(link_id);
+        let pointer = hovered.or_else(|| {
+            self.pointer.press_held()
+                .filter(|h| h.touch && h.link.is_some() && h.inside() && !h.moved)
+                .and_then(|h| self.pointer.touch_pending_pos().and_then(|_| link_id(&h.path)))
+        });
         let focused = self.edit.link_focus()
             .filter(|_| self.kbd.focus.keyboard())
             .and_then(|_| self.kbd.focus.path())
             .and_then(link_id);
-        [hovered, focused.filter(|&id| Some(id) != hovered)]
+        [pointer, focused.filter(|&id| Some(id) != pointer)]
     }
 
     /// The paints node `i`'s links show this frame.
