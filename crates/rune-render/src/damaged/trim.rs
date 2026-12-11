@@ -128,6 +128,8 @@ impl Default for DamageState {
             copy_ring: super::CopyRing::default(),
             copy_ring_target: super::CopyRingTarget::NonPreserving,
             last_copy_plan: Default::default(),
+            scroll_blit: None,
+            last_scroll_blit: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             looped: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -244,6 +246,8 @@ impl DamageState {
         self.copy_ring.reset();
         self.copy_ring_target = super::CopyRingTarget::NonPreserving;
         self.last_copy_plan = Default::default();
+        self.scroll_blit = None;
+        self.last_scroll_blit = Default::default();
         self.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -307,11 +311,15 @@ impl Renderer {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let (_, retired) = d.retained.step(RetainedEvent::ActiveTrim);
         let dropped = retired.is_some();
-        if dropped {
+        let retired_scroll = if dropped {
             d.copy_ring.reset();
             d.sync_gauge();
-        }
+            None
+        } else {
+            d.retained.take_scroll_back()
+        };
         drop(retired);
+        drop(retired_scroll);
         dropped
     }
 
@@ -355,11 +363,23 @@ impl Renderer {
         lock(&self.damage).loop_units.is_some()
     }
 
-    /// Logical bytes and `current` validity of the retained damage texture (`None` while deferred).
-    pub fn retained_damage_residency(&self) -> Option<(u64, bool)> {
+    /// Logical bytes, distinct GPU texture count (`1`, or `2` while `scroll_back` is allocated),
+    /// and `current` validity of the retained partial-damage textures (`None` while deferred).
+    pub fn retained_damage_residency_with_count(&self) -> Option<(u64, u32, bool)> {
         let d = lock(&self.damage);
         let r = d.retained.as_allocated()?;
-        Some((crate::residency::texture_logical_bytes(&r.texture), d.retained.as_current().is_some()))
+        let base = crate::residency::texture_logical_bytes(&r.texture);
+        let (scroll, count) = match &r.scroll_back {
+            Some(b) => (crate::residency::texture_logical_bytes(&b.texture), 2u32),
+            None => (0, 1u32),
+        };
+        Some((base.saturating_add(scroll), count, d.retained.as_current().is_some()))
+    }
+
+    /// Logical bytes and `current` validity of the retained damage texture (`None` while deferred).
+    pub fn retained_damage_residency(&self) -> Option<(u64, bool)> {
+        self.retained_damage_residency_with_count()
+            .map(|(bytes, _, current)| (bytes, current))
     }
 
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]

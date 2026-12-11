@@ -339,13 +339,19 @@ pub(super) fn prepare_window_render(
             (Some(present), None)
         } else {
             let skip_prefix = renderer.damage_skip_prefix(rt.upload_prefix_proof(looped.is_some()), &rt.instances);
-            let planned = l.damage.plan_with_images_inline(renderer.last_instances(), &rt.instances, size, rt.clear_color_for([size.0 as f32, size.1 as f32]), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix);
+            let allow_scroll = copy_dst && !host.app.has_compositor() && crate::render::scroll_blit_fits(size, l.config.format);
+            let planned = l.damage.plan_with_images_inline(renderer.last_instances(), &rt.instances, size, rt.clear_color_for([size.0 as f32, size.1 as f32]), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects(), skip_prefix, allow_scroll);
             match planned.plan {
                 damage::InlinePlan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
                 damage::InlinePlan::Part { draw, present } => {
                     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color_for([size.0 as f32, size.1 as f32]), size, l.config.format, copy_dst);
                     renderer.note_armed_dirty_image(&rt.instances, planned.first_dirty_image);
                     (Some(present), None)
+                }
+                damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                    if !host.app.has_compositor()
+                        && renderer.arm_damage_scroll_culled(&gpu.device, &gpu.queue, &rt.instances, blit, &draw, rt.clear_color(), size, l.config.format, copy_dst)
+                    { (Some(present), None) } else { let r = whole.unwrap_or("scroll"); profile.set_whole_why(r); (None, Some(r)) }
                 }
             }
         }

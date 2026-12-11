@@ -1,0 +1,441 @@
+//! Unit tests for opaque `Kind::Rect` symmetric-difference damage: horizontal `panel` slides
+//! (`dx = -12 px`), vertical resizes, circular and Apple-continuous corner-radius margin safety,
+//! same-length fast-path vs general multiset parity, and strict fail-closed rejection for
+//! translucent, bordered, feathered, faded, slanted, recolored, and unsafe-layer rects.
+
+use bytemuck::Zeroable;
+
+use super::*;
+use crate::render::{
+    CONTINUOUS_K, KIND_GLYPH, KIND_RECT, LayerSpec, NO_CLIP, pack_clip_radii, pack_fade,
+};
+
+fn solid_rect(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], fill: [f32; 4]) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        radii,
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn glyph(x: f32, y: f32, tag: f32) -> Instance {
+    Instance {
+        rect: [x, y, 8.0, 14.0],
+        fill: [tag, 0.85, 0.9, 1.0],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+fn rect_list_covers_point(rects: &[[u32; 4]], x: u32, y: u32) -> bool {
+    rects.iter().any(|&r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+}
+
+fn present_to_u32(present: &[[i32; 4]]) -> Vec<[u32; 4]> {
+    present
+        .iter()
+        .map(|r| [r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32])
+        .collect()
+}
+
+#[test]
+fn horizontal_panel_slide_emits_thin_exterior_strips_and_matches_general_path() {
+    let size = (1920u32, 1080u32);
+    let clear = [0.08, 0.09, 0.11, 1.0];
+    let bg = solid_rect(0.0, 0.0, 1920.0, 1080.0, [0.0; 4], clear);
+    let fill = [0.12, 0.13, 0.16, 1.0];
+    let chrome = glyph(16.0, 12.0, 1.0);
+    let old_panel = solid_rect(252.0, 40.0, 1660.0, 1020.0, [10.0; 4], fill);
+    let new_panel = solid_rect(240.0, 40.0, 1672.0, 1020.0, [10.0; 4], fill);
+
+    let frame_a = vec![bg, old_panel, chrome];
+    let frame_b = vec![bg, new_panel, chrome];
+
+    // Same-length fast path and general multiset diff must agree identically with zero HashMap.
+    let mut s_fast = Scratch::default();
+    let mut s_gen = Scratch::default();
+    let fast = changed(&frame_a, &frame_b, size, &mut s_fast);
+    let general = changed_general(&frame_a, &frame_b, size, &mut s_gen);
+    assert_eq!(fast, general, "fast path and general path must agree on resizing opaque panel");
+    assert_eq!(s_fast.counts_capacity(), 0, "same-length fast path must stay HashMap-free");
+
+    let mut dmg = Damage::default();
+    let atlas = GlyphAtlas::default();
+    assert!(matches!(
+        dmg.plan_with(None, &frame_a, size, clear, 1, atlas, [0.0; 2], true, false),
+        Plan::All(_),
+    ));
+    let plan = dmg.plan_with(Some(&frame_a), &frame_b, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::Part { draw, present } = plan else {
+        panic!("horizontal dx = -12 panel slide must stay on Plan::Part, got {plan:?}");
+    };
+    assert!(!draw.is_empty() && draw.len() <= RECTS);
+    let u_rects = present_to_u32(&present);
+    let dirty_px: u64 = u_rects.iter().map(|&r| area_u64(r)).sum();
+    let viewport_px = u64::from(size.0) * u64::from(size.1);
+    assert!(
+        (dirty_px as f32) < 0.08 * viewport_px as f32,
+        "resizing panel dirty area must be thin strips (< 8%), got {dirty_px} / {viewport_px} ({u_rects:?})",
+    );
+
+    // Deep interior `[264, 42, 1900, 1058]` must be completely untouched.
+    let interior = [264u32, 42, 1900, 1058];
+    for &r in &u_rects {
+        assert!(
+            !rects_overlap(r, interior),
+            "dirty strip {r:?} must not intersect shared opaque panel interior {interior:?}",
+        );
+    }
+
+    // Newly exposed left strip `[240..262]`, moved left corners, and right rounded corners must all be covered.
+    for (x, y) in [(240, 500), (251, 500), (261, 42), (242, 42), (1905, 45), (1911, 1058)] {
+        assert!(
+            rect_list_covers_point(&u_rects, x, y),
+            "expected moved edge/corner pixel ({x}, {y}) covered by {u_rects:?}",
+        );
+    }
+
+    // Unequal-length stream (e.g. sidebar adds 20 rows while panel resizes) stays partial via gap pairing.
+    let mut frame_c = vec![bg];
+    for k in 0..20 {
+        frame_c.push(glyph(12.0, 60.0 + k as f32 * 20.0, 10.0 + k as f32));
+    }
+    frame_c.push(new_panel);
+    frame_c.push(chrome);
+    let mut dmg_uneq = Damage::default();
+    assert!(matches!(
+        dmg_uneq.plan_with(None, &frame_a, size, clear, 1, atlas, [0.0; 2], true, false),
+        Plan::All(_),
+    ));
+    let plan_uneq = dmg_uneq.plan_with(Some(&frame_a), &frame_c, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::Part { present: p_uneq, .. } = plan_uneq else {
+        panic!("unequal-length sidebar mount + panel resize must stay on Plan::Part, got {plan_uneq:?}");
+    };
+    for r in present_to_u32(&p_uneq) {
+        assert!(
+            !rects_overlap(r, interior),
+            "unequal-length gap pairing must keep panel interior {interior:?} clean, got {r:?}",
+        );
+    }
+}
+
+#[test]
+fn vertical_resize_corner_radius_margin_safety_and_medium_fast_diff_parity() {
+    let size = (1200u32, 900u32);
+    let clear = [0.05, 0.05, 0.06, 1.0];
+    let fill = [0.16, 0.18, 0.22, 1.0];
+    let atlas = GlyphAtlas::default();
+
+    // Test both circular (`+16`) and Apple continuous (`-16`) corner radii on vertical growth.
+    for radius in [16.0f32, -16.0f32] {
+        let old_card = solid_rect(100.0, 40.0, 1000.0, 640.0, [radius; 4], fill);
+        let new_card = solid_rect(100.0, 40.0, 1000.0, 668.0, [radius; 4], fill);
+        let a = vec![old_card];
+        let b = vec![new_card];
+
+        let mut dmg = Damage::default();
+        assert!(matches!(dmg.plan_with(None, &a, size, clear, 1, atlas, [0.0; 2], true, false), Plan::All(_)));
+        let plan = dmg.plan_with(Some(&a), &b, size, clear, 1, atlas, [0.0; 2], true, false);
+        let Plan::Part { present, .. } = plan else {
+            panic!("vertical resize (radius={radius}) must stay on Plan::Part, got {plan:?}");
+        };
+        let u_rects = present_to_u32(&present);
+        let dirty_px: u64 = u_rects.iter().map(|&r| area_u64(r)).sum();
+        assert!(
+            (dirty_px as f32) < 0.15 * (u64::from(size.0) * u64::from(size.1)) as f32,
+            "vertical resize dirty area too large for radius={radius}: {dirty_px} ({u_rects:?})",
+        );
+
+        // Corner arc pixels (including full continuous-corner extent `CONTINUOUS_K * 16`) at both
+        // old bottom (`y = 680`) and new bottom (`y = 708`) must be covered.
+        let reach = if radius < 0.0 {
+            (CONTINUOUS_K * (-radius)).ceil() as u32
+        } else {
+            radius.ceil() as u32
+        };
+        // Deep interior well clear of corner reach must stay clean.
+        let deep = [100 + reach + 4, 40 + reach + 4, 1100 - reach - 4, 680 - reach - 4];
+        for &r in &u_rects {
+            assert!(
+                !rects_overlap(r, deep),
+                "radius={radius}: dirty rect {r:?} overlapped deep interior {deep:?}",
+            );
+        }
+        // Check bottom-left and bottom-right corner arc pixels near old and new bottom edges.
+        assert!(rect_list_covers_point(&u_rects, 100 + reach - 1, 679));
+        assert!(rect_list_covers_point(&u_rects, 1099 - reach + 1, 707));
+        assert!(rect_list_covers_point(&u_rects, 600, 695));
+    }
+
+    // > FAST_STACK_MAX (24 simultaneous glyph changes + resizing panel) exercises the sorted
+    // fast_old/fast_new path and must match `changed_general` identically.
+    let mut med_a = Vec::new();
+    let mut med_b = Vec::new();
+    for k in 0..24 {
+        med_a.push(glyph(10.0, 50.0 + k as f32 * 18.0, 1.0 + k as f32));
+        med_b.push(glyph(10.0, 50.0 + k as f32 * 18.0, 100.0 + k as f32));
+    }
+    med_a.push(solid_rect(120.0, 40.0, 1040.0, 820.0, [10.0; 4], fill));
+    med_b.push(solid_rect(108.0, 40.0, 1052.0, 820.0, [10.0; 4], fill));
+    let mut s_fast = Scratch::default();
+    let mut s_gen = Scratch::default();
+    let fast = changed(&med_a, &med_b, size, &mut s_fast);
+    let general = changed_general(&med_a, &med_b, size, &mut s_gen);
+    assert_eq!(fast, general, "medium (>16 diffs) fast path must match general path with resizing panel");
+    assert_eq!(s_fast.counts_capacity(), 0);
+    let Area::Rects(ref med_rects) = fast else {
+        panic!("expected Area::Rects for medium panel resize, got {fast:?}");
+    };
+    let med_interior = [140u32, 60, 1140, 840];
+    assert!(
+        med_rects.iter().all(|&r| !rects_overlap(r, med_interior)),
+        "medium panel resize must keep interior clean: {med_rects:?}",
+    );
+}
+
+#[test]
+fn translucent_bordered_feathered_faded_slanted_and_recolored_rects_fail_closed() {
+    let size = (1920u32, 1080u32);
+    let clear = [0.05, 0.05, 0.05, 1.0];
+    let atlas = GlyphAtlas::default();
+    let base_fill = [0.15, 0.16, 0.2, 1.0];
+
+    let check_fails_closed = |label: &str, old: Vec<Instance>, new: Vec<Instance>| {
+        let mut dmg = Damage::default();
+        assert!(matches!(
+            dmg.plan_with(None, &old, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::All(_),
+        ));
+        let plan = dmg.plan_with(Some(&old), &new, size, clear, 1, atlas, [0.0; 2], true, false);
+        assert!(
+            matches!(plan, Plan::All("most of it changed")),
+            "{label}: expected fail-closed Plan::All(\"most of it changed\"), got {plan:?}",
+        );
+    };
+
+    fn make_pair(
+        base_fill: [f32; 4],
+        mut tweak: impl FnMut(&mut Instance, &mut Instance),
+    ) -> (Vec<Instance>, Vec<Instance>) {
+        let mut o = solid_rect(252.0, 40.0, 1660.0, 1020.0, [10.0; 4], base_fill);
+        let mut n = solid_rect(240.0, 40.0, 1672.0, 1020.0, [10.0; 4], base_fill);
+        tweak(&mut o, &mut n);
+        (vec![o], vec![n])
+    }
+
+    // 1. Translucent (`fill[3] < 1.0`).
+    let (o, n) = make_pair(base_fill, |o, n| { o.fill[3] = 0.95; n.fill[3] = 0.95; });
+    check_fails_closed("translucent alpha < 1", o, n);
+
+    // 2. Over-unity alpha (`fill[3] > 1.0`).
+    let (o, n) = make_pair(base_fill, |o, n| { o.fill[3] = 1.1; n.fill[3] = 1.1; });
+    check_fails_closed("alpha > 1", o, n);
+
+    // 3. Bordered (`params[0] > 0.0`).
+    let (o, n) = make_pair(base_fill, |o, n| {
+        o.params[0] = 1.0; n.params[0] = 1.0;
+        o.border = [0.4, 0.4, 0.4, 1.0]; n.border = [0.4, 0.4, 0.4, 1.0];
+    });
+    check_fails_closed("bordered rect", o, n);
+
+    // 4. Feathered / soft edge (`params[2] > 0.0`).
+    let (o, n) = make_pair(base_fill, |o, n| { o.params[2] = 2.0; n.params[2] = 2.0; });
+    check_fails_closed("soft-edged rect", o, n);
+
+    // 5. Clip fade (`fade != [0; 4]`).
+    let (o, n) = make_pair(base_fill, |o, n| {
+        let clip = [0.0, 0.0, 1920.0, 1080.0];
+        o.clip = clip; n.clip = clip;
+        let fade = pack_fade([0.0, 16.0, 0.0, 0.0], [0.0; 4], clip);
+        o.fade = fade; n.fade = fade;
+    });
+    check_fails_closed("clip-faded rect", o, n);
+
+    // 6. Rounded clip (`fade[3] != 0`).
+    let (o, n) = make_pair(base_fill, |o, n| {
+        let clip = [0.0, 0.0, 1920.0, 1080.0];
+        o.clip = clip; n.clip = clip;
+        let r = pack_clip_radii(clip, [12.0; 4]);
+        o.fade = [0, 0, 0, r]; n.fade = [0, 0, 0, r];
+    });
+    check_fails_closed("rounded-clip rect", o, n);
+
+    // 7. Slanted rect (`uv[3] < 0.0`).
+    let (o, n) = make_pair(base_fill, |o, n| {
+        o.uv = [0.15, 0.0, 0.0, -1.0]; n.uv = [0.15, 0.0, 0.0, -1.0];
+    });
+    check_fails_closed("slanted rect", o, n);
+
+    // 8. Recolored fill.
+    let (o, n) = make_pair(base_fill, |_, n| { n.fill = [0.25, 0.16, 0.2, 1.0]; });
+    check_fails_closed("recolored rect", o, n);
+
+    // 9. Different clip bounds.
+    let (o, n) = make_pair(base_fill, |o, n| {
+        o.clip = [252.0, 40.0, 1912.0, 1060.0];
+        n.clip = [240.0, 40.0, 1912.0, 1060.0];
+    });
+    check_fails_closed("changed clip bounds", o, n);
+
+    // 10. Open non-in-place blurred `Kind::Layer` in prefix.
+    let open = Instance::begin_layer([0.0, 0.0, 1920.0, 1080.0], NO_CLIP, LayerSpec { blur: 4.0, ..Default::default() });
+    let close = Instance::end_layer();
+    let o = vec![open, solid_rect(252.0, 40.0, 1660.0, 1020.0, [10.0; 4], base_fill), close];
+    let n = vec![open, solid_rect(240.0, 40.0, 1672.0, 1020.0, [10.0; 4], base_fill), close];
+    check_fails_closed("open blurred prefix layer", o, n);
+}
+
+#[test]
+fn changed_button_inside_resizing_panel_still_marks_button_dirty() {
+    let size = (1920u32, 1080u32);
+    let clear = [0.06, 0.07, 0.09, 1.0];
+    let panel_fill = [0.12, 0.13, 0.16, 1.0];
+    let atlas = GlyphAtlas::default();
+
+    let old_panel = solid_rect(252.0, 40.0, 1660.0, 1020.0, [10.0; 4], panel_fill);
+    let new_panel = solid_rect(240.0, 40.0, 1672.0, 1020.0, [10.0; 4], panel_fill);
+    let old_btn = solid_rect(700.0, 400.0, 120.0, 36.0, [6.0; 4], [0.2, 0.3, 0.8, 1.0]);
+    let new_btn = solid_rect(700.0, 400.0, 120.0, 36.0, [6.0; 4], [0.8, 0.3, 0.2, 1.0]);
+
+    let frame_a = vec![old_panel, old_btn];
+    let frame_b = vec![new_panel, new_btn];
+
+    let mut dmg = Damage::default();
+    assert!(matches!(dmg.plan_with(None, &frame_a, size, clear, 1, atlas, [0.0; 2], true, false), Plan::All(_)));
+    let plan = dmg.plan_with(Some(&frame_a), &frame_b, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::Part { present, .. } = plan else {
+        panic!("resizing panel + interior button change must stay on Plan::Part, got {plan:?}");
+    };
+    let u_rects = present_to_u32(&present);
+    assert!(
+        rect_list_covers_point(&u_rects, 760, 418),
+        "changed button inside panel must still be covered by dirty rects: {u_rects:?}",
+    );
+    // Distant untouched area of the panel interior must remain clean.
+    assert!(
+        !rect_list_covers_point(&u_rects, 1500, 800),
+        "distant untouched interior must remain clean: {u_rects:?}",
+    );
+}
+
+#[test]
+fn swapped_order_overlapping_panels_dirty_shared_overlap_center() {
+    let size = (1200u32, 900u32);
+    let red_fill = [0.80, 0.15, 0.15, 1.0];
+    let blue_fill = [0.15, 0.25, 0.85, 1.0];
+
+    // Overlapping panels `[red, blue]` swap painter order to `[resized blue, resized red]`.
+    // Shared overlap center `(600, 450)` changes from blue to red and MUST be marked dirty.
+    let old_red = solid_rect(100.0, 100.0, 600.0, 600.0, [8.0; 4], red_fill);
+    let old_blue = solid_rect(400.0, 200.0, 600.0, 600.0, [8.0; 4], blue_fill);
+    let new_blue = solid_rect(388.0, 200.0, 612.0, 600.0, [8.0; 4], blue_fill);
+    let new_red = solid_rect(88.0, 100.0, 612.0, 600.0, [8.0; 4], red_fill);
+
+    let frame_a = vec![old_red, old_blue];
+    let frame_b = vec![new_blue, new_red];
+
+    let mut s_fast = Scratch::default();
+    let mut s_gen = Scratch::default();
+    let fast = changed(&frame_a, &frame_b, size, &mut s_fast);
+    let general = changed_general(&frame_a, &frame_b, size, &mut s_gen);
+    assert_eq!(fast, general, "swapped-order overlapping panels must match between fast and general diff");
+
+    let Area::Rects(rects) = fast else {
+        panic!("expected Area::Rects for swapped overlapping panels, got {fast:?}");
+    };
+    assert!(
+        rect_list_covers_point(&rects, 550, 450),
+        "shared overlap center (550, 450) changed from blue to red and must be covered: {rects:?}",
+    );
+    assert!(
+        rect_list_covers_point(&rects, 650, 500),
+        "shared overlap region (650, 500) must be covered: {rects:?}",
+    );
+}
+
+#[test]
+fn unchanged_layer_markers_in_middle_slice_disable_flat_pairing_with_exact_parity() {
+    let size = (1920u32, 1080u32);
+    let clear = [0.05, 0.05, 0.06, 1.0];
+    let fill = [0.14, 0.15, 0.19, 1.0];
+    let atlas = GlyphAtlas::default();
+
+    // Changed glyphs at both ends keep `start == 0, end == 0` so the unchanged blurred `Layer`
+    // scope sits strictly inside the trimmed middle slice on a same-length frame.
+    let blur_open = Instance::begin_layer(
+        [0.0, 0.0, 1920.0, 1080.0],
+        NO_CLIP,
+        LayerSpec { blur: 4.0, ..Default::default() },
+    );
+    let close = Instance::end_layer();
+    let frame_a = vec![
+        glyph(4.0, 4.0, 1.0),
+        blur_open,
+        solid_rect(252.0, 40.0, 1660.0, 1020.0, [10.0; 4], fill),
+        close,
+        glyph(1900.0, 4.0, 2.0),
+    ];
+    let frame_b = vec![
+        glyph(4.0, 4.0, 3.0),
+        blur_open,
+        solid_rect(240.0, 40.0, 1672.0, 1020.0, [10.0; 4], fill),
+        close,
+        glyph(1900.0, 4.0, 4.0),
+    ];
+
+    let mut s_fast = Scratch::default();
+    let mut s_gen = Scratch::default();
+    let fast = changed(&frame_a, &frame_b, size, &mut s_fast);
+    let general = changed_general(&frame_a, &frame_b, size, &mut s_gen);
+    assert_eq!(
+        fast, general,
+        "unchanged blurred layer inside middle slice must produce identical fast and general diff",
+    );
+
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &frame_a, size, clear, 1, atlas, [0.0; 2], true, false);
+    let plan = dmg.plan_with(Some(&frame_a), &frame_b, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(plan, Plan::All("most of it changed")),
+        "resizing panel inside unchanged blurred middle layer must fail closed, got {plan:?}",
+    );
+}
+
+#[test]
+fn duplicate_rect_crossing_sibling_dirties_shared_overlap() {
+    let size = (1920u32, 1080u32);
+    let red_fill = [0.85, 0.22, 0.22, 1.0];
+    let blue_fill = [0.22, 0.38, 0.85, 1.0];
+
+    let red = solid_rect(400.0, 220.0, 500.0, 420.0, [0.0; 4], red_fill);
+    let red_resized = solid_rect(380.0, 220.0, 520.0, 420.0, [0.0; 4], red_fill);
+    let blue = solid_rect(500.0, 280.0, 500.0, 420.0, [0.0; 4], blue_fill);
+    let anchor = glyph(20.0, 20.0, 7.0);
+
+    // Byte-identical `red` appears twice in `frame_a`: first resizes, second crosses `blue`.
+    // Both fast and general diff must dirty the `red ∩ blue` overlap center `(650, 450)`.
+    let frame_a = vec![red, anchor, red, blue];
+    let frame_b = vec![red_resized, anchor, blue, red];
+
+    let mut s_fast = Scratch::default();
+    let mut s_gen = Scratch::default();
+    let fast_area = changed(&frame_a, &frame_b, size, &mut s_fast);
+    let gen_area = changed_general(&frame_a, &frame_b, size, &mut s_gen);
+    for (label, area) in [("fast", fast_area), ("general", gen_area)] {
+        match area {
+            Area::Rects(r) => assert!(
+                rect_list_covers_point(&r, 650, 450),
+                "{label}: duplicate rect crossing sibling must cover overlap center (650, 450): {r:?}",
+            ),
+            Area::All | Area::Many => {}
+        }
+    }
+}

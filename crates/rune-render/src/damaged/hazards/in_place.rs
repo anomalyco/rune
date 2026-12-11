@@ -187,13 +187,21 @@ impl Renderer {
         slots: bool,
         dst: &wgpu::Texture,
     ) -> Result<(), &'static str> {
+        if d.scroll_blit.is_some() && slots {
+            return Err("effect");
+        }
         self.non_spatial_in_place(slots)?;
         let dst_size = (dst.width(), dst.height());
         let dst_copy_src = dst.usage().contains(wgpu::TextureUsages::COPY_SRC);
-        let count = d.armed.len().min(MAX_RECTS);
-        let mut buf = [[0i32; 4]; MAX_RECTS];
+        let mut count = d.armed.len().min(MAX_RECTS);
+        let mut buf = [[0i32; 4]; MAX_RECTS + 2];
         for (dst, &src) in buf[..count].iter_mut().zip(&d.armed[..count]) {
             *dst = u32_rect_to_i32(src);
+        }
+        if let Some(blit) = d.scroll_blit {
+            buf[count] = blit.dst_rect_i32();
+            buf[count + 1] = blit.src_rect_i32();
+            count += 2;
         }
         let mut scratch = std::mem::take(&mut d.hazard_scratch);
         let mode = self.hazard_render_mode(dst_size, dst_copy_src);

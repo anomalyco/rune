@@ -94,6 +94,15 @@ mod damaged_suite {
         #[path = "retained_tests.rs"]
         mod tests;
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "damaged"]
+    mod scroll_blit_mod {
+        use crate::render::*;
+        use rune_render::damaged::*;
+        #[path = "scroll_blit_tests.rs"]
+        mod tests;
+    }
 }
 
 #[path = "draw"]
