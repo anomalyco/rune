@@ -1,10 +1,18 @@
-//! Data types for [`crate::lazy`]: [`LazyOptions`], [`LazyState`], [`LazyError`], [`LazyEffect`],
-//! and [`LazyStep`].
+//! Data types for [`crate::lazy`]: [`Attempt`], [`LazyOptions`], [`LazyState`], [`LazyError`],
+//! [`LazyEffect`], and [`LazyStep`].
 
 use std::fmt;
 use std::time::Duration;
 
-use crate::machine::{Attempt, Effects};
+use crate::machine::Effects;
+
+/// Monotonic 64-bit fencing token identifying a single [`super::LazySlot`] load attempt.
+///
+/// `Attempt(0)` is reserved as the disarmed / "no active attempt" sentinel: it is never issued
+/// by [`super::LazySlot`] and is always rejected by [`super::LazySlot::completer`],
+/// [`super::LazySlot::complete`], [`super::LazySlot::resolve`], and [`super::LazySlot::fail`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Attempt(pub u64);
 
 /// Default per-attempt deadline when none is overridden (`30 s`).
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);

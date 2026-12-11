@@ -2,9 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{LazyError, LazyOptions, LazySlot, LazyState, next_attempt};
+use super::{Attempt, LazyError, LazyOptions, LazySlot, LazyState, next_attempt};
 use crate::Waker;
-use crate::machine::Attempt;
 
 fn counting_waker() -> (Waker, Arc<AtomicUsize>) {
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -444,11 +443,14 @@ fn attempt_zero_sentinel_is_rejected_on_idle_inflight_and_dropped_slots() {
         waker,
     );
 
-    // Idle slot has active_token == 0; Attempt(0) must never match it.
+    // Idle slot has active_attempt == 0; Attempt(0) must never match it, and a completer
+    // minted before an attempt starts stays permanently disarmed even once Attempt(1) launches.
     let c0_idle = slot.completer(Attempt(0));
+    let c_future = slot.completer(Attempt(1));
     assert_eq!(c0_idle.attempt(), Attempt(0));
     assert!(!c0_idle.is_current());
     assert!(!c0_idle.resolve(1));
+    assert!(!c_future.is_current());
     assert!(!slot.complete(Attempt(0), Ok(2), 0.0).changed);
     assert!(!slot.resolve(Attempt(0), 3).changed);
     assert!(!slot.fail(Attempt(0), "boom", 0.0).changed);
@@ -456,9 +458,12 @@ fn attempt_zero_sentinel_is_rejected_on_idle_inflight_and_dropped_slots() {
     assert!(slot.is_idle());
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
-    // In-flight slot rejects Attempt(0) without disturbing the real attempt.
+    // In-flight slot rejects Attempt(0) and pre-minted completers without disturbing the real attempt.
     let a1 = slot.load(0.0).started_attempt().expect("attempt 1");
+    assert_eq!(a1, Attempt(1));
     assert_ne!(a1, Attempt(0));
+    assert!(!c_future.is_current());
+    assert!(!c_future.resolve(9));
     let c0_inflight = slot.completer(Attempt(0));
     assert!(!c0_inflight.is_current());
     assert!(!c0_inflight.resolve(4));
@@ -466,7 +471,7 @@ fn attempt_zero_sentinel_is_rejected_on_idle_inflight_and_dropped_slots() {
     assert_eq!(slot.active_attempt(), Some(a1));
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
-    // Dropped slot sets active_token == 0; Attempt(0) must still be rejected.
+    // Dropped slot sets active_attempt == 0; Attempt(0) must still be rejected.
     let c0_before_drop = slot.completer(Attempt(0));
     drop(slot);
     assert!(!c0_before_drop.is_current());
@@ -475,20 +480,19 @@ fn attempt_zero_sentinel_is_rejected_on_idle_inflight_and_dropped_slots() {
 }
 
 #[test]
-fn monotonic_u64_tokens_skip_zero_and_fence_past_u32_wrap() {
+fn monotonic_u64_attempts_skip_zero_and_never_alias_past_u32_wrap() {
     let mut counter = 0u64;
-    assert_eq!(next_attempt(&mut counter), (1, Attempt(1)));
+    assert_eq!(next_attempt(&mut counter), Attempt(1));
 
     let mut u32_edge = u64::from(u32::MAX);
-    let (wrapped_token, wrapped_attempt) = next_attempt(&mut u32_edge);
-    assert_eq!(wrapped_token, (1u64 << 32) + 1);
-    assert_eq!(wrapped_attempt, Attempt(1));
+    assert_eq!(next_attempt(&mut u32_edge), Attempt(1u64 << 32));
+    assert_eq!(next_attempt(&mut u32_edge), Attempt((1u64 << 32) + 1));
 
     let mut u64_edge = u64::MAX;
-    assert_eq!(next_attempt(&mut u64_edge), (1, Attempt(1)));
+    assert_eq!(next_attempt(&mut u64_edge), Attempt(1));
 
-    // Even if the 32-bit external Attempt wraps back to Attempt(1), the internal 64-bit
-    // monotonic token keeps the old completer permanently stale.
+    // Past the 32-bit boundary, public Attempt IDs remain strictly monotonic 64-bit values, so
+    // an older Attempt(1) never aliases Attempt((1 << 32) + 1) in completer/resolve/complete/fail.
     let (waker, wakes) = counting_waker();
     let mut slot: LazySlot<u32, &'static str> = LazySlot::with_waker(LazyOptions::default(), waker);
     let a1 = slot.load(0.0).started_attempt().expect("attempt 1");
@@ -496,15 +500,27 @@ fn monotonic_u64_tokens_skip_zero_and_fence_past_u32_wrap() {
     let stale_c1 = slot.completer(a1);
 
     slot.next_gen = u64::from(u32::MAX);
-    let a2 = slot.reload(1.0).started_attempt().expect("wrapped attempt");
-    assert_eq!(a2, Attempt(1));
+    let a2 = slot.reload(1.0).started_attempt().expect("post-u32 attempt");
+    assert_eq!(a2, Attempt(1u64 << 32));
+    let a3 = slot.reload(1.0).started_attempt().expect("low-32-bits-one attempt");
+    assert_eq!(a3, Attempt((1u64 << 32) + 1));
+    assert_ne!(a3, a1);
+
     assert!(!stale_c1.is_current());
     assert!(!stale_c1.resolve(111));
+    let late_c1 = slot.completer(a1);
+    assert!(!late_c1.is_current());
+    assert!(!late_c1.resolve(112));
+    assert!(!slot.resolve(a1, 113).changed);
+    assert!(!slot.complete(a1, Ok(114), 1.0).changed);
+    assert!(!slot.fail(a1, "stale", 1.0).changed);
+    assert!(slot.is_loading());
+    assert_eq!(slot.active_attempt(), Some(a3));
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
-    let fresh_c2 = slot.completer(a2);
-    assert!(fresh_c2.is_current());
-    assert!(fresh_c2.resolve(222));
+    let fresh_c3 = slot.completer(a3);
+    assert!(fresh_c3.is_current());
+    assert!(fresh_c3.resolve(222));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
     let step = slot.poll(1.1);

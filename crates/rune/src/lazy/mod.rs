@@ -39,11 +39,10 @@
 #![forbid(unsafe_code)]
 
 use crate::el::{El, Tx, WakeKey};
-use crate::machine::Attempt;
 
 pub use rune_core::lazy::{
-    DEFAULT_DEADLINE, DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, LazyCompleter, LazyEffect,
-    LazyError, LazyOptions, LazySlot, LazyState, LazyStep,
+    Attempt, DEFAULT_DEADLINE, DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, LazyCompleter,
+    LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep,
 };
 
 /// Applies a [`LazyStep`]'s timer effects to `tx` under `key`, returning the fenced [`Attempt`]
