@@ -341,11 +341,12 @@ fn segs_are_simple(
             }
             let (k, j) = if rows { (1, 0) } else { (0, 1) };
             let (lo, hi) = ([x0, y0], [x1, y1]);
+            let a_rel = si.a[k] - origin[k];
             for s in lo[k]..=hi[k] {
-                let slab_lo = origin[k] + f64::from(s) * size[k] - TOUCH_EPS;
-                let slab_hi = origin[k] + f64::from(s + 1) * size[k] + TOUCH_EPS;
-                let t0 = ((slab_lo - si.a[k]) / d[k]).clamp(0.0, 1.0);
-                let t1 = ((slab_hi - si.a[k]) / d[k]).clamp(0.0, 1.0);
+                let slab_lo = f64::from(s) * size[k] - TOUCH_EPS;
+                let slab_hi = f64::from(s + 1) * size[k] + TOUCH_EPS;
+                let t0 = ((slab_lo - a_rel) / d[k]).clamp(0.0, 1.0);
+                let t1 = ((slab_hi - a_rel) / d[k]).clamp(0.0, 1.0);
                 let (pa, pb) = (si.a[j] + d[j] * t0, si.a[j] + d[j] * t1);
                 let p0 = (cell(pa.min(pb), j, -TOUCH_EPS) as i32).max(lo[j]);
                 let p1 = (cell(pa.max(pb), j, TOUCH_EPS) as i32).min(hi[j]);
@@ -395,11 +396,11 @@ fn sweep_1d_is_simple(
     let mut checks = 0usize;
     for idx_a in 0..order.len() {
         let si = segs[order[idx_a] as usize];
-        let hi_a = (if use_y { si.max_y } else { si.max_x }) + TOUCH_EPS;
+        let hi_a = if use_y { si.max_y } else { si.max_x };
         for &jb in &order[idx_a + 1..] {
             let sj = segs[jb as usize];
             let lo_b = if use_y { sj.min_y } else { sj.min_x };
-            if lo_b > hi_a {
+            if lo_b - hi_a > TOUCH_EPS {
                 break;
             }
             checks += 1;
@@ -427,10 +428,10 @@ fn are_adjacent(a: BndSeg, b: BndSeg) -> bool {
 /// `TOUCH_EPS` apart or they are consecutive edges of one contour.
 #[inline]
 fn pair_touches(a: BndSeg, b: BndSeg) -> bool {
-    let apart = b.max_x + TOUCH_EPS < a.min_x
-        || a.max_x + TOUCH_EPS < b.min_x
-        || b.max_y + TOUCH_EPS < a.min_y
-        || a.max_y + TOUCH_EPS < b.min_y;
+    let apart = a.min_x - b.max_x > TOUCH_EPS
+        || b.min_x - a.max_x > TOUCH_EPS
+        || a.min_y - b.max_y > TOUCH_EPS
+        || b.min_y - a.max_y > TOUCH_EPS;
     !(apart || are_adjacent(a, b)) && segments_touch_or_cross(a.a, a.b, b.a, b.b)
 }
 
@@ -523,28 +524,77 @@ fn push_ring_segs(
     }
 }
 
-fn segments_touch_or_cross(a1: [f64; 2], b1: [f64; 2], a2: [f64; 2], b2: [f64; 2]) -> bool {
+/// Robust `f64` orientation sign of `(p, q, r)` relative to directed segment `p -> q` of length
+/// `seg_len`: returns `+1` or `-1` only when `(q - p) × (r - p)` strictly exceeds both a
+/// conservative `f64` rounding bound (> 5x Shewchuk's `ccwerrboundA`) and the local distance band
+/// `seg_len * local_eps`. Non-finite, collinear, grazing, or numerically uncertain triples return
+/// `0` so callers fail closed.
+#[inline]
+fn orient2d_sign(p: [f64; 2], q: [f64; 2], r: [f64; 2], seg_len: f64, local_eps: f64) -> i8 {
+    let ax = q[0] - p[0];
+    let ay = q[1] - p[1];
+    let bx = r[0] - p[0];
+    let by = r[1] - p[1];
+    let det_left = ax * by;
+    let det_right = ay * bx;
+    let det = det_left - det_right;
+    let err = 16.0 * f64::EPSILON * (det_left.abs() + det_right.abs());
+    let tol = err + seg_len * local_eps;
+    if !det.is_finite() || !tol.is_finite() || det.abs() <= tol {
+        0
+    } else if det > 0.0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Fail-closed segment intersection / near-touch predicate.
+///
+/// Returns `false` only when the two segments are provably disjoint by more than `local_eps`
+/// (either by AABB separation or because one segment's endpoints both lie strictly on the same
+/// side of the other segment's line beyond both `f64` rounding error and `local_eps`). Any
+/// crossing, touch, collinear overlap, or grazing/uncertain pair returns `true`.
+pub(super) fn segments_touch_or_cross(
+    a1: [f64; 2],
+    b1: [f64; 2],
+    a2: [f64; 2],
+    b2: [f64; 2],
+) -> bool {
     let d1 = [b1[0] - a1[0], b1[1] - a1[1]];
     let d2 = [b2[0] - a2[0], b2[1] - a2[1]];
     let (l1, l2) = (d1[0].hypot(d1[1]), d2[0].hypot(d2[1]));
-    let local_eps = (l1.min(l2) * 1e-4).clamp(1e-12, TOUCH_EPS);
-    let local_eps2 = local_eps * local_eps;
-    if l1 > 1e-12 && l2 > 1e-12 {
-        let denom = d1[0] * d2[1] - d1[1] * d2[0];
-        if denom.abs() > 1e-12 * l1 * l2 {
-            let diff = [a2[0] - a1[0], a2[1] - a1[1]];
-            let t1 = (diff[0] * d2[1] - diff[1] * d2[0]) / denom;
-            let t2 = (diff[0] * d1[1] - diff[1] * d1[0]) / denom;
-            let (dt1, dt2) = (local_eps / l1, local_eps / l2);
-            if t1 >= -dt1 && t1 <= 1.0 + dt1 && t2 >= -dt2 && t2 <= 1.0 + dt2 {
-                return true;
-            }
-        }
+    if !l1.is_finite() || !l2.is_finite() {
+        return true;
     }
-    point_seg_dist2(a2, a1, b1) <= local_eps2
-        || point_seg_dist2(b2, a1, b1) <= local_eps2
-        || point_seg_dist2(a1, a2, b2) <= local_eps2
-        || point_seg_dist2(b1, a2, b2) <= local_eps2
+    let local_eps = (l1.min(l2) * 1e-4).clamp(1e-12, TOUCH_EPS);
+    if a2[0].min(b2[0]) - a1[0].max(b1[0]) > local_eps
+        || a1[0].min(b1[0]) - a2[0].max(b2[0]) > local_eps
+        || a2[1].min(b2[1]) - a1[1].max(b1[1]) > local_eps
+        || a1[1].min(b1[1]) - a2[1].max(b2[1]) > local_eps
+    {
+        return false;
+    }
+    if l1 <= 1e-12 || l2 <= 1e-12 {
+        let local_eps2 = local_eps * local_eps;
+        let near = |p, a, b| {
+            let d2 = point_seg_dist2(p, a, b);
+            !d2.is_finite() || d2 <= local_eps2
+        };
+        return near(a2, a1, b1) || near(b2, a1, b1) || near(a1, a2, b2) || near(b1, a2, b2);
+    }
+
+    let s1 = orient2d_sign(a1, b1, a2, l1, local_eps);
+    let s2 = orient2d_sign(a1, b1, b2, l1, local_eps);
+    if (s1 > 0 && s2 > 0) || (s1 < 0 && s2 < 0) {
+        return false;
+    }
+    let s3 = orient2d_sign(a2, b2, a1, l2, local_eps);
+    let s4 = orient2d_sign(a2, b2, b1, l2, local_eps);
+    if (s3 > 0 && s4 > 0) || (s3 < 0 && s4 < 0) {
+        return false;
+    }
+    true
 }
 
 #[inline]

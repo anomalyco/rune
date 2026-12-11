@@ -106,8 +106,12 @@ fn large_self_crossing_hairpin_and_coincident_polylines_never_double_cover() {
         })
         .collect();
     let round = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Round);
-    let (fv, ft, fig8_direct) = super::expand_stroke_with_mode(&fig8, true, 4.0, &round);
-    assert!(!fig8_direct, "self-crossing figure-8 must fail closed to planar fallback");
+    let (fv, ft, fig8_mode) = super::expand_stroke_with_stats(&fig8, true, 4.0, &round);
+    assert_eq!(
+        fig8_mode,
+        super::ExpandMode::Planar,
+        "self-crossing figure-8 must fail closed to Planar (excluding both Direct and Hybrid)"
+    );
     assert_all_finite(&fv);
     assert!(!ft.is_empty());
     // Exact center crossing (200, 200) must be covered at most once (zero double-blending).
@@ -115,21 +119,26 @@ fn large_self_crossing_hairpin_and_coincident_polylines_never_double_cover() {
     assert_eq!(hits_at(&fv, &ft, fig8[128]), 1);
     assert_eq!(hits_at(&fv, &ft, fig8[640]), 1);
 
-    // Sharp hairpin zigzag + repeated coincident points.
+    // Tight self-overlapping hairpin zigzag (legs spaced ~4 px apart vs 6 px stroke width)
+    // plus repeated coincident points.
     let mut zigzag = Vec::new();
     for i in 0..32 {
-        let x = i as f32 * 4.0;
+        let x = i as f32 * 2.0;
         let y = if i % 2 == 0 { 0.0 } else { 18.0 };
         zigzag.push([x, y]);
         if i % 5 == 0 {
             zigzag.push([x, y]);
         }
     }
-    let (zv, zt, zigzag_direct) = super::expand_stroke_with_mode(&zigzag, false, 6.0, &round);
-    assert!(!zigzag_direct, "sharp hairpin zigzag must fail closed to planar fallback");
+    let (zv, zt, zigzag_mode) = super::expand_stroke_with_stats(&zigzag, false, 6.0, &round);
+    assert_eq!(
+        zigzag_mode,
+        super::ExpandMode::Planar,
+        "self-overlapping hairpin zigzag must fail closed to Planar"
+    );
     assert_all_finite(&zv);
     assert!(!zt.is_empty());
-    for probe in [[4.0, 9.0], [16.0, 9.0], [40.0, 9.0], [80.0, 9.0]] {
+    for probe in [[4.0, 9.0], [16.0, 9.0], [32.0, 9.0], [56.0, 9.0]] {
         assert!(hits_at(&zv, &zt, probe) <= 1, "hairpin zigzag double-coverage at {probe:?}");
     }
 }
@@ -648,4 +657,109 @@ fn closed_1024_miter_near_straight_and_displaced_anchor_avoid_full_planar_withou
             assert!(hits <= 1, "globally self-crossing drag double-covered ({hits} hits) at {probe:?}");
         }
     }
+}
+
+#[test]
+fn grazing_angle_65536_span_crossing_fails_closed_to_planar_without_double_cover() {
+    // Direct predicate check: two 65536-span segments crossing at y = 0 with +/- 2^-26 endpoints
+    // have |sin(angle)| < 1e-12 yet endpoints > 1e-9 away; orient2d must still flag the crossing.
+    let eps_y = 2.0f64.powi(-26);
+    assert!(super::simple::segments_touch_or_cross(
+        [0.0, 0.0],
+        [65_536.0, 0.0],
+        [0.0, -eps_y],
+        [65_536.0, eps_y],
+    ));
+    // Separated parallel horizontal and diagonal 65536-span segments stay provably disjoint.
+    assert!(!super::simple::segments_touch_or_cross(
+        [0.0, 0.0],
+        [65_536.0, 0.0],
+        [0.0, 2.0],
+        [65_536.0, 2.0],
+    ));
+    assert!(!super::simple::segments_touch_or_cross(
+        [0.0, 0.0],
+        [65_536.0, 65_536.0],
+        [1.0, -1.0],
+        [65_537.0, 65_535.0],
+    ));
+
+    // End-to-end 65536-span stroke whose upper/lower ribbon boundary edges cross at a grazing
+    // angle (y = 0 vs y in [-2^-26, +2^-25]): must fail closed to Planar with zero double-cover.
+    let pts = [
+        [0.0f32, -0.25],
+        [65_536.0, -0.25],
+        [65_536.0, 4.0],
+        [65_520.0, 4.0],
+        [65_520.0, 0.25f32.next_up()],
+        [0.0, 0.25f32.next_down()],
+    ];
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Bevel);
+    let (verts, tris, mode) = super::expand_stroke_with_stats(&pts, false, 0.5, &style);
+    assert_eq!(
+        mode,
+        super::ExpandMode::Planar,
+        "grazing-angle 65536-span boundary crossing must fail closed to Planar"
+    );
+    assert_all_finite(&verts);
+    assert!(!tris.is_empty());
+    for &([a, b, c], _) in &tris {
+        let a2 = super::tri_area2_f64(verts[a], verts[b], verts[c]);
+        assert!(a2.is_finite() && a2 > 0.0, "non-positive triangle area2={a2}");
+    }
+    let mut covered = 0usize;
+    for x in [1_000.0f64, 10_000.0, 21_840.0, 32_768.0, 50_000.0] {
+        for y in [-0.25f64, -0.05, 0.0, 0.05, 0.25] {
+            let hits = tris
+                .iter()
+                .filter(|([a, b, c], _)| point_in_tri_f64([x, y], verts[*a], verts[*b], verts[*c]))
+                .count();
+            assert!(hits <= 1, "grazing crossing double-covered ({hits} hits) at ({x}, {y})");
+            if hits == 1 {
+                covered += 1;
+            }
+        }
+    }
+    assert!(covered > 0, "grazing crossing stroke must cover interior samples");
+}
+
+#[test]
+fn tight_overlapping_spiral_fails_closed_without_double_cover() {
+    // 4-turn Archimedean spiral with 3 px pitch and 5 px stroke width: every turn overlaps its
+    // neighbors and must fail closed to Planar with zero double-coverage anywhere.
+    let pts: Vec<[f32; 2]> = (0..256)
+        .map(|i| {
+            let t = std::f32::consts::TAU * 4.0 * (i as f32) / 255.0;
+            let r = 6.0 + 3.0 * (t / std::f32::consts::TAU);
+            [100.0 + r * t.cos(), 100.0 + r * t.sin()]
+        })
+        .collect();
+    let round = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Round);
+    let (verts, tris, mode) = super::expand_stroke_with_stats(&pts, false, 5.0, &round);
+    assert_eq!(
+        mode,
+        super::ExpandMode::Planar,
+        "tight overlapping spiral must fail closed to Planar"
+    );
+    assert_all_finite(&verts);
+    assert!(!tris.is_empty());
+    for &([a, b, c], _) in &tris {
+        let a2 = super::tri_area2_f64(verts[a], verts[b], verts[c]);
+        assert!(a2.is_finite() && a2 > 0.0, "non-positive spiral triangle area2={a2}");
+    }
+    let mut covered = 0usize;
+    for iy in -22..=22 {
+        for ix in -22..=22 {
+            let probe = [100.0 + f64::from(ix), 100.0 + f64::from(iy)];
+            let hits = tris
+                .iter()
+                .filter(|([a, b, c], _)| point_in_tri_f64(probe, verts[*a], verts[*b], verts[*c]))
+                .count();
+            assert!(hits <= 1, "tight spiral double-covered ({hits} hits) at {probe:?}");
+            if hits == 1 {
+                covered += 1;
+            }
+        }
+    }
+    assert!(covered > 0, "tight spiral must cover interior samples");
 }

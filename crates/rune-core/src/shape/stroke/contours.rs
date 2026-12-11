@@ -18,9 +18,12 @@ use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq, tri_area2_f64};
 /// final `f32` rounding at any coordinate scale are already overlapping in the arrangement input
 /// and resolve cleanly in one pass. If any Steiner intersection vertex shifts when converted back
 /// to world `f32` or any triangle flips/collapses, runs up to two snapped-boundary re-triangulation
-/// passes and filters to strictly positive-area triangles.
+/// passes. If the third pass still shifted a vertex or dropped a flipped triangle, verifies via a
+/// bounded X-sweep SAT check that the remaining positive-area triangles are interior-disjoint,
+/// failing closed (`false`) rather than silently emitting overlapping triangles.
 ///
-/// Returns `false` (clearing both output buffers) if any coordinate overflows to non-finite.
+/// Returns `false` (clearing both output buffers) if any coordinate overflows to non-finite or
+/// the final snapped pass cannot be proven overlap-free.
 pub(super) fn triangulate_snapped_contours(
     raw_contours: &[Vec<[f64; 2]>],
     anchor: [f64; 2],
@@ -130,11 +133,25 @@ pub(super) fn triangulate_snapped_contours(
             out_verts.push([wx, wy]);
         }
         let re_world = &out_verts[base..];
-        let re_all_positive = re_tris.iter().all(|&([a, b, c], _)| {
+        let mut any_non_positive = false;
+        let mut any_flipped = false;
+        for &([a, b, c], _) in &re_tris {
             let a2 = tri_area2_f64(re_world[a], re_world[b], re_world[c]);
-            a2.is_finite() && a2 > 0.0
-        });
-        if (!any_shifted && re_all_positive) || pass == 2 {
+            if !a2.is_finite() || a2 < 0.0 {
+                any_flipped = true;
+                any_non_positive = true;
+            } else if a2 <= 0.0 {
+                any_non_positive = true;
+            }
+        }
+        if !any_shifted && !any_non_positive {
+            out_tris.reserve(re_tris.len());
+            for &([a, b, c], aa) in &re_tris {
+                out_tris.push(([a + base, b + base, c + base], aa));
+            }
+            return true;
+        }
+        if pass == 2 {
             let tris_before = out_tris.len();
             out_tris.reserve(re_tris.len());
             for &([a, b, c], aa) in &re_tris {
@@ -142,6 +159,13 @@ pub(super) fn triangulate_snapped_contours(
                 if a2.is_finite() && a2 > 0.0 {
                     out_tris.push(([a + base, b + base, c + base], aa));
                 }
+            }
+            if (any_shifted || any_flipped)
+                && !positive_tris_are_disjoint(out_verts, &out_tris[tris_before..])
+            {
+                out_verts.clear();
+                out_tris.clear();
+                return false;
             }
             if out_tris.len() == tris_before {
                 out_verts.truncate(base);
@@ -152,6 +176,84 @@ pub(super) fn triangulate_snapped_contours(
         out_verts.truncate(base);
     }
     true
+}
+
+/// Verifies via a bounded X-sweep and conservative Separating Axis Theorem (SAT) test that no two
+/// emitted positive-area CCW triangles overlap in positive area. Fails closed (`false`) on any
+/// overlap, uncertain separation, non-finite coordinate, or probe-budget overflow.
+fn positive_tris_are_disjoint(verts: &[[f32; 2]], tris: &[([usize; 3], u32)]) -> bool {
+    if tris.len() <= 1 {
+        return true;
+    }
+    let to64 = |idx: usize| {
+        let p = verts[idx];
+        [f64::from(p[0]), f64::from(p[1])]
+    };
+    let mut boxes: Vec<([f64; 4], usize)> = Vec::with_capacity(tris.len());
+    for (ti, &([a, b, c], _)) in tris.iter().enumerate() {
+        let (pa, pb, pc) = (to64(a), to64(b), to64(c));
+        let min_x = pa[0].min(pb[0]).min(pc[0]);
+        let max_x = pa[0].max(pb[0]).max(pc[0]);
+        let min_y = pa[1].min(pb[1]).min(pc[1]);
+        let max_y = pa[1].max(pb[1]).max(pc[1]);
+        if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+            return false;
+        }
+        boxes.push(([min_x, max_x, min_y, max_y], ti));
+    }
+    boxes.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.1.cmp(&b.1)));
+
+    let max_checks = tris.len().saturating_mul(128).saturating_add(1024);
+    let mut checks = 0usize;
+    for i in 0..boxes.len() {
+        let (bi, ti) = boxes[i];
+        let [a1, b1, c1] = tris[ti].0;
+        let t1 = [to64(a1), to64(b1), to64(c1)];
+        for &(bj, tj) in &boxes[i + 1..] {
+            if bj[0] >= bi[1] {
+                break;
+            }
+            if bj[2] >= bi[3] || bi[2] >= bj[3] {
+                continue;
+            }
+            checks += 1;
+            if checks > max_checks {
+                return false;
+            }
+            let [a2, b2, c2] = tris[tj].0;
+            let t2 = [to64(a2), to64(b2), to64(c2)];
+            if !tris_provably_disjoint(t1, t2) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn tris_provably_disjoint(t1: [[f64; 2]; 3], t2: [[f64; 2]; 3]) -> bool {
+    edge_separates_tri(t1[0], t1[1], t2)
+        || edge_separates_tri(t1[1], t1[2], t2)
+        || edge_separates_tri(t1[2], t1[0], t2)
+        || edge_separates_tri(t2[0], t2[1], t1)
+        || edge_separates_tri(t2[1], t2[2], t1)
+        || edge_separates_tri(t2[2], t2[0], t1)
+}
+
+#[inline]
+fn edge_separates_tri(u: [f64; 2], v: [f64; 2], other: [[f64; 2]; 3]) -> bool {
+    let ax = v[0] - u[0];
+    let ay = v[1] - u[1];
+    other.into_iter().all(|p| {
+        if p == u || p == v {
+            return true;
+        }
+        let dl = ax * (p[1] - u[1]);
+        let dr = ay * (p[0] - u[0]);
+        let det = dl - dr;
+        let err = 16.0 * f64::EPSILON * (dl.abs() + dr.abs());
+        det.is_finite() && err.is_finite() && det <= -err
+    })
 }
 
 /// Expands one dash piece into positive-winding CCW/CW homological ribbon contours.
