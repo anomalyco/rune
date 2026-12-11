@@ -306,5 +306,3 @@ impl Shelves {
         (x0, band.y)
     }
 }
-
-/// Backing pixel snapshot for a queued GPU upload rectangle.

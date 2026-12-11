@@ -161,7 +161,6 @@ impl FseTable {
                         break;
                     }
                 }
-                prev_zero = false;
                 if probs.len() > max_symbol {
                     break;
                 }

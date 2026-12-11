@@ -227,7 +227,10 @@ impl Image {
         };
         match self.decoded_slot()?.ok()? {
             DecodedSlot::Retained(decoded) => decode_mip(decoded),
-            DecodedSlot::GpuOnly(handle) => decode_mip(&handle.snapshot()?),
+            DecodedSlot::GpuOnly(handle) => {
+                let decoded = handle.snapshot()?;
+                decode_mip(&decoded)
+            }
         }
     }
 

@@ -303,6 +303,7 @@ pub(crate) fn decode_with_limits(
                 let stream = StreamMotion::new(kind, Arc::clone(bytes), max_px, limits, transform, ends, plays);
                 return AnimatedDecode::Done(Ok(Decoded {
                     mips: first,
+                    blocks: None,
                     motion: Some(Box::new(Motion::Stream(stream))),
                     intrinsic: None,
                     gamut,
