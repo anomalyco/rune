@@ -5,6 +5,8 @@
 //! sibling trigger immediately switches menus while an outside click still dismisses and swallows
 //! by default (matching native Win32, GTK and macOS menu bars).
 
+#[cfg(test)]
+mod compact_tests;
 mod input;
 mod native;
 #[cfg(test)]
@@ -18,7 +20,7 @@ use std::rc::{Rc, Weak};
 
 use rune::{El, HasPopup, Tx, TxHandler, el, row};
 
-use self::input::{ChangeBind, build_scrim, wire_popup_layer, wire_trigger};
+use self::input::{ChangeBind, build_scrim, wire_compact_trigger, wire_popup_layer, wire_trigger};
 use super::super::overlay::{scrim_key, trigger_key};
 use super::super::popover::anchored;
 use super::access_key::{
@@ -315,6 +317,7 @@ pub struct Menubar {
     key: String,
     label: Option<String>,
     slots: Vec<MenubarMenu>,
+    compact_trigger: Option<El>,
     open: Option<String>,
     change: Option<ChangeBind>,
     gap: f32,
@@ -332,13 +335,15 @@ impl Menubar {
     /// Creates an empty menu bar identified by `key`.
     ///
     /// Sub-elements use keys `{key}-scrim` (when open with blocking dismissal), `{key}-layer`
-    /// (the active menu overlay group), `{menu_key}-trigger` (each slot's anchor wrapper), and
-    /// `{menu_key}-menu` (the open menu surface).
+    /// (the active menu overlay group), `{menu_key}-trigger` (each slot's anchor wrapper, or
+    /// `{key}-trigger` when [`Self::compact_trigger`] is set), and `{menu_key}-menu` (the open
+    /// menu surface).
     pub fn new(key: impl Into<String>) -> Self {
         Self {
             key: key.into(),
             label: None,
             slots: Vec::new(),
+            compact_trigger: None,
             open: None,
             change: None,
             gap: DEFAULT_GAP,
@@ -369,6 +374,34 @@ impl Menubar {
     /// Appends multiple [`MenubarMenu`] slots to the row.
     pub fn menus(mut self, slots: impl IntoIterator<Item = MenubarMenu>) -> Self {
         self.slots.extend(slots);
+        self
+    }
+
+    /// Collapses top-level [`MenubarMenu`] slots behind a single compact trigger element anchored
+    /// at `{key}-trigger` instead of rendering one trigger per slot.
+    ///
+    /// Preserves the custom element's key and accessible label while attaching `role="menuitem"`,
+    /// `aria-haspopup="menu"`, `aria-expanded`, `aria-controls`, press toggling, and keyboard
+    /// activation (`Enter`/`Space`/`Down`/`Up`, plus `Alt`/`F10`/`Alt+<key>` when
+    /// [`Self::alt_activation`] is enabled). Once opened, `Left`/`Right` cycle across enabled
+    /// top-level menus (wrapping, skipping disabled slots, and honoring open submenus and RTL)
+    /// while anchoring each open menu to `{key}-trigger`.
+    ///
+    /// When pairing [`Self::build_triggers`] and [`Self::build_overlay`], call `compact_trigger`
+    /// on both builders so the overlay anchors to `{key}-trigger`.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::{Button, Kit, Menu, MenuItem, Menubar, MenubarMenu};
+    ///
+    /// let k = Kit::neutral(true);
+    /// let btn = Button::new("Menu").build(&k).key("compact-menu-btn");
+    /// let _bar = Menubar::new("app-menubar")
+    ///     .compact_trigger(btn)
+    ///     .menu(MenubarMenu::new("File", Menu::new("file").item(MenuItem::new("New"))));
+    /// ```
+    pub fn compact_trigger(mut self, trigger: El) -> Self {
+        self.compact_trigger = Some(trigger);
         self
     }
 
@@ -437,7 +470,8 @@ impl Menubar {
     /// such as a text editor that was active before the user opened a menubar menu.
     ///
     /// When unset or blank, falls back to the active menu's [`Menu::focus_return`] (if set) and
-    /// otherwise to that menu's trigger anchor key (`{menu_key}-trigger`).
+    /// otherwise to that menu's trigger anchor key (`{menu_key}-trigger`, or `{key}-trigger` in
+    /// [`Self::compact_trigger`] mode).
     ///
     /// ```
     /// # extern crate rune_kit_core as rune_kit;
@@ -454,12 +488,19 @@ impl Menubar {
         let active_idx = self.open.as_deref().and_then(|open| {
             self.slots.iter().position(|slot| !slot.disabled && slot.menu.key == open)
         });
+        let compact_anchor = self.compact_trigger.is_some().then(|| trigger_key(&self.key));
         let enabled_slots: Rc<[EnabledSlot]> = self
             .slots
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.disabled)
-            .map(|(i, s)| EnabledSlot::from_menu(i, &s.menu, s.access_key))
+            .map(|(i, s)| {
+                let mut slot = EnabledSlot::from_menu(i, &s.menu, s.access_key);
+                if let Some(anchor) = &compact_anchor {
+                    slot.anchor_key = anchor.clone();
+                }
+                slot
+            })
             .collect();
         let mut open_subs = Vec::new();
         if let Some(idx) = active_idx {
@@ -472,7 +513,10 @@ impl Menubar {
                 .focus_return
                 .as_deref()
                 .or(self.focus_return.as_deref())
-                .map_or_else(|| trigger_key(&slot.menu.key), str::to_owned)
+                .map_or_else(
+                    || compact_anchor.clone().unwrap_or_else(|| trigger_key(&slot.menu.key)),
+                    str::to_owned,
+                )
         });
         let shared = menubar_shared(&self.key);
         let commit = rune::runtime_commit_generation();
@@ -493,8 +537,6 @@ impl Menubar {
     }
 
     fn triggers_el(&mut self, k: &Kit, plan: &MenubarPlan) -> El {
-        let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
-
         let mut h_bar = headless::Listbox::new(self.key.clone())
             .as_menubar()
             .container(row().center_y().gap(self.gap));
@@ -503,61 +545,97 @@ impl Menubar {
         }
         let mut bar = h_bar.build();
 
-        let mut enabled_cursor = 0usize;
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            let is_open = plan.active_idx == Some(idx);
-            let slot_info = if slot.disabled {
-                None
-            } else {
-                let info = plan.enabled_slots[enabled_cursor].clone();
-                enabled_cursor += 1;
-                Some(info)
-            };
-            let anchor_key = slot_info.as_ref().map_or_else(|| trigger_key(&slot.menu.key), |i| i.anchor_key.clone());
-            let menu_key = slot_info.as_ref().map(|i| i.menu_key.clone());
-            let a11y_name = slot.a11y_label.as_deref().unwrap_or(&slot.label);
-            let help = slot.help.take();
-            let custom_trigger = slot.trigger.take().or_else(|| slot.menu.trigger.take());
-            let trigger = match custom_trigger {
-                Some(mut custom) => {
-                    if let Some(help) = help { custom = custom.help(help); }
-                    custom
-                }
-                None => {
-                    let cue_lbl = (show_cues && slot.access_key.is_some()).then(|| slot.label.clone());
-                    let mut btn = Button::new(slot.label.clone()).variant(ButtonVariant::Ghost)
-                        .control_size(self.control_size).expanded(is_open).disabled(slot.disabled);
-                    if let (Some(lbl), Some(ak)) = (cue_lbl, slot.access_key) {
-                        btn = btn.label_with(move |f, ink| access_key_text(lbl, Some(ak), true, f, ink, false));
-                    }
-                    if let Some(help) = help { btn = btn.help(help); }
-                    btn.build(k).key(format!("{}-button", slot.menu.key))
-                }
-            };
-            let mut h_trigger = headless::MenuItem::new(&slot.menu.key, a11y_name)
+        if let Some(compact) = self.compact_trigger.take() {
+            let is_open = plan.active_idx.is_some();
+            let first_slot = plan.enabled_slots.first().cloned();
+            let active_menu_key = plan
+                .active_idx
+                .and_then(|idx| plan.enabled_slots.iter().find(|s| s.slot_idx == idx))
+                .or(first_slot.as_ref())
+                .map(|s| s.menu_key.clone());
+            let anchor_key = trigger_key(&self.key);
+            let mut h_trigger = headless::MenuItem::new(&self.key, "")
                 .expanded(is_open)
                 .has_popup(HasPopup::Menu)
-                .disabled(slot.disabled)
-                .visual(trigger);
-            if let Some(menu_key) = menu_key {
+                .disabled(first_slot.is_none())
+                .visual(compact);
+            if let Some(menu_key) = active_menu_key {
                 h_trigger = h_trigger.controls(menu_key);
             }
             let mut trigger = h_trigger.build_menu_item_unkeyed(false);
 
-            if let (Some(info), Some(bind)) = (slot_info, self.change.as_ref()) {
-                let slot_return = slot
+            if let (Some(info), Some(bind)) = (first_slot, self.change.as_ref()) {
+                let return_to = self.slots[info.slot_idx]
                     .menu
                     .focus_return
                     .as_deref()
                     .or(self.focus_return.as_deref())
                     .map_or_else(|| anchor_key.clone(), str::to_owned);
-                trigger = wire_trigger(trigger, info, slot_return, idx, &plan.shared, bind);
+                trigger = wire_compact_trigger(trigger, info, return_to, &plan.shared, bind);
             }
 
-            // Use `role("none")` on the anchor wrapper so `role="menuitem"` triggers appear as
-            // direct accessible children of `role="menubar"` while keeping `{menu_key}-trigger`
-            // available for anchoring, hit-testing, and focus return.
+            // Use `role("none")` on the anchor wrapper so the compact `role="menuitem"` trigger
+            // appears as a direct accessible child of `role="menubar"` while keeping
+            // `{key}-trigger` available for anchoring, hit-testing, and focus return.
             bar = bar.child(row().key(anchor_key).role("none").child(trigger));
+        } else {
+            let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
+            let mut enabled_cursor = 0usize;
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                let is_open = plan.active_idx == Some(idx);
+                let slot_info = if slot.disabled {
+                    None
+                } else {
+                    let info = plan.enabled_slots[enabled_cursor].clone();
+                    enabled_cursor += 1;
+                    Some(info)
+                };
+                let anchor_key = slot_info.as_ref().map_or_else(|| trigger_key(&slot.menu.key), |i| i.anchor_key.clone());
+                let menu_key = slot_info.as_ref().map(|i| i.menu_key.clone());
+                let a11y_name = slot.a11y_label.as_deref().unwrap_or(&slot.label);
+                let help = slot.help.take();
+                let custom_trigger = slot.trigger.take().or_else(|| slot.menu.trigger.take());
+                let trigger = match custom_trigger {
+                    Some(mut custom) => {
+                        if let Some(help) = help { custom = custom.help(help); }
+                        custom
+                    }
+                    None => {
+                        let cue_lbl = (show_cues && slot.access_key.is_some()).then(|| slot.label.clone());
+                        let mut btn = Button::new(slot.label.clone()).variant(ButtonVariant::Ghost)
+                            .control_size(self.control_size).expanded(is_open).disabled(slot.disabled);
+                        if let (Some(lbl), Some(ak)) = (cue_lbl, slot.access_key) {
+                            btn = btn.label_with(move |f, ink| access_key_text(lbl, Some(ak), true, f, ink, false));
+                        }
+                        if let Some(help) = help { btn = btn.help(help); }
+                        btn.build(k).key(format!("{}-button", slot.menu.key))
+                    }
+                };
+                let mut h_trigger = headless::MenuItem::new(&slot.menu.key, a11y_name)
+                    .expanded(is_open)
+                    .has_popup(HasPopup::Menu)
+                    .disabled(slot.disabled)
+                    .visual(trigger);
+                if let Some(menu_key) = menu_key {
+                    h_trigger = h_trigger.controls(menu_key);
+                }
+                let mut trigger = h_trigger.build_menu_item_unkeyed(false);
+
+                if let (Some(info), Some(bind)) = (slot_info, self.change.as_ref()) {
+                    let slot_return = slot
+                        .menu
+                        .focus_return
+                        .as_deref()
+                        .or(self.focus_return.as_deref())
+                        .map_or_else(|| anchor_key.clone(), str::to_owned);
+                    trigger = wire_trigger(trigger, info, slot_return, idx, &plan.shared, bind);
+                }
+
+                // Use `role("none")` on the anchor wrapper so `role="menuitem"` triggers appear as
+                // direct accessible children of `role="menubar"` while keeping `{menu_key}-trigger`
+                // available for anchoring, hit-testing, and focus return.
+                bar = bar.child(row().key(anchor_key).role("none").child(trigger));
+            }
         }
 
         if self.alt_activation && let Some(bind) = &self.change && !plan.enabled_slots.is_empty() {
@@ -660,7 +738,8 @@ impl Menubar {
 
     /// Pushes only the active dismiss scrim (`{key}-scrim`, unless [`Self::non_blocking_dismiss`]
     /// is `true`) and open menu overlay group (`{key}-layer`, anchoring `{menu_key}-menu` to
-    /// `{menu_key}-trigger` plus any open submenus) into `layer`. Does nothing while closed or
+    /// `{menu_key}-trigger`, or `{key}-trigger` in [`Self::compact_trigger`] mode, plus any open
+    /// submenus) into `layer`. Does nothing while closed or
     /// when `open` matches no enabled slot. Pair with [`Self::build_triggers`] using the same
     /// `key`, slots, `open`, and `on_open_change` / `on_open_change_tx` (matching
     /// [`Menu::build_overlay`], [`crate::Select::build_overlay`],
